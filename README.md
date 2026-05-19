@@ -34,7 +34,9 @@ Codex++ 是面向 Codex App 的外部增强启动器和管理工具。它不修�
 Windows 安装包会创建桌面和开始菜单快捷方式。macOS DMG 会安装 `/Applications/Codex++.app` 和 `/Applications/Codex++ 管理工具.app`。
 
 ## 赞助商
-
+<a href="mailto:237402563+BigPizzaV3@users.noreply.github.com">想显示在下方？</a>
+<p align="center">
+</p>
 <table>
   <tr>
     <th width="180">🏆 赞助商 🏆</th>
@@ -54,7 +56,7 @@ Windows 安装包会创建桌面和开始菜单快捷方式。macOS DMG 会安�
         <img src="https://raw.githubusercontent.com/farion1231/cc-switch/main/assets/partners/logos/aigocode.png" alt="AIGoCode" width="150">
       </a>
     </td>
-    <td><a href="https://aigocode.com/invite/CodexPlusPlus"><strong>AIGoCode</strong></a><br>感谢 AIGoCode 赞助了本项目！AIGoCode 是一个集成了 Claude Code、Codex 以及 Gemini 最新模型的一站式平台，为你提供稳定、高效且高性价比的AI编程服务。本站提供灵活的订阅计划，支持多风险，国内直连，无需魔法，极速响应。AIGoCode 为 CC Switch 的用户提供了特别福利，通过此链接注册的用户首次充值可以获得额外10%奖励额度！</td>
+    <td><a href="https://aigocode.com/invite/CodexPlusPlus"><strong>AIGoCode</strong></a><br>感谢 AIGoCode 赞助了本项目！AIGoCode 是一个集成了 Claude Code、Codex 以及 Gemini 最新模型的一站式平台，为你提供稳定、高效且高性价比的AI编程服务。本站提供灵活的订阅计划，支持多风险，国内直连，无需魔法，极速响应。AIGoCode 为 CC Switch 的用户提供了特别福利，通过<a href="https://aigocode.com/invite/CodexPlusPlus">此链接注册</a>的用户首次充值可以获得额外10%奖励额度！</td>
   </tr>
   <tr>
     <td align="center">
@@ -81,6 +83,8 @@ Windows 安装包会创建桌面和开始菜单快捷方式。macOS DMG 会安�
     <td><a href="https://rawchat.cn"><strong>RawChat｜Codex 中转站</strong></a><br>老牌中转站，支持包月套餐。低倍率调用，高缓存命中，Pro/Plus 号池，全天专人维护。</td>
   </tr>
 </table>
+
+
 
 ## 交流与支持
 
