@@ -34,6 +34,17 @@ Codex++ 是面向 Codex App 的外部增强启动器和管理工具。它不修�
 Windows 安装包会创建桌面和开始菜单快捷方式。macOS DMG 会安装 `/Applications/Codex++.app` 和 `/Applications/Codex++ 管理工具.app`。
 
 ## 赞助商
+
+<p align="center">
+  <a href="https://jojocode.com/">
+    <img src="docs/images/sponsor-jojocode.svg" alt="JOJO Code" height="110">
+  </a>
+</p>
+<p align="center">
+  <a href="https://jojocode.com/"><strong>JOJO Code｜Codex++ 官方中转站</strong></a><br>
+  Codex++ 官方中转站，主打稳定接入和划算价格，支持 GPT-5.5、GPT-5.4、Claude Opus 4.8、Claude Opus 4.7、gpt-image-2 等模型与图像能力，适合日常开发、团队协作和长期项目工作流。
+</p>
+
 <a href="mailto:237402563+BigPizzaV3@users.noreply.github.com">想显示在下方？</a>
 <p align="center">
 </p>
@@ -48,7 +59,7 @@ Windows 安装包会创建桌面和开始菜单快捷方式。macOS DMG 会安�
         <img src="docs/images/sponsor-jojocode.svg" alt="JOJO Code" height="80">
       </a>
     </td>
-    <td><a href="https://jojocode.com/"><strong>JOJO Code｜Codex++ 官方中转站</strong></a><br>感谢 JOJO Code 赞助了本项目！JOJO Code 是 Codex++ 官方中转站，面向日常开发和团队协作场景，提供稳定可用的 Codex API 接入体验，适合快速接入、长期使用和项目级工作流。</td>
+    <td><a href="https://jojocode.com/"><strong>JOJO Code｜Codex++ 官方中转站</strong></a><br>感谢 JOJO Code 赞助本项目。JOJO Code 是 Codex++ 官方中转站，提供价格划算、稳定易接入的 Codex API 中转服务，支持 GPT-5.5、GPT-5.4、Claude Opus 4.8、Claude Opus 4.7、gpt-image-2 等模型与图像能力，适合日常开发、快速配置、团队协作和长期使用。</td>
   </tr>
   <tr>
     <td align="center">
@@ -138,6 +149,14 @@ Windows 安装包会创建桌面和开始菜单快捷方式。macOS DMG 会安�
     </td>
     <td><a href="https://maolaoapi.com"><strong>MaoLao API</strong></a><br>MaoLao API 是一家专注 VibeCoding 主流模型的 API 中转站，有自己的纯 Pro20X/Plus 号池，所以在低倍率的情况下还能做到低价套餐，套餐所有模型以及分组无限制！猫佬API：maolaoapi.com</td>
   </tr>
+  <tr>
+    <td align="center">
+      <a href="https://unity2.ai/register?source=codexplusplus">
+        <img src="docs/images/sponsor-unity2.png" alt="Unity2.ai" height="80">
+      </a>
+    </td>
+    <td><a href="https://unity2.ai/register?source=codexplusplus"><strong>Unity2.ai</strong></a><br>感谢 Unity2.ai 赞助了本项目！Unity2.ai 是面向个人开发者、团队和企业的高性能 AI 模型 API 中转平台，长期服务国内头部企业，日均承载超 300 亿 token 调用，支持 5000 RPM 级高并发。支持余额计费、首充赠额、组合订阅、企业开票和专属对接。通过<a href="https://unity2.ai/register?source=codexplusplus">此链接注册</a>可领取 $2 余额，加入官方群再送 $10 余额，最高可领 $12 免费额度。</td>
+  </tr>
 </table>
 
 ## 交流与支持
@@ -194,6 +213,21 @@ Codex++ 启动后会解锁插件入口，并在会话列表悬停时显示删除
 ## 中转注入
 
 中转注入适合已经在 Codex/ChatGPT 中完成官方账号登录，同时希望把模型请求转到自定义兼容 API 的场景。
+
+这种混合模式的边界是：
+
+- 官方 ChatGPT/Codex 登录态继续负责 Codex App 的账号能力和插件入口。
+- 中转配置只接管模型请求使用的 Base URL、Key 和模型名称。
+- 兼容 API 供应商不需要固定为某一家；只要上游协议和 Codex 配置匹配即可。
+- 清除 API 模式后应能回到官方登录态，继续使用官方账号和插件。
+
+应用中转注入前建议先做一次最小检查：
+
+1. 先确认 Codex 已检测到 ChatGPT 登录状态，插件入口可用。
+2. 确认自定义 Base URL 可访问，并且支持所选上游协议（例如 Responses 兼容接口）。
+3. 用目标 Key 做一次最小认证测试，例如模型列表或很短的消息请求。
+4. 只记录 Key 是否存在和认证结果，不要把真实 Key 写入日志、截图或 issue。
+5. 确认 `~/.codex/config.toml` 已有备份，便于清除 API 模式后回滚。
 
 在管理工具的“中转注入”页面：
 
