@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { readAppSource } from "./app-source.test-helper.ts";
+import { groupMemberDropOrder, type GroupMode } from "./gateway-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
@@ -37,6 +38,28 @@ test("路由页：「我的组」和「自动组」两段卡片，卡片上直�
   assert.doesNotMatch(page, /gw-route-group-foot/);
   // 编辑器不管隐藏成员与手动选中：保存时沿用卡片上的。
   assert.match(page, /hideMembers: previous\?\.hideMembers \?\? false, pick: previous\?\.pick \?\? ""/);
+});
+
+test("模型组仅在依次和轮换模式提交有效移位", () => {
+  const members = ["a/model", "b/model", "c/model"].map((model) => ({ model, weight: 1 }));
+  for (const mode of ["inOrder", "rotate"] as const) {
+    assert.deepEqual(groupMemberDropOrder({ mode, members }, "c/model", "a/model"), ["c/model", "a/model", "b/model"]);
+  }
+  for (const mode of ["weighted", "usage", "fast", "manual"] satisfies GroupMode[]) {
+    assert.equal(groupMemberDropOrder({ mode, members }, "c/model", "a/model"), null);
+  }
+  const group = { mode: "inOrder", members } as const;
+  for (const over of [null, "a/model", "another/model"]) {
+    assert.equal(groupMemberDropOrder(group, "a/model", over), null);
+  }
+  assert.equal(groupMemberDropOrder({ ...group, members: members.slice(0, 1) }, "a/model", "b/model"), null);
+  assert.deepEqual(members.map((member) => member.model), ["a/model", "b/model", "c/model"]);
+
+  const page = read("GatewayPage.tsx");
+  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models \}/);
+  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models \}/);
+  assert.match(page, /"save_gateway_auto_group", \{\s*model: group\.name,\s*preserveMemberOrder: true,/);
+  assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\} \}, t\("恢复默认"\)/);
 });
 
 test("本地服务的顺序：服务与接入 → 路由（不再单独放供应商或设置页）；共享供应商代码里没有「按模型」矩阵", () => {

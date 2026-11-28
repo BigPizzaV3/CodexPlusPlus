@@ -3318,8 +3318,9 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 }
 
 .shell .gw-route-member-row {
+  --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto auto auto auto;
   display: grid;
-  grid-template-columns: 22px 22px minmax(0, 1fr) auto auto auto auto;
+  grid-template-columns: var(--gw-route-member-columns);
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -3331,6 +3332,37 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   color: var(--gw-ink);
   font: inherit;
   text-align: left;
+}
+
+.shell .gw-route-members[data-sortable="true"] .gw-route-member-row {
+  grid-template-columns: 24px var(--gw-route-member-columns);
+}
+
+.shell .gw-route-member-grip {
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+.shell .gw-route-member-grip[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.shell .gw-route-member[data-dragging] {
+  position: relative;
+  z-index: 1;
+}
+
+.shell .gw-route-member[data-dragging] .gw-route-member-row {
+  background: var(--gw-card);
+  box-shadow: 0 2px 8px hsl(var(--shadow-color) / 0.18);
+}
+
+.shell .gw-route-member[data-dragging] .gw-route-member-grip {
+  cursor: grabbing;
 }
 
 .shell button.gw-route-member-row {
@@ -3434,7 +3466,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 
 @media (max-width: 760px) {
   .shell .gw-route-member-row {
-    grid-template-columns: 22px 22px minmax(0, 1fr) auto;
+    --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto;
   }
 
   .shell .gw-route-member-row > .gw-quota-badge,
