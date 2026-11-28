@@ -598,7 +598,7 @@ impl GatewayGroup {
     }
 }
 
-/// 自动组上用户改过的设置。成员不存：总是池里提供这个模型的那几家，按池顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -613,6 +613,8 @@ pub struct AutoGroupSettings {
     pub hide_members: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pick: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_order: Vec<String>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,

@@ -140,19 +140,32 @@ fn build_auto_group(
     lists: &[(&RelayProfile, Vec<String>)],
     model: &str,
 ) -> Option<GatewayGroup> {
-    let members: Vec<GroupMember> = lists
+    let mut matching: Vec<_> = lists
         .iter()
         .filter(|(_, models)| models.iter().any(|known| known.eq_ignore_ascii_case(model)))
+        .collect();
+    if matching.len() < 2 {
+        return None;
+    }
+    let key = model.to_ascii_lowercase();
+    let defaults = AutoGroupSettings::default();
+    let settings = gateway.auto_groups.get(&key).unwrap_or(&defaults);
+    if !settings.member_order.is_empty() {
+        matching.sort_by_key(|(relay, _)| {
+            settings
+                .member_order
+                .iter()
+                .position(|id| id == &relay.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let members = matching
+        .into_iter()
         .map(|(relay, _)| GroupMember {
             model: format!("{}/{model}", relay.id),
             weight: 1,
         })
         .collect();
-    if members.len() < 2 {
-        return None;
-    }
-    let key = model.to_ascii_lowercase();
-    let settings = gateway.auto_groups.get(&key).cloned().unwrap_or_default();
     Some(GatewayGroup {
         id: format!("{AUTO_GROUP_PREFIX}{key}"),
         name: model.to_string(),
@@ -161,7 +174,7 @@ fn build_auto_group(
         sticky: settings.sticky,
         members,
         hide_members: settings.hide_members,
-        pick: settings.pick,
+        pick: settings.pick.clone(),
         // 自动组的成员都是同一个模型，不需要另指图像输入模型。
         image_input_model: String::new(),
         extra: Default::default(),
@@ -169,7 +182,7 @@ fn build_auto_group(
 }
 
 /// 池里打开的供应商里多家都有的模型，各自一个自动组（含已隐藏的），按模型第一次出现的先后。
-/// 成员是每家固定的那份 `<供应商 id>/<模型>`，按池顺序；模式、会话固定等取用户改过的设置。
+/// 成员是每家固定的那份 `<供应商 id>/<模型>`；未自定义顺序的成员按池顺序追加。
 pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
     let lists = enabled_relay_models(gateway);
     let mut seen: Vec<String> = Vec::new();
@@ -4179,6 +4192,59 @@ mod tests {
                 .iter()
                 .any(|m| m == "deepseek-v4-pro")
         );
+    }
+
+    #[test]
+    fn auto_group_reorder_changes_route_without_resetting_sticky_or_rotation() {
+        let model = "auto-order-regression";
+        let mut initial = gateway(model);
+        initial.providers = ["order-a", "order-b", "order-c"]
+            .map(|id| provider(id, model))
+            .into();
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        store.save(&initial).unwrap();
+        let resolve = |gateway: &GatewaySettings, conversation| {
+            resolve_plan(gateway, &ToolId::Claude, model, Some(conversation)).unwrap()
+        };
+        let first = resolve(&initial, "auto-order-regression-cache");
+        assert_eq!(first.candidates[0].relay.id, "order-a");
+        remember_answer(&first, &first.candidates[0]);
+        let set_mode = |mode, sticky| {
+            store.update(|gateway| {
+                let settings = gateway.auto_groups.entry(model.into()).or_default();
+                settings.mode = mode;
+                settings.sticky = sticky;
+                Ok(())
+            }).unwrap().0
+        };
+        let session = set_mode(GroupMode::InOrder, GroupSticky::Session);
+        let first = resolve(&session, "auto-order-regression-session");
+        remember_answer(&first, &first.candidates[0]);
+        let reorder = |ids: [&str; 3]| {
+            crate::gateway::apply::reorder_auto_group_members(
+                &store, model, &ids.map(|id| format!("order-{id}/{model}")),
+            ).unwrap()
+        };
+        let reordered = reorder(["c", "b", "a"]);
+        assert_eq!(
+            auto_groups(&reordered)[0].members.iter().map(|member| member.model.as_str()).collect::<Vec<_>>(),
+            ["order-c/auto-order-regression", "order-b/auto-order-regression", "order-a/auto-order-regression"]
+        );
+        assert_eq!(routed(&reordered, model), [pair("order-c", model), pair("order-b", model), pair("order-a", model)]);
+        assert_eq!(resolve(&reordered, "auto-order-regression-session").candidates[0].relay.id, "order-a");
+        let cached = set_mode(GroupMode::InOrder, GroupSticky::Cache);
+        assert_eq!(resolve(&cached, "auto-order-regression-cache").candidates[0].relay.id, "order-a");
+        let off = set_mode(GroupMode::InOrder, GroupSticky::Off);
+        assert_eq!(resolve(&off, "auto-order-regression-cache").candidates[0].relay.id, "order-c");
+
+        let rotate = set_mode(GroupMode::Rotate, GroupSticky::Off);
+        assert_eq!(routed(&rotate, model)[0].0, "order-c");
+        let reordered = reorder(["a", "c", "b"]);
+        let preview = preview_plan(&reordered, &ToolId::Claude, model, None).unwrap();
+        assert_eq!(preview.candidates[0].relay.id, "order-c");
+        let firsts: Vec<_> = (0..3).map(|_| routed(&reordered, model).remove(0).0).collect();
+        assert_eq!(firsts, ["order-c", "order-b", "order-a"]);
     }
 
     #[test]
