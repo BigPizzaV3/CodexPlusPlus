@@ -190,6 +190,14 @@
   min-width: 0;
 }
 
+.hub-provider-readings {
+  display: block;
+  margin-top: 4px;
+  color: hsl(var(--muted-foreground));
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
 .hub-node-text strong {
   display: flex;
   align-items: center;

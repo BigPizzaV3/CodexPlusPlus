@@ -2,21 +2,17 @@
 // - 聚合（多选）：Codex 经 Codex++ 本地服务，打开开关的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；
 // - 直连（单选）：Codex 直接连一家，关掉 Codex++ 也能用（需协议转换的除外），换供应商点「使用」。
 // 两种模式共用同一份列表、同一套行样式与菜单；当前模式不支持的条目默认折叠收在列表下方一行，不丢失也不干扰选择。
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
-import { Avatar, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
-import { RelayBillingPoolLabel, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
-import { formatRelayAmount, relayBalanceBadge, relayBillingCacheKey, relayBillingGatewayCacheKey, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
-import { usableResetCardCount } from "./reset-card-operation";
+import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import {
   bindingFromDraft,
   draftFromBinding,
   groupModeLabel,
   groupModelId,
   maskAccountName,
-  presetHost,
-  protocolLabel,
+  memberStatus,
   providerEnabled,
   validateDraft,
   type GatewayPayload,
@@ -24,65 +20,16 @@ import {
 } from "./gateway-model";
 import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { OwnerBadge } from "./ProviderOwner";
-import { credentialMenuLabel, credentialSummary, hasCredentialSettings } from "./ProviderCredentials";
+import { credentialMenuLabel, hasCredentialSettings } from "./ProviderCredentials";
 import { CxBadge, CxCard, CxEmpty, CxLoading, CxRow, CxSection } from "./cx-layout";
 import { appConfirm } from "./app-dialog";
 import { confirmRemoveRelayProfile, multiLaunchSupported, relayProfileConfigBrief, relayProfileModeLabel } from "./app-shared";
 import { duplicateRelayProfile, isAggregateRelayProfile, relayProviderView } from "./relay-profile-editing";
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
-import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, codexProviderKeyPreview, codexProviderQuotaRows, type CodexUnifiedProvider } from "./codex-unified-providers";
+import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, codexProviderListSections, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { t, tf } from "@/i18n";
 
 export type CodexConnectionMode = "aggregate" | "direct";
-
-function CodexProviderApiSummary({ item }: { item: CodexUnifiedProvider }) {
-  const { profile, poolEntry: entry } = item;
-  const key = codexProviderKeyPreview(item);
-  const linked = Boolean(entry?.baseUrl.trim());
-  const probeKey = !key || entry?.enabled === false ? ""
-    : linked && entry ? relayBillingGatewayCacheKey(entry)
-    : profile && relayBillingProbeEligible(profile) ? relayBillingCacheKey(profile) : "";
-  const { probe, failure } = useRelayBillingProbe(probeKey && `${probeKey}|${key}`, () =>
-    invoke<Partial<RelayBillingProbe> & { status: string }>(
-      linked ? "probe_gateway_provider_billing" : "probe_relay_billing",
-      linked ? { id: entry?.id } : { profile },
-    ));
-  const { balance } = useProviderBalance(entry?.id ?? "", Boolean(entry?.balanceApi && entry.enabled !== false));
-  if (!key) return null;
-  const badge = probe?.usage ? relayBalanceBadge(probe.usage) : null;
-  return (
-    <span className="gw-provider-reading-line">
-      <code>{key}</code>
-      {probe?.rate ? <RelayBillingPoolLabel probe={probe} /> : null}
-      {badge ? <span data-tone={badge.tone}>{tf(probe?.usage?.kind === "wallet" ? "余额 {0}" : "剩 {0}", [badge.amount])}</span>
-        : probe?.usage?.kind === "unlimited" ? <span>{t("Key 不限额度")}</span> : null}
-      {typeof balance?.amount === "number" && Number.isFinite(balance.amount) ? <span>{tf("余额 {0}", [formatRelayAmount(balance.amount, balance.currency)])}</span> : null}
-      {failure && probe ? <span>{t("暂时获取失败")}</span> : null}
-    </span>
-  );
-}
-
-function CodexProviderQuotaSummary({ entry }: { entry: GatewayPoolEntry }) {
-  const chatgpt = entry.account === "chatgpt";
-  const hasCards = Boolean(entry.resetCredits);
-  useEffect(() => {
-    if (chatgpt && !hasCards && entry.enabled !== false) {
-      void invoke("refresh_gateway_reset_credits", { id: entry.id }).catch(() => undefined);
-    }
-  }, [chatgpt, hasCards, entry.id, entry.enabled]);
-  const cards = chatgpt ? usableResetCardCount(entry) : null;
-  return codexProviderQuotaRows(entry).map(({ id, label, quota, primary }) => {
-    const voucher = primary && cards !== null
-      ? <span className="gw-reset-chip" data-tone={cards ? "ok" : "none"}>{tf("重置券 {0}", [String(cards)])}</span> : null;
-    return (
-      <span className="gw-provider-reading-line" key={id}>
-        {label ? <span>{maskAccountName(label)}</span> : null}
-        {quota ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={quota} trailing={voucher} />
-          : <span className="gw-provider-quota-tail">{t("额度待刷新")}{voucher}</span>}
-      </span>
-    );
-  });
-}
 
 // 默认模型下拉在 GatewayAgents 里，那是按需加载的大模块：这里也按需引入，不把它打回主包。
 const AgentModelPicker = lazy(() => import("./GatewayAgents").then((module) => ({ default: module.AgentModelPicker })));
@@ -266,20 +213,16 @@ export function CodexProviderList({
     () => buildCodexUnifiedProviders(profiles, entries, { activeOfficialExternalId }),
     [profiles, entries, activeOfficialExternalId],
   );
-  const primaryItems = useMemo(
-    () => unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item))),
-    [unified, mode],
-  );
-  const foldedItems = useMemo(
-    () => unified.filter((item) => (mode === "aggregate" ? !codexItemSupportsAggregate(item) : !codexItemSupportsDirect(item))),
-    [unified, mode],
-  );
+  const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
+  const { primary: primaryItems, folded: foldedItems } = codexProviderListSections(unified, mode, {
+    excludedIds: exclude,
+    activeProfileId: takenOverByGateway ? null : form.activeRelayId,
+    activeAccountRef: activeOfficialDirect ? activeNativeAccountRef : null,
+  });
 
   if (mode === "aggregate" && !payload && !profiles.length) {
     return <CxCard><CxLoading label={t("正在读取供应商…")} /></CxCard>;
   }
-
-  const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
 
   if (!unified.length) {
     if (mode === "aggregate" && (payload?.pool.length ?? 0) > 0) {
@@ -315,7 +258,7 @@ export function CodexProviderList({
     const { profile, poolEntry: entry } = item;
     const isChatgptAccount = entry?.account === "chatgpt";
     const enabled = entry ? providerEnabled(entry) : true;
-    const aggOn = Boolean(entry) && enabled && !exclude.includes(entry!.id);
+    const aggOn = poolProviderOn(entry, exclude);
     const isDirectActive = profile
       ? !takenOverByGateway && form.activeRelayId === profile.id
       : isChatgptAccount && Boolean(entry) && activeOfficialDirect && activeNativeAccountRef === entry!.id;
@@ -326,8 +269,9 @@ export function CodexProviderList({
         ? () => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })
         : undefined;
 
-    const detail = entry && (!entry.linkedCodexRelay || entry.baseUrl.trim())
-      ? [isChatgptAccount ? t("官方订阅") : protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length]), credentialSummary(entry, payload)].filter(Boolean).join(" · ")
+    const status = entry && enabled ? memberStatus(payload, entry.id) : null;
+    const detail = entry && (entry.account || !entry.linkedCodexRelay || entry.baseUrl.trim())
+      ? providerRowSubtitle(entry, payload)
       : profile
         ? [relayProfileModeLabel(profile), relayProfileConfigBrief(profile)].filter(Boolean).join(" · ")
         : "";
@@ -355,9 +299,10 @@ export function CodexProviderList({
               <CxBadge title={t("这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连")}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
+            {status && (status.state !== "idle" || status.text.includes("冷却中")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        detail={<>{detail}{entry ? <CodexProviderQuotaSummary entry={entry} /> : null}{!entry?.account && codexProviderKeyPreview(item) ? <CodexProviderApiSummary item={item} /> : null}</>}
+        detail={<>{detail}<ProviderRowReadings entry={entry} profile={profile} /></>}
         icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
         key={item.key}
         muted={muted}

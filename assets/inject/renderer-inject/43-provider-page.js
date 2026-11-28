@@ -1038,7 +1038,7 @@
   /** 行上那句「2 个账号 · 额度优先」：一家只有一个账号 / Key 时为空（同管理器 credentialSummary）。 */
   function codexPlusProviderCredentialSummary(entry) {
     const count = entry.credentials?.length || 0;
-    if (count < 2) return "";
+    if (count < 2) return !entry.account && entry.keyCount > 1 ? `${entry.keyCount} 个 Key` : "";
     const rotation = entry.rotation || (codexPlusGatewayPageState.payload?.gateway?.keyPolicy?.mode === "roundRobin" ? "rotate" : "inOrder");
     return [entry.account ? `${count} 个账号` : `${count} 个 Key`, codexPlusGatewayModel.credentialRotationLabel(rotation)].join(" · ");
   }
@@ -1131,13 +1131,14 @@
       const voucher = count === null ? "" : `<span class="codex-plus-provider-reset-chip" title="${expiry ? escapeHtml(`最近到期 ${new Date(expiry).toLocaleString()}`) : ""}">重置券 ${count}</span>`;
       const withVoucher = (text) => voucher ? `<span class="codex-plus-provider-quota-tail">${text}${voucher}</span>` : text;
       const windows = (quota?.windows ?? []).map((window, index, source) => {
+        const named = codexPlusGatewayModel.quotaWindowLabel(window);
         const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d"
-          : window.windowMinutes ? `${Math.round(window.windowMinutes / 60)} 小时` : "本月";
+          : named.text.replace("{0}", String(named.args[0] ?? ""));
         const known = codexPlusGatewayModel.quotaWindowFresh(quota, window, now, maxAge);
         const used = known ? Math.round(window.usedPercent) : 0;
         const reset = window.resetsAtMs > now ? `${new Date(window.resetsAtMs).toLocaleString()} 重置` : "";
         const tone = !known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok";
-        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<i aria-hidden="true" style="--used:${used}%"></i>${known ? `已用 ${used}%` : "待刷新"}</span>`;
+        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<progress aria-hidden="true" max="100" value="${used}"></progress>${known ? `已用 ${used}%` : "待刷新"}</span>`;
         return index === source.length - 1 ? withVoucher(reading) : reading;
       }).join("");
       const empty = fresh && quota.officialAllowed === false ? "订阅额度受限"
@@ -1149,22 +1150,17 @@
   function codexPlusProviderApiSummary(item) {
     const api = codexPlusProviderEditingApi;
     const key = api.unified.codexProviderKeyPreview(item);
-    if (!key) return "";
+    if (!key && !item.poolEntry?.balanceApi) return "";
     const args = codexPlusProviderRowProbe(item);
     const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
     const probe = reading?.probe;
     const balance = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false
       ? api.providerBalanceFor(api.cachedProviderBalances().balances, item.poolEntry.id) : null;
-    const badge = probe?.usage ? api.billing.relayBalanceBadge(probe.usage) : null;
-    const peak = api.billing.relayAppliedPeak(probe?.rate ?? null);
-    const fields = [
-      probe?.rate ? `倍率 ${api.billing.formatRelayMultiplier(probe.rate.multiplier)}` : "",
-      peak === null ? "" : `含高峰 ×${Number(peak.toFixed(4))}`,
-      badge ? `${probe.usage.kind === "wallet" ? "余额" : "剩"} ${badge.amount}` : probe?.usage?.kind === "unlimited" ? "Key 不限额度" : "",
-      Number.isFinite(balance?.amount) ? `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}` : "",
-      reading?.failure && probe ? "暂时获取失败" : "",
-    ];
-    return `<div class="codex-plus-provider-readings"><code>${escapeHtml(key)}</code>${fields.filter(Boolean).map((field) => `<span>${escapeHtml(field)}</span>`).join("")}</div>`;
+    const fields = probe ? api.billing.relayBillingParts(probe) : [];
+    if (Number.isFinite(balance?.amount)) fields.push({ text: `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}`, tone: balance.amount <= 0 ? "danger" : "" });
+    else if (balance) fields.push({ text: "余额查询失败", tone: "warning" });
+    if (reading?.failure) fields.push({ text: "暂时获取失败", tone: "warning" });
+    return `<div class="codex-plus-provider-readings"${probe?.platform ? ` title="${api.billing.relayPlatformLabel(probe.platform)}"` : ""}>${key ? `<code>${escapeHtml(key)}</code>` : ""}${fields.map(({ text, tone }) => `<span data-tone="${tone || ""}">${escapeHtml(text)}</span>`).join("")}</div>`;
   }
 
   /**
@@ -1180,16 +1176,22 @@
     const isChatgpt = entry?.account === "chatgpt";
     const enabled = entry ? entry.enabled !== false : true;
     const exclude = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude || [];
-    const aggOn = Boolean(entry) && enabled && !exclude.includes(entry.id);
+    const aggOn = codexPlusProviderEditingApi.unified.poolProviderOn(entry, exclude);
     const directActive = profile
       ? !gatewayMode && state.settings?.activeRelayId === profile.id
       : isChatgpt && active.officialDirect && active.accountRef === entry.id;
     const name = gw.maskAccountName(item.name);
-    const detail = entry && (!entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
-      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
+    const detail = entry && (entry.account || !entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
+      ? [entry.account ? "官方订阅" : gw.protocolLabel(entry.protocol), codexPlusProviderEditingApi.unified.codexProviderPlan(entry),
+        gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
       : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
+    const payload = codexPlusGatewayPageState.payload;
+    const status = entry && enabled && payload?.health ? gw.memberStatus(payload, entry.id) : null;
+    const statusText = status && (status.state !== "idle" || status.text.includes("冷却中"))
+      ? status.text.replace(/\{(\d+)\}/g, (_, i) => String(status.args[i] ?? "")) : "";
     const badges = [
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
+      statusText ? `<span class="codex-plus-provider-badge" data-tone="${status.state === "busy" ? "active" : "warn"}">${escapeHtml(statusText)}</span>` : "",
       !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
       folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
       !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile) !== "direct"
@@ -1273,9 +1275,11 @@
         ? "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。"
         : "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。"}</div></div>`;
     }
-    const supports = mode === "aggregate" ? codexPlusProviderEditingApi.unified.codexItemSupportsAggregate : codexPlusProviderEditingApi.unified.codexItemSupportsDirect;
-    const primary = items.filter((item) => supports(item));
-    const folded = items.filter((item) => !supports(item));
+    const { primary, folded } = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
+      excludedIds: gateway.payload?.gateway?.bindings?.codex?.poolExclude,
+      activeProfileId: state.data?.gatewayMode === true ? null : state.settings?.activeRelayId,
+      activeAccountRef: active.officialDirect ? active.accountRef : null,
+    });
     const primaryHtml = primary.length
       ? `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${primary.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, false, active)).join("")}</div>`
       : `<div class="codex-plus-provider-help">${mode === "direct"

@@ -1256,10 +1256,14 @@
       .codex-plus-provider-quota[data-tone="ok"] { --quota-color: var(--codex-plus-success, #10a37f); }
       .codex-plus-provider-quota[data-tone="mid"] { --quota-color: var(--codex-plus-warning, #d97706); }
       .codex-plus-provider-quota[data-tone="low"] { --quota-color: var(--codex-plus-danger, #dc2626); color: var(--quota-color); }
-      .codex-plus-provider-quota i { width: 30px; height: 4px; border-radius: 2px; background: var(--codex-plus-bg-hover); }
-      .codex-plus-provider-quota i::before { content: ""; display: block; width: var(--used); height: 100%; border-radius: inherit; background: var(--quota-color); }
+      .codex-plus-provider-quota progress { appearance: none; width: 30px; height: 4px; border: 0; border-radius: 2px; background: transparent; }
+      .codex-plus-provider-quota progress::-webkit-progress-bar { border-radius: inherit; background: var(--codex-plus-bg-hover); }
+      .codex-plus-provider-quota:not([data-tone="unknown"]) progress::-webkit-progress-bar { background: color-mix(in srgb, var(--quota-color) 24%, transparent); }
+      .codex-plus-provider-quota progress::-webkit-progress-value { border-radius: inherit; background: var(--quota-color); }
       .codex-plus-provider-reset-chip { padding: 0 6px; border-radius: 8px; background: var(--codex-plus-bg-hover); white-space: nowrap; }
       .codex-plus-provider-quota-tail { display: inline-flex; align-items: center; gap: 8px; }
+      .codex-plus-provider-readings [data-tone="warning"] { color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-provider-readings [data-tone="danger"] { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-provider-item-actions { display: none; gap: 2px; }
       .codex-plus-provider-item:hover .codex-plus-provider-item-actions { display: flex; }
       .codex-plus-provider-item-actions button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--codex-plus-text-secondary); cursor: pointer; }
@@ -16088,7 +16092,11 @@ ${key} = ${value}`]);
     codexItemSupportsAggregate: () => codexItemSupportsAggregate,
     codexItemSupportsDirect: () => codexItemSupportsDirect,
     codexProviderKeyPreview: () => codexProviderKeyPreview,
-    codexProviderQuotaRows: () => codexProviderQuotaRows
+    codexProviderListSections: () => codexProviderListSections,
+    codexProviderPlan: () => codexProviderPlan,
+    codexProviderQuotaRows: () => codexProviderQuotaRows,
+    enabledProvidersFirst: () => enabledProvidersFirst,
+    poolProviderOn: () => poolProviderOn
   });
   function buildCodexUnifiedProviders(profiles, entries, options) {
     const byRelayId = /* @__PURE__ */ new Map();
@@ -16136,6 +16144,25 @@ ${key} = ${value}`]);
   function codexItemSupportsDirect(item) {
     return item.profile !== null || item.poolEntry?.account === "chatgpt";
   }
+  function poolProviderOn(entry, excludedIds) {
+    return Boolean(entry && providerEnabled(entry) && !excludedIds.includes(entry.id));
+  }
+  function enabledProvidersFirst(items, on) {
+    const active = [];
+    const inactive = [];
+    for (const item of items) (on(item) ? active : inactive).push(item);
+    return [...active, ...inactive];
+  }
+  function codexProviderListSections(items, mode, { excludedIds = [], activeProfileId, activeAccountRef } = {}) {
+    const supports = mode === "aggregate" ? codexItemSupportsAggregate : codexItemSupportsDirect;
+    const primary = enabledProvidersFirst(items.filter(supports), ({ profile, poolEntry }) => mode === "aggregate" ? poolProviderOn(poolEntry, excludedIds) : profile ? profile.id === activeProfileId : poolEntry?.account === "chatgpt" && poolEntry.id === activeAccountRef);
+    return { primary, folded: items.filter((item) => !supports(item)) };
+  }
+  function codexProviderPlan(entry) {
+    if (!entry.account) return "";
+    const plans = [entry.plan, ...entry.credentials?.filter((item) => item.kind === "account").map((item) => item.plan) ?? []];
+    return [...new Set(plans.map((plan) => plan?.trim()).filter(Boolean))].join(" / ");
+  }
   function codexProviderQuotaRows(entry) {
     if (!quotaSupported(entry)) return [];
     const accounts = entry.credentials?.filter((item) => item.kind === "account") ?? [];
@@ -16151,6 +16178,8 @@ ${key} = ${value}`]);
   function codexProviderKeyPreview(item) {
     const { poolEntry, profile } = item;
     if (poolEntry?.account) return "";
+    const masked = poolEntry?.keys?.find((key) => key.id === poolEntry.activeKeyId)?.masked;
+    if (masked) return masked;
     const keys = profile?.apiKeys ?? [];
     const selected = keys.find((key) => key.id === profile?.activeApiKeyId) ?? keys[0];
     if (selected?.preview) return selected.preview;
@@ -16180,10 +16209,47 @@ ${key} = ${value}`]);
     relayBillingCacheUsable: () => relayBillingCacheUsable,
     relayBillingGatewayCacheKey: () => relayBillingGatewayCacheKey,
     relayBillingNegativeCached: () => relayBillingNegativeCached,
+    relayBillingParts: () => relayBillingParts,
     relayBillingProbeEligible: () => relayBillingProbeEligible,
     relayPlatformLabel: () => relayPlatformLabel,
     rememberRelayBillingNegative: () => rememberRelayBillingNegative
   });
+  function relayBillingParts(probe) {
+    const { rate, usage } = probe;
+    const parts = [];
+    if (rate) {
+      parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
+      const peak = relayAppliedPeak(rate);
+      if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
+    }
+    if (!usage) return parts;
+    if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
+    if (usage.remaining !== null) {
+      const amount = formatRelayAmount(usage.remaining, usage.unit);
+      const tone = usage.remaining <= 0 ? "danger" : void 0;
+      if (usage.kind === "keyQuota") {
+        parts.push({
+          text: usage.quotaLimit !== null ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)]) : tf("Key 额度剩余 {0}", [amount]),
+          tone
+        });
+      } else if (usage.kind === "subscription") {
+        parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
+      } else {
+        parts.push({ text: tf("余额 {0}", [amount]), tone });
+      }
+    } else if (usage.kind === "unlimited") {
+      parts.push({ text: t("Key 不限额度") });
+    } else if (usage.kind === "subscription" && usage.planName) {
+      parts.push({ text: usage.planName });
+    }
+    for (const window of usage.rateLimits) {
+      parts.push({
+        text: tf("{0} 剩 {1}", [window.window, formatRelayAmount(window.remaining, usage.unit)]),
+        tone: window.remaining <= 0 ? "danger" : void 0
+      });
+    }
+    return parts;
+  }
   function relayPlatformLabel(platform) {
     return platform === "newapi" ? "new-api" : "sub2api";
   }
@@ -17392,7 +17458,7 @@ ${entry.proxy ?? ""}${access}`)}`;
   /** 行上那句「2 个账号 · 额度优先」：一家只有一个账号 / Key 时为空（同管理器 credentialSummary）。 */
   function codexPlusProviderCredentialSummary(entry) {
     const count = entry.credentials?.length || 0;
-    if (count < 2) return "";
+    if (count < 2) return !entry.account && entry.keyCount > 1 ? `${entry.keyCount} 个 Key` : "";
     const rotation = entry.rotation || (codexPlusGatewayPageState.payload?.gateway?.keyPolicy?.mode === "roundRobin" ? "rotate" : "inOrder");
     return [entry.account ? `${count} 个账号` : `${count} 个 Key`, codexPlusGatewayModel.credentialRotationLabel(rotation)].join(" · ");
   }
@@ -17485,13 +17551,14 @@ ${entry.proxy ?? ""}${access}`)}`;
       const voucher = count === null ? "" : `<span class="codex-plus-provider-reset-chip" title="${expiry ? escapeHtml(`最近到期 ${new Date(expiry).toLocaleString()}`) : ""}">重置券 ${count}</span>`;
       const withVoucher = (text) => voucher ? `<span class="codex-plus-provider-quota-tail">${text}${voucher}</span>` : text;
       const windows = (quota?.windows ?? []).map((window, index, source) => {
+        const named = codexPlusGatewayModel.quotaWindowLabel(window);
         const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d"
-          : window.windowMinutes ? `${Math.round(window.windowMinutes / 60)} 小时` : "本月";
+          : named.text.replace("{0}", String(named.args[0] ?? ""));
         const known = codexPlusGatewayModel.quotaWindowFresh(quota, window, now, maxAge);
         const used = known ? Math.round(window.usedPercent) : 0;
         const reset = window.resetsAtMs > now ? `${new Date(window.resetsAtMs).toLocaleString()} 重置` : "";
         const tone = !known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok";
-        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<i aria-hidden="true" style="--used:${used}%"></i>${known ? `已用 ${used}%` : "待刷新"}</span>`;
+        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<progress aria-hidden="true" max="100" value="${used}"></progress>${known ? `已用 ${used}%` : "待刷新"}</span>`;
         return index === source.length - 1 ? withVoucher(reading) : reading;
       }).join("");
       const empty = fresh && quota.officialAllowed === false ? "订阅额度受限"
@@ -17503,22 +17570,17 @@ ${entry.proxy ?? ""}${access}`)}`;
   function codexPlusProviderApiSummary(item) {
     const api = codexPlusProviderEditingApi;
     const key = api.unified.codexProviderKeyPreview(item);
-    if (!key) return "";
+    if (!key && !item.poolEntry?.balanceApi) return "";
     const args = codexPlusProviderRowProbe(item);
     const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
     const probe = reading?.probe;
     const balance = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false
       ? api.providerBalanceFor(api.cachedProviderBalances().balances, item.poolEntry.id) : null;
-    const badge = probe?.usage ? api.billing.relayBalanceBadge(probe.usage) : null;
-    const peak = api.billing.relayAppliedPeak(probe?.rate ?? null);
-    const fields = [
-      probe?.rate ? `倍率 ${api.billing.formatRelayMultiplier(probe.rate.multiplier)}` : "",
-      peak === null ? "" : `含高峰 ×${Number(peak.toFixed(4))}`,
-      badge ? `${probe.usage.kind === "wallet" ? "余额" : "剩"} ${badge.amount}` : probe?.usage?.kind === "unlimited" ? "Key 不限额度" : "",
-      Number.isFinite(balance?.amount) ? `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}` : "",
-      reading?.failure && probe ? "暂时获取失败" : "",
-    ];
-    return `<div class="codex-plus-provider-readings"><code>${escapeHtml(key)}</code>${fields.filter(Boolean).map((field) => `<span>${escapeHtml(field)}</span>`).join("")}</div>`;
+    const fields = probe ? api.billing.relayBillingParts(probe) : [];
+    if (Number.isFinite(balance?.amount)) fields.push({ text: `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}`, tone: balance.amount <= 0 ? "danger" : "" });
+    else if (balance) fields.push({ text: "余额查询失败", tone: "warning" });
+    if (reading?.failure) fields.push({ text: "暂时获取失败", tone: "warning" });
+    return `<div class="codex-plus-provider-readings"${probe?.platform ? ` title="${api.billing.relayPlatformLabel(probe.platform)}"` : ""}>${key ? `<code>${escapeHtml(key)}</code>` : ""}${fields.map(({ text, tone }) => `<span data-tone="${tone || ""}">${escapeHtml(text)}</span>`).join("")}</div>`;
   }
 
   /**
@@ -17534,16 +17596,22 @@ ${entry.proxy ?? ""}${access}`)}`;
     const isChatgpt = entry?.account === "chatgpt";
     const enabled = entry ? entry.enabled !== false : true;
     const exclude = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude || [];
-    const aggOn = Boolean(entry) && enabled && !exclude.includes(entry.id);
+    const aggOn = codexPlusProviderEditingApi.unified.poolProviderOn(entry, exclude);
     const directActive = profile
       ? !gatewayMode && state.settings?.activeRelayId === profile.id
       : isChatgpt && active.officialDirect && active.accountRef === entry.id;
     const name = gw.maskAccountName(item.name);
-    const detail = entry && (!entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
-      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
+    const detail = entry && (entry.account || !entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
+      ? [entry.account ? "官方订阅" : gw.protocolLabel(entry.protocol), codexPlusProviderEditingApi.unified.codexProviderPlan(entry),
+        gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
       : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
+    const payload = codexPlusGatewayPageState.payload;
+    const status = entry && enabled && payload?.health ? gw.memberStatus(payload, entry.id) : null;
+    const statusText = status && (status.state !== "idle" || status.text.includes("冷却中"))
+      ? status.text.replace(/\{(\d+)\}/g, (_, i) => String(status.args[i] ?? "")) : "";
     const badges = [
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
+      statusText ? `<span class="codex-plus-provider-badge" data-tone="${status.state === "busy" ? "active" : "warn"}">${escapeHtml(statusText)}</span>` : "",
       !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
       folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
       !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile) !== "direct"
@@ -17627,9 +17695,11 @@ ${entry.proxy ?? ""}${access}`)}`;
         ? "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。"
         : "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。"}</div></div>`;
     }
-    const supports = mode === "aggregate" ? codexPlusProviderEditingApi.unified.codexItemSupportsAggregate : codexPlusProviderEditingApi.unified.codexItemSupportsDirect;
-    const primary = items.filter((item) => supports(item));
-    const folded = items.filter((item) => !supports(item));
+    const { primary, folded } = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
+      excludedIds: gateway.payload?.gateway?.bindings?.codex?.poolExclude,
+      activeProfileId: state.data?.gatewayMode === true ? null : state.settings?.activeRelayId,
+      activeAccountRef: active.officialDirect ? active.accountRef : null,
+    });
     const primaryHtml = primary.length
       ? `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${primary.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, false, active)).join("")}</div>`
       : `<div class="codex-plus-provider-help">${mode === "direct"
@@ -18231,11 +18301,14 @@ ${entry.proxy ?? ""}${access}`)}`;
     return JSON.stringify([
       (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
         entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
+        entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
         api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
           quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds)))]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
+      payload?.health,
+      payload?.activity?.agents,
     ]);
   }
 

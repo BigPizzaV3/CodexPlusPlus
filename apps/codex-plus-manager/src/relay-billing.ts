@@ -2,6 +2,8 @@
 // 识别本身在后端 `probe_relay_billing`：先试 sub2api（/v1/sub2api/billing、/v1/usage），
 // 不是再试 new-api（/api/usage/token/、/api/log/token、/api/status）。
 
+import { t, tf } from "./i18n.ts";
+
 export type RelayBillingPlatform = "sub2api" | "newapi";
 
 export type RelayRateInfo = {
@@ -49,6 +51,45 @@ export type RelayBillingProbe = {
   /** new-api 才有；旧后端没有这个字段。 */
   newapiAccess?: NewApiAccessStatus | null;
 };
+
+export function relayBillingParts(probe: RelayBillingProbe): { text: string; tone?: "warning" | "danger" }[] {
+  const { rate, usage } = probe;
+  const parts: ReturnType<typeof relayBillingParts> = [];
+  if (rate) {
+    parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
+    const peak = relayAppliedPeak(rate);
+    if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
+  }
+  if (!usage) return parts;
+  if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
+  if (usage.remaining !== null) {
+    const amount = formatRelayAmount(usage.remaining, usage.unit);
+    const tone = usage.remaining <= 0 ? "danger" : undefined;
+    if (usage.kind === "keyQuota") {
+      parts.push({
+        text: usage.quotaLimit !== null
+          ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)])
+          : tf("Key 额度剩余 {0}", [amount]),
+        tone,
+      });
+    } else if (usage.kind === "subscription") {
+      parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
+    } else {
+      parts.push({ text: tf("余额 {0}", [amount]), tone });
+    }
+  } else if (usage.kind === "unlimited") {
+    parts.push({ text: t("Key 不限额度") });
+  } else if (usage.kind === "subscription" && usage.planName) {
+    parts.push({ text: usage.planName });
+  }
+  for (const window of usage.rateLimits) {
+    parts.push({
+      text: tf("{0} 剩 {1}", [window.window, formatRelayAmount(window.remaining, usage.unit)]),
+      tone: window.remaining <= 0 ? "danger" : undefined,
+    });
+  }
+  return parts;
+}
 
 export function relayPlatformLabel(platform: RelayBillingPlatform): string {
   return platform === "newapi" ? "new-api" : "sub2api";

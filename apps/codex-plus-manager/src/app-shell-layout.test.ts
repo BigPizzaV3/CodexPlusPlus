@@ -923,7 +923,7 @@ test("Claude 的「供应商」页和 Codex 的「连接与供应商」同一副
   // 统一供应商列表（和 Codex 页一致）：去掉旧协议分页，Claude Code 有「聚合 / 直连」模式切换 + 底部折叠仅支持聚合的条目。
   assert.doesNotMatch(list, /<CxFilters/);
   assert.match(claude, /<ConnectionModeSwitch[\s\S]*?label=\{t\("Claude Code 的连接方式"\)\}/);
-  assert.match(claude, /const primaryPool = mode === "direct" \? pool\.filter\(directCapable\) : pool;/);
+  assert.match(claude, /const primaryPool = mode === "direct"\s*\? enabledProvidersFirst\(pool\.filter\(directCapable\),[\s\S]*?: enabledProvidersFirst\(pool,/);
   assert.match(claude, /const foldedPool = mode === "direct" \? pool\.filter\(\(entry\) => !directCapable\(entry\)\) : \[\];/);
   assert.match(list, /\{0\} 家仅支持聚合模式/);
   // 「模型组」独立分组（对应 Codex 的模型组）：三点菜单设为当前 Agent 的默认模型。
@@ -933,7 +933,7 @@ test("Claude 的「供应商」页和 Codex 的「连接与供应商」同一副
   // 开关只改当前 Agent 自己的排除名单（Claude Code 和 Claude Desktop 互不影响），不再走 save_gateway_binding。
   assert.match(claude, /run\(`exclude:\$\{providerId\}`, "set_gateway_pool_member", \{ agents: \[agentId\], id: providerId, used \}/);
   assert.doesNotMatch(claude, /poolExcludeToggle/);
-  assert.match(claude, /const on = enabled && !exclude\.includes\(entry\.id\);/);
+  assert.match(claude, /const on = poolProviderOn\(entry, exclude\);/);
   assert.match(readSource("../src-tauri/src/lib.rs"), /gateway_commands::set_gateway_pool_member,/);
 });
 

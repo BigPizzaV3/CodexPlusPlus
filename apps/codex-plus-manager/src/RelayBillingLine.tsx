@@ -19,6 +19,7 @@ import {
   normalizeRelayBillingProbe,
   rememberRelayBillingNegative,
   relayAppliedPeak,
+  relayBillingParts,
   relayPlatformLabel,
   relayBalanceBadge,
   relayBillingCacheUsable,
@@ -113,46 +114,6 @@ export function useRelayBillingProbe(key: string, request: () => Promise<ProbeRe
     loading: Boolean(current?.loading),
     refresh: () => load(true),
   };
-}
-
-function relayBillingParts(probe: RelayBillingProbe): { text: string; tone?: string }[] {
-  const { rate, usage } = probe;
-  const peak = relayAppliedPeak(rate);
-  const parts: { text: string; tone?: string }[] = [];
-  if (rate) {
-    parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
-    if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
-  }
-  if (usage) {
-    if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
-    if (usage.remaining !== null) {
-      const amount = formatRelayAmount(usage.remaining, usage.unit);
-      const tone = usage.remaining <= 0 ? "danger" : undefined;
-      if (usage.kind === "keyQuota") {
-        parts.push({
-          text: usage.quotaLimit !== null
-            ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)])
-            : tf("Key 额度剩余 {0}", [amount]),
-          tone,
-        });
-      } else if (usage.kind === "subscription") {
-        parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
-      } else {
-        parts.push({ text: tf("余额 {0}", [amount]), tone });
-      }
-    } else if (usage.kind === "unlimited") {
-      parts.push({ text: t("Key 不限额度") });
-    } else if (usage.kind === "subscription" && usage.planName) {
-      parts.push({ text: usage.planName });
-    }
-    for (const rateLimit of usage.rateLimits) {
-      parts.push({
-        text: tf("{0} 剩 {1}", [rateLimit.window, formatRelayAmount(rateLimit.remaining, usage.unit)]),
-        tone: rateLimit.remaining <= 0 ? "danger" : undefined,
-      });
-    }
-  }
-  return parts;
 }
 
 function relayRateSource(probe: RelayBillingProbe): string {

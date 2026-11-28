@@ -614,23 +614,30 @@ describe("供应商页的网关页签（44 分片）", () => {
   it("shows quota windows and reset vouchers together without inventing a 5h window", () => {
     const now = Date.now();
     const result = gatewayResult([
-      poolEntry("full", { account: "chatgpt", resetCredits: { availableCount: 2, credits: [] }, quota: {
+      poolEntry("off", { enabled: false }),
+      poolEntry("excluded"),
+      poolEntry("full", { account: "chatgpt", plan: "ChatGPT Team", resetCredits: { availableCount: 2, credits: [] }, quota: {
         updatedAtMs: now - 1,
         windows: [
           { windowMinutes: 300, usedPercent: 100, resetsAtMs: now + 60_000 },
           { windowMinutes: 10080, usedPercent: 75, resetsAtMs: now + 600_000 },
         ],
       } }),
-      poolEntry("weekly", { account: "chatgpt", quota: {
+      poolEntry("weekly", { account: "chatgpt", plan: "ChatGPT Pro", quota: {
         updatedAtMs: now - 1,
         windows: [{ windowMinutes: 10080, usedPercent: 20, resetsAtMs: now - 1 }],
       } }),
       poolEntry("api", { keys: [{ id: "primary", masked: "sk-…4321" }] }),
     ]);
+    (result.gateway.bindings.codex as { poolExclude: string[] }).poolExclude = ["excluded"];
     const page = loadPage({ postJson: () => result });
     page.applyList({ ...listResult(), gatewayMode: true });
     page.gwApply(result);
     const html = page.unifiedList("aggregate");
+    assert.deepEqual([...html.matchAll(/data-codex-provider-open="pool:([^"]+)"/g)].map((match) => match[1]), ["full", "weekly", "api", "off", "excluded"]);
+    assert.match(html, /官方订阅 · ChatGPT Team/);
+    assert.match(html, /官方订阅 · ChatGPT Pro/);
+    assert.match(html, /<progress aria-hidden="true" max="100" value="100">/);
     assert.match(html, /codex-plus-provider-readings"><span class="codex-plus-provider-quota" data-tone="low"[^>]*>5h.*codex-plus-provider-quota-tail"><span class="codex-plus-provider-quota" data-tone="mid"[^>]*>7d.*codex-plus-provider-reset-chip[^>]*>重置券 2<\/span><\/span><\/div>/);
     assert.equal(html.match(/>5h/g)?.length, 1);
     assert.match(html, /data-tone="unknown"[^>]*>7d.*待刷新/);

@@ -6,6 +6,7 @@ import {
   rememberRelayBillingNegative,
   relayAppliedPeak,
   relayBalanceBadge,
+  relayBillingParts,
   relayPlatformLabel,
   relayBillingGatewayCacheKey,
   relayBillingNegativeCached,
@@ -23,6 +24,18 @@ import {
   type RelayBillingProfile,
   type RelayUsageInfo,
 } from "./relay-billing.ts";
+
+test("API row keeps full Key quota, peak multiplier, per-window balances and invalid status", () => {
+  const probe = normalizeRelayBillingProbe({
+    platform: "sub2api",
+    rate: { endpoint: "", multiplier: 1.25, appliedPeakMultiplier: 1.5, group: null },
+    usage: { endpoint: "", kind: "keyQuota", isValid: false, planName: null, remaining: 12, quotaLimit: 20,
+      quotaUsed: 8, unit: "USD", rateLimits: [{ window: "5h", limit: 4, used: 4, remaining: 0 }] },
+  });
+  const parts = relayBillingParts(probe);
+  assert.deepEqual(parts.map(({ text }) => text), ["倍率 1.25x", "含高峰 ×1.5", "Key 已失效", "Key 额度剩余 $12.00 / $20.00", "5h 剩 $0.00"]);
+  assert.equal(parts[4].tone, "danger");
+});
 
 const profile = (patch: Partial<RelayBillingProfile> = {}): RelayBillingProfile => ({
   id: "relay-1", baseUrl: "https://relay.example.com/v1", upstreamBaseUrl: "", apiKey: "sk-a",
