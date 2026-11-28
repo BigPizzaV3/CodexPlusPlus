@@ -10,7 +10,7 @@
 //!   关闭时切回开启前的供应商并删掉托管供应商。直连模式里切到别的供应商等于断开网关。
 //! - 共享供应商与路由组只存在 `gateway.json`；从直连模式导入是复制，之后互不影响。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -4390,6 +4390,11 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
                 group.image_input_model.clear();
             }
         }
+        gateway.auto_groups.retain(|_, settings| {
+            let before = settings.member_order.len();
+            settings.member_order.retain(|known| known != id);
+            settings.member_order.len() == before || *settings != AutoGroupSettings::default()
+        });
         // Agent 绑定里指向它的模型也清掉（#2897）：默认模型、附加模型、分档模型、审批 / 标题模型
         // 留着 `<id>/…` 会让请求带着这个前缀落到别家上游。清空的单值字段回落到池里的默认。
         let outlives = |model: &str| {
@@ -4528,6 +4533,54 @@ pub fn save_group(
     store.update(|gateway| save_group_in(gateway, input))
 }
 
+fn validate_order_mode(mode: GroupMode) -> anyhow::Result<()> {
+    if !matches!(mode, GroupMode::InOrder | GroupMode::Rotate) {
+        bail!("仅依次和轮换模式支持调整成员顺序");
+    }
+    Ok(())
+}
+
+fn ordered_group_members<'a, T>(
+    current: impl IntoIterator<Item = (&'a str, T)>,
+    models: &[String],
+) -> anyhow::Result<Vec<T>> {
+    let mut current: BTreeMap<_, _> = current.into_iter().collect();
+    if current.len() < 2 || current.len() != models.len() {
+        bail!("模型组成员已变化，请按最新列表重新排序");
+    }
+    models
+        .iter()
+        .map(|model| {
+            current
+                .remove(model.as_str())
+                .ok_or_else(|| anyhow::anyhow!("模型组成员已变化，请按最新列表重新排序"))
+        })
+        .collect()
+}
+
+/// 只重排模型组的成员，保留每个成员的权重和组的其它设置。
+pub fn reorder_group_members(
+    store: &GatewayStore,
+    id: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        let group = gateway
+            .groups
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        validate_order_mode(group.mode)?;
+        let members = ordered_group_members(
+            group.members.iter().map(|member| (member.model.as_str(), member)),
+            models,
+        )?;
+        group.members = members.into_iter().cloned().collect();
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
 /// 只更新模型组开关，避免使用旧界面快照覆盖其它设置。
 pub fn set_group_enabled(
     store: &GatewayStore,
@@ -4614,7 +4667,7 @@ pub fn save_auto_group(
     settings: AutoGroupSettings,
 ) -> anyhow::Result<GatewaySettings> {
     let hidden = settings.hidden;
-    save_auto_group_with_hidden(store, model, settings, Some(hidden))
+    save_auto_group_with_hidden(store, model, settings, Some(hidden), false)
 }
 
 /// `hidden` 省略时保留当前状态，避免其它窗口的设置修改覆盖开关。
@@ -4623,6 +4676,7 @@ pub fn save_auto_group_with_hidden(
     model: &str,
     settings: AutoGroupSettings,
     hidden: Option<bool>,
+    preserve_member_order: bool,
 ) -> anyhow::Result<GatewaySettings> {
     let key = model.trim().to_ascii_lowercase();
     if key.is_empty() {
@@ -4630,15 +4684,81 @@ pub fn save_auto_group_with_hidden(
     }
     let (gateway, _) = store.update(|gateway| {
         let mut settings = settings;
-        settings.hidden = hidden.unwrap_or_else(|| {
-            gateway.auto_groups.get(&key).is_some_and(|current| current.hidden)
-        });
+        let current = gateway.auto_groups.get(&key);
+        settings.hidden = hidden.unwrap_or_else(|| current.is_some_and(|current| current.hidden));
+        if preserve_member_order {
+            settings.member_order = current.map(|current| current.member_order.clone()).unwrap_or_default();
+        }
         settings.pick = settings.pick.trim().to_string();
         if settings == AutoGroupSettings::default() {
             gateway.auto_groups.remove(&key);
         } else {
             gateway.auto_groups.insert(key.clone(), settings);
         }
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
+/// 只重排自动组的可见成员，不移动停用供应商原先占用的槽位。
+pub fn reorder_auto_group_members(
+    store: &GatewayStore,
+    model: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
+    let model = model.trim();
+    let key = model.to_ascii_lowercase();
+    let (gateway, ()) = store.update(|gateway| {
+        let mut settings = route::auto_group_settings(gateway, model);
+        validate_order_mode(settings.mode)?;
+        let matching: Vec<_> = gateway
+            .providers
+            .iter()
+            .filter_map(|provider| {
+                route::relay_models(&provider.relay)
+                    .into_iter()
+                    .find(|known| known.eq_ignore_ascii_case(model))
+                    .map(|known| (provider, known))
+            })
+            .collect();
+        // 自动组卡片使用第一个已启用供应商公布的模型拼写。
+        let name = matching
+            .iter()
+            .find(|(provider, _)| provider.enabled)
+            .map(|(_, known)| known.as_str())
+            .ok_or_else(|| anyhow::anyhow!("自动组不存在：{model}"))?;
+        let visible: Vec<_> = matching
+            .iter()
+            .filter(|(provider, _)| provider.enabled)
+            .map(|(provider, _)| {
+                let id = provider.relay.id.as_str();
+                (format!("{id}/{name}"), id)
+            })
+            .collect();
+        let ordered = ordered_group_members(
+            visible.iter().map(|(model, id)| (model.as_str(), *id)),
+            models,
+        )?;
+        let active: BTreeSet<_> = ordered.iter().copied().collect();
+        let mut ordered = ordered.into_iter();
+        let mut seen = BTreeSet::new();
+        settings.member_order = settings
+            .member_order
+            .iter()
+            .map(String::as_str)
+            .filter(|id| gateway.provider(id).is_some())
+            .chain(matching.iter().map(|(provider, _)| provider.relay.id.as_str()))
+            .filter(|id| seen.insert(*id))
+            .map(|id| {
+                if active.contains(id) {
+                    ordered.next().expect("validated active member permutation")
+                } else {
+                    id
+                }
+                .to_string()
+            })
+            .collect();
+        gateway.auto_groups.insert(key, settings);
         Ok(())
     })?;
     Ok(gateway)
@@ -4834,6 +4954,7 @@ mod tests {
         let auto = AutoGroupSettings {
             mode: GroupMode::Manual,
             sticky: GroupSticky::Session,
+            member_order: vec!["provider".into(), "other".into()],
             hide_members: true,
             pick: "provider/new-model".into(),
             extra: serde_json::from_value(json!({ "futureField": 4 })).unwrap(),

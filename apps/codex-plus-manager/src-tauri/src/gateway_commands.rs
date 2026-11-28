@@ -1558,6 +1558,7 @@ pub struct AutoGroupInput {
 pub fn save_gateway_auto_group(
     model: String,
     settings: AutoGroupInput,
+    preserve_member_order: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "自动组已保存。",
@@ -1567,6 +1568,23 @@ pub fn save_gateway_auto_group(
             &model,
             settings.settings,
             settings.hidden,
+            preserve_member_order.unwrap_or(false),
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_auto_group_members(
+    model: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_auto_group_members(
+            &GatewayStore::default(),
+            &model,
+            &models,
         )),
     )
 }
@@ -2600,6 +2618,22 @@ pub fn save_gateway_group(group: GroupInput) -> CommandResult<Option<GatewayPayl
         "模型组已保存。",
         "模型组更新未完全完成",
         refresh_group_agents(apply::save_group(&GatewayStore::default(), &group)),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_group_members(
+    id: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_group_members(
+            &GatewayStore::default(),
+            &id,
+            &models,
+        )),
     )
 }
 
