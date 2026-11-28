@@ -3692,6 +3692,27 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 }
 
 /* ChatGPT 账号的额度重置卡（折叠标记 + 展开后的逐张明细）。 */
+.shell .gw-provider-reading-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.shell .gw-provider-reading-line .gw-quota-windows[data-compact],
+.shell .gw-provider-reading-line .gw-reset-chip {
+  margin-top: 0;
+}
+
+.shell .gw-provider-quota-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .shell .gw-reset-chip {
   display: inline-flex;
   align-items: center;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect } from "./codex-unified-providers.ts";
+import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, codexProviderKeyPreview, codexProviderQuotaRows } from "./codex-unified-providers.ts";
 
 /**
  * Codex 统一供应商列表的规则：管理器「连接与供应商」页和 Codex 里的供应商页用同一份
@@ -50,4 +50,37 @@ test("Codex 里的供应商页用的是同一份规则（打包进 42 分片）"
   assert.match(page, /codexPlusProviderEditingApi\.unified\.buildCodexUnifiedProviders\(/);
   assert.match(page, /codexPlusProviderEditingApi\.unified\.codexItemSupportsAggregate/);
   assert.match(page, /codexPlusProviderEditingApi\.unified\.codexItemSupportsDirect/);
+});
+
+test("a provider with multiple accounts keeps each account's actual quota windows", () => {
+  const primary = { windows: [{ windowMinutes: 300, usedPercent: 100 }, { windowMinutes: 10080, usedPercent: 40 }] };
+  const weekly = { windows: [{ windowMinutes: 10080, usedPercent: 75 }] };
+  const provider = entry("login", {
+    account: "chatgpt", quota: primary,
+    credentials: [
+      { id: "weekly", kind: "account", label: "second", quota: weekly },
+      { id: "official", kind: "account", label: "first", quota: null },
+      { id: "unknown", kind: "account", label: "third", quota: null },
+    ],
+  });
+  const rows = codexProviderQuotaRows(provider);
+  assert.deepEqual(rows.map((row) => row.quota), [weekly, primary, null]);
+  assert.deepEqual(rows.map((row) => row.primary), [false, true, false]);
+  assert.deepEqual(codexProviderQuotaRows(entry("plain-api")), []);
+});
+
+test("API summaries mask the selected direct key and accept server-provided masked pool keys", () => {
+  const [direct, pool, account] = buildCodexUnifiedProviders(
+    [profile("a", { activeApiKeyId: "second", apiKeys: [
+      { id: "first", apiKey: "never-select-this-key" },
+      { id: "second", apiKey: "abc-secret-wxyz" },
+    ] })],
+    [entry("api", { keys: [{ id: "primary", masked: "sk-…4321" }] }),
+      entry("official", { account: "chatgpt", keys: [{ id: "primary", masked: "not-an-api-row" }] })],
+  );
+  assert.equal(codexProviderKeyPreview(direct), "abc…wxyz");
+  assert.equal(codexProviderKeyPreview(pool), "sk-…4321");
+  assert.equal(codexProviderKeyPreview(account), "");
+  direct.profile!.apiKeys![1] = { ...direct.profile!.apiKeys![1], apiKey: "", preview: "abc…wxyz" } as any;
+  assert.equal(codexProviderKeyPreview(direct), "abc…wxyz");
 });

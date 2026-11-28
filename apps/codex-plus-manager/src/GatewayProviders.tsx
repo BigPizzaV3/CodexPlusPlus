@@ -886,6 +886,7 @@ function PoolRow({
   const price = priceSummary(entry);
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
   const hasQuota = quotaSupported(entry);
+  const voucher = entry.account === "chatgpt" && usableResetCardCount(entry) !== null ? <ResetCardsChip entry={entry} /> : null;
   const testBlocked = subscriptionBlockReason(entry);
   const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy: string) => {
     const title = extrasOpen === "proxy" ? t("保存代理") : t("保存价格");
@@ -923,10 +924,11 @@ function PoolRow({
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
           <small>{sub}</small>
-          {hasQuota ? entry.quota
-            ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} />
-            : <small>{t("额度待刷新")}</small> : null}
-          {entry.account === "chatgpt" ? <ResetCardsChip entry={entry} /> : null}
+          {hasQuota ? <span className="gw-provider-reading-line">
+            {entry.quota
+              ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} trailing={voucher} />
+              : <span className="gw-provider-quota-tail"><small>{t("额度待刷新")}</small>{voucher}</span>}
+          </span> : null}
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (

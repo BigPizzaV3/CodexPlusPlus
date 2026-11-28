@@ -249,10 +249,13 @@ export function QuotaBadge({ quota }: { quota: ProviderQuota }) {
 }
 
 /** 官方实际返回的窗口；卡片与详情共用，未知读数不显示为恢复。 */
-export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number }) {
+export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trailing }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number; trailing?: ReactNode }) {
   const now = Date.now();
   const fresh = quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAgeSeconds * 1000;
-  if (!quota.windows.length) return <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
+  if (!quota.windows.length) {
+    const message = <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
+    return trailing ? <span className="gw-provider-quota-tail">{message}{trailing}</span> : message;
+  }
   return (
     <span className="gw-quota-windows" data-compact={compact || undefined}>
       {quota.windows.map((window, index) => {
@@ -261,7 +264,7 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { 
         const known = quotaWindowFresh(quota, window, now, maxAgeSeconds);
         const used = Math.round(window.usedPercent);
         const name = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : label.args.length ? tf(label.text, label.args) : t(label.text);
-        return (
+        const reading = (
           <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={reset ? tf("{0} 后重置", [reset]) : undefined}>
             <b>{name}</b>
             <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties} />
@@ -269,6 +272,9 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { 
             {!compact && reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
           </span>
         );
+        return trailing && index === quota.windows.length - 1
+          ? <span className="gw-provider-quota-tail" key={index}>{reading}{trailing}</span>
+          : reading;
       })}
     </span>
   );

@@ -1001,6 +1001,7 @@
     panel.innerHTML = `<div class="codex-plus-provider-shell"><section class="codex-plus-provider-detail" data-view="${view}">${body}</section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
     const detail = panel.querySelector(".codex-plus-provider-detail");
     if (detail) detail.scrollTop = scroll;
+    if (view === "list" && !document.hidden) void codexPlusProviderLoadRowReadings();
   }
 
   /** 列表看的模式：没点过顶上的切换就跟着 Codex 实际的连接方式。 */
@@ -1050,6 +1051,120 @@
     }
     if (profile.relayMode === "official") return profile.officialMixApiKey ? "混入 API Key" : "不写 API 文件";
     return profile.baseUrl || "未填写 URL";
+  }
+
+  const codexPlusProviderRowBilling = new Map();
+  const codexPlusProviderResetChecked = new Set();
+  let codexPlusProviderRowReading = false;
+  let codexPlusProviderReadingsChanged = false;
+
+  function codexPlusProviderRowProbe(item) {
+    const api = codexPlusProviderEditingApi;
+    const { poolEntry: entry, profile } = item;
+    const preview = api.unified.codexProviderKeyPreview(item);
+    if (!preview || entry?.enabled === false) return null;
+    if (entry?.baseUrl) {
+      const key = api.billing.relayBillingGatewayCacheKey(entry);
+      return key ? { key: `${key}|${preview}`, id: entry.id, direct: false } : null;
+    }
+    if (!profile) return null;
+    const masked = { ...profile, apiKeys: [], apiKey: preview };
+    return api.billing.relayBillingProbeEligible(masked)
+      ? { key: api.billing.relayBillingCacheKey(masked), id: profile.id, direct: true }
+      : null;
+  }
+
+  async function codexPlusProviderLoadRowReadings() {
+    const state = codexPlusProviderPageState;
+    if (codexPlusProviderRowReading || state.busy || codexPlusGatewayPageState.busy) return;
+    const api = codexPlusProviderEditingApi;
+    const mode = codexPlusProviderViewMode();
+    const supports = mode === "aggregate" ? api.unified.codexItemSupportsAggregate : api.unified.codexItemSupportsDirect;
+    const items = codexPlusProviderUnifiedItems().items.filter((item) => state.foldedOpen || supports(item));
+    codexPlusProviderRowReading = true;
+    try {
+      if (items.some(({ poolEntry }) => poolEntry?.balanceApi && poolEntry.enabled !== false)) {
+        const previous = api.cachedProviderBalances().balances;
+        const balances = await api.loadProviderBalances(() => codexPlusGatewayCall("load_gateway_balances"));
+        if (balances !== previous) codexPlusProviderReadingsChanged = true;
+      }
+      let storage = null;
+      try { storage = window.localStorage; } catch { /* Optional negative cache. */ }
+      for (const item of items) {
+        if (state.view === "detail" || document.hidden || !document.querySelector("[data-codex-provider-panel]")) break;
+        const entry = item.poolEntry;
+        const args = codexPlusProviderRowProbe(item);
+        if (args && !api.billing.relayBillingCacheUsable(codexPlusProviderRowBilling.get(args.key), Date.now())
+            && !api.billing.relayBillingNegativeCached(storage, args.key)) {
+          const result = await codexPlusGatewayCall("probe_provider_row_billing", { id: args.id, direct: args.direct });
+          const probe = api.billing.normalizeRelayBillingProbe(result?.status === "ok" ? result : { outcome: "unavailable" });
+          const merged = api.billing.mergeRelayBillingResult(codexPlusProviderRowBilling.get(args.key), probe, Date.now());
+          if (merged.entry) codexPlusProviderRowBilling.set(args.key, merged.entry);
+          else codexPlusProviderRowBilling.delete(args.key);
+          if (merged.negative !== "keep") api.billing.rememberRelayBillingNegative(storage, args.key, merged.negative === "remember");
+          codexPlusProviderReadingsChanged = true;
+        }
+        if (entry?.account === "chatgpt" && entry.enabled !== false && !entry.resetCredits && !codexPlusProviderResetChecked.has(entry.id)) {
+          codexPlusProviderResetChecked.add(entry.id);
+          await codexPlusGatewayCall("refresh_gateway_reset_credits", { id: entry.id });
+        }
+      }
+      if (codexPlusProviderReadingsChanged && state.view !== "detail" && !state.busy && !codexPlusGatewayPageState.busy
+          && !document.querySelector(".codex-plus-provider-menu-popover")) {
+        codexPlusProviderReadingsChanged = false;
+        renderCodexPlusProviderPage();
+      }
+    } finally {
+      codexPlusProviderRowReading = false;
+    }
+  }
+
+  function codexPlusProviderQuotaSummary(entry) {
+    if (!entry) return "";
+    const api = codexPlusProviderEditingApi;
+    const now = Date.now();
+    return api.unified.codexProviderQuotaRows(entry).map(({ label, quota, primary }) => {
+      const maxAge = entry.subscriptionPolicy?.maxAgeSeconds ?? 600;
+      const fresh = quota && quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAge * 1000;
+      const count = primary && entry.account === "chatgpt" ? api.usableResetCardCount(entry, now) : null;
+      const expiry = count ? api.soonestResetCardExpiry(entry, now) : null;
+      const voucher = count === null ? "" : `<span class="codex-plus-provider-reset-chip" title="${expiry ? escapeHtml(`最近到期 ${new Date(expiry).toLocaleString()}`) : ""}">重置券 ${count}</span>`;
+      const withVoucher = (text) => voucher ? `<span class="codex-plus-provider-quota-tail">${text}${voucher}</span>` : text;
+      const windows = (quota?.windows ?? []).map((window, index, source) => {
+        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d"
+          : window.windowMinutes ? `${Math.round(window.windowMinutes / 60)} 小时` : "本月";
+        const known = codexPlusGatewayModel.quotaWindowFresh(quota, window, now, maxAge);
+        const used = known ? Math.round(window.usedPercent) : 0;
+        const reset = window.resetsAtMs > now ? `${new Date(window.resetsAtMs).toLocaleString()} 重置` : "";
+        const tone = !known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok";
+        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<i aria-hidden="true" style="--used:${used}%"></i>${known ? `已用 ${used}%` : "待刷新"}</span>`;
+        return index === source.length - 1 ? withVoucher(reading) : reading;
+      }).join("");
+      const empty = fresh && quota.officialAllowed === false ? "订阅额度受限"
+        : fresh && quota.windowsComplete && quota.officialAllowed === true ? "官方未返回时间窗口" : "额度待刷新";
+      return `<div class="codex-plus-provider-readings">${label ? `<span>${escapeHtml(codexPlusGatewayModel.maskAccountName(label))}</span>` : ""}${windows || withVoucher(`<span>${empty}</span>`)}</div>`;
+    }).join("");
+  }
+
+  function codexPlusProviderApiSummary(item) {
+    const api = codexPlusProviderEditingApi;
+    const key = api.unified.codexProviderKeyPreview(item);
+    if (!key) return "";
+    const args = codexPlusProviderRowProbe(item);
+    const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
+    const probe = reading?.probe;
+    const balance = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false
+      ? api.providerBalanceFor(api.cachedProviderBalances().balances, item.poolEntry.id) : null;
+    const badge = probe?.usage ? api.billing.relayBalanceBadge(probe.usage) : null;
+    const peak = api.billing.relayAppliedPeak(probe?.rate ?? null);
+    const fields = [
+      probe?.rate ? `倍率 ${api.billing.formatRelayMultiplier(probe.rate.multiplier)}` : "",
+      peak === null ? "" : `含高峰 ×${Number(peak.toFixed(4))}`,
+      badge ? `${probe.usage.kind === "wallet" ? "余额" : "剩"} ${badge.amount}` : probe?.usage?.kind === "unlimited" ? "Key 不限额度" : "",
+      Number.isFinite(balance?.amount) ? `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}` : "",
+      reading?.failure && probe ? "暂时获取失败" : "",
+    ];
+    return `<div class="codex-plus-provider-readings"><code>${escapeHtml(key)}</code>${fields.filter(Boolean).map((field) => `<span>${escapeHtml(field)}</span>`).join("")}</div>`;
   }
 
   /**
@@ -1103,6 +1218,7 @@
         <div class="codex-plus-provider-item-main">
           <div class="codex-plus-provider-item-name">${escapeHtml(name)}</div>
           <div class="codex-plus-provider-item-meta">${badges}</div>
+          ${codexPlusProviderQuotaSummary(entry)}${codexPlusProviderApiSummary(item)}
         </div>${control}${menu.length ? codexPlusProviderRowMenu(item.key, menu, busy) : ""}
       </div>`;
   }
@@ -1611,6 +1727,7 @@
     if (!document.querySelector("[data-codex-provider-panel]")) return;
     codexPlusGatewayPoll();
     codexPlusLoginIdentityPoll();
+    if (state.view !== "detail" && !document.hidden) void codexPlusProviderLoadRowReadings();
     if (state.dirty || state.busy || document.hidden) return;
     void postJson("/providers/list", {}).then((result) => {
       if (result?.status !== "ok" || result.revision === state.data?.revision) return;

@@ -3921,6 +3921,39 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
             "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway())),
+            "probe_provider_row_billing" => {
+                let id: String = arg(&args, "id")?;
+                let direct: bool = arg(&args, "direct")?;
+                let mut value = if direct {
+                    let profile = SettingsStore::default().load().ok()
+                        .and_then(|settings| settings.relay_profiles.into_iter().find(|profile| profile.id == id))
+                        .ok_or_else(|| "供应商不存在".to_string())?;
+                    to_value(tauri::async_runtime::block_on(crate::commands::probe_relay_billing(profile)))
+                } else {
+                    to_value(tauri::async_runtime::block_on(probe_gateway_provider_billing(id)))
+                };
+                if let Some(fields) = value.as_object_mut() {
+                    fields.retain(|key, _| matches!(key.as_str(), "status" | "platform" | "rate" | "usage" | "outcome"));
+                }
+                value
+            }
+            "load_gateway_balances" => {
+                let mut value = to_value(tauri::async_runtime::block_on(load_gateway_balances()));
+                if let Some(balances) = value.get_mut("balances").and_then(serde_json::Value::as_array_mut) {
+                    for balance in balances {
+                        if let Some(fields) = balance.as_object_mut() {
+                            fields.retain(|key, _| matches!(key.as_str(), "providerId" | "amount" | "currency"));
+                        }
+                    }
+                }
+                value
+            }
+            "refresh_gateway_reset_credits" => {
+                let value = to_value(tauri::async_runtime::block_on(
+                    refresh_gateway_reset_credits(arg(&args, "id")?),
+                ));
+                serde_json::json!({ "status": value["status"] })
+            }
             "create_gateway_provider" => to_value(create_gateway_provider(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
