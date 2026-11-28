@@ -1,7 +1,7 @@
 // Codex 统一供应商列表的纯函数：直连供应商和共享供应商合成一份，直连 / 聚合两种模式共用。
 // 管理器「连接与供应商」页和 Codex 里的供应商页（经 42 分片打包，scripts/assemble-provider-editing.mjs）用同一份规则。
 import type { RelayProfile } from "./app-types";
-import type { GatewayPoolEntry } from "./gateway-model";
+import { quotaSupported, type GatewayPoolEntry } from "./gateway-model.ts";
 
 export type CodexUnifiedProvider = {
   key: string;
@@ -69,4 +69,33 @@ export function codexItemSupportsAggregate(item: CodexUnifiedProvider): boolean 
 /** 这一项能否在直连模式里选用（Codex 直连供应商，或可直接写入 ~/.codex/auth.json 的 ChatGPT 订阅账号）。 */
 export function codexItemSupportsDirect(item: CodexUnifiedProvider): boolean {
   return item.profile !== null || item.poolEntry?.account === "chatgpt";
+}
+
+/** Do not combine windows from different accounts or infer missing windows from the plan. */
+export function codexProviderQuotaRows(entry: GatewayPoolEntry) {
+  if (!quotaSupported(entry)) return [];
+  const accounts = entry.credentials?.filter((item) => item.kind === "account") ?? [];
+  if (accounts.length < 2) return [{ id: entry.id, label: "", quota: entry.quota ?? accounts[0]?.quota, primary: true }];
+  const primary = accounts.find((account) => account.id === "official" || account.id === "primary") ?? accounts[0];
+  return accounts.map((account) => ({
+    id: account.id,
+    label: account.label,
+    quota: account.quota ?? (account === primary ? entry.quota : null),
+    primary: account === primary,
+  }));
+}
+
+export function codexProviderKeyPreview(item: CodexUnifiedProvider): string {
+  const { poolEntry, profile } = item;
+  if (poolEntry?.account) return "";
+  const keys = profile?.apiKeys ?? [];
+  const selected = (keys.find((key) => key.id === profile?.activeApiKeyId) ?? keys[0]) as
+    (typeof keys[number] & { preview?: string }) | undefined;
+  if (selected?.preview) return selected.preview;
+  const raw = (selected?.apiKey || profile?.apiKey || "").trim();
+  if (raw) {
+    const chars = Array.from(raw);
+    return chars.length <= 8 ? "••••" : `${chars.slice(0, 3).join("")}…${chars.slice(-4).join("")}`;
+  }
+  return poolEntry?.keys?.[0]?.masked ?? "";
 }

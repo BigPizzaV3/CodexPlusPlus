@@ -82,9 +82,13 @@
   }
 
   function codexPlusGatewaySignature(payload) {
+    const now = Date.now();
+    const api = codexPlusProviderEditingApi;
     return JSON.stringify([
       (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
-        entry.models, entry.keys, entry.modelWindows, entry.contextWindow]),
+        entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
+        api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
+          quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds)))]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -736,10 +740,10 @@
   /** 别处改了池子：没有未保存修改、也没有弹窗时静默刷新。 */
   function codexPlusGatewayPoll() {
     const state = codexPlusGatewayPageState;
-    if (state.dirty || state.busy || state.disconnect || document.hidden) return;
+    if (state.dirty || state.busy || state.disconnect || document.hidden || document.querySelector(".codex-plus-provider-menu-popover")) return;
     void codexPlusGatewayCall("load_gateway").then((result) => {
       if (result?.status !== "ok" || !result.gateway) return;
-      if (state.dirty || state.busy || state.disconnect) return;
+      if (state.dirty || state.busy || state.disconnect || document.querySelector(".codex-plus-provider-menu-popover")) return;
       if (codexPlusGatewaySignature(result) === state.signature) return;
       codexPlusGatewayApplyResult(result);
       renderCodexPlusProviderPage();

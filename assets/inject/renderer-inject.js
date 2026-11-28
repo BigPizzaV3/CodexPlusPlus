@@ -1251,6 +1251,15 @@
       .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="off"] { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="active"] { color: var(--codex-plus-success, #10a37f); }
       .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="new"] { color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-provider-readings { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; color: var(--codex-plus-text-secondary); font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+      .codex-plus-provider-quota { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; --quota-color: currentColor; }
+      .codex-plus-provider-quota[data-tone="ok"] { --quota-color: var(--codex-plus-success, #10a37f); }
+      .codex-plus-provider-quota[data-tone="mid"] { --quota-color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-provider-quota[data-tone="low"] { --quota-color: var(--codex-plus-danger, #dc2626); color: var(--quota-color); }
+      .codex-plus-provider-quota i { width: 30px; height: 4px; border-radius: 2px; background: var(--codex-plus-bg-hover); }
+      .codex-plus-provider-quota i::before { content: ""; display: block; width: var(--used); height: 100%; border-radius: inherit; background: var(--quota-color); }
+      .codex-plus-provider-reset-chip { padding: 0 6px; border-radius: 8px; background: var(--codex-plus-bg-hover); white-space: nowrap; }
+      .codex-plus-provider-quota-tail { display: inline-flex; align-items: center; gap: 8px; }
       .codex-plus-provider-item-actions { display: none; gap: 2px; }
       .codex-plus-provider-item:hover .codex-plus-provider-item-actions { display: flex; }
       .codex-plus-provider-item-actions button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--codex-plus-text-secondary); cursor: pointer; }
@@ -12801,9 +12810,11 @@ var codexPlusProviderEditing = (() => {
     aggregateStrategyOptions: () => aggregateStrategyOptions,
     applyRelayProfilePatchToFiles: () => applyRelayProfilePatchToFiles,
     authJsonHasOpenAiApiKey: () => authJsonHasOpenAiApiKey,
+    billing: () => relay_billing_exports,
     buildOfficialRelayAuthJson: () => buildOfficialRelayAuthJson,
     buildRelayAuthJson: () => buildRelayAuthJson,
     buildRelayConfigToml: () => buildRelayConfigToml,
+    cachedProviderBalances: () => cachedProviderBalances,
     clampAggregateRoutePriority: () => clampAggregateRoutePriority,
     clampAggregateWeight: () => clampAggregateWeight,
     codexApiKeyFromAuth: () => codexApiKeyFromAuth,
@@ -12828,6 +12839,7 @@ var codexPlusProviderEditing = (() => {
     isAggregateRelayProfile: () => isAggregateRelayProfile,
     isOfficialLoginMemberProfile: () => isOfficialLoginMemberProfile,
     joinTomlSections: () => joinTomlSections,
+    loadProviderBalances: () => loadProviderBalances,
     normalizeAggregateConfig: () => normalizeAggregateConfig,
     normalizeAggregateProfilesFromRelayProfiles: () => normalizeAggregateProfilesFromRelayProfiles,
     normalizeAggregateRelayProfile: () => normalizeAggregateRelayProfile,
@@ -12841,6 +12853,7 @@ var codexPlusProviderEditing = (() => {
     normalizeRelaySessionProvider: () => normalizeRelaySessionProvider,
     parseModelSuffix: () => parseModelSuffix,
     providerAvatarText: () => providerAvatarText,
+    providerBalanceFor: () => providerBalanceFor,
     relayModelRouteIssueMessage: () => relayModelRouteIssueMessage,
     relayModelRoutesSettingsValidation: () => relayModelRoutesSettingsValidation,
     relayModelRoutesValidation: () => relayModelRoutesValidation,
@@ -12871,6 +12884,7 @@ var codexPlusProviderEditing = (() => {
     setTomlSectionBoolKey: () => setTomlSectionBoolKey,
     setTomlSectionRawKey: () => setTomlSectionRawKey,
     setTomlSectionStringKey: () => setTomlSectionStringKey,
+    soonestResetCardExpiry: () => soonestResetCardExpiry,
     splitTomlRootAndTables: () => splitTomlRootAndTables,
     syncLegacyRelayFields: () => syncLegacyRelayFields,
     tomlDottedKeyPath: () => tomlDottedKeyPath,
@@ -12884,6 +12898,7 @@ var codexPlusProviderEditing = (() => {
     tomlStructureMask: () => tomlStructureMask,
     unified: () => codex_unified_providers_exports,
     updateRelayProfile: () => updateRelayProfile,
+    usableResetCardCount: () => usableResetCardCount,
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
@@ -16071,7 +16086,9 @@ ${key} = ${value}`]);
   __export(codex_unified_providers_exports, {
     buildCodexUnifiedProviders: () => buildCodexUnifiedProviders,
     codexItemSupportsAggregate: () => codexItemSupportsAggregate,
-    codexItemSupportsDirect: () => codexItemSupportsDirect
+    codexItemSupportsDirect: () => codexItemSupportsDirect,
+    codexProviderKeyPreview: () => codexProviderKeyPreview,
+    codexProviderQuotaRows: () => codexProviderQuotaRows
   });
   function buildCodexUnifiedProviders(profiles, entries, options) {
     const byRelayId = /* @__PURE__ */ new Map();
@@ -16118,6 +16135,220 @@ ${key} = ${value}`]);
   }
   function codexItemSupportsDirect(item) {
     return item.profile !== null || item.poolEntry?.account === "chatgpt";
+  }
+  function codexProviderQuotaRows(entry) {
+    if (!quotaSupported(entry)) return [];
+    const accounts = entry.credentials?.filter((item) => item.kind === "account") ?? [];
+    if (accounts.length < 2) return [{ id: entry.id, label: "", quota: entry.quota ?? accounts[0]?.quota, primary: true }];
+    const primary = accounts.find((account) => account.id === "official" || account.id === "primary") ?? accounts[0];
+    return accounts.map((account) => ({
+      id: account.id,
+      label: account.label,
+      quota: account.quota ?? (account === primary ? entry.quota : null),
+      primary: account === primary
+    }));
+  }
+  function codexProviderKeyPreview(item) {
+    const { poolEntry, profile } = item;
+    if (poolEntry?.account) return "";
+    const keys = profile?.apiKeys ?? [];
+    const selected = keys.find((key) => key.id === profile?.activeApiKeyId) ?? keys[0];
+    if (selected?.preview) return selected.preview;
+    const raw = (selected?.apiKey || profile?.apiKey || "").trim();
+    if (raw) {
+      const chars = Array.from(raw);
+      return chars.length <= 8 ? "••••" : `${chars.slice(0, 3).join("")}…${chars.slice(-4).join("")}`;
+    }
+    return poolEntry?.keys?.[0]?.masked ?? "";
+  }
+
+  // apps/codex-plus-manager/src/relay-billing.ts
+  var relay_billing_exports = {};
+  __export(relay_billing_exports, {
+    RELAY_BILLING_FAILURE_TTL_MS: () => RELAY_BILLING_FAILURE_TTL_MS,
+    RELAY_BILLING_NEGATIVE_STORAGE_KEY: () => RELAY_BILLING_NEGATIVE_STORAGE_KEY,
+    RELAY_BILLING_NEGATIVE_TTL_MS: () => RELAY_BILLING_NEGATIVE_TTL_MS,
+    RELAY_BILLING_POSITIVE_TTL_MS: () => RELAY_BILLING_POSITIVE_TTL_MS,
+    formatRelayAmount: () => formatRelayAmount,
+    formatRelayMultiplier: () => formatRelayMultiplier,
+    mergeRelayBillingResult: () => mergeRelayBillingResult,
+    newApiAccessHint: () => newApiAccessHint,
+    normalizeRelayBillingProbe: () => normalizeRelayBillingProbe,
+    relayAppliedPeak: () => relayAppliedPeak,
+    relayBalanceBadge: () => relayBalanceBadge,
+    relayBillingCacheKey: () => relayBillingCacheKey,
+    relayBillingCacheUsable: () => relayBillingCacheUsable,
+    relayBillingGatewayCacheKey: () => relayBillingGatewayCacheKey,
+    relayBillingNegativeCached: () => relayBillingNegativeCached,
+    relayBillingProbeEligible: () => relayBillingProbeEligible,
+    relayPlatformLabel: () => relayPlatformLabel,
+    rememberRelayBillingNegative: () => rememberRelayBillingNegative
+  });
+  function relayPlatformLabel(platform) {
+    return platform === "newapi" ? "new-api" : "sub2api";
+  }
+  var RELAY_BILLING_POSITIVE_TTL_MS = 5 * 6e4;
+  var RELAY_BILLING_NEGATIVE_TTL_MS = 24 * 60 * 6e4;
+  var RELAY_BILLING_FAILURE_TTL_MS = 5 * 6e4;
+  var RELAY_BILLING_NEGATIVE_STORAGE_KEY = "codex-plus-relay-billing-negative-probes";
+  function normalizeRelayBillingProbe(result) {
+    const platform = result.platform === "sub2api" || result.platform === "newapi" ? result.platform : null;
+    return {
+      platform,
+      rate: result.rate ?? null,
+      usage: result.usage ?? null,
+      detail: result.detail ?? "",
+      outcome: platform ? "recognized" : result.outcome === "unavailable" ? "unavailable" : "notRelay",
+      newapiAccess: platform === "newapi" ? result.newapiAccess ?? null : null
+    };
+  }
+  function newApiAccessHint(probe) {
+    if (probe.platform !== "newapi" || probe.usage?.kind !== "unlimited") return null;
+    const access = probe.newapiAccess;
+    if (access?.configured && access.error) return { text: access.error, failed: true };
+    if (access?.configured) return null;
+    return { text: "", failed: false };
+  }
+  function mergeRelayBillingResult(previous, probe, now) {
+    if (probe.outcome === "recognized") return { entry: { probe, at: now, failure: null }, negative: "clear" };
+    if (probe.outcome === "notRelay") return { entry: null, negative: "remember" };
+    return {
+      entry: { probe: previous?.probe ?? null, at: previous?.at ?? 0, failure: { at: now, detail: probe.detail } },
+      negative: "keep"
+    };
+  }
+  function relayBillingCacheUsable(entry, now) {
+    if (!entry) return false;
+    if (entry.failure) return now - entry.failure.at < RELAY_BILLING_FAILURE_TTL_MS;
+    return entry.probe !== null && now - entry.at < RELAY_BILLING_POSITIVE_TTL_MS;
+  }
+  function activeApiKey(profile) {
+    const keys = profile.apiKeys ?? [];
+    const selected = keys.find((entry) => entry.id === profile.activeApiKeyId) ?? keys[0];
+    return (selected?.apiKey ?? profile.apiKey).trim();
+  }
+  function upstreamUrl(profile) {
+    return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
+  }
+  function relayBillingProbeEligible(profile) {
+    if (profile.relayMode === "aggregate" || profile.noAuth) return false;
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    return Boolean(upstreamUrl(profile) && activeApiKey(profile));
+  }
+  function fingerprint(text) {
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+  function relayBillingCacheKey(profile) {
+    return `${profile.id}|${fingerprint(`${upstreamUrl(profile)}
+${activeApiKey(profile)}`)}`;
+  }
+  function relayBillingGatewayCacheKey(entry) {
+    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
+    const url = entry.baseUrl.trim().replace(/\/+$/, "");
+    const access = entry.newapiAccess ? `
+${entry.newapiAccess.masked}
+${entry.newapiAccess.userId}` : "";
+    return `gateway:${entry.id}|${fingerprint(`${url}
+${entry.keyCount}
+${entry.proxy ?? ""}${access}`)}`;
+  }
+  function readNegatives(storage) {
+    try {
+      const parsed = JSON.parse(storage?.getItem(RELAY_BILLING_NEGATIVE_STORAGE_KEY) ?? "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function relayBillingNegativeCached(storage, key, now = Date.now()) {
+    const checkedAt = readNegatives(storage)[key];
+    return typeof checkedAt === "number" && now - checkedAt < RELAY_BILLING_NEGATIVE_TTL_MS;
+  }
+  function rememberRelayBillingNegative(storage, key, negative, now = Date.now()) {
+    const next = {};
+    for (const [entryKey, checkedAt] of Object.entries(readNegatives(storage))) {
+      if (entryKey !== key && typeof checkedAt === "number" && now - checkedAt < RELAY_BILLING_NEGATIVE_TTL_MS) {
+        next[entryKey] = checkedAt;
+      }
+    }
+    if (negative) next[key] = now;
+    try {
+      storage?.setItem(RELAY_BILLING_NEGATIVE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+    }
+  }
+  function formatRelayMultiplier(value) {
+    return `${Number(value.toFixed(4))}x`;
+  }
+  function formatRelayAmount(value, unit) {
+    const amount = value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const normalized = unit.trim().toUpperCase();
+    if (!normalized || normalized === "USD") return `$${amount}`;
+    if (normalized === "CNY" || normalized === "RMB") return `¥${amount}`;
+    return `${amount} ${unit.trim()}`;
+  }
+  function relayAppliedPeak(rate) {
+    const peak = rate?.appliedPeakMultiplier;
+    return typeof peak === "number" && Number.isFinite(peak) && peak !== 1 ? peak : null;
+  }
+  function relayBalanceBadge(usage) {
+    if (usage.remaining === null) return null;
+    const ratio = usage.kind === "keyQuota" && usage.quotaLimit && usage.quotaLimit > 0 ? Math.min(1, Math.max(0, usage.remaining / usage.quotaLimit)) : null;
+    const exhausted = usage.remaining <= 0 || !usage.isValid || usage.rateLimits.some((window) => window.remaining <= 0);
+    const tone = exhausted ? "low" : ratio !== null && ratio <= 0.1 ? "low" : ratio !== null && ratio <= 0.3 ? "mid" : "ok";
+    return { amount: formatRelayAmount(usage.remaining, usage.unit), ratio, tone };
+  }
+
+  // apps/codex-plus-manager/src/provider-balances.ts
+  var PROVIDER_BALANCE_TTL_MS = 5 * 6e4;
+  var cache = { balances: null, at: 0 };
+  var inflight = null;
+  var listeners = /* @__PURE__ */ new Set();
+  function cachedProviderBalances() {
+    return cache;
+  }
+  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
+    return entry.balances !== null && now - entry.at < ttl;
+  }
+  function providerBalanceFor(balances, id) {
+    return balances?.find((balance) => balance.providerId === id) ?? null;
+  }
+  function loadProviderBalances(loader, options = {}) {
+    const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
+    if (inflight) return inflight;
+    if (!force && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+      return Promise.resolve(cache.balances);
+    }
+    inflight = loader().then((result) => result.balances ?? []).catch(() => cache.balances ?? []).then((balances) => {
+      cache.balances = balances;
+      cache.at = Date.now();
+      for (const listener of listeners) listener(balances);
+      return balances;
+    }).finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  }
+
+  // apps/codex-plus-manager/src/reset-card-operation.ts
+  function resetCardUsable(card, now = Date.now()) {
+    return card.usable && card.status === "available" && (card.expiresAtMs == null || Number.isFinite(card.expiresAtMs) && card.expiresAtMs > now);
+  }
+  function usableResetCardCount(entry, now = Date.now()) {
+    const cards = entry?.resetCredits;
+    if (!cards) return null;
+    if (!cards.credits?.length) return cards.applicableAvailableCount ?? cards.availableCount ?? null;
+    return cards.credits.filter((card) => resetCardUsable(card, now)).length;
+  }
+  function soonestResetCardExpiry(entry, now = Date.now()) {
+    const cards = entry?.resetCredits?.credits?.filter((card) => resetCardUsable(card, now)) ?? [];
+    const expiries = cards.map((card) => card.expiresAtMs).filter((at) => typeof at === "number" && at > 0);
+    return expiries.length ? Math.min(...expiries) : null;
   }
   return __toCommonJS(provider_editing_entry_exports);
 })(); // 结束 codexPlusProviderEditing
@@ -17124,6 +17355,7 @@ ${key} = ${value}`]);
     panel.innerHTML = `<div class="codex-plus-provider-shell"><section class="codex-plus-provider-detail" data-view="${view}">${body}</section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
     const detail = panel.querySelector(".codex-plus-provider-detail");
     if (detail) detail.scrollTop = scroll;
+    if (view === "list" && !document.hidden) void codexPlusProviderLoadRowReadings();
   }
 
   /** 列表看的模式：没点过顶上的切换就跟着 Codex 实际的连接方式。 */
@@ -17173,6 +17405,120 @@ ${key} = ${value}`]);
     }
     if (profile.relayMode === "official") return profile.officialMixApiKey ? "混入 API Key" : "不写 API 文件";
     return profile.baseUrl || "未填写 URL";
+  }
+
+  const codexPlusProviderRowBilling = new Map();
+  const codexPlusProviderResetChecked = new Set();
+  let codexPlusProviderRowReading = false;
+  let codexPlusProviderReadingsChanged = false;
+
+  function codexPlusProviderRowProbe(item) {
+    const api = codexPlusProviderEditingApi;
+    const { poolEntry: entry, profile } = item;
+    const preview = api.unified.codexProviderKeyPreview(item);
+    if (!preview || entry?.enabled === false) return null;
+    if (entry?.baseUrl) {
+      const key = api.billing.relayBillingGatewayCacheKey(entry);
+      return key ? { key: `${key}|${preview}`, id: entry.id, direct: false } : null;
+    }
+    if (!profile) return null;
+    const masked = { ...profile, apiKeys: [], apiKey: preview };
+    return api.billing.relayBillingProbeEligible(masked)
+      ? { key: api.billing.relayBillingCacheKey(masked), id: profile.id, direct: true }
+      : null;
+  }
+
+  async function codexPlusProviderLoadRowReadings() {
+    const state = codexPlusProviderPageState;
+    if (codexPlusProviderRowReading || state.busy || codexPlusGatewayPageState.busy) return;
+    const api = codexPlusProviderEditingApi;
+    const mode = codexPlusProviderViewMode();
+    const supports = mode === "aggregate" ? api.unified.codexItemSupportsAggregate : api.unified.codexItemSupportsDirect;
+    const items = codexPlusProviderUnifiedItems().items.filter((item) => state.foldedOpen || supports(item));
+    codexPlusProviderRowReading = true;
+    try {
+      if (items.some(({ poolEntry }) => poolEntry?.balanceApi && poolEntry.enabled !== false)) {
+        const previous = api.cachedProviderBalances().balances;
+        const balances = await api.loadProviderBalances(() => codexPlusGatewayCall("load_gateway_balances"));
+        if (balances !== previous) codexPlusProviderReadingsChanged = true;
+      }
+      let storage = null;
+      try { storage = window.localStorage; } catch { /* Optional negative cache. */ }
+      for (const item of items) {
+        if (state.view === "detail" || document.hidden || !document.querySelector("[data-codex-provider-panel]")) break;
+        const entry = item.poolEntry;
+        const args = codexPlusProviderRowProbe(item);
+        if (args && !api.billing.relayBillingCacheUsable(codexPlusProviderRowBilling.get(args.key), Date.now())
+            && !api.billing.relayBillingNegativeCached(storage, args.key)) {
+          const result = await codexPlusGatewayCall("probe_provider_row_billing", { id: args.id, direct: args.direct });
+          const probe = api.billing.normalizeRelayBillingProbe(result?.status === "ok" ? result : { outcome: "unavailable" });
+          const merged = api.billing.mergeRelayBillingResult(codexPlusProviderRowBilling.get(args.key), probe, Date.now());
+          if (merged.entry) codexPlusProviderRowBilling.set(args.key, merged.entry);
+          else codexPlusProviderRowBilling.delete(args.key);
+          if (merged.negative !== "keep") api.billing.rememberRelayBillingNegative(storage, args.key, merged.negative === "remember");
+          codexPlusProviderReadingsChanged = true;
+        }
+        if (entry?.account === "chatgpt" && entry.enabled !== false && !entry.resetCredits && !codexPlusProviderResetChecked.has(entry.id)) {
+          codexPlusProviderResetChecked.add(entry.id);
+          await codexPlusGatewayCall("refresh_gateway_reset_credits", { id: entry.id });
+        }
+      }
+      if (codexPlusProviderReadingsChanged && state.view !== "detail" && !state.busy && !codexPlusGatewayPageState.busy
+          && !document.querySelector(".codex-plus-provider-menu-popover")) {
+        codexPlusProviderReadingsChanged = false;
+        renderCodexPlusProviderPage();
+      }
+    } finally {
+      codexPlusProviderRowReading = false;
+    }
+  }
+
+  function codexPlusProviderQuotaSummary(entry) {
+    if (!entry) return "";
+    const api = codexPlusProviderEditingApi;
+    const now = Date.now();
+    return api.unified.codexProviderQuotaRows(entry).map(({ label, quota, primary }) => {
+      const maxAge = entry.subscriptionPolicy?.maxAgeSeconds ?? 600;
+      const fresh = quota && quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAge * 1000;
+      const count = primary && entry.account === "chatgpt" ? api.usableResetCardCount(entry, now) : null;
+      const expiry = count ? api.soonestResetCardExpiry(entry, now) : null;
+      const voucher = count === null ? "" : `<span class="codex-plus-provider-reset-chip" title="${expiry ? escapeHtml(`最近到期 ${new Date(expiry).toLocaleString()}`) : ""}">重置券 ${count}</span>`;
+      const withVoucher = (text) => voucher ? `<span class="codex-plus-provider-quota-tail">${text}${voucher}</span>` : text;
+      const windows = (quota?.windows ?? []).map((window, index, source) => {
+        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d"
+          : window.windowMinutes ? `${Math.round(window.windowMinutes / 60)} 小时` : "本月";
+        const known = codexPlusGatewayModel.quotaWindowFresh(quota, window, now, maxAge);
+        const used = known ? Math.round(window.usedPercent) : 0;
+        const reset = window.resetsAtMs > now ? `${new Date(window.resetsAtMs).toLocaleString()} 重置` : "";
+        const tone = !known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok";
+        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<i aria-hidden="true" style="--used:${used}%"></i>${known ? `已用 ${used}%` : "待刷新"}</span>`;
+        return index === source.length - 1 ? withVoucher(reading) : reading;
+      }).join("");
+      const empty = fresh && quota.officialAllowed === false ? "订阅额度受限"
+        : fresh && quota.windowsComplete && quota.officialAllowed === true ? "官方未返回时间窗口" : "额度待刷新";
+      return `<div class="codex-plus-provider-readings">${label ? `<span>${escapeHtml(codexPlusGatewayModel.maskAccountName(label))}</span>` : ""}${windows || withVoucher(`<span>${empty}</span>`)}</div>`;
+    }).join("");
+  }
+
+  function codexPlusProviderApiSummary(item) {
+    const api = codexPlusProviderEditingApi;
+    const key = api.unified.codexProviderKeyPreview(item);
+    if (!key) return "";
+    const args = codexPlusProviderRowProbe(item);
+    const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
+    const probe = reading?.probe;
+    const balance = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false
+      ? api.providerBalanceFor(api.cachedProviderBalances().balances, item.poolEntry.id) : null;
+    const badge = probe?.usage ? api.billing.relayBalanceBadge(probe.usage) : null;
+    const peak = api.billing.relayAppliedPeak(probe?.rate ?? null);
+    const fields = [
+      probe?.rate ? `倍率 ${api.billing.formatRelayMultiplier(probe.rate.multiplier)}` : "",
+      peak === null ? "" : `含高峰 ×${Number(peak.toFixed(4))}`,
+      badge ? `${probe.usage.kind === "wallet" ? "余额" : "剩"} ${badge.amount}` : probe?.usage?.kind === "unlimited" ? "Key 不限额度" : "",
+      Number.isFinite(balance?.amount) ? `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}` : "",
+      reading?.failure && probe ? "暂时获取失败" : "",
+    ];
+    return `<div class="codex-plus-provider-readings"><code>${escapeHtml(key)}</code>${fields.filter(Boolean).map((field) => `<span>${escapeHtml(field)}</span>`).join("")}</div>`;
   }
 
   /**
@@ -17226,6 +17572,7 @@ ${key} = ${value}`]);
         <div class="codex-plus-provider-item-main">
           <div class="codex-plus-provider-item-name">${escapeHtml(name)}</div>
           <div class="codex-plus-provider-item-meta">${badges}</div>
+          ${codexPlusProviderQuotaSummary(entry)}${codexPlusProviderApiSummary(item)}
         </div>${control}${menu.length ? codexPlusProviderRowMenu(item.key, menu, busy) : ""}
       </div>`;
   }
@@ -17734,6 +18081,7 @@ ${key} = ${value}`]);
     if (!document.querySelector("[data-codex-provider-panel]")) return;
     codexPlusGatewayPoll();
     codexPlusLoginIdentityPoll();
+    if (state.view !== "detail" && !document.hidden) void codexPlusProviderLoadRowReadings();
     if (state.dirty || state.busy || document.hidden) return;
     void postJson("/providers/list", {}).then((result) => {
       if (result?.status !== "ok" || result.revision === state.data?.revision) return;
@@ -17878,9 +18226,13 @@ ${key} = ${value}`]);
   }
 
   function codexPlusGatewaySignature(payload) {
+    const now = Date.now();
+    const api = codexPlusProviderEditingApi;
     return JSON.stringify([
       (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
-        entry.models, entry.keys, entry.modelWindows, entry.contextWindow]),
+        entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
+        api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
+          quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds)))]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -18532,10 +18884,10 @@ ${key} = ${value}`]);
   /** 别处改了池子：没有未保存修改、也没有弹窗时静默刷新。 */
   function codexPlusGatewayPoll() {
     const state = codexPlusGatewayPageState;
-    if (state.dirty || state.busy || state.disconnect || document.hidden) return;
+    if (state.dirty || state.busy || state.disconnect || document.hidden || document.querySelector(".codex-plus-provider-menu-popover")) return;
     void codexPlusGatewayCall("load_gateway").then((result) => {
       if (result?.status !== "ok" || !result.gateway) return;
-      if (state.dirty || state.busy || state.disconnect) return;
+      if (state.dirty || state.busy || state.disconnect || document.querySelector(".codex-plus-provider-menu-popover")) return;
       if (codexPlusGatewaySignature(result) === state.signature) return;
       codexPlusGatewayApplyResult(result);
       renderCodexPlusProviderPage();
