@@ -1,7 +1,7 @@
 // Codex 统一供应商列表的纯函数：直连供应商和共享供应商合成一份，直连 / 聚合两种模式共用。
 // 管理器「连接与供应商」页和 Codex 里的供应商页（经 42 分片打包，scripts/assemble-provider-editing.mjs）用同一份规则。
 import type { RelayProfile } from "./app-types";
-import { quotaSupported, type GatewayPoolEntry } from "./gateway-model.ts";
+import { providerEnabled, quotaSupported, type GatewayPoolEntry } from "./gateway-model.ts";
 
 export type CodexUnifiedProvider = {
   key: string;
@@ -71,6 +71,38 @@ export function codexItemSupportsDirect(item: CodexUnifiedProvider): boolean {
   return item.profile !== null || item.poolEntry?.account === "chatgpt";
 }
 
+export function poolProviderOn(entry: GatewayPoolEntry | null, excludedIds: readonly string[]) {
+  return Boolean(entry && providerEnabled(entry) && !excludedIds.includes(entry.id));
+}
+
+export function enabledProvidersFirst<T>(items: T[], on: (item: T) => boolean): T[] {
+  const active: T[] = [];
+  const inactive: T[] = [];
+  for (const item of items) (on(item) ? active : inactive).push(item);
+  return [...active, ...inactive];
+}
+
+/** Only reorder the view. Keep relative order within each group. */
+export function codexProviderListSections(
+  items: CodexUnifiedProvider[],
+  mode: "aggregate" | "direct",
+  { excludedIds = [], activeProfileId, activeAccountRef }: {
+    excludedIds?: readonly string[]; activeProfileId?: string | null; activeAccountRef?: string | null;
+  } = {},
+) {
+  const supports = mode === "aggregate" ? codexItemSupportsAggregate : codexItemSupportsDirect;
+  const primary = enabledProvidersFirst(items.filter(supports), ({ profile, poolEntry }) => mode === "aggregate"
+    ? poolProviderOn(poolEntry, excludedIds)
+    : profile ? profile.id === activeProfileId : poolEntry?.account === "chatgpt" && poolEntry.id === activeAccountRef);
+  return { primary, folded: items.filter((item) => !supports(item)) };
+}
+
+export function codexProviderPlan(entry: GatewayPoolEntry): string {
+  if (!entry.account) return "";
+  const plans = [entry.plan, ...(entry.credentials?.filter((item) => item.kind === "account").map((item) => item.plan) ?? [])];
+  return [...new Set(plans.map((plan) => plan?.trim()).filter(Boolean))].join(" / ");
+}
+
 /** Do not combine windows from different accounts or infer missing windows from the plan. */
 export function codexProviderQuotaRows(entry: GatewayPoolEntry) {
   if (!quotaSupported(entry)) return [];
@@ -85,9 +117,11 @@ export function codexProviderQuotaRows(entry: GatewayPoolEntry) {
   }));
 }
 
-export function codexProviderKeyPreview(item: CodexUnifiedProvider): string {
+export function codexProviderKeyPreview(item: Pick<CodexUnifiedProvider, "poolEntry" | "profile">): string {
   const { poolEntry, profile } = item;
   if (poolEntry?.account) return "";
+  const masked = poolEntry?.keys?.find((key) => key.id === poolEntry.activeKeyId)?.masked;
+  if (masked) return masked;
   const keys = profile?.apiKeys ?? [];
   const selected = (keys.find((key) => key.id === profile?.activeApiKeyId) ?? keys[0]) as
     (typeof keys[number] & { preview?: string }) | undefined;

@@ -48,6 +48,8 @@ import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
 import { CxBadge, CxCard, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
 import { AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, moveOptionFocus, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
+import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { enabledProvidersFirst, poolProviderOn } from "./codex-unified-providers";
 
 /** Codex 行的启动 / 停止：和侧栏 `cx-side-run` 用的同一份 App 状态（`App` 里只建一份，两处共用）。 */
 export type CodexRunControls = {
@@ -550,7 +552,7 @@ function AgentDetail({
   };
   const selectRef = useRef<HTMLButtonElement>(null);
   useEffect(() => setWindowText(draft.contextWindow), [draft.contextWindow]);
-  const providers = (payload?.pool ?? []).filter(providerEnabled);
+  const providers = enabledProvidersFirst((payload?.pool ?? []).filter(providerEnabled), (entry) => poolProviderOn(entry, draft.poolExclude));
   const used = agentPoolProviders(payload, draft.poolExclude);
   const groups = (payload?.groups ?? []).filter((group) => !group.disabled && group.members.length);
   const tiers: Array<[keyof BindingDraft, string]> = [
@@ -607,7 +609,7 @@ function AgentDetail({
           {t("挑选")}
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
-        <Floating anchorRef={selectRef} onClose={() => setSelecting(false)} open={selecting} width={300}>
+        <Floating anchorRef={selectRef} onClose={() => setSelecting(false)} open={selecting} width={440}>
           <div className="gw-select-list">
             <div className="gw-popover-heading">{t("给这个 Agent 用的供应商")}</div>
             {providers.map((entry) => {
@@ -621,8 +623,11 @@ function AgentDetail({
                     type="checkbox"
                   />
                   <Avatar baseUrl={entry.baseUrl} name={entry.name} size="sm" />
-                  <span>{maskAccountName(entry.name)}</span>
-                  <em>{entry.models.length}</em>
+                  <span className="gw-select-provider-info">
+                    <strong>{maskAccountName(entry.name)}</strong>
+                    <small>{providerRowSubtitle(entry, payload)}</small>
+                    <ProviderRowReadings entry={entry} />
+                  </span>
                 </label>
               );
             })}

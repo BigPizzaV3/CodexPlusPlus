@@ -102,6 +102,8 @@ pub struct GatewayPoolEntry {
     pub linked_codex_relay: Option<String>,
     /// 这家的全部 Key / 登录账号（打码），各自的设置和额度。
     pub credentials: Vec<codex_plus_core::gateway::credentials::CredentialView>,
+    /// 标出计费探测所用的当前 Key，列表只展示对应的打码值。
+    pub active_key_id: String,
     /// 这家实际用的分法；`rotation_set` 为 false 时是跟着全局的 Key 策略。
     pub rotation: codex_plus_core::gateway::store::CredentialRotation,
     pub rotation_set: bool,
@@ -311,6 +313,7 @@ fn pool_entry(
         owner: None,
         linked_codex_relay: None,
         credentials: Vec::new(),
+        active_key_id: relay.active_api_key_id.clone(),
         rotation: Default::default(),
         rotation_set: false,
     }

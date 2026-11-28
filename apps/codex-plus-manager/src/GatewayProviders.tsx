@@ -76,6 +76,7 @@ import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 import { ProviderReasoningDialog, reasoningSummary, type ReasoningSyncPick } from "./ProviderReasoningDialog";
 import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
+import { providerRowSubtitle, ProviderRowReadings } from "./ProviderRowReadings";
 import { ProviderTestDialog } from "./ProviderTestDialog";
 import { takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
@@ -255,22 +256,6 @@ function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: 
         ) : null}
       </span>
     </div>
-  );
-}
-
-/** 折叠状态下的重置券张数：和 5h / 每周额度条并排，一眼看出还有没有牌可打。 */
-function ResetCardsChip({ entry }: { entry: GatewayPoolEntry }) {
-  const usable = usableResetCardCount(entry);
-  if (usable === null) return null;
-  const soonest = soonestResetCardExpiry(entry);
-  return (
-    <span
-      className="gw-reset-chip"
-      data-tone={usable ? "ok" : "none"}
-      title={soonest ? tf("最近一张 {0} 到期", [creditTime(soonest, t("未知"))]) : usable ? t("未提供到期时间") : t("没有重置卡")}
-    >
-      {tf("重置券 {0}", [String(usable)])}
-    </span>
   );
 }
 
@@ -842,10 +827,7 @@ function PoolRow({
     const title = clear ? t("清除访问令牌") : t("保存访问令牌");
     if (await run(`newapi-access:${entry.id}`, "save_gateway_provider_newapi_access", { id: entry.id, token, userId, clear }, title)) setAccessOpen(false);
   };
-  const sub = (entry.account
-    ? [t("订阅登录"), tf("{0} 个模型", [entry.models.length])]
-    : [linked ? t("来自 Codex") : "", protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length])]
-  ).filter(Boolean).join(" · ");
+  const sub = [linked ? t("来自 Codex") : "", providerRowSubtitle(entry, payload)].filter(Boolean).join(" · ");
   // 价格、代理各开各的弹窗。
   const [extrasOpen, setExtrasOpen] = useState<"price" | "proxy" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
@@ -886,7 +868,6 @@ function PoolRow({
   const price = priceSummary(entry);
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
   const hasQuota = quotaSupported(entry);
-  const voucher = entry.account === "chatgpt" && usableResetCardCount(entry) !== null ? <ResetCardsChip entry={entry} /> : null;
   const testBlocked = subscriptionBlockReason(entry);
   const saveExtras = async (nextPrice: ProviderPrice | null, modelPrices: Record<string, ProviderPrice> | null, proxy: string) => {
     const title = extrasOpen === "proxy" ? t("保存代理") : t("保存价格");
@@ -924,11 +905,7 @@ function PoolRow({
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
           <small>{sub}</small>
-          {hasQuota ? <span className="gw-provider-reading-line">
-            {entry.quota
-              ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} trailing={voucher} />
-              : <span className="gw-provider-quota-tail"><small>{t("额度待刷新")}</small>{voucher}</span>}
-          </span> : null}
+          <ProviderRowReadings entry={entry} />
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (

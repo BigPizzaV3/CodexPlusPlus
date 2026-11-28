@@ -144,6 +144,8 @@ export type GatewayPoolEntry = {
   customHeaders?: ProviderHeaderView[];
   /** 这家的全部 Key / 登录账号（打码），各自的设置和额度。旧版后端没有。 */
   credentials?: CredentialView[];
+  /** 当前用于计费查询的 Key 标识，原文不在池载荷里。 */
+  activeKeyId?: string;
   /** 这家多个 Key / 账号之间怎么分请求；`rotationSet` 为 false 时跟着全局的 Key 策略。旧版后端没有。 */
   rotation?: CredentialRotation;
   rotationSet?: boolean;

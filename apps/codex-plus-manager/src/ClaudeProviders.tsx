@@ -11,16 +11,17 @@ import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { TopbarActions } from "./TopbarActions";
 import { ProviderAdder } from "./GatewayProviders";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
-import { Avatar, Switch, makeRun, type Notify, type Run } from "./gateway-ui";
+import { Avatar, MemberStatusLabel, Switch, makeRun, type Notify, type Run } from "./gateway-ui";
+import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { enabledProvidersFirst, poolProviderOn } from "./codex-unified-providers";
 import {
   agentModels,
   bindingFromDraft,
   draftFromBinding,
   groupModelId,
   maskAccountName,
+  memberStatus,
   pendingImports,
-  presetHost,
-  protocolLabel,
   providerEnabled,
   validateDraft,
   type GatewayAgentId,
@@ -30,7 +31,7 @@ import {
 import { t, tf } from "./i18n";
 import { entriesForPage } from "./provider-owner";
 import { OwnerBadge, useShowOtherAgents } from "./ProviderOwner";
-import { credentialMenuLabel, credentialSummary, hasCredentialSettings } from "./ProviderCredentials";
+import { credentialMenuLabel, hasCredentialSettings } from "./ProviderCredentials";
 import { ProviderCredentialsHost } from "./ProviderCredentialsHost";
 
 const PoolProviderEditHost = lazy(() => import("./CodexPoolEditHost").then((module) => ({ default: module.PoolProviderEditHost })));
@@ -246,12 +247,15 @@ export function ClaudeProviders({
     );
   };
 
-  const primaryPool = mode === "direct" ? pool.filter(directCapable) : pool;
+  const primaryPool = mode === "direct"
+    ? enabledProvidersFirst(pool.filter(directCapable), (entry) => entry.id === directPoolId)
+    : enabledProvidersFirst(pool, (entry) => poolProviderOn(entry, exclude));
   const foldedPool = mode === "direct" ? pool.filter((entry) => !directCapable(entry)) : [];
 
   const renderProviderRow = (entry: GatewayPoolEntry, folded: boolean) => {
     const enabled = providerEnabled(entry);
-    const on = enabled && !exclude.includes(entry.id);
+    const on = poolProviderOn(entry, exclude);
+    const status = enabled ? memberStatus(payload, entry.id) : null;
     const codeDirect = isCode && codeMode === "direct" && directPoolId === entry.id;
     const linkedCodexId = entry.linkedCodexRelay ?? null;
     const poolEditKind = !entry.account || entry.account === "chatgpt" ? "edit" : "models";
@@ -277,9 +281,10 @@ export function ClaudeProviders({
             {!enabled ? <CxBadge>{t("已停用")}</CxBadge> : null}
             {folded ? <CxBadge>{t("仅聚合")}</CxBadge> : null}
             <OwnerBadge entry={entry} page="claude" />
+            {status && (status.state !== "idle" || status.text.includes("冷却中")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        detail={[protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length]), credentialSummary(entry, payload)].filter(Boolean).join(" · ")}
+        detail={<>{providerRowSubtitle(entry, payload)}<ProviderRowReadings entry={entry} /></>}
         icon={<Avatar baseUrl={entry.baseUrl} name={entry.name} size="sm" />}
         key={entry.id}
         muted={muted}
