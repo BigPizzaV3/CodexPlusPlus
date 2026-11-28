@@ -466,25 +466,28 @@ export function CodexProviderList({
       ) : null}
       <CxCard>
         {primaryItems.length ? (
-          mode === "aggregate" ? (
-            <SortableRows
-              getId={(item) => item.key}
-              items={primaryItems}
-              onReorder={reorderPool}
-              renderRow={(item, props) => renderRow(item, false, props)}
-              title={t("拖动排序：同一个模型有多家时按这个顺序尝试")}
-            />
-          ) : (
-            <>
+          /* 供应商一多整张卡片就高出窗口：列表在卡片内部滚动（#3324），列表下面还有折叠区时也够得着。 */
+          <div className="gw-pool-scroll">
+            {mode === "aggregate" ? (
               <SortableRows
                 getId={(item) => item.key}
-                items={primaryItems.filter((item) => item.profile)}
-                onReorder={reorderProfiles}
+                items={primaryItems}
+                onReorder={reorderPool}
                 renderRow={(item, props) => renderRow(item, false, props)}
+                title={t("拖动排序：同一个模型有多家时按这个顺序尝试")}
               />
-              {primaryItems.filter((item) => !item.profile).map((item) => renderRow(item, false))}
-            </>
-          )
+            ) : (
+              <>
+                <SortableRows
+                  getId={(item) => item.key}
+                  items={primaryItems.filter((item) => item.profile)}
+                  onReorder={reorderProfiles}
+                  renderRow={(item, props) => renderRow(item, false, props)}
+                />
+                {primaryItems.filter((item) => !item.profile).map((item) => renderRow(item, false))}
+              </>
+            )}
+          </div>
         ) : (
           <CxEmpty
             detail={mode === "direct"
@@ -509,7 +512,9 @@ export function CodexProviderList({
           </button>
           {foldedOpen ? (
             <CxCard>
-              {foldedItems.map((item) => renderRow(item, true))}
+              <div className="gw-pool-scroll">
+                {foldedItems.map((item) => renderRow(item, true))}
+              </div>
             </CxCard>
           ) : null}
         </>
