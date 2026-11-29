@@ -61,6 +61,8 @@ pub struct RoutePlan {
     /// 「依次」组本来该先试的上游 (供应商 id, 模型)，不管它是否在冷却；别的成员回答时只算临时顶替。
     /// 其余模式为 None。
     pub preferred: Option<(String, String)>,
+    /// 本次请求开始时命中的正常会话成员；即使排序修改了首选，成功后也按原策略续期。
+    sticky_preferred: Option<(String, String)>,
     /// 「额度优先」组：顺序每次按实时额度重排，不能拿排第一的当首选（额度接近时会来回判成顶替）；
     /// 只有这次请求里确实换了成员（或延续还没到期的顶替），才算临时顶替。
     pub hold_on_switch: bool,
@@ -1615,7 +1617,13 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
         relay == candidate.relay.id && model == candidate.upstream_model
     };
     let fallback = match &plan.preferred {
-        Some((relay, model)) => !same(relay, model),
+        Some((relay, model)) => {
+            !same(relay, model)
+                && !plan
+                    .sticky_preferred
+                    .as_ref()
+                    .is_some_and(|(relay, model)| same(relay, model))
+        }
         None if plan.hold_on_switch => {
             let switched = plan
                 .candidates
@@ -1670,20 +1678,21 @@ fn trim_sticky(table: &mut StickyTable, now: Instant) {
     table.retain(|_, (_, _, at, _, _)| *at > cutoff);
 }
 
-/// 这个会话在组里该先试的上游 (供应商 id, 模型)：按组的固定方式，过期或不固定时返回 None。
+/// 这个会话在组里该先试的上游及其是否为临时顶替；过期或不固定时返回 None。
 fn recall_answer(
     group: &GatewayGroup,
     conversation: &str,
     now: Instant,
-) -> Option<(String, String)> {
+) -> Option<((String, String), bool)> {
     let ttl = sticky_ttl(group.sticky)?;
     let table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (relay, model, at, stored_ttl, _) =
+    let (relay, model, at, stored_ttl, fallback) =
         table.get(&(group.id.clone(), conversation.to_string()))?;
     // 临时顶替记的有效期比组的短，按两者中短的算。
-    (now.duration_since(*at) < ttl.min(*stored_ttl)).then(|| (relay.clone(), model.clone()))
+    (now.duration_since(*at) < ttl.min(*stored_ttl))
+        .then(|| ((relay.clone(), model.clone()), *fallback))
 }
 
 /// 组的固定方式对应的有效期；不固定返回 None。
@@ -1876,12 +1885,16 @@ fn resolve_plan_with(
         && group
             .as_ref()
             .is_some_and(|group| group.mode == GroupMode::Usage);
+    let mut sticky_preferred = None;
     if let (Some(group), Some(conversation)) = (group.as_ref(), conversation.as_deref())
         && image_group.is_none()
         && group.mode != GroupMode::Manual
-        && let Some(remembered) = recall_answer(group, conversation, Instant::now())
+        && let Some((remembered, fallback)) = recall_answer(group, conversation, Instant::now())
     {
         prefer_remembered(&mut relays, &remembered);
+        if preferred.is_some() && !fallback {
+            sticky_preferred = Some(remembered);
+        }
     }
     if relays.is_empty()
         && group_id.is_none()
@@ -2069,6 +2082,7 @@ fn resolve_plan_with(
         conversation,
         sticky_ttl,
         preferred,
+        sticky_preferred,
         hold_on_switch,
         candidates,
         cooling,
@@ -4232,11 +4246,32 @@ mod tests {
             ["order-c/auto-order-regression", "order-b/auto-order-regression", "order-a/auto-order-regression"]
         );
         assert_eq!(routed(&reordered, model), [pair("order-c", model), pair("order-b", model), pair("order-a", model)]);
-        assert_eq!(resolve(&reordered, "auto-order-regression-session").candidates[0].relay.id, "order-a");
+        let session_after_reorder = resolve(&reordered, "auto-order-regression-session");
+        assert_eq!(session_after_reorder.candidates[0].relay.id, "order-a");
+        remember_answer(&session_after_reorder, &session_after_reorder.candidates[0]);
+        let session_key = (
+            session_after_reorder.group_id.clone().unwrap(),
+            "auto-order-regression-session".to_string(),
+        );
+        let session_sticky = sticky_table().lock().unwrap().get(&session_key).cloned().unwrap();
+        assert_eq!(session_sticky.3, SESSION_STICKY_TTL);
+        assert!(!session_sticky.4, "排序后仍命中原会话成员，不能降级成临时顶替");
         let cached = set_mode(GroupMode::InOrder, GroupSticky::Cache);
-        assert_eq!(resolve(&cached, "auto-order-regression-cache").candidates[0].relay.id, "order-a");
+        let cache_conversation = "auto-order-regression-cache";
+        let cache_key = (session_key.0, cache_conversation.to_string());
+        let previous = Instant::now() - Duration::from_secs(60);
+        {
+            let mut table = sticky_table().lock().unwrap();
+            table.get_mut(&cache_key).unwrap().2 = previous;
+        }
+        let cache_after_reorder = resolve(&cached, cache_conversation);
+        assert_eq!(cache_after_reorder.candidates[0].relay.id, "order-a");
+        remember_answer(&cache_after_reorder, &cache_after_reorder.candidates[0]);
+        let cache_sticky = sticky_table().lock().unwrap().get(&cache_key).cloned().unwrap();
+        assert_eq!(cache_sticky.3, CACHE_STICKY_TTL);
+        assert!(!cache_sticky.4 && cache_sticky.2 > previous, "排序后缓存粘性仍应续期");
         let off = set_mode(GroupMode::InOrder, GroupSticky::Off);
-        assert_eq!(resolve(&off, "auto-order-regression-cache").candidates[0].relay.id, "order-c");
+        assert_eq!(resolve(&off, cache_conversation).candidates[0].relay.id, "order-c");
 
         let rotate = set_mode(GroupMode::Rotate, GroupSticky::Off);
         assert_eq!(routed(&rotate, model)[0].0, "order-c");

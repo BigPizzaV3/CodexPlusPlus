@@ -4533,6 +4533,45 @@ pub fn save_group(
     store.update(|gateway| save_group_in(gateway, input))
 }
 
+/// 模型组卡片设置。省略的字段沿用当前设置。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSettingsInput {
+    pub id: String,
+    pub mode: Option<GroupMode>,
+    pub sticky: Option<GroupSticky>,
+    pub hide_members: Option<bool>,
+    pub pick: Option<String>,
+}
+
+/// 只更新卡片改动的字段，保留最新成员顺序和编辑器设置。
+pub fn save_group_settings(
+    store: &GatewayStore,
+    input: &GroupSettingsInput,
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        let group = gateway
+            .groups
+            .iter_mut()
+            .find(|group| group.id == input.id)
+            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{}", input.id))?;
+        if let Some(mode) = input.mode {
+            group.mode = mode;
+        }
+        if let Some(sticky) = input.sticky {
+            group.sticky = sticky;
+        }
+        if let Some(hide_members) = input.hide_members {
+            group.hide_members = hide_members;
+        }
+        if let Some(pick) = &input.pick {
+            group.pick = pick.trim().to_string();
+        }
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
 fn validate_order_mode(mode: GroupMode) -> anyhow::Result<()> {
     if !matches!(mode, GroupMode::InOrder | GroupMode::Rotate) {
         bail!("仅依次和轮换模式支持调整成员顺序");

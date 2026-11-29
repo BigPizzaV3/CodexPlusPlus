@@ -175,6 +175,7 @@ export function GatewayPage({
 /** 卡片上路由方式的选项（顺序与组编辑器一致）。 */
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
 const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
+type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
 function RoutingView({ payload, busy, run, view }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests" }) {
@@ -209,13 +210,12 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
     [payload, minute],
   );
 
-  const saveMine = (group: GatewayGroupEntry, patch: Partial<GatewayGroupEntry>) => {
-    const next = { ...group, ...patch };
-    void run(`group:${group.id}`, "save_gateway_group", {
-      group: { id: next.id, name: next.name, mode: next.mode, sticky: next.sticky ?? "cache", members: next.members, hideMembers: next.hideMembers ?? false, pick: next.pick ?? "", imageInputModel: next.imageInputModel ?? "" },
+  const saveMine = (id: string, patch: GroupSettingsPatch) => {
+    void run(`group:${id}`, "save_gateway_group_settings", {
+      settings: { id, ...patch },
     }, t("保存组"), true);
   };
-  const saveAuto = (group: AutoGroupEntry, patch: Partial<AutoGroupEntry>) => {
+  const saveAuto = (group: AutoGroupEntry, patch: GroupSettingsPatch) => {
     const next = { ...group, ...patch };
     void run(`auto:${group.id}`, "save_gateway_auto_group", {
       model: group.name,
@@ -262,7 +262,7 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
           busy={busy}
           group={group}
           key={group.id}
-          onChange={(patch) => saveMine(group, patch)}
+          onChange={(patch) => saveMine(group.id, patch)}
           onDelete={() => void remove(group)}
           onEdit={() => setEditing(group)}
           onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models }, t("调整顺序"), true)}
@@ -388,7 +388,7 @@ type GroupCardProps = {
   views: Map<string, MemberView>;
   busy: string | null;
   auto?: boolean;
-  onChange: (patch: Partial<GatewayGroupEntry>) => void;
+  onChange: (patch: GroupSettingsPatch) => void;
   onEdit?: () => void;
   onDelete?: () => void;
   onReorder: (models: string[]) => Promise<boolean>;

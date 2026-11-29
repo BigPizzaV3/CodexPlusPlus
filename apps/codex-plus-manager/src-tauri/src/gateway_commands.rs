@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use codex_plus_core::gateway::activity::{self, ActivitySnapshot};
 use codex_plus_core::gateway::agents::editor::{self, ConfigSnapshot, ConfigView};
-use codex_plus_core::gateway::apply::{self, ApplyContext, GroupInput, ProviderInput};
+use codex_plus_core::gateway::apply::{self, ApplyContext, GroupInput, GroupSettingsInput, ProviderInput};
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
@@ -2618,6 +2618,17 @@ pub fn save_gateway_group(group: GroupInput) -> CommandResult<Option<GatewayPayl
         "模型组已保存。",
         "模型组更新未完全完成",
         refresh_group_agents(apply::save_group(&GatewayStore::default(), &group)),
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_group_settings(
+    settings: GroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "模型组已保存。",
+        "模型组更新未完全完成",
+        refresh_group_agents(apply::save_group_settings(&GatewayStore::default(), &settings)),
     )
 }
 
