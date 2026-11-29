@@ -1,0 +1,78 @@
+import { useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
+import { formatRelayAmount, newApiAccessHint, relayBillingCacheKey, relayBillingGatewayCacheKey, relayBillingParts, relayBillingProbeEligible, relayPlatformLabel, type RelayBillingProbe } from "./relay-billing";
+import { soonestResetCardExpiry, usableResetCardCount } from "./reset-card-operation";
+import { codexProviderKeyPreview, codexProviderPlan, codexProviderQuotaRows } from "./codex-unified-providers";
+import { maskAccountName, presetHost, protocolLabel, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
+import { credentialSummary } from "./ProviderCredentials";
+import { QuotaWindows } from "./gateway-ui";
+import type { RelayProfile } from "./app-types";
+import { t, tf } from "./i18n";
+
+export function providerRowSubtitle(entry: GatewayPoolEntry, payload: GatewayPayload | null) {
+  const credentials = credentialSummary(entry, payload) || (!entry.account && entry.keyCount > 1 ? tf("{0} 个 Key", [entry.keyCount]) : "");
+  return [
+    entry.account ? t("官方订阅") : protocolLabel(entry.protocol),
+    codexProviderPlan(entry), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length]), credentials,
+  ].filter(Boolean).join(" · ");
+}
+
+export function ProviderRowQuota({ entry }: { entry: GatewayPoolEntry }) {
+  const chatgpt = entry.account === "chatgpt";
+  const hasCards = Boolean(entry.resetCredits);
+  useEffect(() => {
+    if (chatgpt && !hasCards && entry.enabled !== false) {
+      void invoke("refresh_gateway_reset_credits", { id: entry.id }).catch(() => undefined);
+    }
+  }, [chatgpt, hasCards, entry.id, entry.enabled]);
+  const cards = chatgpt ? usableResetCardCount(entry) : null;
+  const expiry = cards ? soonestResetCardExpiry(entry) : null;
+  return codexProviderQuotaRows(entry).map(({ id, label, quota, primary }) => {
+    const voucher = primary && cards !== null
+      ? <span className="gw-reset-chip" data-tone={cards ? "ok" : "none"} title={expiry ? tf("最近到期 {0}", [new Date(expiry).toLocaleString()]) : undefined}>{tf("重置券 {0}", [String(cards)])}</span> : null;
+    return (
+      <span className="gw-provider-reading-line" key={id}>
+        {label ? <span>{maskAccountName(label)}</span> : null}
+        {quota ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={quota} trailing={voucher} />
+          : <span className="gw-provider-quota-tail">{t("额度待刷新")}{voucher}</span>}
+      </span>
+    );
+  });
+}
+
+function ProviderRowBilling({ entry, profile, preview }: { entry: GatewayPoolEntry | null; profile: RelayProfile | null; preview: string }) {
+  const linked = Boolean(entry?.baseUrl.trim());
+  const probeKey = entry?.enabled === false ? ""
+    : linked && entry ? relayBillingGatewayCacheKey(entry)
+    : profile && relayBillingProbeEligible(profile) ? relayBillingCacheKey(profile) : "";
+  const { probe, failure } = useRelayBillingProbe(probeKey && `${probeKey}|${preview}`, () =>
+    invoke<Partial<RelayBillingProbe> & { status: string }>(
+      linked ? "probe_gateway_provider_billing" : "probe_relay_billing",
+      linked ? { id: entry?.id } : { profile },
+    ));
+  const { balance } = useProviderBalance(entry?.id ?? "", Boolean(entry?.balanceApi && entry.enabled !== false));
+  const parts = probe ? relayBillingParts(probe) : [];
+  const access = probe ? newApiAccessHint(probe) : null;
+  return (
+    <span className="gw-provider-reading-line" title={probe?.platform ? relayPlatformLabel(probe.platform) : undefined}>
+      {preview ? <code>{preview}</code> : null}
+      {parts.map(({ text, tone }) => <span data-tone={tone} key={text}>{text}</span>)}
+      {typeof balance?.amount === "number" && Number.isFinite(balance.amount)
+        ? <span data-tone={balance.amount <= 0 ? "danger" : undefined}>{tf("余额 {0}", [formatRelayAmount(balance.amount, balance.currency)])}</span>
+        : balance?.error ? <span data-tone="warning" title={t(balance.error)}>{t("余额查询失败")}</span> : null}
+      {access?.failed ? <span data-tone="warning" title={access.text}>{t("余额查询失败")}</span> : null}
+      {failure && <span data-tone="warning">{t("暂时获取失败")}</span>}
+    </span>
+  );
+}
+
+export function ProviderRowReadings({ entry = null, profile = null }: { entry?: GatewayPoolEntry | null; profile?: RelayProfile | null }) {
+  const preview = codexProviderKeyPreview({ poolEntry: entry, profile });
+  return (
+    <>
+      {entry ? <ProviderRowQuota entry={entry} /> : null}
+      {!entry?.account && (preview || entry?.balanceApi) ? <ProviderRowBilling entry={entry} profile={profile} preview={preview} /> : null}
+    </>
+  );
+}
