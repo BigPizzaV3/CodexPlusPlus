@@ -485,3 +485,38 @@ fn missing_settings_file_leaves_links_alone() {
     let gateway = fixture.gateway.load().unwrap();
     assert_eq!(gateway.provider(&id).unwrap().linked_codex_relay.as_deref(), Some("relay-a"));
 }
+
+/// #3343：官方登录供应商带 `officialAccountRef`（指向本地服务里的账号）时，判断能不能共享要查凭据，
+/// 查凭据又读默认位置的 gateway.json。以前这层嵌套读取又去同步引用，无限递归，2.9.0 一启动就栈溢出。
+#[test]
+fn official_account_ref_does_not_recurse_while_syncing_links() {
+    let _state = crate::common::IsolatedTestState::new();
+    let gateway = GatewayStore::default();
+    let _ = std::fs::remove_file(&gateway.path);
+    create_provider(&gateway, &pool_input("Kimi", "https://api.kimi.test/v1", "kimi-k3"), "preset:kimi", None)
+        .unwrap();
+    let settings = SettingsStore::new(codex_plus_core::paths::default_settings_path());
+    let mut state = settings.load().unwrap();
+    state.relay_profiles = vec![
+        RelayProfile {
+            id: "relay-official".into(),
+            name: "OpenAI Official".into(),
+            relay_mode: RelayMode::Official,
+            protocol: RelayProtocol::Responses,
+            // 用户机器上写进去的是 auth.json 的 `auth_mode` 值，不是本地服务里的账号 id。
+            official_account_ref: "chatgpt".into(),
+            ..RelayProfile::default()
+        },
+        direct("relay-a", "Relay A", "sk-a", &["model-a"]),
+    ];
+    settings.save(&state).unwrap();
+
+    let loaded = gateway.load().unwrap();
+    let linked: Vec<&str> = loaded
+        .providers
+        .iter()
+        .filter_map(|provider| provider.linked_codex_relay.as_deref())
+        .collect();
+    assert_eq!(linked, vec!["relay-a"], "官方登录供应商照旧不共享，其余照常引用");
+    std::fs::remove_file(&gateway.path).unwrap();
+}

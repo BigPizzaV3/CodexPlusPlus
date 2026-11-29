@@ -1344,11 +1344,31 @@ fn forget_removed(report: &crate::gateway::codex_link::SyncReport) {
 
 /// 读 gateway.json，并按 settings.json 同步 Codex 直连供应商的引用（见 [`crate::gateway::codex_link::sync`]）。
 /// 读 gateway.json 只有这一个入口，所以路由、模型列表、Agent 配置、界面拿到的都是直连供应商的现值。
+thread_local! {
+    /// 正在同步直连供应商引用。同步里判断能不能共享时会查官方登录凭据（`officialAccountRef` 指向
+    /// 本地服务里的账号），查凭据又要读 gateway.json：这一层嵌套读取不再同步，否则无限递归、栈溢出（#3343）。
+    static SYNCING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
     let mut settings = parse_store(path)?;
-    let report = match crate::gateway::codex_link::codex_profiles_for(path) {
-        Some(profiles) => crate::gateway::codex_link::sync(&mut settings, &profiles),
-        None => Default::default(),
+    let report = if SYNCING.with(|syncing| syncing.get()) {
+        Default::default()
+    } else {
+        match crate::gateway::codex_link::codex_profiles_for(path) {
+            Some(profiles) => {
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        SYNCING.with(|syncing| syncing.set(false));
+                    }
+                }
+                SYNCING.with(|syncing| syncing.set(true));
+                let _reset = Reset;
+                crate::gateway::codex_link::sync(&mut settings, &profiles)
+            }
+            None => Default::default(),
+        }
     };
     normalize_providers(&mut settings);
     Ok((settings, report))
