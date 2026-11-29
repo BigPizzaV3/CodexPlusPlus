@@ -1551,6 +1551,37 @@ fn models_endpoint(base_url: &str) -> String {
     crate::protocol_proxy::models_url(&cleaned)
 }
 
+/// 上游在模型列表里给了端点 / 输出模态时（OpenRouter、ofox 这类聚合站），只留能用的：
+/// 能聊天（chat/completions、responses、messages）或能生图（images）的。视频、转写、语音合成、
+/// 嵌入、决策这类模型选进 Agent 只会 400（#3325）。没给这些字段的照旧全留，交给名字规则兜底。
+fn openai_style_entry_is_usable(object: &Map<String, Value>) -> bool {
+    if let Some(endpoints) = object.get("supported_endpoints").and_then(Value::as_array) {
+        let endpoints: Vec<&str> = endpoints.iter().filter_map(Value::as_str).collect();
+        if !endpoints.is_empty() {
+            return endpoints.iter().any(|endpoint| {
+                let endpoint = endpoint.to_ascii_lowercase();
+                ["chat/completions", "responses", "messages", "images/"]
+                    .iter()
+                    .any(|usable| endpoint.contains(usable))
+            });
+        }
+    }
+    let modalities = object
+        .get("architecture")
+        .and_then(|architecture| architecture.get("output_modalities"))
+        .or_else(|| object.get("output_modalities"))
+        .and_then(Value::as_array);
+    if let Some(modalities) = modalities {
+        let modalities: Vec<&str> = modalities.iter().filter_map(Value::as_str).collect();
+        if !modalities.is_empty() {
+            return modalities
+                .iter()
+                .any(|modality| matches!(modality.to_ascii_lowercase().as_str(), "text" | "image"));
+        }
+    }
+    true
+}
+
 fn parse_model_payload(payload: &Value) -> Vec<String> {
     if let Some(array) = payload.as_array() {
         return array
@@ -1571,6 +1602,9 @@ fn parse_model_payload(payload: &Value) -> Vec<String> {
                             {
                                 return None;
                             }
+                        }
+                        if !openai_style_entry_is_usable(object) {
+                            return None;
                         }
                         ["id", "model", "name"]
                             .iter()
@@ -2079,6 +2113,31 @@ mod model_fetch_tests {
             "models": [{"name": "moonshot-v1"}, {"id": "kimi-k2.6"}]
         }));
         assert_eq!(models, vec!["moonshot-v1", "kimi-k2.6"]);
+    }
+
+    #[test]
+    fn parse_model_payload_drops_models_that_cannot_chat_or_draw() {
+        // #3325：ofox 这类聚合站在列表里给了端点和输出模态。
+        let models = parse_model_payload(&json!({
+            "data": [
+                {"id": "openai/gpt-6", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]},
+                {"id": "openai/gpt-5.3-codex", "supported_endpoints": ["/v1/responses"]},
+                {"id": "google/gemini-nano-banana-2.1",
+                 "supported_endpoints": ["/v1/chat/completions", "/v1/images/generations"],
+                 "architecture": {"output_modalities": ["image"]}},
+                {"id": "alibaba/wan-3.0", "supported_endpoints": ["/v1/videos"]},
+                {"id": "openai/gpt-transcribe", "supported_endpoints": ["/v1/audio/transcriptions"],
+                 "architecture": {"output_modalities": ["text"]}},
+                {"id": "openai/text-embedding-3-small", "supported_endpoints": ["/v1/embeddings"]},
+                {"id": "typesafe/jev-latest", "supported_endpoints": ["/v1/decisions"]},
+                {"id": "bytedance/seedance-2.5", "architecture": {"output_modalities": ["video"]}},
+                {"id": "plain-model"}
+            ]
+        }));
+        assert_eq!(
+            models,
+            vec!["openai/gpt-6", "openai/gpt-5.3-codex", "google/gemini-nano-banana-2.1", "plain-model"]
+        );
     }
 
     #[tokio::test]

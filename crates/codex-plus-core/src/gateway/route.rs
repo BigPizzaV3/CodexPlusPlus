@@ -94,11 +94,30 @@ pub fn relay_models(relay: &RelayProfile) -> Vec<String> {
     models
 }
 
-/// 能聊天的模型：去掉生图模型（见 [`crate::gateway::images::is_image_model`]）。
+/// 不能聊天的模型的名字特征：视频、转写 / 语音、嵌入、重排、审核（#3325）。
+/// 上游给了端点或输出模态的，获取模型列表时已经按它筛掉；这里给没给这些字段的上游兜底。
+const NON_CHAT_MODEL_MARKS: &[&str] = &[
+    // 视频
+    "seedance", "hailuo", "kling", "sora", "veo-", "veo2", "veo3", "wan-2", "wan-3", "wan2.", "happyhorse",
+    // 转写、语音合成
+    "transcribe", "scribe_", "whisper", "tts", "speech", "eleven_",
+    // 嵌入、重排、审核
+    "embedding", "embed-", "rerank", "moderation",
+];
+
+/// 按名字判断是不是不能聊天的模型（不分大小写，忽略供应商前缀）。生图模型另见 `is_image_model`。
+pub fn is_non_chat_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let name = model.rsplit('/').next().unwrap_or(&model);
+    NON_CHAT_MODEL_MARKS.iter().any(|mark| name.contains(mark))
+}
+
+/// 能聊天的模型：去掉生图模型（见 [`crate::gateway::images::is_image_model`]）和视频、语音、嵌入这类
+/// 不能聊天的模型（见 [`is_non_chat_model`]）。
 pub fn chat_models(relay: &RelayProfile) -> Vec<String> {
     relay_models(relay)
         .into_iter()
-        .filter(|model| !crate::gateway::images::is_image_model(model))
+        .filter(|model| !crate::gateway::images::is_image_model(model) && !is_non_chat_model(model))
         .collect()
 }
 
@@ -2067,6 +2086,22 @@ fn resolve_plan_with(
 mod tests {
     use super::*;
     use crate::settings::RelayMode;
+
+    #[test]
+    fn chat_models_leave_out_video_audio_and_embedding_models() {
+        // #3325：上游没给端点 / 模态时按名字兜底。
+        let relay = RelayProfile {
+            model_list: [
+                "gpt-6", "qwen3-max", "qwen2.5-coder", "deepseek-v4-pro", "kimi-k3",
+                "alibaba/wan-3.0", "bytedance/seedance-2.5", "minimax/hailuo-3", "openai/gpt-4o-mini-transcribe",
+                "elevenlabs/scribe_v2", "elevenlabs/eleven_v4", "gpt-4o-mini-tts", "openai/text-embedding-3-small",
+                "qwen/text-embedding-v4", "google/gemini-nano-banana-2.1", "gpt-image-2",
+            ]
+            .join("\n"),
+            ..RelayProfile::default()
+        };
+        assert_eq!(chat_models(&relay), vec!["gpt-6", "qwen3-max", "qwen2.5-coder", "deepseek-v4-pro", "kimi-k3"]);
+    }
 
     fn provider(id: &str, models: &str) -> GatewayProvider {
         GatewayProvider {
