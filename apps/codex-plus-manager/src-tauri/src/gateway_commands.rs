@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use codex_plus_core::gateway::activity::{self, ActivitySnapshot};
 use codex_plus_core::gateway::agents::editor::{self, ConfigSnapshot, ConfigView};
-use codex_plus_core::gateway::apply::{self, ApplyContext, GroupInput, ProviderInput};
+use codex_plus_core::gateway::apply::{
+    self, ApplyContext, GroupInput, GroupSettingsInput, ProviderInput,
+};
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
@@ -1572,6 +1574,38 @@ pub fn save_gateway_auto_group(
 }
 
 #[tauri::command]
+pub fn save_gateway_auto_group_settings(
+    model: String,
+    settings: apply::AutoGroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "自动组已保存。",
+        "自动组更新未完全完成",
+        refresh_group_agents(apply::save_auto_group_settings(
+            &GatewayStore::default(),
+            &model,
+            &settings,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_auto_group_members(
+    model: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_auto_group_members(
+            &GatewayStore::default(),
+            &model,
+            &models,
+        )),
+    )
+}
+
+#[tauri::command]
 pub fn set_gateway_auto_group_enabled(
     model: String,
     enabled: bool,
@@ -2600,6 +2634,36 @@ pub fn save_gateway_group(group: GroupInput) -> CommandResult<Option<GatewayPayl
         "模型组已保存。",
         "模型组更新未完全完成",
         refresh_group_agents(apply::save_group(&GatewayStore::default(), &group)),
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_group_settings(
+    settings: GroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "模型组已保存。",
+        "模型组更新未完全完成",
+        refresh_group_agents(apply::save_group_settings(
+            &GatewayStore::default(),
+            &settings,
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn reorder_gateway_group_members(
+    id: String,
+    models: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "成员顺序已保存。",
+        "保存成员顺序失败",
+        refresh_agents(apply::reorder_group_members(
+            &GatewayStore::default(),
+            &id,
+            &models,
+        )),
     )
 }
 
