@@ -638,25 +638,77 @@ fn fixed_schema_rejects_unknown_fields_counts_non_uuid_ids_and_oversized_payload
     let mut mismatched = base.clone();
     mismatched["date"] = json!("2026-11-03");
     bad.push(mismatched);
+    for payload in bad {
+        assert_eq!(fixture.call(&payload)["status"], "failed");
+    }
+    // 超过项数上限的集合在紧凑 JSON 上先超出 512 KiB，入口按 core-limit 拒绝。
     let mut too_many = base.clone();
     too_many["entry"]["core"]["aliases"] = Value::Object(
         (1..=MAX_SESSIONS + 1)
             .map(|number| (format!("00000000-0000-4000-8000-{number:012x}"), json!(SESSION)))
             .collect(),
     );
-    bad.push(too_many);
+    assert_eq!(
+        fixture.call(&too_many),
+        json!({"status":"failed","code":"core-limit"})
+    );
     let mut too_large = base.clone();
     too_large["entry"]["detail"] = json!("x".repeat(MAX_DETAIL_BYTES + 1));
-    bad.push(too_large);
-    for payload in bad {
-        assert_eq!(fixture.call(&payload)["status"], "failed");
-    }
+    assert_eq!(
+        fixture.call(&too_large),
+        json!({"status":"failed","code":"detail-limit"})
+    );
     assert_eq!(
         fs::read_dir(fixture.settings.parent().unwrap())
             .unwrap()
             .count(),
         0
     );
+}
+
+#[test]
+fn core_validate_rejects_each_collection_above_the_session_limit() {
+    let id = |number: usize| format!("00000000-0000-4000-8000-{number:012x}");
+    let core = || entry(TODAY, "")["core"].clone();
+    let session = core()["sessions"][0].clone();
+    let mut cases = Vec::new();
+    let mut sessions = core();
+    sessions["sessions"] = json!(vec![session; MAX_SESSIONS + 1]);
+    cases.push(("sessions", sessions));
+    let mut info = core();
+    info["sessionInfo"] = Value::Object(
+        (1..=MAX_SESSIONS + 1)
+            .map(|number| (id(number), json!({"role":"main"})))
+            .collect(),
+    );
+    cases.push(("sessionInfo", info));
+    let mut aliases = core();
+    aliases["aliases"] = Value::Object(
+        (1..=MAX_SESSIONS + 1)
+            .map(|number| (id(number), json!(SESSION)))
+            .collect(),
+    );
+    cases.push(("aliases", aliases));
+    for (name, value) in cases {
+        let parsed: Core = serde_json::from_value(value).unwrap();
+        // 直接校验 Core，不经过入口的 512 KiB 预检，才能走到项数上限。
+        assert!(
+            matches!(parsed.validate(), Err(ArchiveError::Failed("session-limit"))),
+            "{name}"
+        );
+    }
+    // 恰好到上限时不按项数拒绝，交给后面的总量检查。
+    let mut at_limit = core();
+    at_limit["aliases"] = Value::Object(
+        (1..=MAX_SESSIONS)
+            .map(|number| (id(number), json!(SESSION)))
+            .collect(),
+    );
+    let parsed: Core = serde_json::from_value(at_limit).unwrap();
+    assert!(matches!(
+        parsed.validate(),
+        Err(ArchiveError::Failed("core-limit"))
+    ));
 }
 
 #[test]
