@@ -338,3 +338,66 @@ async fn helper_reported_usage_does_not_mask_compaction_errors_or_retry() {
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
 }
+
+/// #3333：Responses WebSocket 路径也要按同一口径给 Codex 打标记。Codex 只在握手响应里读
+/// X-Reasoning-Included，整条连接都按它判断上报用量是否已含推理。
+#[tokio::test]
+async fn helper_reported_usage_marks_websocket_handshake() {
+    let _log_guard = crate::request_log::request_log_test_guard();
+    let _settings_guard = crate::paths::settings_path_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let _restore = RestoreSettings(crate::paths::set_settings_path_for_tests(Some(
+        path.clone(),
+    )));
+    // WS 默认关，这里测打开之后的握手。
+    let _gateway = crate::gateway::store::GatewayPathTestScope::new(temp.path());
+    let enabled_ws: crate::gateway::store::GatewaySettings =
+        serde_json::from_value(json!({"version":3,"responsesWebsocket":true,"autoModels":false})).unwrap();
+    crate::gateway::store::GatewayStore::default().save(&enabled_ws).unwrap();
+    for (originator, enabled, master, marked) in [
+        ("Codex Desktop", true, true, true),
+        ("codex_cli_rs", true, true, true),
+        ("fixture-other", true, true, false),
+        ("Codex Desktop", false, true, false),
+        ("Codex Desktop", true, false, false),
+    ] {
+        let upstream = MockServer::start().await;
+        write_settings(&path, &upstream.uri(), enabled, master, false, false);
+        crate::builtin_takeover::invalidate();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, remote) = listener.accept().await.unwrap();
+            let _ = handle_helper_connection(stream, Some(remote)).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let raw = format!(
+            "GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOriginator: {originator}\r\n\r\n"
+        );
+        client.write_all(raw.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while find_header_end(&received).is_none() {
+            let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read > 0, "握手响应没读完：{}", String::from_utf8_lossy(&received));
+            received.extend_from_slice(&buffer[..read]);
+        }
+        let headers = String::from_utf8_lossy(&received[..find_header_end(&received).unwrap()]).to_string();
+        assert!(headers.starts_with("HTTP/1.1 101"), "{originator} {enabled} {master}: {headers}");
+        assert_eq!(
+            header_value_from_headers(&headers, "x-reasoning-included").is_some(),
+            marked,
+            "{originator} {enabled} {master}: {headers}"
+        );
+        assert_eq!(
+            header_value_from_headers(&headers, "x-codexplus-compaction-usage"),
+            marked.then_some("reported".into())
+        );
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+}
