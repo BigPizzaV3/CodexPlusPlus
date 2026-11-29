@@ -3270,15 +3270,7 @@ async fn handle_protocol_proxy_connection_inner(
     opener: ProxyOpener,
     hops_through_gateway: bool,
 ) -> anyhow::Result<()> {
-    let codex_usage_policy = !matches!(&opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
-        && session_headers.client_identity.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("originator")
-                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
-        })
-        && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
-            settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
-        })
-        && !crate::extension_gateway::builtin_replaced("builtin:reported-usage-compaction");
+    let codex_usage_policy = codex_reported_usage_policy(&opener, session_headers.client_identity);
     // 直连代理只在「本地代理 → 网关」这一跳带 Codex 的身份头，让网关再转给上游（#2783）；
     // 直连普通供应商的代理路径保持原样，不额外透传。
     if matches!(opener, ProxyOpener::Legacy) && !hops_through_gateway {
@@ -5677,8 +5669,23 @@ async fn handle_chat_completions_proxy_connection(
     Ok(())
 }
 
+/// 「按上报用量判断压缩（实验）」对这个请求是否生效：原生 Codex 客户端（看 originator），
+/// 增强总开关和实验开关都开着，内置拓展没被替换；经网关的其他 Agent 不算。
+/// HTTP 和 Responses WebSocket 两条路径共用（#3333）。
+pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity: &[(String, String)]) -> bool {
+    !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
+        && client_identity.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("originator")
+                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
+        })
+        && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
+            settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
+        })
+        && !crate::extension_gateway::builtin_replaced("builtin:reported-usage-compaction")
+}
+
 // 第二个标记区分用户主动选择的本地口径，不能把它记成上游原本提供的事实。
-fn response_usage_headers(upstream_reasoning_included: bool, codex_usage_policy: bool) -> &'static str {
+pub(crate) fn response_usage_headers(upstream_reasoning_included: bool, codex_usage_policy: bool) -> &'static str {
     if upstream_reasoning_included {
         "X-Reasoning-Included: true\r\n"
     } else if codex_usage_policy {
