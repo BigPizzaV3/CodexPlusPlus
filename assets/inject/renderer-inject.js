@@ -14525,6 +14525,7 @@ ${key} = ${value}`]);
     globMatches: () => globMatches,
     groupDisplayName: () => groupDisplayName,
     groupMemberDropOrder: () => groupMemberDropOrder,
+    groupMemberKeys: () => groupMemberKeys,
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
@@ -14545,6 +14546,7 @@ ${key} = ${value}`]);
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
     parseContextWindow: () => parseContextWindow,
@@ -14908,14 +14910,35 @@ ${key} = ${value}`]);
   function canReorderGroupMembers({ mode, members }) {
     return (mode === "inOrder" || mode === "rotate") && members.length > 1;
   }
+  function groupMemberKeys(members) {
+    const seen = /* @__PURE__ */ new Map();
+    return members.map(({ model }) => {
+      const count = seen.get(model) ?? 0;
+      seen.set(model, count + 1);
+      return count === 0 ? model : `${model}
+${count + 1}`;
+    });
+  }
   function groupMemberDropOrder(group, active, over) {
     if (!canReorderGroupMembers(group) || !over || active === over) return null;
-    const models = group.members.map((member) => member.model);
-    const from = models.indexOf(active);
-    const to = models.indexOf(over);
+    const keys = groupMemberKeys(group.members);
+    const from = keys.indexOf(active);
+    const to = keys.indexOf(over);
     if (from < 0 || to < 0) return null;
+    const models = group.members.map((member) => member.model);
     models.splice(to, 0, ...models.splice(from, 1));
     return models;
+  }
+  function orderGroupMembers(members, models) {
+    if (members.length !== models.length) return null;
+    const remaining = [...members];
+    const ordered = [];
+    for (const model of models) {
+      const index = remaining.findIndex((member) => member.model === model);
+      if (index < 0) return null;
+      ordered.push(...remaining.splice(index, 1));
+    }
+    return ordered;
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { readAppSource } from "./app-source.test-helper.ts";
-import { groupMemberDropOrder, type GroupMode } from "./gateway-model.ts";
+import { groupMemberDropOrder, groupMemberKeys, orderGroupMembers, type GroupMode } from "./gateway-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
@@ -57,10 +57,21 @@ test("模型组仅在依次和轮换模式提交有效移位", () => {
   assert.equal(groupMemberDropOrder({ ...group, members: members.slice(0, 1) }, "a/model", "b/model"), null);
   assert.deepEqual(members.map((member) => member.model), ["a/model", "b/model", "c/model"]);
 
+  // 旧数据里重复的成员：标识不撞，按出现次数移位和对回成员。
+  const duplicated = [{ model: "a/model", weight: 1 }, { model: "b/model", weight: 1 }, { model: "a/model", weight: 2 }];
+  const keys = groupMemberKeys(duplicated);
+  assert.equal(new Set(keys).size, 3);
+  assert.equal(keys[0], "a/model");
+  assert.deepEqual(groupMemberDropOrder({ mode: "inOrder", members: duplicated }, keys[2], keys[0]), ["a/model", "a/model", "b/model"]);
+  assert.deepEqual(orderGroupMembers(duplicated, ["b/model", "a/model", "a/model"])?.map((member) => member.weight), [1, 1, 2]);
+  assert.equal(orderGroupMembers(duplicated, ["b/model", "a/model", "c/model"]), null);
+
   const page = read("GatewayPage.tsx");
   assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models \}/);
   assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models \}/);
   assert.doesNotMatch(page, /preserveMemberOrder/);
+  assert.match(page, /key=\{memberKeys\[index\]\}/);
+  assert.match(page, /<SortableContext items=\{memberKeys\}/);
   assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\} \}, t\("恢复默认"\)/);
 });
 

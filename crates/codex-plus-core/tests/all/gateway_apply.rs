@@ -3427,6 +3427,67 @@ fn group_member_reorder_persists_without_replacing_settings() {
 }
 
 #[test]
+fn group_member_reorder_accepts_legacy_duplicate_members() {
+    use codex_plus_core::gateway::apply::reorder_group_members;
+
+    let fixture = fixture(57395);
+    let store = &fixture.ctx.gateway;
+    let (_, id) = save_group(
+        store,
+        &GroupInput {
+            name: "Duplicate fixture".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: "a/model".into(),
+                weight: 1,
+            }],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    // 保存组会去重；旧版本或手改的 gateway.json 里可能留着重复成员。
+    let member = |model: &str, weight| GroupMember {
+        model: model.into(),
+        weight,
+    };
+    store
+        .update(|gateway| {
+            let group = gateway
+                .groups
+                .iter_mut()
+                .find(|group| group.id == id)
+                .unwrap();
+            group.members = vec![
+                member("a/model", 1),
+                member("b/model", 2),
+                member("a/model", 3),
+            ];
+            Ok(())
+        })
+        .unwrap();
+
+    reorder_group_members(
+        store,
+        &id,
+        &["b/model".into(), "a/model".into(), "a/model".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        store.load().unwrap().group(&id).unwrap().members,
+        [member("b/model", 2), member("a/model", 1), member("a/model", 3)]
+    );
+    assert!(
+        reorder_group_members(
+            store,
+            &id,
+            &["b/model".into(), "a/model".into(), "b/model".into()]
+        )
+        .is_err(),
+        "次数对不上仍算成员已变化"
+    );
+}
+
+#[test]
 fn group_settings_save_preserves_latest_member_order() {
     use codex_plus_core::gateway::apply::{
         GroupSettingsInput, reorder_group_members, save_group_settings,

@@ -15,9 +15,11 @@ import {
   appendGroupMembers,
   batchMemberRows,
   canReorderGroupMembers,
+  orderGroupMembers,
   type BatchMemberRow,
   formatElapsed,
   groupMemberDropOrder,
+  groupMemberKeys,
   groupModeDescription,
   groupModeLabel,
   GROUP_MODEL_PREFIX,
@@ -433,17 +435,16 @@ const GroupCard = memo(function GroupCard({
       setPendingOrder(null);
     }
   };
-  const pendingMembers = pendingOrder?.map((model) => group.members.find((member) => member.model === model));
-  const members = pendingMembers?.length === group.members.length && pendingMembers.every((member) => member !== undefined)
-    ? pendingMembers
-    : group.members;
+  const members = (pendingOrder && orderGroupMembers(group.members, pendingOrder)) ?? group.members;
+  const memberKeys = groupMemberKeys(members);
   const memberList = (
     <ol className="gw-route-members" data-manual={manual} data-sortable={sortable}>
       {members.map((member, index) => (
         <RouteMember
           disabled={orderLocked}
+          id={memberKeys[index]}
           index={index}
-          key={member.model}
+          key={memberKeys[index]}
           manual={manual}
           member={member}
           mode={group.mode}
@@ -502,7 +503,7 @@ const GroupCard = memo(function GroupCard({
       </header>
       {sortable ? (
         <DndContext collisionDetection={routeMemberCollision} onDragCancel={() => setSorting(false)} onDragEnd={finishDrag} onDragStart={() => setSorting(true)} sensors={sensors}>
-          <SortableContext items={members.map((member) => member.model)} strategy={verticalListSortingStrategy}>
+          <SortableContext items={memberKeys} strategy={verticalListSortingStrategy}>
             {memberList}
           </SortableContext>
         </DndContext>
@@ -513,6 +514,7 @@ const GroupCard = memo(function GroupCard({
 
 /** 组里的一个成员：先后 / 手动选中、供应商与模型、状态、额度、平均耗时。 */
 function RouteMember({
+  id,
   member,
   index,
   mode,
@@ -523,6 +525,7 @@ function RouteMember({
   disabled,
   onPick,
 }: {
+  id: string;
   member: GroupMember;
   index: number;
   mode: GroupMode;
@@ -534,7 +537,7 @@ function RouteMember({
   onPick: () => void;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
-    id: member.model,
+    id,
     disabled: !sortable || disabled,
   });
   const quota = target?.entry.quota ?? null;

@@ -683,7 +683,32 @@ fn codex_model_metadata(
             let member_fields: Vec<Map<String, Value>> =
                 member_entries.iter().map(catalog_ui_fields).collect();
             narrow_image_capability(&mut fields, &member_fields);
-            narrow_fast_capability(&mut fields, &member_fields, members.len());
+            let all_support_fast = !members.is_empty()
+                && members.iter().all(|(relay, _)| {
+                    relays
+                        .iter()
+                        .position(|candidate| candidate.id == relay.id)
+                        .and_then(|index| {
+                            member_catalog_entry(gateway, &mut member_catalogs, &relays, index, &model)
+                        })
+                        .is_some_and(|entry| {
+                            entry["service_tiers"].as_array().is_some_and(|tiers| {
+                                tiers.iter().any(|tier| {
+                                    crate::model_suffix::model_speed_tier_is(tier, "priority")
+                                })
+                            }) || entry["additional_speed_tiers"]
+                                .as_array()
+                                .is_some_and(|tiers| {
+                                    tiers.iter().any(|tier| {
+                                        crate::model_suffix::model_speed_tier_is(tier, "fast")
+                                    })
+                                })
+                        })
+                });
+            if !all_support_fast {
+                fields.insert("service_tiers".into(), json!([]));
+                fields.insert("additional_speed_tiers".into(), json!([]));
+            }
             if members
                 .iter()
                 .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
@@ -724,24 +749,23 @@ fn codex_model_metadata(
                 );
                 fields.insert("codex_plus_group".into(), json!("自动组"));
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
-                // 回退时也可能用到每个成员，图片和 Fast 不能只看目录首选。
-                let members = route::codex_model_members(gateway, binding, &model);
-                let member_fields: Vec<Map<String, Value>> = members
-                    .iter()
-                    .filter_map(|(member, member_upstream)| {
-                        let index = relays.iter().position(|relay| relay.id == member.id)?;
-                        member_catalog_entry(
-                            gateway,
-                            &mut member_catalogs,
-                            &relays,
-                            index,
-                            member_upstream,
-                        )
-                    })
-                    .map(|entry| catalog_ui_fields(&entry))
-                    .collect();
+                // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集。
+                let member_fields: Vec<Map<String, Value>> =
+                    route::codex_model_members(gateway, binding, &model)
+                        .iter()
+                        .filter_map(|(member, member_upstream)| {
+                            let index = relays.iter().position(|relay| relay.id == member.id)?;
+                            member_catalog_entry(
+                                gateway,
+                                &mut member_catalogs,
+                                &relays,
+                                index,
+                                member_upstream,
+                            )
+                        })
+                        .map(|entry| catalog_ui_fields(&entry))
+                        .collect();
                 narrow_image_capability(&mut fields, &member_fields);
-                narrow_fast_capability(&mut fields, &member_fields, members.len());
             } else {
                 fields.insert("display_name".into(), json!(display));
                 fields.insert("codex_plus_group_id".into(), Value::Null);
@@ -1032,38 +1056,6 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         }
     }
     fields
-}
-
-fn narrow_fast_capability(
-    fields: &mut Map<String, Value>,
-    members: &[Map<String, Value>],
-    member_count: usize,
-) {
-    const FAST_TIERS: [(&str, &str); 2] = [
-        ("service_tiers", "priority"),
-        ("additional_speed_tiers", "fast"),
-    ];
-    let supports_fast = |member: &Map<String, Value>| {
-        FAST_TIERS.iter().any(|(key, name)| {
-            member
-                .get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|tiers| {
-                    tiers
-                        .iter()
-                        .any(|tier| crate::model_suffix::model_speed_tier_is(tier, name))
-                })
-        })
-    };
-    if members.is_empty() || members.len() != member_count || !members.iter().all(supports_fast) {
-        for (key, name) in FAST_TIERS {
-            if let Some(tiers) = fields.get_mut(key).and_then(Value::as_array_mut) {
-                tiers.retain(|tier| !crate::model_suffix::model_speed_tier_is(tier, name));
-            } else {
-                fields.insert(key.into(), json!([]));
-            }
-        }
-    }
 }
 
 /// 一项会发给几家（模型组、多家自动切换、未知声明按默认模型兜底）时，图片能力取各家的交集：
@@ -4595,15 +4587,22 @@ fn ordered_group_members<'a, T>(
     current: impl IntoIterator<Item = (&'a str, T)>,
     models: &[String],
 ) -> anyhow::Result<Vec<T>> {
-    let mut current: BTreeMap<_, _> = current.into_iter().collect();
-    if current.len() < 2 || current.len() != models.len() {
+    // 旧数据里同一个成员可能出现多次：按出现次数逐个对上，不当作成员变化。
+    let mut remaining: BTreeMap<&str, std::collections::VecDeque<T>> = BTreeMap::new();
+    let mut count = 0;
+    for (model, value) in current {
+        remaining.entry(model).or_default().push_back(value);
+        count += 1;
+    }
+    if count < 2 || count != models.len() {
         bail!("模型组成员已变化，请按最新列表重新排序");
     }
     models
         .iter()
         .map(|model| {
-            current
-                .remove(model.as_str())
+            remaining
+                .get_mut(model.as_str())
+                .and_then(std::collections::VecDeque::pop_front)
                 .ok_or_else(|| anyhow::anyhow!("模型组成员已变化，请按最新列表重新排序"))
         })
         .collect()
