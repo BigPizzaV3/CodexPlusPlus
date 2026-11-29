@@ -61,6 +61,8 @@ import {
   type GatewayProxyMode,
 } from "./ProviderExtrasDialog";
 import { ProviderTestDialog } from "./ProviderTestDialog";
+import { ModelPicker, type PickerState } from "./ProviderFormDialog";
+import { pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
   builtinEntryToImportDocument,
@@ -1595,15 +1597,15 @@ function RelayProfileEditor({
       setActiveImportDraft({ ...activeImportDraft, index: activeImportDraft.index - 1 });
     }
   };
-  const addModelWindowRows = (rows: ModelWindowRow[]) => {
-    const merged = mergeModelWindowRows(modelWindowRows, rows);
+  const addModelWindowRows = (rows: ModelWindowRow[], base: SortableModelWindowRow[] = modelWindowRows) => {
+    const merged = mergeModelWindowRows(base, rows);
     modelSlugOriginsRef.current = merged.map((row) => {
-      const currentIndex = modelWindowRows.findIndex((current) => current.model.trim() === row.model.trim());
+      const currentIndex = base.findIndex((current) => current.model.trim() === row.model.trim());
       return currentIndex >= 0 ? modelSlugOriginsRef.current[currentIndex] || row.model.trim() : row.model.trim();
     });
     // 上游获取的行窗口/压缩列一律为空：内置命中时立即回填（同一回填裁决）
     setModelWindowRows(merged.map((row) => {
-      const current = modelWindowRows.find((existing) => existing.model.trim() === row.model.trim());
+      const current = base.find((existing) => existing.model.trim() === row.model.trim());
       const sortableRow = withModelRowSortId(row, current?.sortId);
       if (row.window.trim() && row.autoCompact.trim()) return sortableRow;
       const entry = builtinIndex.get(modelMetadataKey(row.model));
@@ -1616,6 +1618,24 @@ function RelayProfileEditor({
           }
         : sortableRow;
     }));
+  };
+  // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
+  // 留下的行连同窗口、压缩、图片处理原样保留。
+  const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  const applyPickedModels = (models: string[]) => {
+    const keep = new Set(models);
+    const kept = modelWindowRows
+      .map((row, index) => ({ row, index }))
+      .filter(({ row }) => !row.model.trim() || keep.has(row.model.trim()));
+    if (kept.length !== modelWindowRows.length && metadataImportTarget) closeModelMetadataImport();
+    const base = kept.map(({ row }) => row);
+    modelSlugOriginsRef.current = kept.map(({ index }) => modelSlugOriginsRef.current[index] || "");
+    const existing = new Set(base.map((row) => row.model.trim()));
+    addModelWindowRows(
+      models.filter((model) => !existing.has(model)).map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" })),
+      base,
+    );
+    setUpstreamPicker(null);
   };
   const appendEmptyModelRow = () => {
     modelSlugOriginsRef.current = [...modelSlugOriginsRef.current, ""];
@@ -1905,7 +1925,8 @@ function RelayProfileEditor({
                       modelAutoCompact: serializedRows.modelAutoCompact,
                     });
                     if (models?.length) {
-                      addModelWindowRows(models.map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" })));
+                      const existing = modelWindowRows.map((row) => row.model.trim()).filter(Boolean);
+                      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
                     }
                   }}
                   type="button"
@@ -1925,6 +1946,9 @@ function RelayProfileEditor({
                 </button>
               </span>
             </h4>
+            {upstreamPicker ? (
+              <ModelPicker onApply={(models) => applyPickedModels(models)} picker={upstreamPicker} setPicker={setUpstreamPicker} />
+            ) : null}
             {modelWindowRows.length >= 12 ? (
               <Input
                 aria-label={t("搜索模型")}

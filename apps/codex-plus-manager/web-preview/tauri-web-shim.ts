@@ -791,6 +791,9 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       const count = param === null ? 0 : Number(param) > 1 ? Number(param) : 2;
       return ok({ version: 1, ads: demoAds, topAds: demoAds.filter((ad) => ad.type === "sponsor").slice(0, count) }) as T;
     }
+    case "fetch_relay_profile_models":
+      // 「从上游获取」先列出来勾选：演示上游比列表多几个模型。
+      return ok({ models: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-reasoner", "deepseek-chat"] }) as T;
     case "load_settings":
     case "save_settings":
     case "reset_settings":
