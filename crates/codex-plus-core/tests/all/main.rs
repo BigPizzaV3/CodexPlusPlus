@@ -30,6 +30,7 @@ mod builtin_extensions;
 mod bundled_extensions;
 mod bundled_builtins;
 mod capacity_auto_retry_settings;
+mod catalog_required_fields;
 mod cdp_bridge;
 mod claude_page_api_contract;
 mod claude_page_extensions;
