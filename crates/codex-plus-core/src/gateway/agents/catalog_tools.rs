@@ -274,6 +274,34 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     Ok(())
 }
 
+/// Codex 的档位名 → pi-ai 的 `reasoningEfforts`（档位名 → 分派时发送的写法）。
+///
+/// pi-ai 只认 off / minimal / low / medium / high / xhigh / max 这七个档位名，
+/// 而网关的 Chat 入站把表里没有的档位名一律当成 medium（`chat_inbound::reasoning_effort`），
+/// 所以发出去的写法只能落在它认的那几个上，不能自己造词。
+///
+/// - `none` 是「不发思考参数」，对应 `off` 的空值（pi-ai 文档里 off 就是这样示意）；
+/// - `ultra` 没有别的档位名可用，借 `max` 的位置、发 `max`，由网关按上游实有档位收敛；
+/// - 同时有 `max` 和 `ultra` 时只认 `max`，不把两档并成一档；
+/// - 没有非 off 档位就不写：pi-ai 拒绝只有 off 的表，宁可让该模型没有档位可选。
+fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
+    let has = |level: &str| levels.iter().any(|item| item == level);
+    let mut efforts = Map::new();
+    if has("none") {
+        efforts.insert("off".to_string(), Value::Null);
+    }
+    for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        if has(level) {
+            efforts.insert(level.to_string(), json!(level));
+        }
+    }
+    if !has("max") && has("ultra") {
+        efforts.insert("max".to_string(), json!("max"));
+    }
+    let thinking = efforts.keys().any(|level| level != "off");
+    thinking.then_some(Value::Object(efforts))
+}
+
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
     let models: Vec<Value> = wiring
         .models
@@ -286,6 +314,11 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
                 entry["maxTokens"] = json!(output_limit(window));
+            }
+            // 有档位元数据才写：选择器只给声明过档位的模型显示「推理强度」。
+            // 合并后的档位表跨供应商取并集，只保证「至少有一档」，不保证每家都支持同一个档位。
+            if let Some(efforts) = dsh_reasoning_efforts(&model.reasoning_levels) {
+                entry["reasoningEfforts"] = efforts;
             }
             entry
         })
@@ -2160,6 +2193,54 @@ mod tests {
         odd.put(".dsh/cordis.patch.yml", "foo: bar\n");
         let mut set = FileSet::new();
         assert!((DSH.write)(&odd.env, &wiring("dsh"), &mut set).is_err());
+    }
+
+    #[test]
+    fn dsh_reasoning_efforts_translate_codex_levels() {
+        let levels = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            dsh_reasoning_efforts(&levels(&["none", "low", "high", "max"])),
+            Some(json!({ "off": null, "low": "low", "high": "high", "max": "max" }))
+        );
+        // ultra 没有自己的档位名，借 max 的位置、发 max（发 ultra 会被网关当成 medium）
+        assert_eq!(
+            dsh_reasoning_efforts(&levels(&["none", "ultra"])),
+            Some(json!({ "off": null, "max": "max" }))
+        );
+        // 同时有 max / ultra 时只保留 max，不把两档合成一档
+        assert_eq!(
+            dsh_reasoning_efforts(&levels(&["max", "ultra"])),
+            Some(json!({ "max": "max" }))
+        );
+        // 写出去的写法必须都是网关认得的，不能凭空造词
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+            let Some(efforts) = dsh_reasoning_efforts(&levels(&[level])) else {
+                continue;
+            };
+            for wire in efforts.as_object().unwrap().values().filter_map(Value::as_str) {
+                assert!(
+                    ["minimal", "low", "medium", "high", "xhigh", "max"].contains(&wire),
+                    "{level} → {wire}"
+                );
+            }
+        }
+        // 只有 none、或没有档位：不写，pi-ai 不接受只有 off 的表
+        assert_eq!(dsh_reasoning_efforts(&levels(&["none"])), None);
+        assert_eq!(dsh_reasoning_efforts(&[]), None);
+    }
+
+    #[test]
+    fn dsh_block_declares_reasoning_efforts_per_model() {
+        let mut model = wiring("dsh");
+        model.models[0].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string()];
+        let block = dsh_block(&model, None);
+        assert!(block.contains("reasoningEfforts:"), "{block}");
+        assert!(block.contains("off: null"), "{block}");
+        assert!(block.contains("low: \"low\""), "{block}");
+        // 没有档位元数据的模型不写这个字段，选择器就不出现这一行
+        let plain = dsh_block(&wiring("dsh"), None);
+        assert_eq!(plain.matches("reasoningEfforts").count(), 0, "{plain}");
     }
 
     #[test]
