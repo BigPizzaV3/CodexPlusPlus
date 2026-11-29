@@ -641,8 +641,12 @@ fn codex_model_metadata(
             continue;
         }
         // 限定名归指定的供应商；裸名用自动组的目录首选，未设置排序时沿用池顺序。
-        let Some((index, upstream, providers)) =
-            route::codex_model_route(gateway, binding, &relays, &model)
+        let Some(route::CodexModelRoute {
+            index,
+            upstream,
+            providers,
+            shared_bare,
+        }) = route::codex_model_route(gateway, binding, &relays, &model)
         else {
             // 未知声明使用默认模型的候选能力，但不推断供应商归属。
             let members = if binding.selection_for(&model).is_some() {
@@ -705,7 +709,7 @@ fn codex_model_metadata(
             .filter(|name| !name.eq_ignore_ascii_case(&upstream))
             .map(str::to_string)
             .unwrap_or_else(|| pretty_model_name(&upstream));
-        if providers > 1 && upstream == model {
+        if shared_bare {
             if route::active_auto_group(gateway, &model).is_some() {
                 // 多家自动切换入口单独一组，按自动组的设置路由。
                 let marked = if gateway.model_suffix {
@@ -751,7 +755,7 @@ fn codex_model_metadata(
                 .filter(|candidate| {
                     route::relay_models(*candidate)
                         .iter()
-                        .any(|known| known.eq_ignore_ascii_case(&upstream))
+                        .any(|known| known.eq_ignore_ascii_case(&model))
                 })
                 .any(|candidate| crate::relay_config::upstream_rejects_tool_search(*candidate))
                 || route::codex_model_members(gateway, binding, &model)
@@ -1035,13 +1039,12 @@ fn narrow_fast_capability(
     members: &[Map<String, Value>],
     member_count: usize,
 ) {
+    const FAST_TIERS: [(&str, &str); 2] = [
+        ("service_tiers", "priority"),
+        ("additional_speed_tiers", "fast"),
+    ];
     let supports_fast = |member: &Map<String, Value>| {
-        [
-            ("service_tiers", "priority"),
-            ("additional_speed_tiers", "fast"),
-        ]
-        .iter()
-        .any(|(key, name)| {
+        FAST_TIERS.iter().any(|(key, name)| {
             member
                 .get(*key)
                 .and_then(Value::as_array)
@@ -1053,8 +1056,13 @@ fn narrow_fast_capability(
         })
     };
     if members.is_empty() || members.len() != member_count || !members.iter().all(supports_fast) {
-        fields.insert("service_tiers".into(), json!([]));
-        fields.insert("additional_speed_tiers".into(), json!([]));
+        for (key, name) in FAST_TIERS {
+            if let Some(tiers) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                tiers.retain(|tier| !crate::model_suffix::model_speed_tier_is(tier, name));
+            } else {
+                fields.insert(key.into(), json!([]));
+            }
+        }
     }
 }
 
@@ -4726,6 +4734,8 @@ pub struct AutoGroupSettingsInput {
     pub pick: Option<String>,
 }
 
+/// 局部更新指定模型的自动组。模型名不区分大小写，省略字段沿用当前值。
+/// 独立的启停状态和成员顺序由各自的命令保存。
 pub fn save_auto_group_settings(
     store: &GatewayStore,
     model: &str,
