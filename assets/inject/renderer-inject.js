@@ -26049,10 +26049,14 @@ ${entry.proxy ?? ""}${access}`)}`;
     const matches = exact.length ? exact : models.filter((model) =>
       codexPlusModelPickerNativeLabelKey(codexPlusModelMetadata(model)?.displayName || model) === labelKey);
     if (matches.length !== 1) return null;
-    const selected = document.querySelector('[data-app-action-sidebar-thread-active="true"]');
-    const host = selected?.getAttribute("data-app-action-sidebar-thread-host-id");
-    if (host && host !== "local") return null;
     const threadId = composer.getAttribute("data-composer-placement") === "home" ? "" : codexPlusCurrentSessionId();
+    if (threadId) {
+      // 归属只认 currentSessionRef 对同一会话解析出的 host_id。侧栏收起或会话不在列表时它只能从地址取 ID、
+      // 没有 host_id，侧栏选中项也可能是别的会话；归属不明一律不当作本机，避免把远端会话按本机目录读写。
+      const ref = currentSessionRef();
+      const refId = normalizedCodexThreadUuid(ref?.session_id) || String(ref?.session_id || "");
+      if (refId !== threadId || ref?.host_id !== "local") return null;
+    }
     const { signature, ...context } = codexThreadContextFromCatalog(runtime, threadId, matches[0]);
     return { ...context, effectiveWindow: context.effectiveWindow ?? context.config.model_context_window, threadId, label };
   }
