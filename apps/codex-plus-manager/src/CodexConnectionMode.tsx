@@ -27,6 +27,8 @@ import { confirmRemoveRelayProfile, multiLaunchSupported, relayProfileConfigBrie
 import { duplicateRelayProfile, isAggregateRelayProfile, relayProviderView } from "./relay-profile-editing";
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, type CodexUnifiedProvider } from "./codex-unified-providers";
+import { reorderProviderSlots } from "./provider-pool-layout";
+import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { t, tf } from "@/i18n";
 
 export type CodexConnectionMode = "aggregate" | "direct";
@@ -213,10 +215,14 @@ export function CodexProviderList({
     () => buildCodexUnifiedProviders(profiles, entries, { activeOfficialExternalId }),
     [profiles, entries, activeOfficialExternalId],
   );
-  const primaryItems = useMemo(
-    () => unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item))),
-    [unified, mode],
-  );
+  const primaryItems = useMemo(() => {
+    const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
+    if (mode !== "aggregate") return items;
+    // 聚合按共享供应商的顺序列：本地服务按这个顺序选供应商，自动组也按它依次尝试。
+    const poolOrder = new Map((payload?.pool ?? []).map((entry, index) => [entry.id, index]));
+    const rank = (item: CodexUnifiedProvider) => poolOrder.get(item.poolEntry?.id ?? "") ?? Number.MAX_SAFE_INTEGER;
+    return items.map((item, index) => ({ item, index })).sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index).map(({ item }) => item);
+  }, [unified, mode, payload]);
   const foldedItems = useMemo(
     () => unified.filter((item) => (mode === "aggregate" ? !codexItemSupportsAggregate(item) : !codexItemSupportsDirect(item))),
     [unified, mode],
@@ -245,6 +251,25 @@ export function CodexProviderList({
     );
   }
 
+  // 拖动排序：聚合调整共享供应商的顺序（只换这几家所在的位置，隐藏的其他 Agent 供应商不动）；
+  // 直连调整直连供应商的排列顺序。
+  const reorderPool = (keys: string[]) => {
+    const byKey = new Map(primaryItems.map((item) => [item.key, item.poolEntry?.id]));
+    const ids = keys.map((key) => byKey.get(key)).filter((id): id is string => Boolean(id));
+    const all = (payload?.pool ?? []).map((entry) => entry.id);
+    const next = reorderProviderSlots(all, ids);
+    if (next.join("\n") === all.join("\n")) return;
+    return run("reorder", "reorder_gateway_providers", { ids: next }, t("调整顺序"), true);
+  };
+  const reorderProfiles = (keys: string[]) => {
+    const ids = keys.map((key) => key.replace(/^relay:/, ""));
+    const all = form.relayProfiles.map((profile) => profile.id);
+    const next = reorderProviderSlots(all, ids);
+    if (next.join("\n") === all.join("\n")) return;
+    const byId = new Map(form.relayProfiles.map((profile) => [profile.id, profile]));
+    return onFormChange({ ...form, relayProfiles: next.map((id) => byId.get(id)!) });
+  };
+
   const openPoolDialog = (next: PoolProviderDialogState) => {
     setEditHostUsed(true);
     setPoolDialog(next);
@@ -258,7 +283,7 @@ export function CodexProviderList({
     if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
   };
 
-  const renderRow = (item: CodexUnifiedProvider, folded: boolean) => {
+  const renderRow = (item: CodexUnifiedProvider, folded: boolean, sortProps?: SortableRowProps) => {
     const { profile, poolEntry: entry } = item;
     const isChatgptAccount = entry?.account === "chatgpt";
     const enabled = entry ? providerEnabled(entry) : true;
@@ -310,6 +335,7 @@ export function CodexProviderList({
         muted={muted}
         onClick={onRowClick}
         title={maskAccountName(item.name)}
+        {...sortProps}
       >
         {folded ? null : mode === "aggregate" && entry ? (
           <Switch
@@ -438,7 +464,25 @@ export function CodexProviderList({
       ) : null}
       <CxCard>
         {primaryItems.length ? (
-          primaryItems.map((item) => renderRow(item, false))
+          mode === "aggregate" ? (
+            <SortableRows
+              getId={(item) => item.key}
+              items={primaryItems}
+              onReorder={reorderPool}
+              renderRow={(item, props) => renderRow(item, false, props)}
+              title={t("拖动排序：同一个模型有多家时按这个顺序尝试")}
+            />
+          ) : (
+            <>
+              <SortableRows
+                getId={(item) => item.key}
+                items={primaryItems.filter((item) => item.profile)}
+                onReorder={reorderProfiles}
+                renderRow={(item, props) => renderRow(item, false, props)}
+              />
+              {primaryItems.filter((item) => !item.profile).map((item) => renderRow(item, false))}
+            </>
+          )
         ) : (
           <CxEmpty
             detail={mode === "direct"

@@ -29,6 +29,8 @@ import {
 } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { entriesForPage } from "./provider-owner";
+import { reorderProviderSlots } from "./provider-pool-layout";
+import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { OwnerBadge, useShowOtherAgents } from "./ProviderOwner";
 import { credentialMenuLabel, credentialSummary, hasCredentialSettings } from "./ProviderCredentials";
 import { ProviderCredentialsHost } from "./ProviderCredentialsHost";
@@ -249,7 +251,15 @@ export function ClaudeProviders({
   const primaryPool = mode === "direct" ? pool.filter(directCapable) : pool;
   const foldedPool = mode === "direct" ? pool.filter((entry) => !directCapable(entry)) : [];
 
-  const renderProviderRow = (entry: GatewayPoolEntry, folded: boolean) => {
+  // 聚合时可以拖动排序：只换列出来的这几家所在的位置，隐藏的其他 Agent 供应商不动。
+  const reorderPool = (ids: string[]) => {
+    const all = allPool.map((entry) => entry.id);
+    const next = reorderProviderSlots(all, ids);
+    if (next.join("\n") === all.join("\n")) return;
+    return run("reorder", "reorder_gateway_providers", { ids: next }, t("调整顺序"), true);
+  };
+
+  const renderProviderRow = (entry: GatewayPoolEntry, folded: boolean, sortProps?: SortableRowProps) => {
     const enabled = providerEnabled(entry);
     const on = enabled && !exclude.includes(entry.id);
     const codeDirect = isCode && codeMode === "direct" && directPoolId === entry.id;
@@ -285,6 +295,7 @@ export function ClaudeProviders({
         muted={muted}
         onClick={onRowClick}
         title={maskAccountName(entry.name)}
+        {...sortProps}
       >
         {folded ? null : mode === "direct" ? (
           codeDirect ? (
@@ -429,6 +440,14 @@ export function ClaudeProviders({
               >
                 <button className="cx-secondary" onClick={() => setAdding("catalog")} type="button"><Plus />{t("添加供应商")}</button>
               </CxEmpty>
+            ) : mode === "aggregate" ? (
+              <SortableRows
+                getId={(entry) => entry.id}
+                items={primaryPool}
+                onReorder={reorderPool}
+                renderRow={(entry, props) => renderProviderRow(entry, false, props)}
+                title={t("拖动排序：同一个模型有多家时按这个顺序尝试")}
+              />
             ) : (
               primaryPool.map((entry) => renderProviderRow(entry, false))
             )}

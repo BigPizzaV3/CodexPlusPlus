@@ -11,7 +11,7 @@
  *
  * 样式在 cursor-ui.css 的「页面骨架」一节。
  */
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { Plus, Search, X } from "lucide-react";
 import { t } from "./i18n";
 
@@ -89,7 +89,7 @@ export function CxCard({ children, className = "" }: { children: ReactNode; clas
   return <div className={`cx-card ${className}`.trim()}>{children}</div>;
 }
 
-export function CxRow({ icon, title, badges, detail, children, onClick, muted = false, selected = false, className = "", tooltip }: {
+export function CxRow({ icon, title, badges, detail, children, onClick, muted = false, selected = false, className = "", tooltip, handle, rowRef, style, dragging }: {
   icon?: ReactNode;
   title: ReactNode;
   badges?: ReactNode;
@@ -102,6 +102,11 @@ export function CxRow({ icon, title, badges, detail, children, onClick, muted = 
   selected?: boolean;
   className?: string;
   tooltip?: string;
+  /** 拖动排序的把手（见 SortableRows），悬停时出现在行最左边。 */
+  handle?: ReactNode;
+  rowRef?: (node: HTMLDivElement | null) => void;
+  style?: CSSProperties;
+  dragging?: boolean;
 }) {
   const body = (
     <>
@@ -116,7 +121,8 @@ export function CxRow({ icon, title, badges, detail, children, onClick, muted = 
     </>
   );
   return (
-    <div className={`cx-row ${onClick ? "cx-row-clickable" : ""} ${className}`.trim()} data-muted={muted || undefined} data-selected={selected || undefined} title={tooltip}>
+    <div className={`cx-row ${onClick ? "cx-row-clickable" : ""} ${className}`.trim()} data-dragging={dragging || undefined} data-muted={muted || undefined} data-selected={selected || undefined} ref={rowRef} style={style} title={tooltip}>
+      {handle}
       {onClick ? (
         <button className="cx-row-main" onClick={onClick} type="button">{body}</button>
       ) : (
