@@ -216,11 +216,9 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
     }, t("保存组"), true);
   };
   const saveAuto = (group: AutoGroupEntry, patch: GroupSettingsPatch) => {
-    const next = { ...group, ...patch };
-    void run(`auto:${group.id}`, "save_gateway_auto_group", {
+    void run(`auto:${group.id}`, "save_gateway_auto_group_settings", {
       model: group.name,
-      preserveMemberOrder: true,
-      settings: { mode: next.mode, sticky: next.sticky ?? "cache", hideMembers: next.hideMembers ?? false, pick: next.pick ?? "" },
+      settings: patch,
     }, t("保存自动组"), true);
   };
   const remove = async (group: GatewayGroupEntry) => {

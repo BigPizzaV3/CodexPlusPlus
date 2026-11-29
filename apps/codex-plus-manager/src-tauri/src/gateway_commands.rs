@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use codex_plus_core::gateway::activity::{self, ActivitySnapshot};
 use codex_plus_core::gateway::agents::editor::{self, ConfigSnapshot, ConfigView};
-use codex_plus_core::gateway::apply::{self, ApplyContext, GroupInput, GroupSettingsInput, ProviderInput};
+use codex_plus_core::gateway::apply::{
+    self, ApplyContext, GroupInput, GroupSettingsInput, ProviderInput,
+};
 use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
@@ -1558,7 +1560,6 @@ pub struct AutoGroupInput {
 pub fn save_gateway_auto_group(
     model: String,
     settings: AutoGroupInput,
-    preserve_member_order: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "自动组已保存。",
@@ -1568,7 +1569,22 @@ pub fn save_gateway_auto_group(
             &model,
             settings.settings,
             settings.hidden,
-            preserve_member_order.unwrap_or(false),
+        )),
+    )
+}
+
+#[tauri::command]
+pub fn save_gateway_auto_group_settings(
+    model: String,
+    settings: apply::AutoGroupSettingsInput,
+) -> CommandResult<Option<GatewayPayload>> {
+    respond(
+        "自动组已保存。",
+        "自动组更新未完全完成",
+        refresh_group_agents(apply::save_auto_group_settings(
+            &GatewayStore::default(),
+            &model,
+            &settings,
         )),
     )
 }
@@ -2628,7 +2644,10 @@ pub fn save_gateway_group_settings(
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(apply::save_group_settings(&GatewayStore::default(), &settings)),
+        refresh_group_agents(apply::save_group_settings(
+            &GatewayStore::default(),
+            &settings,
+        )),
     )
 }
 
