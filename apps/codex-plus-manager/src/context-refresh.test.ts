@@ -34,7 +34,11 @@ function runtime() {
     setItem: (key: string, value: string) => storage.set(key, value),
     removeItem: (key: string) => storage.delete(key),
   };
-  const view = { id: "thread", label: "Selected", host: "local", placement: "thread" };
+  const view = {
+    id: "thread", label: "Selected", host: "local", placement: "thread",
+    // currentSessionRef 的返回值；null 时按 id / host 组一份侧栏里解析出的引用。
+    ref: null as null | { session_id: string; title: string; host_id?: string | null },
+  };
   const trigger = { getBoundingClientRect: () => ({ width: 80 }), querySelector: () => ({ textContent: view.label }) };
   const composer = { getBoundingClientRect: () => ({ width: 300 }), querySelectorAll: () => [trigger],
     getAttribute: () => view.placement };
@@ -52,9 +56,15 @@ function runtime() {
     window: { __codexSessionDeleteBridge: {}, localStorage: storageApi }, Map, Set,
     document: {
       querySelectorAll: () => [composer],
-      querySelector: () => ({ getAttribute: () => view.host }),
+      // 侧栏选中项始终标着本机：归属不能再从它推断。
+      querySelector: () => ({ getAttribute: () => "local" }),
     },
     codexPlusCurrentSessionId: () => view.id,
+    currentSessionRef: () => view.ref ?? { session_id: view.id, title: "", host_id: view.host },
+    normalizedCodexThreadUuid: (value: unknown) => {
+      const id = String(value || "").trim().replace(/^local:/i, "");
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : "";
+    },
     codexPlusModelMetadata: () => null,
     codexPlusModelPickerNativeLabelKey: (label: string) => label.toLowerCase(),
     codexPlusEmitExtensionEvent: (event: string) => events.push(event),
@@ -121,6 +131,32 @@ describe("runtime context refresh", () => {
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 262144);
     assert.equal(session.read().effectiveWindow, 249036);
     assert.deepEqual(env.events, ["sessionContext/changed", "sessionContext/changed"]);
+  });
+
+  it("does not treat a session with unresolved host as local when the sidebar row is missing", async () => {
+    const env = runtime();
+    const session = env.api.session;
+    const id = "11111111-1111-4111-8111-111111111111";
+    env.view.id = id;
+    env.view.ref = { session_id: `local:${id}`, title: "", host_id: "local" };
+    assert.equal(session.read().threadId, id, "a resolved local ref still counts as local");
+    // 侧栏收起或会话不在列表：currentSessionRef 只能从地址取 ID，没有 host_id。
+    env.view.ref = { session_id: id, title: "" };
+    assert.equal(session.read(), null);
+    await assert.rejects(session.set(id, "selected", 250000), /已切换/);
+    // 侧栏行解析不出归属（冲突 / 未知）时 host_id 为 null。
+    env.view.ref = { session_id: id, title: "", host_id: null };
+    assert.equal(session.read(), null);
+    // 引用指向别的会话（侧栏选中项滞后），即使那条是本机也不能借用它的归属。
+    env.view.ref = { session_id: "22222222-2222-4222-8222-222222222222", title: "", host_id: "local" };
+    assert.equal(session.read(), null);
+    env.view.ref = { session_id: id, title: "", host_id: "remote-ssh:fixture" };
+    assert.equal(session.read(), null);
+    assert.equal(env.storage.size, 0);
+    assert.equal(env.calls.length, 0);
+    // 首页新对话没有会话 ID，仍只读展示目录默认值。
+    env.view.placement = "home";
+    assert.equal(session.read().threadId, "");
   });
 
   it("keeps display fallback separate from native stale-window detection", async () => {
