@@ -598,7 +598,7 @@ impl GatewayGroup {
     }
 }
 
-/// 自动组上用户改过的设置。成员不存：总是池里提供这个模型的那几家，按池顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -613,6 +613,8 @@ pub struct AutoGroupSettings {
     pub hide_members: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pick: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_order: Vec<String>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -898,6 +900,9 @@ pub struct GatewaySettings {
     /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着共享供应商自动变化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_groups: BTreeMap<String, AutoGroupSettings>,
+    /// 路由组新建或切回「依次」时更新的标记，供独立运行的网关进程识别过期的会话固定。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub in_order_revisions: BTreeMap<String, String>,
     /// 收藏的模型（管理器模型下拉里点的星标）：写给 Codex 的模型目录时标出来，Codex 的选择器里也显示星标。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
@@ -948,6 +953,7 @@ impl Default for GatewaySettings {
             local_login_discovery: false,
             responses_websocket: false,
             auto_groups: BTreeMap::new(),
+            in_order_revisions: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
             image_keep_urls: Vec::new(),
@@ -1012,6 +1018,41 @@ impl GatewaySettings {
 
     pub fn group(&self, id: &str) -> Option<&GatewayGroup> {
         self.groups.iter().find(|group| group.id == id)
+    }
+
+    fn record_group_sticky_revisions(&mut self, before: &Self) {
+        if self.groups != before.groups {
+            for group in &self.groups {
+                // 同名重建可以复用 id，但需要新的会话固定标记。
+                let needs_revision = before.group(&group.id).is_none_or(|old| {
+                    group.mode == GroupMode::InOrder && old.mode != GroupMode::InOrder
+                });
+                if needs_revision {
+                    self.in_order_revisions
+                        .insert(group.model_id(), uuid::Uuid::new_v4().to_string());
+                }
+            }
+            for old in &before.groups {
+                if self.group(&old.id).is_none() {
+                    self.in_order_revisions.remove(&old.model_id());
+                }
+            }
+        }
+        if self.auto_groups != before.auto_groups {
+            for (model, old) in &before.auto_groups {
+                // 恢复默认可能删掉设置，此时模式也回到「依次」。
+                if old.mode != GroupMode::InOrder
+                    && self
+                        .auto_groups
+                        .get(model)
+                        .is_none_or(|group| group.mode == GroupMode::InOrder)
+                {
+                    let id = format!("{}{model}", super::route::AUTO_GROUP_PREFIX);
+                    self.in_order_revisions
+                        .insert(id, uuid::Uuid::new_v4().to_string());
+                }
+            }
+        }
     }
 
     /// 给新供应商 / 路由组生成不重复的短名：按名字转小写、空白换成 `-`，重名时加 `-2`、`-3`。
@@ -1261,6 +1302,7 @@ impl GatewayStore {
         let (before, report) = read_store(&self.path)?;
         let mut settings = before.clone();
         let value = edit(&mut settings)?;
+        settings.record_group_sticky_revisions(&before);
         if let Some(previous) = before.active_binding(&ToolId::Codex)
             && let Some(binding) = settings.active_binding(&ToolId::Codex)
             && (before.providers != settings.providers || before.groups != settings.groups

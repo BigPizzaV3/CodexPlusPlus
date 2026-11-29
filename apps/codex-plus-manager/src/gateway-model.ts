@@ -223,6 +223,22 @@ export type GatewayGroupEntry = {
   imageInputModel?: string;
 };
 
+type GroupOrder = Pick<GatewayGroupEntry, "mode" | "members">;
+
+export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
+  return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+}
+
+export function groupMemberDropOrder(group: GroupOrder, active: string, over: string | null): string[] | null {
+  if (!canReorderGroupMembers(group) || !over || active === over) return null;
+  const models = group.members.map((member) => member.model);
+  const from = models.indexOf(active);
+  const to = models.indexOf(over);
+  if (from < 0 || to < 0) return null;
+  models.splice(to, 0, ...models.splice(from, 1));
+  return models;
+}
+
 /** 自动组：池里多家都有的模型各一个，`name` 是模型名，`id` 是 `auto:<小写模型名>`。 */
 export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean };
 

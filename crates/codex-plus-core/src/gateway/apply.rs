@@ -10,7 +10,7 @@
 //!   关闭时切回开启前的供应商并删掉托管供应商。直连模式里切到别的供应商等于断开网关。
 //! - 共享供应商与路由组只存在 `gateway.json`；从直连模式导入是复制，之后互不影响。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -640,9 +640,13 @@ fn codex_model_metadata(
             metadata.insert(model, Value::Object(fields));
             continue;
         }
-        // 归哪家：`<供应商 id>/<模型>` 是那一家；裸名归第一个提供它的供应商（多家都有时它是自动切换入口）。
-        let Some((index, upstream, providers)) =
-            route::codex_model_route(gateway, binding, &relays, &model)
+        // 限定名归指定的供应商；裸名用自动组的目录首选，未设置排序时沿用池顺序。
+        let Some(route::CodexModelRoute {
+            index,
+            upstream,
+            providers,
+            shared_bare,
+        }) = route::codex_model_route(gateway, binding, &relays, &model)
         else {
             // 未知声明使用默认模型的候选能力，但不推断供应商归属。
             let members = if binding.selection_for(&model).is_some() {
@@ -679,32 +683,7 @@ fn codex_model_metadata(
             let member_fields: Vec<Map<String, Value>> =
                 member_entries.iter().map(catalog_ui_fields).collect();
             narrow_image_capability(&mut fields, &member_fields);
-            let all_support_fast = !members.is_empty()
-                && members.iter().all(|(relay, _)| {
-                    relays
-                        .iter()
-                        .position(|candidate| candidate.id == relay.id)
-                        .and_then(|index| {
-                            member_catalog_entry(gateway, &mut member_catalogs, &relays, index, &model)
-                        })
-                        .is_some_and(|entry| {
-                            entry["service_tiers"].as_array().is_some_and(|tiers| {
-                                tiers.iter().any(|tier| {
-                                    crate::model_suffix::model_speed_tier_is(tier, "priority")
-                                })
-                            }) || entry["additional_speed_tiers"]
-                                .as_array()
-                                .is_some_and(|tiers| {
-                                    tiers.iter().any(|tier| {
-                                        crate::model_suffix::model_speed_tier_is(tier, "fast")
-                                    })
-                                })
-                        })
-                });
-            if !all_support_fast {
-                fields.insert("service_tiers".into(), json!([]));
-                fields.insert("additional_speed_tiers".into(), json!([]));
-            }
+            narrow_fast_capability(&mut fields, &member_fields, members.len());
             if members
                 .iter()
                 .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
@@ -730,9 +709,9 @@ fn codex_model_metadata(
             .filter(|name| !name.eq_ignore_ascii_case(&upstream))
             .map(str::to_string)
             .unwrap_or_else(|| pretty_model_name(&upstream));
-        if providers > 1 && upstream == model {
+        if shared_bare {
             if route::active_auto_group(gateway, &model).is_some() {
-                // 多家自动切换入口：单独一组，按池顺序依次尝试各家。
+                // 多家自动切换入口单独一组，按自动组的设置路由。
                 let marked = if gateway.model_suffix {
                     format!("{display}（自动）")
                 } else {
@@ -745,23 +724,24 @@ fn codex_model_metadata(
                 );
                 fields.insert("codex_plus_group".into(), json!("自动组"));
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
-                // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集。
-                let member_fields: Vec<Map<String, Value>> =
-                    route::codex_model_members(gateway, binding, &model)
-                        .iter()
-                        .filter_map(|(member, member_upstream)| {
-                            let index = relays.iter().position(|relay| relay.id == member.id)?;
-                            member_catalog_entry(
-                                gateway,
-                                &mut member_catalogs,
-                                &relays,
-                                index,
-                                member_upstream,
-                            )
-                        })
-                        .map(|entry| catalog_ui_fields(&entry))
-                        .collect();
+                // 回退时也可能用到每个成员，图片和 Fast 不能只看目录首选。
+                let members = route::codex_model_members(gateway, binding, &model);
+                let member_fields: Vec<Map<String, Value>> = members
+                    .iter()
+                    .filter_map(|(member, member_upstream)| {
+                        let index = relays.iter().position(|relay| relay.id == member.id)?;
+                        member_catalog_entry(
+                            gateway,
+                            &mut member_catalogs,
+                            &relays,
+                            index,
+                            member_upstream,
+                        )
+                    })
+                    .map(|entry| catalog_ui_fields(&entry))
+                    .collect();
                 narrow_image_capability(&mut fields, &member_fields);
+                narrow_fast_capability(&mut fields, &member_fields, members.len());
             } else {
                 fields.insert("display_name".into(), json!(display));
                 fields.insert("codex_plus_group_id".into(), Value::Null);
@@ -775,7 +755,7 @@ fn codex_model_metadata(
                 .filter(|candidate| {
                     route::relay_models(*candidate)
                         .iter()
-                        .any(|known| known.eq_ignore_ascii_case(&upstream))
+                        .any(|known| known.eq_ignore_ascii_case(&model))
                 })
                 .any(|candidate| crate::relay_config::upstream_rejects_tool_search(*candidate))
                 || route::codex_model_members(gateway, binding, &model)
@@ -1052,6 +1032,38 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         }
     }
     fields
+}
+
+fn narrow_fast_capability(
+    fields: &mut Map<String, Value>,
+    members: &[Map<String, Value>],
+    member_count: usize,
+) {
+    const FAST_TIERS: [(&str, &str); 2] = [
+        ("service_tiers", "priority"),
+        ("additional_speed_tiers", "fast"),
+    ];
+    let supports_fast = |member: &Map<String, Value>| {
+        FAST_TIERS.iter().any(|(key, name)| {
+            member
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|tiers| {
+                    tiers
+                        .iter()
+                        .any(|tier| crate::model_suffix::model_speed_tier_is(tier, name))
+                })
+        })
+    };
+    if members.is_empty() || members.len() != member_count || !members.iter().all(supports_fast) {
+        for (key, name) in FAST_TIERS {
+            if let Some(tiers) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                tiers.retain(|tier| !crate::model_suffix::model_speed_tier_is(tier, name));
+            } else {
+                fields.insert(key.into(), json!([]));
+            }
+        }
+    }
 }
 
 /// 一项会发给几家（模型组、多家自动切换、未知声明按默认模型兜底）时，图片能力取各家的交集：
@@ -4390,6 +4402,11 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
                 group.image_input_model.clear();
             }
         }
+        gateway.auto_groups.retain(|_, settings| {
+            let before = settings.member_order.len();
+            settings.member_order.retain(|known| known != id);
+            settings.member_order.len() == before || *settings != AutoGroupSettings::default()
+        });
         // Agent 绑定里指向它的模型也清掉（#2897）：默认模型、附加模型、分档模型、审批 / 标题模型
         // 留着 `<id>/…` 会让请求带着这个前缀落到别家上游。清空的单值字段回落到池里的默认。
         let outlives = |model: &str| {
@@ -4528,6 +4545,96 @@ pub fn save_group(
     store.update(|gateway| save_group_in(gateway, input))
 }
 
+/// 模型组卡片设置。省略的字段沿用当前设置。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSettingsInput {
+    pub id: String,
+    pub mode: Option<GroupMode>,
+    pub sticky: Option<GroupSticky>,
+    pub hide_members: Option<bool>,
+    pub pick: Option<String>,
+}
+
+/// 只更新卡片改动的字段，保留最新成员顺序和编辑器设置。
+pub fn save_group_settings(
+    store: &GatewayStore,
+    input: &GroupSettingsInput,
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        let group = gateway
+            .groups
+            .iter_mut()
+            .find(|group| group.id == input.id)
+            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{}", input.id))?;
+        if let Some(mode) = input.mode {
+            group.mode = mode;
+        }
+        if let Some(sticky) = input.sticky {
+            group.sticky = sticky;
+        }
+        if let Some(hide_members) = input.hide_members {
+            group.hide_members = hide_members;
+        }
+        if let Some(pick) = &input.pick {
+            group.pick = pick.trim().to_string();
+        }
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
+fn validate_order_mode(mode: GroupMode) -> anyhow::Result<()> {
+    if !matches!(mode, GroupMode::InOrder | GroupMode::Rotate) {
+        bail!("仅依次和轮换模式支持调整成员顺序");
+    }
+    Ok(())
+}
+
+fn ordered_group_members<'a, T>(
+    current: impl IntoIterator<Item = (&'a str, T)>,
+    models: &[String],
+) -> anyhow::Result<Vec<T>> {
+    let mut current: BTreeMap<_, _> = current.into_iter().collect();
+    if current.len() < 2 || current.len() != models.len() {
+        bail!("模型组成员已变化，请按最新列表重新排序");
+    }
+    models
+        .iter()
+        .map(|model| {
+            current
+                .remove(model.as_str())
+                .ok_or_else(|| anyhow::anyhow!("模型组成员已变化，请按最新列表重新排序"))
+        })
+        .collect()
+}
+
+/// 只重排模型组的成员，保留每个成员的权重和组的其它设置。
+pub fn reorder_group_members(
+    store: &GatewayStore,
+    id: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        let group = gateway
+            .groups
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        validate_order_mode(group.mode)?;
+        let members = ordered_group_members(
+            group
+                .members
+                .iter()
+                .map(|member| (member.model.as_str(), member)),
+            models,
+        )?;
+        group.members = members.into_iter().cloned().collect();
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
 /// 只更新模型组开关，避免使用旧界面快照覆盖其它设置。
 pub fn set_group_enabled(
     store: &GatewayStore,
@@ -4617,6 +4724,49 @@ pub fn save_auto_group(
     save_auto_group_with_hidden(store, model, settings, Some(hidden))
 }
 
+/// 自动组卡片只提交发生变化的字段，省略项沿用保存时的最新设置。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoGroupSettingsInput {
+    pub mode: Option<GroupMode>,
+    pub sticky: Option<GroupSticky>,
+    pub hide_members: Option<bool>,
+    pub pick: Option<String>,
+}
+
+/// 局部更新指定模型的自动组。模型名不区分大小写，省略字段沿用当前值。
+/// 独立的启停状态和成员顺序由各自的命令保存。
+pub fn save_auto_group_settings(
+    store: &GatewayStore,
+    model: &str,
+    input: &AutoGroupSettingsInput,
+) -> anyhow::Result<GatewaySettings> {
+    let key = model.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        bail!("没有指定自动组的模型");
+    }
+    let (gateway, ()) = store.update(|gateway| {
+        let settings = gateway.auto_groups.entry(key.clone()).or_default();
+        if let Some(mode) = input.mode {
+            settings.mode = mode;
+        }
+        if let Some(sticky) = input.sticky {
+            settings.sticky = sticky;
+        }
+        if let Some(hide_members) = input.hide_members {
+            settings.hide_members = hide_members;
+        }
+        if let Some(pick) = &input.pick {
+            settings.pick = pick.trim().to_string();
+        }
+        if *settings == AutoGroupSettings::default() {
+            gateway.auto_groups.remove(&key);
+        }
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
 /// `hidden` 省略时保留当前状态，避免其它窗口的设置修改覆盖开关。
 pub fn save_auto_group_with_hidden(
     store: &GatewayStore,
@@ -4630,15 +4780,82 @@ pub fn save_auto_group_with_hidden(
     }
     let (gateway, _) = store.update(|gateway| {
         let mut settings = settings;
-        settings.hidden = hidden.unwrap_or_else(|| {
-            gateway.auto_groups.get(&key).is_some_and(|current| current.hidden)
-        });
+        let current = gateway.auto_groups.get(&key);
+        settings.hidden = hidden.unwrap_or_else(|| current.is_some_and(|current| current.hidden));
         settings.pick = settings.pick.trim().to_string();
         if settings == AutoGroupSettings::default() {
             gateway.auto_groups.remove(&key);
         } else {
             gateway.auto_groups.insert(key.clone(), settings);
         }
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
+/// 只重排自动组的可见成员，不移动停用供应商原先占用的槽位。
+pub fn reorder_auto_group_members(
+    store: &GatewayStore,
+    model: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
+    let model = model.trim();
+    let key = model.to_ascii_lowercase();
+    let (gateway, ()) = store.update(|gateway| {
+        let mut settings = route::auto_group_settings(gateway, model);
+        validate_order_mode(settings.mode)?;
+        let matching: Vec<_> = gateway
+            .providers
+            .iter()
+            .filter_map(|provider| {
+                route::relay_models(&provider.relay)
+                    .into_iter()
+                    .find(|known| known.eq_ignore_ascii_case(model))
+                    .map(|known| (provider, known))
+            })
+            .collect();
+        // 自动组卡片使用第一个已启用供应商公布的模型拼写。
+        let name = matching
+            .iter()
+            .find(|(provider, _)| provider.enabled)
+            .map(|(_, known)| known.as_str())
+            .ok_or_else(|| anyhow::anyhow!("自动组不存在：{model}"))?;
+        let visible: Vec<_> = matching
+            .iter()
+            .filter(|(provider, _)| provider.enabled)
+            .map(|(provider, _)| {
+                let id = provider.relay.id.as_str();
+                (format!("{id}/{name}"), id)
+            })
+            .collect();
+        let ordered = ordered_group_members(
+            visible.iter().map(|(model, id)| (model.as_str(), *id)),
+            models,
+        )?;
+        let active: BTreeSet<_> = ordered.iter().copied().collect();
+        let mut ordered = ordered.into_iter();
+        let mut seen = BTreeSet::new();
+        settings.member_order = settings
+            .member_order
+            .iter()
+            .map(String::as_str)
+            .filter(|id| gateway.provider(id).is_some())
+            .chain(
+                matching
+                    .iter()
+                    .map(|(provider, _)| provider.relay.id.as_str()),
+            )
+            .filter(|id| seen.insert(*id))
+            .map(|id| {
+                if active.contains(id) {
+                    ordered.next().expect("validated active member permutation")
+                } else {
+                    id
+                }
+                .to_string()
+            })
+            .collect();
+        gateway.auto_groups.insert(key, settings);
         Ok(())
     })?;
     Ok(gateway)
@@ -4834,6 +5051,7 @@ mod tests {
         let auto = AutoGroupSettings {
             mode: GroupMode::Manual,
             sticky: GroupSticky::Session,
+            member_order: vec!["provider".into(), "other".into()],
             hide_members: true,
             pick: "provider/new-model".into(),
             extra: serde_json::from_value(json!({ "futureField": 4 })).unwrap(),

@@ -1,7 +1,7 @@
 //! 网关的路由：Agent 绑定 → 模型名 → 候选上游（供应商 × Key）列表。
 //!
 //! 只看网关自己的共享供应商和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
-//! - 裸模型名：池里所有提供它的供应商按池顺序依次尝试；
+//! - 裸模型名：由自动组路由，默认按池顺序依次尝试提供该模型的供应商；
 //! - `<供应商 id>/<模型>`：只发给这个供应商；
 //! - `group/<组 id>`：按模型组的成员与模式展开，成员也可以是另一个组，或带 `*` 的通配符。
 //!
@@ -56,11 +56,15 @@ pub struct RoutePlan {
     pub model: String,
     pub group_id: Option<String>,
     pub conversation: Option<String>,
+    group_mode: Option<GroupMode>,
+    group_revision: Option<String>,
     /// 模型组「固定」的有效期；不是模型组或组设成不固定时为 None（不记会话）。
     pub sticky_ttl: Option<Duration>,
     /// 「依次」组本来该先试的上游 (供应商 id, 模型)，不管它是否在冷却；别的成员回答时只算临时顶替。
     /// 其余模式为 None。
     pub preferred: Option<(String, String)>,
+    /// 本次请求开始时命中的正常会话成员；即使排序修改了首选，成功后也按原策略续期。
+    sticky_preferred: Option<(String, String)>,
     /// 「额度优先」组：顺序每次按实时额度重排，不能拿排第一的当首选（额度接近时会来回判成顶替）；
     /// 只有这次请求里确实换了成员（或延续还没到期的顶替），才算临时顶替。
     pub hold_on_switch: bool,
@@ -159,19 +163,32 @@ fn build_auto_group(
     lists: &[(&RelayProfile, Vec<String>)],
     model: &str,
 ) -> Option<GatewayGroup> {
-    let members: Vec<GroupMember> = lists
+    let mut matching: Vec<_> = lists
         .iter()
         .filter(|(_, models)| models.iter().any(|known| known.eq_ignore_ascii_case(model)))
+        .collect();
+    if matching.len() < 2 {
+        return None;
+    }
+    let key = model.to_ascii_lowercase();
+    let defaults = AutoGroupSettings::default();
+    let settings = gateway.auto_groups.get(&key).unwrap_or(&defaults);
+    if !settings.member_order.is_empty() {
+        matching.sort_by_key(|(relay, _)| {
+            settings
+                .member_order
+                .iter()
+                .position(|id| id == &relay.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let members = matching
+        .into_iter()
         .map(|(relay, _)| GroupMember {
             model: format!("{}/{model}", relay.id),
             weight: 1,
         })
         .collect();
-    if members.len() < 2 {
-        return None;
-    }
-    let key = model.to_ascii_lowercase();
-    let settings = gateway.auto_groups.get(&key).cloned().unwrap_or_default();
     Some(GatewayGroup {
         id: format!("{AUTO_GROUP_PREFIX}{key}"),
         name: model.to_string(),
@@ -180,7 +197,7 @@ fn build_auto_group(
         sticky: settings.sticky,
         members,
         hide_members: settings.hide_members,
-        pick: settings.pick,
+        pick: settings.pick.clone(),
         // 自动组的成员都是同一个模型，不需要另指图像输入模型。
         image_input_model: String::new(),
         extra: Default::default(),
@@ -188,7 +205,7 @@ fn build_auto_group(
 }
 
 /// 池里打开的供应商里多家都有的模型，各自一个自动组（含已隐藏的），按模型第一次出现的先后。
-/// 成员是每家固定的那份 `<供应商 id>/<模型>`，按池顺序；模式、会话固定等取用户改过的设置。
+/// 成员是每家固定的那份 `<供应商 id>/<模型>`；未自定义顺序的成员按池顺序追加。
 pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
     let lists = enabled_relay_models(gateway);
     let mut seen: Vec<String> = Vec::new();
@@ -303,7 +320,7 @@ pub(crate) fn group_listed_for_binding(gateway: &GatewaySettings, binding: &Agen
 /// - 只有一家提供的模型：通常用裸模型名；固定到该供应商的默认模型沿用带前缀的名称
 ///   （Codex 模型目录里另有一份隐藏的裸名，见 [`codex_pinned_default_alias`]）；
 /// - 多家都提供的模型：每家各列一份 `<供应商 id>/<模型>`（固定发给那一家）；打开「多家自动切换」
-///   （`auto_models`）时再单独列一份裸模型名：按池顺序依次尝试各家，出错换下一家；
+///   （`auto_models`）时再单独列一份裸模型名，按自动组的设置路由；
 /// - 最后是有成员的模型组。
 pub fn codex_pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     codex_pool_blocks(gateway, binding).concat()
@@ -337,12 +354,8 @@ pub fn codex_binding_models(gateway: &GatewaySettings, binding: &AgentBinding) -
             return relays.len() + 1;
         }
         match codex_model_route(gateway, binding, &relays, model) {
-            Some((_, upstream, providers))
-                if upstream.eq_ignore_ascii_case(model) && providers > 1 =>
-            {
-                relays.len()
-            }
-            Some((index, _, _)) => index,
+            Some(route) if route.shared_bare => relays.len(),
+            Some(route) => route.index,
             None => relays.len() + 2,
         }
     };
@@ -642,8 +655,7 @@ pub fn serving_count(relays: &[&RelayProfile], model: &str) -> usize {
     relays.iter().filter(|relay| serves(relay, model)).count()
 }
 
-/// Codex 模型列表里一项归哪家供应商、发给它的模型名：裸模型名归第一个提供它的供应商
-/// （多家都有时它是「自动切换」入口，元数据取第一家的），`<供应商 id>/<模型>` 归那一家。
+/// Codex 模型列表的默认归属及上游模型名：裸名按池顺序找第一家，限定名归指定供应商。
 /// 模型组和认不出的返回 None。
 pub fn codex_model_owner<'a>(relays: &[&'a RelayProfile], model: &str) -> Option<(usize, String)> {
     if let Some(index) = relays.iter().position(|relay| serves(relay, model)) {
@@ -656,25 +668,65 @@ pub fn codex_model_owner<'a>(relays: &[&'a RelayProfile], model: &str) -> Option
     Some((index, upstream))
 }
 
-/// 目录按实际路由补齐显式声明的模型归属，不改变通用成员查询及请求路由。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexModelRoute {
+    pub index: usize,
+    pub upstream: String,
+    pub providers: usize,
+    /// 目录入口的身份。自动组首选的实际模型名可能与入口不同。
+    pub shared_bare: bool,
+}
+
+/// 目录优先使用显式声明或自动组的首选供应商，不改变请求路由。
 pub(crate) fn codex_model_route(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     relays: &[&RelayProfile],
     model: &str,
-) -> Option<(usize, String, usize)> {
+) -> Option<CodexModelRoute> {
     if binding.selection_for(model).is_some() {
         let members = model_entry_members(gateway, binding, model);
         let (relay, upstream) = members.first()?;
         let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
-        return Some((index, upstream.clone(), serving_count(relays, upstream)));
+        return Some(CodexModelRoute {
+            index,
+            upstream: upstream.clone(),
+            providers: serving_count(relays, upstream),
+            shared_bare: false,
+        });
     }
     if model.starts_with(GROUP_MODEL_PREFIX) {
         return None;
     }
     if let Some((index, upstream)) = codex_model_owner(relays, model) {
         let providers = serving_count(relays, &upstream);
-        return Some((index, upstream, providers));
+        let mut route = CodexModelRoute {
+            index,
+            shared_bare: providers > 1 && upstream.eq_ignore_ascii_case(model),
+            upstream,
+            providers,
+        };
+        if route.shared_bare
+            && gateway
+                .auto_groups
+                .get(&model.to_ascii_lowercase())
+                .is_some_and(|settings| {
+                    !settings.member_order.is_empty()
+                        && matches!(settings.mode, GroupMode::InOrder | GroupMode::Rotate)
+                })
+            && let Some(mut group) = active_auto_group(gateway, model)
+        {
+            // 目录取保存顺序的首个可用成员，不跟着请求的轮换位置变化。
+            group.mode = GroupMode::InOrder;
+            let members = expand_group(gateway, binding, &group, 0, &mut Vec::new(), false);
+            if let Some((relay, upstream)) = members.first()
+                && let Some(index) = relays.iter().position(|candidate| candidate.id == relay.id)
+            {
+                route.index = index;
+                route.upstream = upstream.clone();
+            }
+        }
+        return Some(route);
     }
     let members = codex_model_members(gateway, binding, model);
     let (relay, upstream) = members.first()?;
@@ -683,7 +735,12 @@ pub(crate) fn codex_model_route(
         .iter()
         .filter(|relay| members.iter().any(|(member, _)| member.id == relay.id))
         .count();
-    Some((index, upstream.clone(), providers))
+    Some(CodexModelRoute {
+        index,
+        upstream: upstream.clone(),
+        providers,
+        shared_bare: providers > 1 && upstream.eq_ignore_ascii_case(model),
+    })
 }
 
 /// 仅供目录补全：只返回能够确认归属的模型成员，未知声明不猜默认供应商。
@@ -1592,8 +1649,19 @@ fn sort_by_speed(relays: &mut [(RelayProfile, String)]) {
     });
 }
 
-/// (组 id, 会话) → (供应商 id, 模型, 记下的时间, 这条的有效期, 是否临时顶替)。
-type StickyTable = HashMap<(String, String), (String, String, Instant, Duration, bool)>;
+#[derive(Clone)]
+struct StickyAnswer {
+    relay: String,
+    model: String,
+    recorded_at: Instant,
+    ttl: Duration,
+    fallback: bool,
+    mode: GroupMode,
+}
+
+/// (组 id, 会话, 会话固定标记) → 上次回答的上游。
+/// 标记更新前的在途请求完成后，只能更新旧标记下的记录。
+type StickyTable = HashMap<(String, String, Option<String>), StickyAnswer>;
 
 fn sticky_table() -> &'static Mutex<StickyTable> {
     static TABLE: OnceLock<Mutex<StickyTable>> = OnceLock::new();
@@ -1604,16 +1672,23 @@ fn sticky_table() -> &'static Mutex<StickyTable> {
 /// 按优先级排序的组里由后面的成员顶替回答时，只临时固定 [`FALLBACK_STICKY_TTL`]，
 /// 而且从第一次顶替算起，不随后续成功续期。
 pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
-    let (Some(group), Some(conversation), Some(ttl)) =
-        (&plan.group_id, &plan.conversation, plan.sticky_ttl)
-    else {
+    let (Some(group), Some(conversation), Some(ttl), Some(mode)) = (
+        &plan.group_id,
+        &plan.conversation,
+        plan.sticky_ttl,
+        plan.group_mode,
+    ) else {
         return;
     };
     let now = Instant::now();
     let mut table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = (group.clone(), conversation.clone());
+    let key = (
+        group.clone(),
+        conversation.clone(),
+        plan.group_revision.clone(),
+    );
     if table.len() >= STICKY_LIMIT && !table.contains_key(&key) {
         trim_sticky(&mut table, now);
     }
@@ -1621,15 +1696,23 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
         relay == candidate.relay.id && model == candidate.upstream_model
     };
     let fallback = match &plan.preferred {
-        Some((relay, model)) => !same(relay, model),
+        Some((relay, model)) => {
+            !same(relay, model)
+                && !plan
+                    .sticky_preferred
+                    .as_ref()
+                    .is_some_and(|(relay, model)| same(relay, model))
+        }
         None if plan.hold_on_switch => {
             let switched = plan
                 .candidates
                 .first()
                 .is_some_and(|first| !same(&first.relay.id, &first.upstream_model));
             // 顶替期内同一个成员接着回答：仍按顶替算，到期才重新按额度排。
-            let holding = table.get(&key).is_some_and(|(relay, model, at, ttl, was_fallback)| {
-                *was_fallback && same(relay, model) && now.duration_since(*at) < *ttl
+            let holding = table.get(&key).is_some_and(|answer| {
+                answer.fallback
+                    && same(&answer.relay, &answer.model)
+                    && now.duration_since(answer.recorded_at) < answer.ttl
             });
             switched || holding
         }
@@ -1639,57 +1722,70 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
         // 同一个顶替成员还在临时固定期内：保留第一次顶替的时间，到期就回去试前面的成员。
         let since = table
             .get(&key)
-            .filter(|(relay, model, at, ttl, was_fallback)| {
-                *was_fallback
-                    && *relay == candidate.relay.id
-                    && *model == candidate.upstream_model
-                    && now.duration_since(*at) < *ttl
+            .filter(|answer| {
+                answer.fallback
+                    && same(&answer.relay, &answer.model)
+                    && now.duration_since(answer.recorded_at) < answer.ttl
             })
-            .map_or(now, |(_, _, at, _, _)| *at);
+            .map_or(now, |answer| answer.recorded_at);
         (ttl.min(FALLBACK_STICKY_TTL), since)
     } else {
         (ttl, now)
     };
     table.insert(
         key,
-        (
-            candidate.relay.id.clone(),
-            candidate.upstream_model.clone(),
-            at,
+        StickyAnswer {
+            relay: candidate.relay.id.clone(),
+            model: candidate.upstream_model.clone(),
+            recorded_at: at,
             ttl,
             fallback,
-        ),
+            mode,
+        },
     );
 }
 
 /// 表满了：先按各条自己的有效期清掉过期的；还多就从最久没用的开始淘汰，清到上限的 3/4，
 /// 之后一段时间的请求不用再扫表。
 fn trim_sticky(table: &mut StickyTable, now: Instant) {
-    table.retain(|_, (_, _, at, ttl, _)| now.duration_since(*at) < *ttl);
+    table.retain(|_, answer| now.duration_since(answer.recorded_at) < answer.ttl);
     if table.len() < STICKY_TRIM_TO {
         return;
     }
-    let mut ages: Vec<Instant> = table.values().map(|(_, _, at, _, _)| *at).collect();
+    let mut ages: Vec<Instant> = table.values().map(|answer| answer.recorded_at).collect();
     ages.sort_unstable();
     // 比这一刻早（或同时）记下的都淘汰，剩下的不超过 STICKY_TRIM_TO 条。
     let cutoff = ages[table.len() - STICKY_TRIM_TO];
-    table.retain(|_, (_, _, at, _, _)| *at > cutoff);
+    table.retain(|_, answer| answer.recorded_at > cutoff);
 }
 
-/// 这个会话在组里该先试的上游 (供应商 id, 模型)：按组的固定方式，过期或不固定时返回 None。
+/// 这个会话在组里该先试的上游及其是否为临时顶替；过期或不固定时返回 None。
 fn recall_answer(
     group: &GatewayGroup,
     conversation: &str,
+    revision: Option<&str>,
     now: Instant,
-) -> Option<(String, String)> {
+) -> Option<((String, String), bool)> {
     let ttl = sticky_ttl(group.sticky)?;
     let table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (relay, model, at, stored_ttl, _) =
-        table.get(&(group.id.clone(), conversation.to_string()))?;
+    let answer = table.get(&(
+        group.id.clone(),
+        conversation.to_string(),
+        revision.map(str::to_string),
+    ))?;
+    // 切回依次时先试当前首选；同为依次且只改了成员顺序时，仍续原会话的固定。
+    if group.mode == GroupMode::InOrder && answer.mode != GroupMode::InOrder {
+        return None;
+    }
     // 临时顶替记的有效期比组的短，按两者中短的算。
-    (now.duration_since(*at) < ttl.min(*stored_ttl)).then(|| (relay.clone(), model.clone()))
+    (now.duration_since(answer.recorded_at) < ttl.min(answer.ttl)).then(|| {
+        (
+            (answer.relay.clone(), answer.model.clone()),
+            answer.fallback,
+        )
+    })
 }
 
 /// 组的固定方式对应的有效期；不固定返回 None。
@@ -1844,6 +1940,13 @@ fn resolve_plan_with(
 
     let group = selected.is_none().then(|| group_for(gateway, &model)).flatten();
     let group_id = group.as_ref().map(|group| group.id.clone());
+    let group_revision = group.as_ref().and_then(|group| {
+        if group_by_model(gateway, &model).is_some() {
+            gateway.in_order_revisions.get(&group.model_id())
+        } else {
+            gateway.in_order_revisions.get(&group.id)
+        }
+    });
     // 图像输入模型（#3150）：组设了图像输入模型、请求上下文里又有图片时，这次只发给图像输入模型。
     // 看的是整段上下文而不只是本轮新消息：历史里的图片每轮都会随上下文重发，交给不收图的成员
     // 照样会被拒（或被上游悄悄丢掉），所以只要上下文里还带着图，就一直走图像输入模型，
@@ -1882,12 +1985,21 @@ fn resolve_plan_with(
         && group
             .as_ref()
             .is_some_and(|group| group.mode == GroupMode::Usage);
+    let mut sticky_preferred = None;
     if let (Some(group), Some(conversation)) = (group.as_ref(), conversation.as_deref())
         && image_group.is_none()
         && group.mode != GroupMode::Manual
-        && let Some(remembered) = recall_answer(group, conversation, Instant::now())
+        && let Some((remembered, fallback)) = recall_answer(
+            group,
+            conversation,
+            group_revision.map(String::as_str),
+            Instant::now(),
+        )
     {
         prefer_remembered(&mut relays, &remembered);
+        if preferred.is_some() && !fallback {
+            sticky_preferred = Some(remembered);
+        }
     }
     if relays.is_empty()
         && group_id.is_none()
@@ -2073,8 +2185,11 @@ fn resolve_plan_with(
         model,
         group_id,
         conversation,
+        group_mode: group.as_ref().map(|group| group.mode),
+        group_revision: group_revision.cloned(),
         sticky_ttl,
         preferred,
+        sticky_preferred,
         hold_on_switch,
         candidates,
         cooling,
@@ -3267,7 +3382,7 @@ mod tests {
         let plan = |conversation: &str| {
             resolve_plan(&gateway, &ToolId::Claude, "group/prio", Some(conversation)).unwrap()
         };
-        let key = ("prio".to_string(), "prio-conv".to_string());
+        let key = ("prio".to_string(), "prio-conv".to_string(), None);
 
         let first = plan("prio-conv");
         assert_eq!(
@@ -3282,8 +3397,8 @@ mod tests {
             .clone();
         remember_answer(&first, &fallback);
         let held = sticky_table().lock().unwrap().get(&key).cloned().unwrap();
-        assert_eq!(held.3, FALLBACK_STICKY_TTL, "顶替只临时固定");
-        assert!(held.4);
+        assert_eq!(held.ttl, FALLBACK_STICKY_TTL, "顶替只临时固定");
+        assert!(held.fallback);
         assert_eq!(
             plan("prio-conv").candidates[0].relay.id,
             "kimi",
@@ -3291,20 +3406,358 @@ mod tests {
         );
         // 期间再成功也不续期：仍按第一次顶替的时间算。
         remember_answer(&plan("prio-conv"), &fallback);
-        assert_eq!(sticky_table().lock().unwrap().get(&key).unwrap().2, held.2);
+        assert_eq!(
+            sticky_table()
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .recorded_at,
+            held.recorded_at
+        );
 
         // 临时固定到期后先回去试排在前面的成员。
-        sticky_table().lock().unwrap().get_mut(&key).unwrap().2 =
-            Instant::now() - FALLBACK_STICKY_TTL - Duration::from_secs(1);
+        sticky_table()
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .recorded_at = Instant::now() - FALLBACK_STICKY_TTL - Duration::from_secs(1);
         let back = plan("prio-conv");
         assert_eq!(back.candidates[0].relay.id, "ds");
         // 排在前面的成员回答后按组的设置固定整个会话。
         let primary = back.candidates[0].clone();
         remember_answer(&back, &primary);
         let pinned = sticky_table().lock().unwrap().get(&key).cloned().unwrap();
-        assert_eq!(pinned.3, SESSION_STICKY_TTL);
-        assert!(!pinned.4);
+        assert_eq!(pinned.ttl, SESSION_STICKY_TTL);
+        assert!(!pinned.fallback);
         assert_eq!(plan("prio-conv").candidates[0].relay.id, "ds");
+    }
+
+    #[test]
+    fn returning_to_in_order_ignores_stickiness_from_rotation() {
+        let mut gateway = gateway("group/mode-change");
+        let mut switching = group(
+            "mode-change",
+            GroupMode::Rotate,
+            vec![member("ds/deepseek-v4-flash"), member("kimi/kimi-k3")],
+        );
+        switching.sticky = GroupSticky::Session;
+        gateway.groups.push(switching);
+        let plan = |gateway: &GatewaySettings| {
+            resolve_plan(
+                gateway,
+                &ToolId::Claude,
+                "group/mode-change",
+                Some("mode-change-conv"),
+            )
+            .unwrap()
+        };
+        let rotating = plan(&gateway);
+        let kimi = rotating
+            .candidates
+            .iter()
+            .find(|candidate| candidate.relay.id == "kimi")
+            .unwrap();
+        remember_answer(&rotating, kimi);
+
+        gateway.groups.last_mut().unwrap().mode = GroupMode::InOrder;
+        let sequential = plan(&gateway);
+        assert_eq!(sequential.candidates[0].relay.id, "ds");
+        remember_answer(&sequential, &sequential.candidates[0]);
+        assert_eq!(plan(&gateway).candidates[0].relay.id, "ds");
+    }
+
+    #[test]
+    fn codex_auto_group_metadata_uses_ranked_members_in_agent_pool() {
+        let model = "catalog-rank-fixture";
+        let mut gateway = gateway(model);
+        gateway.providers = [
+            ("rank-a", "Alpha", "low"),
+            ("rank-b", "Beta", "high"),
+            ("rank-c", "Gamma", "medium"),
+        ]
+        .map(|(id, display, effort)| {
+            let mut provider = provider(id, model);
+            provider.relay.model_metadata = serde_json::json!({
+                (model): {
+                    "display_name": display,
+                    "supported_reasoning_levels": [{ "effort": effort }],
+                    "default_reasoning_level": effort,
+                    "codex_plus_fast_support": if id == "rank-b" { "supported" } else { "unsupported" },
+                }
+            })
+            .to_string();
+            provider
+        })
+        .into();
+        gateway
+            .bindings
+            .get_mut("claude")
+            .unwrap()
+            .pool_exclude
+            .push("rank-c".into());
+        let metadata = |gateway: &GatewaySettings| -> serde_json::Value {
+            let binding = gateway.binding(&ToolId::Claude).unwrap();
+            let catalog = crate::gateway::apply::codex_gateway_model_catalog(gateway, binding);
+            serde_json::from_str(&catalog.model_metadata).unwrap()
+        };
+        assert_eq!(metadata(&gateway)[model]["default_reasoning_level"], "low");
+
+        gateway.auto_groups.insert(
+            model.into(),
+            AutoGroupSettings {
+                member_order: ["rank-c", "rank-b", "rank-a"].map(str::to_string).into(),
+                ..AutoGroupSettings::default()
+            },
+        );
+        assert_eq!(routed(&gateway, model)[0].0, "rank-b");
+        let catalog = metadata(&gateway);
+        assert_eq!(catalog[model]["default_reasoning_level"], "high");
+        assert_eq!(catalog[model]["service_tiers"], serde_json::json!([]));
+        assert_eq!(
+            catalog["rank-b/catalog-rank-fixture"]["additional_speed_tiers"],
+            serde_json::json!(["fast"])
+        );
+        assert_eq!(
+            catalog["rank-a/catalog-rank-fixture"]["default_reasoning_level"],
+            "low"
+        );
+    }
+
+    #[test]
+    fn codex_ranked_auto_group_checks_capabilities_when_member_name_collides() {
+        let model = "catalog-collision";
+        let collision = "rank-b/catalog-collision";
+        let mut gateway = gateway(model);
+        let mut first = provider("rank-a", model);
+        first.relay.model_metadata = serde_json::json!({
+            (model): { "input_modalities": ["text"] }
+        })
+        .to_string();
+        let second = provider("rank-b", model);
+        let mut native = provider("native", collision);
+        native.relay.model_metadata = serde_json::json!({
+            (collision): {
+                "input_modalities": ["text", "image"],
+                "codex_plus_fast_support": "supported"
+            }
+        })
+        .to_string();
+        gateway.providers = vec![first, second, native];
+        gateway.auto_groups.insert(
+            model.into(),
+            AutoGroupSettings {
+                member_order: vec!["rank-b".into(), "rank-a".into()],
+                ..AutoGroupSettings::default()
+            },
+        );
+
+        let binding = gateway.binding(&ToolId::Claude).unwrap();
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(metadata[model]["codex_plus_group"], "自动组");
+        assert_eq!(
+            metadata[model]["input_modalities"],
+            serde_json::json!(["text"])
+        );
+        assert_eq!(metadata[model]["service_tiers"], serde_json::json!([]));
+        assert_eq!(
+            metadata[collision]["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+    }
+
+    #[test]
+    fn codex_auto_group_removes_only_fast_tiers_when_a_member_lacks_fast() {
+        let model = "catalog-tier-fixture";
+        let mut gateway = gateway(model);
+        let mut first = provider("tier-a", model);
+        first.relay.model_metadata = serde_json::json!({
+            (model): {
+                "service_tiers": [
+                    { "id": "flex", "name": "Flex", "description": "Flex processing" },
+                    { "id": "priority", "name": "Fast", "description": "Priority processing" }
+                ],
+                "additional_speed_tiers": ["flex", "fast"]
+            }
+        })
+        .to_string();
+        let mut second = provider("tier-b", model);
+        second.relay.model_metadata = serde_json::json!({
+            (model): {
+                "service_tiers": [
+                    { "id": "flex", "name": "Flex", "description": "Flex processing" }
+                ],
+                "additional_speed_tiers": ["flex"]
+            }
+        })
+        .to_string();
+        gateway.providers = vec![first, second];
+
+        let binding = gateway.binding(&ToolId::Claude).unwrap();
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(
+            metadata[model]["service_tiers"],
+            serde_json::json!([{ "id": "flex", "name": "Flex", "description": "Flex processing" }])
+        );
+        assert_eq!(
+            metadata[model]["additional_speed_tiers"],
+            serde_json::json!(["flex"])
+        );
+    }
+
+    #[test]
+    fn returning_to_in_order_resets_stickiness_without_intervening_requests() {
+        let model = "group/mode-round-trip";
+        let mut initial = gateway(model);
+        let mut switching = group(
+            "mode-round-trip",
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-flash"), member("kimi/kimi-k3")],
+        );
+        switching.sticky = GroupSticky::Session;
+        initial.groups.push(switching);
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        store.save(&initial).unwrap();
+        let plan = || {
+            resolve_plan(
+                &store.load().unwrap(),
+                &ToolId::Claude,
+                model,
+                Some("mode-round-trip-conv"),
+            )
+            .unwrap()
+        };
+        let first = plan();
+        remember_answer(&first, &first.candidates[0]);
+
+        crate::gateway::apply::reorder_group_members(
+            &store,
+            "mode-round-trip",
+            &["kimi/kimi-k3".into(), "ds/deepseek-v4-flash".into()],
+        )
+        .unwrap();
+        assert_eq!(plan().candidates[0].relay.id, "ds");
+        for mode in [GroupMode::Rotate, GroupMode::InOrder] {
+            crate::gateway::apply::save_group_settings(
+                &store,
+                &crate::gateway::apply::GroupSettingsInput {
+                    id: "mode-round-trip".into(),
+                    mode: Some(mode),
+                    sticky: None,
+                    hide_members: None,
+                    pick: None,
+                },
+            )
+            .unwrap();
+        }
+        let after = plan();
+        assert_eq!(after.candidates[0].relay.id, "kimi");
+        remember_answer(&after, &after.candidates[0]);
+        crate::gateway::apply::reorder_group_members(
+            &store,
+            "mode-round-trip",
+            &["ds/deepseek-v4-flash".into(), "kimi/kimi-k3".into()],
+        )
+        .unwrap();
+        remember_answer(&first, &first.candidates[0]);
+        assert_eq!(plan().candidates[0].relay.id, "kimi");
+    }
+
+    #[test]
+    fn recreated_group_does_not_reuse_legacy_stickiness() {
+        use crate::gateway::apply::{GroupInput, delete_group, save_group};
+
+        let id = "sticky-recreated";
+        let model = "group/sticky-recreated";
+        let mut initial = gateway(model);
+        let mut original = group(
+            id,
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-flash"), member("kimi/kimi-k3")],
+        );
+        original.sticky = GroupSticky::Session;
+        initial.groups.push(original);
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        // 旧设置没有会话固定的版本标记。
+        store.save(&initial).unwrap();
+        let plan = || {
+            resolve_plan(
+                &store.load().unwrap(),
+                &ToolId::Claude,
+                model,
+                Some("sticky-recreated-conv"),
+            )
+            .unwrap()
+        };
+        let before = plan();
+        assert_eq!(before.candidates[0].relay.id, "ds");
+        remember_answer(&before, &before.candidates[0]);
+
+        delete_group(&store, id).unwrap();
+        let (_, recreated_id) = save_group(
+            &store,
+            &GroupInput {
+                name: id.into(),
+                mode: GroupMode::InOrder,
+                sticky: GroupSticky::Session,
+                members: vec![member("kimi/kimi-k3"), member("ds/deepseek-v4-flash")],
+                ..GroupInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recreated_id, id);
+        assert_eq!(plan().candidates[0].relay.id, "kimi");
+    }
+
+    #[test]
+    fn resetting_auto_group_to_in_order_ignores_previous_stickiness() {
+        use crate::gateway::apply::{save_auto_group, save_auto_group_with_hidden};
+
+        let model = "auto-mode-reset";
+        let mut initial = gateway(model);
+        initial.providers = vec![provider("reset-a", model), provider("reset-b", model)];
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        store.save(&initial).unwrap();
+        let plan = || {
+            resolve_plan(
+                &store.load().unwrap(),
+                &ToolId::Claude,
+                model,
+                Some("auto-mode-reset-conv"),
+            )
+            .unwrap()
+        };
+        save_auto_group(
+            &store,
+            model,
+            AutoGroupSettings {
+                member_order: vec!["reset-b".into(), "reset-a".into()],
+                ..AutoGroupSettings::default()
+            },
+        )
+        .unwrap();
+        let first = plan();
+        assert_eq!(first.candidates[0].relay.id, "reset-b");
+        remember_answer(&first, &first.candidates[0]);
+        save_auto_group(
+            &store,
+            model,
+            AutoGroupSettings {
+                mode: GroupMode::Rotate,
+                ..AutoGroupSettings::default()
+            },
+        )
+        .unwrap();
+        let reset =
+            save_auto_group_with_hidden(&store, model, AutoGroupSettings::default(), None).unwrap();
+        assert!(!reset.auto_groups.contains_key(model));
+        assert_eq!(plan().candidates[0].relay.id, "reset-a");
     }
 
     #[test]
@@ -3333,7 +3786,7 @@ mod tests {
         let plan = |gateway: &GatewaySettings| {
             resolve_plan(gateway, &ToolId::Claude, "group/usage-pin", Some("usage-conv")).unwrap()
         };
-        let key = ("usage-pin".to_string(), "usage-conv".to_string());
+        let key = ("usage-pin".to_string(), "usage-conv".to_string(), None);
         let entry = || sticky_table().lock().unwrap().get(&key).cloned().unwrap();
 
         record("us-a", quota(20.0));
@@ -3342,15 +3795,15 @@ mod tests {
         assert_eq!(first.candidates[0].relay.id, "us-a");
         assert_eq!(first.preferred, None);
         remember_answer(&first, &first.candidates[0].clone());
-        assert_eq!(entry().3, SESSION_STICKY_TTL);
+        assert_eq!(entry().ttl, SESSION_STICKY_TTL);
 
         // A 用掉额度后排到 B 后面，但会话记着 A、A 照常回答：仍整会话固定。
         record("us-a", quota(60.0));
         let pinned = plan(&gateway);
         assert_eq!(pinned.candidates[0].relay.id, "us-a", "会话固定把 A 挪到最前");
         remember_answer(&pinned, &pinned.candidates[0].clone());
-        assert_eq!(entry().3, SESSION_STICKY_TTL);
-        assert!(!entry().4);
+        assert_eq!(entry().ttl, SESSION_STICKY_TTL);
+        assert!(!entry().fallback);
 
         // 这次 A 答不了、换到 B：临时固定，期间 B 接着回答也不续期。
         let switched = plan(&gateway);
@@ -3362,13 +3815,13 @@ mod tests {
             .clone();
         remember_answer(&switched, &b);
         let held = entry();
-        assert_eq!(held.3, FALLBACK_STICKY_TTL);
-        assert!(held.4);
+        assert_eq!(held.ttl, FALLBACK_STICKY_TTL);
+        assert!(held.fallback);
         let again = plan(&gateway);
         assert_eq!(again.candidates[0].relay.id, "us-b");
         remember_answer(&again, &again.candidates[0].clone());
-        assert_eq!(entry().2, held.2, "顶替期内不续期");
-        assert!(entry().4);
+        assert_eq!(entry().recorded_at, held.recorded_at, "顶替期内不续期");
+        assert!(entry().fallback);
     }
 
     #[test]
@@ -3392,10 +3845,10 @@ mod tests {
         remember_answer(&first, &first.candidates[1].clone());
         let table = sticky_table().lock().unwrap();
         let entry = table
-            .get(&("spin-session".to_string(), "spin-conv".to_string()))
+            .get(&("spin-session".to_string(), "spin-conv".to_string(), None))
             .unwrap();
-        assert_eq!(entry.3, SESSION_STICKY_TTL);
-        assert!(!entry.4);
+        assert_eq!(entry.ttl, SESSION_STICKY_TTL);
+        assert!(!entry.fallback);
     }
 
     #[test]
@@ -3420,7 +3873,7 @@ mod tests {
         remember_answer(&plan, &answered);
         let table = sticky_table().lock().unwrap();
         assert!(
-            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string())),
+            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string(), None)),
             "不固定的组不记会话"
         );
         drop(table);
@@ -3428,27 +3881,32 @@ mod tests {
         // 表满时：按各条有效期清过期的，还多就淘汰最旧的，清到上限的 3/4。
         let mut table = StickyTable::new();
         let start = Instant::now();
+        let answer = |recorded_at, ttl| StickyAnswer {
+            relay: "r".into(),
+            model: "m".into(),
+            recorded_at,
+            ttl,
+            fallback: false,
+            mode: GroupMode::InOrder,
+        };
         for index in 0..STICKY_LIMIT {
             table.insert(
-                ("g".to_string(), format!("c{index}")),
-                (
-                    "r".to_string(),
-                    "m".to_string(),
+                ("g".to_string(), format!("c{index}"), None),
+                answer(
                     start + Duration::from_millis(index as u64),
                     SESSION_STICKY_TTL,
-                    false,
                 ),
             );
         }
         trim_sticky(&mut table, start + Duration::from_secs(1));
         assert!(table.len() < STICKY_TRIM_TO, "{}", table.len());
-        assert!(table.contains_key(&("g".to_string(), format!("c{}", STICKY_LIMIT - 1))));
-        assert!(!table.contains_key(&("g".to_string(), "c0".to_string())));
+        assert!(table.contains_key(&("g".to_string(), format!("c{}", STICKY_LIMIT - 1), None)));
+        assert!(!table.contains_key(&("g".to_string(), "c0".to_string(), None)));
         // 短有效期的条目过期后直接清掉。
         let mut table = StickyTable::new();
         table.insert(
-            ("g".to_string(), "short".to_string()),
-            ("r".to_string(), "m".to_string(), start, CACHE_STICKY_TTL, false),
+            ("g".to_string(), "short".to_string(), None),
+            answer(start, CACHE_STICKY_TTL),
         );
         trim_sticky(
             &mut table,
@@ -3888,7 +4346,12 @@ mod tests {
         let relays = binding_pool_relays(&gateway, binding);
         assert_eq!(
             codex_model_route(&gateway, binding, &relays, "ds/deepseek-v4-pro"),
-            Some((0, "deepseek-v4-pro".into(), 2))
+            Some(CodexModelRoute {
+                index: 0,
+                upstream: "deepseek-v4-pro".into(),
+                providers: 2,
+                shared_bare: false,
+            })
         );
         let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
         let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
@@ -4011,10 +4474,10 @@ mod tests {
             vec![pair("native", "ds/deepseek-v4-pro")]
         );
         let relays = binding_pool_relays(&gateway, binding);
-        let (index, upstream, _) =
+        let route =
             codex_model_route(&gateway, binding, &relays, "native/ds/deepseek-v4-pro").unwrap();
-        assert_eq!(relays[index].id, "native");
-        assert_eq!(upstream, "ds/deepseek-v4-pro");
+        assert_eq!(relays[route.index].id, "native");
+        assert_eq!(route.upstream, "ds/deepseek-v4-pro");
         let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
         let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
         assert_eq!(
@@ -4037,10 +4500,10 @@ mod tests {
         gateway.providers.push(provider("native3", "native/ds/deepseek-v4-pro"));
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let relays = binding_pool_relays(&gateway, binding);
-        let (index, upstream, _) =
+        let route =
             codex_model_route(&gateway, binding, &relays, "native/ds/deepseek-v4-pro").unwrap();
-        assert_eq!(relays[index].id, "native3");
-        assert_eq!(upstream, "native/ds/deepseek-v4-pro");
+        assert_eq!(relays[route.index].id, "native3");
+        assert_eq!(route.upstream, "native/ds/deepseek-v4-pro");
     }
 
     #[test]
@@ -4214,6 +4677,123 @@ mod tests {
                 .iter()
                 .any(|m| m == "deepseek-v4-pro")
         );
+    }
+
+    #[test]
+    fn auto_group_reorder_changes_route_without_resetting_sticky_or_rotation() {
+        let model = "auto-order-regression";
+        let mut initial = gateway(model);
+        initial.providers = ["order-a", "order-b", "order-c"]
+            .map(|id| provider(id, model))
+            .into();
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        store.save(&initial).unwrap();
+        let resolve = |gateway: &GatewaySettings, conversation| {
+            resolve_plan(gateway, &ToolId::Claude, model, Some(conversation)).unwrap()
+        };
+        let first = resolve(&initial, "auto-order-regression-cache");
+        assert_eq!(first.candidates[0].relay.id, "order-a");
+        remember_answer(&first, &first.candidates[0]);
+        let set_mode = |mode, sticky| {
+            store
+                .update(|gateway| {
+                    let settings = gateway.auto_groups.entry(model.into()).or_default();
+                    settings.mode = mode;
+                    settings.sticky = sticky;
+                    Ok(())
+                })
+                .unwrap()
+                .0
+        };
+        let session = set_mode(GroupMode::InOrder, GroupSticky::Session);
+        let first = resolve(&session, "auto-order-regression-session");
+        remember_answer(&first, &first.candidates[0]);
+        let reorder = |ids: [&str; 3]| {
+            crate::gateway::apply::reorder_auto_group_members(
+                &store,
+                model,
+                &ids.map(|id| format!("order-{id}/{model}")),
+            )
+            .unwrap()
+        };
+        let reordered = reorder(["c", "b", "a"]);
+        assert_eq!(
+            auto_groups(&reordered)[0]
+                .members
+                .iter()
+                .map(|member| member.model.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "order-c/auto-order-regression",
+                "order-b/auto-order-regression",
+                "order-a/auto-order-regression"
+            ]
+        );
+        assert_eq!(
+            routed(&reordered, model),
+            [
+                pair("order-c", model),
+                pair("order-b", model),
+                pair("order-a", model)
+            ]
+        );
+        let session_after_reorder = resolve(&reordered, "auto-order-regression-session");
+        assert_eq!(session_after_reorder.candidates[0].relay.id, "order-a");
+        remember_answer(&session_after_reorder, &session_after_reorder.candidates[0]);
+        let session_key = (
+            session_after_reorder.group_id.clone().unwrap(),
+            "auto-order-regression-session".to_string(),
+            session_after_reorder.group_revision.clone(),
+        );
+        let session_sticky = sticky_table()
+            .lock()
+            .unwrap()
+            .get(&session_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(session_sticky.ttl, SESSION_STICKY_TTL);
+        assert!(
+            !session_sticky.fallback,
+            "排序后仍命中原会话成员，不能降级成临时顶替"
+        );
+        let cached = set_mode(GroupMode::InOrder, GroupSticky::Cache);
+        let cache_conversation = "auto-order-regression-cache";
+        let cache_key = (session_key.0, cache_conversation.to_string(), session_key.2);
+        let previous = Instant::now() - Duration::from_secs(60);
+        {
+            let mut table = sticky_table().lock().unwrap();
+            table.get_mut(&cache_key).unwrap().recorded_at = previous;
+        }
+        let cache_after_reorder = resolve(&cached, cache_conversation);
+        assert_eq!(cache_after_reorder.candidates[0].relay.id, "order-a");
+        remember_answer(&cache_after_reorder, &cache_after_reorder.candidates[0]);
+        let cache_sticky = sticky_table()
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(cache_sticky.ttl, CACHE_STICKY_TTL);
+        assert!(
+            !cache_sticky.fallback && cache_sticky.recorded_at > previous,
+            "排序后缓存粘性仍应续期"
+        );
+        let off = set_mode(GroupMode::InOrder, GroupSticky::Off);
+        assert_eq!(
+            resolve(&off, cache_conversation).candidates[0].relay.id,
+            "order-c"
+        );
+
+        let rotate = set_mode(GroupMode::Rotate, GroupSticky::Off);
+        assert_eq!(routed(&rotate, model)[0].0, "order-c");
+        let reordered = reorder(["a", "c", "b"]);
+        let preview = preview_plan(&reordered, &ToolId::Claude, model, None).unwrap();
+        assert_eq!(preview.candidates[0].relay.id, "order-c");
+        let firsts: Vec<_> = (0..3)
+            .map(|_| routed(&reordered, model).remove(0).0)
+            .collect();
+        assert_eq!(firsts, ["order-c", "order-b", "order-a"]);
     }
 
     #[test]
