@@ -213,8 +213,9 @@ export function relayBillingCacheKey(profile: RelayBillingProfile): string {
   return `${profile.id}|${fingerprint(`${upstreamUrl(profile)}\n${activeApiKey(profile)}`)}`;
 }
 
-/** 网关共享供应商：前端看不到 Key，按地址、Key 数、代理和 new-api 访问令牌变化重新识别。
- *  订阅登录账号、官方登录，以及有余额接口的厂商（DeepSeek、Kimi 等，余额另走「用量」页那份）不识别。 */
+/** 网关共享供应商：前端看不到 Key，按地址、Key 数、当前 Key、代理和 new-api 访问令牌变化重新识别。
+ *  订阅登录账号、官方登录，以及有余额接口的厂商（DeepSeek、Kimi 等，余额另走「用量」页那份）不识别。
+ *  同一家在各个列表里都用这一个键，共用一次识别结果。 */
 export function relayBillingGatewayCacheKey(entry: {
   id: string;
   baseUrl: string;
@@ -224,11 +225,14 @@ export function relayBillingGatewayCacheKey(entry: {
   account?: string | null;
   balanceApi?: boolean;
   newapiAccess?: { masked: string; userId: string } | null;
+  activeKeyId?: string;
 }): string {
   if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
   const url = entry.baseUrl.trim().replace(/\/+$/, "");
   const access = entry.newapiAccess ? `\n${entry.newapiAccess.masked}\n${entry.newapiAccess.userId}` : "";
-  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}`)}`;
+  // 没选过当前 Key（旧数据 / 单 Key）时不进指纹，键和以前一样。
+  const active = entry.activeKeyId ? `\n#${entry.activeKeyId}` : "";
+  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}${active}`)}`;
 }
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;

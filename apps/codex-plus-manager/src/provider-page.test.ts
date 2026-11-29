@@ -125,7 +125,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
       unifiedList: renderCodexPlusProviderUnifiedList, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
-      login: renderCodexPlusLoginIdentity, loginChoose: codexPlusLoginIdentityChoose };`,
+      login: renderCodexPlusLoginIdentity, loginChoose: codexPlusLoginIdentityChoose, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
     async (path: string, payload: any) => {
@@ -609,6 +609,40 @@ describe("供应商页的网关页签（44 分片）", () => {
     await page.gwClick({ closest: (selector: string) => (selector === "[data-codex-gateway-member]" ? member : null) });
     const sent = page.calls.find((call: { path: string; payload: any }) => call.payload?.command === "set_gateway_pool_member")!;
     assert.deepEqual(sent.payload.args, { agents: ["codex"], id: "gw-b", used: true });
+  });
+
+  it("toggling a provider off keeps its row in place; reopening the page sorts enabled first again", () => {
+    const result = gatewayResult([poolEntry("gw-a"), poolEntry("gw-b"), poolEntry("gw-c")]);
+    const page = loadPage({ postJson: () => result });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    page.gwApply(result);
+    const order = () => [...page.unifiedList("aggregate").matchAll(/data-codex-provider-open="pool:([^"]+)"/g)].map((match) => match[1]);
+    assert.deepEqual(order(), ["gw-a", "gw-b", "gw-c"]);
+    (result.gateway.bindings.codex as { poolExclude: string[] }).poolExclude = ["gw-a"];
+    page.gwApply(result);
+    assert.deepEqual(order(), ["gw-a", "gw-b", "gw-c"], "the switched-off row stays under the pointer");
+    page.state.listOrder = null;
+    assert.deepEqual(order(), ["gw-b", "gw-c", "gw-a"]);
+    // 增删供应商时重新排。
+    result.pool.push(poolEntry("gw-d"));
+    page.gwApply(result);
+    assert.deepEqual(order(), ["gw-b", "gw-c", "gw-d", "gw-a"]);
+  });
+
+  it("the poll signature follows what a row shows, not raw cooldown timers or request counters", () => {
+    const page = loadPage({ postJson: () => listResult() });
+    const base = gatewayResult([poolEntry("gw-a"), poolEntry("gw-b")]);
+    const withHealth = (remainingMs: number, requests: number) => ({
+      ...base,
+      health: { keys: [{ relayId: "gw-b", keyId: "default", state: "cooling", remainingMs, lastFailure: "rate_limited" }], providers: [] },
+      activity: { agents: [{ agent: "claude", requests, rerouted: 0, errors: 0, inFlight: [] }] },
+    });
+    // 剩余时间从 9 分 50 秒走到 9 分 45 秒（都显示「10m」）、别的 Agent 多发了请求：行上看不出变化，不重绘。
+    assert.equal(page.gwSignature(withHealth(590_000, 1)), page.gwSignature(withHealth(585_000, 7)));
+    // 冷却结束、有一家正在回答：行上的状态变了，要重绘。
+    assert.notEqual(page.gwSignature(withHealth(590_000, 1)), page.gwSignature(base));
+    const busy = { ...base, activity: { agents: [{ agent: "codex", requests: 1, rerouted: 0, errors: 0, inFlight: ["gw-a"] }] } };
+    assert.notEqual(page.gwSignature(busy), page.gwSignature(base));
   });
 
   it("shows quota windows and reset vouchers together without inventing a 5h window", () => {

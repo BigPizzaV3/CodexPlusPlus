@@ -5681,11 +5681,6 @@ select {
 .gw-pool-row:focus-within .relay-billing-retry,
 .relay-billing-refresh.relay-billing-retry:disabled { opacity: 0.7; pointer-events: auto; }
 .relay-billing-refresh.relay-billing-retry:hover:not(:disabled) { opacity: 1; }
-.gw-billing-stale { margin-right: 4px; color: hsl(var(--status-warning)); font-size: 11px; font-style: normal; white-space: nowrap; }
-/* 网关供应商池右侧：中转站倍率 + 余额徽章，复用订阅额度徽章（.gw-quota-badge）的样式。 */
-.gw-billing-label { font-variant-numeric: tabular-nums; }
-.gw-billing-label em { margin-left: 6px; color: hsl(var(--status-warning)); font-style: normal; }
-.gw-billing-status { display: inline-flex; align-items: center; gap: 2px; }
 /* 第二行只剩地址：不再用主题色，弱化成辅助信息。 */
 .relay-management-page .relay-summary small {
   overflow: hidden;

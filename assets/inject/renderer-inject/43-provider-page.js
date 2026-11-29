@@ -41,6 +41,8 @@
     detailKind: "",
     // 列表底下「N 家仅支持另一种模式」展开没有。
     foldedOpen: false,
+    // 列表「启用优先」排好的顺序 { mode, keys }：打开页面、换模式、增删供应商时才重排，开关 / 「使用」不让行跳走。
+    listOrder: null,
   };
 
   codexPlusProviderEditingApi.configureRelayProfileEditing({
@@ -1065,7 +1067,7 @@
     if (!preview || entry?.enabled === false) return null;
     if (entry?.baseUrl) {
       const key = api.billing.relayBillingGatewayCacheKey(entry);
-      return key ? { key: `${key}|${preview}`, id: entry.id, direct: false } : null;
+      return key ? { key, id: entry.id, direct: false } : null;
     }
     if (!profile) return null;
     const masked = { ...profile, apiKeys: [], apiKey: preview };
@@ -1275,11 +1277,16 @@
         ? "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。"
         : "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。"}</div></div>`;
     }
-    const { primary, folded } = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
+    const sections = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
       excludedIds: gateway.payload?.gateway?.bindings?.codex?.poolExclude,
       activeProfileId: state.data?.gatewayMode === true ? null : state.settings?.activeRelayId,
       activeAccountRef: active.officialDirect ? active.accountRef : null,
     });
+    const kept = codexPlusProviderEditingApi.unified.keepListOrder(sections.primary, (item) => item.key,
+      state.listOrder?.mode === mode ? state.listOrder.keys : null);
+    state.listOrder = { mode, keys: kept.order };
+    const primary = kept.items;
+    const { folded } = sections;
     const primaryHtml = primary.length
       ? `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${primary.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, false, active)).join("")}</div>`
       : `<div class="codex-plus-provider-help">${mode === "direct"
@@ -1787,6 +1794,7 @@
     state.viewMode = "";
     state.detailKind = "";
     state.foldedOpen = false;
+    state.listOrder = null;
     Object.assign(codexPlusGatewayPageState, { payload: null, isNew: false, dirty: false, busy: "", status: "", disconnect: null, fetchedModels: [] });
     codexPlusProviderSetStatus("");
     renderCodexPlusProviderPage();

@@ -49,7 +49,7 @@ import { useModalShell } from "./use-modal-shell";
 import { CxBadge, CxCard, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
 import { AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, moveOptionFocus, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
-import { enabledProvidersFirst, poolProviderOn } from "./codex-unified-providers";
+import { enabledProvidersFirst, keepListOrder, poolProviderOn } from "./codex-unified-providers";
 
 /** Codex 行的启动 / 停止：和侧栏 `cx-side-run` 用的同一份 App 状态（`App` 里只建一份，两处共用）。 */
 export type CodexRunControls = {
@@ -540,6 +540,8 @@ function AgentDetail({
   // 两行都要能展开档位，但只有前者有本地启动器。
   const isClaude = agent.agent === "claude" || agent.agent === "claude-desktop";
   const [selecting, setSelecting] = useState(false);
+  /** 「挑选」弹层打开时排好的顺序：勾选只改勾，不让这一行跳到别处。 */
+  const [pickOrder, setPickOrder] = useState<string[] | null>(null);
   const [windowText, setWindowText] = useState(draft.contextWindow);
   // 通用 Agent 有的只能在自己界面里填 Key（如 Zed 存在钥匙串里）：给出地址和本 Agent 的网关 token 一键复制。
   const [copied, setCopied] = useState<"url" | "token" | null>(null);
@@ -552,7 +554,8 @@ function AgentDetail({
   };
   const selectRef = useRef<HTMLButtonElement>(null);
   useEffect(() => setWindowText(draft.contextWindow), [draft.contextWindow]);
-  const providers = enabledProvidersFirst((payload?.pool ?? []).filter(providerEnabled), (entry) => poolProviderOn(entry, draft.poolExclude));
+  const sortedProviders = enabledProvidersFirst((payload?.pool ?? []).filter(providerEnabled), (entry) => poolProviderOn(entry, draft.poolExclude));
+  const providers = keepListOrder(sortedProviders, (entry) => entry.id, selecting ? pickOrder : null).items;
   const used = agentPoolProviders(payload, draft.poolExclude);
   const groups = (payload?.groups ?? []).filter((group) => !group.disabled && group.members.length);
   const tiers: Array<[keyof BindingDraft, string]> = [
@@ -605,7 +608,10 @@ function AgentDetail({
             {used.length > 5 ? <span className="gw-avatar gw-avatar-more" data-size="sm">+{used.length - 5}</span> : null}
           </span>
         ) : null}
-        <button className="gw-secondary-button gw-set-line-button" onClick={() => setSelecting(!selecting)} ref={selectRef} type="button">
+        <button className="gw-secondary-button gw-set-line-button" onClick={() => {
+          if (!selecting) setPickOrder(sortedProviders.map((entry) => entry.id));
+          setSelecting(!selecting);
+        }} ref={selectRef} type="button">
           {t("挑选")}
           <ChevronDown className="h-3.5 w-3.5" />
         </button>

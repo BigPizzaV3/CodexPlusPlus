@@ -1,10 +1,11 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
-import { formatRelayAmount, newApiAccessHint, relayBillingCacheKey, relayBillingGatewayCacheKey, relayBillingParts, relayBillingProbeEligible, relayPlatformLabel, type RelayBillingProbe } from "./relay-billing";
-import { soonestResetCardExpiry, usableResetCardCount } from "./reset-card-operation";
+import { relayBillingHoverText, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
+import { formatRelayAmount, newApiAccessHint, relayBillingCacheKey, relayBillingGatewayCacheKey, relayBillingParts, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
+import { createResetCreditsAutoRefresh, soonestResetCardExpiry, usableResetCardCount } from "./reset-card-operation";
 import { codexProviderKeyPreview, codexProviderPlan, codexProviderQuotaRows } from "./codex-unified-providers";
-import { maskAccountName, presetHost, protocolLabel, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
+import { maskAccountName, presetHost, protocolLabel, type GatewayPayload, type GatewayPoolEntry, type GatewayResult } from "./gateway-model";
+import { publishGatewayPayload } from "./gateway-store";
 import { credentialSummary } from "./ProviderCredentials";
 import { QuotaWindows } from "./gateway-ui";
 import type { RelayProfile } from "./app-types";
@@ -18,12 +19,18 @@ export function providerRowSubtitle(entry: GatewayPoolEntry, payload: GatewayPay
   ].filter(Boolean).join(" · ");
 }
 
+/** 行上自动查重置卡：返回的网关数据立刻发布（券数马上显示），查过 1 分钟内不再自动打上游。 */
+const refreshResetCredits = createResetCreditsAutoRefresh(
+  (id) => invoke<GatewayResult>("refresh_gateway_reset_credits", { id }),
+  publishGatewayPayload,
+);
+
 export function ProviderRowQuota({ entry }: { entry: GatewayPoolEntry }) {
   const chatgpt = entry.account === "chatgpt";
   const hasCards = Boolean(entry.resetCredits);
   useEffect(() => {
     if (chatgpt && !hasCards && entry.enabled !== false) {
-      void invoke("refresh_gateway_reset_credits", { id: entry.id }).catch(() => undefined);
+      refreshResetCredits(entry.id);
     }
   }, [chatgpt, hasCards, entry.id, entry.enabled]);
   const cards = chatgpt ? usableResetCardCount(entry) : null;
@@ -46,7 +53,8 @@ function ProviderRowBilling({ entry, profile, preview }: { entry: GatewayPoolEnt
   const probeKey = entry?.enabled === false ? ""
     : linked && entry ? relayBillingGatewayCacheKey(entry)
     : profile && relayBillingProbeEligible(profile) ? relayBillingCacheKey(profile) : "";
-  const { probe, failure } = useRelayBillingProbe(probeKey && `${probeKey}|${preview}`, () =>
+  // 和本地服务页那一行、RelayScreen 用同一个缓存键：同一家只查一次，谁刷新了几处一起变。
+  const { probe, failure } = useRelayBillingProbe(probeKey, () =>
     invoke<Partial<RelayBillingProbe> & { status: string }>(
       linked ? "probe_gateway_provider_billing" : "probe_relay_billing",
       linked ? { id: entry?.id } : { profile },
@@ -55,7 +63,7 @@ function ProviderRowBilling({ entry, profile, preview }: { entry: GatewayPoolEnt
   const parts = probe ? relayBillingParts(probe) : [];
   const access = probe ? newApiAccessHint(probe) : null;
   return (
-    <span className="gw-provider-reading-line" title={probe?.platform ? relayPlatformLabel(probe.platform) : undefined}>
+    <span className="gw-provider-reading-line" title={relayBillingHoverText(probe, failure) || undefined}>
       {preview ? <code>{preview}</code> : null}
       {parts.map(({ text, tone }) => <span data-tone={tone} key={text}>{text}</span>)}
       {typeof balance?.amount === "number" && Number.isFinite(balance.amount)

@@ -1719,6 +1719,7 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
+    canReorderGroupMembers: () => canReorderGroupMembers,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -1742,6 +1743,7 @@ ${key} = ${value}`]);
     glanceAgents: () => glanceAgents,
     globMatches: () => globMatches,
     groupDisplayName: () => groupDisplayName,
+    groupMemberDropOrder: () => groupMemberDropOrder,
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
@@ -2121,6 +2123,18 @@ ${key} = ${value}`]);
     const list = keys ?? [];
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.masked : keyId;
+  }
+  function canReorderGroupMembers({ mode, members }) {
+    return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+  }
+  function groupMemberDropOrder(group, active, over) {
+    if (!canReorderGroupMembers(group) || !over || active === over) return null;
+    const models = group.members.map((member) => member.model);
+    const from = models.indexOf(active);
+    const to = models.indexOf(over);
+    if (from < 0 || to < 0) return null;
+    models.splice(to, 0, ...models.splice(from, 1));
+    return models;
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -3315,6 +3329,7 @@ ${key} = ${value}`]);
     codexProviderPlan: () => codexProviderPlan,
     codexProviderQuotaRows: () => codexProviderQuotaRows,
     enabledProvidersFirst: () => enabledProvidersFirst,
+    keepListOrder: () => keepListOrder,
     poolProviderOn: () => poolProviderOn
   });
   function buildCodexUnifiedProviders(profiles, entries, options) {
@@ -3371,6 +3386,16 @@ ${key} = ${value}`]);
     const inactive = [];
     for (const item of items) (on(item) ? active : inactive).push(item);
     return [...active, ...inactive];
+  }
+  function keepListOrder(sorted, keyOf, previous) {
+    const keys = sorted.map(keyOf);
+    if (previous && previous.length === keys.length) {
+      const position = new Map(previous.map((key, index) => [key, index]));
+      if (position.size === keys.length && keys.every((key) => position.has(key))) {
+        return { items: [...sorted].sort((a, b) => position.get(keyOf(a)) - position.get(keyOf(b))), order: [...previous] };
+      }
+    }
+    return { items: sorted, order: keys };
   }
   function codexProviderListSections(items, mode, { excludedIds = [], activeProfileId, activeAccountRef } = {}) {
     const supports = mode === "aggregate" ? codexItemSupportsAggregate : codexItemSupportsDirect;
@@ -3538,9 +3563,11 @@ ${activeApiKey(profile)}`)}`;
     const access = entry.newapiAccess ? `
 ${entry.newapiAccess.masked}
 ${entry.newapiAccess.userId}` : "";
+    const active = entry.activeKeyId ? `
+#${entry.activeKeyId}` : "";
     return `gateway:${entry.id}|${fingerprint(`${url}
 ${entry.keyCount}
-${entry.proxy ?? ""}${access}`)}`;
+${entry.proxy ?? ""}${access}${active}`)}`;
   }
   function readNegatives(storage) {
     try {

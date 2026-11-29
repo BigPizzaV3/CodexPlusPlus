@@ -13,6 +13,9 @@ test("Key 数量用图标 + 数字，不写「N 个 Key」这种句子", () => {
 
 test("订阅账号显示套餐", () => {
   const providers = read("GatewayProviders.tsx");
-  assert.match(providers, /entry\.account && entry\.plan \? entry\.plan/);
+  // 套餐写在名字下面的副标题里（providerRowSubtitle → codexProviderPlan），右边状态列不再重复一遍。
+  assert.match(providers, /providerRowSubtitle\(entry, payload\)/);
+  assert.match(read("ProviderRowReadings.tsx"), /codexProviderPlan\(entry\)/);
+  assert.doesNotMatch(providers, /entry\.account && entry\.plan \? entry\.plan/);
   assert.match(providers, /entry\.account \? t\("套餐"\) : "Key"/);
 });

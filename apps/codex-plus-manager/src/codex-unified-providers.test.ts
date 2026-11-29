@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, codexProviderKeyPreview, codexProviderListSections, codexProviderPlan, codexProviderQuotaRows } from "./codex-unified-providers.ts";
+import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, codexProviderKeyPreview, enabledProvidersFirst, keepListOrder, codexProviderListSections, codexProviderPlan, codexProviderQuotaRows } from "./codex-unified-providers.ts";
 
 /**
  * Codex 统一供应商列表的规则：管理器「连接与供应商」页和 Codex 里的供应商页用同一份
@@ -103,4 +103,18 @@ test("lists actual distinct subscription plans, never plans inferred from quota 
     { kind: "account", plan: "ChatGPT Team" }, { kind: "account", plan: "ChatGPT Pro" }, { kind: "key", plan: "Plus" },
   ] })), "ChatGPT Team / ChatGPT Pro");
   assert.equal(codexProviderPlan(entry("chat", { account: "chatgpt", name: "Renamed Pro" })), "");
+});
+
+test("enabled-first order is taken once: toggling a row keeps it in place, adding or removing a row re-sorts", () => {
+  const ids = (rows: { id: string }[]) => rows.map((row) => row.id);
+  const pool = [{ id: "a" }, { id: "b" }, { id: "c" }];
+  const first = keepListOrder(enabledProvidersFirst(pool, (row) => row.id !== "a"), (row) => row.id, null);
+  assert.deepEqual(ids(first.items), ["b", "c", "a"]);
+  // 关掉 b：重新算的「启用优先」会把 b 挪到底，沿用上次的顺序则原地不动。
+  const toggled = keepListOrder(enabledProvidersFirst(pool, (row) => row.id === "c"), (row) => row.id, first.order);
+  assert.deepEqual(ids(toggled.items), ["b", "c", "a"]);
+  assert.deepEqual(toggled.order, first.order);
+  const added = keepListOrder(enabledProvidersFirst([...pool, { id: "d" }], (row) => row.id === "c"), (row) => row.id, toggled.order);
+  assert.deepEqual(ids(added.items), ["c", "a", "b", "d"]);
+  assert.deepEqual(ids(keepListOrder(pool.slice(1), (row) => row.id, first.order).items), ["b", "c"]);
 });
