@@ -480,11 +480,11 @@ export function ProviderFormDialog({
 /** 「从上游获取」的勾选列表最多画这么多行，多的靠搜索。 */
 const PICKER_LIMIT = 500;
 
-type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
+export type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
 
 /** 「从上游获取」的勾选列表：先列已在列表里的（默认勾上，取消勾选表示移除；上游没有的标出来），
  * 再列上游新增的（默认不勾）。可搜索，「全选 / 全不选」只作用于搜索结果里的新增模型。 */
-function ModelPicker({
+export function ModelPicker({
   picker,
   setPicker,
   onApply,

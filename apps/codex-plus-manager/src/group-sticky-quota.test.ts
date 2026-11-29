@@ -72,6 +72,7 @@ test("模型组编辑器：五种模式、三种会话固定、通配符成员�
   assert.match(page, /patternMatches\(payload, member\.model\)/);
   const providers = read("GatewayProviders.tsx");
   assert.match(providers, /"refresh_gateway_quota", \{ id: entry\.id \}/);
-  assert.match(providers, /<QuotaWindows compact/);
+  assert.match(providers, /<ProviderRowReadings entry=\{entry\}/);
+  assert.match(read("ProviderRowReadings.tsx"), /<QuotaWindows compact/);
   assert.match(read("../src-tauri/src/lib.rs"), /gateway_commands::refresh_gateway_quota,/);
 });

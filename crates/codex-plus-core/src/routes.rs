@@ -712,12 +712,14 @@ pub async fn handle_bridge_request(
             let status = ctx.runtime.backend_status().await;
             let settings = ctx.settings.get_settings().await;
             let home = ctx.settings.codex_home_dir();
-            let is_multi_instance =
-                std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref() == Some(std::ffi::OsStr::new("1"));
-            tokio::task::spawn_blocking(move || backend_status_value(status, settings, &home, is_multi_instance))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
+            let is_multi_instance = std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            tokio::task::spawn_blocking(move || {
+                backend_status_value(status, settings, &home, is_multi_instance)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(std::convert::identity)
         }
         "/codex-model-catalog" | "/codex-config-model" => ctx.runtime.codex_model_catalog().await,
         // 开放给拓展的模型目录：只给模型列表与每模型元数据（含上下文窗口），去掉来源地址、config 路径。

@@ -6,6 +6,7 @@ import {
   rememberRelayBillingNegative,
   relayAppliedPeak,
   relayBalanceBadge,
+  relayBillingParts,
   relayPlatformLabel,
   relayBillingGatewayCacheKey,
   relayBillingNegativeCached,
@@ -23,6 +24,18 @@ import {
   type RelayBillingProfile,
   type RelayUsageInfo,
 } from "./relay-billing.ts";
+
+test("API row keeps full Key quota, peak multiplier, per-window balances and invalid status", () => {
+  const probe = normalizeRelayBillingProbe({
+    platform: "sub2api",
+    rate: { endpoint: "", multiplier: 1.25, appliedPeakMultiplier: 1.5, group: null },
+    usage: { endpoint: "", kind: "keyQuota", isValid: false, planName: null, remaining: 12, quotaLimit: 20,
+      quotaUsed: 8, unit: "USD", rateLimits: [{ window: "5h", limit: 4, used: 4, remaining: 0 }] },
+  });
+  const parts = relayBillingParts(probe);
+  assert.deepEqual(parts.map(({ text }) => text), ["倍率 1.25x", "含高峰 ×1.5", "Key 已失效", "Key 额度剩余 $12.00 / $20.00", "5h 剩 $0.00"]);
+  assert.equal(parts[4].tone, "danger");
+});
 
 const profile = (patch: Partial<RelayBillingProfile> = {}): RelayBillingProfile => ({
   id: "relay-1", baseUrl: "https://relay.example.com/v1", upstreamBaseUrl: "", apiKey: "sk-a",
@@ -104,6 +117,10 @@ test("gateway pool entries are probed by id unless they are accounts or official
   assert.notEqual(withAccess, key);
   assert.notEqual(relayBillingGatewayCacheKey({ ...entry, newapiAccess: { masked: "nap_ab…wxyz", userId: "7" } }), withAccess);
   assert.equal(relayBillingGatewayCacheKey({ ...entry, newapiAccess: null }), key);
+  // 换了当前 Key 重新识别；没有当前 Key 的旧数据键不变。
+  assert.notEqual(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "second" }), key);
+  assert.notEqual(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "second" }), relayBillingGatewayCacheKey({ ...entry, activeKeyId: "first" }));
+  assert.equal(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "" }), key);
 });
 
 test("new-api 卡片：Key 不限额度时提示配置访问令牌，配了但失败给出原因（#2793）", () => {

@@ -1028,6 +1028,43 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
+/* 拖动排序（SortableRows）：把手贴在行最左边的留白里，悬停才出现。 */
+:root .shell .cx-row:has(> .cx-row-grip) {
+  position: relative;
+}
+
+:root .shell .cx-row-grip {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  display: inline-flex;
+  width: 14px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  transform: translateY(-50%);
+  color: hsl(var(--muted-foreground));
+  opacity: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+:root .shell .cx-row-grip svg {
+  width: 12px;
+  height: 12px;
+}
+
+:root .shell .cx-row:hover > .cx-row-grip,
+:root .shell .cx-row-grip:focus-visible,
+:root .shell .cx-row[data-dragging] > .cx-row-grip {
+  opacity: 0.8;
+}
+
+:root .shell .cx-row[data-dragging] {
+  background: hsl(var(--card));
+  box-shadow: 0 6px 18px hsl(0 0% 0% / 0.18);
+}
+
 :root .shell .cx-row-main {
   display: flex;
   min-width: 0;

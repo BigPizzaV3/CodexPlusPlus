@@ -144,6 +144,8 @@ export type GatewayPoolEntry = {
   customHeaders?: ProviderHeaderView[];
   /** 这家的全部 Key / 登录账号（打码），各自的设置和额度。旧版后端没有。 */
   credentials?: CredentialView[];
+  /** 当前用于计费查询的 Key 标识，原文不在池载荷里。 */
+  activeKeyId?: string;
   /** 这家多个 Key / 账号之间怎么分请求；`rotationSet` 为 false 时跟着全局的 Key 策略。旧版后端没有。 */
   rotation?: CredentialRotation;
   rotationSet?: boolean;
@@ -222,6 +224,47 @@ export type GatewayGroupEntry = {
   /** 图像输入模型（#3150）：请求带图片时改发给它；空表示跟随默认（图片能力取各成员交集）。 */
   imageInputModel?: string;
 };
+
+type GroupOrder = Pick<GatewayGroupEntry, "mode" | "members">;
+
+export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
+  return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+}
+
+/** 成员的稳定标识（React key、拖动 id）：第一次出现用模型名，旧数据里重复的成员加上第几次出现。 */
+export function groupMemberKeys(members: readonly { model: string }[]): string[] {
+  const seen = new Map<string, number>();
+  return members.map(({ model }) => {
+    const count = seen.get(model) ?? 0;
+    seen.set(model, count + 1);
+    return count === 0 ? model : `${model}\n${count + 1}`;
+  });
+}
+
+/** `active` / `over` 是 {@link groupMemberKeys} 给的标识；返回移位后的成员模型名列表，没有有效移位时返回 null。 */
+export function groupMemberDropOrder(group: GroupOrder, active: string, over: string | null): string[] | null {
+  if (!canReorderGroupMembers(group) || !over || active === over) return null;
+  const keys = groupMemberKeys(group.members);
+  const from = keys.indexOf(active);
+  const to = keys.indexOf(over);
+  if (from < 0 || to < 0) return null;
+  const models = group.members.map((member) => member.model);
+  models.splice(to, 0, ...models.splice(from, 1));
+  return models;
+}
+
+/** 按模型名列表排出成员；重复的成员按出现次数逐个对上，对不上（成员已变化）返回 null。 */
+export function orderGroupMembers<T extends { model: string }>(members: readonly T[], models: readonly string[]): T[] | null {
+  if (members.length !== models.length) return null;
+  const remaining = [...members];
+  const ordered: T[] = [];
+  for (const model of models) {
+    const index = remaining.findIndex((member) => member.model === model);
+    if (index < 0) return null;
+    ordered.push(...remaining.splice(index, 1));
+  }
+  return ordered;
+}
 
 /** 自动组：池里多家都有的模型各一个，`name` 是模型名，`id` 是 `auto:<小写模型名>`。 */
 export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean };
