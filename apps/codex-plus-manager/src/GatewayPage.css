@@ -2223,15 +2223,15 @@ body.gw-sorting * {
   grid-template-columns: auto minmax(0, 1fr);
 }
 
-/* Key 数量：钥匙图标 + 数字 */
-.shell .gw-key-count {
+/* Key 数量：钥匙图标 + 数字（「挑选」弹层挂在 .gw-portal 里，也要一样） */
+:is(.shell, .gw-portal) .gw-key-count {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-variant-numeric: tabular-nums;
 }
 
-.shell .gw-key-count svg {
+:is(.shell, .gw-portal) .gw-key-count svg {
   width: 13px;
   height: 13px;
   flex: none;

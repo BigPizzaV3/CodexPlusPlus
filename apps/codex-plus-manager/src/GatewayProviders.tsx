@@ -828,7 +828,7 @@ function PoolRow({
     const title = clear ? t("清除访问令牌") : t("保存访问令牌");
     if (await run(`newapi-access:${entry.id}`, "save_gateway_provider_newapi_access", { id: entry.id, token, userId, clear }, title)) setAccessOpen(false);
   };
-  const sub = [linked ? t("来自 Codex") : "", providerRowSubtitle(entry, payload)].filter(Boolean).join(" · ");
+  const sub = <>{linked ? `${t("来自 Codex")} · ` : null}{providerRowSubtitle(entry, payload)}</>;
   // 价格、代理各开各的弹窗。
   const [extrasOpen, setExtrasOpen] = useState<"price" | "proxy" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
