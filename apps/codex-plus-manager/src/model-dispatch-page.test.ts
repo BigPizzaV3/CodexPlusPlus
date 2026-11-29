@@ -33,7 +33,7 @@ test("路由页：「我的组」和「自动组」两段卡片，卡片上直�
   assert.match(page, /\{t\("自动组"\)\}/);
   assert.match(page, /"save_gateway_group_settings", \{\s*settings: \{ id, \.\.\.patch \},\s*\}/);
   assert.match(page, /onChange=\{\(patch\) => saveMine\(group\.id, patch\)\}/);
-  assert.match(page, /"save_gateway_auto_group", \{\s*model: group\.name,/);
+  assert.match(page, /"save_gateway_auto_group_settings", \{\s*model: group\.name,\s*settings: patch,/);
   assert.match(page, /onPick=\{\(\) => onChange\(\{ pick: member\.model \}\)\}/);
   // 隐藏成员在组卡片标题行的三点菜单里（打勾项），卡片不再有底栏。
   assert.match(page, /<MenuItem checked=\{group\.hideMembers === true\} disabled=\{disabled\} onClick=\{\(\) => onChange\(\{ hideMembers: !group\.hideMembers \}\)\}>/);
@@ -60,7 +60,7 @@ test("模型组仅在依次和轮换模式提交有效移位", () => {
   const page = read("GatewayPage.tsx");
   assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models \}/);
   assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models \}/);
-  assert.match(page, /"save_gateway_auto_group", \{\s*model: group\.name,\s*preserveMemberOrder: true,/);
+  assert.doesNotMatch(page, /preserveMemberOrder/);
   assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\} \}, t\("恢复默认"\)/);
 });
 

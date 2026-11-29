@@ -426,6 +426,7 @@ fn gateway_commands_are_whitelisted_and_codex_only() {
     for command in [
         "save_gateway_group",
         "save_gateway_group_settings",
+        "save_gateway_auto_group_settings",
         "login_gateway_chatgpt",
         "save_gateway_provider_extras",
         "load_settings",

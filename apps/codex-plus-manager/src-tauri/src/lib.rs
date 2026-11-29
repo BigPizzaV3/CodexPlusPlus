@@ -494,6 +494,7 @@ pub fn run() {
             gateway_commands::save_gateway_responses_websocket,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,
+            gateway_commands::save_gateway_auto_group_settings,
             gateway_commands::reorder_gateway_auto_group_members,
             gateway_commands::set_gateway_auto_group_enabled,
             gateway_commands::save_gateway_auto_models,

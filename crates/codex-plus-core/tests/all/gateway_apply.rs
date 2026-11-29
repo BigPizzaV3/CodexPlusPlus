@@ -3406,7 +3406,10 @@ fn group_member_reorder_persists_without_replacing_settings() {
             members: ["a/model", "b/model", "c/model"]
                 .into_iter()
                 .enumerate()
-                .map(|(index, model)| GroupMember { model: model.into(), weight: index as u32 + 1 })
+                .map(|(index, model)| GroupMember {
+                    model: model.into(),
+                    weight: index as u32 + 1,
+                })
                 .collect(),
             hide_members: true,
             image_input_model: Some("a/model".into()),
@@ -3440,7 +3443,10 @@ fn group_settings_save_preserves_latest_member_order() {
             image_input_model: Some("b/model".into()),
             members: [("a/model", 1), ("b/model", 2), ("c/model", 3)]
                 .into_iter()
-                .map(|(model, weight)| GroupMember { model: model.into(), weight })
+                .map(|(model, weight)| GroupMember {
+                    model: model.into(),
+                    weight,
+                })
                 .collect(),
             ..GroupInput::default()
         },
@@ -3477,12 +3483,18 @@ fn auto_group_member_reorder_preserves_disabled_slots() {
     let store = &fixture.ctx.gateway;
     let model = "reorder-fixture";
     let add = |name: &str| {
-        create_provider(store, &ProviderInput {
-            name: name.into(),
-            model: model.into(),
-            model_list: model.into(),
-            ..deepseek_input()
-        }, "", None).unwrap();
+        create_provider(
+            store,
+            &ProviderInput {
+                name: name.into(),
+                model: model.into(),
+                model_list: model.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap();
     };
     let order = || {
         auto_groups(&store.load().unwrap())
@@ -3497,22 +3509,103 @@ fn auto_group_member_reorder_preserves_disabled_slots() {
     for name in ["a", "b", "c"] {
         add(name);
     }
-    assert_eq!(order(), ["a/reorder-fixture", "b/reorder-fixture", "c/reorder-fixture"]);
-    reorder_auto_group_members(store, model, &[
-        "b/reorder-fixture".into(), "a/reorder-fixture".into(), "c/reorder-fixture".into(),
-    ]).unwrap();
+    assert_eq!(
+        order(),
+        [
+            "a/reorder-fixture",
+            "b/reorder-fixture",
+            "c/reorder-fixture"
+        ]
+    );
+    reorder_auto_group_members(
+        store,
+        model,
+        &[
+            "b/reorder-fixture".into(),
+            "a/reorder-fixture".into(),
+            "c/reorder-fixture".into(),
+        ],
+    )
+    .unwrap();
     set_provider_enabled(store, "a", false).unwrap();
     assert_eq!(order(), ["b/reorder-fixture", "c/reorder-fixture"]);
-    reorder_auto_group_members(store, model, &[
-        "c/reorder-fixture".into(), "b/reorder-fixture".into(),
-    ]).unwrap();
+    reorder_auto_group_members(
+        store,
+        model,
+        &["c/reorder-fixture".into(), "b/reorder-fixture".into()],
+    )
+    .unwrap();
     set_provider_enabled(store, "a", true).unwrap();
-    assert_eq!(order(), ["c/reorder-fixture", "a/reorder-fixture", "b/reorder-fixture"]);
+    assert_eq!(
+        order(),
+        [
+            "c/reorder-fixture",
+            "a/reorder-fixture",
+            "b/reorder-fixture"
+        ]
+    );
     add("d");
-    assert_eq!(order(), ["c/reorder-fixture", "a/reorder-fixture", "b/reorder-fixture", "d/reorder-fixture"]);
+    assert_eq!(
+        order(),
+        [
+            "c/reorder-fixture",
+            "a/reorder-fixture",
+            "b/reorder-fixture",
+            "d/reorder-fixture"
+        ]
+    );
     delete_provider(store, "a").unwrap();
     add("a");
-    assert_eq!(order(), ["c/reorder-fixture", "b/reorder-fixture", "d/reorder-fixture", "a/reorder-fixture"]);
+    assert_eq!(
+        order(),
+        [
+            "c/reorder-fixture",
+            "b/reorder-fixture",
+            "d/reorder-fixture",
+            "a/reorder-fixture"
+        ]
+    );
+}
+
+#[test]
+fn auto_group_settings_patch_preserves_latest_fields() {
+    use codex_plus_core::gateway::apply::{
+        AutoGroupSettingsInput, save_auto_group, save_auto_group_settings,
+    };
+    use codex_plus_core::gateway::store::AutoGroupSettings;
+
+    let fixture = fixture(57396);
+    let store = &fixture.ctx.gateway;
+    let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "sticky": "session",
+        "hideMembers": false
+    }))
+    .unwrap();
+    let mut latest = AutoGroupSettings {
+        mode: GroupMode::Rotate,
+        hidden: true,
+        hide_members: true,
+        pick: "kimi/deepseek-v4-pro".into(),
+        member_order: vec!["kimi".into(), "deepseek".into()],
+        extra: serde_json::from_value(json!({ "futureField": 4 })).unwrap(),
+        ..AutoGroupSettings::default()
+    };
+    save_auto_group(store, "deepseek-v4-pro", latest.clone()).unwrap();
+
+    save_auto_group_settings(store, "DeepSeek-V4-Pro", &patch).unwrap();
+    latest.sticky = GroupSticky::Session;
+    latest.hide_members = false;
+    assert_eq!(store.load().unwrap().auto_groups["deepseek-v4-pro"], latest);
+
+    let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "mode": "manual",
+        "pick": " deepseek/deepseek-v4-pro "
+    }))
+    .unwrap();
+    save_auto_group_settings(store, "deepseek-v4-pro", &patch).unwrap();
+    latest.mode = GroupMode::Manual;
+    latest.pick = "deepseek/deepseek-v4-pro".into();
+    assert_eq!(store.load().unwrap().auto_groups["deepseek-v4-pro"], latest);
 }
 
 #[test]
@@ -3541,24 +3634,36 @@ fn auto_group_settings_save_and_reset_to_default() {
         ..AutoGroupSettings::default()
     };
     save_auto_group(store, "deepseek-v4-pro", ordered).unwrap();
-    let preserved = save_auto_group_with_hidden(
-        store, "deepseek-v4-pro", AutoGroupSettings::default(), None, true,
-    ).unwrap();
-    assert_eq!(preserved.auto_groups["deepseek-v4-pro"].member_order, ["kimi"]);
-    assert!(preserved.auto_groups["deepseek-v4-pro"].hidden);
-    let reset = save_auto_group_with_hidden(
-        store, "deepseek-v4-pro", AutoGroupSettings::default(), None, false,
-    ).unwrap();
+    let reset =
+        save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), None)
+            .unwrap();
     assert!(reset.auto_groups["deepseek-v4-pro"].member_order.is_empty());
     assert!(reset.auto_groups["deepseek-v4-pro"].hidden);
     // 改回默认：记录删掉，自动组回到「没改过」、跟着池子变。
     let gateway = save_auto_group(store, "deepseek-v4-pro", AutoGroupSettings::default()).unwrap();
     assert!(gateway.auto_groups.is_empty());
-    let gateway = save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), Some(true), false).unwrap();
+    let gateway = save_auto_group_with_hidden(
+        store,
+        "deepseek-v4-pro",
+        AutoGroupSettings::default(),
+        Some(true),
+    )
+    .unwrap();
     assert!(gateway.auto_groups["deepseek-v4-pro"].hidden);
-    let gateway = save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), None, false).unwrap();
-    assert!(gateway.auto_groups["deepseek-v4-pro"].hidden, "恢复默认不改另一窗口的开关");
-    let gateway = save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), Some(false), false).unwrap();
+    let gateway =
+        save_auto_group_with_hidden(store, "deepseek-v4-pro", AutoGroupSettings::default(), None)
+            .unwrap();
+    assert!(
+        gateway.auto_groups["deepseek-v4-pro"].hidden,
+        "恢复默认不改另一窗口的开关"
+    );
+    let gateway = save_auto_group_with_hidden(
+        store,
+        "deepseek-v4-pro",
+        AutoGroupSettings::default(),
+        Some(false),
+    )
+    .unwrap();
     assert!(gateway.auto_groups.is_empty());
 }
 
