@@ -1640,8 +1640,8 @@ struct StickyAnswer {
     mode: GroupMode,
 }
 
-/// (组 id, 会话, 切回依次的标记) → 上次回答的上游。
-/// 切换前的在途请求完成后，只能更新旧标记下的记录。
+/// (组 id, 会话, 会话固定标记) → 上次回答的上游。
+/// 标记更新前的在途请求完成后，只能更新旧标记下的记录。
 type StickyTable = HashMap<(String, String, Option<String>), StickyAnswer>;
 
 fn sticky_table() -> &'static Mutex<StickyTable> {
@@ -3629,6 +3629,53 @@ mod tests {
         )
         .unwrap();
         remember_answer(&first, &first.candidates[0]);
+        assert_eq!(plan().candidates[0].relay.id, "kimi");
+    }
+
+    #[test]
+    fn recreated_group_does_not_reuse_legacy_stickiness() {
+        use crate::gateway::apply::{GroupInput, delete_group, save_group};
+
+        let id = "sticky-recreated";
+        let model = "group/sticky-recreated";
+        let mut initial = gateway(model);
+        let mut original = group(
+            id,
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-flash"), member("kimi/kimi-k3")],
+        );
+        original.sticky = GroupSticky::Session;
+        initial.groups.push(original);
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        // 旧设置没有会话固定的版本标记。
+        store.save(&initial).unwrap();
+        let plan = || {
+            resolve_plan(
+                &store.load().unwrap(),
+                &ToolId::Claude,
+                model,
+                Some("sticky-recreated-conv"),
+            )
+            .unwrap()
+        };
+        let before = plan();
+        assert_eq!(before.candidates[0].relay.id, "ds");
+        remember_answer(&before, &before.candidates[0]);
+
+        delete_group(&store, id).unwrap();
+        let (_, recreated_id) = save_group(
+            &store,
+            &GroupInput {
+                name: id.into(),
+                mode: GroupMode::InOrder,
+                sticky: GroupSticky::Session,
+                members: vec![member("kimi/kimi-k3"), member("ds/deepseek-v4-flash")],
+                ..GroupInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recreated_id, id);
         assert_eq!(plan().candidates[0].relay.id, "kimi");
     }
 

@@ -900,7 +900,7 @@ pub struct GatewaySettings {
     /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着共享供应商自动变化。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_groups: BTreeMap<String, AutoGroupSettings>,
-    /// 每组最近切回「依次」时的标记，供独立运行的网关进程识别过期的会话固定。
+    /// 路由组新建或切回「依次」时更新的标记，供独立运行的网关进程识别过期的会话固定。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub in_order_revisions: BTreeMap<String, String>,
     /// 收藏的模型（管理器模型下拉里点的星标）：写给 Codex 的模型目录时标出来，Codex 的选择器里也显示星标。
@@ -1020,14 +1020,14 @@ impl GatewaySettings {
         self.groups.iter().find(|group| group.id == id)
     }
 
-    fn record_in_order_transitions(&mut self, before: &Self) {
+    fn record_group_sticky_revisions(&mut self, before: &Self) {
         if self.groups != before.groups {
             for group in &self.groups {
-                if group.mode == GroupMode::InOrder
-                    && before
-                        .group(&group.id)
-                        .is_some_and(|old| old.mode != GroupMode::InOrder)
-                {
+                // 同名重建可以复用 id，但需要新的会话固定标记。
+                let needs_revision = before.group(&group.id).is_none_or(|old| {
+                    group.mode == GroupMode::InOrder && old.mode != GroupMode::InOrder
+                });
+                if needs_revision {
                     self.in_order_revisions
                         .insert(group.model_id(), uuid::Uuid::new_v4().to_string());
                 }
@@ -1302,7 +1302,7 @@ impl GatewayStore {
         let (before, report) = read_store(&self.path)?;
         let mut settings = before.clone();
         let value = edit(&mut settings)?;
-        settings.record_in_order_transitions(&before);
+        settings.record_group_sticky_revisions(&before);
         if let Some(previous) = before.active_binding(&ToolId::Codex)
             && let Some(binding) = settings.active_binding(&ToolId::Codex)
             && (before.providers != settings.providers || before.groups != settings.groups
