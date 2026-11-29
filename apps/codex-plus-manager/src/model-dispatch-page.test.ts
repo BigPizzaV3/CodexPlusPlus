@@ -31,6 +31,8 @@ test("路由页：「我的组」和「自动组」两段卡片，卡片上直�
   assert.doesNotMatch(page, /RouteDiagram|RouteCard|routeNarrative|DispatchTable|<ModelMatrix/);
   assert.match(page, /\{t\("我的组"\)\}/);
   assert.match(page, /\{t\("自动组"\)\}/);
+  assert.match(page, /"save_gateway_group_settings", \{\s*settings: \{ id, \.\.\.patch \},\s*\}/);
+  assert.match(page, /onChange=\{\(patch\) => saveMine\(group\.id, patch\)\}/);
   assert.match(page, /"save_gateway_auto_group", \{\s*model: group\.name,/);
   assert.match(page, /onPick=\{\(\) => onChange\(\{ pick: member\.model \}\)\}/);
   // 隐藏成员在组卡片标题行的三点菜单里（打勾项），卡片不再有底栏。
@@ -78,8 +80,7 @@ test("模型组编辑器有「图像输入」下拉（#3150）：跟随默认 / 
   assert.match(page, /listed\.map\(\(member\) => option\(member\.model, t\("组内成员"\)\)\)/);
   assert.match(page, /if \(value === IMAGE_INPUT_PICK\) setPickingImage\(true\);/);
   assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel \}\)/);
-  // 卡片上改路由方式等也把图像输入模型带回去，不会被清掉。
-  assert.match(page, /imageInputModel: next\.imageInputModel \?\? ""/);
+  assert.match(page, /"save_gateway_group", \{ group \}, t\("保存组"\)/);
   assert.match(read("gateway-model.ts"), /imageInputModel\?: string;/);
   const en = read("i18n-en.ts");
   for (const key of ["图像输入", "跟随默认", "选择其他模型…", "请求里带图片时改发给 {0}"]) assert.ok(en.includes(`"${key}":`), key);

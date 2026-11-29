@@ -3424,6 +3424,51 @@ fn group_member_reorder_persists_without_replacing_settings() {
 }
 
 #[test]
+fn group_settings_save_preserves_latest_member_order() {
+    use codex_plus_core::gateway::apply::{
+        GroupSettingsInput, reorder_group_members, save_group_settings,
+    };
+
+    let fixture = fixture(57399);
+    let store = &fixture.ctx.gateway;
+    let (gateway, id) = save_group(
+        store,
+        &GroupInput {
+            name: "Settings race fixture".into(),
+            mode: GroupMode::InOrder,
+            pick: "a/model".into(),
+            image_input_model: Some("b/model".into()),
+            members: [("a/model", 1), ("b/model", 2), ("c/model", 3)]
+                .into_iter()
+                .map(|(model, weight)| GroupMember { model: model.into(), weight })
+                .collect(),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    let patch: GroupSettingsInput = serde_json::from_value(json!({
+        "id": id,
+        "sticky": "session",
+        "hideMembers": true
+    }))
+    .unwrap();
+    reorder_group_members(
+        store,
+        &id,
+        &["c/model".into(), "b/model".into(), "a/model".into()],
+    )
+    .unwrap();
+
+    save_group_settings(store, &patch).unwrap();
+
+    let mut expected = gateway.group(&id).unwrap().clone();
+    expected.members.reverse();
+    expected.sticky = GroupSticky::Session;
+    expected.hide_members = true;
+    assert_eq!(store.load().unwrap().group(&id), Some(&expected));
+}
+
+#[test]
 fn auto_group_member_reorder_preserves_disabled_slots() {
     use codex_plus_core::gateway::apply::reorder_auto_group_members;
     use codex_plus_core::gateway::route::auto_groups;
