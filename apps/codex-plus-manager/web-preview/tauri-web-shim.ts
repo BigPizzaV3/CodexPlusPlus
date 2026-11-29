@@ -724,6 +724,13 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
   switch (command) {
     case "list_tools": return tools as T;
     case "load_gateway": return gateway as T;
+    case "reorder_gateway_providers": {
+      // 拖动排序：演示数据跟着换顺序。
+      const ids = (args.ids as string[] | undefined) ?? [];
+      const rank = (id: string) => (ids.includes(id) ? ids.indexOf(id) : ids.length);
+      gateway.pool.sort((a, b) => rank(a.id) - rank(b.id));
+      return { ...gateway, pool: [...gateway.pool] } as T;
+    }
     case "load_gateway_quota_history": return quotaHistory(String(args.id ?? "")) as T;
     case "get_native_auth_state":
     case "set_codex_login_identity": return ok(nativeAuthState) as T;
