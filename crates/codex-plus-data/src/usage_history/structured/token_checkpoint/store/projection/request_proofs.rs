@@ -6,10 +6,13 @@ pub(super) fn retain(
     events: &mut [UsageEvent],
     collisions: &HashSet<[u8; 32]>,
     receipts: &HashMap<[u8; 32], Counter>,
+    continued_session: Option<&str>,
 ) -> Result<HashMap<[u8; 32], EventClassification>> {
     let mut sessions = BTreeMap::<String, Vec<usize>>::new();
     for (i, event) in events.iter().enumerate() {
-        sessions.entry(event.session.clone()).or_default().push(i);
+        if continued_session.is_none_or(|session| event.session == session) {
+            sessions.entry(event.session.clone()).or_default().push(i);
+        }
     }
     let mut bounds = db.prepare_cached(
         "SELECT min(timestamp_ms), max(timestamp_ms) FROM token_resolved INDEXED BY token_classified_time

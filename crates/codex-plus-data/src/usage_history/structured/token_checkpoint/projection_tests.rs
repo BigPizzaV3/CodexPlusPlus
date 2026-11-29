@@ -4243,6 +4243,107 @@ fn attribution_still_waits_for_count_gaps_in_related_or_unidentified_sources() {
 }
 
 #[test]
+fn new_continuation_keeps_unaffected_supplier_inference() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let source = root.join(format!("rollout-{PHYSICAL_PREFIX}.jsonl"));
+    let continuation = root.join(format!("rollout-{CHILD}.jsonl"));
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut header_row = header(PARENT, 0);
+    header_row["payload"]["model_provider"] = json!("custom");
+    let mut near_tail = count(2, 2, 2, true);
+    near_tail["timestamp"] = json!("2026-01-02T12:30:00Z");
+    let mut original = [header_row, count(1, 1, 1, true), near_tail];
+    let base = parse(&source, &original, cutoff);
+    let mut store = Store::open(Connection::open_in_memory()?)?;
+    let publish = |store: &mut Store, update| {
+        let prepared = store.prepare(update, cutoff, BTreeMap::new(), 1 << 20)?;
+        store.publish(prepared)
+    };
+    let base_revision = publish(&mut store, new_source(&source, &base))?;
+    store.record_coverage(
+        Coverage {
+            pending_sources: 0,
+            issues: 0,
+            maintenance_blocked: false,
+        },
+        false,
+    )?;
+    store
+        .reclassify_session(PARENT, 1 << 20, &BTreeSet::new(), |events, _| {
+            assert_eq!(events.len(), 2);
+            for event in events {
+                event.provider = "relay-proof".to_owned();
+                event.provider_source = Some("session-context-inferred".into());
+            }
+            Ok(())
+        })?
+        .unwrap();
+    let (_, before) = read(&mut store.db, i64::MIN, i64::MAX);
+
+    let mut meta = header(PARENT, 3);
+    meta["timestamp"] = json!("2026-01-02T12:30:01Z");
+    meta["payload"]["model_provider"] = json!("custom");
+    meta["payload"]["history_base"] = json!({
+        "thread_id": PHYSICAL_PREFIX, "end_ordinal_exclusive": 3, "end_byte_offset": base.offset,
+    });
+    let mut added = count(4, 4, 3, true);
+    added["timestamp"] = json!("2026-01-02T12:30:30Z");
+    let tail = parse(&continuation, &[meta, added], cutoff);
+    let committed = publish(&mut store, new_source(&continuation, &tail))?;
+    let (revision, after) = read(&mut store.db, i64::MIN, i64::MAX);
+    assert_eq!(revision, committed);
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].delta.value(), before[0].delta.value());
+    assert_eq!(
+        after[0].provider_source.as_deref(),
+        Some("session-context-inferred"),
+        "attaching a clean continuation cannot erase unrelated historical inference"
+    );
+    assert_eq!(after[1].id, before[1].id);
+    assert_eq!(after[1].delta.value(), before[1].delta.value());
+    assert_eq!(
+        after[1].provider, "custom",
+        "the new nearby count must be rechecked"
+    );
+    let query = Query::parse(&json!({}), cutoff).unwrap();
+    let view = Store::read_selection(&mut store.db, &query, None, None)?;
+    assert_eq!(view.revision, committed);
+    assert_eq!(view.days[0]["recordCount"], 3);
+    assert_eq!(view.days[0]["usage"]["totalTokens"], 330);
+    assert!(
+        view.days[0]["breakdowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["provider"] == "relay-proof"
+                && group["providerInferred"] == true
+                && group["recordCount"] == 1)
+    );
+
+    original[0]["payload"]["model_provider"] = json!("replacement-provider");
+    let replacement = parse(&source, &original, cutoff);
+    let replaced = publish(
+        &mut store,
+        SourceUpdate {
+            source: &source,
+            state: &replacement,
+            previous_revision: Some(base_revision),
+            replace: true,
+        },
+    )?;
+    let (revision, after) = read(&mut store.db, i64::MIN, i64::MAX);
+    assert_eq!(revision, replaced);
+    assert_eq!(after[0].provider, "replacement-provider");
+    assert_ne!(
+        after[0].provider_source.as_deref(),
+        Some("session-context-inferred")
+    );
+    Ok(())
+}
+
+#[test]
 fn newly_unidentified_source_withdraws_published_classifications_with_their_days() {
     use super::scan::Scan;
 

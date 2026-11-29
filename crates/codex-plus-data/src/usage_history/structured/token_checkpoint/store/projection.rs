@@ -1424,13 +1424,30 @@ impl Store {
                 || event.count_incomplete
                 || event.context_conflicts.any()
         });
-        let classification_origins = if same_scope {
+        // 同一会话新增续接片段时，也逐条核对原始观测与附近的竞争记录。
+        let continued_session = (!replace
+            && previous_revision.is_none()
+            && cutoff_key == precise_from
+            && state.continuation
+            && !state.identity_conflict
+            && !state.invalid_counts
+            && !state.rollout_out_of_order
+            && state.issues == 0
+            && state.history_base.as_ref().is_some_and(|base| {
+                snapshot.aliases.get(&base.rollout.to_string()) == Some(&state.session)
+            })
+            && segments::rollout_id(source).is_some_and(|rollout| {
+                snapshot.aliases.get(&rollout.to_string()) == Some(&state.session)
+            }))
+        .then_some(state.session.as_str());
+        let classification_origins = if same_scope || continued_session.is_some() {
             request_proofs::retain(
                 &read,
                 &cutoff_key,
                 &mut snapshot.events,
                 &index.collision_families,
                 &receipt_origins,
+                continued_session,
             )?
         } else {
             HashMap::new()
