@@ -4,15 +4,15 @@
 // 两种模式共用同一份列表、同一套行样式与菜单；当前模式不支持的条目默认折叠收在列表下方一行，不丢失也不干扰选择。
 import { lazy, Suspense, useMemo, useState } from "react";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
-import { Avatar, Switch, type Notify, type Run } from "./gateway-ui";
+import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import {
   bindingFromDraft,
   draftFromBinding,
   groupModeLabel,
   groupModelId,
   maskAccountName,
-  presetHost,
-  protocolLabel,
+  memberStatus,
   providerEnabled,
   validateDraft,
   type GatewayPayload,
@@ -20,13 +20,13 @@ import {
 } from "./gateway-model";
 import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { OwnerBadge } from "./ProviderOwner";
-import { credentialMenuLabel, credentialSummary, hasCredentialSettings } from "./ProviderCredentials";
+import { credentialMenuLabel, hasCredentialSettings } from "./ProviderCredentials";
 import { CxBadge, CxCard, CxEmpty, CxLoading, CxRow, CxSection } from "./cx-layout";
 import { appConfirm } from "./app-dialog";
 import { confirmRemoveRelayProfile, multiLaunchSupported, relayProfileConfigBrief, relayProfileModeLabel } from "./app-shared";
 import { duplicateRelayProfile, isAggregateRelayProfile, relayProviderView } from "./relay-profile-editing";
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
-import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, type CodexUnifiedProvider } from "./codex-unified-providers";
+import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
 import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { t, tf } from "@/i18n";
@@ -215,6 +215,8 @@ export function CodexProviderList({
     () => buildCodexUnifiedProviders(profiles, entries, { activeOfficialExternalId }),
     [profiles, entries, activeOfficialExternalId],
   );
+  const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
+  // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序），不再按启用状态重排。
   const primaryItems = useMemo(() => {
     const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
     if (mode !== "aggregate") return items;
@@ -231,8 +233,6 @@ export function CodexProviderList({
   if (mode === "aggregate" && !payload && !profiles.length) {
     return <CxCard><CxLoading label={t("正在读取供应商…")} /></CxCard>;
   }
-
-  const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
 
   if (!unified.length) {
     if (mode === "aggregate" && (payload?.pool.length ?? 0) > 0) {
@@ -287,7 +287,7 @@ export function CodexProviderList({
     const { profile, poolEntry: entry } = item;
     const isChatgptAccount = entry?.account === "chatgpt";
     const enabled = entry ? providerEnabled(entry) : true;
-    const aggOn = Boolean(entry) && enabled && !exclude.includes(entry!.id);
+    const aggOn = poolProviderOn(entry, exclude);
     const isDirectActive = profile
       ? !takenOverByGateway && form.activeRelayId === profile.id
       : isChatgptAccount && Boolean(entry) && activeOfficialDirect && activeNativeAccountRef === entry!.id;
@@ -298,8 +298,9 @@ export function CodexProviderList({
         ? () => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })
         : undefined;
 
-    const detail = entry && (!entry.linkedCodexRelay || entry.baseUrl.trim())
-      ? [isChatgptAccount ? t("官方订阅") : protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length]), credentialSummary(entry, payload)].filter(Boolean).join(" · ")
+    const status = entry && enabled ? memberStatus(payload, entry.id) : null;
+    const detail = entry && (entry.account || !entry.linkedCodexRelay || entry.baseUrl.trim())
+      ? providerRowSubtitle(entry, payload)
       : profile
         ? [relayProfileModeLabel(profile), relayProfileConfigBrief(profile)].filter(Boolean).join(" · ")
         : "";
@@ -327,9 +328,10 @@ export function CodexProviderList({
               <CxBadge title={t("这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连")}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
+            {status && (status.state !== "idle" || status.text.includes("冷却中")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        detail={detail}
+        detail={<>{detail}<ProviderRowReadings entry={entry} profile={profile} /></>}
         icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
         key={item.key}
         muted={muted}
