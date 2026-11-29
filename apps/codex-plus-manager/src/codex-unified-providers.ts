@@ -82,6 +82,21 @@ export function enabledProvidersFirst<T>(items: T[], on: (item: T) => boolean): 
   return [...active, ...inactive];
 }
 
+/**
+ * 「启用优先」只在列表出现时排一次：之后开关、勾选、切换「使用」只改这一行的状态，不让它在指针下跳走。
+ * `previous` 是上次排好的键顺序；条目有增删（键的集合变了）时才按 `sorted` 重新排。
+ */
+export function keepListOrder<T>(sorted: T[], keyOf: (item: T) => string, previous: readonly string[] | null | undefined): { items: T[]; order: string[] } {
+  const keys = sorted.map(keyOf);
+  if (previous && previous.length === keys.length) {
+    const position = new Map(previous.map((key, index) => [key, index]));
+    if (position.size === keys.length && keys.every((key) => position.has(key))) {
+      return { items: [...sorted].sort((a, b) => position.get(keyOf(a))! - position.get(keyOf(b))!), order: [...previous] };
+    }
+  }
+  return { items: sorted, order: keys };
+}
+
 /** Only reorder the view. Keep relative order within each group. */
 export function codexProviderListSections(
   items: CodexUnifiedProvider[],

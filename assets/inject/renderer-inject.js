@@ -14500,6 +14500,7 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
+    canReorderGroupMembers: () => canReorderGroupMembers,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -14523,6 +14524,7 @@ ${key} = ${value}`]);
     glanceAgents: () => glanceAgents,
     globMatches: () => globMatches,
     groupDisplayName: () => groupDisplayName,
+    groupMemberDropOrder: () => groupMemberDropOrder,
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
@@ -14902,6 +14904,18 @@ ${key} = ${value}`]);
     const list = keys ?? [];
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.masked : keyId;
+  }
+  function canReorderGroupMembers({ mode, members }) {
+    return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+  }
+  function groupMemberDropOrder(group, active, over) {
+    if (!canReorderGroupMembers(group) || !over || active === over) return null;
+    const models = group.members.map((member) => member.model);
+    const from = models.indexOf(active);
+    const to = models.indexOf(over);
+    if (from < 0 || to < 0) return null;
+    models.splice(to, 0, ...models.splice(from, 1));
+    return models;
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -16096,6 +16110,7 @@ ${key} = ${value}`]);
     codexProviderPlan: () => codexProviderPlan,
     codexProviderQuotaRows: () => codexProviderQuotaRows,
     enabledProvidersFirst: () => enabledProvidersFirst,
+    keepListOrder: () => keepListOrder,
     poolProviderOn: () => poolProviderOn
   });
   function buildCodexUnifiedProviders(profiles, entries, options) {
@@ -16152,6 +16167,16 @@ ${key} = ${value}`]);
     const inactive = [];
     for (const item of items) (on(item) ? active : inactive).push(item);
     return [...active, ...inactive];
+  }
+  function keepListOrder(sorted, keyOf, previous) {
+    const keys = sorted.map(keyOf);
+    if (previous && previous.length === keys.length) {
+      const position = new Map(previous.map((key, index) => [key, index]));
+      if (position.size === keys.length && keys.every((key) => position.has(key))) {
+        return { items: [...sorted].sort((a, b) => position.get(keyOf(a)) - position.get(keyOf(b))), order: [...previous] };
+      }
+    }
+    return { items: sorted, order: keys };
   }
   function codexProviderListSections(items, mode, { excludedIds = [], activeProfileId, activeAccountRef } = {}) {
     const supports = mode === "aggregate" ? codexItemSupportsAggregate : codexItemSupportsDirect;
@@ -16319,9 +16344,11 @@ ${activeApiKey(profile)}`)}`;
     const access = entry.newapiAccess ? `
 ${entry.newapiAccess.masked}
 ${entry.newapiAccess.userId}` : "";
+    const active = entry.activeKeyId ? `
+#${entry.activeKeyId}` : "";
     return `gateway:${entry.id}|${fingerprint(`${url}
 ${entry.keyCount}
-${entry.proxy ?? ""}${access}`)}`;
+${entry.proxy ?? ""}${access}${active}`)}`;
   }
   function readNegatives(storage) {
     try {
@@ -16461,6 +16488,8 @@ ${entry.proxy ?? ""}${access}`)}`;
     detailKind: "",
     // 列表底下「N 家仅支持另一种模式」展开没有。
     foldedOpen: false,
+    // 列表「启用优先」排好的顺序 { mode, keys }：打开页面、换模式、增删供应商时才重排，开关 / 「使用」不让行跳走。
+    listOrder: null,
   };
 
   codexPlusProviderEditingApi.configureRelayProfileEditing({
@@ -17485,7 +17514,7 @@ ${entry.proxy ?? ""}${access}`)}`;
     if (!preview || entry?.enabled === false) return null;
     if (entry?.baseUrl) {
       const key = api.billing.relayBillingGatewayCacheKey(entry);
-      return key ? { key: `${key}|${preview}`, id: entry.id, direct: false } : null;
+      return key ? { key, id: entry.id, direct: false } : null;
     }
     if (!profile) return null;
     const masked = { ...profile, apiKeys: [], apiKey: preview };
@@ -17695,11 +17724,16 @@ ${entry.proxy ?? ""}${access}`)}`;
         ? "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。"
         : "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。"}</div></div>`;
     }
-    const { primary, folded } = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
+    const sections = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
       excludedIds: gateway.payload?.gateway?.bindings?.codex?.poolExclude,
       activeProfileId: state.data?.gatewayMode === true ? null : state.settings?.activeRelayId,
       activeAccountRef: active.officialDirect ? active.accountRef : null,
     });
+    const kept = codexPlusProviderEditingApi.unified.keepListOrder(sections.primary, (item) => item.key,
+      state.listOrder?.mode === mode ? state.listOrder.keys : null);
+    state.listOrder = { mode, keys: kept.order };
+    const primary = kept.items;
+    const { folded } = sections;
     const primaryHtml = primary.length
       ? `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${primary.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, false, active)).join("")}</div>`
       : `<div class="codex-plus-provider-help">${mode === "direct"
@@ -18207,6 +18241,7 @@ ${entry.proxy ?? ""}${access}`)}`;
     state.viewMode = "";
     state.detailKind = "";
     state.foldedOpen = false;
+    state.listOrder = null;
     Object.assign(codexPlusGatewayPageState, { payload: null, isNew: false, dirty: false, busy: "", status: "", disconnect: null, fetchedModels: [] });
     codexPlusProviderSetStatus("");
     renderCodexPlusProviderPage();
@@ -18295,20 +18330,26 @@ ${entry.proxy ?? ""}${access}`)}`;
     }
   }
 
+  /**
+   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus（行上那个标签的 state / 文案），
+   * 不放原始 health / activity：冷却剩余毫秒、请求计数每轮都在变，放进来会每 5 秒整页重绘。
+   */
   function codexPlusGatewaySignature(payload) {
     const now = Date.now();
     const api = codexPlusProviderEditingApi;
     return JSON.stringify([
-      (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
-        entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
-        entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
-        api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
-          quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds)))]),
+      (payload?.pool || []).map((entry) => {
+        const status = payload?.health ? codexPlusGatewayModel.memberStatus(payload, entry.id, now) : null;
+        return [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
+          entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
+          entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
+          api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
+            quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
+          status ? [status.state, status.text, status.args] : null];
+      }),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
-      payload?.health,
-      payload?.activity?.agents,
     ]);
   }
 

@@ -23,7 +23,7 @@ import {
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
 import { getLanguage, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
-import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
+import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import { providerHeadersSummary } from "./relay-headers";
 import {
@@ -814,6 +814,7 @@ function PoolRow({
   const failures = (payload?.health.keys ?? []).filter((key) => key.relayId === entry.id && key.state !== "ok");
   const breaker = payload?.health.providers.some((item) => item.relayId === entry.id && item.breakerOpen);
   const tone = !enabled ? "off" : status.state === "cooling" ? "error" : "on";
+  // 倍率 / 余额显示在名字下面（ProviderRowReadings，同一个缓存键、同一次查询）；这里只用来判断访问令牌、给刷新入口。
   const billing = useRelayBillingProbe(
     relayBillingGatewayCacheKey(entry),
     () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
@@ -914,13 +915,21 @@ function PoolRow({
             </button>
           ) : null}
           <i className="gw-dot" data-tone={tone} />
-          {/* 订阅账号空闲时显示套餐（和剩余额度），中转站（sub2api / new-api）显示倍率（和余额），其它供应商显示 Key 数。 */}
-          {!enabled ? t("已关闭") : status.state === "idle" && entry.account && entry.plan ? entry.plan
-            : status.state === "idle" && billing.probe?.rate ? <RelayBillingPoolLabel probe={billing.probe} />
+          {/* 套餐、倍率、余额都在名字下面那几行（ProviderRowReadings），右边只放状态和刷新入口，不重复。 */}
+          {!enabled ? t("已关闭")
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
             : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? t("可用") : <MemberStatusLabel status={status} />}
-          {enabled && billing.probe ? <RelayBillingPoolBadge failure={billing.failure} loading={billing.loading} onRefresh={billing.refresh} probe={billing.probe} /> : null}
-          {vendorBalance.balance ? <ProviderBalancePoolBadge balance={vendorBalance.balance} loading={vendorBalance.loading} onRefresh={vendorBalance.refresh} /> : null}
+          {enabled && (billing.probe || vendorBalance.balance) ? (
+            // 和「重新识别」同一种隐形按钮：悬停这一行才出现，不挤动「● 可用」。
+            <RelayBillingRefreshButton
+              className="relay-billing-retry"
+              loading={billing.loading || vendorBalance.loading}
+              onRefresh={() => {
+                if (billing.probe) billing.refresh();
+                if (vendorBalance.balance) vendorBalance.refresh();
+              }}
+            />
+          ) : null}
           {enabled && !billing.probe && billing.settled ? (
             <RelayBillingRetry failure={billing.failure} loading={billing.loading} onRefresh={billing.refresh} />
           ) : null}

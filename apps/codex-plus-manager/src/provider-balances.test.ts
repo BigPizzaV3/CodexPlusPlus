@@ -70,13 +70,14 @@ const commands = readFileSync(new URL("../src-tauri/src/gateway_commands.rs", im
 
 test("DeepSeek 等厂商的卡片余额和「用量」页共用一份查询，样式与中转站余额一致", () => {
   assert.match(providers, /useProviderBalance\(entry\.id, enabled && Boolean\(entry\.balanceApi\)\)/);
-  assert.match(providers, /<ProviderBalancePoolBadge balance=\{vendorBalance\.balance\}/);
+  // 余额只在名字下面那一行显示一次（ProviderRowReadings），右边只留刷新入口。
+  assert.doesNotMatch(providers, /ProviderBalancePoolBadge|RelayBillingPoolBadge|RelayBillingPoolLabel/);
+  assert.match(providers, /if \(vendorBalance\.balance\) vendorBalance\.refresh\(\);/);
+  assert.match(readFileSync(new URL("./ProviderRowReadings.tsx", import.meta.url), "utf8"), /useProviderBalance\(entry\?\.id \?\? "", /);
   // 卡片和「用量」页都走共享缓存，不各自直接调后端。
   assert.match(billingLine, /loadProviderBalances\(\(\) => invoke<[^>]+>\("load_gateway_balances"\), \{ force \}\)/);
   assert.match(usage, /loadProviderBalances\(\r?\n?\s*\(\) => invoke<[^>]+>\("load_gateway_balances"\),\r?\n?\s*\{ force, maxAge: null \},/);
   assert.doesNotMatch(usage, /memo\.balances/);
-  // 同一个徽章和刷新按钮。
-  assert.match(billingLine, /export function ProviderBalancePoolBadge[\s\S]*?className="gw-billing-status"[\s\S]*?className="gw-quota-badge"[\s\S]*?RelayBillingRefreshButton/);
   assert.match(commands, /balance_api: codex_plus_core::gateway::balance::has_balance_api\(relay\),/);
 });
 

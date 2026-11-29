@@ -81,20 +81,26 @@
     }
   }
 
+  /**
+   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus（行上那个标签的 state / 文案），
+   * 不放原始 health / activity：冷却剩余毫秒、请求计数每轮都在变，放进来会每 5 秒整页重绘。
+   */
   function codexPlusGatewaySignature(payload) {
     const now = Date.now();
     const api = codexPlusProviderEditingApi;
     return JSON.stringify([
-      (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
-        entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
-        entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
-        api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
-          quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds)))]),
+      (payload?.pool || []).map((entry) => {
+        const status = payload?.health ? codexPlusGatewayModel.memberStatus(payload, entry.id, now) : null;
+        return [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
+          entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
+          entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
+          api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
+            quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
+          status ? [status.state, status.text, status.args] : null];
+      }),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
-      payload?.health,
-      payload?.activity?.agents,
     ]);
   }
 

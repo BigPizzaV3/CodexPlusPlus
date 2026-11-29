@@ -117,6 +117,10 @@ test("gateway pool entries are probed by id unless they are accounts or official
   assert.notEqual(withAccess, key);
   assert.notEqual(relayBillingGatewayCacheKey({ ...entry, newapiAccess: { masked: "nap_ab…wxyz", userId: "7" } }), withAccess);
   assert.equal(relayBillingGatewayCacheKey({ ...entry, newapiAccess: null }), key);
+  // 换了当前 Key 重新识别；没有当前 Key 的旧数据键不变。
+  assert.notEqual(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "second" }), key);
+  assert.notEqual(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "second" }), relayBillingGatewayCacheKey({ ...entry, activeKeyId: "first" }));
+  assert.equal(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "" }), key);
 });
 
 test("new-api 卡片：Key 不限额度时提示配置访问令牌，配了但失败给出原因（#2793）", () => {
