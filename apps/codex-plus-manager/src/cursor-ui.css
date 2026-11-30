@@ -1586,7 +1586,8 @@
   color: hsl(var(--status-success));
 }
 
-/* 禁用的开关：整体半透明在深色卡片上几乎看不见（只剩一个圈），改成灰色轨道 + 灰色圆点。 */
+/* 禁用的开关：整体半透明在深色卡片上几乎看不见（只剩一个圈），改成灰色轨道 + 灰色圆点；
+   开启态被禁用（例如最后一个可见 Agent）保留柔和绿轨道与亮色圆点，一眼能分清是开着且锁定。 */
 :root .shell .gw-switch:disabled {
   opacity: 1;
   background: hsl(var(--muted-foreground) / 0.2);
@@ -1595,6 +1596,14 @@
 :root .shell .gw-switch:disabled span {
   background: hsl(var(--muted-foreground) / 0.45);
   box-shadow: none;
+}
+
+:root .shell .gw-switch.is-on:disabled {
+  background: hsl(var(--status-success) / 0.45);
+}
+
+:root .shell .gw-switch.is-on:disabled span {
+  background: hsl(var(--foreground) / 0.85);
 }
 
 /* ── macOS 无系统标题栏（mac-titlebar.ts） ─────────────────────────

@@ -58,9 +58,9 @@ test("过滤侧栏工具与回退当前选中 Agent", () => {
   assert.equal(resolveVisibleActiveTool("claude-desktop", fixed, ["claude"]), "claude-desktop");
 });
 
-test("设置 → 通用有「侧栏显示的 Agent」开关，并连到侧栏、首页与 ⌘K", () => {
+test("设置 → 通用有「显示的 Agent」开关，并连到侧栏、首页与 ⌘K", () => {
   const settings = readSource("./SettingsScreens.tsx");
-  assert.match(settings, /<CxSection title=\{t\("侧栏显示的 Agent"\)\}>/);
+  assert.match(settings, /<CxSection title=\{t\("显示的 Agent"\)\}>/);
   assert.match(settings, /disabled=\{isLastVisible\}/);
   assert.match(settings, /toggleSidebarAgentHidden\(current\.hiddenSidebarAgents/);
 
@@ -72,4 +72,6 @@ test("设置 → 通用有「侧栏显示的 Agent」开关，并连到侧栏、
   const home = readSource("./HomeScreen.tsx");
   assert.match(home, /const homeTools = tools\.filter\(\(tool\) => tool\.id !== "claude-desktop" \|\| !hasClaudeCode\);/);
   assert.match(home, /\{homeTools\.map\(renderAgentCard\)\}/);
+  assert.match(readSource("./cx-pages-settings.css"), /:root \.shell \.home-agent-grid:has\(> :only-child\)/);
+  assert.match(readSource("./cursor-ui.css"), /:root \.shell \.gw-switch\.is-on:disabled/);
 });
