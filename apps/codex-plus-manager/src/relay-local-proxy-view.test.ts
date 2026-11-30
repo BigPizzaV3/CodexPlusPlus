@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { profileHasModelRoutes, profileRequiresLocalProxy } from "./relay-local-proxy.ts";
-import { relayProviderView } from "./relay-profile-editing.ts";
+import { relayProviderView } from "./relay-local-proxy.ts";
 import type { RelayProfile } from "./app-types";
 
 /**
