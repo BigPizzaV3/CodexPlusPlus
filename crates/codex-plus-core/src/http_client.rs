@@ -324,11 +324,20 @@ pub fn proxied_client_for_relay(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
+    cached_relay_client(user_agent, resolve_relay_proxy_choice(relay))
+}
+
+/// 转发上游的代理：供应商自己的设置优先，没填时按上游地址求系统代理（#3220）。
+/// 走 [`crate::proxy::detect_system_proxy_for_relay_url`]：只认明确的 PAC 地址，
+/// 只开「自动检测设置」时不做 WPAD 探测，免得每个上游都挨一次探测超时。
+fn resolve_relay_proxy_choice(relay: &crate::settings::RelayProfile) -> ProxyChoice {
     let proxy = crate::relay_proxy::proxy_for_relay(relay);
-    cached_relay_client(
-        user_agent,
-        resolve_proxy_choice(proxy.as_deref(), relay_proxy_target_url(relay)),
-    )
+    resolve_proxy_choice_with(proxy.as_deref(), relay_proxy_target_url(relay), |target_url| {
+        match target_url {
+            Some(url) => crate::proxy::detect_system_proxy_for_relay_url(url),
+            None => crate::proxy::detect_system_proxy(),
+        }
+    })
 }
 
 /// 求系统代理时用的目标地址：供应商的上游 Base URL。Windows 梯子开 PAC 模式时，
@@ -349,10 +358,9 @@ pub fn relay_client_with_redirect(
     relay: &crate::settings::RelayProfile,
     redirect: reqwest::redirect::Policy,
 ) -> anyhow::Result<reqwest::Client> {
-    let proxy = crate::relay_proxy::proxy_for_relay(relay);
     build_client_with_proxy_choice(
         user_agent,
-        &resolve_proxy_choice(proxy.as_deref(), relay_proxy_target_url(relay)),
+        &resolve_relay_proxy_choice(relay),
         ClientOptions {
             redirect: Some(redirect),
             ..ClientOptions::default()
