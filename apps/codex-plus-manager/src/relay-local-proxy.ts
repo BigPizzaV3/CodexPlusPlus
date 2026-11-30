@@ -4,6 +4,7 @@
 // 127.0.0.1 的本地网关；界面此前只看协议和模型路由，把这类供应商当纯直连显示（issue #3359），
 // 用户以为请求直达上游，实际仍经过 Codex++。
 // 这里保持纯函数、不依赖 i18n 等带副作用别名的模块，便于 node --test 直接测。
+import { isAggregateProfile } from "./aggregate-members.ts";
 import type { RelayProfile } from "./app-types.ts";
 
 type RelayModelRouteLike = { model: string; targetRelayId: string };
@@ -39,4 +40,19 @@ export function profileRequiresLocalProxy(profile: RelayProfile): boolean {
     // modelMetadata 不是合法 JSON 时按未配置处理，后端同样容错。
   }
   return false;
+}
+
+/** 聚合供应商判定（纯函数转发，供 relayProviderView 与后端共用）。 */
+export function isAggregateRelayProfile(profile: Pick<RelayProfile, "relayMode" | "aggregate">): boolean {
+  return isAggregateProfile(profile);
+}
+
+export type ProviderViewKind = "direct" | "routing" | "failover" | "modelAggregation";
+
+/** 界面上的供应商视图分类：与 profileRequiresLocalProxy 保持同一套判定。 */
+export function relayProviderView(profile: RelayProfile): ProviderViewKind {
+  if (isAggregateRelayProfile(profile)) {
+    return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
+  }
+  return profileRequiresLocalProxy(profile) ? "routing" : "direct";
 }
