@@ -4129,10 +4129,16 @@ export const EN_PLAIN: Record<string, string> = {
   "该供应商已停用，点击将重新启用": "This provider is disabled; click to re-enable it",
   "该供应商已停用，请先在菜单里启用": "This provider is disabled; enable it from the menu first",
   "有未保存的修改，切换后会丢失。": "Unsaved changes will be lost if you switch tabs.",
+  "侧栏显示的 Agent": "Agents in sidebar",
+  "至少保留一个显示的 Agent": "Keep at least one agent visible",
+  "连接与供应商、拓展、插件、微信连接与多开": "Providers, extensions, plugins, WeChat & multi-launch",
+  "命令行版供应商配置与本地服务接入": "CLI provider config and local service connection",
+  "桌面版供应商配置、Desktop 增强与拓展": "Desktop provider config, enhancements & extensions",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "显示 {0}": "Show {0}",
   "拖动调整 {0} 的先后": "Drag to reorder {0}",
   "{0} 的设置": "Settings for {0}",
   "只给 {0}": "only {0}",

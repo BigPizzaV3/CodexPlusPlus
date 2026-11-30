@@ -32,6 +32,7 @@ import {
 import type { GatewayTab } from "./GatewayPage";
 import { agentTabGroups, agentTarget } from "./page-groups";
 import type { RouteAlias } from "./route-aliases";
+import { normalizeHiddenSidebarAgents, resolveVisibleActiveTool } from "./sidebar-agents";
 import { t } from "@/i18n";
 
 /** 左侧 Agent 切换栏的工具标识。后端 `list_tools` 返回同名字符串。 */
@@ -181,9 +182,16 @@ export function expandSidebarTools<T extends { id: string; name: string }>(tools
  * 在「Agent 接入」里管理；请求日志、MCP 等跨 Agent 的页面照常支持它。
  */
 export const hiddenSidebarTools = new Set<string>(["grok"]);
-/** 上次停在被隐藏的工具上时回到 Codex，免得侧栏没有任何 Agent 处于选中态。 */
-export const visibleActiveTool = (toolId: string | null | undefined) =>
-  toolId && !hiddenSidebarTools.has(toolId) ? toolId : "codex";
+/** 上次停在被隐藏的工具上时回到第一个可见的 Agent（默认 Codex），免得侧栏没有任何 Agent 处于选中态。 */
+export const visibleActiveTool = (toolId: string | null | undefined, hiddenAgents?: readonly string[] | null) =>
+  resolveVisibleActiveTool(toolId, hiddenSidebarTools, hiddenAgents);
+/** 退出设置模式时检查目标路由是否属于已被用户隐藏的 Agent；是则回退到首页。 */
+export function safeReturnRoute(target: Route, hiddenAgents: readonly string[] | null | undefined): Route {
+  const owner = routeTool(target);
+  if (!owner) return target;
+  const userHidden = new Set<string>(normalizeHiddenSidebarAgents(hiddenAgents));
+  return userHidden.has(owner) ? "home" : target;
+}
 export const agentEntryRoute = (toolId: ToolId) => agentTarget(agentRoutes(toolId), lastAgentRoute.get(toolId), agentHomeRoute[toolId] ?? "relay");
 
 /** 进入设置模式的路由：侧栏切成设置目录。 */

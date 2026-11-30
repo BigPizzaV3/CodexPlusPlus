@@ -87,6 +87,11 @@ export function HomeScreen({
     : null;
   const claudeDesktopConnected = connected.has("claude-desktop");
 
+  const hasCodex = tools.some((tool) => tool.id === "codex");
+  const hasClaudeCode = tools.some((tool) => tool.id === "claude");
+  const hasClaudeDesktop = tools.some((tool) => tool.id === "claude-desktop");
+  const homeTools = tools.filter((tool) => tool.id !== "claude-desktop" || !hasClaudeCode);
+
   const renderAgentCard = (tool: ToolEntry) => {
     const viaGateway = connected.has(tool.id);
 
@@ -181,8 +186,8 @@ export function HomeScreen({
       );
     }
 
-    if (tool.id === "claude") {
-      const claudeConnected = viaGateway || claudeDesktopConnected;
+    if (tool.id === "claude" || tool.id === "claude-desktop") {
+      const claudeConnected = (hasClaudeCode && viaGateway) || (hasClaudeDesktop && claudeDesktopConnected);
       const codeStatus = viaGateway
         ? t("经本地服务")
         : claudeDirectName
@@ -190,11 +195,17 @@ export function HomeScreen({
           : t("直连");
       // Claude Desktop 只能经本地服务，没有直连一说：没接入就直说「未接入」，和侧栏一致。
       const desktopStatus = claudeDesktopConnected ? t("经本地服务") : t("未接入");
+      const primaryClaudeTool: ToolId = hasClaudeCode ? "claude" : "claude-desktop";
+      const claudeSubtitle = hasClaudeCode && hasClaudeDesktop
+        ? "Claude Code · Claude Desktop"
+        : hasClaudeCode
+          ? "Claude Code"
+          : "Claude Desktop";
 
       return (
-        <div className="home-agent-card" key={tool.id}>
+        <div className="home-agent-card" key="claude">
           <div className="home-agent-top">
-            <div className="home-agent-identity" onClick={() => onOpenAgent(tool.id)} role="button" tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpenAgent(tool.id); } }}>
+            <div className="home-agent-identity" onClick={() => onOpenAgent(primaryClaudeTool)} role="button" tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpenAgent(primaryClaudeTool); } }}>
               <CxStatusIcon tone={claudeConnected ? "ok" : "off"}>
                 <AgentGlyph agent="claude" className="home-agent-glyph" />
               </CxStatusIcon>
@@ -203,42 +214,48 @@ export function HomeScreen({
                   <strong>Claude</strong>
                   <span className={`home-status-pill${claudeConnected ? " is-ok" : ""}`}>
                     <i aria-hidden="true" className="home-status-dot" />
-                    {claudeConnected ? t("经本地服务") : t("直连")}
+                    {claudeConnected ? t("经本地服务") : hasClaudeCode ? t("直连") : t("未接入")}
                   </span>
                 </div>
-                <span className="home-agent-sub">Claude Code · Claude Desktop</span>
+                <span className="home-agent-sub">{claudeSubtitle}</span>
               </div>
             </div>
-            <button className="cx-secondary" onClick={() => onOpenAgent(tool.id)} type="button">
+            <button className="cx-secondary" onClick={() => onOpenAgent(primaryClaudeTool)} type="button">
               {t("进入管理")}
               <ChevronRight aria-hidden="true" />
             </button>
           </div>
 
           <div className="home-agent-links">
-            <button className="home-agent-link" onClick={() => onOpenAgent("claude", "claudeProviders")} type="button">
-              <span className="home-agent-link-k">Claude Code</span>
-              <span className="home-agent-link-v">
-                <span>{codeStatus}</span>
-                <ChevronRight aria-hidden="true" />
-              </span>
-            </button>
-            <button className="home-agent-link" onClick={() => onOpenAgent("claude-desktop", "claudeDesktopProviders")} type="button">
-              <span className="home-agent-link-k">Claude Desktop</span>
-              <span className="home-agent-link-v">
-                <span>{desktopStatus}</span>
-                <ChevronRight aria-hidden="true" />
-              </span>
-            </button>
+            {hasClaudeCode ? (
+              <button className="home-agent-link" onClick={() => onOpenAgent("claude", "claudeProviders")} type="button">
+                <span className="home-agent-link-k">Claude Code</span>
+                <span className="home-agent-link-v">
+                  <span>{codeStatus}</span>
+                  <ChevronRight aria-hidden="true" />
+                </span>
+              </button>
+            ) : null}
+            {hasClaudeDesktop ? (
+              <button className="home-agent-link" onClick={() => onOpenAgent("claude-desktop", "claudeDesktopProviders")} type="button">
+                <span className="home-agent-link-k">Claude Desktop</span>
+                <span className="home-agent-link-v">
+                  <span>{desktopStatus}</span>
+                  <ChevronRight aria-hidden="true" />
+                </span>
+              </button>
+            ) : null}
           </div>
 
-          <ClaudeAutoTakeoverRow
-            key="claude-auto-takeover"
-            loginReminder
-            onEnableLogin={() => actions.setWatcherEnabled(true)}
-            title={t("自动接管 Claude")}
-            variant="card-footer"
-          />
+          {hasClaudeDesktop ? (
+            <ClaudeAutoTakeoverRow
+              key="claude-auto-takeover"
+              loginReminder
+              onEnableLogin={() => actions.setWatcherEnabled(true)}
+              title={t("自动接管 Claude")}
+              variant="card-footer"
+            />
+          ) : null}
         </div>
       );
     }
@@ -298,7 +315,7 @@ export function HomeScreen({
     <div className="tp-page home-page">
       <CxSection title={t("状态")}>
         <div className="home-agent-grid">
-          {tools.filter((tool) => tool.id !== "claude-desktop").map(renderAgentCard)}
+          {homeTools.map(renderAgentCard)}
         </div>
       </CxSection>
 
@@ -326,7 +343,7 @@ export function HomeScreen({
           </span>
         </button>
 
-        <button className="home-metric" onClick={() => onNavigate("userScripts")} type="button">
+        <button className="home-metric" onClick={() => onNavigate(hasCodex ? "userScripts" : hasClaudeDesktop ? "claudeExtensions" : "userScripts")} type="button">
           <span className="home-metric-head">
             <span>{t("万物皆拓展")}</span>
             <ChevronRight aria-hidden="true" />

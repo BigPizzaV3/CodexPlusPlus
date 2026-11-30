@@ -25,6 +25,7 @@ import {
   normalizeRelayProfile,
 } from "./relay-profile-editing";
 import { runningInstancesForProfile } from "./multi-launch-model";
+import { normalizeHiddenSidebarAgents } from "./sidebar-agents";
 import { CxBadge } from "./cx-layout";
 import type {
   Actions,
@@ -205,6 +206,7 @@ export const defaultSettings: BackendSettings = {
   relayTestModel: "gpt-5.4-mini",
   tools: {},
   activeTool: "codex",
+  hiddenSidebarAgents: [],
 };
 
 /** 请求来自哪个 Agent：网关记录带 agent 字段，Codex 直连代理的记录没有。 */
@@ -720,6 +722,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
   return syncLegacyRelayFields({
     ...defaultSettings,
     ...settings,
+    hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),
     ccsDbPath: (settings.ccsDbPath || "").trim(),

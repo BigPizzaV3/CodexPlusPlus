@@ -1,7 +1,7 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ConfigDoctorPanel } from "./ConfigDoctorPanel";
@@ -42,6 +42,11 @@ import {
   ToggleVisual,
 } from "./app-shared";
 import { numberInputOnChange, numberInputOnCommit } from "./clamped-number-input";
+import {
+  normalizeHiddenSidebarAgents,
+  toggleSidebarAgentHidden,
+  type ToggleableSidebarAgent,
+} from "./sidebar-agents";
 
 /** 本地服务设置里的数字框：输入中允许空值和未完成数字，失焦后再按区间收口。 */
 function ClampedUnitNumberInput({
@@ -701,6 +706,7 @@ export function GlobalSettingsScreen({
   sections,
   dirty,
   form,
+  onFormChange,
   settings,
   theme,
   themePreference,
@@ -716,6 +722,7 @@ export function GlobalSettingsScreen({
   onOpenTour: () => void;
   dirty: boolean;
   form: BackendSettings;
+  onFormChange: Dispatch<SetStateAction<BackendSettings>>;
   settings: SettingsResult | null;
   theme: Theme;
   themePreference: ThemePreference;
@@ -726,6 +733,16 @@ export function GlobalSettingsScreen({
   const shown = (id: string) => sections.includes(id);
   const trayPanel = useBackendToggle("tray_panel_enabled", "set_tray_panel_enabled");
   const lightweight = useBackendToggle("lightweight_mode_enabled", "set_lightweight_mode_enabled");
+  const hiddenAgentSet = useMemo(
+    () => new Set(normalizeHiddenSidebarAgents(form.hiddenSidebarAgents)),
+    [form.hiddenSidebarAgents],
+  );
+  const sidebarAgentOptions: Array<{ id: ToggleableSidebarAgent; label: string; detail: string }> = [
+    { id: "codex", label: "Codex", detail: t("连接与供应商、拓展、插件、微信连接与多开") },
+    { id: "claude", label: "Claude Code", detail: t("命令行版供应商配置与本地服务接入") },
+    { id: "claude-desktop", label: "Claude Desktop", detail: t("桌面版供应商配置、Desktop 增强与拓展") },
+  ];
+  const visibleAgentCount = sidebarAgentOptions.filter((item) => !hiddenAgentSet.has(item.id)).length;
   const themeOptions: AppSelectOption<ThemePreference>[] = [
     { value: "system", label: t("跟随系统") },
     { value: "light", label: t("浅色") },
@@ -748,6 +765,31 @@ export function GlobalSettingsScreen({
               <AppSelect ariaLabel={t("界面主题")} className="cx-set-select" onChange={(value) => actions.setThemePreference(value)} options={themeOptions} size="sm" value={themePreference} />
             </CxRow>
             <DisplaySettings />
+          </CxCard>
+        </CxSection>
+        <CxSection title={t("侧栏显示的 Agent")}>
+          <CxCard>
+            {sidebarAgentOptions.map((agent) => {
+              const visible = !hiddenAgentSet.has(agent.id);
+              const isLastVisible = visible && visibleAgentCount <= 1;
+              return (
+                <CxRow
+                  detail={isLastVisible ? t("至少保留一个显示的 Agent") : agent.detail}
+                  key={agent.id}
+                  title={agent.label}
+                >
+                  <Switch
+                    disabled={isLastVisible}
+                    label={tf("显示 {0}", [agent.label])}
+                    on={visible}
+                    onToggle={() => {
+                      const next = toggleSidebarAgentHidden(form.hiddenSidebarAgents, agent.id, !visible);
+                      if (next) onFormChange((current) => ({ ...current, hiddenSidebarAgents: next }));
+                    }}
+                  />
+                </CxRow>
+              );
+            })}
           </CxCard>
         </CxSection>
         <CxSection title={t("窗口与托盘")}>
