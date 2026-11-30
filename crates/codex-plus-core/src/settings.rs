@@ -1431,6 +1431,14 @@ pub struct BackendSettings {
     /// 字段原来记的是使用模式（"codex" / "enhance" / "all"，已取消），旧值照样算出现过；现在只写 "all"。
     #[serde(rename = "managerAgentFocus", default)]
     pub manager_agent_focus: String,
+    /// 侧栏与首页中隐藏的 Agent（如 `"claude"`、`"claude-desktop"`、`"codex"`，对应 #3356）。
+    /// 仅影响界面显示，不删除配置或停用本地服务；至少保留一个可见 Agent。
+    #[serde(
+        rename = "hiddenSidebarAgents",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hidden_sidebar_agents: Vec<String>,
     #[serde(rename = "codexAppPetRealMouseLook", default)]
     pub codex_app_pet_real_mouse_look: bool,
     #[serde(rename = "codexAppActivityOverlayRight", default)]
@@ -1776,6 +1784,7 @@ impl Default for BackendSettings {
             codex_app_statsig_gate_overrides: BTreeMap::new(),
             codex_app_reported_usage_compaction: false,
             manager_agent_focus: String::new(),
+            hidden_sidebar_agents: Vec::new(),
             codex_app_pet_real_mouse_look: false,
             codex_app_activity_overlay_right: false,
             codex_app_capacity_auto_retry: false,
@@ -3341,6 +3350,24 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         source.get("managerAgentFocus").and_then(Value::as_str)
     {
         target.insert("managerAgentFocus".to_string(), Value::String(value.to_string()));
+    }
+    if let Some(items) = source.get("hiddenSidebarAgents").and_then(Value::as_array) {
+        let mut normalized: Vec<String> = Vec::new();
+        for item in items {
+            if let Some(agent @ ("codex" | "claude" | "claude-desktop")) = item.as_str() {
+                if !normalized.iter().any(|existing| existing == agent) {
+                    normalized.push(agent.to_string());
+                }
+            }
+        }
+        // 至少保留一个可见 Agent，避免侧栏 Agent 列表完全为空。
+        if normalized.len() >= 3 {
+            normalized.retain(|agent| agent != "codex");
+        }
+        target.insert(
+            "hiddenSidebarAgents".to_string(),
+            Value::Array(normalized.into_iter().map(Value::String).collect()),
+        );
     }
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");
@@ -5613,6 +5640,40 @@ experimental_bearer_token = "sk-existing""#
 
         let ignored = store.update(json!({ "managerAgentFocus": "bogus" })).unwrap();
         assert_eq!(ignored.manager_agent_focus, "enhance", "未知值不覆盖");
+    }
+
+    #[test]
+    fn settings_store_update_persists_hidden_sidebar_agents() {
+        // #3356：隐藏的侧栏 Agent 存进 settings.json，过滤未知值并去重，且不能把所有 Agent 全隐藏。
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        store.save(&BackendSettings::default()).unwrap();
+        assert!(store.load().unwrap().hidden_sidebar_agents.is_empty());
+
+        let updated = store
+            .update(json!({
+                "hiddenSidebarAgents": ["claude", "claude-desktop", "claude", "unknown"]
+            }))
+            .unwrap();
+        assert_eq!(
+            updated.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
+        assert_eq!(
+            store.load().unwrap().hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
+
+        // 传入全部三个时至少保留 codex 可见。
+        let guarded = store
+            .update(json!({
+                "hiddenSidebarAgents": ["codex", "claude", "claude-desktop"]
+            }))
+            .unwrap();
+        assert_eq!(
+            guarded.hidden_sidebar_agents,
+            vec!["claude".to_string(), "claude-desktop".to_string()]
+        );
     }
 
     #[test]
