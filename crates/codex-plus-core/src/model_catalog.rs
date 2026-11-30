@@ -2057,13 +2057,12 @@ mod model_fetch_tests {
 
     #[test]
     fn interpret_models_response_keeps_ok_semantics_when_200_has_no_models() {
-        let (models, status) =
-            interpret_models_response(
-        200,
-        r#"{"object":"list","data":[]}"#,
-        json!({"id": "t"}),
-        None,
-    );
+        let (models, status) = interpret_models_response(
+            200,
+            r#"{"object":"list","data":[]}"#,
+            json!({"id": "t"}),
+            None,
+        );
         assert!(models.is_empty());
         assert_eq!(status["status"], "ok");
         assert_eq!(status["models"], 0);
