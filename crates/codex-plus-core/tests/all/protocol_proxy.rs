@@ -1066,9 +1066,84 @@ async fn chat_compaction_v2_request_routes_to_summary_endpoint_and_flags_respons
     assert_eq!(result.status_code, 200);
 }
 
-/// #2031：GLM 系上游只接受纯 base64，不认 `data:image/...;base64,` 前缀。
+fn chat_relay(base_url: &str) -> RelayProfile {
+    RelayProfile {
+        base_url: base_url.into(),
+        protocol: RelayProtocol::ChatCompletions,
+        ..RelayProfile::default()
+    }
+}
+
+fn first_image_url_for_relay(model: &str, image_url: &str, relay: &RelayProfile) -> String {
+    let converted = responses_to_chat_completions_for_relay(
+        json!({
+            "model": model,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "看图" },
+                        { "type": "input_image", "image_url": image_url }
+                    ]
+                }
+            ]
+        }),
+        relay,
+    )
+    .unwrap();
+    converted["messages"][0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .expect("image part survives")
+        .to_string()
+}
+
+/// #2031：智谱官方 Chat 接口只接受纯 base64，不认 `data:image/...;base64,` 前缀。
+/// 按上游地址判断（bigmodel.cn / z.ai 及其子域），与模型名无关。
 #[test]
-fn glm_image_urls_are_stripped_to_bare_base64() {
+fn zhipu_official_upstream_image_urls_are_stripped_to_bare_base64() {
+    for base_url in [
+        "https://open.bigmodel.cn/api/paas/v4",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+        "https://api.z.ai/api/paas/v4",
+        "https://bigmodel.cn/api/paas/v4",
+    ] {
+        let relay = chat_relay(base_url);
+        for model in ["glm-5.3-flash", "GLM-5.3-Flash", "glm-4.6v"] {
+            assert_eq!(
+                first_image_url_for_relay(model, "data:image/png;base64,QUJD", &relay),
+                "QUJD",
+                "{base_url} {model}"
+            );
+        }
+    }
+}
+
+/// #3355：自建 vLLM 一类服务部署的 `GLM-*` 模型只认带前缀的 data URL，
+/// 剥成裸 base64 会被拒（“The URL must be either a HTTP, data or file URL”）。
+#[test]
+fn self_hosted_glm_image_urls_keep_data_url_prefix() {
+    for base_url in [
+        "http://10.0.0.8:8000/v1",
+        "https://llm.example.com/v1",
+        // 只是名字里带 bigmodel / z.ai，不是官方域名。
+        "https://notbigmodel.cn/v1",
+        "https://z.ai.example.com/v1",
+    ] {
+        let relay = chat_relay(base_url);
+        for model in ["GLM-5.3-Flash", "glm-5.3-flash", "zhipu-glm"] {
+            assert_eq!(
+                first_image_url_for_relay(model, "data:image/png;base64,QUJD", &relay),
+                "data:image/png;base64,QUJD",
+                "{base_url} {model}"
+            );
+        }
+    }
+}
+
+/// 不带供应商上下文的转换（如 Anthropic 桥接的第一跳）一律保留 data URL。
+#[test]
+fn glm_image_urls_without_relay_keep_data_url_prefix() {
     let converted = responses_to_chat_completions(json!({
         "model": "glm-5.3-flash",
         "input": [
@@ -1076,7 +1151,6 @@ fn glm_image_urls_are_stripped_to_bare_base64() {
                 "type": "message",
                 "role": "user",
                 "content": [
-                    { "type": "input_text", "text": "看图" },
                     { "type": "input_image", "image_url": "data:image/png;base64,QUJD" }
                 ]
             }
@@ -1084,10 +1158,10 @@ fn glm_image_urls_are_stripped_to_bare_base64() {
     }))
     .unwrap();
 
-    let url = converted["messages"][0]["content"][1]["image_url"]["url"]
+    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
         .as_str()
         .expect("image part survives");
-    assert_eq!(url, "QUJD");
+    assert_eq!(url, "data:image/png;base64,QUJD");
 }
 
 /// #2991：带命名空间的 GLM（NVIDIA `z-ai/glm-5.3-flash`、OpenRouter 等聚合平台）
@@ -1137,27 +1211,14 @@ fn non_glm_image_urls_keep_data_url_prefix() {
     assert_eq!(url, "data:image/png;base64,QUJD");
 }
 
-/// 远端 https 图片既没有前缀可剥，也不该被改动。
+/// 远端 https 图片既没有前缀可剥，也不该被改动（智谱官方上游也一样）。
 #[test]
 fn remote_image_urls_are_untouched_for_glm() {
-    let converted = responses_to_chat_completions(json!({
-        "model": "glm-5.3-flash",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    { "type": "input_image", "image_url": "https://example.com/a.png" }
-                ]
-            }
-        ]
-    }))
-    .unwrap();
-
-    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
-        .as_str()
-        .expect("image part survives");
-    assert_eq!(url, "https://example.com/a.png");
+    let relay = chat_relay("https://open.bigmodel.cn/api/paas/v4");
+    assert_eq!(
+        first_image_url_for_relay("glm-5.3-flash", "https://example.com/a.png", &relay),
+        "https://example.com/a.png"
+    );
 }
 
 fn remote_compaction_settings(base_url: &str, protocol: RelayProtocol) -> BackendSettings {
