@@ -1180,7 +1180,7 @@ pub fn responses_to_chat_completions_with_options(
     body: Value,
     standard: bool,
 ) -> anyhow::Result<Value> {
-    responses_to_chat_completions_with_context(body, standard, false)
+    responses_to_chat_completions_with_context(body, standard, false, false)
 }
 
 /// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
@@ -1193,6 +1193,7 @@ pub fn responses_to_chat_completions_for_relay(
         body,
         relay.standard_openai_protocol,
         crate::gateway::opencode::is_go_relay(relay),
+        upstream_needs_bare_base64_images(relay),
     )
 }
 
@@ -1200,6 +1201,7 @@ fn responses_to_chat_completions_with_context(
     mut body: Value,
     standard: bool,
     opencode_go_hy4_reasoning: bool,
+    bare_base64_images: bool,
 ) -> anyhow::Result<Value> {
     remove_unsupported_native_search(&mut body)?;
     validate_chat_attachments(&body)?;
@@ -1240,7 +1242,9 @@ fn responses_to_chat_completions_with_context(
     ensure_tool_call_reasoning_content(&mut messages);
     normalize_chat_messages(&mut messages);
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-    normalize_image_data_urls_for_model(&mut messages, model);
+    if bare_base64_images {
+        strip_image_data_url_prefixes(&mut messages);
+    }
     let messages = collapse_system_messages_to_head(messages);
     result["messages"] = json!(messages);
     if let Some(value) = body.get("max_output_tokens") {
@@ -11074,21 +11078,24 @@ fn response_output_text(value: &Value) -> String {
 
 const IMAGE_DATA_URL_PREFIX: &str = "data:image/";
 
-/// 这些上游只接受**纯 base64**，不认 `data:image/png;base64,` 前缀，收到就 400
-/// （issue #2031：GLM-5.3-Flash 的本地图片被拒）。只对这类供应商剥离前缀，
-/// 标准 data URL 上游（OpenAI 等）保持原样，免得把能用的改坏。
-/// 带命名空间的模型名（如 NVIDIA 的 `z-ai/glm-5.3-flash`、OpenRouter 的 `*/glm-*`）
-/// 是聚合平台的标准 OpenAI 兼容接口，`image_url.url` 必须保留 data URL（#2991）。
-fn upstream_needs_bare_base64(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model.starts_with("glm-") || model.starts_with("zhipu")
+/// 智谱官方 Chat 接口（open.bigmodel.cn、api.z.ai 及其子域）只接受**纯 base64**，
+/// 不认 `data:image/png;base64,` 前缀，收到就 400（issue #2031）。
+/// 按上游地址判断、不看模型名：自建 vLLM 一类服务部署的 `GLM-*` 模型只认带前缀的 data URL，
+/// 剥掉反而报 “The URL must be either a HTTP, data or file URL”（#3355）；
+/// NVIDIA、OpenRouter 等聚合平台的 `*/glm-*` 同样要保留 data URL（#2991）。
+fn upstream_needs_bare_base64_images(relay: &crate::settings::RelayProfile) -> bool {
+    reqwest::Url::parse(relay.base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            ["bigmodel.cn", "z.ai"]
+                .iter()
+                .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+        })
 }
 
-/// 就地改写 messages 里 `image_url` 的 url：对需要纯 base64 的模型剥掉 data URL 前缀。
-fn normalize_image_data_urls_for_model(messages: &mut [Value], model: &str) {
-    if !upstream_needs_bare_base64(model) {
-        return;
-    }
+/// 就地改写 messages 里 `image_url` 的 url：把 data URL 剥成纯 base64（仅智谱官方上游调用）。
+fn strip_image_data_url_prefixes(messages: &mut [Value]) {
     for message in messages.iter_mut() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
