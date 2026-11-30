@@ -12856,6 +12856,7 @@ var codexPlusProviderEditing = (() => {
     normalizeRelayProtocol: () => normalizeRelayProtocol,
     normalizeRelaySessionProvider: () => normalizeRelaySessionProvider,
     parseModelSuffix: () => parseModelSuffix,
+    profileRequiresLocalProxy: () => profileRequiresLocalProxy,
     providerAvatarText: () => providerAvatarText,
     providerBalanceFor: () => providerBalanceFor,
     relayModelRouteIssueMessage: () => relayModelRouteIssueMessage,
@@ -12961,6 +12962,41 @@ var codexPlusProviderEditing = (() => {
       normalized.push({ ...member, profileId });
     }
     return normalized;
+  }
+
+  // apps/codex-plus-manager/src/relay-local-proxy.ts
+  function profileHasModelRoutes(routes) {
+    return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
+  }
+  function profileRequiresLocalProxy(profile) {
+    if (profile.relayMode === "aggregate" || profile.aggregate) return true;
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    if (profile.protocol !== "responses") return true;
+    if (profileHasModelRoutes(profile.modelRoutes)) return true;
+    if (profile.relayMode === "pureApi" && profile.noAuth) return true;
+    if (profile.webSearchHistoryCompat) return true;
+    if (profile.localCompactionPromptAtEnd === true) return true;
+    if (profile.stripImageGenerationTool === true) return true;
+    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
+    if (profile.stripResponsesImageDetail === true) return true;
+    if (profile.stripResponsesOutputEncryptedContent === true) return true;
+    if (profile.autoReviewModel?.trim()) return true;
+    if (profile.strictResponsesReasoning === true) return true;
+    try {
+      const metadata = JSON.parse(profile.modelMetadata || "{}");
+      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) return true;
+    } catch {
+    }
+    return false;
+  }
+  function isAggregateRelayProfile(profile) {
+    return isAggregateProfile(profile);
+  }
+  function relayProviderView(profile) {
+    if (isAggregateRelayProfile(profile)) {
+      return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
+    }
+    return profileRequiresLocalProxy(profile) ? "routing" : "direct";
   }
 
   // apps/codex-plus-manager/src/aggregate-routes.ts
@@ -14149,15 +14185,6 @@ ${key} = ${value}`]);
       }
     }
   ];
-  function isAggregateRelayProfile(profile) {
-    return isAggregateProfile(profile);
-  }
-  function relayProviderView(profile) {
-    if (isAggregateRelayProfile(profile)) {
-      return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
-    }
-    return profile.protocol !== "responses" || normalizeRelayModelRoutes(profile.modelRoutes).length ? "routing" : "direct";
-  }
   function normalizeAggregateRelayProfile(profile, settings) {
     const candidates = settings ? aggregateMemberCandidates(settings.relayProfiles, profile.id) : [];
     const existingProfileIds = settings ? new Set(settings.relayProfiles.map((item) => item.id)) : null;

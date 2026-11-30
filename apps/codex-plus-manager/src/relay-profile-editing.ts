@@ -18,6 +18,7 @@ import type {
 } from "./app-types";
 import { t, tf } from "@/i18n";
 import { aggregateMemberCandidates, isAggregateProfile, normalizeAggregateDefaultRelayId, normalizeAggregateMembers } from "./aggregate-members";
+import { isAggregateRelayProfile, profileRequiresLocalProxy } from "./relay-local-proxy.ts";
 import { clampAggregateRoutePriority, normalizeAggregateRoutes, validateAggregateRoutes } from "./aggregate-routes";
 import { modelSlugFromRowName, suffixWindowString } from "./model-metadata";
 import {
@@ -1141,20 +1142,13 @@ export const aggregateStrategyOptions: Array<{ value: RelayAggregateStrategy; la
   },
 ];
 
-export function isAggregateRelayProfile(profile: Pick<RelayProfile, "relayMode" | "aggregate">): boolean {
-  return isAggregateProfile(profile);
-}
+export {
+  isAggregateRelayProfile,
+  profileRequiresLocalProxy,
+  relayProviderView,
+} from "./relay-local-proxy.ts";
 
-export type ProviderViewKind = "direct" | "routing" | "failover" | "modelAggregation";
-
-export function relayProviderView(profile: RelayProfile): ProviderViewKind {
-  if (isAggregateRelayProfile(profile)) {
-    return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
-  }
-  return profile.protocol !== "responses" || normalizeRelayModelRoutes(profile.modelRoutes).length
-    ? "routing"
-    : "direct";
-}
+export type { ProviderViewKind } from "./relay-local-proxy.ts";
 
 export function normalizeAggregateRelayProfile(profile: RelayProfile, settings: BackendSettings | null): RelayProfile {
   const candidates = settings ? aggregateMemberCandidates(settings.relayProfiles, profile.id) : [];
