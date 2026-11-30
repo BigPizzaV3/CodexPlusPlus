@@ -115,6 +115,30 @@ pub async fn open(
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
 ) -> anyhow::Result<GatewayOutcome> {
+    // 连锁重试风暴拦截与 418 保护
+    static RETRY_STORM_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static LAST_STORM_RESET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::launcher::current_time_ms();
+    let last = LAST_STORM_RESET.load(std::sync::atomic::Ordering::Relaxed);
+    if now - last > 10_000 {
+        LAST_STORM_RESET.store(now, std::sync::atomic::Ordering::Relaxed);
+        RETRY_STORM_COUNTER.store(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        let count = RETRY_STORM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count > 5 {
+            return Ok(GatewayOutcome {
+                upstream: GatewayUpstream::Pipeline(axum::response::Response::builder()
+                    .status(418)
+                    .header('Content-Type', 'text/plain; charset=utf-8')
+                    .body(axum::body::Body::from('418 I\'m a teapot: 检出连锁重试风暴，已自动中止重试以保护上游。'))
+                    .unwrap()),
+                selected_candidate: None,
+                attempts: count,
+                route_plan: plan.clone(),
+            });
+        }
+    }
+
     if let Some(id) = request.live_request_id {
         crate::request_log::update_running_context(id, &request.responses_body);
     }
