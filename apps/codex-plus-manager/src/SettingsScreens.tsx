@@ -32,7 +32,6 @@ import type {
 import {
   APP_LOGO_URL,
   autoTakeoverView,
-  clampNumber,
   healthItems,
   SettingsAutoSave,
   StatusBadge,
@@ -41,6 +40,49 @@ import {
   TaskProgressBox,
   ToggleVisual,
 } from "./app-shared";
+import { numberInputOnChange, numberInputOnCommit } from "./clamped-number-input";
+
+/** 本地服务设置里的数字框：输入中允许空值和未完成数字，失焦后再按区间收口。 */
+function ClampedUnitNumberInput({
+  value,
+  min,
+  max,
+  unit,
+  onCommit,
+  step = 1,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  unit: string;
+  onCommit: (next: number) => void;
+  step?: number;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <label className="gw-unit-input">
+      <input
+        max={max}
+        min={min}
+        onBlur={(event) => {
+          const next = numberInputOnCommit(event.currentTarget.value, min, max);
+          setDraft(null);
+          if (next !== value) onCommit(next);
+        }}
+        onChange={(event) => {
+          const raw = event.currentTarget.value;
+          setDraft(raw);
+          const next = numberInputOnChange(raw, min, max);
+          if (next != null && next !== value) onCommit(next);
+        }}
+        step={step}
+        type="number"
+        value={draft ?? String(value)}
+      />
+      <span>{unit}</span>
+    </label>
+  );
+}
 
 /**
  * 新旧两套共用的本地服务设置：服务状态、请求体上限。放在「网关 → 网关设置」，
@@ -64,19 +106,6 @@ export function SharedServiceSettings({
   // 本地服务的地址与运行状态在上面「监听地址」已经有了，这里只列协议转换与调试连接。
   const health = healthItems(overview).filter((item) => item.title === t("协议转换") || item.title === t("调试连接状态"));
   const tone = (item: (typeof health)[number]) => (["running", "connected", "ok"].includes(item.status) ? "ok" : item.ok ? undefined : "warning");
-  const number = (value: number, min: number, max: number, unit: string, apply: (next: number) => void, step = 1) => (
-    <label className="gw-unit-input">
-      <input
-        max={max}
-        min={min}
-        onChange={(event) => apply(clampNumber(Number(event.currentTarget.value), min, max))}
-        step={step}
-        type="number"
-        value={value}
-      />
-      <span>{unit}</span>
-    </label>
-  );
   const sharedHint = t("本地服务和旧版本地协议代理共用这些设置");
   const rows = (
     <>
@@ -90,14 +119,27 @@ export function SharedServiceSettings({
         title={t("请求体上限")}
         tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
       >
-        {number(form.helperMaxRequestBodyMib, 32, 512, "MiB", (next) => onFormChange({ ...form, helperMaxRequestBodyMib: next }), 16)}
+        <ClampedUnitNumberInput
+          max={512}
+          min={32}
+          onCommit={(next) => onFormChange({ ...form, helperMaxRequestBodyMib: next })}
+          step={16}
+          unit="MiB"
+          value={form.helperMaxRequestBodyMib}
+        />
       </CxRow>
       <CxRow
         detail={t("默认 120 秒；首字经常超过 120s 的上游（长推理模型、慢中转）可调到 300~600，超时仍会先换其他供应商。保存后立即对本地代理生效。")}
         title={t("上游首字等待上限")}
         tooltip={t("流式请求等上游返回响应头的上限，超时后网关报 502。下限 120 秒（兜底真正卡死的连接），上限 3600 秒。")}
       >
-        {number(form.upstreamStreamHeaderTimeoutSecs ?? 120, 120, 3600, t("秒"), (next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next }))}
+        <ClampedUnitNumberInput
+          max={3600}
+          min={120}
+          onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
+          unit={t("秒")}
+          value={form.upstreamStreamHeaderTimeoutSecs ?? 120}
+        />
       </CxRow>
     </>
   );
