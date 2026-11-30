@@ -337,6 +337,8 @@ check("current app covers the reported native materials through CSS alone", asyn
     #agents{background-color:var(--app-shell-panel-background,var(--color-surface))}
     #current-footer::before{content:"";background:linear-gradient(transparent,#303030)}
     #current-footer::after{content:"";background:#303030}
+    [data-composer-surface-variant]{background-color:var(--composer-layout-surface-fill,#363636);backdrop-filter:var(--composer-layout-surface-backdrop-filter,none)}
+    #thread-composer,#home-composer{--composer-layout-surface-backdrop-filter:blur(12px);width:150px;height:28px}
     #media{width:16px;height:16px}
   `, currentFrame(currentMain(`<aside id="main-pane" data-app-shell-focus-area="right-panel">
       <div id="agent-pane" data-app-shell-tabs="true"><div id="agents" class="${panelFill}">
@@ -356,7 +358,10 @@ check("current app covers the reported native materials through CSS alone", asyn
       <div class="group/turn-diff-header">Changes</div>
       <div class="group/turn-diff-file-row"><button id="file" class="bg-surface/70">File</button></div>
     </div>
-    <div id="current-footer" class="absolute inset-x-0"><div data-thread-scroll-footer><div data-thread-composer-backdrop></div></div></div>
+    <div id="current-footer" class="absolute inset-x-0"><div data-thread-scroll-footer><div data-thread-composer-backdrop>
+      <div id="thread-composer" data-composer-surface-variant="default"><div data-composer-body>Draft</div></div>
+    </div></div></div>
+    <div id="home-composer" data-composer-surface-variant="default"><div data-composer-body>Home</div></div>
     <div data-composer-overlay-floating-ui><div><div id="suggestions" class="bg-surface-elevated-secondary">Suggestions</div></div></div>
     <div data-codex-plus-ext="fixture"><div id="extension" role="menu" class="bg-surface-elevated-secondary">Extension</div></div>
     ${image("media")}`)) + `<div id="settings" class="settings-dialog" role="dialog">
@@ -368,9 +373,18 @@ check("current app covers the reported native materials through CSS alone", asyn
     assert.notEqual(fill, "rgb(48, 48, 48)", `${selector} receives the wallpaper material`);
     assert.equal(picture, "none", `${selector} does not paint its own copy of the wallpaper`);
   }
-  assert.deepEqual(await page.$eval("#current-footer", node => [
+  // #3365：底部渐变与实色条改用壁纸底色按浮层不透明度重新上色，遮住滚到输入框下方的消息。
+  const [fade, solid] = await page.$eval("#current-footer", node => [
     getComputedStyle(node, "::before").backgroundImage, getComputedStyle(node, "::after").backgroundColor,
-  ]), ["none", "rgba(0, 0, 0, 0)"], "footer does not add a dark band");
+  ]);
+  assert.match(fade, /^linear-gradient\(rgba\(0, 0, 0, 0\), .*\/ 0\.65\)/, "footer fade is re-tinted, not cleared");
+  assert.match(solid, /\/ 0\.65\)$/, "footer backing is translucent wallpaper base, not transparent");
+  const [threadFill, threadBlur] = await css(page, "#thread-composer", ["backgroundColor", "backdropFilter"]);
+  assert.match(threadFill, /\/ 0\.65\)$/, "thread composer matches floating surface opacity");
+  assert.equal(threadBlur, "blur(12px)", "thread composer keeps native backdrop blur");
+  const [homeFill, homeBlur] = await css(page, "#home-composer", ["backgroundColor", "backdropFilter"]);
+  assert.match(homeFill, /\/ 0\.104\)$/, "other composers keep their existing tint");
+  assert.equal(homeBlur, "none");
   assert.deepEqual(await css(page, "#extension", ["backgroundColor"]), ["rgb(48, 48, 48)"]);
   assert.equal(await page.locator("filter").count(), 0);
   assert.equal(await page.locator("#rail").innerText(), "Computer / Project");
@@ -562,7 +576,8 @@ check("current app reflows both scrollers and sidebars with no overlay observer 
   }));
   zero(work, ["frames", "rectReads", "styleReads", "queries", "layerWrites", "markerWrites", "styleCommits", "filterNodes"]);
   assert.equal(await page.evaluate(() => window.intersectionTargets.size + window.resizeTargets.size), 0);
-  assert.deepEqual(await css(page, "[data-composer-surface-variant]", ["backdropFilter"]), ["none"]);
+  // 会话输入框保留原生毛玻璃，遮住滚到下方的消息（#3365）。
+  assert.deepEqual(await css(page, "[data-composer-surface-variant]", ["backdropFilter"]), ["blur(12px)"]);
 });
 
 check("current app keeps project labels and short change lists paintable without altering wheel targeting", async page => {
