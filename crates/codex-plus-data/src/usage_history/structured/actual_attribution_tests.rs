@@ -131,6 +131,7 @@ mod actual_attribution {
             event.native_response_id = Some(NativeResponseIdentity {
                 id: "resp_native".into(),
                 full_counts: case != "missing-id",
+                delayed_at: None,
             });
             let mut request = proof(&event);
             let usage = request.usage.as_mut().unwrap();
@@ -282,6 +283,98 @@ mod actual_attribution {
                 let revoked = fixture.snapshot();
                 assert!(revoked.events[0].provider_source.is_none());
                 assert_eq!(revoked.events[0].delta, before.delta);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_native_count_recovers_supplier_from_the_terminal_time() {
+        const LAG: i64 = 3_386_895;
+        let day = Local::now().date_naive();
+        let midnight = day
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        for case in ["paired", "wrong-id", "wrong-counts", "duplicate-id"] {
+            let mut fixture = Fixture::new();
+            fixture.start = midnight - LAG;
+            let mut context = fixture.context(500, "model-a");
+            context["payload"]["turn_id"] = json!("turn-a");
+            let count = fixture.usage(1_000 + LAG, 1);
+            let info = &count["payload"]["info"];
+            let receipt = json!({
+                "type": "token_usage_record", "timestamp": fixture.at(1_000),
+                "payload": {
+                    "thread_id": SESSION, "turn_id": "turn-a", "response_id": "resp_delayed",
+                    "usage": info["last_token_usage"], "thread_token_usage": info["total_token_usage"]
+                }
+            });
+            let path = "rollout-delayed.jsonl";
+            fixture.write_segment(path, vec![context, receipt]);
+            assert!(fixture.snapshot().events.is_empty());
+
+            let mut request = request();
+            request.timestamp_ms = fixture.start + 1_001;
+            request.started_at_ms = request.timestamp_ms - 20;
+            request.final_response_evidence = Some("final-response-v1".into());
+            request.final_response_id = Some(
+                if case == "wrong-id" {
+                    "resp_other"
+                } else {
+                    "resp_delayed"
+                }
+                .into(),
+            );
+            request.usage.as_mut().unwrap().cached_tokens_known = Some(true);
+            if case == "wrong-counts" {
+                request.usage.as_mut().unwrap().input_tokens = Some(101);
+            }
+            let mut captured = vec![request.clone()];
+            if case == "duplicate-id" {
+                let mut rival = request;
+                rival.id = "different-request".into();
+                captured.push(rival);
+            }
+            fixture
+                .index
+                .provider_cache
+                .capture_proxy(&captured)
+                .unwrap();
+            use std::io::Write;
+            writeln!(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(fixture.home.join("sessions").join(path))
+                    .unwrap(),
+                "{count}"
+            )
+            .unwrap();
+            let snapshot = fixture.snapshot();
+            assert_eq!(snapshot.events.len(), 1, "{case}");
+            let event = &snapshot.events[0];
+            assert_eq!(event.date, day, "{case}");
+            assert_eq!(event.model, "model-a", "{case}");
+            assert_eq!(
+                (
+                    event.delta.input_tokens,
+                    event.delta.output_tokens,
+                    event.delta.cached_input_tokens,
+                    event.delta.reasoning_output_tokens,
+                    event.delta.total_tokens
+                ),
+                (100, 10, 20, Some(2), 110),
+                "{case}"
+            );
+            assert_eq!(
+                event.provider_source.as_deref() == Some(REQUEST_SUPPLIER_PROOF),
+                case == "paired",
+                "{case}"
+            );
+            if case == "paired" {
+                assert_eq!(event.provider, "supplier-a");
             }
         }
     }
