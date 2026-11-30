@@ -235,7 +235,7 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let dir = dsh_dir(env);
     let path = dir.join("cordis.patch.yml");
     let before = set.raw(&path)?.clone();
-    let (outside, _) = split_marked(before.as_deref().unwrap_or_default(), &path)?;
+    let (outside, _) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
     let outside = dsh_outside(&outside, &path)?;
 
     // 用户自己的 llm-pi-ai 配置（dsh 模型页加的供应商）：全局层块外的优先，其次第一个有它的 profile。
@@ -385,7 +385,7 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
         }
         if inside {
             block.get_or_insert_with(String::new).push_str(line);
-            if line.trim_end() == DSH_END {
+            if line.trim() == DSH_END {
                 inside = false;
             }
             continue;
@@ -399,6 +399,70 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
         );
     }
     Ok((outside, block))
+}
+
+
+/// 残块里要摘掉的、我们写的两条顶层条目（dsh_block 只写这两条）。
+const DSH_OWNED_ENTRIES: [&str; 2] = ["- id: llm-pi-ai", "- id: agent-default-model"];
+
+fn is_dsh_owned_entry(trimmed: &str) -> bool {
+    DSH_OWNED_ENTRIES.iter().any(|id| {
+        trimmed == *id || trimmed.starts_with(&format!("{id} "))
+    })
+}
+
+/// 与 `split_marked` 相同，但托管块缺结束标记时不报错，改为「保守摘除」交回调用方
+/// 重写：从每个起始标记（含前面已完整、后面残留的多块情形）起，摘掉首尾标记行和
+/// 我们写的两条顶层条目；遇到第一个其它 id 的顶层条目就停，其后内容（包括残块之后
+/// 用户自己的条目）一律原样保留。写入是原子的（settings::atomic_write），不会留半截
+/// 块，残块多半是 dsh 或用户改写文件造成的，所以宁可少删不可多删。只用于重写路径；
+/// 还原（restore）仍走严格版本，不能把无法确认归属的内容当块外悄悄删掉。
+fn split_marked_repairable(
+    text: &str,
+    path: &Path,
+) -> anyhow::Result<(String, Option<String>)> {
+    match split_marked(text, path) {
+        Ok(result) => Ok(result),
+        Err(_) => {
+            if !text.contains(DSH_BEGIN) {
+                bail!("{} 的托管块缺结束标记且找不到起始标记", path.display());
+            }
+            let mut outside = String::new();
+            // 正在摘我们的条目（从某个起始标记起）
+            let mut stripping = false;
+            for line in text.split_inclusive('\n') {
+                let trimmed = line.trim_end();
+                if line.starts_with(DSH_BEGIN) {
+                    stripping = true;
+                    continue;
+                }
+                // 游离的结束标记行（含带行首空格的）也是我们写的；
+                // 完整块结束后停止摘除，以免丢掉块与下一块之间的用户内容。
+                if line.trim() == DSH_END {
+                    stripping = false;
+                    continue;
+                }
+                if stripping {
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if leading_spaces(line) > 0 {
+                        continue; // 我们条目的缩进续行
+                    }
+                    if is_dsh_owned_entry(trimmed) {
+                        continue;
+                    }
+                    // 用户的顶层条目/内容到了：从这里起原样保留
+                    stripping = false;
+                }
+                outside.push_str(line);
+            }
+            if !outside.is_empty() && !outside.ends_with('\n') {
+                outside.push('\n');
+            }
+            Ok((outside, None))
+        }
+    }
 }
 
 /// 断开只撤销网关的标记块，接入期间新增或改写的用户补丁仍保留。
@@ -2193,6 +2257,96 @@ mod tests {
         odd.put(".dsh/cordis.patch.yml", "foo: bar\n");
         let mut set = FileSet::new();
         assert!((DSH.write)(&odd.env, &wiring("dsh"), &mut set).is_err());
+    }
+
+    #[test]
+    fn dsh_rewrites_a_block_missing_its_end_marker() {
+        let home = Home::new();
+        // 模拟写入中途被打断：起始标记在、结束标记没了。刷新不应再报错卡死，
+        // 用户写在块之前的内容保留，残块整段重写成带结束标记的新块。
+        let path = home.put(
+            ".dsh/cordis.patch.yml",
+            "# 用户说明\n- id: ui-chat\n  config:\n    usage: compact\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n",
+        );
+        let files = home.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.starts_with("# 用户说明\n- id: ui-chat\n"));
+        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
+        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
+        // 残块里的旧声明按 wiring 重写，而不是原样留下。
+        assert!(layer.contains("      codexplus:\n"), "{layer}");
+        assert!(layer.contains("    provider: \"codexplus\"\n"), "{layer}");
+        // 重写后文件恢复正常：再刷新不再改动
+        std::fs::write(&path, layer).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
+    }
+
+    #[test]
+    fn dsh_keeps_user_entries_after_a_broken_block() {
+        let home = Home::new();
+        // 残块之后用户又加了自己的条目：修复只摘我们的两条顶层条目，遇到
+        // 第一个其它 id 的顶层条目就停，后面的用户内容原样保留。
+        home.put(
+            ".dsh/cordis.patch.yml",
+            "# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: agent-default-model\n  config:\n    model: old\n- id: ui-chat\n  config:\n    usage: compact\n",
+        );
+        let files = home.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        // 残块后用户的条目保留在新块之前
+        assert!(layer.contains("- id: ui-chat\n  config:\n    usage: compact\n"), "{layer}");
+        assert!(
+            layer.find("- id: ui-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
+            "{layer}"
+        );
+        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
+        // 残块里的旧条目已按 wiring 重写，不残留旧 model
+        assert!(!layer.contains("model: old"), "{layer}");
+        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn dsh_keeps_user_entries_between_a_complete_block_and_a_residual() {
+        let home = Home::new();
+        // 前面一个完整块、中间是用户条目、后面再跟一个残块：两个起始标记都按
+        // 同样规则摘除，中间和残块之后的用户内容都保留。
+        home.put(
+            ".dsh/cordis.patch.yml",
+            "# 说明\n- id: before-chat\n  config:\n    usage: before\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: agent-default-model\n  config:\n    model: first\n# <<< codex-plus-gateway\n- id: mid-chat\n  config:\n    usage: mid\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: after-chat\n  config:\n    usage: after\n",
+        );
+        let files = home.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.contains("- id: before-chat\n  config:\n    usage: before\n"), "{layer}");
+        assert!(layer.contains("- id: mid-chat\n  config:\n    usage: mid\n"), "{layer}");
+        assert!(layer.contains("- id: after-chat\n  config:\n    usage: after\n"), "{layer}");
+        assert!(
+            layer.find("- id: mid-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
+            "{layer}"
+        );
+        assert!(
+            layer.find("- id: after-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
+            "{layer}"
+        );
+        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
+        assert!(!layer.contains("model: first"), "{layer}");
+        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn dsh_tolerates_indented_end_marker() {
+        // 结束标记带行首空格（手工整理过缩进）：不算缺标记，能正常重写为规范
+        // 结束标记；再刷新一次内容不再改动。
+        let home = Home::new();
+        let path = home.put(".dsh/cordis.patch.yml", "# 说明\n[]\n");
+        let first = home.connect(&DSH);
+        let layer = first[".dsh/cordis.patch.yml"]
+            .replace(&format!("{DSH_END}\n"), &format!("  {DSH_END}\n"));
+        std::fs::write(&path, &layer).unwrap();
+        let second = home.connect(&DSH);
+        let rewritten = &second[".dsh/cordis.patch.yml"];
+        assert!(rewritten.ends_with(&format!("{DSH_END}\n")), "{rewritten}");
+        assert!(!rewritten.contains(&format!("  {DSH_END}")), "{rewritten}");
+        std::fs::write(&path, rewritten).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
     }
 
     #[test]
