@@ -1957,7 +1957,9 @@ fn indexed_context_inference_retains_rank_and_all_tied_suppliers() -> anyhow::Re
             "usage":{"inputTokens":input,"outputTokens":10,"cachedTokens":20},
         })).unwrap()
     };
-    let resolve = |event: &UsageEvent| Ok(event.terminal_response.clone());
+    let resolve = |event: &UsageEvent| {
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+    };
     let scope = AttributionScope {
         targets: 0..1, gateway_blocked: false, native_blocked: false,
         paired_only: false, resolve_terminal: Some(&resolve),

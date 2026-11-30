@@ -7,7 +7,7 @@ use crate::usage_history::structured::token_checkpoint::{
 use crate::usage_history::structured::{
     AttributionScope, ClassificationEvidence, ContextConflicts, DELAYED_REQUEST_MATCH_WINDOW_MS,
     FileState, Index, MAX_ACTIVITY, Query, RequestSessionAliases, SessionModelObservation,
-    Snapshot, UsageEvent, native_endpoints, ordered_scope_ids, segments, terminal_receipts,
+    ResolvedTerminal, Snapshot, UsageEvent, native_endpoints, ordered_scope_ids, segments, terminal_receipts,
     unknown_model, unknown_provider, usage_provider,
 };
 use anyhow::{Context, Result, ensure};
@@ -1918,9 +1918,15 @@ impl Store {
         if target_rows.is_empty() {
             return Ok(None);
         }
-        let resolve_terminal = |event: &UsageEvent| -> Result<Option<Box<str>>> {
+        let resolve_terminal = |event: &UsageEvent| -> Result<Option<ResolvedTerminal>> {
             if let Some(terminal) = &event.terminal_response {
-                return Ok(Some(terminal.clone()));
+                return Ok(Some(ResolvedTerminal { id: terminal.clone(), delayed_at: None }));
+            }
+            let Some(last) = event.last else {
+                return Ok(None);
+            };
+            if event.turn.is_empty() {
+                return Ok(None);
             }
             let mut claims = read.prepare_cached(
                 "SELECT event_id, payload, source_id, revision, position
@@ -1945,7 +1951,7 @@ impl Store {
                     row.get_ref(0)?.as_blob()?.try_into()?,
                     event.session.clone(),
                 )?;
-            let (Some(last), Some(received_last)) = (event.last, receipt.last) else {
+            let Some(received_last) = receipt.last else {
                 return Ok(None);
             };
             let at = DateTime::parse_from_rfc3339(&event.timestamp)?.timestamp_millis();
@@ -1957,14 +1963,16 @@ impl Store {
                 && received_at <= at
                 && read
                     .prepare_cached(
-                        "SELECT 1 FROM token_observations
-                 WHERE source_id = ?1 AND revision = ?2 AND position = ?3
-                   AND event_id = ?4",
+                        "SELECT 1 WHERE ?4 = (
+                     SELECT event_id FROM token_observations
+                     WHERE source_id = ?1 AND (revision, position) > (?2, ?3)
+                     ORDER BY revision, position LIMIT 1
+                 )",
                     )?
                     .exists(params![
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)? + 1,
+                        row.get::<_, i64>(4)?,
                         event.original_id.as_slice(),
                     ])?;
             // 这里只配对供应商身份；未知缓存不能否定回执，也不能改写原生计数。
@@ -1992,7 +2000,11 @@ impl Store {
                             .is_none_or(|(a, b)| a == b)
                 });
             Ok(if paired {
-                receipt.terminal_response
+                receipt.terminal_response.map(|id| ResolvedTerminal {
+                    id,
+                    delayed_at: (at.saturating_sub(received_at) > DELAYED_REQUEST_MATCH_WINDOW_MS)
+                        .then_some(received_at),
+                })
             } else {
                 None
             })

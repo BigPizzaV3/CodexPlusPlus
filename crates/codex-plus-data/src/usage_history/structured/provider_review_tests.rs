@@ -137,7 +137,9 @@ fn scoped_namespace_does_not_override_request_context_or_conflicts() -> anyhow::
     routed.relay_id = "supplier-b".into();
     routed.final_response_id = Some("response-b".into());
     cache.records.push(routed.clone());
-    let resolve = |event: &UsageEvent| Ok(event.terminal_response.clone());
+    let resolve = |event: &UsageEvent| {
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+    };
     let scope = AttributionScope {
         targets: 0..1,
         gateway_blocked: false,
@@ -199,7 +201,7 @@ fn scoped_supplier_resolves_terminal_once_per_event() -> anyhow::Result<()> {
     let lookups = std::cell::Cell::new(0);
     let resolve = |_: &UsageEvent| {
         lookups.set(lookups.get() + 1);
-        Ok(Some(Box::from("response-2047")))
+        Ok(Some(ResolvedTerminal { id: Box::from("response-2047"), delayed_at: None }))
     };
     let scope = AttributionScope {
         targets: 0..1,
@@ -243,7 +245,9 @@ fn scoped_supplier_identity_does_not_require_cache_accounting() -> anyhow::Resul
     cache.records.push(proof.clone());
     let mut events = [event(at)];
     let original_counts = events[0].delta;
-    let resolve = |event: &UsageEvent| Ok(event.terminal_response.clone());
+    let resolve = |event: &UsageEvent| {
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+    };
     let scope = AttributionScope {
         targets: 0..1,
         gateway_blocked: false,

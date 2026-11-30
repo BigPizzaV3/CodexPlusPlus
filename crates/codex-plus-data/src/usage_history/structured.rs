@@ -43,7 +43,12 @@ struct AttributionScope<'a> {
     gateway_blocked: bool,
     native_blocked: bool,
     paired_only: bool,
-    resolve_terminal: Option<&'a dyn Fn(&UsageEvent) -> anyhow::Result<Option<Box<str>>>>,
+    resolve_terminal: Option<&'a dyn Fn(&UsageEvent) -> anyhow::Result<Option<ResolvedTerminal>>>,
+}
+
+struct ResolvedTerminal {
+    id: Box<str>,
+    delayed_at: Option<i64>,
 }
 
 fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<(u64, u64)> {
@@ -857,7 +862,71 @@ impl RequestEvidenceCache {
                 self.captured_rejected.clear();
             }
         }
+        if self.captured_id_check_error.is_none()
+            && let Some(scope) = scope
+            && let Err(error) = self.attribute_delayed_terminals(events, names, cache, scope)
+        {
+            self.captured_id_check_error = Some(format!("validate delayed terminal proof: {error:#}"));
+        }
         self.attribute_scoped(events, names, aliases, scope)
+    }
+
+    fn attribute_delayed_terminals(
+        &self,
+        events: &mut [UsageEvent],
+        names: &mut BTreeMap<String, String>,
+        cache: &provider_cache::ProviderCache,
+        scope: &AttributionScope,
+    ) -> anyhow::Result<()> {
+        use codex_plus_core::request_log::{
+            FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
+        };
+        let Some(resolve) = scope.resolve_terminal else { return Ok(()) };
+        for event in &mut events[scope.targets.clone()] {
+            if !unknown_provider(&event.provider)
+                || event.inherited
+                || event.native_response_id.is_some()
+                || event.context_conflicts.any()
+                || event.count_uncertain || event.count_incomplete || event.count_pending
+                || self.collision_families.contains(&event.original_id)
+                || self.verified.get(&event.id).is_some_and(|proof| proof.rejected)
+            {
+                continue;
+            }
+            let Some(ResolvedTerminal { id, delayed_at: Some(at) }) = resolve(event)? else {
+                continue;
+            };
+            // 只取终态附近同一响应的证据，不把较早的请求加入其它计数的匹配范围。
+            let since = at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            let until = at.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            let captured = cache.captured_proxy_context(&event.session, since, until, false)?;
+            let mut claims = captured.rows.iter().chain(&self.records)
+                .filter(|request| request.final_response_id.as_deref() == Some(&*id));
+            let Some(request) = claims.next() else { continue };
+            if request.thread_id != event.session
+                || !(since..=until).contains(&request.timestamp_ms)
+                || !request.valid_capture()
+                || !matches!(
+                    request.final_response_evidence.as_deref(),
+                    Some(FINAL_RESPONSE_EVIDENCE_V1 | FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                )
+                || !request.usage.is_some_and(|usage| {
+                    usage.input_tokens == Some(event.delta.input_tokens)
+                        && usage.output_tokens == Some(event.delta.output_tokens)
+                        && (!event.delta.cached_known || request.known_cached()
+                            .is_none_or(|cached| cached == event.delta.cached_input_tokens))
+                })
+                || claims.any(|other| request.merge_observation(other).is_none())
+                || self.captured_rejected.contains(&request.id)
+                || !cache.rejected_proxy_ids_read_only(std::iter::once(request))?.is_empty()
+            {
+                continue;
+            }
+            event.provider.clone_from(&request.relay_id);
+            event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
+            names.entry(request.relay_id.clone()).or_insert_with(|| request.provider_name().to_owned());
+        }
+        Ok(())
     }
 
     fn attribute(
@@ -1103,6 +1172,9 @@ impl RequestEvidenceCache {
         let mut missing_names = HashSet::new();
         let targets = scope.map_or(0..events.len(), |scope| scope.targets.clone());
         for (event, evidence) in events[targets.clone()].iter_mut().zip(&event_keys[targets]) {
+            if scope.is_some() && event.provider_source.as_deref() == Some(REQUEST_SUPPLIER_PROOF) {
+                continue;
+            }
             // 请求日志没有轮次身份，不能把旧证明复用于拆分后的碰撞事件。
             if self.collision_families.contains(&event.original_id) {
                 continue;
@@ -1260,7 +1332,7 @@ impl RequestEvidenceCache {
                     }
                     let resolve = scope?.resolve_terminal?;
                     match resolve(event) {
-                        Ok(terminal) if terminal.as_deref() == Some(final_id) => {}
+                        Ok(Some(terminal)) if &*terminal.id == final_id => {}
                         Ok(_) => return None,
                         Err(error) => {
                             self.captured_id_check_error =
@@ -1326,7 +1398,7 @@ impl RequestEvidenceCache {
                     return None;
                 }
                 match scope?.resolve_terminal?(event) {
-                    Ok(terminal) if terminal.as_deref() == Some(response) => Some((i, false)),
+                    Ok(Some(terminal)) if &*terminal.id == response => Some((i, false)),
                     Ok(_) => None,
                     Err(error) => {
                         self.captured_id_check_error =
@@ -1717,7 +1789,8 @@ impl RequestEvidenceCache {
             } else {
                 None
             };
-            let paired = terminal.as_deref().and_then(|id| requests.by_terminal.get(id));
+            let paired = terminal.filter(|terminal| terminal.delayed_at.is_none())
+                .and_then(|terminal| requests.by_terminal.get(&*terminal.id));
             let models = if unknown_model(model) {
                 &[][..]
             } else {

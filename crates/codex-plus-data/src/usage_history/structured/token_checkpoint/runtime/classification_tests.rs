@@ -89,23 +89,37 @@ fn namespace_inference_reopens_retracts_and_upgrades_to_delivered_supplier() -> 
 
 #[test]
 fn delayed_adjacent_receipts_confirm_suppliers_without_a_time_limit() -> Result<()> {
-    for case in ["ordered", "midnight", "separate", "intervening", "conflicting"] {
+    for case in [
+        "ordered",
+        "midnight",
+        "separate",
+        "intervening",
+        "conflicting",
+        "batched",
+        "batched-conflicting-gateway",
+    ] {
         let root = tempfile::tempdir()?;
         let home = root.path().join("home");
         fs::create_dir_all(home.join("sessions"))?;
         let home = fs::canonicalize(home)?;
         let settings = root.path().join("settings.json");
         let log = root.path().join("requests.jsonl");
+        let rollout = home.join("sessions/rollout-main.jsonl");
+        let storage = root.path().join("history");
+        let mut worker = Runtime::new(storage.clone(), settings.clone());
         fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
         let session = "00000000-0000-4000-8000-000000000081";
         let now = Local::now();
-        let at = if case == "midnight" {
+        let batched = case.starts_with("batched");
+        let at = if case == "midnight" || batched {
             now.date_naive().and_time(chrono::NaiveTime::MIN)
                 .and_local_timezone(Local).earliest().unwrap() - TimeDelta::minutes(1)
+                - TimeDelta::days(i64::from(batched))
         } else {
             now - TimeDelta::minutes(10)
         };
-        let usage = |n| json!({"input_tokens":100*n,"cached_input_tokens":20*n,"output_tokens":10*n});
+        let usage = |n| json!({"input_tokens":100*n,"cached_input_tokens":20*n,
+            "output_tokens":10*n,"reasoning_output_tokens":3*n,"total_tokens":110*n});
         let header = format!("{}\n{}\n",
             json!({"type":"session_meta","timestamp":at.to_rfc3339(),
                 "payload":{"id":session,"model_provider":"custom"}}),
@@ -114,8 +128,8 @@ fn delayed_adjacent_receipts_confirm_suppliers_without_a_time_limit() -> Result<
         let mut rows = header.clone();
         let mut proofs = String::new();
         for n in 1..=2 {
-            let receipt_at = at + TimeDelta::seconds((n - 1) * 240);
-            let counter_at = receipt_at + TimeDelta::seconds(180);
+            let receipt_at = at + TimeDelta::seconds((n - 1) * if batched { 3600 } else { 240 });
+            let counter_at = receipt_at + TimeDelta::seconds(if batched && n == 1 { 3387 } else { 180 });
             let receipt = json!({"type":"token_usage_record","timestamp":receipt_at.to_rfc3339(),
                 "payload":{"thread_id":session,"turn_id":"turn","response_id":format!("response-{n}"),
                     "usage":usage(1),"thread_token_usage":usage(n)}});
@@ -135,20 +149,45 @@ fn delayed_adjacent_receipts_confirm_suppliers_without_a_time_limit() -> Result<
                 competing["payload"]["response_id"] = json!("other-response");
                 writeln!(rows, "{competing}")?;
             }
-            writeln!(rows, "{}", json!({"type":"event_msg","timestamp":counter_at.to_rfc3339(),
-                "payload":{"type":"token_count","info":{
-                    "last_token_usage":usage(1),"total_token_usage":usage(n)}}}))?;
             writeln!(proofs, "{}", json!({"id":format!("request-{n}"),"threadId":session,
                 "model":"gpt-fixture","upstreamModel":"gpt-fixture","relayId":format!("supplier-{n}"),
                 "success":true,"state":"success","statusCode":200,"timestampMs":receipt_at.timestamp_millis(),
                 "startedAtMs":receipt_at.timestamp_millis()-100,"attempts":1,"autoRetries":0,
                 "finalResponseEvidence":"final-response-v1","finalResponseId":format!("response-{n}"),
                 "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}}))?;
+            if batched && n == 1 {
+                let noise_at = receipt_at + TimeDelta::minutes(15);
+                writeln!(proofs, "{}", json!({"id":"other-request","threadId":session,
+                    "model":"gpt-fixture","upstreamModel":"gpt-fixture","relayId":"other-supplier",
+                    "success":true,"state":"success","statusCode":200,"timestampMs":noise_at.timestamp_millis(),
+                    "startedAtMs":noise_at.timestamp_millis()-100,"usage":{"inputTokens":200,"outputTokens":30}}))?;
+                fs::write(&rollout, &rows)?;
+                fs::write(&log, &proofs)?;
+                let state = worker.update_with_request_log(&home, &log);
+                assert!(state.storage_error.is_none(), "{:?}", state.storage_error);
+                assert!(state.classification_error.is_none(), "{:?}", state.classification_error);
+                assert_eq!(worker.store.as_ref().unwrap().db.query_row(
+                    "SELECT count(*) FROM token_observations WHERE position=0", [],
+                    |row| row.get::<_, usize>(0))?, 1);
+                let mut captured = proofs.lines().map(serde_json::from_str).collect::<serde_json::Result<Vec<RequestEvidence>>>()?;
+                if case == "batched-conflicting-gateway" {
+                    let mut conflicting = captured[0].clone();
+                    conflicting.id = "conflicting-request".into();
+                    conflicting.relay_id = "conflicting-supplier".into();
+                    captured.push(conflicting);
+                }
+                worker.evidence.provider_cache.capture_proxy(&captured)?;
+                drop(worker);
+                fs::write(&log, "")?;
+                worker = Runtime::new(storage.clone(), settings.clone());
+                proofs.clear();
+            }
+            writeln!(rows, "{}", json!({"type":"event_msg","timestamp":counter_at.to_rfc3339(),
+                "payload":{"type":"token_count","info":{
+                    "last_token_usage":usage(1),"total_token_usage":usage(n)}}}))?;
         }
-        fs::write(home.join("sessions/rollout-main.jsonl"), rows)?;
+        fs::write(&rollout, rows)?;
         fs::write(&log, &proofs)?;
-        let storage = root.path().join("history");
-        let mut worker = Runtime::new(storage.clone(), settings.clone());
         let inspect = |worker: &mut Runtime| -> Result<Vec<Value>> {
             for _ in 0..3 {
                 let state = worker.update_with_request_log(&home, &log);
@@ -163,11 +202,25 @@ fn delayed_adjacent_receipts_confirm_suppliers_without_a_time_limit() -> Result<
         };
         let before = inspect(&mut worker)?;
         assert_eq!(before.len(), 2, "{case}");
+        if batched {
+            let db = &worker.store.as_ref().unwrap().db;
+            assert_eq!(db.query_row("SELECT count(DISTINCT revision) FROM token_observations", [],
+                |row| row.get::<_, usize>(0))?, 2);
+            let counter_at = at + TimeDelta::seconds(3387);
+            assert_eq!(
+                DateTime::parse_from_rfc3339(before[0]["timestamp"].as_str().unwrap())?
+                    .timestamp_millis(),
+                counter_at.timestamp_millis(),
+            );
+            assert_ne!(at.date_naive(), counter_at.date_naive());
+        }
         for (i, event) in before.iter().enumerate() {
             assert_eq!(event["delta"]["i"], 100, "{case}");
             assert_eq!(event["delta"]["c"], 20, "{case}");
             assert_eq!(event["delta"]["o"], 10, "{case}");
-            let direct = i == 1 || matches!(case, "ordered" | "midnight");
+            assert_eq!(event["delta"]["r"], 3, "{case}");
+            assert_eq!(event["delta"]["t"], 110, "{case}");
+            let direct = i == 1 || matches!(case, "ordered" | "midnight" | "batched");
             assert_eq!(event["provider_source"] == "request-log-recovered-supplier-only", direct, "{case}: {event}");
             if direct {
                 assert_eq!(event["provider"], format!("supplier-{}", i + 1), "{case}");
