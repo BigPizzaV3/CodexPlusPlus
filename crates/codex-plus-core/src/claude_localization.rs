@@ -663,6 +663,49 @@ fn restore_saved_locales(configs: &[PathBuf]) -> Result<Option<Option<String>>> 
     Ok(first)
 }
 
+// Finder 启动时没有 shell 的 nvm PATH；直接扫描安装目录，不运行用户的 shell 初始化脚本。
+fn node_runtime_candidates(
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = env("CODEX_PLUS_NODE").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        candidates.push(path);
+    }
+    #[cfg(unix)]
+    {
+        let mut roots = Vec::new();
+        if let Some(root) = env("NVM_DIR").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            roots.push(root);
+        }
+        roots.push(home.join(".nvm"));
+        let mut versions = Vec::new();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root.join("versions/node")) else { continue; };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(version) = name.to_str().and_then(node_install_version) else { continue; };
+                versions.push((version, entry.path().join("bin/node")));
+            }
+        }
+        // 按数字版本排序，v24.10.0 应排在 v24.9.0 前；旧版本仍由能力探测兜底。
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.extend(versions.into_iter().map(|(_, path)| path));
+        candidates.push(home.join(".volta/bin/node"));
+    }
+    #[cfg(not(unix))]
+    let _ = home;
+    candidates
+}
+
+#[cfg(unix)]
+fn node_install_version(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.strip_prefix('v')?.split('.');
+    let version = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    if parts.next().is_some() { return None; }
+    Some(version)
+}
+
 fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
     #[cfg(target_os = "windows")]
     let names: Vec<String> = if name == "python3" {
@@ -681,7 +724,7 @@ fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
         dirs.extend(claude_local::node::windows_install_dirs(|name| std::env::var_os(name)));
     }
     #[cfg(target_os = "windows")]
-    let candidates: Vec<PathBuf> = dirs
+    let mut candidates: Vec<PathBuf> = dirs
         .into_iter()
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>())
         .collect();
@@ -695,6 +738,19 @@ fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
     if let Some(paths) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&paths).map(|dir| dir.join(name)));
     }
+    if name == "node" {
+        let mut node_candidates = node_runtime_candidates(&home_dir(), |name| std::env::var_os(name));
+        node_candidates.extend(candidates);
+        candidates = node_candidates;
+    }
+    find_runtime_in_candidates(name, candidates, deadline)
+}
+
+fn find_runtime_in_candidates(
+    name: &str,
+    candidates: Vec<PathBuf>,
+    deadline: Instant,
+) -> Result<Option<PathBuf>> {
     let mut checked = std::collections::BTreeSet::new();
     for path in candidates {
         if !checked.insert(path.clone()) || !path.is_file() { continue; }
@@ -1433,6 +1489,79 @@ pub fn perform_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn node_fixture(path: &Path, supported: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 模拟 Node 对实际能力探测的返回值，拒绝意外改成只读版本号。
+        fs::write(path, format!(
+            "#!/bin/sh\n[ \"$1\" = '-e' ] || exit 2\ncase \"$2\" in *WebSocket*fetch*) exit {} ;; *) exit 2 ;; esac\n",
+            if supported { 0 } else { 1 },
+        )).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_finds_newest_compatible_nvm_without_shell_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".nvm/versions/node");
+        let old = node_fixture(&root.join("v20.19.0/bin/node"), false);
+        let nine = node_fixture(&root.join("v24.9.0/bin/node"), true);
+        let ten = node_fixture(&root.join("v24.10.0/bin/node"), true);
+        let unsupported = node_fixture(&root.join("v25.0.0/bin/node"), false);
+        node_fixture(&root.join("not-a-version/bin/node"), true);
+        let candidates = node_runtime_candidates(home, |_| None);
+        assert_eq!(&candidates[..4], &[unsupported, ten.clone(), nine, old]);
+        assert_eq!(
+            find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+            Some(ten),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_honors_override_and_custom_nvm_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let nvm = dir.path().join("custom nvm");
+        let installed = node_fixture(&nvm.join("versions/node/v24.10.0/bin/node"), true);
+        let explicit = node_fixture(&dir.path().join("explicit node"), true);
+        let candidates = node_runtime_candidates(&home, |name| match name {
+            "CODEX_PLUS_NODE" => Some(explicit.clone().into_os_string()),
+            "NVM_DIR" => Some(nvm.clone().into_os_string()),
+            _ => None,
+        });
+        assert_eq!(&candidates[..2], &[explicit.clone(), installed]);
+        assert_eq!(
+            find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+            Some(explicit),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_skips_stale_unsupported_and_nonexecutable_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = node_fixture(&dir.path().join("old-node"), false);
+        let current = node_fixture(&dir.path().join(".nvm/versions/node/v24.10.0/bin/node"), true);
+        let not_executable = dir.path().join("not-executable");
+        fs::write(&not_executable, b"not a program").unwrap();
+        for explicit in [dir.path().join("missing"), old, not_executable] {
+            let candidates = node_runtime_candidates(dir.path(), |name| {
+                (name == "CODEX_PLUS_NODE").then(|| explicit.clone().into_os_string())
+            });
+            assert_eq!(
+                find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+                Some(current.clone()),
+            );
+        }
+        assert!(find_runtime_in_candidates("node", vec![], Instant::now() + STATUS_TIMEOUT).unwrap().is_none());
+        assert!(!node_runtime_candidates(dir.path(), |_| Some("relative".into())).contains(&PathBuf::from("relative")));
+    }
 
     #[test]
     fn claude_plugin_dirs_preserve_existing_paths_and_do_not_duplicate_managed_plugin() {
