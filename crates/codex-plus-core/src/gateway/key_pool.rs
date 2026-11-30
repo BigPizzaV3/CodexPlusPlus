@@ -135,7 +135,7 @@ pub fn classify_failure(
 }
 
 /// `Retry-After`（秒数或 HTTP 日期）与 `retry-after-ms`。
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(ms) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
@@ -692,6 +692,28 @@ pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Op
         .keys
         .get(&(key.relay_id.clone(), key.key_id.clone()))
         .and_then(|health| health.cooling_for(upstream_model, now))
+}
+
+/// 「请求避震」退避前后各查一次：这个 Key 用 `upstream_model` 现在还该不该再发。
+///
+/// 这个模型或整个 Key 正在冷却（#3229，常是别的并发请求刚打进去的）、Key 已因登录失效停用、
+/// 供应商正处于熔断时返回原因；这时本地不再重试，错误交回网关按原有逻辑冷却 / 换候选 / 回 429。
+pub fn retry_blocked(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<&'static str> {
+    let state = lock();
+    if let Some(health) = state.keys.get(&(key.relay_id.clone(), key.key_id.clone())) {
+        if health.disabled_fingerprint == Some(key.fingerprint) {
+            return Some("key_disabled");
+        }
+        if health.cooling_for(upstream_model, now).is_some() {
+            return Some("cooling");
+        }
+    }
+    state
+        .providers
+        .get(&key.relay_id)
+        .and_then(|provider| provider.open_until)
+        .is_some_and(|open_until| open_until > now)
+        .then_some("breaker_open")
 }
 
 /// 记一次失败。返回是否应该换下一个候选。

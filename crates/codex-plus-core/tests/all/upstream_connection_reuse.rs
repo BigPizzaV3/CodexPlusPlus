@@ -143,6 +143,8 @@ async fn try_send_once(relay: &RelayProfile, user_agent: Option<&str>) -> anyhow
         ForcedRelay {
             relay: relay.clone(),
             upstream_model: None,
+            auto_retry: false,
+            gateway_retry: None,
         },
         user_agent,
         "/responses",
