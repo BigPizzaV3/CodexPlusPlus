@@ -660,9 +660,11 @@ test("全应用不用原生下拉框，统一用 AppSelect", () => {
     const source = readFileSync(new URL(file, dir), "utf8");
     assert.doesNotMatch(source, /<select[\s>]/, file);
   }
-  // 设置页的下拉（界面主题）也用 AppSelect。
+  // 设置页的下拉（界面主题）、「请求避震」的模式也用 AppSelect。
   const settings = appDeclarationSource("GlobalSettingsScreen");
   assert.match(settings, /<AppSelect/);
+  const retry = appDeclarationSource("RequestRetrySettings");
+  assert.match(retry, /<AppSelect/);
 });
 
 test("全应用不用系统原生的确认 / 提示 / 输入框，统一用 app-dialog", () => {
