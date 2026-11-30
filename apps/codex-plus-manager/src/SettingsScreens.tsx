@@ -783,8 +783,11 @@ export function GlobalSettingsScreen({
                     label={tf("显示 {0}", [agent.label])}
                     on={visible}
                     onToggle={() => {
-                      const next = toggleSidebarAgentHidden(form.hiddenSidebarAgents, agent.id, !visible);
-                      if (next) onFormChange((current) => ({ ...current, hiddenSidebarAgents: next }));
+                      onFormChange((current) => {
+                        const currentlyHidden = normalizeHiddenSidebarAgents(current.hiddenSidebarAgents).includes(agent.id);
+                        const next = toggleSidebarAgentHidden(current.hiddenSidebarAgents, agent.id, currentlyHidden);
+                        return next ? { ...current, hiddenSidebarAgents: next } : current;
+                      });
                     }}
                   />
                 </CxRow>

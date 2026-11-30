@@ -62,7 +62,7 @@ test("设置 → 通用有「侧栏显示的 Agent」开关，并连到侧栏、
   const settings = readSource("./SettingsScreens.tsx");
   assert.match(settings, /<CxSection title=\{t\("侧栏显示的 Agent"\)\}>/);
   assert.match(settings, /disabled=\{isLastVisible\}/);
-  assert.match(settings, /toggleSidebarAgentHidden\(form\.hiddenSidebarAgents/);
+  assert.match(settings, /toggleSidebarAgentHidden\(current\.hiddenSidebarAgents/);
 
   const app = readAppSource();
   assert.match(app, /tools=\{visibleToolEntries\}/);
