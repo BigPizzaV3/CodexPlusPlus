@@ -263,15 +263,7 @@ export function RequestRetrySettings({
                 />
               </CxRow>
             ) : null}
-            <CxRow detail={t("命中时退避重发。默认不选；常用 429（限流）和 5xx（服务端故障）。走本地服务时 429 交给单模型冷却，不在这里重发。")} title={t("重试的 HTTP 状态码")}>
-              <button
-                className="cx-secondary"
-                onClick={() => setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...COMMON_RETRY_STATUS_CODES])}
-                type="button"
-              >
-                {t("填入常用")}
-              </button>
-            </CxRow>
+            <CxRow detail={t("命中时退避重发。默认不选；常用 429（限流）和 5xx（服务端故障）。走本地服务时 429 交给单模型冷却，不在这里重发。")} title={t("重试的 HTTP 状态码")} />
             {/* 状态码编辑不能放进 <label>：WebKit 会把点击转发给第一个按钮，一次删掉两个状态码。 */}
             <div className="cx-set-block">
               <div className="gw-retry-codes" role="group" aria-label={t("重试的 HTTP 状态码")}>
@@ -300,6 +292,22 @@ export function RequestRetrySettings({
                   placeholder={t("加状态码，回车")}
                   value={retryStatusInput}
                 />
+                <button
+                  className="cx-secondary"
+                  onClick={() => setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...COMMON_RETRY_STATUS_CODES])}
+                  type="button"
+                >
+                  {t("填入常用")}
+                </button>
+                {form.protocolProxyAutoRetryStatusCodes.length > 0 ? (
+                  <button
+                    className="cx-secondary"
+                    onClick={() => setRetryStatusCodes([])}
+                    type="button"
+                  >
+                    {t("清空")}
+                  </button>
+                ) : null}
               </div>
             </div>
           </details>
@@ -767,7 +775,7 @@ export function GlobalSettingsScreen({
             <DisplaySettings />
           </CxCard>
         </CxSection>
-        <CxSection title={t("侧栏显示的 Agent")}>
+        <CxSection title={t("显示的 Agent")}>
           <CxCard>
             {sidebarAgentOptions.map((agent) => {
               const visible = !hiddenAgentSet.has(agent.id);

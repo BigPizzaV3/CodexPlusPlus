@@ -4129,7 +4129,7 @@ export const EN_PLAIN: Record<string, string> = {
   "该供应商已停用，点击将重新启用": "This provider is disabled; click to re-enable it",
   "该供应商已停用，请先在菜单里启用": "This provider is disabled; enable it from the menu first",
   "有未保存的修改，切换后会丢失。": "Unsaved changes will be lost if you switch tabs.",
-  "侧栏显示的 Agent": "Agents in sidebar",
+  "显示的 Agent": "Visible agents",
   "至少保留一个显示的 Agent": "Keep at least one agent visible",
   "连接与供应商、拓展、插件、微信连接与多开": "Providers, extensions, plugins, WeChat & multi-launch",
   "命令行版供应商配置与本地服务接入": "CLI provider config and local service connection",
