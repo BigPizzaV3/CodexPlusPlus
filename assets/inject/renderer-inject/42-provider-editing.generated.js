@@ -3496,6 +3496,7 @@ ${count + 1}`;
     formatRelayMultiplier: () => formatRelayMultiplier,
     mergeRelayBillingResult: () => mergeRelayBillingResult,
     newApiAccessHint: () => newApiAccessHint,
+    newApiAccessVisibility: () => newApiAccessVisibility,
     normalizeRelayBillingProbe: () => normalizeRelayBillingProbe,
     relayAppliedPeak: () => relayAppliedPeak,
     relayBalanceBadge: () => relayBalanceBadge,
@@ -3568,6 +3569,12 @@ ${count + 1}`;
     if (access?.configured && access.error) return { text: access.error, failed: true };
     if (access?.configured) return null;
     return { text: "", failed: false };
+  }
+  function newApiAccessVisibility(entry, platform) {
+    if (entry.account || entry.official) return "hidden";
+    if (entry.newapiAccess || platform === "newapi") return "newapi";
+    if (platform === "sub2api" || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "hidden";
+    return "unknown";
   }
   function mergeRelayBillingResult(previous, probe, now) {
     if (probe.outcome === "recognized") return { entry: { probe, at: now, failure: null }, negative: "clear" };

@@ -56,6 +56,7 @@ import {
   initialPriceRows,
   ProviderGatewayProxyFields,
   ProviderLimitsFields,
+  ProviderNewApiAccessField,
   ProviderPriceFields,
   serializePriceRows,
   type GatewayProxyMode,
@@ -445,6 +446,26 @@ export function RelayProfileDetail({
       setLimitConcurrency(nextConcurrency);
     }
   }, [poolEntry]);
+  // new-api 访问令牌（#2793 / #3330）：存在网关池里那条引用上，单独保存，不跟「保存供应商」走。
+  const [accessSaving, setAccessSaving] = useState(false);
+  const saveNewApiAccess = async (token: string | null, userId: string, clear: boolean): Promise<boolean> => {
+    if (!poolEntry) return false;
+    setAccessSaving(true);
+    try {
+      const result = await invoke<GatewayResult>("save_gateway_provider_newapi_access", { id: poolEntry.id, token, userId, clear });
+      if (result.status !== "ok") {
+        void actions.showMessage(clear ? t("清除访问令牌") : t("保存访问令牌"), t(result.message), "failed");
+        return false;
+      }
+      publishGatewayPayload(result);
+      return true;
+    } catch (error) {
+      void actions.showMessage(clear ? t("清除访问令牌") : t("保存访问令牌"), String(error), "failed");
+      return false;
+    } finally {
+      setAccessSaving(false);
+    }
+  };
   const changePriceRow = (model: string, patch: Partial<PriceRow>) => {
     gatewayTouchedRef.current.price = true;
     setPriceRows((previous) => ({ ...previous, [model]: { ...(previous[model] ?? EMPTY_PRICE_ROW), ...patch } }));
@@ -873,15 +894,18 @@ export function RelayProfileDetail({
               {aggregateModeRequired ? (
                 <AggregateModeChooser onSelect={selectAggregateMode} />
               ) : !aggregateProfile && effectiveTab === "price" && poolEntry ? (
-                <ProviderPriceFields
-                  baseUrl={draft.baseUrl || poolEntry.baseUrl}
-                  currency={priceCurrency}
-                  models={gatewayModels}
-                  onApplyMatches={applyPriceMatches}
-                  onChangeCurrency={changePriceCurrency}
-                  onChangeRow={changePriceRow}
-                  rows={priceRows}
-                />
+                <>
+                  <ProviderPriceFields
+                    baseUrl={draft.baseUrl || poolEntry.baseUrl}
+                    currency={priceCurrency}
+                    models={gatewayModels}
+                    onApplyMatches={applyPriceMatches}
+                    onChangeCurrency={changePriceCurrency}
+                    onChangeRow={changePriceRow}
+                    rows={priceRows}
+                  />
+                  <ProviderNewApiAccessField busy={accessSaving || savingDraft} entry={poolEntry} onSave={saveNewApiAccess} variant="section" />
+                </>
               ) : !aggregateProfile && effectiveTab === "limits" && poolEntry ? (
                 <ProviderLimitsFields
                   concurrency={limitConcurrency}

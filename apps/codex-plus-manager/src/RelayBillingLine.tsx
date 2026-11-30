@@ -225,7 +225,7 @@ function newApiAccessText(probe: RelayBillingProbe): { text: string; failed: boo
   if (!hint) return null;
   return hint.failed
     ? { text: tf("访问令牌查询余额失败：{0}", [hint.text]), failed: true }
-    : { text: t("配置访问令牌后可显示余额（展开供应商详情，在「访问令牌」里填写）"), failed: false };
+    : { text: t("配置访问令牌后可显示余额（打开这个供应商的编辑弹窗，在「访问令牌」里填写）"), failed: false };
 }
 
 /**

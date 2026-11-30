@@ -146,6 +146,31 @@ export function newApiAccessHint(probe: RelayBillingProbe): { text: string; fail
   return { text: "", failed: false };
 }
 
+/**
+ * 共享供应商编辑弹窗里「访问令牌」一行显不显示（#2793 / #3330）：
+ * - newapi：识别成 new-api，或之前配过令牌，照常显示；
+ * - unknown：还没识别出类型（识别中、请求失败、站点没开放识别接口），也给一个可选的入口手动填写；
+ * - hidden：订阅账号、官方登录、有余额接口的厂商、没有 Key 的，或已识别成 sub2api，用不上访问令牌。
+ */
+export type NewApiAccessVisibility = "newapi" | "unknown" | "hidden";
+
+export function newApiAccessVisibility(
+  entry: {
+    account?: string | null;
+    official?: boolean;
+    balanceApi?: boolean;
+    keyCount: number;
+    baseUrl: string;
+    newapiAccess?: { masked: string; userId: string } | null;
+  },
+  platform: RelayBillingPlatform | null | undefined,
+): NewApiAccessVisibility {
+  if (entry.account || entry.official) return "hidden";
+  if (entry.newapiAccess || platform === "newapi") return "newapi";
+  if (platform === "sub2api" || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "hidden";
+  return "unknown";
+}
+
 /** 内存里的识别缓存。 */
 export type RelayBillingCacheEntry = {
   /** 最近一次识别成功的结果；没有则为 null。 */
