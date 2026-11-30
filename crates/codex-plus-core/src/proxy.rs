@@ -131,9 +131,71 @@ pub fn detect_system_proxy_for_url(url: &str) -> Option<String> {
         return Some(proxy);
     }
     #[cfg(windows)]
-    { windows_pac_proxy(url) }
+    { cached_auto_proxy_for_url(url, windows_pac_proxy) }
     #[cfg(not(windows))]
     { let _ = url; None }
+}
+
+/// 按目标地址求得的 PAC / 自动检测代理短时复用多久。
+///
+/// 本地代理、网关每个上游请求都要按目标地址求一次代理（#3220）。`windows_pac_proxy`
+/// 每次都新开 WinHTTP 会话、重新下载并执行 PAC 脚本；只开了「自动检测设置」而网络里没有
+/// WPAD 时还要等 DHCP / DNS 探测失败，可能要好几秒。结果（包括「没有代理」）按目标源
+/// （scheme + host + port）缓存一小段时间，代价是 PAC 规则改了之后最多晚这么久生效。
+#[cfg(any(test, windows))]
+const AUTO_PROXY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 缓存最多记多少个目标源；上游一般只有个位数，超过就整个清掉重来。
+#[cfg(any(test, windows))]
+const AUTO_PROXY_CACHE_LIMIT: usize = 64;
+
+#[cfg(any(test, windows))]
+type AutoProxyCache = HashMap<String, (std::time::Instant, Option<String>)>;
+
+/// 缓存键：目标源（scheme://host:port），同一上游的不同路径共用一次求值。
+/// 解析不了的地址原样作键。
+#[cfg(any(test, windows))]
+fn auto_proxy_cache_key(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|_| url.trim().to_string())
+}
+
+#[cfg(windows)]
+fn cached_auto_proxy_for_url(url: &str, resolve: fn(&str) -> Option<String>) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<AutoProxyCache>> =
+        std::sync::OnceLock::new();
+    auto_proxy_with_cache(
+        CACHE.get_or_init(Default::default),
+        url,
+        std::time::Instant::now(),
+        resolve,
+    )
+}
+
+/// 先查缓存，过期或没有时调用 `resolve` 求值并记下。求值可能很慢，期间不持锁，
+/// 别让发往其它上游的请求排队等。
+#[cfg(any(test, windows))]
+fn auto_proxy_with_cache(
+    cache: &std::sync::Mutex<AutoProxyCache>,
+    url: &str,
+    now: std::time::Instant,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let key = auto_proxy_cache_key(url);
+    let lock = || cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((at, proxy)) = lock().get(&key)
+        && now.saturating_duration_since(*at) < AUTO_PROXY_TTL
+    {
+        return proxy.clone();
+    }
+    let proxy = resolve(url);
+    let mut cache = lock();
+    if cache.len() >= AUTO_PROXY_CACHE_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, (now, proxy.clone()));
+    proxy
 }
 
 #[cfg(windows)]
@@ -423,6 +485,53 @@ mod wininet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_proxy_cache_reuses_result_per_origin_until_ttl() {
+        let cache = std::sync::Mutex::new(AutoProxyCache::new());
+        let start = std::time::Instant::now();
+        let calls = std::cell::Cell::new(0);
+        let resolve = |url: &str| {
+            calls.set(calls.get() + 1);
+            url.contains("blocked").then(|| "http://127.0.0.1:7890".to_string())
+        };
+        let blocked = "https://api.blocked.example/v1/chat/completions";
+        assert_eq!(
+            auto_proxy_with_cache(&cache, blocked, start, resolve),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        // 同一上游的其它路径直接复用，不再求值。
+        assert_eq!(
+            auto_proxy_with_cache(&cache, "https://API.blocked.example/v1/models", start, resolve),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(calls.get(), 1);
+        // 不同上游各求各的；「没有代理」也缓存，免得每个请求都重新探测。
+        let direct = "https://direct.example/v1";
+        assert_eq!(auto_proxy_with_cache(&cache, direct, start, resolve), None);
+        assert_eq!(auto_proxy_with_cache(&cache, direct, start, resolve), None);
+        assert_eq!(calls.get(), 2);
+        // 过期后重新求值。
+        let later = start + AUTO_PROXY_TTL;
+        assert_eq!(
+            auto_proxy_with_cache(&cache, blocked, later, resolve),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn auto_proxy_cache_key_is_target_origin() {
+        assert_eq!(
+            auto_proxy_cache_key("https://Open.BigModel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn"
+        );
+        assert_eq!(auto_proxy_cache_key("http://10.0.0.8:8000/v1"), "http://10.0.0.8:8000");
+        assert_ne!(
+            auto_proxy_cache_key("https://a.example/v1"),
+            auto_proxy_cache_key("https://b.example/v1")
+        );
+    }
 
     #[test]
     fn wide_ptr_to_string_treats_null_as_missing() {
