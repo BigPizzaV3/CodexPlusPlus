@@ -126,22 +126,78 @@ pub fn detect_system_proxy() -> Option<String> {
 }
 
 /// 自动代理必须针对实际目标 URL 求值，不能把 PAC 地址当成 HTTP 代理地址。
+/// 配了 PAC 地址时按 PAC 求，只开「自动检测设置」时做 WPAD 探测（#1329）。
+/// 脚本市场、插件市场这类偶发的外部下载走这里。
 pub fn detect_system_proxy_for_url(url: &str) -> Option<String> {
     if let Some(proxy) = detect_system_proxy() {
         return Some(proxy);
     }
     #[cfg(windows)]
-    { cached_auto_proxy_for_url(url, windows_pac_proxy) }
+    { windows_pac_proxy(url, AutoProxyPolicy::PacAndAutoDetect) }
     #[cfg(not(windows))]
     { let _ = url; None }
 }
 
-/// 按目标地址求得的 PAC / 自动检测代理短时复用多久。
+/// 本地代理 / 本地服务转发上游时按目标地址求系统代理（#3220）。
 ///
-/// 本地代理、网关每个上游请求都要按目标地址求一次代理（#3220）。`windows_pac_proxy`
-/// 每次都新开 WinHTTP 会话、重新下载并执行 PAC 脚本；只开了「自动检测设置」而网络里没有
-/// WPAD 时还要等 DHCP / DNS 探测失败，可能要好几秒。结果（包括「没有代理」）按目标源
-/// （scheme + host + port）缓存一小段时间，代价是 PAC 规则改了之后最多晚这么久生效。
+/// 与 [`detect_system_proxy_for_url`] 的区别：只在设置了明确的 PAC 地址时按 PAC 求，
+/// 只开了「自动检测设置」（Windows 默认勾着）时**不做 WPAD 探测**。没有 WPAD 的网络里
+/// 探测要等 DHCP / DNS 超时，每个上游都挨一次就成了所有 Windows 用户的首字延迟。
+/// 结果按目标源短时缓存，PAC 脚本不必每个请求都下载执行一次。
+pub fn detect_system_proxy_for_relay_url(url: &str) -> Option<String> {
+    if let Some(proxy) = detect_system_proxy() {
+        return Some(proxy);
+    }
+    #[cfg(windows)]
+    { cached_auto_proxy_for_url(url, |url| windows_pac_proxy(url, RELAY_AUTO_PROXY_POLICY)) }
+    #[cfg(not(windows))]
+    { let _ = url; None }
+}
+
+/// 按 URL 求自动代理时允许用哪些来源。
+#[cfg(any(test, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoProxyPolicy {
+    /// PAC 地址与「自动检测设置」（WPAD）都用。
+    PacAndAutoDetect,
+    /// 只用明确设置的 PAC 地址，不做 WPAD 探测。
+    PacUrlOnly,
+}
+
+/// 转发上游（[`detect_system_proxy_for_relay_url`]）用的策略。
+#[cfg(any(test, windows))]
+const RELAY_AUTO_PROXY_POLICY: AutoProxyPolicy = AutoProxyPolicy::PacUrlOnly;
+
+/// WinHTTP 实际怎么求自动代理。
+#[cfg(any(test, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoProxyMode {
+    /// 下载执行设置里的 PAC 脚本。
+    ConfigUrl,
+    /// WPAD 探测（DHCP + DNS）。
+    AutoDetect,
+}
+
+/// 按 IE 代理设置（PAC 地址、是否勾了自动检测）和策略决定要不要、怎么求自动代理；
+/// None 表示不求，直接当没有自动代理。
+#[cfg(any(test, windows))]
+pub(crate) fn auto_proxy_mode(
+    pac_url: &str,
+    auto_detect: bool,
+    policy: AutoProxyPolicy,
+) -> Option<AutoProxyMode> {
+    if !pac_url.trim().is_empty() {
+        return Some(AutoProxyMode::ConfigUrl);
+    }
+    (auto_detect && policy == AutoProxyPolicy::PacAndAutoDetect)
+        .then_some(AutoProxyMode::AutoDetect)
+}
+
+/// 转发上游时按目标地址求得的 PAC 代理短时复用多久。
+///
+/// `windows_pac_proxy` 每次都新开 WinHTTP 会话、重新下载并执行 PAC 脚本，本地代理、网关
+/// 每个上游请求都要求一次（#3220）。结果（包括「没有代理」）按目标源（scheme + host + port）
+/// 缓存一小段时间，代价是 PAC 规则改了之后最多晚这么久生效。
 #[cfg(any(test, windows))]
 const AUTO_PROXY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -162,7 +218,10 @@ fn auto_proxy_cache_key(url: &str) -> String {
 }
 
 #[cfg(windows)]
-fn cached_auto_proxy_for_url(url: &str, resolve: fn(&str) -> Option<String>) -> Option<String> {
+fn cached_auto_proxy_for_url(
+    url: &str,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<AutoProxyCache>> =
         std::sync::OnceLock::new();
     auto_proxy_with_cache(
@@ -199,7 +258,7 @@ fn auto_proxy_with_cache(
 }
 
 #[cfg(windows)]
-fn windows_pac_proxy(url: &str) -> Option<String> {
+fn windows_pac_proxy(url: &str, policy: AutoProxyPolicy) -> Option<String> {
     use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::{PCWSTR, w};
@@ -211,7 +270,8 @@ fn windows_pac_proxy(url: &str) -> Option<String> {
         for pointer in [config.lpszAutoConfigUrl, config.lpszProxy, config.lpszProxyBypass] {
             if !pointer.is_null() { let _ = GlobalFree(HGLOBAL(pointer.0.cast())); }
         }
-        if pac.is_empty() && !auto_detect { return None; }
+        let mode = auto_proxy_mode(&pac, auto_detect, policy)?;
+        let pac = pac.trim();
         let session = WinHttpOpen(w!("CodexPlusPlus"), WINHTTP_ACCESS_TYPE_NO_PROXY,
             PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() { return None; }
@@ -219,9 +279,18 @@ fn windows_pac_proxy(url: &str) -> Option<String> {
         let pac_wide: Vec<u16> = pac.encode_utf16().chain(Some(0)).collect();
         let url_wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
-            dwFlags: if pac.is_empty() { WINHTTP_AUTOPROXY_AUTO_DETECT } else { WINHTTP_AUTOPROXY_CONFIG_URL },
-            dwAutoDetectFlags: if pac.is_empty() { WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A } else { 0 },
-            lpszAutoConfigUrl: if pac.is_empty() { PCWSTR::null() } else { PCWSTR(pac_wide.as_ptr()) },
+            dwFlags: match mode {
+                AutoProxyMode::AutoDetect => WINHTTP_AUTOPROXY_AUTO_DETECT,
+                AutoProxyMode::ConfigUrl => WINHTTP_AUTOPROXY_CONFIG_URL,
+            },
+            dwAutoDetectFlags: match mode {
+                AutoProxyMode::AutoDetect => WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+                AutoProxyMode::ConfigUrl => 0,
+            },
+            lpszAutoConfigUrl: match mode {
+                AutoProxyMode::AutoDetect => PCWSTR::null(),
+                AutoProxyMode::ConfigUrl => PCWSTR(pac_wide.as_ptr()),
+            },
             ..Default::default()
         };
         let mut info = WINHTTP_PROXY_INFO::default();
@@ -518,6 +587,28 @@ mod tests {
             Some("http://127.0.0.1:7890".to_string())
         );
         assert_eq!(calls.get(), 3);
+    }
+
+    /// #3220：转发上游只认明确的 PAC 地址；只勾了「自动检测设置」时不做 WPAD 探测，
+    /// 市场下载等原有调用方照旧探测。
+    #[test]
+    fn relay_policy_skips_wpad_when_only_auto_detect_is_on() {
+        use AutoProxyMode::*;
+        use AutoProxyPolicy::*;
+        // 转发路径实际用的策略：只勾自动检测、没有 PAC 地址时不求。
+        assert_eq!(auto_proxy_mode("", true, RELAY_AUTO_PROXY_POLICY), None);
+        assert_eq!(auto_proxy_mode("  ", true, RELAY_AUTO_PROXY_POLICY), None);
+        assert_eq!(
+            auto_proxy_mode("http://127.0.0.1:7890/pac", true, RELAY_AUTO_PROXY_POLICY),
+            Some(ConfigUrl)
+        );
+        assert_eq!(auto_proxy_mode("", true, PacAndAutoDetect), Some(AutoDetect));
+        let pac = "http://127.0.0.1:7890/pac";
+        assert_eq!(auto_proxy_mode(pac, true, PacUrlOnly), Some(ConfigUrl));
+        assert_eq!(auto_proxy_mode(pac, false, PacUrlOnly), Some(ConfigUrl));
+        assert_eq!(auto_proxy_mode(pac, false, PacAndAutoDetect), Some(ConfigUrl));
+        assert_eq!(auto_proxy_mode("", false, PacUrlOnly), None);
+        assert_eq!(auto_proxy_mode("", false, PacAndAutoDetect), None);
     }
 
     #[test]
