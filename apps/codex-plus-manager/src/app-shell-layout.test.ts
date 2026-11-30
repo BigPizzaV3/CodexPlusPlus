@@ -34,9 +34,12 @@ test("本地服务在主侧栏只占一个入口，页内两个页签（服务�
   assert.doesNotMatch(sidebar, /className=\{`cx-side-card[^`]*`\} data-tour="hub"/);
   // 主侧栏没有本地服务（原聚合网关）一组。
   assert.doesNotMatch(sidebar, /data-group="gateway"|const gatewayEntries/);
-  // 一个「本地服务」入口，两个页签（服务与接入、路由）都算选中；服务设置已并入「服务与接入」，不再单辟供应商或设置页。
-  assert.match(sidebar, /\{ key: "localService", route: "gateway", label: t\("本地服务"\), icon: Waypoints, match: \["hub", "gatewaySettings", \.\.\.localServiceRoutes\] \}/);
+  // 总览独立在主侧栏「首页」下面；「本地服务」保留一个入口、页内两个页签（服务与接入、路由），两者互不抢选中态。
+  assert.match(sidebar, /\{ key: "hub", route: "hub", label: t\("总览"\), icon: LayoutDashboard, match: \["hub"\] \}/);
+  assert.ok(sidebar.indexOf('key: "home"') < sidebar.indexOf('key: "hub"') && sidebar.indexOf('key: "hub"') < sidebar.indexOf('key: "customize"'));
+  assert.match(sidebar, /\{ key: "localService", route: "gateway", label: t\("本地服务"\), icon: Waypoints, match: \["gatewaySettings", \.\.\.localServiceRoutes\] \}/);
   assert.match(text, /export const localServiceRoutes: Route\[\] = \["gateway", "gatewayRouting"\];/);
+  assert.match(text, /export const isLocalServiceRoute = \(route: Route\) => route === "gatewaySettings" \|\| localServiceRoutes\.includes\(route\);/);
   assert.match(functionSource("App"), /isLocalServiceRoute\(route\) \? <LocalServiceTabs onChange=\{\(next\) => void navigate\(next\)\} value=\{route\} \/> : null/);
   // 旧深链跳到 gatewayProviders 时直接导向对应 Agent 的供应商页，不再进独立共享供应商页。
   assert.match(functionSource("App"), /if \(target === "gatewayProviders"\) \{/);
