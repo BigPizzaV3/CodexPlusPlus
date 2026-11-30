@@ -18,6 +18,7 @@ import type {
 } from "./app-types";
 import { t, tf } from "@/i18n";
 import { aggregateMemberCandidates, isAggregateProfile, normalizeAggregateDefaultRelayId, normalizeAggregateMembers } from "./aggregate-members";
+import { profileRequiresLocalProxy } from "./relay-local-proxy.ts";
 import { clampAggregateRoutePriority, normalizeAggregateRoutes, validateAggregateRoutes } from "./aggregate-routes";
 import { modelSlugFromRowName, suffixWindowString } from "./model-metadata";
 import {
@@ -1147,13 +1148,13 @@ export function isAggregateRelayProfile(profile: Pick<RelayProfile, "relayMode" 
 
 export type ProviderViewKind = "direct" | "routing" | "failover" | "modelAggregation";
 
+export { profileRequiresLocalProxy } from "./relay-local-proxy.ts";
+
 export function relayProviderView(profile: RelayProfile): ProviderViewKind {
   if (isAggregateRelayProfile(profile)) {
     return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
   }
-  return profile.protocol !== "responses" || normalizeRelayModelRoutes(profile.modelRoutes).length
-    ? "routing"
-    : "direct";
+  return profileRequiresLocalProxy(profile) ? "routing" : "direct";
 }
 
 export function normalizeAggregateRelayProfile(profile: RelayProfile, settings: BackendSettings | null): RelayProfile {
