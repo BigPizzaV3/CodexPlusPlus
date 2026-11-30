@@ -3183,8 +3183,8 @@ export const EN_PLAIN: Record<string, string> = {
   "暂时获取不到倍率和余额，点击重试": "Rate and balance are temporarily unavailable. Click to retry",
   "没有识别出 sub2api / new-api 中转站，点击重新识别": "Not recognized as a sub2api / new-api relay. Click to check again",
   // new-api 访问令牌查账户余额、厂商余额显示在共享供应商卡片上（#2793）
-  "配置访问令牌后可显示余额（展开供应商详情，在「访问令牌」里填写）":
-    "Set an access token to show the balance (expand the provider details and fill in \"Access token\")",
+  "配置访问令牌后可显示余额（打开这个供应商的编辑弹窗，在「访问令牌」里填写）":
+    "Set an access token to show the balance (open this provider's edit dialog and fill in \"Access token\")",
   "余额查询失败": "Balance check failed",
   "余额接口查询，和「用量」页、托盘面板同一来源": "From the balance API, the same source as the Usage page and the tray panel",
   "刷新余额": "Refresh balance",
@@ -3203,6 +3203,10 @@ export const EN_PLAIN: Record<string, string> = {
   "清除访问令牌": "Clear access token",
   "未填写：Key 不限额度时查不到账户余额": "Not set: the account balance can't be checked when the key has no quota limit",
   "编辑访问令牌": "Edit access token",
+  // 访问令牌入口回到供应商编辑弹窗（#3330）
+  "Key 不限额度时用它查 new-api 账户余额": "Used to check the new-api account balance when the key has no quota limit",
+  "仅 new-api 站点：没自动识别出来也可以手动填写，用来查账户余额": "new-api sites only: if it wasn't detected automatically, you can still fill it in to check the account balance",
+  "填写访问令牌": "Add access token",
   // 导入链接导入到共享供应商
   "导入后供应商默认启用，会按「Agent 接入」里各 Agent 的「添加供应商时自动加入」设置立即承接请求。":
     "The imported provider is enabled by default and starts serving requests right away for agents that have \"Auto-join new providers\" turned on under Agent access.",
