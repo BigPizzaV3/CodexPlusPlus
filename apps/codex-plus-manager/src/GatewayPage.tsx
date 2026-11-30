@@ -79,6 +79,7 @@ export function GatewayPage({
   tab,
   onTabChange,
   extraSettings,
+  extraSections,
   onOpenCodexProviderSettings,
   onManageProviders,
   codexRun,
@@ -88,6 +89,8 @@ export function GatewayPage({
   onTabChange: (tab: Tab) => void;
   /** 「网关设置」末尾附加的内容：主窗口传进来的新旧共用本地服务设置。 */
   extraSettings?: ReactNode;
+  /** 「本地服务选项」下面另起的分节：主窗口传进来的「请求避震」。 */
+  extraSections?: ReactNode;
   onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   /** 从「Agent 接入」挑供应商的弹窗跳去对应 Agent 的供应商页。 */
   onManageProviders?: (agent?: string) => void;
@@ -161,11 +164,17 @@ export function GatewayPage({
           <>
             <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            {payload ? extraSections : null}
           </>
         ) : null}
         {tab === "routing" && !loadFailed ? <RoutingView busy={busy} payload={payload} run={run} view={routingView} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
-        {tab === "gateway" && !loadFailed ? <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} /> : null}
+        {tab === "gateway" && !loadFailed ? (
+          <>
+            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            {payload ? extraSections : null}
+          </>
+        ) : null}
       </div>
       </GatewayNavContext.Provider>
     </div>

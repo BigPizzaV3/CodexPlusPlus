@@ -152,7 +152,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
 
 | Agent | Codex++ 能做什么 |
 | --- | --- |
-| **Codex 桌面版** | 聚合（经本地服务）或直连接入供应商、协议转换、会话管理、界面增强、Codex 插件、多开、拓展与桌宠 |
+| **Codex 桌面版** | 聚合（经本地服务）或直连接入供应商、协议转换、请求避震（默认关）、会话管理、界面增强、Codex 插件、多开、拓展与桌宠 |
 | **Claude Code** | 聚合时经本地服务接入任意协议的供应商（Anthropic 请求转成 Chat / Responses / Gemini），直连时把 Anthropic 协议的供应商直接写进它自己的配置；接入 Computer Use |
 | **Claude Desktop** | 始终经本地服务接入供应商；完整功能模式（中文界面、听写、Cowork）、补丁副本、万物皆拓展、接入 Computer Use |
 | **Grok CLI** | 在「本地服务 → 服务与接入」接入，可用 SuperGrok 订阅 |

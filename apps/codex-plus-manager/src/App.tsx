@@ -192,6 +192,7 @@ const AppSettingsFocus = lazyNamed(() => import("./SettingsScreens"), "AppSettin
 const MaintenanceScreen = lazyNamed(() => import("./SettingsScreens"), "MaintenanceScreen");
 const AgentSettingsScreen = lazyNamed(() => import("./SettingsScreens"), "AgentSettingsScreen");
 const SharedServiceSettings = lazyNamed(() => import("./SettingsScreens"), "SharedServiceSettings");
+const RequestRetrySettings = lazyNamed(() => import("./SettingsScreens"), "RequestRetrySettings");
 const AgentCachePanel = lazyNamed(() => import("./agent-cache"), "AgentCachePanel");
 const OnboardingTour = lazyNamed(() => import("./OnboardingTour"), "OnboardingTour");
 const RequestLogScreen = lazyNamed(() => import("./RequestLogScreen"), "RequestLogScreen");
@@ -3906,6 +3907,11 @@ export function App() {
                     onFormChange={setSettingsForm}
                     overview={overview}
                   />
+                </Suspense>
+              }
+              extraSections={
+                <Suspense fallback={null}>
+                  <RequestRetrySettings form={settingsForm} onFormChange={setSettingsForm} />
                 </Suspense>
               }
               codexRun={codexRun}
