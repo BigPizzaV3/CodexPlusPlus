@@ -3418,6 +3418,21 @@ fn compaction_input_rejected(status_code: u16, body: &[u8]) -> bool {
     text.contains(COMPACTION_TRIGGER_TYPE) && unrecognized
 }
 
+#[cfg(test)]
+mod compaction_input_rejected_tests {
+    use super::compaction_input_rejected;
+
+    /// #3371：Kimi Code 官方 Responses 拒收 compaction_trigger 时的错误正文。
+    const KIMI_COMPACTION_TRIGGER_REJECTION: &[u8] = br#"{"error":{"code":"invalid_request_error","message":"invalid_request_error: invalid_request_error: input.8: item type \"compaction_trigger\" is not supported","type":"invalid_request_error"}}"#;
+
+    #[test]
+    fn kimi_official_compaction_trigger_rejection_is_recognized() {
+        assert!(compaction_input_rejected(400, KIMI_COMPACTION_TRIGGER_REJECTION));
+        assert!(compaction_input_rejected(422, KIMI_COMPACTION_TRIGGER_REJECTION));
+        assert!(!compaction_input_rejected(401, KIMI_COMPACTION_TRIGGER_REJECTION));
+    }
+}
+
 fn sse_block_type(block: &str) -> Option<String> {
     let mut event_name = None;
     let mut data_parts = Vec::new();
@@ -4499,9 +4514,11 @@ async fn open_responses_proxy_request_once(
         let preserve_native_request = relay.protocol == RelayProtocol::Responses
             && (request_has_compaction_trigger(&request_json)
                 || is_responses_compact_proxy_path(request_path));
+        // v2 压缩把 compaction_trigger 放在 input 里。即使客户端打到旧的
+        // /responses/compact 端点，也要先带 trigger 探测，被明确拒收后再走摘要降级。
+        // 不能因为路径是 compact 就当成旧版原生压缩直接透传 400。
         let probe_native_compaction = request_has_compaction_trigger(&request_json)
-            && relay.protocol == RelayProtocol::Responses
-            && !is_responses_compact_proxy_path(request_path);
+            && relay.protocol == RelayProtocol::Responses;
         let mut logical_body = request_json.clone();
         if relay.local_compaction_prompt_at_end_enabled()
             && let Some(model) = model_override.as_deref().map(str::trim).filter(|model| !model.is_empty())
@@ -4594,7 +4611,8 @@ async fn open_responses_proxy_request_once(
                 }
             };
         let legacy_native_compaction = relay.protocol == RelayProtocol::Responses
-            && is_responses_compact_proxy_path(request_path);
+            && is_responses_compact_proxy_path(request_path)
+            && !request_has_compaction_trigger(&request_json);
         let is_compaction_request = compaction || probe_native_compaction || legacy_native_compaction;
         // xAI 的 Responses 接口不认 Codex 的 custom / namespace / 客户端 tool_search 等，
         // 带上就整包拒绝：发出前整理请求，响应再按记录还原（见 xai_responses）。
