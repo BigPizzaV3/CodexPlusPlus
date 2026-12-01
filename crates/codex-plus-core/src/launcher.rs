@@ -10772,7 +10772,8 @@ mod proxy_stream_tests {
         .await;
         assert_eq!(failure, None);
         let usage = usage.expect("流式 Anthropic 上游应返回用量");
-        assert_eq!(usage.input_tokens, 7);
+        // #3380：Anthropic 形状的总输入含缓存读取（7 + 50）。
+        assert_eq!(usage.input_tokens, 57);
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 50);
         assert!(usage.cached_tokens_known);
