@@ -322,18 +322,33 @@ pub struct UpstreamMetaRecord {
     pub windows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reasoning: BTreeMap<String, SyncedReasoning>,
+    /// 上游 `/models` 里声明的输入 / 输出模态，供网关模型列表原样转给客户端（DSH 拉模型时读）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modalities: BTreeMap<String, SyncedModalities>,
 }
 
 impl UpstreamMetaRecord {
     pub fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.reasoning.is_empty()
+        self.windows.is_empty() && self.reasoning.is_empty() && self.modalities.is_empty()
     }
 
     /// 去掉 `gone` 判定为已删除的模型的记录。
     pub fn retain_models(&mut self, keep: impl Fn(&str) -> bool) {
         self.windows.retain(|model, _| keep(model));
         self.reasoning.retain(|model, _| keep(model));
+        self.modalities.retain(|model, _| keep(model));
     }
+}
+
+/// 上游给一个模型声明的输入 / 输出模态（`architecture.input_modalities` 等）。
+/// 只保留网关用得上的那几种，其余（`file`、`video` 之类）原样留着由客户端自己判断。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedModalities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
 }
 
 /// 同步写入的一组思考等级。
