@@ -2,6 +2,8 @@
 // 识别本身在后端 `probe_relay_billing`：先试 sub2api（/v1/sub2api/billing、/v1/usage），
 // 不是再试 new-api（/api/usage/token/、/api/log/token、/api/status）。
 
+import { t, tf } from "./i18n.ts";
+
 export type RelayBillingPlatform = "sub2api" | "newapi";
 
 export type RelayRateInfo = {
@@ -49,6 +51,45 @@ export type RelayBillingProbe = {
   /** new-api 才有；旧后端没有这个字段。 */
   newapiAccess?: NewApiAccessStatus | null;
 };
+
+export function relayBillingParts(probe: RelayBillingProbe): { text: string; tone?: "warning" | "danger" }[] {
+  const { rate, usage } = probe;
+  const parts: ReturnType<typeof relayBillingParts> = [];
+  if (rate) {
+    parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
+    const peak = relayAppliedPeak(rate);
+    if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
+  }
+  if (!usage) return parts;
+  if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
+  if (usage.remaining !== null) {
+    const amount = formatRelayAmount(usage.remaining, usage.unit);
+    const tone = usage.remaining <= 0 ? "danger" : undefined;
+    if (usage.kind === "keyQuota") {
+      parts.push({
+        text: usage.quotaLimit !== null
+          ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)])
+          : tf("Key 额度剩余 {0}", [amount]),
+        tone,
+      });
+    } else if (usage.kind === "subscription") {
+      parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
+    } else {
+      parts.push({ text: tf("余额 {0}", [amount]), tone });
+    }
+  } else if (usage.kind === "unlimited") {
+    parts.push({ text: t("Key 不限额度") });
+  } else if (usage.kind === "subscription" && usage.planName) {
+    parts.push({ text: usage.planName });
+  }
+  for (const window of usage.rateLimits) {
+    parts.push({
+      text: tf("{0} 剩 {1}", [window.window, formatRelayAmount(window.remaining, usage.unit)]),
+      tone: window.remaining <= 0 ? "danger" : undefined,
+    });
+  }
+  return parts;
+}
 
 export function relayPlatformLabel(platform: RelayBillingPlatform): string {
   return platform === "newapi" ? "new-api" : "sub2api";
@@ -103,6 +144,31 @@ export function newApiAccessHint(probe: RelayBillingProbe): { text: string; fail
   if (access?.configured && access.error) return { text: access.error, failed: true };
   if (access?.configured) return null;
   return { text: "", failed: false };
+}
+
+/**
+ * 共享供应商编辑弹窗里「访问令牌」一行显不显示（#2793 / #3330）：
+ * - newapi：识别成 new-api，或之前配过令牌，照常显示；
+ * - unknown：还没识别出类型（识别中、请求失败、站点没开放识别接口），也给一个可选的入口手动填写；
+ * - hidden：订阅账号、官方登录、有余额接口的厂商、没有 Key 的，或已识别成 sub2api，用不上访问令牌。
+ */
+export type NewApiAccessVisibility = "newapi" | "unknown" | "hidden";
+
+export function newApiAccessVisibility(
+  entry: {
+    account?: string | null;
+    official?: boolean;
+    balanceApi?: boolean;
+    keyCount: number;
+    baseUrl: string;
+    newapiAccess?: { masked: string; userId: string } | null;
+  },
+  platform: RelayBillingPlatform | null | undefined,
+): NewApiAccessVisibility {
+  if (entry.account || entry.official) return "hidden";
+  if (entry.newapiAccess || platform === "newapi") return "newapi";
+  if (platform === "sub2api" || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "hidden";
+  return "unknown";
 }
 
 /** 内存里的识别缓存。 */
@@ -172,8 +238,9 @@ export function relayBillingCacheKey(profile: RelayBillingProfile): string {
   return `${profile.id}|${fingerprint(`${upstreamUrl(profile)}\n${activeApiKey(profile)}`)}`;
 }
 
-/** 网关共享供应商：前端看不到 Key，按地址、Key 数、代理和 new-api 访问令牌变化重新识别。
- *  订阅登录账号、官方登录，以及有余额接口的厂商（DeepSeek、Kimi 等，余额另走「用量」页那份）不识别。 */
+/** 网关共享供应商：前端看不到 Key，按地址、Key 数、当前 Key、代理和 new-api 访问令牌变化重新识别。
+ *  订阅登录账号、官方登录，以及有余额接口的厂商（DeepSeek、Kimi 等，余额另走「用量」页那份）不识别。
+ *  同一家在各个列表里都用这一个键，共用一次识别结果。 */
 export function relayBillingGatewayCacheKey(entry: {
   id: string;
   baseUrl: string;
@@ -183,11 +250,14 @@ export function relayBillingGatewayCacheKey(entry: {
   account?: string | null;
   balanceApi?: boolean;
   newapiAccess?: { masked: string; userId: string } | null;
+  activeKeyId?: string;
 }): string {
   if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
   const url = entry.baseUrl.trim().replace(/\/+$/, "");
   const access = entry.newapiAccess ? `\n${entry.newapiAccess.masked}\n${entry.newapiAccess.userId}` : "";
-  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}`)}`;
+  // 没选过当前 Key（旧数据 / 单 Key）时不进指纹，键和以前一样。
+  const active = entry.activeKeyId ? `\n#${entry.activeKeyId}` : "";
+  return `gateway:${entry.id}|${fingerprint(`${url}\n${entry.keyCount}\n${entry.proxy ?? ""}${access}${active}`)}`;
 }
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;

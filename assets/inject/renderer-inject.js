@@ -443,7 +443,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "49";
+  const codexAppServerModelRequestPatchVersion = "50";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -1251,6 +1251,19 @@
       .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="off"] { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="active"] { color: var(--codex-plus-success, #10a37f); }
       .codex-plus-provider-item-meta > .codex-plus-provider-badge[data-tone="new"] { color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-provider-readings { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; color: var(--codex-plus-text-secondary); font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+      .codex-plus-provider-quota { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; --quota-color: currentColor; }
+      .codex-plus-provider-quota[data-tone="ok"] { --quota-color: var(--codex-plus-success, #10a37f); }
+      .codex-plus-provider-quota[data-tone="mid"] { --quota-color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-provider-quota[data-tone="low"] { --quota-color: var(--codex-plus-danger, #dc2626); color: var(--quota-color); }
+      .codex-plus-provider-quota progress { appearance: none; width: 30px; height: 4px; border: 0; border-radius: 2px; background: transparent; }
+      .codex-plus-provider-quota progress::-webkit-progress-bar { border-radius: inherit; background: var(--codex-plus-bg-hover); }
+      .codex-plus-provider-quota:not([data-tone="unknown"]) progress::-webkit-progress-bar { background: color-mix(in srgb, var(--quota-color) 24%, transparent); }
+      .codex-plus-provider-quota progress::-webkit-progress-value { border-radius: inherit; background: var(--quota-color); }
+      .codex-plus-provider-reset-chip { padding: 0 6px; border-radius: 8px; background: var(--codex-plus-bg-hover); white-space: nowrap; }
+      .codex-plus-provider-quota-tail { display: inline-flex; align-items: center; gap: 8px; }
+      .codex-plus-provider-readings [data-tone="warning"] { color: var(--codex-plus-warning, #d97706); }
+      .codex-plus-provider-readings [data-tone="danger"] { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-provider-item-actions { display: none; gap: 2px; }
       .codex-plus-provider-item:hover .codex-plus-provider-item-actions { display: flex; }
       .codex-plus-provider-item-actions button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--codex-plus-text-secondary); cursor: pointer; }
@@ -12801,9 +12814,11 @@ var codexPlusProviderEditing = (() => {
     aggregateStrategyOptions: () => aggregateStrategyOptions,
     applyRelayProfilePatchToFiles: () => applyRelayProfilePatchToFiles,
     authJsonHasOpenAiApiKey: () => authJsonHasOpenAiApiKey,
+    billing: () => relay_billing_exports,
     buildOfficialRelayAuthJson: () => buildOfficialRelayAuthJson,
     buildRelayAuthJson: () => buildRelayAuthJson,
     buildRelayConfigToml: () => buildRelayConfigToml,
+    cachedProviderBalances: () => cachedProviderBalances,
     clampAggregateRoutePriority: () => clampAggregateRoutePriority,
     clampAggregateWeight: () => clampAggregateWeight,
     codexApiKeyFromAuth: () => codexApiKeyFromAuth,
@@ -12828,6 +12843,7 @@ var codexPlusProviderEditing = (() => {
     isAggregateRelayProfile: () => isAggregateRelayProfile,
     isOfficialLoginMemberProfile: () => isOfficialLoginMemberProfile,
     joinTomlSections: () => joinTomlSections,
+    loadProviderBalances: () => loadProviderBalances,
     normalizeAggregateConfig: () => normalizeAggregateConfig,
     normalizeAggregateProfilesFromRelayProfiles: () => normalizeAggregateProfilesFromRelayProfiles,
     normalizeAggregateRelayProfile: () => normalizeAggregateRelayProfile,
@@ -12840,7 +12856,9 @@ var codexPlusProviderEditing = (() => {
     normalizeRelayProtocol: () => normalizeRelayProtocol,
     normalizeRelaySessionProvider: () => normalizeRelaySessionProvider,
     parseModelSuffix: () => parseModelSuffix,
+    profileRequiresLocalProxy: () => profileRequiresLocalProxy,
     providerAvatarText: () => providerAvatarText,
+    providerBalanceFor: () => providerBalanceFor,
     relayModelRouteIssueMessage: () => relayModelRouteIssueMessage,
     relayModelRoutesSettingsValidation: () => relayModelRoutesSettingsValidation,
     relayModelRoutesValidation: () => relayModelRoutesValidation,
@@ -12871,6 +12889,7 @@ var codexPlusProviderEditing = (() => {
     setTomlSectionBoolKey: () => setTomlSectionBoolKey,
     setTomlSectionRawKey: () => setTomlSectionRawKey,
     setTomlSectionStringKey: () => setTomlSectionStringKey,
+    soonestResetCardExpiry: () => soonestResetCardExpiry,
     splitTomlRootAndTables: () => splitTomlRootAndTables,
     syncLegacyRelayFields: () => syncLegacyRelayFields,
     tomlDottedKeyPath: () => tomlDottedKeyPath,
@@ -12884,6 +12903,7 @@ var codexPlusProviderEditing = (() => {
     tomlStructureMask: () => tomlStructureMask,
     unified: () => codex_unified_providers_exports,
     updateRelayProfile: () => updateRelayProfile,
+    usableResetCardCount: () => usableResetCardCount,
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
@@ -12942,6 +12962,41 @@ var codexPlusProviderEditing = (() => {
       normalized.push({ ...member, profileId });
     }
     return normalized;
+  }
+
+  // apps/codex-plus-manager/src/relay-local-proxy.ts
+  function profileHasModelRoutes(routes) {
+    return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
+  }
+  function profileRequiresLocalProxy(profile) {
+    if (profile.relayMode === "aggregate" || profile.aggregate) return true;
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    if (profile.protocol !== "responses") return true;
+    if (profileHasModelRoutes(profile.modelRoutes)) return true;
+    if (profile.relayMode === "pureApi" && profile.noAuth) return true;
+    if (profile.webSearchHistoryCompat) return true;
+    if (profile.localCompactionPromptAtEnd === true) return true;
+    if (profile.stripImageGenerationTool === true) return true;
+    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
+    if (profile.stripResponsesImageDetail === true) return true;
+    if (profile.stripResponsesOutputEncryptedContent === true) return true;
+    if (profile.autoReviewModel?.trim()) return true;
+    if (profile.strictResponsesReasoning === true) return true;
+    try {
+      const metadata = JSON.parse(profile.modelMetadata || "{}");
+      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) return true;
+    } catch {
+    }
+    return false;
+  }
+  function isAggregateRelayProfile(profile) {
+    return isAggregateProfile(profile);
+  }
+  function relayProviderView(profile) {
+    if (isAggregateRelayProfile(profile)) {
+      return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
+    }
+    return profileRequiresLocalProxy(profile) ? "routing" : "direct";
   }
 
   // apps/codex-plus-manager/src/aggregate-routes.ts
@@ -14130,15 +14185,6 @@ ${key} = ${value}`]);
       }
     }
   ];
-  function isAggregateRelayProfile(profile) {
-    return isAggregateProfile(profile);
-  }
-  function relayProviderView(profile) {
-    if (isAggregateRelayProfile(profile)) {
-      return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
-    }
-    return profile.protocol !== "responses" || normalizeRelayModelRoutes(profile.modelRoutes).length ? "routing" : "direct";
-  }
   function normalizeAggregateRelayProfile(profile, settings) {
     const candidates = settings ? aggregateMemberCandidates(settings.relayProfiles, profile.id) : [];
     const existingProfileIds = settings ? new Set(settings.relayProfiles.map((item) => item.id)) : null;
@@ -14481,6 +14527,7 @@ ${key} = ${value}`]);
     bindingFromDraft: () => bindingFromDraft,
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
+    canReorderGroupMembers: () => canReorderGroupMembers,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -14504,6 +14551,8 @@ ${key} = ${value}`]);
     glanceAgents: () => glanceAgents,
     globMatches: () => globMatches,
     groupDisplayName: () => groupDisplayName,
+    groupMemberDropOrder: () => groupMemberDropOrder,
+    groupMemberKeys: () => groupMemberKeys,
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
@@ -14524,6 +14573,7 @@ ${key} = ${value}`]);
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
     parseContextWindow: () => parseContextWindow,
@@ -14883,6 +14933,39 @@ ${key} = ${value}`]);
     const list = keys ?? [];
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.masked : keyId;
+  }
+  function canReorderGroupMembers({ mode, members }) {
+    return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+  }
+  function groupMemberKeys(members) {
+    const seen = /* @__PURE__ */ new Map();
+    return members.map(({ model }) => {
+      const count = seen.get(model) ?? 0;
+      seen.set(model, count + 1);
+      return count === 0 ? model : `${model}
+${count + 1}`;
+    });
+  }
+  function groupMemberDropOrder(group, active, over) {
+    if (!canReorderGroupMembers(group) || !over || active === over) return null;
+    const keys = groupMemberKeys(group.members);
+    const from = keys.indexOf(active);
+    const to = keys.indexOf(over);
+    if (from < 0 || to < 0) return null;
+    const models = group.members.map((member) => member.model);
+    models.splice(to, 0, ...models.splice(from, 1));
+    return models;
+  }
+  function orderGroupMembers(members, models) {
+    if (members.length !== models.length) return null;
+    const remaining = [...members];
+    const ordered = [];
+    for (const model of models) {
+      const index = remaining.findIndex((member) => member.model === model);
+      if (index < 0) return null;
+      ordered.push(...remaining.splice(index, 1));
+    }
+    return ordered;
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -16071,7 +16154,14 @@ ${key} = ${value}`]);
   __export(codex_unified_providers_exports, {
     buildCodexUnifiedProviders: () => buildCodexUnifiedProviders,
     codexItemSupportsAggregate: () => codexItemSupportsAggregate,
-    codexItemSupportsDirect: () => codexItemSupportsDirect
+    codexItemSupportsDirect: () => codexItemSupportsDirect,
+    codexProviderKeyPreview: () => codexProviderKeyPreview,
+    codexProviderListSections: () => codexProviderListSections,
+    codexProviderPlan: () => codexProviderPlan,
+    codexProviderQuotaRows: () => codexProviderQuotaRows,
+    enabledProvidersFirst: () => enabledProvidersFirst,
+    keepListOrder: () => keepListOrder,
+    poolProviderOn: () => poolProviderOn
   });
   function buildCodexUnifiedProviders(profiles, entries, options) {
     const byRelayId = /* @__PURE__ */ new Map();
@@ -16119,6 +16209,297 @@ ${key} = ${value}`]);
   function codexItemSupportsDirect(item) {
     return item.profile !== null || item.poolEntry?.account === "chatgpt";
   }
+  function poolProviderOn(entry, excludedIds) {
+    return Boolean(entry && providerEnabled(entry) && !excludedIds.includes(entry.id));
+  }
+  function enabledProvidersFirst(items, on) {
+    const active = [];
+    const inactive = [];
+    for (const item of items) (on(item) ? active : inactive).push(item);
+    return [...active, ...inactive];
+  }
+  function keepListOrder(sorted, keyOf, previous) {
+    const keys = sorted.map(keyOf);
+    if (previous && previous.length === keys.length) {
+      const position = new Map(previous.map((key, index) => [key, index]));
+      if (position.size === keys.length && keys.every((key) => position.has(key))) {
+        return { items: [...sorted].sort((a, b) => position.get(keyOf(a)) - position.get(keyOf(b))), order: [...previous] };
+      }
+    }
+    return { items: sorted, order: keys };
+  }
+  function codexProviderListSections(items, mode, { excludedIds = [], activeProfileId, activeAccountRef } = {}) {
+    const supports = mode === "aggregate" ? codexItemSupportsAggregate : codexItemSupportsDirect;
+    const primary = enabledProvidersFirst(items.filter(supports), ({ profile, poolEntry }) => mode === "aggregate" ? poolProviderOn(poolEntry, excludedIds) : profile ? profile.id === activeProfileId : poolEntry?.account === "chatgpt" && poolEntry.id === activeAccountRef);
+    return { primary, folded: items.filter((item) => !supports(item)) };
+  }
+  function codexProviderPlan(entry) {
+    if (!entry.account) return "";
+    const plans = [entry.plan, ...entry.credentials?.filter((item) => item.kind === "account").map((item) => item.plan) ?? []];
+    return [...new Set(plans.map((plan) => plan?.trim()).filter(Boolean))].join(" / ");
+  }
+  function codexProviderQuotaRows(entry) {
+    if (!quotaSupported(entry)) return [];
+    const accounts = entry.credentials?.filter((item) => item.kind === "account") ?? [];
+    if (accounts.length < 2) return [{ id: entry.id, label: "", quota: entry.quota ?? accounts[0]?.quota, primary: true }];
+    const primary = accounts.find((account) => account.id === "official" || account.id === "primary") ?? accounts[0];
+    return accounts.map((account) => ({
+      id: account.id,
+      label: account.label,
+      quota: account.quota ?? (account === primary ? entry.quota : null),
+      primary: account === primary
+    }));
+  }
+  function codexProviderKeyPreview(item) {
+    const { poolEntry, profile } = item;
+    if (poolEntry?.account) return "";
+    const masked = poolEntry?.keys?.find((key) => key.id === poolEntry.activeKeyId)?.masked;
+    if (masked) return masked;
+    const keys = profile?.apiKeys ?? [];
+    const selected = keys.find((key) => key.id === profile?.activeApiKeyId) ?? keys[0];
+    if (selected?.preview) return selected.preview;
+    const raw = (selected?.apiKey || profile?.apiKey || "").trim();
+    if (raw) {
+      const chars = Array.from(raw);
+      return chars.length <= 8 ? "••••" : `${chars.slice(0, 3).join("")}…${chars.slice(-4).join("")}`;
+    }
+    return poolEntry?.keys?.[0]?.masked ?? "";
+  }
+
+  // apps/codex-plus-manager/src/relay-billing.ts
+  var relay_billing_exports = {};
+  __export(relay_billing_exports, {
+    RELAY_BILLING_FAILURE_TTL_MS: () => RELAY_BILLING_FAILURE_TTL_MS,
+    RELAY_BILLING_NEGATIVE_STORAGE_KEY: () => RELAY_BILLING_NEGATIVE_STORAGE_KEY,
+    RELAY_BILLING_NEGATIVE_TTL_MS: () => RELAY_BILLING_NEGATIVE_TTL_MS,
+    RELAY_BILLING_POSITIVE_TTL_MS: () => RELAY_BILLING_POSITIVE_TTL_MS,
+    formatRelayAmount: () => formatRelayAmount,
+    formatRelayMultiplier: () => formatRelayMultiplier,
+    mergeRelayBillingResult: () => mergeRelayBillingResult,
+    newApiAccessHint: () => newApiAccessHint,
+    newApiAccessVisibility: () => newApiAccessVisibility,
+    normalizeRelayBillingProbe: () => normalizeRelayBillingProbe,
+    relayAppliedPeak: () => relayAppliedPeak,
+    relayBalanceBadge: () => relayBalanceBadge,
+    relayBillingCacheKey: () => relayBillingCacheKey,
+    relayBillingCacheUsable: () => relayBillingCacheUsable,
+    relayBillingGatewayCacheKey: () => relayBillingGatewayCacheKey,
+    relayBillingNegativeCached: () => relayBillingNegativeCached,
+    relayBillingParts: () => relayBillingParts,
+    relayBillingProbeEligible: () => relayBillingProbeEligible,
+    relayPlatformLabel: () => relayPlatformLabel,
+    rememberRelayBillingNegative: () => rememberRelayBillingNegative
+  });
+  function relayBillingParts(probe) {
+    const { rate, usage } = probe;
+    const parts = [];
+    if (rate) {
+      parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
+      const peak = relayAppliedPeak(rate);
+      if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
+    }
+    if (!usage) return parts;
+    if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
+    if (usage.remaining !== null) {
+      const amount = formatRelayAmount(usage.remaining, usage.unit);
+      const tone = usage.remaining <= 0 ? "danger" : void 0;
+      if (usage.kind === "keyQuota") {
+        parts.push({
+          text: usage.quotaLimit !== null ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)]) : tf("Key 额度剩余 {0}", [amount]),
+          tone
+        });
+      } else if (usage.kind === "subscription") {
+        parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
+      } else {
+        parts.push({ text: tf("余额 {0}", [amount]), tone });
+      }
+    } else if (usage.kind === "unlimited") {
+      parts.push({ text: t("Key 不限额度") });
+    } else if (usage.kind === "subscription" && usage.planName) {
+      parts.push({ text: usage.planName });
+    }
+    for (const window of usage.rateLimits) {
+      parts.push({
+        text: tf("{0} 剩 {1}", [window.window, formatRelayAmount(window.remaining, usage.unit)]),
+        tone: window.remaining <= 0 ? "danger" : void 0
+      });
+    }
+    return parts;
+  }
+  function relayPlatformLabel(platform) {
+    return platform === "newapi" ? "new-api" : "sub2api";
+  }
+  var RELAY_BILLING_POSITIVE_TTL_MS = 5 * 6e4;
+  var RELAY_BILLING_NEGATIVE_TTL_MS = 24 * 60 * 6e4;
+  var RELAY_BILLING_FAILURE_TTL_MS = 5 * 6e4;
+  var RELAY_BILLING_NEGATIVE_STORAGE_KEY = "codex-plus-relay-billing-negative-probes";
+  function normalizeRelayBillingProbe(result) {
+    const platform = result.platform === "sub2api" || result.platform === "newapi" ? result.platform : null;
+    return {
+      platform,
+      rate: result.rate ?? null,
+      usage: result.usage ?? null,
+      detail: result.detail ?? "",
+      outcome: platform ? "recognized" : result.outcome === "unavailable" ? "unavailable" : "notRelay",
+      newapiAccess: platform === "newapi" ? result.newapiAccess ?? null : null
+    };
+  }
+  function newApiAccessHint(probe) {
+    if (probe.platform !== "newapi" || probe.usage?.kind !== "unlimited") return null;
+    const access = probe.newapiAccess;
+    if (access?.configured && access.error) return { text: access.error, failed: true };
+    if (access?.configured) return null;
+    return { text: "", failed: false };
+  }
+  function newApiAccessVisibility(entry, platform) {
+    if (entry.account || entry.official) return "hidden";
+    if (entry.newapiAccess || platform === "newapi") return "newapi";
+    if (platform === "sub2api" || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "hidden";
+    return "unknown";
+  }
+  function mergeRelayBillingResult(previous, probe, now) {
+    if (probe.outcome === "recognized") return { entry: { probe, at: now, failure: null }, negative: "clear" };
+    if (probe.outcome === "notRelay") return { entry: null, negative: "remember" };
+    return {
+      entry: { probe: previous?.probe ?? null, at: previous?.at ?? 0, failure: { at: now, detail: probe.detail } },
+      negative: "keep"
+    };
+  }
+  function relayBillingCacheUsable(entry, now) {
+    if (!entry) return false;
+    if (entry.failure) return now - entry.failure.at < RELAY_BILLING_FAILURE_TTL_MS;
+    return entry.probe !== null && now - entry.at < RELAY_BILLING_POSITIVE_TTL_MS;
+  }
+  function activeApiKey(profile) {
+    const keys = profile.apiKeys ?? [];
+    const selected = keys.find((entry) => entry.id === profile.activeApiKeyId) ?? keys[0];
+    return (selected?.apiKey ?? profile.apiKey).trim();
+  }
+  function upstreamUrl(profile) {
+    return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
+  }
+  function relayBillingProbeEligible(profile) {
+    if (profile.relayMode === "aggregate" || profile.noAuth) return false;
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    return Boolean(upstreamUrl(profile) && activeApiKey(profile));
+  }
+  function fingerprint(text) {
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+  function relayBillingCacheKey(profile) {
+    return `${profile.id}|${fingerprint(`${upstreamUrl(profile)}
+${activeApiKey(profile)}`)}`;
+  }
+  function relayBillingGatewayCacheKey(entry) {
+    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
+    const url = entry.baseUrl.trim().replace(/\/+$/, "");
+    const access = entry.newapiAccess ? `
+${entry.newapiAccess.masked}
+${entry.newapiAccess.userId}` : "";
+    const active = entry.activeKeyId ? `
+#${entry.activeKeyId}` : "";
+    return `gateway:${entry.id}|${fingerprint(`${url}
+${entry.keyCount}
+${entry.proxy ?? ""}${access}${active}`)}`;
+  }
+  function readNegatives(storage) {
+    try {
+      const parsed = JSON.parse(storage?.getItem(RELAY_BILLING_NEGATIVE_STORAGE_KEY) ?? "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function relayBillingNegativeCached(storage, key, now = Date.now()) {
+    const checkedAt = readNegatives(storage)[key];
+    return typeof checkedAt === "number" && now - checkedAt < RELAY_BILLING_NEGATIVE_TTL_MS;
+  }
+  function rememberRelayBillingNegative(storage, key, negative, now = Date.now()) {
+    const next = {};
+    for (const [entryKey, checkedAt] of Object.entries(readNegatives(storage))) {
+      if (entryKey !== key && typeof checkedAt === "number" && now - checkedAt < RELAY_BILLING_NEGATIVE_TTL_MS) {
+        next[entryKey] = checkedAt;
+      }
+    }
+    if (negative) next[key] = now;
+    try {
+      storage?.setItem(RELAY_BILLING_NEGATIVE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+    }
+  }
+  function formatRelayMultiplier(value) {
+    return `${Number(value.toFixed(4))}x`;
+  }
+  function formatRelayAmount(value, unit) {
+    const amount = value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const normalized = unit.trim().toUpperCase();
+    if (!normalized || normalized === "USD") return `$${amount}`;
+    if (normalized === "CNY" || normalized === "RMB") return `¥${amount}`;
+    return `${amount} ${unit.trim()}`;
+  }
+  function relayAppliedPeak(rate) {
+    const peak = rate?.appliedPeakMultiplier;
+    return typeof peak === "number" && Number.isFinite(peak) && peak !== 1 ? peak : null;
+  }
+  function relayBalanceBadge(usage) {
+    if (usage.remaining === null) return null;
+    const ratio = usage.kind === "keyQuota" && usage.quotaLimit && usage.quotaLimit > 0 ? Math.min(1, Math.max(0, usage.remaining / usage.quotaLimit)) : null;
+    const exhausted = usage.remaining <= 0 || !usage.isValid || usage.rateLimits.some((window) => window.remaining <= 0);
+    const tone = exhausted ? "low" : ratio !== null && ratio <= 0.1 ? "low" : ratio !== null && ratio <= 0.3 ? "mid" : "ok";
+    return { amount: formatRelayAmount(usage.remaining, usage.unit), ratio, tone };
+  }
+
+  // apps/codex-plus-manager/src/provider-balances.ts
+  var PROVIDER_BALANCE_TTL_MS = 5 * 6e4;
+  var cache = { balances: null, at: 0 };
+  var inflight = null;
+  var listeners = /* @__PURE__ */ new Set();
+  function cachedProviderBalances() {
+    return cache;
+  }
+  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
+    return entry.balances !== null && now - entry.at < ttl;
+  }
+  function providerBalanceFor(balances, id) {
+    return balances?.find((balance) => balance.providerId === id) ?? null;
+  }
+  function loadProviderBalances(loader, options = {}) {
+    const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
+    if (inflight) return inflight;
+    if (!force && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+      return Promise.resolve(cache.balances);
+    }
+    inflight = loader().then((result) => result.balances ?? []).catch(() => cache.balances ?? []).then((balances) => {
+      cache.balances = balances;
+      cache.at = Date.now();
+      for (const listener of listeners) listener(balances);
+      return balances;
+    }).finally(() => {
+      inflight = null;
+    });
+    return inflight;
+  }
+
+  // apps/codex-plus-manager/src/reset-card-operation.ts
+  function resetCardUsable(card, now = Date.now()) {
+    return card.usable && card.status === "available" && (card.expiresAtMs == null || Number.isFinite(card.expiresAtMs) && card.expiresAtMs > now);
+  }
+  function usableResetCardCount(entry, now = Date.now()) {
+    const cards = entry?.resetCredits;
+    if (!cards) return null;
+    if (!cards.credits?.length) return cards.applicableAvailableCount ?? cards.availableCount ?? null;
+    return cards.credits.filter((card) => resetCardUsable(card, now)).length;
+  }
+  function soonestResetCardExpiry(entry, now = Date.now()) {
+    const cards = entry?.resetCredits?.credits?.filter((card) => resetCardUsable(card, now)) ?? [];
+    const expiries = cards.map((card) => card.expiresAtMs).filter((at) => typeof at === "number" && at > 0);
+    return expiries.length ? Math.min(...expiries) : null;
+  }
   return __toCommonJS(provider_editing_entry_exports);
 })(); // 结束 codexPlusProviderEditing
   /**
@@ -16164,6 +16545,8 @@ ${key} = ${value}`]);
     detailKind: "",
     // 列表底下「N 家仅支持另一种模式」展开没有。
     foldedOpen: false,
+    // 列表「启用优先」排好的顺序 { mode, keys }：打开页面、换模式、增删供应商时才重排，开关 / 「使用」不让行跳走。
+    listOrder: null,
   };
 
   codexPlusProviderEditingApi.configureRelayProfileEditing({
@@ -17124,6 +17507,7 @@ ${key} = ${value}`]);
     panel.innerHTML = `<div class="codex-plus-provider-shell"><section class="codex-plus-provider-detail" data-view="${view}">${body}</section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
     const detail = panel.querySelector(".codex-plus-provider-detail");
     if (detail) detail.scrollTop = scroll;
+    if (view === "list" && !document.hidden) void codexPlusProviderLoadRowReadings();
   }
 
   /** 列表看的模式：没点过顶上的切换就跟着 Codex 实际的连接方式。 */
@@ -17160,7 +17544,7 @@ ${key} = ${value}`]);
   /** 行上那句「2 个账号 · 额度优先」：一家只有一个账号 / Key 时为空（同管理器 credentialSummary）。 */
   function codexPlusProviderCredentialSummary(entry) {
     const count = entry.credentials?.length || 0;
-    if (count < 2) return "";
+    if (count < 2) return !entry.account && entry.keyCount > 1 ? `${entry.keyCount} 个 Key` : "";
     const rotation = entry.rotation || (codexPlusGatewayPageState.payload?.gateway?.keyPolicy?.mode === "roundRobin" ? "rotate" : "inOrder");
     return [entry.account ? `${count} 个账号` : `${count} 个 Key`, codexPlusGatewayModel.credentialRotationLabel(rotation)].join(" · ");
   }
@@ -17173,6 +17557,116 @@ ${key} = ${value}`]);
     }
     if (profile.relayMode === "official") return profile.officialMixApiKey ? "混入 API Key" : "不写 API 文件";
     return profile.baseUrl || "未填写 URL";
+  }
+
+  const codexPlusProviderRowBilling = new Map();
+  const codexPlusProviderResetChecked = new Set();
+  let codexPlusProviderRowReading = false;
+  let codexPlusProviderReadingsChanged = false;
+
+  function codexPlusProviderRowProbe(item) {
+    const api = codexPlusProviderEditingApi;
+    const { poolEntry: entry, profile } = item;
+    const preview = api.unified.codexProviderKeyPreview(item);
+    if (!preview || entry?.enabled === false) return null;
+    if (entry?.baseUrl) {
+      const key = api.billing.relayBillingGatewayCacheKey(entry);
+      return key ? { key, id: entry.id, direct: false } : null;
+    }
+    if (!profile) return null;
+    const masked = { ...profile, apiKeys: [], apiKey: preview };
+    return api.billing.relayBillingProbeEligible(masked)
+      ? { key: api.billing.relayBillingCacheKey(masked), id: profile.id, direct: true }
+      : null;
+  }
+
+  async function codexPlusProviderLoadRowReadings() {
+    const state = codexPlusProviderPageState;
+    if (codexPlusProviderRowReading || state.busy || codexPlusGatewayPageState.busy) return;
+    const api = codexPlusProviderEditingApi;
+    const mode = codexPlusProviderViewMode();
+    const supports = mode === "aggregate" ? api.unified.codexItemSupportsAggregate : api.unified.codexItemSupportsDirect;
+    const items = codexPlusProviderUnifiedItems().items.filter((item) => state.foldedOpen || supports(item));
+    codexPlusProviderRowReading = true;
+    try {
+      if (items.some(({ poolEntry }) => poolEntry?.balanceApi && poolEntry.enabled !== false)) {
+        const previous = api.cachedProviderBalances().balances;
+        const balances = await api.loadProviderBalances(() => codexPlusGatewayCall("load_gateway_balances"));
+        if (balances !== previous) codexPlusProviderReadingsChanged = true;
+      }
+      let storage = null;
+      try { storage = window.localStorage; } catch { /* Optional negative cache. */ }
+      for (const item of items) {
+        if (state.view === "detail" || document.hidden || !document.querySelector("[data-codex-provider-panel]")) break;
+        const entry = item.poolEntry;
+        const args = codexPlusProviderRowProbe(item);
+        if (args && !api.billing.relayBillingCacheUsable(codexPlusProviderRowBilling.get(args.key), Date.now())
+            && !api.billing.relayBillingNegativeCached(storage, args.key)) {
+          const result = await codexPlusGatewayCall("probe_provider_row_billing", { id: args.id, direct: args.direct });
+          const probe = api.billing.normalizeRelayBillingProbe(result?.status === "ok" ? result : { outcome: "unavailable" });
+          const merged = api.billing.mergeRelayBillingResult(codexPlusProviderRowBilling.get(args.key), probe, Date.now());
+          if (merged.entry) codexPlusProviderRowBilling.set(args.key, merged.entry);
+          else codexPlusProviderRowBilling.delete(args.key);
+          if (merged.negative !== "keep") api.billing.rememberRelayBillingNegative(storage, args.key, merged.negative === "remember");
+          codexPlusProviderReadingsChanged = true;
+        }
+        if (entry?.account === "chatgpt" && entry.enabled !== false && !entry.resetCredits && !codexPlusProviderResetChecked.has(entry.id)) {
+          codexPlusProviderResetChecked.add(entry.id);
+          await codexPlusGatewayCall("refresh_gateway_reset_credits", { id: entry.id });
+        }
+      }
+      if (codexPlusProviderReadingsChanged && state.view !== "detail" && !state.busy && !codexPlusGatewayPageState.busy
+          && !document.querySelector(".codex-plus-provider-menu-popover")) {
+        codexPlusProviderReadingsChanged = false;
+        renderCodexPlusProviderPage();
+      }
+    } finally {
+      codexPlusProviderRowReading = false;
+    }
+  }
+
+  function codexPlusProviderQuotaSummary(entry) {
+    if (!entry) return "";
+    const api = codexPlusProviderEditingApi;
+    const now = Date.now();
+    return api.unified.codexProviderQuotaRows(entry).map(({ label, quota, primary }) => {
+      const maxAge = entry.subscriptionPolicy?.maxAgeSeconds ?? 600;
+      const fresh = quota && quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAge * 1000;
+      const count = primary && entry.account === "chatgpt" ? api.usableResetCardCount(entry, now) : null;
+      const expiry = count ? api.soonestResetCardExpiry(entry, now) : null;
+      const voucher = count === null ? "" : `<span class="codex-plus-provider-reset-chip" title="${expiry ? escapeHtml(`最近到期 ${new Date(expiry).toLocaleString()}`) : ""}">重置券 ${count}</span>`;
+      const withVoucher = (text) => voucher ? `<span class="codex-plus-provider-quota-tail">${text}${voucher}</span>` : text;
+      const windows = (quota?.windows ?? []).map((window, index, source) => {
+        const named = codexPlusGatewayModel.quotaWindowLabel(window);
+        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d"
+          : named.text.replace("{0}", String(named.args[0] ?? ""));
+        const known = codexPlusGatewayModel.quotaWindowFresh(quota, window, now, maxAge);
+        const used = known ? Math.round(window.usedPercent) : 0;
+        const reset = window.resetsAtMs > now ? `${new Date(window.resetsAtMs).toLocaleString()} 重置` : "";
+        const tone = !known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok";
+        const reading = `<span class="codex-plus-provider-quota" data-tone="${tone}" title="${escapeHtml(reset)}">${label}<progress aria-hidden="true" max="100" value="${used}"></progress>${known ? `已用 ${used}%` : "待刷新"}</span>`;
+        return index === source.length - 1 ? withVoucher(reading) : reading;
+      }).join("");
+      const empty = fresh && quota.officialAllowed === false ? "订阅额度受限"
+        : fresh && quota.windowsComplete && quota.officialAllowed === true ? "官方未返回时间窗口" : "额度待刷新";
+      return `<div class="codex-plus-provider-readings">${label ? `<span>${escapeHtml(codexPlusGatewayModel.maskAccountName(label))}</span>` : ""}${windows || withVoucher(`<span>${empty}</span>`)}</div>`;
+    }).join("");
+  }
+
+  function codexPlusProviderApiSummary(item) {
+    const api = codexPlusProviderEditingApi;
+    const key = api.unified.codexProviderKeyPreview(item);
+    if (!key && !item.poolEntry?.balanceApi) return "";
+    const args = codexPlusProviderRowProbe(item);
+    const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
+    const probe = reading?.probe;
+    const balance = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false
+      ? api.providerBalanceFor(api.cachedProviderBalances().balances, item.poolEntry.id) : null;
+    const fields = probe ? api.billing.relayBillingParts(probe) : [];
+    if (Number.isFinite(balance?.amount)) fields.push({ text: `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}`, tone: balance.amount <= 0 ? "danger" : "" });
+    else if (balance) fields.push({ text: "余额查询失败", tone: "warning" });
+    if (reading?.failure) fields.push({ text: "暂时获取失败", tone: "warning" });
+    return `<div class="codex-plus-provider-readings"${probe?.platform ? ` title="${api.billing.relayPlatformLabel(probe.platform)}"` : ""}>${key ? `<code>${escapeHtml(key)}</code>` : ""}${fields.map(({ text, tone }) => `<span data-tone="${tone || ""}">${escapeHtml(text)}</span>`).join("")}</div>`;
   }
 
   /**
@@ -17188,16 +17682,22 @@ ${key} = ${value}`]);
     const isChatgpt = entry?.account === "chatgpt";
     const enabled = entry ? entry.enabled !== false : true;
     const exclude = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.poolExclude || [];
-    const aggOn = Boolean(entry) && enabled && !exclude.includes(entry.id);
+    const aggOn = codexPlusProviderEditingApi.unified.poolProviderOn(entry, exclude);
     const directActive = profile
       ? !gatewayMode && state.settings?.activeRelayId === profile.id
       : isChatgpt && active.officialDirect && active.accountRef === entry.id;
     const name = gw.maskAccountName(item.name);
-    const detail = entry && (!entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
-      ? [isChatgpt ? "官方订阅" : gw.protocolLabel(entry.protocol), gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
+    const detail = entry && (entry.account || !entry.linkedCodexRelay || String(entry.baseUrl || "").trim())
+      ? [entry.account ? "官方订阅" : gw.protocolLabel(entry.protocol), codexPlusProviderEditingApi.unified.codexProviderPlan(entry),
+        gw.presetHost(entry.baseUrl || ""), `${entry.models?.length || 0} 个模型`, codexPlusProviderCredentialSummary(entry)].filter(Boolean).join(" · ")
       : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
+    const payload = codexPlusGatewayPageState.payload;
+    const status = entry && enabled && payload?.health ? gw.memberStatus(payload, entry.id) : null;
+    const statusText = status && (status.state !== "idle" || status.text.includes("冷却中"))
+      ? status.text.replace(/\{(\d+)\}/g, (_, i) => String(status.args[i] ?? "")) : "";
     const badges = [
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
+      statusText ? `<span class="codex-plus-provider-badge" data-tone="${status.state === "busy" ? "active" : "warn"}">${escapeHtml(statusText)}</span>` : "",
       !enabled && (mode === "aggregate" || !isChatgpt) ? '<span class="codex-plus-provider-badge" data-tone="off">已停用</span>' : "",
       folded ? `<span class="codex-plus-provider-badge">${mode === "direct" ? "仅聚合" : "仅直连"}</span>` : "",
       !folded && mode === "direct" && profile && codexPlusProviderEditingApi.relayProviderView(profile) !== "direct"
@@ -17226,6 +17726,7 @@ ${key} = ${value}`]);
         <div class="codex-plus-provider-item-main">
           <div class="codex-plus-provider-item-name">${escapeHtml(name)}</div>
           <div class="codex-plus-provider-item-meta">${badges}</div>
+          ${codexPlusProviderQuotaSummary(entry)}${codexPlusProviderApiSummary(item)}
         </div>${control}${menu.length ? codexPlusProviderRowMenu(item.key, menu, busy) : ""}
       </div>`;
   }
@@ -17280,9 +17781,16 @@ ${key} = ${value}`]);
         ? "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。"
         : "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。"}</div></div>`;
     }
-    const supports = mode === "aggregate" ? codexPlusProviderEditingApi.unified.codexItemSupportsAggregate : codexPlusProviderEditingApi.unified.codexItemSupportsDirect;
-    const primary = items.filter((item) => supports(item));
-    const folded = items.filter((item) => !supports(item));
+    const sections = codexPlusProviderEditingApi.unified.codexProviderListSections(items, mode, {
+      excludedIds: gateway.payload?.gateway?.bindings?.codex?.poolExclude,
+      activeProfileId: state.data?.gatewayMode === true ? null : state.settings?.activeRelayId,
+      activeAccountRef: active.officialDirect ? active.accountRef : null,
+    });
+    const kept = codexPlusProviderEditingApi.unified.keepListOrder(sections.primary, (item) => item.key,
+      state.listOrder?.mode === mode ? state.listOrder.keys : null);
+    state.listOrder = { mode, keys: kept.order };
+    const primary = kept.items;
+    const { folded } = sections;
     const primaryHtml = primary.length
       ? `<div class="codex-plus-provider-list" role="list" aria-label="供应商">${primary.map((item) => renderCodexPlusProviderUnifiedRow(item, mode, false, active)).join("")}</div>`
       : `<div class="codex-plus-provider-help">${mode === "direct"
@@ -17734,6 +18242,7 @@ ${key} = ${value}`]);
     if (!document.querySelector("[data-codex-provider-panel]")) return;
     codexPlusGatewayPoll();
     codexPlusLoginIdentityPoll();
+    if (state.view !== "detail" && !document.hidden) void codexPlusProviderLoadRowReadings();
     if (state.dirty || state.busy || document.hidden) return;
     void postJson("/providers/list", {}).then((result) => {
       if (result?.status !== "ok" || result.revision === state.data?.revision) return;
@@ -17789,6 +18298,7 @@ ${key} = ${value}`]);
     state.viewMode = "";
     state.detailKind = "";
     state.foldedOpen = false;
+    state.listOrder = null;
     Object.assign(codexPlusGatewayPageState, { payload: null, isNew: false, dirty: false, busy: "", status: "", disconnect: null, fetchedModels: [] });
     codexPlusProviderSetStatus("");
     renderCodexPlusProviderPage();
@@ -17877,10 +18387,23 @@ ${key} = ${value}`]);
     }
   }
 
+  /**
+   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus（行上那个标签的 state / 文案），
+   * 不放原始 health / activity：冷却剩余毫秒、请求计数每轮都在变，放进来会每 5 秒整页重绘。
+   */
   function codexPlusGatewaySignature(payload) {
+    const now = Date.now();
+    const api = codexPlusProviderEditingApi;
     return JSON.stringify([
-      (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
-        entry.models, entry.keys, entry.modelWindows, entry.contextWindow]),
+      (payload?.pool || []).map((entry) => {
+        const status = payload?.health ? codexPlusGatewayModel.memberStatus(payload, entry.id, now) : null;
+        return [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
+          entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
+          entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
+          api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
+            quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
+          status ? [status.state, status.text, status.args] : null];
+      }),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -18532,10 +19055,10 @@ ${key} = ${value}`]);
   /** 别处改了池子：没有未保存修改、也没有弹窗时静默刷新。 */
   function codexPlusGatewayPoll() {
     const state = codexPlusGatewayPageState;
-    if (state.dirty || state.busy || state.disconnect || document.hidden) return;
+    if (state.dirty || state.busy || state.disconnect || document.hidden || document.querySelector(".codex-plus-provider-menu-popover")) return;
     void codexPlusGatewayCall("load_gateway").then((result) => {
       if (result?.status !== "ok" || !result.gateway) return;
-      if (state.dirty || state.busy || state.disconnect) return;
+      if (state.dirty || state.busy || state.disconnect || document.querySelector(".codex-plus-provider-menu-popover")) return;
       if (codexPlusGatewaySignature(result) === state.signature) return;
       codexPlusGatewayApplyResult(result);
       renderCodexPlusProviderPage();
@@ -24749,7 +25272,10 @@ ${key} = ${value}`]);
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
         codexModelCatalogRuntime.retryAt = 0;
         codexModelCatalogRuntime.failure = null;
-        if (changed) refreshCodexNativeModelQueries();
+        if (changed) {
+          refreshCodexNativeModelQueries();
+          codexPlusEmitExtensionEvent("sessionContext/changed");
+        }
         renderCodexPlusMenu();
         syncCodexPlusGroupModelQueries();
         scheduleCodexModelWhitelistRefresh();
@@ -24817,7 +25343,20 @@ ${key} = ${value}`]);
       // 请求包装没装上时（新版 Codex 的 model/list 可能不经 sendRequest），原生查询
       // 拿到的是 app-server 启动时的旧目录（#3038）：在副本上按当前目录补齐 / 剔除，
       // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
-      if (!patchModelArray(models, true, "local")) continue;
+      let changed = patchModelArray(models, true, "local");
+      models.forEach((model, index) => {
+        if (!model.model.startsWith("group/")) return;
+        const metadata = codexPlusModelMetadata(model.model);
+        if (!metadata) return;
+        const next = { ...model };
+        for (const key of ["displayName", "description"]) {
+          if (typeof metadata[key] === "string" && metadata[key]) next[key] = metadata[key];
+        }
+        if (next.displayName === model.displayName && next.description === model.description) return;
+        models[index] = next;
+        changed = true;
+      });
+      if (!changed) continue;
       // 原生悬停和输入框都订阅此缓存；发布新对象，并保留网络请求的更新时间。
       const published = client.setQueryData(query.queryKey, { ...response, data: models }, { updatedAt: query.state.dataUpdatedAt });
       const snapshot = codexPlusModelCollectionSnapshots.get(models);
@@ -25031,17 +25570,18 @@ ${key} = ${value}`]);
       const listing = memo?.find((entry) => entry?.additionalAvailableModels instanceof Set && entry.enabledReasoningEfforts);
       if (conversation?.executionHostId !== "local" || listing?.hostId !== "local" || picker.isTeamCatalog) return;
 
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      if (picker.daybreak?.isSaving || picker.modelOptionsDisabled) return;
       const slug = gatewayAgentDefaultSlug();
       const row = slug && picker.models.find((model) => model.model === slug && !model.hidden);
       const effort = row?.defaultReasoningEffort;
-      if (!row || !row.supportedReasoningEfforts.some((item) => item.reasoningEffort === effort)
+      if (!effort || !row.supportedReasoningEfforts.some((item) => item.reasoningEffort === effort)
           || !picker.modelOptions?.some((option) => option.model.model === slug && option.disabledReason == null)) {
         sendCodexPlusDiagnostic("gateway_agent_default_reset_unavailable", {});
         return;
       }
-      if (!picker.daybreak?.isSaving && !picker.modelOptionsDisabled && picker.onBeforeSelectModel?.(slug) !== false) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (picker.onBeforeSelectModel?.(slug) !== false) {
         picker.onSelectModel(slug, effort);
       }
       return;
@@ -25590,6 +26130,142 @@ ${key} = ${value}`]);
       && (!!codexModelCatalog.runtimeContext || ["pureApi", "aggregate"].includes(profile?.relayMode));
   }
 
+  const codexThreadContextOverridePrefix = "codex-plus:thread-context:";
+  const codexThreadContextOverrideLifetime = 90 * 24 * 60 * 60 * 1000;
+  const codexThreadContextOverrideLimit = 256;
+  // 固定上限目录已由 runtimeContext 拒绝；无固定上限也不接受任意大小的会话覆盖。
+  const codexThreadContextMin = 8_000;
+  const codexThreadContextMax = 2_000_000;
+
+  function codexThreadContextOverrideKey(threadId, model) {
+    return codexThreadContextOverridePrefix + JSON.stringify([threadId, model]);
+  }
+
+  function codexThreadContextOverrideInRange(tokens) {
+    return Number.isInteger(tokens) && tokens >= codexThreadContextMin && tokens <= codexThreadContextMax;
+  }
+
+  function codexThreadContextOverrideRecord(raw, now) {
+    if (raw === null) return null;
+    const parts = raw.split(":");
+    if (parts.length !== 2) return null;
+    const [tokens, time] = parts.map(Number);
+    if (!codexThreadContextOverrideInRange(tokens) || !Number.isSafeInteger(time) || time < 1
+        || now - time >= codexThreadContextOverrideLifetime) return null;
+    return { tokens, time };
+  }
+
+  function pruneCodexThreadContextOverrides(storage, keep, now) {
+    const records = [];
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    for (const key of keys) {
+      if (!key.startsWith(codexThreadContextOverridePrefix) || key === keep) continue;
+      const record = codexThreadContextOverrideRecord(storage.getItem(key), now);
+      if (!record) storage.removeItem(key);
+      else records.push({ key, time: record.time });
+    }
+    records.sort((a, b) => b.time - a.time);
+    for (const { key } of records.slice(codexThreadContextOverrideLimit - (keep ? 1 : 0))) {
+      storage.removeItem(key);
+    }
+  }
+
+  function codexThreadContextFromCatalog(runtime, threadId, model) {
+    if (runtime?.status !== "ok" || !Object.hasOwn(runtime.models, model)) return null;
+    const defaults = runtime.models[model];
+    const defaultWindow = defaults.model_context_window;
+    const key = threadId && codexThreadContextOverrideKey(threadId, model);
+    const override = key ? codexThreadContextOverrideRecord(window.localStorage.getItem(key), Date.now())?.tokens ?? null : null;
+    const config = override === null ? { ...defaults } : {
+      model_context_window: override,
+      model_auto_compact_token_limit: Math.min(override, Math.max(1,
+        Math.floor(override * (defaults.model_auto_compact_token_limit / defaultWindow)))),
+    };
+    const percent = runtime.effectiveWindowPercents?.[model];
+    const effectiveWindow = override === null ? runtime.effectiveWindows?.[model]
+      : percent === undefined ? undefined : Math.floor(override * percent / 100);
+    return { model, config, defaultWindow, override, effectiveWindow, signature: codexThreadContextSignature(config) };
+  }
+
+  function codexSessionContextSelection() {
+    const composer = [...document.querySelectorAll("[data-codex-composer-root]")]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const trigger = [...(composer?.querySelectorAll('[data-composer-navigation-target="reasoning"]') || [])]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const label = trigger?.querySelector('[data-tooltip-overflow-target] span.truncate.whitespace-nowrap')?.textContent.trim();
+    const runtime = codexModelCatalog.runtimeContext;
+    if (!label || runtime?.status !== "ok") return null;
+    const models = Object.keys(runtime.models);
+    const exact = models.includes(label) ? [label]
+      : models.filter((model) => codexPlusModelMetadata(model)?.displayName === label);
+    const labelKey = codexPlusModelPickerNativeLabelKey(label);
+    const matches = exact.length ? exact : models.filter((model) =>
+      codexPlusModelPickerNativeLabelKey(codexPlusModelMetadata(model)?.displayName || model) === labelKey);
+    if (matches.length !== 1) return null;
+    const threadId = composer.getAttribute("data-composer-placement") === "home" ? "" : codexPlusCurrentSessionId();
+    if (threadId) {
+      // 归属只认 currentSessionRef 对同一会话解析出的 host_id。侧栏收起或会话不在列表时它只能从地址取 ID、
+      // 没有 host_id，侧栏选中项也可能是别的会话；归属不明一律不当作本机，避免把远端会话按本机目录读写。
+      const ref = currentSessionRef();
+      const refId = normalizedCodexThreadUuid(ref?.session_id) || String(ref?.session_id || "");
+      if (refId !== threadId || ref?.host_id !== "local") return null;
+    }
+    const { signature, ...context } = codexThreadContextFromCatalog(runtime, threadId, matches[0]);
+    return { ...context, effectiveWindow: context.effectiveWindow ?? context.config.model_context_window, threadId, label };
+  }
+
+  function codexSessionContextService() {
+    async function refresh() {
+      const catalog = await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs);
+      if (catalog.status === "failed") throw new Error(catalog.message);
+      if (catalog.runtimeContext && catalog.runtimeContext.status !== "ok") {
+        throw new Error(catalog.runtimeContext.message);
+      }
+      return codexSessionContextSelection();
+    }
+
+    return Object.freeze({
+      read: codexSessionContextSelection,
+      refresh,
+      async set(threadId, model, value) {
+        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
+          throw new Error("会话已切换，请重新打开上下文设置");
+        }
+        if (value !== null && !codexThreadContextOverrideInRange(value)) {
+          throw new Error("上下文窗口必须为 8K 至 2M 之间的整数 token 数");
+        }
+        return codexPlusRpcSerializeTurn(threadId, async () => {
+          if (!codexPerModelContextEnabled()) throw new Error("当前宿主未启用会话上下文设置");
+          const client = await codexPlusAppServerClient("local");
+          const selected = await refresh();
+          if (selected?.threadId !== threadId || selected.model !== model) {
+            throw new Error("会话或模型已切换，请重新打开上下文设置");
+          }
+          const storage = window.localStorage;
+          const key = codexThreadContextOverrideKey(threadId, model);
+          const previous = storage.getItem(key);
+          const now = Date.now();
+          if (value === null) storage.removeItem(key);
+          else storage.setItem(key, `${value}:${now}`);
+          let result;
+          try {
+            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
+              "turn/start", { threadId, model }, {
+                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
+              });
+          } catch (error) {
+            if (previous === null) storage.removeItem(key);
+            else storage.setItem(key, previous);
+            throw error;
+          }
+          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+          codexPlusEmitExtensionEvent("sessionContext/changed");
+          return { status: result === true ? "applied" : result ?? "unchanged" };
+        });
+      },
+    });
+  }
+
   function codexThreadModelRequestState(method, params, result) {
     if (method === "send-cli-request-for-host" && params?.method) {
       return codexThreadModelRequestState(String(params.method), params.params, result);
@@ -25638,7 +26314,7 @@ ${key} = ${value}`]);
     return snapshot;
   }
 
-  async function codexThreadRuntimeContext(params) {
+  async function codexThreadRuntimeContext(params, useThreadOverride = false) {
     const catalog = codexModelCatalogSnapshotAfterFailure(
       await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
     const runtime = catalog.runtimeContext;
@@ -25647,10 +26323,8 @@ ${key} = ${value}`]);
     }
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
-    const model = codexThreadModelRequestState("", params).model || catalog.model;
-    if (!Object.hasOwn(runtime.models, model)) return null;
-    const config = runtime.models[model];
-    return { model, config, effectiveWindow: runtime.effectiveWindows?.[model], signature: codexThreadContextSignature(config) };
+    const { threadId, model } = codexThreadModelRequestState("", params);
+    return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
   async function prepareCodexThreadContextStart(method, params, hostId) {
@@ -25695,7 +26369,7 @@ ${key} = ${value}`]);
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = await codexThreadRuntimeContext(params);
+    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
     const observed = window.__codexPlusObservedContextWindows;
@@ -25706,8 +26380,9 @@ ${key} = ${value}`]);
     const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
     if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
     // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
-    if (codexThreadContextMatches(contexts.get(threadId), context)
-        && (!mismatch || attempts.get(threadId) === target)) return null;
+    const needsRefresh = !codexThreadContextMatches(contexts.get(threadId), context)
+      || (mismatch && attempts.get(threadId) !== target);
+    if (!needsRefresh && !options?.sessionContext) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -25719,11 +26394,14 @@ ${key} = ${value}`]);
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
+        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
         contexts.set(threadId, context.signature);
         if (mismatch) attempts.set(threadId, target);
         return null;
       }
+      if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
+        if (options?.sessionContext) return "deferred";
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
@@ -25733,10 +26411,13 @@ ${key} = ${value}`]);
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
-        return null;
+        return options?.sessionContext ? "deferred" : null;
       }
       const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) throw new Error("请先等待当前回复结束，再应用上下文配置");
+      if (!["idle", "systemError"].includes(current.thread.status.type)) {
+        if (options?.sessionContext) return "deferred";
+        throw new Error("请先等待当前回复结束，再应用上下文配置");
+      }
       let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
       resumeParams.modelProvider = current.modelProvider;
       resumeParams.config = { ...resumeParams.config, ...context.config };
@@ -28905,7 +29586,7 @@ ${key} = ${value}`]);
       [data-codex-plus-model-shell="true"]{display:grid!important;grid-template-columns:46px minmax(0,1fr);align-items:stretch;width:100%!important;margin-inline:0!important;min-height:280px;max-height:min(420px,72vh);overflow:hidden}
       [data-codex-plus-model-shell="true"][data-codex-plus-model-shell-has-reasoning="true"]{grid-template-columns:46px minmax(0,1fr) 172px}
       [data-codex-plus-model-shell="true"]>[data-codex-plus-model-groups]{min-width:0;max-height:inherit;overflow-y:auto;margin-block-end:0!important;padding:0 6px 6px!important}
-      .codex-plus-model-rail{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0;min-width:0;border-inline-end:1px solid var(--color-border,rgba(255,255,255,.08));overflow-y:auto;scrollbar-width:none;background:color-mix(in srgb,var(--color-surface-elevated-secondary,transparent) 55%,transparent)}
+      .codex-plus-model-rail{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0;min-width:0;min-height:0;max-height:inherit;box-sizing:border-box;border-inline-end:1px solid var(--color-border,rgba(255,255,255,.08));overflow-y:auto;scrollbar-width:none;background:color-mix(in srgb,var(--color-surface-elevated-secondary,transparent) 55%,transparent)}
       .codex-plus-model-rail::-webkit-scrollbar{display:none}
       .codex-plus-model-rail-sep{width:20px;height:1px;flex:none;margin:4px 0;background:var(--color-border,rgba(255,255,255,.1))}
       .codex-plus-model-rail-fav,.codex-plus-model-rail .codex-plus-model-group-header{position:relative;display:grid;place-items:center;place-content:center;flex:none;width:100%;height:36px;margin:0;padding:0;border:0;border-radius:0;background:none;color:var(--color-text-tertiary,rgba(205,205,215,.62));font:inherit;cursor:pointer;user-select:none;appearance:none;transition:background-color .12s ease,color .12s ease}
@@ -28930,7 +29611,7 @@ ${key} = ${value}`]);
       .codex-plus-model-empty{padding:28px 12px;text-align:center;color:var(--color-text-tertiary,rgba(205,205,215,.55));font-size:13px;line-height:20px;user-select:none}
       .codex-plus-model-empty[hidden]{display:none!important}
       [data-codex-plus-model-provider-view="rail"] [data-codex-plus-model-heading],[data-codex-plus-model-provider-view="rail"] .codex-plus-model-provider-overview-only{display:none!important}
-      .codex-plus-model-reasoning{display:flex;flex-direction:column;min-width:0;border-inline-start:1px solid var(--color-border,rgba(255,255,255,.08));overflow-y:auto}
+      .codex-plus-model-reasoning{display:flex;flex-direction:column;min-width:0;min-height:0;max-height:inherit;box-sizing:border-box;border-inline-start:1px solid var(--color-border,rgba(255,255,255,.08));overflow-y:auto}
       .codex-plus-model-reasoning-head{display:flex;align-items:center;justify-content:space-between;gap:8px;height:40px;flex:none;padding:0 12px;border-bottom:1px solid var(--color-border,rgba(255,255,255,.08));font-size:12px;line-height:16px;user-select:none}
       .codex-plus-model-reasoning-title{flex:none;color:var(--color-text-tertiary,rgba(205,205,215,.6));font-weight:500}
       .codex-plus-model-reasoning-model{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:end;color:var(--color-text-tertiary,rgba(205,205,215,.6));font-weight:400}
@@ -34156,6 +34837,9 @@ ${key} = ${value}`]);
     if (!codexPlusServices.has("themes") && typeof codexPlusThemesService === "function") codexPlusProvideService("themes", codexPlusThemesService(), "builtin");
     if (!codexPlusServices.has("sessions")) codexPlusProvideService("sessions", codexPlusSessionsService(), "builtin");
     if (!codexPlusServices.has("sessionQuery")) codexPlusProvideService("sessionQuery", codexPlusSessionQueryService(), "builtin");
+    if (!codexPlusServices.has("sessionContext")) {
+      codexPlusProvideService("sessionContext", codexSessionContextService(), "builtin");
+    }
     // 全局的多语言服务：写成 inject: ["locale"] 的拓展也能用（ctx.locale 是按实例自动撤销的同一套接口）。
     if (!codexPlusServices.has("locale")) {
       codexPlusProvideService("locale", Object.freeze({
@@ -35413,6 +36097,21 @@ ${key} = ${value}`]);
     return typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled();
   }
 
+  function codexPlusRpcContextSendRequest(client, signal) {
+    return async (method, params, options) => {
+      signal?.throwIfAborted();
+      if (method === "thread/unsubscribe") {
+        await client.unsubscribeInactiveConversation(params.threadId);
+        signal?.throwIfAborted();
+        // 原生方法会记录并吞掉失败；幂等请求让调用方收到错误。
+      }
+      const result = method === "thread/resume" && params.config
+        ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
+      signal?.throwIfAborted();
+      return result;
+    };
+  }
+
   function codexPlusRpcReceiverHost(port, expr) {
     let receivers = codexPlusRpcHostReceivers.get(port);
     if (expr[2][0] === "subscribe") {
@@ -35978,19 +36677,7 @@ ${key} = ${value}`]);
             (method, params, options) => client.sendRequest(method, params, options), client, signal);
         }
         if (!refreshContext) return nextFrame;
-        const sendRequest = async (method, params, options) => {
-          signal?.throwIfAborted();
-          if (method === "thread/unsubscribe") {
-            await client.unsubscribeInactiveConversation(params.threadId);
-            signal?.throwIfAborted();
-            // 宿主方法会内部记录并吞掉失败；原始请求幂等，确保原生错误传回当前发送。
-          }
-          const result = method === "thread/resume" && params.config
-            ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
-          signal?.throwIfAborted();
-          return result;
-        };
-        await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, sendRequest,
+        await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client, signal),
           "turn/start", decoded.start.request);
         signal?.throwIfAborted();
         return nextFrame;

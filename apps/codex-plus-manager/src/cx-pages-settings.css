@@ -349,6 +349,11 @@
   min-width: 0;
 }
 
+/* 隐藏其它 Agent 后只剩一张卡时铺满整行，不在右侧留出大片空白。 */
+:root .shell .home-agent-grid:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 :root .shell .home-agent-card {
   display: flex;
   min-width: 0;

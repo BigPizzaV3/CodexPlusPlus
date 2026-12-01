@@ -31,6 +31,8 @@ const IMAGE_MODEL_MARKS: &[&str] = &[
     "stable-diffusion",
     "sdxl",
     "midjourney",
+    // Gemini 的生图模型（gemini-nano-banana-2.1，#3325），名字里没有 image。
+    "nano-banana",
 ];
 
 /// 按名字判断是不是生图模型（不分大小写，忽略供应商前缀）。

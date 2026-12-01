@@ -54,3 +54,52 @@ The PR build workflow verifies Linux release compilation and `.deb` package gene
 
 The CI build and package installation check is not a substitute for a manual GUI launch
 test in a real desktop session.
+
+## Arch Linux / pacman packages
+
+Arch-based distributions (Arch Linux, Manjaro, CachyOS) build a pacman package from
+the same artifacts as the `.deb`:
+
+```bash
+# 安装构建依赖（base-devel、webkit2gtk-4.1、node 等，调用 sudo pacman）
+bash scripts/installer/linux/build-pacman.sh --deps-only
+
+# 构建前端 + release 二进制，并用 makepkg 打包
+bash scripts/installer/linux/build-pacman.sh [VERSION] [--pkgrel N]
+
+# 只打包：复用已有的前端产物和 target/release/codex-plus-plus
+bash scripts/installer/linux/build-pacman.sh --package-only
+```
+
+The output is `dist/linux/codex-plus-plus-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst`:
+
+```bash
+sudo pacman -U dist/linux/codex-plus-plus-*.pkg.tar.zst
+pacman -Q codex-plus-plus
+pacman -Rns codex-plus-plus
+```
+
+Like the `.deb` script, it reads the default version from
+`apps/codex-plus-manager/package.json` using its absolute path (so the calling
+directory does not matter) and accepts an explicitly supplied version. Arch's
+`pkgver` may not contain `-`, `:`, `/` or whitespace, so a version such as
+`2.9.0-beta.1` is packaged as `2.9.0_beta.1` and the script warns about the rewrite.
+`--pkgrel N` overrides the package revision (default `1`).
+
+The package ships the same layout as the `.deb`: `/usr/bin/codex-plus-plus`, the
+frontend build under `/usr/lib/codex-plus-plus/dist`, the desktop entry
+`/usr/share/applications/codex-plus-plus.desktop`, a 512x512 hicolor icon, the
+license under `/usr/share/licenses/codex-plus-plus/`, and README/CHANGELOG under
+`/usr/share/doc/codex-plus-plus/`. Runtime dependencies are written into `.PKGINFO`
+(`webkit2gtk-4.1`, `gtk3`, `libsoup3`, `openssl`, `sqlite`, `dbus`, `alsa-lib`,
+`libayatana-appindicator`, `gcc-libs`); Arch has no separate `javascriptcoregtk`
+package because JSCore comes with `webkit2gtk-4.1`, and `z3` is not a build
+dependency of this repository.
+
+The script verifies the package name/version/architecture, the file list (exactly
+one executable, plus the desktop entry, icon and frontend entry point) and runs
+`ldd` on the unpacked binary, failing if any library is `not found`. It does not
+install the package itself; installation stays an explicit `pacman -U` step.
+
+The `linux-deb` CI jobs only produce the `.deb`; pacman packaging is built locally
+on an Arch-based machine with `makepkg`.

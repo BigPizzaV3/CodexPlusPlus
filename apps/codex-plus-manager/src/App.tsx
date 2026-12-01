@@ -150,11 +150,13 @@ import {
   type RouteTarget,
   routeTitle,
   routeTool,
+  safeReturnRoute,
   settingsModeRoutes,
   isLocalServiceRoute,
   type ToolId,
   visibleActiveTool,
 } from "./routes";
+import { filterVisibleSidebarTools, normalizeHiddenSidebarAgents } from "./sidebar-agents";
 import { CodexMultiLaunchScreen } from "./MultiLaunchScreen";
 import { SessionRepairPanel } from "./SessionRepairPanel";
 import { HomeScreen } from "./HomeScreen";
@@ -192,6 +194,7 @@ const AppSettingsFocus = lazyNamed(() => import("./SettingsScreens"), "AppSettin
 const MaintenanceScreen = lazyNamed(() => import("./SettingsScreens"), "MaintenanceScreen");
 const AgentSettingsScreen = lazyNamed(() => import("./SettingsScreens"), "AgentSettingsScreen");
 const SharedServiceSettings = lazyNamed(() => import("./SettingsScreens"), "SharedServiceSettings");
+const RequestRetrySettings = lazyNamed(() => import("./SettingsScreens"), "RequestRetrySettings");
 const AgentCachePanel = lazyNamed(() => import("./agent-cache"), "AgentCachePanel");
 const OnboardingTour = lazyNamed(() => import("./OnboardingTour"), "OnboardingTour");
 const RequestLogScreen = lazyNamed(() => import("./RequestLogScreen"), "RequestLogScreen");
@@ -3463,6 +3466,25 @@ export function App() {
     () => contextEntriesByKind(contextEntriesWithLiveEntries(settingsForm, liveContextEntries), "plugin"),
     [settingsForm, liveContextEntries],
   );
+  const hiddenSidebarAgents = useMemo(
+    () => normalizeHiddenSidebarAgents(settingsForm.hiddenSidebarAgents),
+    [settingsForm.hiddenSidebarAgents],
+  );
+  const visibleToolEntries = useMemo(
+    () => filterVisibleSidebarTools(toolEntries, hiddenSidebarAgents),
+    [toolEntries, hiddenSidebarAgents],
+  );
+  // 当前选中的 Agent 被用户隐藏时，自动切回第一个可见 Agent；若停在它的专属页且不在设置模式下，回到首页。
+  useEffect(() => {
+    if (!hiddenSidebarAgents.includes(activeTool as never)) return;
+    setActiveTool(visibleActiveTool(activeTool, hiddenSidebarAgents));
+    if (!settingsModeRoutes.has(route) && routeTool(route) === activeTool) {
+      void navigate("home");
+    }
+    // navigate 每次渲染都是新函数，只在隐藏集合或当前工具变化时纠偏。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTool, hiddenSidebarAgents, route]);
+
   // 停在不属于当前 Agent 的页面上：回到当前 Agent 的落脚页。
   useEffect(() => {
     const currentRoute = routes.find((candidate) => candidate.id === route);
@@ -3481,12 +3503,13 @@ export function App() {
     return { id: `${group}:${routeId}`, group, label: item.label, keywords: `${routeId} ${keywords}`, icon: <Icon className="h-4 w-4" />, run };
   };
   const pushCommand = (command: PaletteCommand | null) => { if (command) paletteCommands.push(command); };
-  // 分组按顺序出标题：「全局管理」几项连在一起（首页打头），「本地服务」排在它后面，和侧栏顺序一致。
+  // 分组按顺序出标题：「全局管理」几项连在一起（首页、总览打头），「本地服务」排在它后面，和侧栏顺序一致。
   pushCommand(routeCommand("home", t("全局管理"), () => void navigate("home"), "home ads 推荐 赞助"));
+  pushCommand(routeCommand("hub", t("全局管理"), () => void navigate("hub"), "hub overview topology 总览 拓扑 网关 本地服务"));
   managementNavigationRoutes.forEach((routeId) => pushCommand(routeCommand(routeId, t("全局管理"), () => void navigate(routeId))));
   pushCommand(routeCommand("requestLog", t("全局管理"), () => void navigate("requestLog"), "usage requests"));
   gatewayNavigationRoutes.forEach((routeId) => pushCommand(routeCommand(routeId, t("本地服务"), () => void navigate(routeId), "gateway 网关 本地服务")));
-  for (const tool of toolEntries.filter((entry) => entry.switchable)) {
+  for (const tool of visibleToolEntries.filter((entry) => entry.switchable)) {
     agentRoutes(tool.id).forEach((routeId) => pushCommand(routeCommand(routeId, tool.name, () => void switchTool(tool.id, routeId), tool.id)));
   }
   // 设置的各个分类（含缓存清理、Computer Use 等设置模式里的页面）都能搜到：「更新」「日志」「配置体检」……
@@ -3574,7 +3597,7 @@ export function App() {
     <div className={`shell ${theme}`}>
       <AppSidebar
         setupSlotRef={setSetupSlot}
-        tools={toolEntries}
+        tools={visibleToolEntries}
         activeTool={activeTool}
         route={route}
         theme={theme}
@@ -3596,7 +3619,7 @@ export function App() {
           // 设置页里切分类只换显示的卡片，不再整页重读；各分类的数据在显示时读（见下方 effect）。
           if (next !== route) void navigate(next);
         }}
-        onExitSettings={() => void navigate(lastMainRoute.current)}
+        onExitSettings={() => void navigate(safeReturnRoute(lastMainRoute.current, hiddenSidebarAgents))}
         codexRun={codexRun}
         claudeRun={claudeRun}
       />
@@ -3871,7 +3894,7 @@ export function App() {
             <HomeScreen
               ads={ads}
               actions={actions}
-              tools={toolEntries}
+              tools={visibleToolEntries}
               codexRunning={codexAppRunning}
               launchPending={launchPending}
               onLaunchCodex={() => void (codexAppRunning ? restart() : launch())}
@@ -3906,6 +3929,11 @@ export function App() {
                     onFormChange={setSettingsForm}
                     overview={overview}
                   />
+                </Suspense>
+              }
+              extraSections={
+                <Suspense fallback={null}>
+                  <RequestRetrySettings form={settingsForm} onFormChange={setSettingsForm} />
                 </Suspense>
               }
               codexRun={codexRun}
@@ -3971,6 +3999,7 @@ export function App() {
                   }}
                   dirty={settingsDirty}
                   form={settingsForm}
+                  onFormChange={setSettingsForm}
                   settings={settings}
                   theme={theme}
                   themePreference={themePreference}

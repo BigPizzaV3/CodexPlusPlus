@@ -18,7 +18,9 @@ const MAX_CORE_BYTES: usize = 512 * 1024;
 const MAX_DETAIL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMPRESSED_DETAIL_BYTES: usize = MAX_DETAIL_BYTES + 64 * 1024;
 const MAX_TOTAL_DETAIL_BYTES: usize = 128 * 1024 * 1024;
-const MAX_SESSIONS: usize = 4096;
+// 计数兜底；入口先查 MAX_CORE_BYTES，正常请求在达到该项数前就会按 core-limit 拒绝。
+const MAX_SESSIONS: usize = 16_384;
+const MAX_TEXT_BYTES: usize = 4 * 1024;
 
 type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -184,7 +186,7 @@ usage_record!(BreakdownRow {
 });
 
 fn text(value: &str) -> Result<()> {
-    require(value.chars().count() <= 256, "string-limit")
+    require(value.len() <= MAX_TEXT_BYTES, "string-limit")
 }
 
 fn role(value: &str) -> Result<()> {

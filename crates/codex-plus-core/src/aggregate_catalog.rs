@@ -547,7 +547,9 @@ pub fn build_catalog_json(
     if models.is_empty() {
         anyhow::bail!("按模型聚合至少需要一个成员模型，请先填写成员供应商的模型列表");
     }
-    Ok(serde_json::to_string_pretty(&json!({ "models": models }))?)
+    let mut catalog = json!({ "models": models });
+    crate::relay_config::fill_required_catalog_fields(&mut catalog);
+    Ok(serde_json::to_string_pretty(&catalog)?)
 }
 
 /// apply 流程只拿到活动 RelayProfile；从持久化 settings 取出成员引用，

@@ -47,7 +47,7 @@ test("Claude 页：按归属筛、数目跟着列出的、行上带来源标记�
   assert.match(source, /const \[showOtherAgents, setShowOtherAgents\] = useShowOtherAgents\("claude"\);/);
   assert.match(source, /const pool = entriesForPage\(allPool, "claude", showOtherAgents\);/);
   // 列表主区与底部折叠区、「供应商 N」都从筛过的 pool 算。
-  assert.match(source, /const primaryPool = mode === "direct" \? pool\.filter\(directCapable\) : pool;/);
+  assert.match(source, /const primaryPool = mode === "direct"\s*\? enabledProvidersFirst\(pool\.filter\(directCapable\),[\s\S]*?\n\s*: pool;/);
   assert.match(source, /count=\{pool\.length \|\| undefined\}/);
   assert.match(source, /<MenuItem checked=\{showOtherAgents\} onClick=\{\(\) => setShowOtherAgents\(!showOtherAgents\)\}/);
   assert.match(source, /<OwnerBadge entry=\{entry\} page="claude" \/>/);

@@ -135,6 +135,8 @@ fn managed_responses_copy_external_catalogs_for_both_identities() {
     let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
     let mut expected = original.clone();
     expected["models"][0]["use_responses_lite"] = json!(false);
+    // 部分 Codex 版本的必填字段，外部目录里没有时补上（#3342）。
+    expected["models"][0]["supports_reasoning_summaries"] = json!(false);
     for mode in API_MODES {
         for identity in ["custom", "openai"] {
             for (path_name, apply) in APPLY_PATHS {

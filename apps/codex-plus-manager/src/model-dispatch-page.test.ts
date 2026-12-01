@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { readAppSource } from "./app-source.test-helper.ts";
+import { groupMemberDropOrder, groupMemberKeys, orderGroupMembers, type GroupMode } from "./gateway-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
@@ -30,13 +31,48 @@ test("路由页：「我的组」和「自动组」两段卡片，卡片上直�
   assert.doesNotMatch(page, /RouteDiagram|RouteCard|routeNarrative|DispatchTable|<ModelMatrix/);
   assert.match(page, /\{t\("我的组"\)\}/);
   assert.match(page, /\{t\("自动组"\)\}/);
-  assert.match(page, /"save_gateway_auto_group", \{\s*model: group\.name,/);
+  assert.match(page, /"save_gateway_group_settings", \{\s*settings: \{ id, \.\.\.patch \},\s*\}/);
+  assert.match(page, /onChange=\{\(patch\) => saveMine\(group\.id, patch\)\}/);
+  assert.match(page, /"save_gateway_auto_group_settings", \{\s*model: group\.name,\s*settings: patch,/);
   assert.match(page, /onPick=\{\(\) => onChange\(\{ pick: member\.model \}\)\}/);
   // 隐藏成员在组卡片标题行的三点菜单里（打勾项），卡片不再有底栏。
   assert.match(page, /<MenuItem checked=\{group\.hideMembers === true\} disabled=\{disabled\} onClick=\{\(\) => onChange\(\{ hideMembers: !group\.hideMembers \}\)\}>/);
   assert.doesNotMatch(page, /gw-route-group-foot/);
   // 编辑器不管隐藏成员与手动选中：保存时沿用卡片上的。
   assert.match(page, /hideMembers: previous\?\.hideMembers \?\? false, pick: previous\?\.pick \?\? ""/);
+});
+
+test("模型组仅在依次和轮换模式提交有效移位", () => {
+  const members = ["a/model", "b/model", "c/model"].map((model) => ({ model, weight: 1 }));
+  for (const mode of ["inOrder", "rotate"] as const) {
+    assert.deepEqual(groupMemberDropOrder({ mode, members }, "c/model", "a/model"), ["c/model", "a/model", "b/model"]);
+  }
+  for (const mode of ["weighted", "usage", "fast", "manual"] satisfies GroupMode[]) {
+    assert.equal(groupMemberDropOrder({ mode, members }, "c/model", "a/model"), null);
+  }
+  const group = { mode: "inOrder", members } as const;
+  for (const over of [null, "a/model", "another/model"]) {
+    assert.equal(groupMemberDropOrder(group, "a/model", over), null);
+  }
+  assert.equal(groupMemberDropOrder({ ...group, members: members.slice(0, 1) }, "a/model", "b/model"), null);
+  assert.deepEqual(members.map((member) => member.model), ["a/model", "b/model", "c/model"]);
+
+  // 旧数据里重复的成员：标识不撞，按出现次数移位和对回成员。
+  const duplicated = [{ model: "a/model", weight: 1 }, { model: "b/model", weight: 1 }, { model: "a/model", weight: 2 }];
+  const keys = groupMemberKeys(duplicated);
+  assert.equal(new Set(keys).size, 3);
+  assert.equal(keys[0], "a/model");
+  assert.deepEqual(groupMemberDropOrder({ mode: "inOrder", members: duplicated }, keys[2], keys[0]), ["a/model", "a/model", "b/model"]);
+  assert.deepEqual(orderGroupMembers(duplicated, ["b/model", "a/model", "a/model"])?.map((member) => member.weight), [1, 1, 2]);
+  assert.equal(orderGroupMembers(duplicated, ["b/model", "a/model", "c/model"]), null);
+
+  const page = read("GatewayPage.tsx");
+  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_group_members", \{ id: group\.id, models \}/);
+  assert.match(page, /onReorder=\{\(models\) => run\([^,]+, "reorder_gateway_auto_group_members", \{ model: group\.name, models \}/);
+  assert.doesNotMatch(page, /preserveMemberOrder/);
+  assert.match(page, /key=\{memberKeys\[index\]\}/);
+  assert.match(page, /<SortableContext items=\{memberKeys\}/);
+  assert.match(page, /"save_gateway_auto_group", \{ model: group\.name, settings: \{\} \}, t\("恢复默认"\)/);
 });
 
 test("本地服务的顺序：服务与接入 → 路由（不再单独放供应商或设置页）；共享供应商代码里没有「按模型」矩阵", () => {
@@ -55,8 +91,7 @@ test("模型组编辑器有「图像输入」下拉（#3150）：跟随默认 / 
   assert.match(page, /listed\.map\(\(member\) => option\(member\.model, t\("组内成员"\)\)\)/);
   assert.match(page, /if \(value === IMAGE_INPUT_PICK\) setPickingImage\(true\);/);
   assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel \}\)/);
-  // 卡片上改路由方式等也把图像输入模型带回去，不会被清掉。
-  assert.match(page, /imageInputModel: next\.imageInputModel \?\? ""/);
+  assert.match(page, /"save_gateway_group", \{ group \}, t\("保存组"\)/);
   assert.match(read("gateway-model.ts"), /imageInputModel\?: string;/);
   const en = read("i18n-en.ts");
   for (const key of ["图像输入", "跟随默认", "选择其他模型…", "请求里带图片时改发给 {0}"]) assert.ok(en.includes(`"${key}":`), key);

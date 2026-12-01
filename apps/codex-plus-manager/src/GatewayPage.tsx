@@ -1,9 +1,12 @@
 /** 本地网关：让 Claude Code、Grok 经 Codex++ 使用统一的共享供应商，支持多 Key 轮换与模型组。 */
 import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { closestCenter, DndContext, KeyboardSensor, pointerWithin, PointerSensor, useSensor, useSensors, type CollisionDetection, type DragEndEvent } from "@dnd-kit/core";
+import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { appConfirm } from "./app-dialog";
-import { AlertTriangle, Asterisk, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, ListChecks, Plus, RefreshCw, Search, Shuffle, Waypoints, X } from "lucide-react";
+import { AlertTriangle, Asterisk, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, GripVertical, ListChecks, Plus, RefreshCw, Search, Shuffle, Waypoints, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t, tf } from "./i18n";
@@ -11,8 +14,12 @@ import {
   glanceAgents,
   appendGroupMembers,
   batchMemberRows,
+  canReorderGroupMembers,
+  orderGroupMembers,
   type BatchMemberRow,
   formatElapsed,
+  groupMemberDropOrder,
+  groupMemberKeys,
   groupModeDescription,
   groupModeLabel,
   GROUP_MODEL_PREFIX,
@@ -72,6 +79,7 @@ export function GatewayPage({
   tab,
   onTabChange,
   extraSettings,
+  extraSections,
   onOpenCodexProviderSettings,
   onManageProviders,
   codexRun,
@@ -81,6 +89,8 @@ export function GatewayPage({
   onTabChange: (tab: Tab) => void;
   /** 「网关设置」末尾附加的内容：主窗口传进来的新旧共用本地服务设置。 */
   extraSettings?: ReactNode;
+  /** 「本地服务选项」下面另起的分节：主窗口传进来的「请求避震」。 */
+  extraSections?: ReactNode;
   onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   /** 从「Agent 接入」挑供应商的弹窗跳去对应 Agent 的供应商页。 */
   onManageProviders?: (agent?: string) => void;
@@ -154,11 +164,17 @@ export function GatewayPage({
           <>
             <AgentsView busy={busy} codexRun={codexRun} notify={notify} onManage={(agent) => (onManageProviders ? onManageProviders(agent) : onTabChange("agents"))} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
             <GatewayView busy={busy} extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            {payload ? extraSections : null}
           </>
         ) : null}
         {tab === "routing" && !loadFailed ? <RoutingView busy={busy} payload={payload} run={run} view={routingView} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
-        {tab === "gateway" && !loadFailed ? <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} /> : null}
+        {tab === "gateway" && !loadFailed ? (
+          <>
+            <GatewayView busy={busy} defaultAdvancedOpen extraSettings={extraSettings} notify={notify} payload={payload} run={run} />
+            {payload ? extraSections : null}
+          </>
+        ) : null}
       </div>
       </GatewayNavContext.Provider>
     </div>
@@ -170,6 +186,7 @@ export function GatewayPage({
 /** 卡片上路由方式的选项（顺序与组编辑器一致）。 */
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
 const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
+type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
 function RoutingView({ payload, busy, run, view }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests" }) {
@@ -204,17 +221,15 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
     [payload, minute],
   );
 
-  const saveMine = (group: GatewayGroupEntry, patch: Partial<GatewayGroupEntry>) => {
-    const next = { ...group, ...patch };
-    void run(`group:${group.id}`, "save_gateway_group", {
-      group: { id: next.id, name: next.name, mode: next.mode, sticky: next.sticky ?? "cache", members: next.members, hideMembers: next.hideMembers ?? false, pick: next.pick ?? "", imageInputModel: next.imageInputModel ?? "" },
+  const saveMine = (id: string, patch: GroupSettingsPatch) => {
+    void run(`group:${id}`, "save_gateway_group_settings", {
+      settings: { id, ...patch },
     }, t("保存组"), true);
   };
-  const saveAuto = (group: AutoGroupEntry, patch: Partial<AutoGroupEntry>) => {
-    const next = { ...group, ...patch };
-    void run(`auto:${group.id}`, "save_gateway_auto_group", {
+  const saveAuto = (group: AutoGroupEntry, patch: GroupSettingsPatch) => {
+    void run(`auto:${group.id}`, "save_gateway_auto_group_settings", {
       model: group.name,
-      settings: { mode: next.mode, sticky: next.sticky ?? "cache", hideMembers: next.hideMembers ?? false, pick: next.pick ?? "" },
+      settings: patch,
     }, t("保存自动组"), true);
   };
   const remove = async (group: GatewayGroupEntry) => {
@@ -256,9 +271,10 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
           busy={busy}
           group={group}
           key={group.id}
-          onChange={(patch) => saveMine(group, patch)}
+          onChange={(patch) => saveMine(group.id, patch)}
           onDelete={() => void remove(group)}
           onEdit={() => setEditing(group)}
+          onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models }, t("调整顺序"), true)}
           onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled) }, t("保存组"), true)}
           views={views}
         />
@@ -306,6 +322,7 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
             group={group}
             key={group.id}
             onChange={(patch) => saveAuto(group, patch)}
+            onReorder={(models) => run(`auto:${group.id}`, "reorder_gateway_auto_group_members", { model: group.name, models }, t("调整顺序"), true)}
             onToggleEnabled={() => void run(`auto:${group.id}`, "set_gateway_auto_group_enabled", { model: group.name, enabled: group.hidden }, t("保存自动组"), true)}
             onReset={group.customized ? () => void run(`auto:${group.id}`, "save_gateway_auto_group", { model: group.name, settings: {} }, t("恢复默认"), true) : undefined}
             views={views}
@@ -380,12 +397,16 @@ type GroupCardProps = {
   views: Map<string, MemberView>;
   busy: string | null;
   auto?: boolean;
-  onChange: (patch: Partial<GatewayGroupEntry>) => void;
+  onChange: (patch: GroupSettingsPatch) => void;
   onEdit?: () => void;
   onDelete?: () => void;
+  onReorder: (models: string[]) => Promise<boolean>;
   onToggleEnabled: () => void;
   onReset?: () => void;
 };
+
+const routeMemberCollision: CollisionDetection = (args) =>
+  args.pointerCoordinates ? pointerWithin(args) : closestCenter(args);
 
 /** 一张组卡片：标题（名字、Agent 里怎么选它）、路由方式、会话固定、成员列表（状态、额度、耗时）、隐藏成员。 */
 const GroupCard = memo(function GroupCard({
@@ -396,12 +417,55 @@ const GroupCard = memo(function GroupCard({
   onChange,
   onEdit,
   onDelete,
+  onReorder,
   onToggleEnabled,
   onReset,
 }: GroupCardProps) {
+  const [sorting, setSorting] = useState(false);
+  const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const manual = group.mode === "manual";
   const picked = manual ? (group.members.find((member) => member.model.toLowerCase() === (group.pick ?? "").toLowerCase()) ?? group.members[0])?.model : "";
-  const disabled = busy !== null;
+  const sortable = canReorderGroupMembers(group);
+  const orderLocked = busy !== null || pendingOrder !== null;
+  const disabled = orderLocked || sorting;
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+  const finishDrag = async ({ active, over }: DragEndEvent) => {
+    setSorting(false);
+    if (orderLocked) return;
+    const models = groupMemberDropOrder(group, String(active.id), over ? String(over.id) : null);
+    if (!models) return;
+    setPendingOrder(models);
+    try {
+      await onReorder(models);
+    } finally {
+      setPendingOrder(null);
+    }
+  };
+  const members = (pendingOrder && orderGroupMembers(group.members, pendingOrder)) ?? group.members;
+  const memberKeys = groupMemberKeys(members);
+  const memberList = (
+    <ol className="gw-route-members" data-manual={manual} data-sortable={sortable}>
+      {members.map((member, index) => (
+        <RouteMember
+          disabled={orderLocked}
+          id={memberKeys[index]}
+          index={index}
+          key={memberKeys[index]}
+          manual={manual}
+          member={member}
+          mode={group.mode}
+          onPick={() => onChange({ pick: member.model })}
+          picked={picked === member.model}
+          sortable={sortable}
+          view={viewOf(views, member.model)}
+        />
+      ))}
+      {members.length === 0 ? <li className="gw-route-member-empty">{t("没有成员")}</li> : null}
+    </ol>
+  );
   return (
     <section className="gw-card gw-route-group" data-auto={auto}>
       <header className="gw-route-group-head">
@@ -446,55 +510,68 @@ const GroupCard = memo(function GroupCard({
           <Switch label={tf("启用模型组 {0}", [group.name])} pending={disabled} on={auto ? !(group as AutoGroupEntry).hidden : !group.disabled} onToggle={onToggleEnabled} />
         </span>
       </header>
-      <ol className="gw-route-members" data-manual={manual}>
-        {group.members.map((member, index) => (
-          <RouteMember
-            disabled={disabled}
-            index={index}
-            key={`${member.model}-${index}`}
-            manual={manual}
-            member={member}
-            mode={group.mode}
-            onPick={() => onChange({ pick: member.model })}
-            picked={picked === member.model}
-            view={viewOf(views, member.model)}
-          />
-        ))}
-        {group.members.length === 0 ? <li className="gw-route-member-empty">{t("没有成员")}</li> : null}
-      </ol>
+      {sortable ? (
+        <DndContext collisionDetection={routeMemberCollision} onDragCancel={() => setSorting(false)} onDragEnd={finishDrag} onDragStart={() => setSorting(true)} sensors={sensors}>
+          <SortableContext items={memberKeys} strategy={verticalListSortingStrategy}>
+            {memberList}
+          </SortableContext>
+        </DndContext>
+      ) : memberList}
     </section>
   );
 }, sameGroupCard);
 
 /** 组里的一个成员：先后 / 手动选中、供应商与模型、状态、额度、平均耗时。 */
 function RouteMember({
+  id,
   member,
   index,
   mode,
   manual,
   picked,
+  sortable,
   view: { target, view, status, speed },
   disabled,
   onPick,
 }: {
+  id: string;
   member: GroupMember;
   index: number;
   mode: GroupMode;
   manual: boolean;
   picked: boolean;
+  sortable: boolean;
   view: MemberView;
   disabled: boolean;
   onPick: () => void;
 }) {
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
+    id,
+    disabled: !sortable || disabled,
+  });
   const quota = target?.entry.quota ?? null;
+  const name = target ? maskAccountName(shortProviderName(target.entry.name)) : view.title;
   const body = (
     <>
+      {sortable ? (
+        <button
+          {...attributes}
+          {...listeners}
+          aria-label={tf("拖动调整 {0} 的先后", [name])}
+          className="gw-icon-button gw-route-member-grip"
+          ref={setActivatorNodeRef}
+          title={t("调整顺序")}
+          type="button"
+        >
+          <GripVertical aria-hidden="true" className="h-4 w-4" />
+        </button>
+      ) : null}
       <span className="gw-route-member-mark">
-        {manual ? <i className="gw-radio-dot" data-on={picked} /> : <i>{mode === "inOrder" || mode === "usage" || mode === "fast" ? index + 1 : "·"}</i>}
+        {manual ? <i className="gw-radio-dot" data-on={picked} /> : <i>{mode === "inOrder" || mode === "rotate" || mode === "usage" || mode === "fast" ? index + 1 : "·"}</i>}
       </span>
       {target ? <Avatar baseUrl={target.entry.baseUrl} name={target.entry.name} size="sm" /> : view.group ? <Waypoints className="gw-picker-glyph h-4 w-4" /> : <Shuffle className="gw-picker-glyph h-4 w-4" />}
       <span className="gw-route-member-name">
-        <strong>{target ? maskAccountName(shortProviderName(target.entry.name)) : view.title}</strong>
+        <strong>{name}</strong>
         <small>{target ? prettyModelName(target.model) : view.group ? view.sub : member.model}</small>
       </span>
       {mode === "weighted" ? <span className="gw-route-member-weight">{tf("权重 {0}", [member.weight])}</span> : null}
@@ -504,7 +581,14 @@ function RouteMember({
     </>
   );
   return (
-    <li className="gw-route-member" data-picked={picked} data-state={status?.state ?? "idle"}>
+    <li
+      className="gw-route-member"
+      data-dragging={isDragging || undefined}
+      data-picked={picked}
+      data-state={status?.state ?? "idle"}
+      ref={sortable ? setNodeRef : undefined}
+      style={sortable ? { transform: DndCSS.Translate.toString(transform && { ...transform, x: 0 }), transition } : undefined}
+    >
       {manual ? (
         <button className="gw-route-member-row" disabled={disabled || picked} onClick={onPick} title={picked ? t("正在用这一个") : t("改成只用这一个")} type="button">{body}</button>
       ) : (

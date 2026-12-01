@@ -598,7 +598,7 @@ impl GatewayGroup {
     }
 }
 
-/// 自动组上用户改过的设置。成员不存：总是池里提供这个模型的那几家，按池顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -613,6 +613,8 @@ pub struct AutoGroupSettings {
     pub hide_members: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pick: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_order: Vec<String>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -1344,29 +1346,66 @@ fn forget_removed(report: &crate::gateway::codex_link::SyncReport) {
 
 /// 读 gateway.json，并按 settings.json 同步 Codex 直连供应商的引用（见 [`crate::gateway::codex_link::sync`]）。
 /// 读 gateway.json 只有这一个入口，所以路由、模型列表、Agent 配置、界面拿到的都是直连供应商的现值。
+thread_local! {
+    /// 正在同步直连供应商引用。同步里判断能不能共享时会查官方登录凭据（`officialAccountRef` 指向
+    /// 本地服务里的账号），查凭据又要读 gateway.json：这一层嵌套读取不再同步，否则无限递归、栈溢出（#3343）。
+    static SYNCING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::codex_link::SyncReport)> {
-    let mut settings = parse_store(path)?;
-    let report = match crate::gateway::codex_link::codex_profiles_for(path) {
-        Some(profiles) => crate::gateway::codex_link::sync(&mut settings, &profiles),
-        None => Default::default(),
+    let (mut settings, snapshots) = parse_store(path)?;
+    let (mut report, synced) = if SYNCING.with(|syncing| syncing.get()) {
+        (Default::default(), false)
+    } else {
+        match crate::gateway::codex_link::codex_profiles_for(path) {
+            Some(profiles) => {
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        SYNCING.with(|syncing| syncing.set(false));
+                    }
+                }
+                SYNCING.with(|syncing| syncing.set(true));
+                let _reset = Reset;
+                (crate::gateway::codex_link::sync(&mut settings, &profiles), true)
+            }
+            None => (Default::default(), false),
+        }
     };
     normalize_providers(&mut settings);
+    // 引用记录的兼容快照（#3358）缺了或过期了（在 Codex 里改过连接资料）：顺手写回刷新。
+    // 只在这次真按 settings.json 同步过时判断，没读到 settings.json 时不动快照。
+    if synced
+        && !report.changed
+        && crate::gateway::codex_link::stale_snapshots(&settings, &snapshots)
+    {
+        report.changed = true;
+    }
     Ok((settings, report))
 }
 
-fn parse_store(path: &Path) -> anyhow::Result<GatewaySettings> {
+/// 解析 gateway.json。引用 Codex 直连供应商的记录里的兼容快照在这里扔掉（见
+/// [`crate::gateway::codex_link::take_snapshots`]），一并返回扔掉前的记录。
+fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String, Value>)> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(GatewaySettings::default());
+            return Ok(Default::default());
         }
         Err(error) => return Err(error).with_context(|| format!("无法读取 {}", path.display())),
     };
     if text.trim().is_empty() {
-        return Ok(GatewaySettings::default());
+        return Ok(Default::default());
     }
-    let mut settings: GatewaySettings =
-        serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?;
+    let mut snapshots = BTreeMap::new();
+    let mut settings: GatewaySettings = if text.contains("\"linkedCodexRelay\"") {
+        let mut value: Value =
+            serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?;
+        snapshots = crate::gateway::codex_link::take_snapshots(&mut value);
+        GatewaySettings::deserialize(&value).with_context(|| format!("无法解析 {}", path.display()))?
+    } else {
+        serde_json::from_str(&text).with_context(|| format!("无法解析 {}", path.display()))?
+    };
     // 版本 4 之前只有发布前的开发版，`restoreOnExit` 总会写出来，是当时的默认值（开）而不是用户选的：
     // 统一迁移成关；用户想要，再打开一次即可（之后的文件是版本 4，不再迁移）。
     if settings.version < 4 {
@@ -1384,7 +1423,7 @@ fn parse_store(path: &Path) -> anyhow::Result<GatewaySettings> {
             .entry(ToolId::Codex.as_str().to_string())
             .or_insert(legacy_image);
     }
-    Ok(settings)
+    Ok((settings, snapshots))
 }
 
 fn normalize_providers(settings: &mut GatewaySettings) {
@@ -1416,10 +1455,14 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     {
         preserve_raw_unknowns(&mut value, &old);
     }
-    // 引用 Codex 直连供应商的只写引用本身：连接资料归直连供应商，不在这里存第二份。
+    // 引用 Codex 直连供应商的：连接资料以 settings.json 为准，这里照旧版格式留一份兼容快照（整份 relay、
+    // 窗口、阈值），不认识 `linkedCodexRelay` 的旧版降级后照样能发请求（#3358）；这一版读的时候扔掉不用。
+    // 没填上连接资料的（暂时不能共享、这次没读到 settings.json）只写引用本身。
     if let Some(providers) = value.get_mut("providers").and_then(Value::as_array_mut) {
-        for provider in providers {
-            if provider.get("linkedCodexRelay").is_some_and(Value::is_string) {
+        for (provider, record) in providers.iter_mut().zip(&settings.providers) {
+            if crate::gateway::codex_link::is_link_record(provider)
+                && !crate::gateway::codex_link::has_connection(record)
+            {
                 crate::gateway::codex_link::strip_for_storage(provider);
             }
         }
