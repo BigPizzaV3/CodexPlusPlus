@@ -31,12 +31,17 @@ pub fn wiring(
     let models = route::binding_exposed_models(gateway, binding)
         .into_iter()
         .filter(|model| !model.is_empty())
-        .map(|model| ModelEntry {
-            display_name: route::model_display_name(gateway, &model).to_string(),
-            context_window: route::model_entry_window(gateway, binding, &model)
-                .or(binding.context_window),
-            reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),
-            id: model,
+        .map(|model| {
+            let caps = crate::gateway::apply::model_entry_catalog_caps(gateway, binding, &model);
+            ModelEntry {
+                display_name: route::model_display_name(gateway, &model).to_string(),
+                context_window: route::model_entry_window(gateway, binding, &model)
+                    .or(binding.context_window),
+                reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),
+                input_modalities: caps.input_modalities,
+                supports_reasoning: caps.reasoning,
+                id: model,
+            }
         })
         .collect();
     let small_model = Some(binding.claude_roles.haiku.trim())

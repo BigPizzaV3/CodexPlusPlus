@@ -58,6 +58,10 @@ pub struct ModelEntry {
     pub context_window: Option<u64>,
     /// 思考档位（由低到高，模型组取成员的并集）；没有资料时为空。
     pub reasoning_levels: Vec<String>,
+    /// 输入模态（与同一轮写入的网关目录 `input_modalities` 一致）；没有资料时为空。
+    pub input_modalities: Vec<String>,
+    /// 是否支持思考：与同一轮写入的网关目录 `supported_reasoning_levels` 是否非空一致。
+    pub supports_reasoning: bool,
 }
 
 /// 接入一个 Agent 时写配置需要的全部信息。
