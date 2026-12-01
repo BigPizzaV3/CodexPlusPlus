@@ -16,6 +16,8 @@ directories.workspace = true
 ecb = { version = "0.1", features = ["alloc"] }
 # Gzip for Connect frames. Rust backend only, so this does not link a system zlib.
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
+# 大图压缩：纯 Rust 解码 PNG/JPEG 并重编码 JPEG，三平台一致（不依赖系统 sips）。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 futures-util = "0.3"
 hmac = "0.12"
 http.workspace = true
