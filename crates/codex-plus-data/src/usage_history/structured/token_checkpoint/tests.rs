@@ -126,6 +126,11 @@ fn additive_payload_fields_do_not_change_counts_or_pending_evidence() {
     event.native_response_id = Some(NativeResponseIdentity {
         id: "fixture-response".into(),
         full_counts: false,
+        delayed_at: Some(
+            DateTime::parse_from_rfc3339("2026-01-02T11:07:30.001Z")
+                .unwrap()
+                .timestamp_millis(),
+        ),
     });
     let mut observation = serde_json::to_value(Observation::capture(event)).unwrap();
     observation["future_metadata"] = json!({"present":true});
@@ -139,6 +144,13 @@ fn additive_payload_fields_do_not_change_counts_or_pending_evidence() {
         )
         .unwrap();
     assert!(restored == *event);
+
+    let db = dir.path().join("tokens.sqlite");
+    let mut store = store::Store::open(&db).unwrap();
+    store.save(b"rollout.jsonl", None, &state).unwrap();
+    drop(store);
+    let reopened = store::Store::open(&db).unwrap();
+    assert!(reopened.observations(b"rollout.jsonl").unwrap() == state.events);
 
     let (offset, checkpoint) = Checkpoint::capture(&state);
     let mut data = serde_json::to_value(checkpoint).unwrap();

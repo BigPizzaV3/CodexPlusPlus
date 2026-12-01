@@ -12,11 +12,10 @@
 
 ## 复现
 
-在仓库根目录执行。生成器只写入一个此前不存在的目录；以下数据不依赖真实会话或上游模型。
+在仓库根目录执行。生成器默认在系统临时目录下创建独立目录，并输出绝对路径；也可传入未创建的目录和会话数。数据不依赖真实会话或上游模型。
 
 ```powershell
-node scripts/generate-token-snapshot-fixture.mjs output/token-snapshot-fixture 30000
-$env:CODEX_USAGE_TOKEN_FIXTURE = (Resolve-Path output/token-snapshot-fixture).Path
+$env:CODEX_USAGE_TOKEN_FIXTURE = node scripts/generate-token-snapshot-fixture.mjs
 cargo test -p codex-plus-data --lib synthetic_token_snapshot_baseline -- --ignored --nocapture
 cargo test -p codex-plus-data --lib token_checkpoint::tests::
 ```

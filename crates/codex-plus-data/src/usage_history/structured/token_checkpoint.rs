@@ -34,6 +34,8 @@ struct Counter(#[serde(with = "StoredTokens")] Tokens);
 #[derive(Serialize, Deserialize)]
 struct Observation {
     native_response: Option<(Box<str>, bool)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_response_delayed_at: Option<i64>,
     turn: String,
     model: String,
     timestamp: String,
@@ -61,6 +63,10 @@ impl Observation {
                 .native_response_id
                 .as_ref()
                 .map(|receipt| (receipt.id.clone(), receipt.full_counts)),
+            native_response_delayed_at: event
+                .native_response_id
+                .as_ref()
+                .and_then(|receipt| receipt.delayed_at),
             turn: event.turn.clone(),
             model: event.model.clone(),
             timestamp: event.timestamp.clone(),
@@ -91,9 +97,13 @@ impl Observation {
     ) -> anyhow::Result<UsageEvent> {
         Ok(UsageEvent {
             source_end,
-            native_response_id: self
-                .native_response
-                .map(|(id, full_counts)| NativeResponseIdentity { id, full_counts }),
+            native_response_id: self.native_response.map(|(id, full_counts)| {
+                NativeResponseIdentity {
+                    id,
+                    full_counts,
+                    delayed_at: self.native_response_delayed_at,
+                }
+            }),
             id,
             original_id,
             session,
