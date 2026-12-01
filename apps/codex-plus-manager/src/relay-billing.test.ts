@@ -14,6 +14,7 @@ import {
   relayBillingProbeEligible,
   mergeRelayBillingResult,
   newApiAccessHint,
+  newApiAccessVisibility,
   normalizeRelayBillingProbe,
   relayBillingCacheUsable,
   RELAY_BILLING_FAILURE_TTL_MS,
@@ -213,4 +214,24 @@ test("failed probes are retried after a few minutes, recognized ones after the p
   assert.equal(relayBillingCacheUsable(failure(now - 1000), now), true);
   assert.equal(relayBillingCacheUsable(failure(now - RELAY_BILLING_FAILURE_TTL_MS), now), false);
   assert.ok(RELAY_BILLING_FAILURE_TTL_MS < RELAY_BILLING_NEGATIVE_TTL_MS);
+});
+
+test("编辑弹窗的访问令牌一行：new-api 或配过照常显示，识别不出也给入口，用不上的不显示（#3330）", () => {
+  const entry = { keyCount: 1, baseUrl: "https://relay.example.com/v1", newapiAccess: null as { masked: string; userId: string } | null };
+  assert.equal(newApiAccessVisibility(entry, "newapi"), "newapi");
+  // 识别中、请求失败、站点没开放识别接口：都按「没识别出」给一个可选入口。
+  assert.equal(newApiAccessVisibility(entry, null), "unknown");
+  assert.equal(newApiAccessVisibility(entry, undefined), "unknown");
+  // 配过令牌的，哪怕这次识别成别的或没识别出，也要能改、能清除。
+  const saved = { ...entry, newapiAccess: { masked: "abc…wxyz", userId: "42" } };
+  assert.equal(newApiAccessVisibility(saved, null), "newapi");
+  assert.equal(newApiAccessVisibility(saved, "sub2api"), "newapi");
+  // sub2api、订阅账号、官方登录、有余额接口的厂商、没有 Key / 地址的：用不上。
+  assert.equal(newApiAccessVisibility(entry, "sub2api"), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, account: "chatgpt" }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...saved, account: "chatgpt" }, "newapi"), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, official: true }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, balanceApi: true }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, keyCount: 0 }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, baseUrl: " " }, null), "hidden");
 });

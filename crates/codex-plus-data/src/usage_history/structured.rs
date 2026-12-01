@@ -868,7 +868,7 @@ impl RequestEvidenceCache {
         {
             self.captured_id_check_error = Some(format!("validate delayed terminal proof: {error:#}"));
         }
-        self.attribute_scoped(events, names, aliases, scope)
+        self.attribute_scoped(events, names, aliases, scope, scope.is_none().then_some(cache))
     }
 
     fn attribute_delayed_terminals(
@@ -885,7 +885,7 @@ impl RequestEvidenceCache {
         for event in &mut events[scope.targets.clone()] {
             if !unknown_provider(&event.provider)
                 || event.inherited
-                || event.native_response_id.is_some()
+                || event.native_response_id.as_ref().is_some_and(|native| native.delayed_at.is_none())
                 || event.context_conflicts.any()
                 || event.count_uncertain || event.count_incomplete || event.count_pending
                 || self.collision_families.contains(&event.original_id)
@@ -929,13 +929,14 @@ impl RequestEvidenceCache {
         Ok(())
     }
 
+    #[cfg(test)]
     fn attribute(
         &mut self,
         events: &mut [UsageEvent],
         names: &mut BTreeMap<String, String>,
         aliases: &BTreeMap<String, String>,
     ) -> Value {
-        self.attribute_scoped(events, names, aliases, None)
+        self.attribute_scoped(events, names, aliases, None, None)
     }
 
     fn attribute_scoped(
@@ -944,6 +945,7 @@ impl RequestEvidenceCache {
         names: &mut BTreeMap<String, String>,
         aliases: &BTreeMap<String, String>,
         scope: Option<&AttributionScope>,
+        cache: Option<&provider_cache::ProviderCache>,
     ) -> Value {
         let aliases = RequestSessionAliases::new(aliases);
         let cutoff = provider_cache::ProviderCache::since(
@@ -1169,6 +1171,7 @@ impl RequestEvidenceCache {
         let (mut delayed_events, mut delayed_tokens) = (0usize, 0u64);
         let (mut model_events, mut direct_conflicts) = (0usize, 0usize);
         let mut supplier_only = 0usize;
+        let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
         let targets = scope.map_or(0..events.len(), |scope| scope.targets.clone());
         for (event, evidence) in events[targets.clone()].iter_mut().zip(&event_keys[targets]) {
@@ -1189,6 +1192,84 @@ impl RequestEvidenceCache {
                 }
             }
             if self.captured_id_check_error.is_none()
+                && unknown_provider(&event.provider)
+                && !event.inherited
+                && !event.count_uncertain
+                && !event.count_incomplete
+                && !self
+                    .verified
+                    .get(&event.id)
+                    .is_some_and(|saved| saved.rejected)
+                && let Some(cache) = cache
+                && let Some(native) = event.native_response_id.as_ref()
+                && let Some(at) = native.delayed_at
+                && !repeated_response_ids.contains(&*native.id)
+            {
+                use codex_plus_core::request_log::{
+                    FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
+                };
+                // 回执已按同一文件和轮次配对，只在终态时间附近查这个响应 ID。
+                // 不把较早的请求加入常规计数匹配，也不重新记账。
+                let since = at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
+                let until = at.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS);
+                let proof = (|| -> anyhow::Result<Option<RequestEvidence>> {
+                    let captured = cache.captured_proxy(&event.session, since, until)?;
+                    if !captured.complete || captured.floor > since {
+                        return Ok(None);
+                    }
+                    let mut claims = captured
+                        .rows
+                        .into_iter()
+                        .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
+                    let Some(request) = claims.next() else {
+                        return Ok(None);
+                    };
+                    if !request.valid_capture()
+                        || !matches!(
+                            request.final_response_evidence.as_deref(),
+                            Some(FINAL_RESPONSE_EVIDENCE_V1 | FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                        )
+                        || !request.usage.is_some_and(|usage| {
+                            usage.input_tokens == Some(event.delta.input_tokens)
+                                && usage.output_tokens == Some(event.delta.output_tokens)
+                                && (!event.delta.cached_known
+                                    || request.known_cached().is_none_or(|cached| {
+                                        cached == event.delta.cached_input_tokens
+                                    }))
+                        })
+                        || blocked.contains(&request.id)
+                        || claims.any(|other| request.merge_observation(&other).is_none())
+                        || self
+                            .records
+                            .iter()
+                            .chain(&requests)
+                            .filter(|row| {
+                                row.id == request.id
+                                    || row.final_response_id.as_deref() == Some(&*native.id)
+                            })
+                            .any(|row| request.merge_observation(row).is_none())
+                        || !cache.rejected_proxy_ids_read_only([&request])?.is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(request))
+                })();
+                match proof {
+                    Ok(Some(request)) => {
+                        let name = names.entry(request.relay_id.clone()).or_default();
+                        if name.trim().is_empty() {
+                            *name = request.provider_name().to_owned();
+                        }
+                        event.provider = request.relay_id;
+                        event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
+                        supplier_only += 1;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) => delayed_supplier_lookup_failed = true,
+                }
+            }
+            if self.captured_id_check_error.is_none()
                 && !event.count_uncertain
                 && !event.count_incomplete
                 && !self
@@ -1199,7 +1280,10 @@ impl RequestEvidenceCache {
                     .captured_complete
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&event.id))
-                && let Some(native) = event.native_response_id.as_ref()
+                && let Some(native) = event
+                    .native_response_id
+                    .as_ref()
+                    .filter(|native| native.delayed_at.is_none())
                 && let Some(request) = supplier_requests.get(&*native.id)
                 && request.thread_id == event.session
                 && request.usage.is_some_and(|usage| {
@@ -1270,6 +1354,10 @@ impl RequestEvidenceCache {
                 let paired = !event.inherited
                     && request.thread_id == event.session
                     && terminal
+                    && event
+                        .native_response_id
+                        .as_ref()
+                        .is_some_and(|proof| proof.delayed_at.is_none())
                     && native_id.is_some()
                     && native_id == final_id
                     && request.valid_request_counts()
@@ -1562,7 +1650,7 @@ impl RequestEvidenceCache {
         }
         json!({"source":"request-log-exact","scope":"index","recoveredEvents":recovered,"recoveredTokens":tokens,
             "recoveredModelEvents":model_events,"directProviderConflicts":direct_conflicts,
-            "supplierOnlyEvents":supplier_only,
+            "supplierOnlyEvents":supplier_only,"delayedSupplierLookupFailed":delayed_supplier_lookup_failed,
             "delayedEvents":delayed_events,"delayedTokens":delayed_tokens,
             "strictWindowMs":REQUEST_MATCH_WINDOW_MS,"delayedWindowMs":DELAYED_REQUEST_MATCH_WINDOW_MS,
             "retainedEvents":retained,"conflictedEvents":self.verified.values().filter(|saved| saved.rejected).count(),
@@ -1881,6 +1969,8 @@ struct LegacyIdentity {
 struct NativeResponseIdentity {
     id: Box<str>,
     full_counts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delayed_at: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -3823,7 +3913,8 @@ impl Index {
             }
         }
         snapshot.provider_recovery["capturedProxyRequestsRead"] = json!(captured.0);
-        snapshot.provider_recovery["capturedProxyLimited"] = json!(captured.1);
+        snapshot.provider_recovery["capturedProxyLimited"] =
+            json!(captured.1 || snapshot.provider_recovery["delayedSupplierLookupFailed"] == true);
         snapshot.provider_recovery["nativeEndpoint"] = self.native_evidence.attribute(
             || native_endpoints::log_paths_for_home(home),
             &mut snapshot.events,
@@ -4943,11 +5034,16 @@ impl FileState {
                 (!inherited
                     && !count_uncertain
                     && time.timestamp_millis() >= at
-                    && time.timestamp_millis().saturating_sub(at) <= REQUEST_MATCH_WINDOW_MS
                     && compatible(total, receipt_total)
                     && compatible(delta, usage)
                     && last.is_some_and(|tokens| compatible(tokens, usage)))
-                .then_some(NativeResponseIdentity { id, full_counts })
+                .then_some(NativeResponseIdentity {
+                    id,
+                    full_counts,
+                    delayed_at: (time.timestamp_millis().saturating_sub(at)
+                        > REQUEST_MATCH_WINDOW_MS)
+                        .then_some(at),
+                })
             }),
             terminal_response: None,
             id,

@@ -173,9 +173,11 @@ export function HubOverview({
                     <span className="hub-node-name">{provider.name}</span>
                     {provider.status.state === "cooling" ? <i className="hub-dot" data-tone="warn" /> : null}
                   </strong>
-                  <small data-state={provider.status.state}>
-                    {provider.status.state === "idle" ? <KeyCount count={provider.keyCount} /> : <MemberStatusLabel status={provider.status} />}
-                  </small>
+                  {provider.status.state !== "idle" || !entry ? (
+                    <small data-state={provider.status.state}>
+                      {provider.status.state === "idle" ? <KeyCount count={provider.keyCount} /> : <MemberStatusLabel status={provider.status} />}
+                    </small>
+                  ) : null}
                   {entry ? <span className="hub-provider-readings">
                     <span>{providerRowSubtitle(entry, payload)}</span>
                     <ProviderRowReadings entry={entry} />

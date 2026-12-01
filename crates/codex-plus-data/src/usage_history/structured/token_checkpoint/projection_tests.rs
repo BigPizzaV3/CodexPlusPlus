@@ -4123,6 +4123,7 @@ fn archived_classification_matches_live_rollups_without_promoting_mixed_evidence
             state.events[0].native_response_id = Some(NativeResponseIdentity {
                 id: "resp_recovered_supplier".into(),
                 full_counts: false,
+                delayed_at: None,
             });
         }
         let prepared = store
