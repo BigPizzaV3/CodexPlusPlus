@@ -6,6 +6,7 @@ import {
   rememberRelayBillingNegative,
   relayAppliedPeak,
   relayBalanceBadge,
+  relayBillingParts,
   relayPlatformLabel,
   relayBillingGatewayCacheKey,
   relayBillingNegativeCached,
@@ -13,6 +14,7 @@ import {
   relayBillingProbeEligible,
   mergeRelayBillingResult,
   newApiAccessHint,
+  newApiAccessVisibility,
   normalizeRelayBillingProbe,
   relayBillingCacheUsable,
   RELAY_BILLING_FAILURE_TTL_MS,
@@ -23,6 +25,18 @@ import {
   type RelayBillingProfile,
   type RelayUsageInfo,
 } from "./relay-billing.ts";
+
+test("API row keeps full Key quota, peak multiplier, per-window balances and invalid status", () => {
+  const probe = normalizeRelayBillingProbe({
+    platform: "sub2api",
+    rate: { endpoint: "", multiplier: 1.25, appliedPeakMultiplier: 1.5, group: null },
+    usage: { endpoint: "", kind: "keyQuota", isValid: false, planName: null, remaining: 12, quotaLimit: 20,
+      quotaUsed: 8, unit: "USD", rateLimits: [{ window: "5h", limit: 4, used: 4, remaining: 0 }] },
+  });
+  const parts = relayBillingParts(probe);
+  assert.deepEqual(parts.map(({ text }) => text), ["倍率 1.25x", "含高峰 ×1.5", "Key 已失效", "Key 额度剩余 $12.00 / $20.00", "5h 剩 $0.00"]);
+  assert.equal(parts[4].tone, "danger");
+});
 
 const profile = (patch: Partial<RelayBillingProfile> = {}): RelayBillingProfile => ({
   id: "relay-1", baseUrl: "https://relay.example.com/v1", upstreamBaseUrl: "", apiKey: "sk-a",
@@ -104,6 +118,10 @@ test("gateway pool entries are probed by id unless they are accounts or official
   assert.notEqual(withAccess, key);
   assert.notEqual(relayBillingGatewayCacheKey({ ...entry, newapiAccess: { masked: "nap_ab…wxyz", userId: "7" } }), withAccess);
   assert.equal(relayBillingGatewayCacheKey({ ...entry, newapiAccess: null }), key);
+  // 换了当前 Key 重新识别；没有当前 Key 的旧数据键不变。
+  assert.notEqual(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "second" }), key);
+  assert.notEqual(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "second" }), relayBillingGatewayCacheKey({ ...entry, activeKeyId: "first" }));
+  assert.equal(relayBillingGatewayCacheKey({ ...entry, activeKeyId: "" }), key);
 });
 
 test("new-api 卡片：Key 不限额度时提示配置访问令牌，配了但失败给出原因（#2793）", () => {
@@ -196,4 +214,24 @@ test("failed probes are retried after a few minutes, recognized ones after the p
   assert.equal(relayBillingCacheUsable(failure(now - 1000), now), true);
   assert.equal(relayBillingCacheUsable(failure(now - RELAY_BILLING_FAILURE_TTL_MS), now), false);
   assert.ok(RELAY_BILLING_FAILURE_TTL_MS < RELAY_BILLING_NEGATIVE_TTL_MS);
+});
+
+test("编辑弹窗的访问令牌一行：new-api 或配过照常显示，识别不出也给入口，用不上的不显示（#3330）", () => {
+  const entry = { keyCount: 1, baseUrl: "https://relay.example.com/v1", newapiAccess: null as { masked: string; userId: string } | null };
+  assert.equal(newApiAccessVisibility(entry, "newapi"), "newapi");
+  // 识别中、请求失败、站点没开放识别接口：都按「没识别出」给一个可选入口。
+  assert.equal(newApiAccessVisibility(entry, null), "unknown");
+  assert.equal(newApiAccessVisibility(entry, undefined), "unknown");
+  // 配过令牌的，哪怕这次识别成别的或没识别出，也要能改、能清除。
+  const saved = { ...entry, newapiAccess: { masked: "abc…wxyz", userId: "42" } };
+  assert.equal(newApiAccessVisibility(saved, null), "newapi");
+  assert.equal(newApiAccessVisibility(saved, "sub2api"), "newapi");
+  // sub2api、订阅账号、官方登录、有余额接口的厂商、没有 Key / 地址的：用不上。
+  assert.equal(newApiAccessVisibility(entry, "sub2api"), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, account: "chatgpt" }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...saved, account: "chatgpt" }, "newapi"), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, official: true }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, balanceApi: true }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, keyCount: 0 }, null), "hidden");
+  assert.equal(newApiAccessVisibility({ ...entry, baseUrl: " " }, null), "hidden");
 });

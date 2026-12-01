@@ -1028,6 +1028,43 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
+/* 拖动排序（SortableRows）：把手贴在行最左边的留白里，悬停才出现。 */
+:root .shell .cx-row:has(> .cx-row-grip) {
+  position: relative;
+}
+
+:root .shell .cx-row-grip {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  display: inline-flex;
+  width: 14px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  transform: translateY(-50%);
+  color: hsl(var(--muted-foreground));
+  opacity: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+:root .shell .cx-row-grip svg {
+  width: 12px;
+  height: 12px;
+}
+
+:root .shell .cx-row:hover > .cx-row-grip,
+:root .shell .cx-row-grip:focus-visible,
+:root .shell .cx-row[data-dragging] > .cx-row-grip {
+  opacity: 0.8;
+}
+
+:root .shell .cx-row[data-dragging] {
+  background: hsl(var(--card));
+  box-shadow: 0 6px 18px hsl(0 0% 0% / 0.18);
+}
+
 :root .shell .cx-row-main {
   display: flex;
   min-width: 0;
@@ -1549,7 +1586,8 @@
   color: hsl(var(--status-success));
 }
 
-/* 禁用的开关：整体半透明在深色卡片上几乎看不见（只剩一个圈），改成灰色轨道 + 灰色圆点。 */
+/* 禁用的开关：整体半透明在深色卡片上几乎看不见（只剩一个圈），改成灰色轨道 + 灰色圆点；
+   开启态被禁用（例如最后一个可见 Agent）保留柔和绿轨道与亮色圆点，一眼能分清是开着且锁定。 */
 :root .shell .gw-switch:disabled {
   opacity: 1;
   background: hsl(var(--muted-foreground) / 0.2);
@@ -1558,6 +1596,14 @@
 :root .shell .gw-switch:disabled span {
   background: hsl(var(--muted-foreground) / 0.45);
   box-shadow: none;
+}
+
+:root .shell .gw-switch.is-on:disabled {
+  background: hsl(var(--status-success) / 0.45);
+}
+
+:root .shell .gw-switch.is-on:disabled span {
+  background: hsl(var(--foreground) / 0.85);
 }
 
 /* ── macOS 无系统标题栏（mac-titlebar.ts） ─────────────────────────

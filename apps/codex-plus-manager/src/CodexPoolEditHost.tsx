@@ -14,7 +14,7 @@ import { ProviderTestDialog } from "./ProviderTestDialog";
 import { ProviderWindowsDialog, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
 import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
 import { ProviderReasoningDialog, type ReasoningSyncPick } from "./ProviderReasoningDialog";
-import { ProviderExtrasDialog, ProviderLimitsDialog } from "./ProviderExtrasDialog";
+import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessField } from "./ProviderExtrasDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 
 export { defaultPoolDialogKind, poolProviderTabs, type PoolProviderTabKind, type PoolProviderTabScope };
@@ -155,6 +155,17 @@ export function PoolProviderEditHost({
     }
   };
 
+  // new-api 访问令牌（#2793 / #3330）：单独保存，不跟着弹窗的「保存」走；保存后识别缓存键随之变化，行上余额自动重查。
+  const saveAccess = (token: string | null, userId: string, clear: boolean) => run(
+    `newapi-access:${entry.id}`,
+    "save_gateway_provider_newapi_access",
+    { id: entry.id, token, userId, clear },
+    clear ? t("清除访问令牌") : t("保存访问令牌"),
+  );
+  const accessField = (variant: "field" | "section") => (
+    <ProviderNewApiAccessField busy={busy !== null} entry={entry} onSave={saveAccess} variant={variant} />
+  );
+
   const saveLimits = async (rpm: number | null, concurrency: number | null) => {
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) {
       closeAll();
@@ -166,6 +177,7 @@ export function PoolProviderEditHost({
       {dialog.kind === "edit" ? (
         <ProviderFormDialog
           busy={busy}
+          accessField={accessField("field")}
           form={{ mode: "edit", entry }}
           keyList={entry.keys?.length ? (
             <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setInlineTestKey(keyId)} run={run} />
@@ -230,6 +242,8 @@ export function PoolProviderEditHost({
       ) : null}
       {dialog.kind === "price" || dialog.kind === "proxy" ? (
         <ProviderExtrasDialog
+          // 引用直连的（只有价格 / 代理 / 限速几页）没有「常规」，访问令牌放在价格页下面。
+          accessField={dialog.kind === "price" && tabScope === "gateway" ? accessField("section") : undefined}
           busy={busy !== null}
           entry={entry}
           key={`${entry.id}:${dialog.kind}`}

@@ -35,6 +35,19 @@ enum ProxyChoice {
 }
 
 fn resolve_proxy_choice(proxy_override: Option<&str>, target_url: Option<&str>) -> ProxyChoice {
+    resolve_proxy_choice_with(proxy_override, target_url, |target_url| match target_url {
+        // 已知目标地址时按 URL 求值，Windows PAC / 自动检测代理才能生效（#1329）
+        Some(url) => crate::proxy::detect_system_proxy_for_url(url),
+        None => crate::proxy::detect_system_proxy(),
+    })
+}
+
+/// `system_proxy` 拿到的是调用方给的目标地址：有地址时求的是这个地址该走的系统代理。
+fn resolve_proxy_choice_with(
+    proxy_override: Option<&str>,
+    target_url: Option<&str>,
+    system_proxy: impl FnOnce(Option<&str>) -> Option<String>,
+) -> ProxyChoice {
     if proxy_override.is_some_and(crate::relay_proxy::is_direct_proxy) {
         return ProxyChoice::Direct;
     }
@@ -42,11 +55,7 @@ fn resolve_proxy_choice(proxy_override: Option<&str>, target_url: Option<&str>) 
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-        // 已知目标地址时按 URL 求值，Windows PAC / 自动检测代理才能生效（#1329）
-        .or_else(|| match target_url {
-            Some(url) => crate::proxy::detect_system_proxy_for_url(url),
-            None => crate::proxy::detect_system_proxy(),
-        })
+        .or_else(|| system_proxy(target_url))
         .or_else(|| std::env::var("HTTPS_PROXY").ok())
         .or_else(|| std::env::var("https_proxy").ok())
         .or_else(|| std::env::var("ALL_PROXY").ok())
@@ -129,6 +138,8 @@ const RELAY_CLIENT_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration:
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RelayClientKey {
     user_agent: String,
+    /// 按目标上游求得的代理（Windows PAC 下不同上游可能不同，#3220）。按结果而不是按上游区分：
+    /// 求得同一个代理的上游共用一个 client（连接池本来就按目标主机分），求得不同的各用各的。
     proxy: ProxyChoice,
     /// 影响 reqwest 代理行为的环境变量：显式代理时的 NO_PROXY，`Auto` 时 reqwest 自己读的 HTTP_PROXY。
     proxy_env: [Option<String>; 4],
@@ -313,8 +324,30 @@ pub fn proxied_client_for_relay(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
+    cached_relay_client(user_agent, resolve_relay_proxy_choice(relay))
+}
+
+/// 转发上游的代理：供应商自己的设置优先，没填时按上游地址求系统代理（#3220）。
+/// 走 [`crate::proxy::detect_system_proxy_for_relay_url`]：只认明确的 PAC 地址，
+/// 只开「自动检测设置」时不做 WPAD 探测，免得每个上游都挨一次探测超时。
+fn resolve_relay_proxy_choice(relay: &crate::settings::RelayProfile) -> ProxyChoice {
     let proxy = crate::relay_proxy::proxy_for_relay(relay);
-    cached_relay_client(user_agent, resolve_proxy_choice(proxy.as_deref(), None))
+    resolve_proxy_choice_with(proxy.as_deref(), relay_proxy_target_url(relay), |target_url| {
+        match target_url {
+            Some(url) => crate::proxy::detect_system_proxy_for_relay_url(url),
+            None => crate::proxy::detect_system_proxy(),
+        }
+    })
+}
+
+/// 求系统代理时用的目标地址：供应商的上游 Base URL。Windows 梯子开 PAC 模式时，
+/// 只有按实际目标地址求值才拿得到代理，不传就退回 reqwest 默认、直连上游失败（#3220）。
+/// 没填或不是 http(s) 地址时为 None，按不带地址的老办法求。
+fn relay_proxy_target_url(relay: &crate::settings::RelayProfile) -> Option<&str> {
+    let base_url = relay.base_url.trim();
+    let scheme = base_url.split_once("://")?.0;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        .then_some(base_url)
 }
 
 /// 代理取法与 [`proxied_client_for_relay`] 完全一致，但不进缓存，并使用调用方给的重定向策略。
@@ -325,10 +358,9 @@ pub fn relay_client_with_redirect(
     relay: &crate::settings::RelayProfile,
     redirect: reqwest::redirect::Policy,
 ) -> anyhow::Result<reqwest::Client> {
-    let proxy = crate::relay_proxy::proxy_for_relay(relay);
     build_client_with_proxy_choice(
         user_agent,
-        &resolve_proxy_choice(proxy.as_deref(), None),
+        &resolve_relay_proxy_choice(relay),
         ClientOptions {
             redirect: Some(redirect),
             ..ClientOptions::default()
@@ -388,4 +420,62 @@ pub(crate) fn vlm_http_client_with_timeout(
         .connect_timeout(connect)
         .timeout(total))?
         .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relay_with_base_url(base_url: &str) -> crate::settings::RelayProfile {
+        crate::settings::RelayProfile {
+            base_url: base_url.to_string(),
+            ..crate::settings::RelayProfile::default()
+        }
+    }
+
+    #[test]
+    fn relay_proxy_target_url_is_upstream_base_url() {
+        assert_eq!(
+            relay_proxy_target_url(&relay_with_base_url(" https://api.example.com/v1 ")),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(
+            relay_proxy_target_url(&relay_with_base_url("HTTP://10.0.0.8:8000/v1")),
+            Some("HTTP://10.0.0.8:8000/v1")
+        );
+        assert_eq!(relay_proxy_target_url(&relay_with_base_url("")), None);
+        assert_eq!(relay_proxy_target_url(&relay_with_base_url("api.example.com")), None);
+    }
+
+    /// #3220：供应商的上游地址要交给按 URL 求系统代理的那条路（Windows PAC），
+    /// 求得的代理就是 client 实际用的代理。
+    #[test]
+    fn relay_upstream_url_reaches_system_proxy_lookup() {
+        let relay = relay_with_base_url("https://api.example.com/v1");
+        let mut seen = None;
+        let choice = resolve_proxy_choice_with(None, relay_proxy_target_url(&relay), |url| {
+            seen = url.map(str::to_string);
+            Some("http://127.0.0.1:7890".to_string())
+        });
+        assert_eq!(seen.as_deref(), Some("https://api.example.com/v1"));
+        assert_eq!(choice, ProxyChoice::Explicit("http://127.0.0.1:7890".to_string()));
+    }
+
+    /// 供应商自己填了代理或设成直连时，不再去求系统代理。
+    #[test]
+    fn relay_proxy_override_skips_system_proxy_lookup() {
+        let lookup = |_: Option<&str>| -> Option<String> { panic!("不应求系统代理") };
+        assert_eq!(
+            resolve_proxy_choice_with(
+                Some("http://proxy.example:8080"),
+                Some("https://a.example"),
+                lookup
+            ),
+            ProxyChoice::Explicit("http://proxy.example:8080".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_choice_with(Some("direct"), Some("https://a.example"), lookup),
+            ProxyChoice::Direct
+        );
+    }
 }

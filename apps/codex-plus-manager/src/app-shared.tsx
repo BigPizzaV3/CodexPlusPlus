@@ -25,6 +25,7 @@ import {
   normalizeRelayProfile,
 } from "./relay-profile-editing";
 import { runningInstancesForProfile } from "./multi-launch-model";
+import { normalizeHiddenSidebarAgents } from "./sidebar-agents";
 import { CxBadge } from "./cx-layout";
 import type {
   Actions,
@@ -110,6 +111,13 @@ export const defaultSettings: BackendSettings = {
   codexAppDisableWorkView: false,
   codexAppPetRealMouseLook: false,
   codexAppActivityOverlayRight: false,
+  // 「请求避震」默认关闭（#3336），与 Rust 默认值一致。
+  protocolProxyAutoRetry: false,
+  protocolProxyAutoRetryMaxAttempts: 5,
+  protocolProxyAutoRetryIntervalSeconds: 2,
+  protocolProxyAutoRetryStatusCodes: [],
+  protocolProxyAutoRetryMode: "streaming",
+  protocolProxyAutoRetryCommitDelayMs: 1000,
   protocolProxyMapUnlistedModels: false,
   helperMaxRequestBodyMib: 128,
   upstreamStreamHeaderTimeoutSecs: null,
@@ -198,6 +206,7 @@ export const defaultSettings: BackendSettings = {
   relayTestModel: "gpt-5.4-mini",
   tools: {},
   activeTool: "codex",
+  hiddenSidebarAgents: [],
 };
 
 /** 请求来自哪个 Agent：网关记录带 agent 字段，Codex 直连代理的记录没有。 */
@@ -713,6 +722,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
   return syncLegacyRelayFields({
     ...defaultSettings,
     ...settings,
+    hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),
     ccsDbPath: (settings.ccsDbPath || "").trim(),
@@ -720,8 +730,20 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     weixinConnectProjectId: (settings.weixinConnectProjectId || "").trim(),
     dictation: normalizeDictationSettings(settings.dictation),
     relayProfilesEnabled: settings.relayProfilesEnabled !== false,
+    // 「请求避震」默认关闭：只有显式开启才生效，旧设置里存过 true 的照旧开着。
+    protocolProxyAutoRetry: settings.protocolProxyAutoRetry === true,
     // 默认关闭（opt-in），只有显式开启才生效。
     protocolProxyMapUnlistedModels: settings.protocolProxyMapUnlistedModels === true,
+    protocolProxyAutoRetryMaxAttempts: clampNumber(settings.protocolProxyAutoRetryMaxAttempts ?? 5, 0, 20),
+    protocolProxyAutoRetryMode:
+      settings.protocolProxyAutoRetryMode === "buffered"
+        ? "buffered"
+        : settings.protocolProxyAutoRetryMode === "streaming-legacy"
+          ? "streaming-legacy"
+          : "streaming",
+    protocolProxyAutoRetryCommitDelayMs: clampNumber(settings.protocolProxyAutoRetryCommitDelayMs ?? 1000, 0, 10000),
+    protocolProxyAutoRetryIntervalSeconds: clampNumber(settings.protocolProxyAutoRetryIntervalSeconds ?? 2, 0, 30),
+    protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(settings.protocolProxyAutoRetryStatusCodes),
     helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
     // 未设置（null / 缺失）表示用后端默认 120；设置了就按后端同样的 120~3600 区间收口。
     upstreamStreamHeaderTimeoutSecs:
@@ -751,6 +773,15 @@ function normalizeStepwiseProtocol(value: StepwiseProtocol | undefined): Stepwis
     || value === "anthropic_messages"
     ? value
     : "chat_completions";
+}
+
+/** 与 Rust `normalize_protocol_proxy_auto_retry_status_codes` 保持一致：400~599、去重升序、最多 20 个。 */
+export function normalizeRetryStatusCodes(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const codes = value
+    .map(Number)
+    .filter((status) => Number.isInteger(status) && status >= 400 && status <= 599);
+  return Array.from(new Set(codes)).sort((a, b) => a - b).slice(0, 20);
 }
 
 export function clampNumber(value: number, min: number, max: number): number {

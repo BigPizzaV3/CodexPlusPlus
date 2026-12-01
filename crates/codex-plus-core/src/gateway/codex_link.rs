@@ -3,7 +3,12 @@
 //! 能共享的 Codex 直连供应商（见 [`linkable`]）默认就在共享供应商里。gateway.json 只存一条引用记录：
 //! `linkedCodexRelay` 指向直连供应商的 id，外加价格、代理、限速、开关这些只属于共享供应商的设置；
 //! 地址、协议、Key、模型列表、模型资料、上下文窗口和自动压缩阈值归直连供应商所有，每次读 gateway.json
-//! 时从 settings.json 现取（[`sync`]），写盘时去掉（[`strip_for_storage`]），gateway.json 里没有第二份。
+//! 时从 settings.json 现取（[`sync`]），以 settings.json 为准。
+//!
+//! 兼容快照（#3358）：写盘时引用记录照旧版格式带一份连接资料（整份 `relay` 和窗口、阈值），只给不认识
+//! `linkedCodexRelay` 的旧版（2.8.0 及更早）降级后用；这一版读的时候先扔掉（[`take_snapshots`]），
+//! 再按 settings.json 整份现取，快照和现值不一样时顺手写回刷新。直连供应商暂时不能共享（没填连接资料）
+//! 时只存引用本身（[`strip_for_storage`]）。
 //! 在 Codex「连接与供应商」里改了，Claude 等经本地服务的 Agent 下一个请求就用上；删掉直连供应商，
 //! 共享里的这一项连同模型组、Agent 绑定里指向它的引用一起清掉。直连供应商还在、只是暂时不能共享
 //! （Key 清空了、改成了聚合或官方登录）时引用留着、不填连接资料（没有模型，不会被路由到），
@@ -114,13 +119,18 @@ pub fn ensure_unlinked(provider: &GatewayProvider) -> anyhow::Result<()> {
 /// 引用记录不能从共享供应商里单独删：它跟着直连供应商走。
 /// 例外是直连供应商暂时不能共享、引用里没填连接资料（没有地址）的：那时可以删，免得留一条空的。
 pub fn ensure_deletable(provider: &GatewayProvider) -> anyhow::Result<()> {
-    if provider.linked_codex_relay.is_some() && !provider.relay.base_url.trim().is_empty() {
+    if provider.linked_codex_relay.is_some() && has_connection(provider) {
         bail!(
             "「{}」引用的是 Codex 直连供应商，不能在这里删除：在 Codex「连接与供应商」里删掉它，这里会一起去掉；只是不想给某个 Agent 用，关掉它的开关即可",
             provider.relay.name
         );
     }
     Ok(())
+}
+
+/// 引用记录这次填上了直连供应商的连接资料（有地址）；暂时不能共享或没同步时没有。
+pub(crate) fn has_connection(provider: &GatewayProvider) -> bool {
+    !provider.relay.base_url.trim().is_empty()
 }
 
 /// 一次同步的结果。
@@ -233,7 +243,8 @@ fn auto_compact_of(relay: &RelayProfile) -> ProviderAutoCompact {
     ProviderAutoCompact { models, fallback: None }
 }
 
-/// 写盘前去掉引用记录里归直连供应商所有的部分：上游配置只留 id 和名字，窗口、压缩阈值不写。
+/// 去掉引用记录里归直连供应商所有的部分：上游配置只留 id 和名字，窗口、压缩阈值不留。
+/// 写盘时用于没填连接资料的引用（暂时不能共享、或这次没读到 settings.json）；读盘时用于扔掉兼容快照。
 pub(crate) fn strip_for_storage(provider: &mut Value) {
     let Some(object) = provider.as_object_mut() else {
         return;
@@ -249,6 +260,66 @@ pub(crate) fn strip_for_storage(provider: &mut Value) {
     for key in ["modelWindows", "contextWindow", "autoCompact"] {
         object.remove(key);
     }
+}
+
+/// gateway.json 里的这条记录是不是引用。
+pub(crate) fn is_link_record(provider: &Value) -> bool {
+    provider.get("linkedCodexRelay").is_some_and(Value::is_string)
+}
+
+/// 读 gateway.json 时扔掉引用记录里的兼容快照：内存里和以前一样只有引用本身，连接资料由 [`sync`] 从
+/// settings.json 现取，快照里的旧值不会被用上。返回扔掉前的记录（按共享供应商 id），读完后交给
+/// [`stale_snapshots`] 判断要不要刷新。
+pub(crate) fn take_snapshots(store: &mut Value) -> BTreeMap<String, Value> {
+    let mut snapshots = BTreeMap::new();
+    let Some(providers) = store.get_mut("providers").and_then(Value::as_array_mut) else {
+        return snapshots;
+    };
+    for provider in providers.iter_mut().filter(|provider| is_link_record(provider)) {
+        if let Some(id) = provider.pointer("/relay/id").and_then(Value::as_str) {
+            snapshots.insert(id.to_string(), provider.clone());
+        }
+        strip_for_storage(provider);
+    }
+    snapshots
+}
+
+/// 这次填上了连接资料的引用里，有没有哪条在 gateway.json 里的快照和现值不一样，或者还没有快照
+/// （2.9.0 写的只有引用本身）。有就要写回，让降级后的旧版拿到的是现值。
+///
+/// 比的是这一版写盘会写出的内容：现值 `relay` 的每个字段快照里都一样，快照里也没有现值已经没有的已知字段
+/// （快照多出的未知字段是更新版本写的，写盘时会原样保留，不算）；按模型窗口、默认窗口一样。压缩阈值由
+/// `relay.modelAutoCompact` 推出，比过 relay 就够，浮点数不参与比较，免得读写来回不一致反复写盘。
+pub(crate) fn stale_snapshots(gateway: &GatewaySettings, snapshots: &BTreeMap<String, Value>) -> bool {
+    gateway
+        .providers
+        .iter()
+        .filter(|provider| provider.linked_codex_relay.is_some() && has_connection(provider))
+        .any(|provider| {
+            let Some(stored) = snapshots.get(&provider.relay.id) else {
+                return true;
+            };
+            let Ok(current) = serde_json::to_value(provider) else {
+                return false;
+            };
+            let same_relay = match (
+                current.get("relay").and_then(Value::as_object),
+                stored.get("relay").and_then(Value::as_object),
+            ) {
+                (Some(current), Some(stored)) => {
+                    current.iter().all(|(key, value)| stored.get(key) == Some(value))
+                        && stored.keys().all(|key| {
+                            current.contains_key(key)
+                                || !crate::settings::RELAY_PROFILE_KNOWN_FIELDS.contains(&key.as_str())
+                        })
+                }
+                _ => false,
+            };
+            !same_relay
+                || ["modelWindows", "contextWindow"]
+                    .iter()
+                    .any(|key| current.get(key) != stored.get(key))
+        })
 }
 
 /// gateway.json 对应的 settings.json：默认位置的 gateway.json 用默认（可能被指针改过）的设置文件，

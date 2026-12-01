@@ -585,6 +585,35 @@
   width: 170px;
 }
 
+/* 状态码一行放不下：说明在上，编辑区在下 */
+
+.gw-retry-codes {
+  display: flex !important;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px !important;
+}
+
+.gw-retry-code {
+  cursor: pointer;
+}
+
+.gw-retry-code:hover {
+  color: var(--gw-err);
+}
+
+.gw-retry-input {
+  width: 140px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid hsl(var(--input));
+  border-radius: 7px;
+  background: hsl(var(--background));
+  color: var(--gw-ink);
+  font: inherit;
+  font-size: 12.5px;
+}
+
 @media (max-width: 760px) {
   .gw-tabs button {
     padding: 0 10px;
@@ -876,6 +905,17 @@
 
 .gw-select-item > span:not(.gw-avatar) {
   flex: 1;
+}
+
+.gw-select-provider-info {
+  display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.gw-select-provider-info small {
+  display: block;
+  color: var(--gw-mute);
 }
 
 .gw-select-item em {
@@ -2212,15 +2252,15 @@ body.gw-sorting * {
   grid-template-columns: auto minmax(0, 1fr);
 }
 
-/* Key 数量：钥匙图标 + 数字 */
-.shell .gw-key-count {
+/* Key 数量：钥匙图标 + 数字（「挑选」弹层挂在 .gw-portal 里，也要一样） */
+:is(.shell, .gw-portal) .gw-key-count {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-variant-numeric: tabular-nums;
 }
 
-.shell .gw-key-count svg {
+:is(.shell, .gw-portal) .gw-key-count svg {
   width: 13px;
   height: 13px;
   flex: none;
@@ -2448,17 +2488,17 @@ body.gw-sorting * {
 /* —— 订阅额度 —— */
 :is(.shell, .gw-portal) .gw-quota-badge,
 :is(.shell, .gw-portal) .gw-quota-window {
-  --gw-quota-color: var(--gw-ok);
+  --gw-quota-color: var(--gw-ok, hsl(var(--status-success, 144 44% 50%)));
 }
 
 :is(.shell, .gw-portal) .gw-quota-badge[data-tone="mid"],
 :is(.shell, .gw-portal) .gw-quota-window[data-tone="mid"] {
-  --gw-quota-color: var(--gw-warn);
+  --gw-quota-color: var(--gw-warn, hsl(var(--status-warning, 38 80% 58%)));
 }
 
 :is(.shell, .gw-portal) .gw-quota-badge[data-tone="low"],
 :is(.shell, .gw-portal) .gw-quota-window[data-tone="low"] {
-  --gw-quota-color: var(--gw-err);
+  --gw-quota-color: var(--gw-err, hsl(var(--status-error, 0 72% 64%)));
 }
 
 :is(.shell, .gw-portal) .gw-quota-badge {
@@ -2515,23 +2555,35 @@ body.gw-sorting * {
   color: var(--gw-mute);
 }
 
+:is(.shell, .gw-portal) .gw-quota-window:not([data-tone="unknown"]) i {
+  background: color-mix(in srgb, var(--gw-quota-color) 24%, transparent);
+}
+
+:is(.shell, .gw-portal) .gw-provider-reading-line [data-tone="warning"] {
+  color: hsl(var(--status-warning));
+}
+
+:is(.shell, .gw-portal) .gw-provider-reading-line [data-tone="danger"] {
+  color: hsl(var(--status-error));
+}
+
 :is(.shell, .gw-portal) .gw-quota-windows[data-compact] {
   gap: 5px 16px;
   margin-top: 4px;
   min-width: 0;
 }
 
-.shell .gw-quota-windows[data-compact] .gw-quota-window {
+:is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window {
   gap: 6px;
   font-size: 11.5px;
   white-space: nowrap;
 }
 
-.shell .gw-quota-windows[data-compact] .gw-quota-window b {
+:is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window b {
   min-width: 19px;
 }
 
-.shell .gw-quota-windows[data-compact] .gw-quota-window i {
+:is(.shell, .gw-portal) .gw-quota-windows[data-compact] .gw-quota-window i {
   width: 48px;
 }
 
@@ -3318,8 +3370,9 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 }
 
 .shell .gw-route-member-row {
+  --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto auto auto auto;
   display: grid;
-  grid-template-columns: 22px 22px minmax(0, 1fr) auto auto auto auto;
+  grid-template-columns: var(--gw-route-member-columns);
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -3331,6 +3384,37 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   color: var(--gw-ink);
   font: inherit;
   text-align: left;
+}
+
+.shell .gw-route-members[data-sortable="true"] .gw-route-member-row {
+  grid-template-columns: 24px var(--gw-route-member-columns);
+}
+
+.shell .gw-route-member-grip {
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+.shell .gw-route-member-grip[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.shell .gw-route-member[data-dragging] {
+  position: relative;
+  z-index: 1;
+}
+
+.shell .gw-route-member[data-dragging] .gw-route-member-row {
+  background: var(--gw-card);
+  box-shadow: 0 2px 8px hsl(var(--shadow-color) / 0.18);
+}
+
+.shell .gw-route-member[data-dragging] .gw-route-member-grip {
+  cursor: grabbing;
 }
 
 .shell button.gw-route-member-row {
@@ -3434,7 +3518,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 
 @media (max-width: 760px) {
   .shell .gw-route-member-row {
-    grid-template-columns: 22px 22px minmax(0, 1fr) auto;
+    --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto;
   }
 
   .shell .gw-route-member-row > .gw-quota-badge,
@@ -3692,27 +3776,49 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 }
 
 /* ChatGPT 账号的额度重置卡（折叠标记 + 展开后的逐张明细）。 */
-.shell .gw-reset-chip {
+:is(.shell, .gw-portal) .gw-provider-reading-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+:is(.shell, .gw-portal) .gw-provider-reading-line .gw-quota-windows[data-compact],
+:is(.shell, .gw-portal) .gw-provider-reading-line .gw-reset-chip {
+  margin-top: 0;
+}
+
+:is(.shell, .gw-portal) .gw-provider-quota-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+:is(.shell, .gw-portal) .gw-reset-chip {
   display: inline-flex;
   align-items: center;
   margin-left: 8px;
   padding: 0 7px;
   border: 1px solid var(--gw-line);
   border-radius: 999px;
-  color: var(--gw-mute);
+  color: var(--gw-mute, hsl(var(--muted-foreground)));
   font-size: 11.5px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.shell .gw-reset-chip[data-tone="ok"] {
+:is(.shell, .gw-portal) .gw-reset-chip[data-tone="ok"] {
   border-color: hsl(var(--status-success) / 0.35);
   background: hsl(var(--status-success) / 0.08);
-  color: var(--gw-ok);
+  color: var(--gw-ok, hsl(var(--status-success)));
 }
 
-.shell .gw-reset-chip[data-tone="none"] {
+:is(.shell, .gw-portal) .gw-reset-chip[data-tone="none"] {
   opacity: 0.7;
 }
 

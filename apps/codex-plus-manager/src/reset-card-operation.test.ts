@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   abandonResetCardOperation,
   beginResetCardOperation,
+  createResetCreditsAutoRefresh,
   finishResetCardOperation,
   pendingResetCardOperation,
   resetCardUsable,
@@ -71,4 +72,34 @@ test("放弃后另起新标识，损坏的记录也能清掉", () => {
   assert.throws(() => pendingResetCardOperation(disk, "b"));
   abandonResetCardOperation(disk, "b");
   assert.equal(beginResetCardOperation(disk, "b", () => "fresh"), "fresh");
+});
+
+test("list rows refresh reset credits once at a time and back off after an attempt", async () => {
+  let clock = 1_000;
+  const calls: string[] = [];
+  const published: string[] = [];
+  let fail = true;
+  const refresh = createResetCreditsAutoRefresh(
+    async (id: string) => {
+      calls.push(id);
+      if (fail) throw new Error("upstream down");
+      return { status: "ok", id };
+    },
+    (result) => published.push(result.id),
+    { retryMs: 60_000, now: () => clock },
+  );
+  refresh("a");
+  refresh("a");
+  assert.deepEqual(calls, ["a"]);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  refresh("a");
+  assert.deepEqual(calls, ["a"], "a failure is not retried on the next mount");
+  assert.deepEqual(published, []);
+  clock += 60_000;
+  fail = false;
+  refresh("a");
+  refresh("b");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, ["a", "a", "b"]);
+  assert.deepEqual(published, ["a", "b"]);
 });

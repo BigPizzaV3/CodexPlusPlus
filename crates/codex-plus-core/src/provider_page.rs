@@ -60,6 +60,9 @@ pub type ProviderGatewayHook = Arc<dyn Fn(&str, Value) -> Value + Send + Sync>;
 /// 页面可以调的网关命令。按 Agent 生效的几项只允许作用在 Codex 上（见 [`gateway_command_allowed`]）。
 pub const GATEWAY_PAGE_COMMANDS: &[&str] = &[
     "load_gateway",
+    "probe_provider_row_billing",
+    "load_gateway_balances",
+    "refresh_gateway_reset_credits",
     "create_gateway_provider",
     "update_gateway_provider",
     "save_gateway_provider_windows",

@@ -58,3 +58,32 @@ export function resetOutcomeSettled(outcome: unknown): boolean {
 export function abandonResetCardOperation(storage: Storage, providerId: string): void {
   storage.removeItem(key(providerId));
 }
+
+/** 列表行自动查过重置卡（尤其是失败）后，这么久之内不再自动打上游；用户在详情里点「刷新」不受影响。 */
+export const RESET_CREDITS_AUTO_RETRY_MS = 60_000;
+
+/**
+ * 列表行（概览、Codex / Claude 列表、挑选弹层）还没有重置卡读数时自动查一次：
+ * 同一家同时只发一个请求；返回的结果（成功或失败都带着网关数据）交给 `onResult` 发布；
+ * 查过之后 `retryMs` 内不再自动查，失败时不会每次挂载都打一次上游。
+ */
+export function createResetCreditsAutoRefresh<T>(
+  request: (id: string) => Promise<T>,
+  onResult: (result: T) => void,
+  { retryMs = RESET_CREDITS_AUTO_RETRY_MS, now = Date.now }: { retryMs?: number; now?: () => number } = {},
+): (id: string) => void {
+  const inflight = new Set<string>();
+  const attemptedAt = new Map<string, number>();
+  return (id) => {
+    if (inflight.has(id)) return;
+    const attempted = attemptedAt.get(id);
+    if (attempted !== undefined && now() - attempted < retryMs) return;
+    inflight.add(id);
+    void request(id)
+      .then(onResult, () => undefined)
+      .finally(() => {
+        attemptedAt.set(id, now());
+        inflight.delete(id);
+      });
+  };
+}

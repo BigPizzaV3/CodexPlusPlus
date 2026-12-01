@@ -1,6 +1,6 @@
 // 供应商卡片上的中转站（sub2api / new-api）倍率 / 余额。直连供应商和网关共享供应商共用：
 // 两边只是识别请求不同（直连传整个 profile，网关按 id 由后端取 Key）。
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw } from "lucide-react";
 import { t, tf } from "./i18n";
@@ -12,15 +12,12 @@ import {
   subscribeProviderBalances,
 } from "./provider-balances";
 import {
-  formatRelayAmount,
-  formatRelayMultiplier,
   mergeRelayBillingResult,
   newApiAccessHint,
   normalizeRelayBillingProbe,
   rememberRelayBillingNegative,
-  relayAppliedPeak,
+  relayBillingParts,
   relayPlatformLabel,
-  relayBalanceBadge,
   relayBillingCacheUsable,
   relayBillingNegativeCached,
   type RelayBillingCacheEntry,
@@ -32,6 +29,18 @@ type ProbeResponse = Partial<RelayBillingProbe> & { status?: string };
 // 识别结果在内存里缓存（余额会变；请求失败只记几分钟），明确不是的才记进 localStorage。
 const probeCache = new Map<string, RelayBillingCacheEntry>();
 const probeInflight = new Map<string, Promise<RelayBillingCacheEntry | null | undefined>>();
+/** 同一个键在几处同时显示（本地服务页一行、Codex / Claude 列表、概览）：谁查到了都推给其余几处。 */
+const probeListeners = new Map<string, Set<(entry: RelayBillingCacheEntry | null) => void>>();
+
+function subscribeProbe(key: string, listener: (entry: RelayBillingCacheEntry | null) => void): () => void {
+  const listeners = probeListeners.get(key) ?? new Set();
+  listeners.add(listener);
+  probeListeners.set(key, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) probeListeners.delete(key);
+  };
+}
 
 function storage(): Storage | null {
   try { return window.localStorage; } catch { return null; }
@@ -49,6 +58,7 @@ function requestProbe(key: string, request: () => Promise<ProbeResponse>): Promi
       if (entry) probeCache.set(key, entry);
       else probeCache.delete(key);
       if (negative !== "keep") rememberRelayBillingNegative(storage(), key, negative === "remember");
+      for (const listener of probeListeners.get(key) ?? []) listener(entry);
       return entry;
     })
     // 识别失败不打扰用户，卡片照常显示，只是没有倍率 / 余额。
@@ -102,6 +112,9 @@ export function useRelayBillingProbe(key: string, request: () => Promise<ProbeRe
   }, [key]);
 
   useEffect(() => { load(false); }, [load]);
+  useEffect(() => key ? subscribeProbe(key, (entry) => {
+    setState((current) => current.key === key ? { ...current, entry, settled: true } : current);
+  }) : undefined, [key]);
 
   const current = state.key === key ? state : null;
   return {
@@ -113,46 +126,6 @@ export function useRelayBillingProbe(key: string, request: () => Promise<ProbeRe
     loading: Boolean(current?.loading),
     refresh: () => load(true),
   };
-}
-
-function relayBillingParts(probe: RelayBillingProbe): { text: string; tone?: string }[] {
-  const { rate, usage } = probe;
-  const peak = relayAppliedPeak(rate);
-  const parts: { text: string; tone?: string }[] = [];
-  if (rate) {
-    parts.push({ text: tf("倍率 {0}", [formatRelayMultiplier(rate.multiplier)]) });
-    if (peak !== null) parts.push({ text: tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))]), tone: "warning" });
-  }
-  if (usage) {
-    if (!usage.isValid) parts.push({ text: t("Key 已失效"), tone: "danger" });
-    if (usage.remaining !== null) {
-      const amount = formatRelayAmount(usage.remaining, usage.unit);
-      const tone = usage.remaining <= 0 ? "danger" : undefined;
-      if (usage.kind === "keyQuota") {
-        parts.push({
-          text: usage.quotaLimit !== null
-            ? tf("Key 额度剩余 {0} / {1}", [amount, formatRelayAmount(usage.quotaLimit, usage.unit)])
-            : tf("Key 额度剩余 {0}", [amount]),
-          tone,
-        });
-      } else if (usage.kind === "subscription") {
-        parts.push({ text: usage.planName ? tf("{0} 剩余 {1}", [usage.planName, amount]) : tf("订阅剩余 {0}", [amount]), tone });
-      } else {
-        parts.push({ text: tf("余额 {0}", [amount]), tone });
-      }
-    } else if (usage.kind === "unlimited") {
-      parts.push({ text: t("Key 不限额度") });
-    } else if (usage.kind === "subscription" && usage.planName) {
-      parts.push({ text: usage.planName });
-    }
-    for (const rateLimit of usage.rateLimits) {
-      parts.push({
-        text: tf("{0} 剩 {1}", [rateLimit.window, formatRelayAmount(rateLimit.remaining, usage.unit)]),
-        tone: rateLimit.remaining <= 0 ? "danger" : undefined,
-      });
-    }
-  }
-  return parts;
 }
 
 function relayRateSource(probe: RelayBillingProbe): string {
@@ -182,7 +155,7 @@ function relayBillingTitle(probe: RelayBillingProbe, failure: RelayBillingFailur
   ].filter(Boolean).join("\n");
 }
 
-function RelayBillingRefreshButton({
+export function RelayBillingRefreshButton({
   loading,
   onRefresh,
   className = "",
@@ -252,55 +225,7 @@ function newApiAccessText(probe: RelayBillingProbe): { text: string; failed: boo
   if (!hint) return null;
   return hint.failed
     ? { text: tf("访问令牌查询余额失败：{0}", [hint.text]), failed: true }
-    : { text: t("配置访问令牌后可显示余额（展开供应商详情，在「访问令牌」里填写）"), failed: false };
-}
-
-/** 网关共享供应商右侧：和订阅账号的「套餐 + 额度条」同一位置、同一样式。只显示倍率，
- * 中转站类型（sub2api / new-api）放在悬停提示里；没有倍率时不显示，由调用方显示 Key 数。 */
-export function RelayBillingPoolLabel({ probe }: { probe: RelayBillingProbe }) {
-  if (!probe.platform || !probe.rate) return null;
-  const peak = relayAppliedPeak(probe.rate);
-  const platform = relayPlatformLabel(probe.platform);
-  const access = newApiAccessText(probe);
-  return (
-    <span className="gw-billing-label" title={[platform, relayBillingParts(probe).map((part) => part.text).join(" · "), relayRateSource(probe), access?.text ?? ""].filter(Boolean).join("\n")}>
-      {tf("倍率 {0}", [formatRelayMultiplier(probe.rate.multiplier)])}
-      {peak !== null ? <em>{tf("含高峰 ×{0}", [String(Number(peak.toFixed(4)))])}</em> : null}
-    </span>
-  );
-}
-
-export function RelayBillingPoolBadge({
-  probe,
-  failure = null,
-  loading,
-  onRefresh,
-}: {
-  probe: RelayBillingProbe;
-  failure?: RelayBillingFailure;
-  loading: boolean;
-  onRefresh: () => void;
-}) {
-  const badge = probe.usage ? relayBalanceBadge(probe.usage) : null;
-  const details = relayBillingParts(probe).map((part) => part.text).join("\n");
-  const access = newApiAccessText(probe);
-  return (
-    <span className="gw-billing-status">
-      {failure ? <em className="gw-billing-stale" title={relayBillingFailureText(failure)}>{t("暂时获取失败")}</em> : null}
-      {access?.failed ? <em className="gw-billing-stale" title={access.text}>{t("余额查询失败")}</em> : null}
-      {badge ? (
-        <span className="gw-quota-badge" data-tone={badge.tone} title={`${details}\n${relayBillingTitle(probe, failure)}`}>
-          {badge.ratio !== null ? <i style={{ "--gw-quota": `${Math.round(badge.ratio * 100)}%` } as CSSProperties} /> : null}
-          {probe.usage?.kind === "wallet" ? tf("余额 {0}", [badge.amount]) : tf("剩 {0}", [badge.amount])}
-        </span>
-      ) : probe.usage?.kind === "unlimited" ? (
-        <span className="gw-quota-badge" data-tone={probe.usage.isValid ? "ok" : "low"} title={[details, relayBillingTitle(probe), access?.text ?? ""].filter(Boolean).join("\n")}>
-          {t("Key 不限额度")}
-        </span>
-      ) : null}
-      <RelayBillingRefreshButton loading={loading} onRefresh={onRefresh} />
-    </span>
-  );
+    : { text: t("配置访问令牌后可显示余额（打开这个供应商的编辑弹窗，在「访问令牌」里填写）"), failed: false };
 }
 
 /**
@@ -330,27 +255,8 @@ export function useProviderBalance(id: string, enabled: boolean) {
   };
 }
 
-/** 共享供应商右侧的厂商余额：样式与中转站余额一致（同一个徽章和刷新按钮）。 */
-export function ProviderBalancePoolBadge({
-  balance,
-  loading,
-  onRefresh,
-}: {
-  balance: ProviderBalance;
-  loading: boolean;
-  onRefresh: () => void;
-}) {
-  const amount = typeof balance.amount === "number" && Number.isFinite(balance.amount) ? balance.amount : null;
-  return (
-    <span className="gw-billing-status">
-      {amount !== null ? (
-        <span className="gw-quota-badge" data-tone={amount <= 0 ? "low" : "ok"} title={t("余额接口查询，和「用量」页、托盘面板同一来源")}>
-          {tf("余额 {0}", [formatRelayAmount(amount, balance.currency)])}
-        </span>
-      ) : (
-        <em className="gw-billing-stale" title={t(balance.error || "查不到")}>{t("暂时获取失败")}</em>
-      )}
-      <RelayBillingRefreshButton loading={loading} onRefresh={onRefresh} title={t("刷新余额")} />
-    </span>
-  );
+/** 供应商行上倍率 / 余额那一行的悬停提示：中转站类型、倍率和余额的来源、上次失败的原因、访问令牌提示。 */
+export function relayBillingHoverText(probe: RelayBillingProbe | null, failure: RelayBillingFailure = null): string {
+  if (!probe?.platform) return failure ? relayBillingFailureText(failure) : "";
+  return [relayPlatformLabel(probe.platform), relayBillingTitle(probe, failure), newApiAccessText(probe)?.text ?? ""].filter(Boolean).join("\n");
 }

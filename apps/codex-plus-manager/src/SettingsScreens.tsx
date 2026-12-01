@@ -1,7 +1,7 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { ConfigDoctorPanel } from "./ConfigDoctorPanel";
@@ -32,8 +32,8 @@ import type {
 import {
   APP_LOGO_URL,
   autoTakeoverView,
-  clampNumber,
   healthItems,
+  normalizeRetryStatusCodes,
   SettingsAutoSave,
   StatusBadge,
   statusLabel,
@@ -41,9 +41,57 @@ import {
   TaskProgressBox,
   ToggleVisual,
 } from "./app-shared";
+import { numberInputOnChange, numberInputOnCommit } from "./clamped-number-input";
+import {
+  normalizeHiddenSidebarAgents,
+  toggleSidebarAgentHidden,
+  type ToggleableSidebarAgent,
+} from "./sidebar-agents";
+
+/** 本地服务设置里的数字框：输入中允许空值和未完成数字，失焦后再按区间收口。 */
+function ClampedUnitNumberInput({
+  value,
+  min,
+  max,
+  unit,
+  onCommit,
+  step = 1,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  unit: string;
+  onCommit: (next: number) => void;
+  step?: number;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <label className="gw-unit-input">
+      <input
+        max={max}
+        min={min}
+        onBlur={(event) => {
+          const next = numberInputOnCommit(event.currentTarget.value, min, max);
+          setDraft(null);
+          if (next !== value) onCommit(next);
+        }}
+        onChange={(event) => {
+          const raw = event.currentTarget.value;
+          setDraft(raw);
+          const next = numberInputOnChange(raw, min, max);
+          if (next != null && next !== value) onCommit(next);
+        }}
+        step={step}
+        type="number"
+        value={draft ?? String(value)}
+      />
+      <span>{unit}</span>
+    </label>
+  );
+}
 
 /**
- * 新旧两套共用的本地服务设置：服务状态、请求体上限。放在「网关 → 网关设置」，
+ * 新旧两套共用的本地服务设置：服务状态、请求体上限、首字等待上限。放在「网关 → 网关设置」，
  * 按网关设置的行样式排版；改的是 settings.json（随主窗口的设置一起自动保存）。
  */
 export function SharedServiceSettings({
@@ -64,19 +112,6 @@ export function SharedServiceSettings({
   // 本地服务的地址与运行状态在上面「监听地址」已经有了，这里只列协议转换与调试连接。
   const health = healthItems(overview).filter((item) => item.title === t("协议转换") || item.title === t("调试连接状态"));
   const tone = (item: (typeof health)[number]) => (["running", "connected", "ok"].includes(item.status) ? "ok" : item.ok ? undefined : "warning");
-  const number = (value: number, min: number, max: number, unit: string, apply: (next: number) => void, step = 1) => (
-    <label className="gw-unit-input">
-      <input
-        max={max}
-        min={min}
-        onChange={(event) => apply(clampNumber(Number(event.currentTarget.value), min, max))}
-        step={step}
-        type="number"
-        value={value}
-      />
-      <span>{unit}</span>
-    </label>
-  );
   const sharedHint = t("本地服务和旧版本地协议代理共用这些设置");
   const rows = (
     <>
@@ -90,14 +125,27 @@ export function SharedServiceSettings({
         title={t("请求体上限")}
         tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
       >
-        {number(form.helperMaxRequestBodyMib, 32, 512, "MiB", (next) => onFormChange({ ...form, helperMaxRequestBodyMib: next }), 16)}
+        <ClampedUnitNumberInput
+          max={512}
+          min={32}
+          onCommit={(next) => onFormChange({ ...form, helperMaxRequestBodyMib: next })}
+          step={16}
+          unit="MiB"
+          value={form.helperMaxRequestBodyMib}
+        />
       </CxRow>
       <CxRow
         detail={t("默认 120 秒；首字经常超过 120s 的上游（长推理模型、慢中转）可调到 300~600，超时仍会先换其他供应商。保存后立即对本地代理生效。")}
         title={t("上游首字等待上限")}
         tooltip={t("流式请求等上游返回响应头的上限，超时后网关报 502。下限 120 秒（兜底真正卡死的连接），上限 3600 秒。")}
       >
-        {number(form.upstreamStreamHeaderTimeoutSecs ?? 120, 120, 3600, t("秒"), (next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next }))}
+        <ClampedUnitNumberInput
+          max={3600}
+          min={120}
+          onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
+          unit={t("秒")}
+          value={form.upstreamStreamHeaderTimeoutSecs ?? 120}
+        />
       </CxRow>
     </>
   );
@@ -116,6 +164,156 @@ export function SharedServiceSettings({
         <CxCard>{rows}</CxCard>
       </CxSection>
     </div>
+  );
+}
+
+/**
+ * 「请求避震」：上游出错时由 Codex++ 在本地退避重试。放在「本地服务 → 服务与接入」的本地服务选项下面，
+ * 改的是 settings.json（随主窗口的设置一起自动保存）。默认关闭（#3336）；开着时只对当前这个模型退避，
+ * 让位于单模型冷却（#3229）。参数默认值够用，收进折叠区，摘要里显示当前值。
+ */
+export function RequestRetrySettings({
+  form,
+  onFormChange,
+}: {
+  form: BackendSettings;
+  onFormChange: (value: BackendSettings) => void;
+}) {
+  const [retryStatusInput, setRetryStatusInput] = useState("");
+  const setRetryStatusCodes = (codes: number[]) =>
+    onFormChange({ ...form, protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(codes) });
+  const addRetryStatusCodes = () => {
+    const next = retryStatusInput.split(/[,，\s]+/).map(Number);
+    if (!normalizeRetryStatusCodes(next).length) return;
+    setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...next]);
+    setRetryStatusInput("");
+  };
+  const retry = form.protocolProxyAutoRetry;
+  const retryModeLabel = form.protocolProxyAutoRetryMode === "buffered" ? t("整段缓冲") : form.protocolProxyAutoRetryMode === "streaming-legacy" ? t("流式（旧行为）") : t("流式（推荐）");
+  return (
+    <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("请求避震")}</span>}>
+      <CxCard>
+        <CxRow
+          detail={retry
+            ? t("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型，用尽后再把错误交给 Agent。")
+            : t("默认关闭：上游出错时由 Codex 自己重试（request_max_retries / stream_max_retries）或直接报错。")}
+          title={t("启用请求避震")}
+          tooltip={t("开启后，经本地服务和旧版本地协议代理的请求遇到所选 HTTP 状态码、或 200 之后在流里报过载时，Codex++ 先在本地退避，再对同一个供应商的同一个模型重发；有 Retry-After 时取它和退避间隔里较长的那个。上游明说额度耗尽或登录失效、要求等待超过 30 秒、这个模型或 Key 已在冷却时不重试；聚合里还有别的候选时先换候选，最后一个才在本地退避。这是在 Codex 自己的重试之外又加的一层：重试用尽后 Codex 还会按 request_max_retries / stream_max_retries 再试，两层次数相乘。开启时建议把 Codex 的这两项保持默认或调低。")}
+        >
+          <Switch label={t("启用请求避震")} on={retry} onToggle={() => onFormChange({ ...form, protocolProxyAutoRetry: !retry })} />
+        </CxRow>
+        {retry ? (
+          <details className="cx-set-disclosure">
+            <summary>
+              {t("重试参数")}
+              <span className="cx-set-summary-hint">
+                {[tf("最多 {0} 次", [form.protocolProxyAutoRetryMaxAttempts]), tf("间隔 {0} 秒", [form.protocolProxyAutoRetryIntervalSeconds]), retryModeLabel].join(" · ")}
+              </span>
+            </summary>
+            <CxRow detail={t("0–20 次；次数用尽后把错误交给 Agent。")} title={t("最多自动重试次数")}>
+              <ClampedUnitNumberInput
+                max={20}
+                min={0}
+                onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryMaxAttempts: next })}
+                unit={t("次")}
+                value={form.protocolProxyAutoRetryMaxAttempts}
+              />
+            </CxRow>
+            <CxRow detail={t("之后按 2 倍退避，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>
+              <ClampedUnitNumberInput
+                max={30}
+                min={0}
+                onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryIntervalSeconds: next })}
+                unit={t("秒")}
+                value={form.protocolProxyAutoRetryIntervalSeconds}
+              />
+            </CxRow>
+            <CxRow
+              detail={form.protocolProxyAutoRetryMode === "buffered"
+                ? t("始终由代理重试，但要等整段生成完才显示。")
+                : form.protocolProxyAutoRetryMode === "streaming-legacy"
+                  ? t("旧版流式行为，仅在新版有问题时使用。")
+                  : t("保留实时输出；正文出现前遇到过载由代理重试。")}
+              title={t("避震模式")}
+              tooltip={t("流式：保留实时输出，正文提交前遇到过载由代理重试，之后交给 Codex；「首字提交延迟」为出现正文后再缓冲的时长，0 表示立即提交。整段缓冲：始终由代理重试，但要等整段生成完才显示。")}
+            >
+              <AppSelect
+                className="cx-set-select"
+                label={t("避震模式")}
+                onChange={(next) => onFormChange({ ...form, protocolProxyAutoRetryMode: next })}
+                options={[
+                  { value: "streaming", label: t("流式（推荐）"), hint: t("保留实时输出；正文出现前遇到过载由代理重试。") },
+                  { value: "streaming-legacy", label: t("流式（旧行为）"), hint: t("旧版流式行为，仅在新版有问题时使用。") },
+                  { value: "buffered", label: t("整段缓冲"), hint: t("始终由代理重试，但要等整段生成完才显示。") },
+                ]}
+                size="sm"
+                value={form.protocolProxyAutoRetryMode}
+                menuWidth={300}
+              />
+            </CxRow>
+            {form.protocolProxyAutoRetryMode === "streaming" ? (
+              <CxRow detail={t("出现正文后再缓冲的时长，0 表示立即提交。")} title={t("首字提交延迟")}>
+                <ClampedUnitNumberInput
+                  max={10000}
+                  min={0}
+                  onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryCommitDelayMs: next })}
+                  step={100}
+                  unit="ms"
+                  value={form.protocolProxyAutoRetryCommitDelayMs}
+                />
+              </CxRow>
+            ) : null}
+            <CxRow detail={t("命中时退避重发。默认不选；常用 429（限流）和 5xx（服务端故障）。走本地服务时 429 交给单模型冷却，不在这里重发。")} title={t("重试的 HTTP 状态码")} />
+            {/* 状态码编辑不能放进 <label>：WebKit 会把点击转发给第一个按钮，一次删掉两个状态码。 */}
+            <div className="cx-set-block">
+              <div className="gw-retry-codes" role="group" aria-label={t("重试的 HTTP 状态码")}>
+                {form.protocolProxyAutoRetryStatusCodes.map((status) => (
+                  <button
+                    className="gw-chip gw-retry-code"
+                    key={status}
+                    onClick={() => setRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes.filter((item) => item !== status))}
+                    title={t("点击移除")}
+                    type="button"
+                  >
+                    {status} ×
+                  </button>
+                ))}
+                <input
+                  aria-label={t("输入状态码后回车")}
+                  className="gw-retry-input"
+                  inputMode="numeric"
+                  onChange={(event) => setRetryStatusInput(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      addRetryStatusCodes();
+                    }
+                  }}
+                  placeholder={t("加状态码，回车")}
+                  value={retryStatusInput}
+                />
+                <button
+                  className="cx-secondary"
+                  onClick={() => setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...COMMON_RETRY_STATUS_CODES])}
+                  type="button"
+                >
+                  {t("填入常用")}
+                </button>
+                {form.protocolProxyAutoRetryStatusCodes.length > 0 ? (
+                  <button
+                    className="cx-secondary"
+                    onClick={() => setRetryStatusCodes([])}
+                    type="button"
+                  >
+                    {t("清空")}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </details>
+        ) : null}
+      </CxCard>
+    </CxSection>
   );
 }
 
@@ -516,6 +714,7 @@ export function GlobalSettingsScreen({
   sections,
   dirty,
   form,
+  onFormChange,
   settings,
   theme,
   themePreference,
@@ -531,6 +730,7 @@ export function GlobalSettingsScreen({
   onOpenTour: () => void;
   dirty: boolean;
   form: BackendSettings;
+  onFormChange: Dispatch<SetStateAction<BackendSettings>>;
   settings: SettingsResult | null;
   theme: Theme;
   themePreference: ThemePreference;
@@ -541,6 +741,16 @@ export function GlobalSettingsScreen({
   const shown = (id: string) => sections.includes(id);
   const trayPanel = useBackendToggle("tray_panel_enabled", "set_tray_panel_enabled");
   const lightweight = useBackendToggle("lightweight_mode_enabled", "set_lightweight_mode_enabled");
+  const hiddenAgentSet = useMemo(
+    () => new Set(normalizeHiddenSidebarAgents(form.hiddenSidebarAgents)),
+    [form.hiddenSidebarAgents],
+  );
+  const sidebarAgentOptions: Array<{ id: ToggleableSidebarAgent; label: string; detail: string }> = [
+    { id: "codex", label: "Codex", detail: t("连接与供应商、拓展、插件、微信连接与多开") },
+    { id: "claude", label: "Claude Code", detail: t("命令行版供应商配置与本地服务接入") },
+    { id: "claude-desktop", label: "Claude Desktop", detail: t("桌面版供应商配置、Desktop 增强与拓展") },
+  ];
+  const visibleAgentCount = sidebarAgentOptions.filter((item) => !hiddenAgentSet.has(item.id)).length;
   const themeOptions: AppSelectOption<ThemePreference>[] = [
     { value: "system", label: t("跟随系统") },
     { value: "light", label: t("浅色") },
@@ -563,6 +773,34 @@ export function GlobalSettingsScreen({
               <AppSelect ariaLabel={t("界面主题")} className="cx-set-select" onChange={(value) => actions.setThemePreference(value)} options={themeOptions} size="sm" value={themePreference} />
             </CxRow>
             <DisplaySettings />
+          </CxCard>
+        </CxSection>
+        <CxSection title={t("显示的 Agent")}>
+          <CxCard>
+            {sidebarAgentOptions.map((agent) => {
+              const visible = !hiddenAgentSet.has(agent.id);
+              const isLastVisible = visible && visibleAgentCount <= 1;
+              return (
+                <CxRow
+                  detail={isLastVisible ? t("至少保留一个显示的 Agent") : agent.detail}
+                  key={agent.id}
+                  title={agent.label}
+                >
+                  <Switch
+                    disabled={isLastVisible}
+                    label={tf("显示 {0}", [agent.label])}
+                    on={visible}
+                    onToggle={() => {
+                      onFormChange((current) => {
+                        const currentlyHidden = normalizeHiddenSidebarAgents(current.hiddenSidebarAgents).includes(agent.id);
+                        const next = toggleSidebarAgentHidden(current.hiddenSidebarAgents, agent.id, currentlyHidden);
+                        return next ? { ...current, hiddenSidebarAgents: next } : current;
+                      });
+                    }}
+                  />
+                </CxRow>
+              );
+            })}
           </CxCard>
         </CxSection>
         <CxSection title={t("窗口与托盘")}>
@@ -751,6 +989,7 @@ function formatBytes(bytes: number) {
 }
 
 /** 「填入常用」：限流与常见的服务端/网关瞬时错误。 */
+const COMMON_RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
 
 function codexExtraArgsToInput(args: string[] | undefined) {
   return (args ?? []).join("\n");

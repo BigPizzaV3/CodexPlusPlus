@@ -77,6 +77,7 @@ pub struct GatewayRequest<'a> {
     pub user_agent: Option<&'a str>,
     pub session_headers: ProxySessionHeaders<'a>,
     pub live_request_id: Option<&'a str>,
+    pub auto_retry: bool,
     pub is_stream: bool,
     /// 发给上游的 Responses 路径：`/responses`，或旧版 Codex 远程压缩的 `/responses/compact`。
     pub upstream_path: &'a str,
@@ -305,7 +306,7 @@ async fn open_candidates(
                     trace.wire_api = "AnthropicMessages".to_string();
                     attempt_native(candidate, passthrough, &request).await
                 }
-                None => attempt_pipeline(settings, candidate, &request).await,
+                None => attempt_pipeline(settings, candidate, &request, has_more).await,
             };
             let failure = match attempt {
                 Ok(Attempt::Success(mut upstream)) => {
@@ -669,10 +670,13 @@ enum AttemptError {
     Transport(anyhow::Error),
 }
 
+/// `has_more`：这个候选失败后还有没有别的候选可换。有的话「请求避震」不在本地对 HTTP 错误退避，
+/// 交回这里立即换下一个。
 async fn attempt_pipeline(
     settings: &BackendSettings,
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
+    has_more: bool,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
     if candidate.relay.protocol == RelayProtocol::Responses {
@@ -775,6 +779,12 @@ async fn attempt_pipeline(
     let forced = ForcedRelay {
         relay,
         upstream_model: Some(candidate.upstream_model.clone()),
+        auto_retry: request.auto_retry,
+        // 「请求避震」只对这个候选（这个 Key、这个模型）退避，并让位于 #3229 的冷却。
+        gateway_retry: Some(crate::protocol_proxy::GatewayRetryScope {
+            key: candidate.key.clone(),
+            has_more_candidates: has_more,
+        }),
     };
     let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
         &body,
@@ -834,7 +844,7 @@ pub(crate) async fn attempt_once(
             .context("读取本地服务额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request).await {
+    let upstream = match attempt_pipeline(settings, candidate, request, false).await {
         Ok(Attempt::Success(upstream)) => (upstream, None),
         Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
         Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),

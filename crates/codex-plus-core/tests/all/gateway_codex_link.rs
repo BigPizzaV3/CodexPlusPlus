@@ -1,5 +1,5 @@
-//! Codex 直连供应商在共享供应商里是「引用」不是复制：gateway.json 只存引用记录，
-//! 地址、Key、模型这些每次读取时从 settings.json 现取；删掉直连供应商，共享里的这一项连同引用一起去掉。
+//! Codex 直连供应商在共享供应商里是「引用」不是复制：地址、Key、模型这些每次读取时从 settings.json 现取
+//! （gateway.json 里另有一份只给旧版降级用的兼容快照，这一版不用）；删掉直连供应商，共享里的这一项连同引用一起去掉。
 
 use std::collections::BTreeMap;
 
@@ -119,15 +119,79 @@ fn eligible_direct_profiles_are_shared_by_reference_not_copied() {
     assert_eq!(provider.relay.api_key, "sk-direct-a");
     assert_eq!(route::relay_models(&provider.relay), vec!["model-a", "model-b"]);
 
-    // 读一次就写回了引用记录（id 从此固定），但连接资料不进 gateway.json。
+    // 读一次就写回了引用记录（id 从此固定），连带一份给旧版降级用的连接资料快照（#3358）。
     let text = gateway_text(&fixture);
     assert!(text.contains("\"linkedCodexRelay\": \"relay-a\""), "{text}");
-    for secret in ["sk-direct-a", "relay-a.direct.test", "model-b"] {
-        assert!(!text.contains(secret), "gateway.json 里不该有 {secret}：{text}");
+    for field in ["sk-direct-a", "relay-a.direct.test", "model-b"] {
+        assert!(text.contains(field), "gateway.json 的兼容快照里该有 {field}：{text}");
     }
-    // 再读、再写别的设置也不会把它们写进去。
+    // 再写别的设置，快照照旧留着。
     set_provider_enabled(&fixture.gateway, "kimi", false).unwrap();
-    assert!(!gateway_text(&fixture).contains("sk-direct-a"));
+    assert!(gateway_text(&fixture).contains("sk-direct-a"));
+}
+
+/// #3358：2.9.0 把引用记录剥成只剩 id 和名字，不认识 `linkedCodexRelay` 的 2.8.0 降级后地址、Key 全空。
+/// 现在落盘带一份旧版格式的连接资料快照；这一版读回时不用它，仍以 settings.json 为准。
+#[test]
+fn linked_entries_keep_a_snapshot_for_older_versions_but_read_settings() {
+    let fixture = fixture();
+    save_profiles(&fixture, vec![direct("relay-a", "Relay A", "sk-a", &["model-a", "model-b"])]);
+    let id = linked_id(&fixture.gateway, "relay-a");
+
+    // 落盘的引用记录里有地址、Key、模型列表。
+    let text = gateway_text(&fixture);
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record = value["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["linkedCodexRelay"] == "relay-a")
+        .unwrap();
+    let relay = record["relay"].to_string();
+    for field in ["https://relay-a.direct.test/v1", "sk-a", "model-b"] {
+        assert!(relay.contains(field), "快照里该有 {field}：{relay}");
+    }
+
+    // 模拟 2.8.0：不认识 `linkedCodexRelay`（当作普通供应商）、也没有直连供应商可查，照样拿到地址和 Key。
+    let old = tempfile::tempdir().unwrap();
+    let mut legacy = value.clone();
+    for provider in legacy["providers"].as_array_mut().unwrap() {
+        provider.as_object_mut().unwrap().remove("linkedCodexRelay");
+    }
+    std::fs::write(old.path().join("gateway.json"), legacy.to_string()).unwrap();
+    let legacy = GatewayStore::at(old.path().join("gateway.json")).load().unwrap();
+    let provider = legacy.provider(&id).unwrap();
+    assert_eq!(provider.relay.base_url, "https://relay-a.direct.test/v1");
+    assert_eq!(provider.relay.api_key, "sk-a");
+    assert_eq!(route::relay_models(&provider.relay), vec!["model-a", "model-b"]);
+
+    // 在 Codex 里换了 Key：读回的是新 Key，快照也顺手刷新成新 Key。
+    edit_profile(&fixture, "relay-a", |relay| {
+        // 同编辑页：清掉 config / auth 快照，保存时按字段重新生成。
+        relay.config_contents.clear();
+        relay.auth_contents.clear();
+        relay.api_key = "sk-b".into();
+        relay.api_keys.clear();
+        relay.active_api_key_id.clear();
+    });
+    let gateway = fixture.gateway.load().unwrap();
+    assert_eq!(gateway.provider(&id).unwrap().relay.api_key, "sk-b");
+    let text = gateway_text(&fixture);
+    assert!(text.contains("sk-b") && !text.contains("sk-a"), "{text}");
+
+    // 快照被改成别的值（例如旧版降级时改过）：读回仍以 settings.json 为准，并刷新回现值。
+    std::fs::write(&fixture.gateway.path, text.replace("sk-b", "sk-stale")).unwrap();
+    let gateway = fixture.gateway.load().unwrap();
+    assert_eq!(gateway.provider(&id).unwrap().relay.api_key, "sk-b");
+    let text = gateway_text(&fixture);
+    assert!(text.contains("sk-b") && !text.contains("sk-stale"), "{text}");
+
+    // 现值没变时只读不写。
+    let before = std::fs::metadata(&fixture.gateway.path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fixture.gateway.load().unwrap();
+    assert_eq!(std::fs::metadata(&fixture.gateway.path).unwrap().modified().unwrap(), before);
+    assert_eq!(gateway_text(&fixture), text);
 }
 
 #[test]
@@ -168,7 +232,9 @@ fn edits_to_the_direct_profile_reach_routing_and_model_lists_immediately() {
     assert!(!exposed.iter().any(|model| model.ends_with("model-a")), "{exposed:?}");
     let pool = route::pool_models(&gateway, binding);
     assert!(pool.iter().any(|model| model.ends_with("model-z")), "{pool:?}");
-    assert!(!gateway_text(&fixture).contains("sk-new"));
+    // gateway.json 里的兼容快照跟着刷新成现值（#3358）。
+    let text = gateway_text(&fixture);
+    assert!(text.contains("sk-new") && !text.contains("sk-old"), "{text}");
 }
 
 #[test]
@@ -484,4 +550,39 @@ fn missing_settings_file_leaves_links_alone() {
     std::fs::remove_file(fixture.gateway.path.with_file_name("settings.json")).unwrap();
     let gateway = fixture.gateway.load().unwrap();
     assert_eq!(gateway.provider(&id).unwrap().linked_codex_relay.as_deref(), Some("relay-a"));
+}
+
+/// #3343：官方登录供应商带 `officialAccountRef`（指向本地服务里的账号）时，判断能不能共享要查凭据，
+/// 查凭据又读默认位置的 gateway.json。以前这层嵌套读取又去同步引用，无限递归，2.9.0 一启动就栈溢出。
+#[test]
+fn official_account_ref_does_not_recurse_while_syncing_links() {
+    let _state = crate::common::IsolatedTestState::new();
+    let gateway = GatewayStore::default();
+    let _ = std::fs::remove_file(&gateway.path);
+    create_provider(&gateway, &pool_input("Kimi", "https://api.kimi.test/v1", "kimi-k3"), "preset:kimi", None)
+        .unwrap();
+    let settings = SettingsStore::new(codex_plus_core::paths::default_settings_path());
+    let mut state = settings.load().unwrap();
+    state.relay_profiles = vec![
+        RelayProfile {
+            id: "relay-official".into(),
+            name: "OpenAI Official".into(),
+            relay_mode: RelayMode::Official,
+            protocol: RelayProtocol::Responses,
+            // 用户机器上写进去的是 auth.json 的 `auth_mode` 值，不是本地服务里的账号 id。
+            official_account_ref: "chatgpt".into(),
+            ..RelayProfile::default()
+        },
+        direct("relay-a", "Relay A", "sk-a", &["model-a"]),
+    ];
+    settings.save(&state).unwrap();
+
+    let loaded = gateway.load().unwrap();
+    let linked: Vec<&str> = loaded
+        .providers
+        .iter()
+        .filter_map(|provider| provider.linked_codex_relay.as_deref())
+        .collect();
+    assert_eq!(linked, vec!["relay-a"], "官方登录供应商照旧不共享，其余照常引用");
+    std::fs::remove_file(&gateway.path).unwrap();
 }

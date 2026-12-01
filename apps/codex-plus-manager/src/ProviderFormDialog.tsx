@@ -66,6 +66,7 @@ export function ProviderFormDialog({
   windowsEntry,
   onEditWindows,
   keyList,
+  accessField,
   submitLabel,
   defaultProtocol,
   renderTabs,
@@ -83,6 +84,8 @@ export function ProviderFormDialog({
   onEditWindows?: (models: string[]) => void;
   /** 编辑时直接内嵌交互式 Key 列表（可添加、替换、删除、测试单个 Key）。 */
   keyList?: ReactNode;
+  /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
+  accessField?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
@@ -344,6 +347,7 @@ export function ProviderFormDialog({
                 </div>
               ))}
             </div>
+            {editing ? accessField : null}
             </> : (
               <label className="pf-field">
                 <span>{t("HTTP 代理")}</span>
@@ -480,11 +484,11 @@ export function ProviderFormDialog({
 /** 「从上游获取」的勾选列表最多画这么多行，多的靠搜索。 */
 const PICKER_LIMIT = 500;
 
-type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
+export type PickerState = { rows: PickerRow[]; selected: Set<string>; query: string; fetched: number };
 
 /** 「从上游获取」的勾选列表：先列已在列表里的（默认勾上，取消勾选表示移除；上游没有的标出来），
  * 再列上游新增的（默认不勾）。可搜索，「全选 / 全不选」只作用于搜索结果里的新增模型。 */
-function ModelPicker({
+export function ModelPicker({
   picker,
   setPicker,
   onApply,

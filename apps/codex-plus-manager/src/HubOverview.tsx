@@ -24,6 +24,7 @@ import { AgentConnectDialog } from "./GatewayAgents";
 import { busyLinks, liveFlowRoutes, flowRoutePosition, flowAgent, pulseHops, type FlowEntry, type LiveFlowRoute } from "./request-flow-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
 import { ProviderAdder } from "./GatewayProviders";
+import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import "./HubOverview.css";
 import { CxCard, CxEmpty, CxSection, CxStats } from "./cx-layout";
 
@@ -161,7 +162,9 @@ export function HubOverview({
                 {tf("导入直连模式的 {0} 个供应商", [pendingImports])}
               </button>
             ) : null}
-            {providers.map((provider) => (
+            {providers.map((provider) => {
+              const entry = payload?.pool.find((item) => item.id === provider.id);
+              return (
               <button className="hub-node" data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => openProvider(provider.id)} title={provider.name} type="button">
                 <i className="flow-provider-mark" aria-hidden="true" />
                 <Avatar baseUrl={provider.baseUrl} name={provider.name} size="sm" />
@@ -170,13 +173,20 @@ export function HubOverview({
                     <span className="hub-node-name">{provider.name}</span>
                     {provider.status.state === "cooling" ? <i className="hub-dot" data-tone="warn" /> : null}
                   </strong>
-                  <small data-state={provider.status.state}>
-                    {provider.status.state === "idle" ? <KeyCount count={provider.keyCount} /> : <MemberStatusLabel status={provider.status} />}
-                  </small>
+                  {provider.status.state !== "idle" || !entry ? (
+                    <small data-state={provider.status.state}>
+                      {provider.status.state === "idle" ? <KeyCount count={provider.keyCount} /> : <MemberStatusLabel status={provider.status} />}
+                    </small>
+                  ) : null}
+                  {entry ? <span className="hub-provider-readings">
+                    <span>{providerRowSubtitle(entry, payload)}</span>
+                    <ProviderRowReadings entry={entry} />
+                  </span> : null}
                 </span>
                 {provider.calls !== null ? <span className="hub-node-num">{provider.calls}</span> : null}
               </button>
-            ))}
+              );
+            })}
             <button className="hub-node hub-node-ghost" onClick={() => setAdding("provider")} type="button">
               <Plus aria-hidden="true" className="h-4 w-4" />
               {t("添加供应商")}

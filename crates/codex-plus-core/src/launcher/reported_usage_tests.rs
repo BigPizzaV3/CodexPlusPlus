@@ -90,12 +90,15 @@ fn write_settings(
     url: &str,
     enabled: bool,
     master: bool,
+    buffered: bool,
     local: bool,
     search: bool,
 ) {
     let settings = json!({
         "enhancementsEnabled":master,
         "codexAppReportedUsageCompaction":enabled,
+        "protocolProxyAutoRetry":buffered,
+        "protocolProxyAutoRetryMode":if buffered {"buffered"} else {"streaming"},
         "relayProfilesEnabled":true,"activeRelayId":"usage-fixture",
         "relayProfiles":[{"id":"usage-fixture","name":"Usage fixture",
             "upstreamBaseUrl":format!("{url}/v1"),"baseUrl":format!("{url}/v1"),
@@ -115,78 +118,84 @@ async fn helper_reported_usage_scopes_to_codex_clients_and_preserves_genuine_mar
         path.clone(),
     )));
     for streaming in [false, true] {
-        for (has_marker, local_upstream) in [(false, false), (true, false), (true, true)] {
-            let genuine = has_marker && !local_upstream;
-            for (originator, enabled, master) in [
-                ("Codex Desktop", true, true),
-                ("codex_cli_rs", true, true),
-                ("codex_exec", true, true),
-                ("fixture-other", true, true),
-                ("Codex Desktop", false, true),
-                ("Codex Desktop", true, false),
-            ] {
-                let upstream = MockServer::start().await;
-                let mut reply = ResponseTemplate::new(200)
-                    .set_body_string(response(streaming))
-                    .insert_header(
-                        "Content-Type",
-                        if streaming {
-                            "text/event-stream"
-                        } else {
-                            "application/json"
-                        },
+        for buffered in [false, true] {
+            if buffered && !streaming {
+                continue;
+            }
+            for (has_marker, local_upstream) in [(false, false), (true, false), (true, true)] {
+                let genuine = has_marker && !local_upstream;
+                for (originator, enabled, master) in [
+                    ("Codex Desktop", true, true),
+                    ("codex_cli_rs", true, true),
+                    ("codex_exec", true, true),
+                    ("fixture-other", true, true),
+                    ("Codex Desktop", false, true),
+                    ("Codex Desktop", true, false),
+                ] {
+                    let upstream = MockServer::start().await;
+                    let mut reply = ResponseTemplate::new(200)
+                        .set_body_string(response(streaming))
+                        .insert_header(
+                            "Content-Type",
+                            if streaming {
+                                "text/event-stream"
+                            } else {
+                                "application/json"
+                            },
+                        );
+                    if has_marker {
+                        reply = reply.insert_header("X-Reasoning-Included", "true");
+                    }
+                    if local_upstream {
+                        reply = reply.insert_header("X-CodexPlus-Compaction-Usage", "reported");
+                    }
+                    Mock::given(method("POST"))
+                        .respond_with(reply)
+                        .expect(1)
+                        .mount(&upstream)
+                        .await;
+                    write_settings(
+                        &path,
+                        &upstream.uri(),
+                        enabled,
+                        master,
+                        buffered,
+                        false,
+                        false,
                     );
-                if has_marker {
-                    reply = reply.insert_header("X-Reasoning-Included", "true");
+                    let body = request(streaming, false);
+                    let (headers, received) = helper_request(&body, originator).await;
+                    assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+                    let local = originator != "fixture-other" && enabled && master;
+                    assert_eq!(
+                        header_value_from_headers(&headers, "x-reasoning-included").is_some(),
+                        local || genuine
+                    );
+                    assert_eq!(
+                        header_value_from_headers(&headers, "x-codexplus-compaction-usage"),
+                        (local && !genuine).then_some("reported".into())
+                    );
+                    let received: Value = if streaming {
+                        let text = String::from_utf8(received).unwrap();
+                        text.lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .find(|event| event["type"] == "response.completed")
+                            .unwrap()["response"]
+                            .clone()
+                    } else {
+                        serde_json::from_slice(&received).unwrap()
+                    };
+                    assert_eq!(
+                        received["usage"],
+                        usage(),
+                        "Never rewrite reported usage or cached tokens"
+                    );
+                    let sent = upstream.received_requests().await.unwrap();
+                    assert_eq!(sent[0].body_json::<Value>().unwrap(), body);
+                    assert!(!sent[0].headers.contains_key("x-reasoning-included"));
+                    assert!(!sent[0].headers.contains_key("x-codexplus-compaction-usage"));
                 }
-                if local_upstream {
-                    reply = reply.insert_header("X-CodexPlus-Compaction-Usage", "reported");
-                }
-                Mock::given(method("POST"))
-                    .respond_with(reply)
-                    .expect(1)
-                    .mount(&upstream)
-                    .await;
-                write_settings(
-                    &path,
-                    &upstream.uri(),
-                    enabled,
-                    master,
-                    false,
-                    false,
-                );
-                let body = request(streaming, false);
-                let (headers, received) = helper_request(&body, originator).await;
-                assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
-                let local = originator != "fixture-other" && enabled && master;
-                assert_eq!(
-                    header_value_from_headers(&headers, "x-reasoning-included").is_some(),
-                    local || genuine
-                );
-                assert_eq!(
-                    header_value_from_headers(&headers, "x-codexplus-compaction-usage"),
-                    (local && !genuine).then_some("reported".into())
-                );
-                let received: Value = if streaming {
-                    let text = String::from_utf8(received).unwrap();
-                    text.lines()
-                        .filter_map(|line| line.strip_prefix("data: "))
-                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                        .find(|event| event["type"] == "response.completed")
-                        .unwrap()["response"]
-                        .clone()
-                } else {
-                    serde_json::from_slice(&received).unwrap()
-                };
-                assert_eq!(
-                    received["usage"],
-                    usage(),
-                    "Never rewrite reported usage or cached tokens"
-                );
-                let sent = upstream.received_requests().await.unwrap();
-                assert_eq!(sent[0].body_json::<Value>().unwrap(), body);
-                assert!(!sent[0].headers.contains_key("x-reasoning-included"));
-                assert!(!sent[0].headers.contains_key("x-codexplus-compaction-usage"));
             }
         }
     }
@@ -219,7 +228,7 @@ async fn helper_reported_usage_requires_codex_client_identity() {
             .expect(1)
             .mount(&upstream)
             .await;
-        write_settings(&path, &upstream.uri(), true, true, false, false);
+        write_settings(&path, &upstream.uri(), true, true, false, false, false);
         let (headers, _) = helper_request_with_identity(&request(false, false), identity).await;
         assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
         assert_eq!(
@@ -261,7 +270,7 @@ async fn helper_reported_usage_coexists_with_local_cache_and_search_repair() {
                 .expect(2)
                 .mount(&upstream)
                 .await;
-            write_settings(&path, &upstream.uri(), true, true, local, search);
+            write_settings(&path, &upstream.uri(), true, true, false, local, search);
             helper_request(&request(streaming, false), "Codex Desktop").await;
             let compact = request(streaming, true);
             let (headers, received) = helper_request(&compact, "Codex Desktop").await;
@@ -322,7 +331,7 @@ async fn helper_reported_usage_does_not_mask_compaction_errors_or_retry() {
             .expect(1)
             .mount(&upstream)
             .await;
-        write_settings(&path, &upstream.uri(), true, true, true, true);
+        write_settings(&path, &upstream.uri(), true, true, false, true, true);
         let (headers, received) =
             helper_request(&request(status == 200, true), "Codex Desktop").await;
         assert!(
@@ -336,5 +345,68 @@ async fn helper_reported_usage_does_not_mask_compaction_errors_or_retry() {
         );
         assert!(!text.contains("\"type\":\"response.completed\""));
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+/// #3333：Responses WebSocket 路径也要按同一口径给 Codex 打标记。Codex 只在握手响应里读
+/// X-Reasoning-Included，整条连接都按它判断上报用量是否已含推理。
+#[tokio::test]
+async fn helper_reported_usage_marks_websocket_handshake() {
+    let _log_guard = crate::request_log::request_log_test_guard();
+    let _settings_guard = crate::paths::settings_path_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let _restore = RestoreSettings(crate::paths::set_settings_path_for_tests(Some(
+        path.clone(),
+    )));
+    // WS 默认关，这里测打开之后的握手。
+    let _gateway = crate::gateway::store::GatewayPathTestScope::new(temp.path());
+    let enabled_ws: crate::gateway::store::GatewaySettings =
+        serde_json::from_value(json!({"version":3,"responsesWebsocket":true,"autoModels":false})).unwrap();
+    crate::gateway::store::GatewayStore::default().save(&enabled_ws).unwrap();
+    for (originator, enabled, master, marked) in [
+        ("Codex Desktop", true, true, true),
+        ("codex_cli_rs", true, true, true),
+        ("fixture-other", true, true, false),
+        ("Codex Desktop", false, true, false),
+        ("Codex Desktop", true, false, false),
+    ] {
+        let upstream = MockServer::start().await;
+        write_settings(&path, &upstream.uri(), enabled, master, false, false, false);
+        crate::builtin_takeover::invalidate();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, remote) = listener.accept().await.unwrap();
+            let _ = handle_helper_connection(stream, Some(remote)).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let raw = format!(
+            "GET /v1/responses HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOriginator: {originator}\r\n\r\n"
+        );
+        client.write_all(raw.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while find_header_end(&received).is_none() {
+            let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read > 0, "握手响应没读完：{}", String::from_utf8_lossy(&received));
+            received.extend_from_slice(&buffer[..read]);
+        }
+        let headers = String::from_utf8_lossy(&received[..find_header_end(&received).unwrap()]).to_string();
+        assert!(headers.starts_with("HTTP/1.1 101"), "{originator} {enabled} {master}: {headers}");
+        assert_eq!(
+            header_value_from_headers(&headers, "x-reasoning-included").is_some(),
+            marked,
+            "{originator} {enabled} {master}: {headers}"
+        );
+        assert_eq!(
+            header_value_from_headers(&headers, "x-codexplus-compaction-usage"),
+            marked.then_some("reported".into())
+        );
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
     }
 }

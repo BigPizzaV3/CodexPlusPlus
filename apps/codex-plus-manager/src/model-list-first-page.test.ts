@@ -179,6 +179,50 @@ describe("gateway Agent default in the native model list", () => {
     assert.deepEqual(queries.map(query => query.state.data.data), [[native], [native], [native]]);
   });
 
+  it("keeps display metadata for unlisted groups only while they survive query filtering", () => {
+    const window = runtime();
+    const api = window.__codexPlusServiceTierTest;
+    const native = { model: "native", displayName: "Native" };
+    const group = Object.freeze({ model: "group/unlisted", displayName: "group/unlisted", description: "Original description" });
+    const query = {
+      queryKey: ["models", "list", "local", "personal"],
+      state: { data: { data: [native, group] }, dataUpdatedAt: 123 },
+    };
+    let writes = 0;
+    window.__codexQueryClient = {
+      getQueryCache: () => ({ findAll: () => [query] }),
+      setQueryData(_key: string[], data: typeof query.state.data) {
+        writes++;
+        query.state.data = { ...data, data: Array.from(data.data, row => ({ ...row })) };
+        return query.state.data;
+      },
+    };
+    api.setBackendSettings({ codexAppModelWhitelistUnlock: true });
+    const catalog = {
+      model_provider: "codex-plus-gateway",
+      models: [native.model],
+      modelMetadata: {
+        [group.model]: { displayName: "Friendly group", description: "Updated description", hidden: true },
+        "group/absent": { displayName: "Absent group" },
+      },
+      sources: [{ id: "relay-profile:codex-plus-gateway" }],
+    };
+    api.setModelCatalog(catalog);
+    api.syncNativeModelQueries();
+    api.syncNativeModelQueries();
+    assert.equal(writes, 1);
+    assert.deepEqual(query.state.data.data.filter(row => row.model.startsWith("group/")), [
+      { ...group, displayName: "Friendly group", description: "Updated description" },
+    ]);
+
+    api.setBackendSettings({
+      relayProfilesEnabled: true, activeRelayId: "codex-plus-gateway",
+      relayProfiles: [{ id: "codex-plus-gateway", relayMode: "pureApi" }],
+    });
+    api.syncNativeModelQueries();
+    assert.deepEqual(query.state.data.data.map(row => row.model), [native.model]);
+  });
+
   it("replaces the real reset click only for the current local personal picker", () => {
     const window = runtime();
     const api = window.__codexPlusServiceTierTest;
@@ -198,6 +242,7 @@ describe("gateway Agent default in the native model list", () => {
     let canSelect = true;
     const picker = {
       isTeamCatalog: false, models, modelOptions: models.map(model => ({ model, disabledReason: null as string | null })),
+      modelOptionsDisabled: false, daybreak: { isSaving: false },
       onBeforeSelectModel(slug: string) { calls.push(["before", slug]); return canSelect; },
       onSelectModel(slug: string, effort: string) { calls.push(["select", slug, effort]); },
       onSelectDefault() { calls.push(["native", native.model]); },
@@ -214,11 +259,13 @@ describe("gateway Agent default in the native model list", () => {
       calls.length = 0;
       let blocked = false;
       const event = {
+        defaultPrevented: false,
         target: { closest: (selector: string) => isReset && selector.includes("ResetToDefault-") ? reset : null },
-        preventDefault() {},
+        preventDefault() { this.defaultPrevented = true; },
         stopImmediatePropagation() { blocked = true; },
       };
       for (const listener of window.capturedClicks) listener(event);
+      assert.equal(event.defaultPrevented, blocked);
       if (!blocked) picker.onSelectDefault();
       return calls.slice();
     };
@@ -229,12 +276,25 @@ describe("gateway Agent default in the native model list", () => {
     canSelect = false;
     assert.deepEqual(runClick(), [["before", group.model]]);
     canSelect = true;
+    picker.modelOptionsDisabled = true;
+    assert.deepEqual(runClick(), [["native", native.model]]);
+    picker.modelOptionsDisabled = false;
+    picker.daybreak.isSaving = true;
+    assert.deepEqual(runClick(), [["native", native.model]]);
+    picker.daybreak.isSaving = false;
     picker.modelOptions[2].disabledReason = "locked";
-    assert.deepEqual(runClick(), []);
+    assert.deepEqual(runClick(), [["native", native.model]]);
     picker.modelOptions[2].disabledReason = null;
+    models[2].supportedReasoningEfforts = [];
+    assert.deepEqual(runClick(), [["native", native.model]]);
+    models[2].supportedReasoningEfforts = [{ reasoningEffort: group.defaultReasoningEffort }];
+    const missingRow = models.pop()!;
+    assert.deepEqual(runClick(), [["native", native.model]]);
+    models.push(missingRow);
     api.setModelCatalog({ ...catalog, default_model: "missing/model" });
-    assert.deepEqual(runClick(), []);
+    assert.deepEqual(runClick(), [["native", native.model]]);
     assert.deepEqual(runClick(false), [["native", native.model]]);
+    api.setModelCatalog({ ...catalog, default_model: group.model });
     conversation.executionHostId = "remote";
     assert.deepEqual(runClick(), [["native", native.model]]);
     conversation.executionHostId = "local";
