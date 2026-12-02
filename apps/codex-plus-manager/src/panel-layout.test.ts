@@ -142,6 +142,29 @@ it("starts at the window top under the transparent titlebar when the native pane
   }
 });
 
+it("keeps the native sidebar in a no-rail titlebar shell", () => {
+  for (const zoom of [1, 1.25]) {
+    const h = layoutHarness(zoom);
+    const add = (selector: string, rect: Record<string, number>, extra: Record<string, unknown> = {}) => {
+      h.nodes[selector] = { rect, getBoundingClientRect() { return this.rect; }, ...extra };
+    };
+    add("[data-app-shell-titlebar]", { left: 0, top: 0, width: 1000, height: 40, right: 1000, bottom: 40 });
+    add("[data-app-shell-surface-backing]", { left: 320, top: 0, width: 680, height: 800, right: 1000 }, { radius: "12px", background: "rgb(24, 24, 24)" });
+    delete h.nodes["nav[data-app-navigation-rail]"];
+    h.position(h.overlay);
+    assert.equal(h.overlay.style.left, `${320 / zoom}px`, "no rail: the native feature sidebar stays visible");
+    assert.equal(h.overlay.dataset.codexPlusSidebar, "detached", "no rail: Codex++ uses an in-page column instead of replacing the sidebar");
+    assert.equal(h.overlay.style.values.get("--codex-plus-native-sidebar-width"), undefined);
+
+    h.nodes["[data-app-shell-surface-backing]"].rect.left = 0;
+    add("[data-sidebar-navigation-root]", { left: 0, top: 40, width: 258, height: 760, right: 258 });
+    h.position(h.overlay);
+    assert.equal(h.overlay.style.left, `${320 / zoom}px`);
+    assert.equal(h.overlay.dataset.codexPlusSidebar, "detached");
+    assert.equal(h.overlay.style.values.get("--codex-plus-native-peek-width"), undefined);
+  }
+});
+
 it("floats each rail entry's own sidebar card like the native sidebar peek while the sidebar is collapsed", async () => {
   const listeners = new Map<string, (event: Record<string, unknown>) => void>();
   class Element {}
