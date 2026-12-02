@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata};
 use std::path::Path;
 
+mod legacy_summary;
 mod structured;
 
 const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;
