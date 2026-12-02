@@ -556,12 +556,22 @@ pub const DEVECO_CODE: AgentSpec = AgentSpec {
 // ---------------------------------------------------------------- Pi 系
 
 /// Pi 格式 `models.json` 里的一个模型。
+/// `input` / `reasoning` 按这项在网关目录里的能力写，不再一律压成 `["text"]` / `false`。
 fn pi_model(entry: &ModelEntry) -> Value {
+    let mut input: Vec<&str> = entry
+        .input_modalities
+        .iter()
+        .map(|modality| modality.trim())
+        .filter(|modality| !modality.is_empty())
+        .collect();
+    if input.is_empty() {
+        input.push("text");
+    }
     let mut model = json!({
         "id": entry.id,
         "name": entry.display_name,
-        "reasoning": false,
-        "input": ["text"],
+        "reasoning": entry.supports_reasoning || !entry.reasoning_levels.is_empty(),
+        "input": input,
     });
     if let Some(window) = entry.context_window {
         model["contextWindow"] = json!(window);
@@ -1267,12 +1277,16 @@ mod tests {
                     display_name: "ds/deepseek-chat".to_string(),
                     context_window: Some(128_000),
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
                     display_name: "group/daily".to_string(),
                     context_window: None,
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
                 },
             ],
         }
@@ -1350,6 +1364,76 @@ mod tests {
         disconnect(&stash);
         assert_eq!(read(&dir.join("settings.json")), settings);
         assert_eq!(read(&dir.join("models.json")), models);
+    }
+
+    #[test]
+    fn pi_models_keep_catalog_image_and_reasoning() {
+        let vision = ModelEntry {
+            id: "gpt-6.2-sol".to_string(),
+            display_name: "gpt-6.2-sol".to_string(),
+            context_window: Some(500_000),
+            reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
+            input_modalities: vec!["text".into(), "image".into()],
+            supports_reasoning: true,
+        };
+        let text_only = ModelEntry {
+            id: "deepseek-v4-flash".to_string(),
+            display_name: "deepseek-v4-flash".to_string(),
+            context_window: Some(1_000_000),
+            reasoning_levels: Vec::new(),
+            input_modalities: vec!["text".into()],
+            supports_reasoning: false,
+        };
+        let missing = ModelEntry {
+            id: "custom".to_string(),
+            display_name: "custom".to_string(),
+            context_window: None,
+            reasoning_levels: Vec::new(),
+            input_modalities: Vec::new(),
+            supports_reasoning: false,
+        };
+        assert_eq!(
+            pi_model(&vision),
+            json!({
+                "id": "gpt-6.2-sol",
+                "name": "gpt-6.2-sol",
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 500_000,
+                "maxTokens": output_limit(500_000),
+            })
+        );
+        assert_eq!(
+            pi_model(&text_only),
+            json!({
+                "id": "deepseek-v4-flash",
+                "name": "deepseek-v4-flash",
+                "reasoning": false,
+                "input": ["text"],
+                "contextWindow": 1_000_000,
+                "maxTokens": output_limit(1_000_000),
+            })
+        );
+        assert_eq!(pi_model(&missing)["input"], json!(["text"]));
+        assert_eq!(pi_model(&missing)["reasoning"], json!(false));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".pi/agent/models.json");
+        let mut set = FileSet::new();
+        let mut wiring = wiring();
+        wiring.models = vec![vision, text_only];
+        write_pi_models(&path, &wiring, &mut set).unwrap();
+        for change in set.changes().unwrap() {
+            write_file(&change.path, change.after.as_deref()).unwrap();
+        }
+        let after: Value = serde_json::from_str(&read(&path)).unwrap();
+        let models = &after["providers"]["codexplus"]["models"];
+        assert_eq!(models[0]["id"], "gpt-6.2-sol");
+        assert_eq!(models[0]["input"], json!(["text", "image"]));
+        assert_eq!(models[0]["reasoning"], true);
+        assert_eq!(models[1]["id"], "deepseek-v4-flash");
+        assert_eq!(models[1]["input"], json!(["text"]));
+        assert_eq!(models[1]["reasoning"], false);
     }
 
     #[test]
