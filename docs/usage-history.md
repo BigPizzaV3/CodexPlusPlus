@@ -26,6 +26,9 @@
 `reasoningKnown` 为 false 时不能把缺失计数当作精确的零。
 `accountingFingerprint` 和 `membershipFingerprint` 绑定事件与计数，
 不能单独证明扫描完整或分类正确。
+未按会话、轮次、模型或关键字筛选的查询，可传 `includeLegacySummary: true`
+读取当前实例用量存储目录中已有的 `daily-legacy-summary.json`。
+`legacyDays` 是独立的部分覆盖日摘要，不计入原生 `days`，也不提供逐笔指纹或分时明细。
 分段基线修正会改变受影响历史范围的计数和指纹；响应格式、计量单位不变，
 因此仍返回 `accountingVersion:2`。调用方应按新指纹替换旧结果，而非叠加。
 
