@@ -1,5 +1,30 @@
 # 更新日志
 
+## 2.9.2 - 2026-12-03
+
+本次为问题修复与细节优化版：修复用量统计（全部范围被异常日期截断、Anthropic 缓存命中率超 100%、新版 Codex 缺 token 角标）、协议转换与网关兼容（Chat 出站重复下发工具调用与推理项、Responses→Chat 透传隐式 `tool_choice` 导致聚合中转 404、Kimi `/responses/compact` 路径未降级、Pi 导出丢图片与思考能力）、界面与背景图（降级外壳隐藏设置分组、背景图底栏黑带、本地 Agent 默认模型重置）、macOS 休眠唤醒后自动接管连续重启以及本地永久删除可能误删分叉引用的父历史；同时支持网关模型列表透传上游 `architecture` 模态与「Key 分配」优先显示用户填写的 Key 备注名。
+
+### 新增与优化
+
+- **网关模型列表透传输入 / 输出模态（`architecture`）**（#3385、#3384）：从上游拉取模型时记录上游声明的 `input_modalities` / `output_modalities`，通用 Agent 拉取网关 `/v1/models` 时原样返回 `architecture`，方便 DSH 等客户端准确判断模型是否支持识图。
+- **「Key 分配」与状态条优先显示自定义 Key 备注名**（#3367）：给 API Key 填写了自定义备注名后，「Key 分配」弹窗会加粗显示备注名并在旁边保留打码尾号，拖动排序、单独开关及健康状态提示一眼可区分。
+
+### 修复
+
+- **修复用量「全部」被异常日期截断**（#3401）：改按实际存在的记录汇总，不再从 `1970-01-01` 等纪元占位日期逐日扫描 3,700 天后提前退出；日期不明的旧记录仍计入「全部」总量，日图以最近有记录的有效日期为末日。
+- **修复 Anthropic Messages 缓存命中率超 100% 与总输入少算**（#3380、#3387）：Anthropic 用量格式的总输入补上 `cache_read_input_tokens` 与 `cache_creation_input_tokens`，Responses 格式保持不重复累加。
+- **修复新版 Codex 回复缺少 token 角标**（#3391、#3400）：内置 `usage-statusline` 兼容无旧时间戳节点的布局，按 `data-local-conversation-final-assistant` 与 `data-response-update-turn` 关联回合渲染角标。
+- **修复 Chat Completions 出站重发已完成工具调用与推理项**（#3388、#3399）：流式事件与终止事件 key 不一致时按 `call_id` 复用原工具条目与 index，并记录已流式文本避免整段重发导致工具参数拼接两遍。
+- **修复 Responses→Chat 透传隐式 `tool_choice` 导致聚合中转 404**（#3395）：转换层省略隐式 `tool_choice: "auto"` 与 `null`，空工具的摘要压缩请求移除 `tool_choice`（官方登录补回 `web_search` 时仍自行设置 `"none"`）；显式 `"none"` / `"required"` / 具名 function 保持原样转发。
+- **修复 Kimi 在 `/responses/compact` 路径拒收 `compaction_trigger` 时未降级**（#3371、#3374）：带 `compaction_trigger` 的压缩请求即使打到 `/responses/compact`，被上游明确拒收后同样触发既有摘要降级。
+- **修复写入 Pi `models.json` 时丢失图片与思考能力**（#3382、#3383）：按同一轮网关目录里的 `input_modalities` 与 `supported_reasoning_levels` 写入，不再一律压成 `["text"]` 与 `reasoning: false`。
+- **修复降级外壳下 Codex++ 设置分组栏被隐藏**（#3373、#3397）：无窄图标栏的降级外壳改用 `detached` 布局态，保留原生宽侧栏并将 Codex++ 分组栏正常显示在页面左侧。
+- **修复背景图开启后的输入框穿透与底栏黑带**（#3394）：复用原生 `--thread-scroll-padding-bottom` 调整滚动视口边界，由原生视口直接裁剪正文，不再绘制通栏底部渐变黑带。
+- **修复本地 Agent 默认模型「重置为默认」落回原生推荐模型**（#3339）：在本地个人网关选择器中优先按「Agent 接入」默认模型与默认推理档位执行重置，默认不可用时放行原生处理，并保留名单外分组显示名。
+- **修复本地永久删除可能移除分叉仍引用的历史**（#3390）：删除前扫描本地数据库与 `sessions/`、`archived_sessions/` 中的 `.jsonl` / `.jsonl.zst` 首行 `session_meta`，沿 `history_base` 链检查直接或间接引用，有引用时拒绝删除且不动库与文件。
+- **修复 macOS 休眠唤醒后自动接管连续重启**（#3347）：退避锚点改取发起尝试与失败结束中更晚的时刻，并在重启完成时刷新锚点，避免启动耗时超过 30 秒导致退避失效、立刻再次重杀重启。
+- **独立 SQLite Token 断点与事务快照（仅测试启用）**（#3320）：落地测试期 Token 断点存储与 30,000 会话合成基线工具，不影响生产读取路径。
+
 ## 2.9.1 - 2026-12-01
 
 本次为维护与体验优化版：恢复「请求避震」（默认关闭）、「总览」侧栏入口、统一供应商列表拖动排序与余额 / 访问令牌入口，支持在设置里按需隐藏不用的 Agent，新增 Windows ARM64 构建支持与 Arch Linux 本地打包脚本；同时修复 2.9.0 的一批回归与体验问题，包括降级回 2.8.0 丢共享供应商地址和 Key、背景图开启时会话输入框透出消息、官方登录供应商启动栈溢出、自建 GLM 发图报错、Windows PAC 代理连不上上游、补丁版 Claude 找不到 nvm Node，以及 dsh 补丁层缺结束标记时持续报错。
