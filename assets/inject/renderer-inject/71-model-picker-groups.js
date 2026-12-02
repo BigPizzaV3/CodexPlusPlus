@@ -1166,7 +1166,8 @@
       }
       group.entries.push(entry);
     }
-    const providerOrder = codexModelCatalog?.gatewayProviderOrder;
+    const providerOrder = typeof codexModelCatalog === "undefined"
+      ? undefined : codexModelCatalog?.gatewayProviderOrder;
     if (!Array.isArray(providerOrder) || providerOrder.length < 2) return groups;
     const orderedProviders = new Set(providerOrder.map((id) => identified.get(id)).filter(Boolean));
     const nextProvider = orderedProviders.values();
