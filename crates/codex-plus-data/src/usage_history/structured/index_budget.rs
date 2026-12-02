@@ -222,6 +222,10 @@ impl Budget {
             state.tools.len(),
             state.tools.capacity(),
             std::mem::size_of::<super::ToolRecord>(),
+        ) + vector_growth(
+            state.execution_calls.len(),
+            state.execution_calls.capacity(),
+            std::mem::size_of::<super::executions::Observation>(),
         ) + state.calls.capacity()
             * (std::mem::size_of::<(String, super::Call)>() + 32)
             + state.exec_skills.capacity()
@@ -297,27 +301,18 @@ struct AcceptEnvelope<'a> {
 }
 
 fn skips_tool_before_parsing(line: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct ToolItem<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-        #[serde(rename = "call_id")]
-        _call_id: Option<&'a str>,
-    }
     let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) else {
         return false;
     };
     if envelope.kind != "response_item" {
         return false;
     }
-    serde_json::from_str::<ToolItem<'_>>(envelope.payload.get()).is_ok_and(|item| {
-        matches!(
-            item.kind,
-            "function_call"
-                | "custom_tool_call"
-                | "function_call_output"
-                | "custom_tool_call_output"
-        )
+    serde_json::from_str::<super::executions::Item<'_>>(envelope.payload.get()).is_ok_and(|item| {
+        item.is_call()
+            || matches!(
+                item.kind,
+                "function_call_output" | "custom_tool_call_output"
+            )
     })
 }
 
@@ -401,6 +396,7 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
                     item.kind,
                     "function_call"
                         | "custom_tool_call"
+                        | "local_shell_call"
                         | "function_call_output"
                         | "custom_tool_call_output"
                 ) {
@@ -497,8 +493,10 @@ fn tool_heap(tool: &super::ToolRecord) -> usize {
 pub(super) struct Meter {
     events: usize,
     tools: usize,
+    executions: usize,
     event_heap: usize,
     tool_heap: usize,
+    execution_heap: usize,
 }
 
 impl Meter {
@@ -506,13 +504,22 @@ impl Meter {
         Self {
             events: state.events.len(),
             tools: state.tools.len(),
+            executions: state.execution_calls.len(),
             event_heap: state.events.iter().map(event_heap).sum(),
             tool_heap: state.tools.iter().map(tool_heap).sum(),
+            execution_heap: state
+                .execution_calls
+                .iter()
+                .map(super::executions::Observation::heap_bytes)
+                .sum(),
         }
     }
 
     pub(super) fn refresh(&mut self, state: &mut FileState, cursor_bytes: usize) {
-        if state.events.len() < self.events || state.tools.len() < self.tools {
+        if state.events.len() < self.events
+            || state.tools.len() < self.tools
+            || state.execution_calls.len() < self.executions
+        {
             *self = Self::new(state);
         } else {
             self.event_heap += state.events[self.events..]
@@ -523,8 +530,13 @@ impl Meter {
                 .iter()
                 .map(tool_heap)
                 .sum::<usize>();
+            self.execution_heap += state.execution_calls[self.executions..]
+                .iter()
+                .map(super::executions::Observation::heap_bytes)
+                .sum::<usize>();
             self.events = state.events.len();
             self.tools = state.tools.len();
+            self.executions = state.execution_calls.len();
         }
         let strings = [
             &state.session,
@@ -549,6 +561,9 @@ impl Meter {
             + self.event_heap
             + state.tools.capacity() * std::mem::size_of::<super::ToolRecord>()
             + self.tool_heap
+            + state.execution_calls.capacity()
+                * std::mem::size_of::<super::executions::Observation>()
+            + self.execution_heap
             + state.calls.capacity() * (std::mem::size_of::<(String, super::Call)>() + 32)
             + state
                 .calls
@@ -822,10 +837,19 @@ mod tests {
         }
         for row in [
             json!({"type":"response_item","payload":{"type":"function_call","call_id":42,"data":"x".repeat(1024)}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","id":42,"data":"x".repeat(1024)}}),
             json!({"type":"event_msg","payload":{"type":"token_count","info":null,"data":"x".repeat(1024)}}),
         ] {
             let row = row.to_string();
             assert!(parse_reserve(row.as_bytes(), true) > LINE_OVERHEAD);
+        }
+        for row in [
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"escaped\\id","data":"x".repeat(1024)}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","id":"escaped\\id","data":"x".repeat(1024)}}),
+        ] {
+            let row = row.to_string();
+            assert_eq!(parse_reserve(row.as_bytes(), true), LINE_OVERHEAD);
+            assert!(skips_tool_before_parsing(row.as_bytes()));
         }
     }
 

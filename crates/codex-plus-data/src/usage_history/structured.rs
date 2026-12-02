@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+mod executions;
 mod index_budget;
 mod live_receipts;
 mod native_endpoints;
@@ -2129,6 +2130,8 @@ struct FileState {
     exec_skills: HashMap<String, ExecSkill>,
     exec_polls: HashMap<String, String>,
     tools: Vec<ToolRecord>,
+    execution_calls: Vec<executions::Observation>,
+    execution_truncated: bool,
     issues: usize,
     bytes_read: u64,
     provider: String,
@@ -2169,6 +2172,8 @@ struct Snapshot {
     live_requests: Vec<RequestEvidence>,
     events: Vec<UsageEvent>,
     tools: Vec<ToolRecord>,
+    execution_calls: Vec<executions::Observation>,
+    execution_truncated: bool,
     sessions: HashSet<String>,
     aliases: BTreeMap<String, String>,
     cursors: BTreeMap<String, (String, Tokens)>,
@@ -2384,131 +2389,17 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
         }
     }
-    let Ok(mut homes) = homes().lock() else {
-        return json!({"status":"unavailable","complete":false});
-    };
-    // 与缓存创建共用锁，拦住已通过上层开关检查、关闭后才抵达的请求。
-    if let Err(error) = require_history_enabled(&settings) {
-        return error;
-    }
-    // 第一阶段只切换 Token 读取；活动请求仍使用原读取器。
+    let storage = provider_cache::storage_dir(home, &settings);
     let use_token_snapshot = request["tokenSnapshot"] == true && !options.include_activity;
-    // 对账及工具活动查询不能反复销毁另一读取器的工作状态。
-    let key = (home.to_owned(), use_token_snapshot);
-    let cached_homes: HashSet<_> = homes.keys().map(|(path, _)| path.as_path()).collect();
-    if !cached_homes.contains(home) && cached_homes.len() >= 2 {
-        // 以 Home 为单位管理槽位；同一 Home 的两个读取器必须均空闲才可回收。
-        let idle = cached_homes
-            .into_iter()
-            .find(|path| {
-                homes
-                    .iter()
-                    .filter(|((cached_home, _), _)| cached_home.as_path() == *path)
-                    .all(|(_, cache)| cache.lock().is_ok_and(|c| !c.active))
-            })
-            .map(Path::to_path_buf);
-        if let Some(idle) = idle {
-            for mode in [false, true] {
-                if let Some(removed) = homes.remove(&(idle.clone(), mode)) {
-                    stop_cache(removed);
-                }
-            }
-        } else {
-            return json!({"status":"unavailable","complete":false});
-        }
-    }
-    let cache = if let Some(cache) = homes.get(&key) {
-        cache.clone()
-    } else {
-        let storage_dir = provider_cache::storage_dir(home, &settings);
-        let cache = Arc::new(Mutex::new(Cache {
-            settings_path: settings.clone(),
-            index: Some(Index {
-                use_token_snapshot,
-                settings_path: Some(settings.clone()),
-                storage_dir: Some(storage_dir),
-                ..Index::default()
-            }),
-            snapshot: Arc::new(Snapshot::default()),
-            active: false,
-            refreshed: None,
-            touched: Instant::now(),
-            worker: None,
-        }));
-        let weak = Arc::downgrade(&cache);
-        let identity = key.clone();
-        if std::thread::Builder::new()
-            .name("usage-history-expiry".into())
-            .spawn(move || expire_idle(identity, weak))
-            .is_err()
-        {
-            return json!({"status":"unavailable","complete":false});
-        }
-        homes.insert(key, cache.clone());
-        cache
+    let (snapshot, processing, live_attributions) = match cached_snapshot(
+        home,
+        settings,
+        use_token_snapshot,
+        Some(&request["liveReceipts"]),
+    ) {
+        Ok(result) => result,
+        Err(error) => return error,
     };
-    let Ok(mut state) = cache.lock() else {
-        return json!({"status":"unavailable","complete":false});
-    };
-    if state.settings_path != settings {
-        drop(state);
-        drop(homes);
-        clear(home);
-        return query_with_settings(home, options, request, settings);
-    }
-    state.touched = Instant::now();
-    if let Err(error) = ensure_provider_capture(home, &state.settings_path) {
-        return json!({"status":"unavailable","complete":false,"message":error.to_string()});
-    }
-    if !state.active
-        && state
-            .refreshed
-            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
-    {
-        let mut index = state.index.take().unwrap_or_else(|| Index {
-            use_token_snapshot,
-            settings_path: Some(state.settings_path.clone()),
-            storage_dir: Some(provider_cache::storage_dir(home, &state.settings_path)),
-            ..Index::default()
-        });
-        state.active = true;
-        let shared = cache.clone();
-        let home = home.to_owned();
-        match std::thread::Builder::new()
-            .name("rollout-history".into())
-            .spawn(move || {
-                let snapshot =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.update(&home)));
-                if let Ok(mut state) = shared.lock() {
-                    if let Ok(snapshot) = snapshot {
-                        state.snapshot = Arc::new(snapshot);
-                    }
-                    state.index = Some(index);
-                    state.active = false;
-                    state.refreshed = Some(Instant::now());
-                }
-            }) {
-            Ok(worker) => state.worker = Some(worker),
-            Err(error) => {
-                state.active = false;
-                state.refreshed = Some(Instant::now());
-                return json!({"status":"unavailable","complete":false,"message":error.to_string()});
-            }
-        }
-    }
-    let snapshot = state.snapshot.clone();
-    let storage = provider_cache::storage_dir(home, &state.settings_path);
-    let processing = state.active;
-    // clear 取得 homes 锁后才能完成关闭；同步读缓存也必须留在这条边界内。
-    let live_attributions = live_receipts::match_captured_receipts(
-        &storage,
-        &snapshot.live_requests,
-        &snapshot.aliases,
-        &request["liveReceipts"],
-    );
-    drop(state);
-    // clear 必须等本次启动登记完成，才能移除缓存并收齐后台任务。
-    drop(homes);
     let mut response = snapshot.response_page(
         options,
         processing,
@@ -2546,6 +2437,170 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         }
     }
     response
+}
+
+pub(super) fn query_executions(home: &Path, request: &Value) -> Value {
+    query_executions_with_settings(
+        home,
+        request,
+        codex_plus_core::paths::default_settings_path(),
+    )
+}
+
+fn query_executions_with_settings(home: &Path, request: &Value, settings: PathBuf) -> Value {
+    let query = match executions::ExecutionQuery::parse(request) {
+        Ok(query) => query,
+        Err(error) => {
+            return json!({"status":"unavailable","complete":false,"message":error.to_string()});
+        }
+    };
+    match cached_snapshot(home, settings, false, None) {
+        Ok((snapshot, processing, _)) => {
+            let now = if snapshot.ready {
+                snapshot.updated_at
+            } else {
+                Local::now().timestamp_millis()
+            };
+            query.read_page(&snapshot, processing, now)
+        }
+        Err(error) => error,
+    }
+}
+
+// 两个元数据读取接口共用同一后台刷新、许可和快照生命周期。
+fn cached_snapshot(
+    home: &Path,
+    settings: PathBuf,
+    use_token_snapshot: bool,
+    live_receipts: Option<&Value>,
+) -> Result<(Arc<Snapshot>, bool, Value), Value> {
+    let Ok(mut homes) = homes().lock() else {
+        return Err(json!({"status":"unavailable","complete":false}));
+    };
+    // 与缓存创建共用锁，拦住已通过上层开关检查、关闭后才抵达的请求。
+    if let Err(error) = require_history_enabled(&settings) {
+        return Err(error);
+    }
+    // 对账及工具活动查询不能反复销毁另一读取器的工作状态。
+    let key = (home.to_owned(), use_token_snapshot);
+    let cached_homes: HashSet<_> = homes.keys().map(|(path, _)| path.as_path()).collect();
+    if !cached_homes.contains(home) && cached_homes.len() >= 2 {
+        // 以 Home 为单位管理槽位；同一 Home 的两个读取器必须均空闲才可回收。
+        let idle = cached_homes
+            .into_iter()
+            .find(|path| {
+                homes
+                    .iter()
+                    .filter(|((cached_home, _), _)| cached_home.as_path() == *path)
+                    .all(|(_, cache)| cache.lock().is_ok_and(|c| !c.active))
+            })
+            .map(Path::to_path_buf);
+        if let Some(idle) = idle {
+            for mode in [false, true] {
+                if let Some(removed) = homes.remove(&(idle.clone(), mode)) {
+                    stop_cache(removed);
+                }
+            }
+        } else {
+            return Err(json!({"status":"unavailable","complete":false}));
+        }
+    }
+    let cache = if let Some(cache) = homes.get(&key) {
+        cache.clone()
+    } else {
+        let storage_dir = provider_cache::storage_dir(home, &settings);
+        let cache = Arc::new(Mutex::new(Cache {
+            settings_path: settings.clone(),
+            index: Some(Index {
+                use_token_snapshot,
+                settings_path: Some(settings.clone()),
+                storage_dir: Some(storage_dir),
+                ..Index::default()
+            }),
+            snapshot: Arc::new(Snapshot::default()),
+            active: false,
+            refreshed: None,
+            touched: Instant::now(),
+            worker: None,
+        }));
+        let weak = Arc::downgrade(&cache);
+        let identity = key.clone();
+        if std::thread::Builder::new()
+            .name("usage-history-expiry".into())
+            .spawn(move || expire_idle(identity, weak))
+            .is_err()
+        {
+            return Err(json!({"status":"unavailable","complete":false}));
+        }
+        homes.insert(key, cache.clone());
+        cache
+    };
+    let Ok(mut state) = cache.lock() else {
+        return Err(json!({"status":"unavailable","complete":false}));
+    };
+    if state.settings_path != settings {
+        drop(state);
+        drop(homes);
+        clear(home);
+        return cached_snapshot(home, settings, use_token_snapshot, live_receipts);
+    }
+    state.touched = Instant::now();
+    if let Err(error) = ensure_provider_capture(home, &state.settings_path) {
+        return Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}));
+    }
+    if !state.active
+        && state
+            .refreshed
+            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
+    {
+        let mut index = state.index.take().unwrap_or_else(|| Index {
+            use_token_snapshot,
+            settings_path: Some(state.settings_path.clone()),
+            storage_dir: Some(provider_cache::storage_dir(home, &state.settings_path)),
+            ..Index::default()
+        });
+        state.active = true;
+        let shared = cache.clone();
+        let home = home.to_owned();
+        match std::thread::Builder::new()
+            .name("rollout-history".into())
+            .spawn(move || {
+                let snapshot =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.update(&home)));
+                if let Ok(mut state) = shared.lock() {
+                    if let Ok(snapshot) = snapshot {
+                        state.snapshot = Arc::new(snapshot);
+                    }
+                    state.index = Some(index);
+                    state.active = false;
+                    state.refreshed = Some(Instant::now());
+                }
+            }) {
+            Ok(worker) => state.worker = Some(worker),
+            Err(error) => {
+                state.active = false;
+                state.refreshed = Some(Instant::now());
+                return Err(
+                    json!({"status":"unavailable","complete":false,"message":error.to_string()}),
+                );
+            }
+        }
+    }
+    let snapshot = state.snapshot.clone();
+    let processing = state.active;
+    // clear 取得 homes 锁后才能完成关闭；同步读缓存也必须留在这条边界内。
+    let live_attributions = live_receipts.map_or(Value::Null, |receipts| {
+        live_receipts::match_captured_receipts(
+            &provider_cache::storage_dir(home, &state.settings_path),
+            &snapshot.live_requests,
+            &snapshot.aliases,
+            receipts,
+        )
+    });
+    drop(state);
+    // clear 必须等本次启动登记完成，才能移除缓存并收齐后台任务。
+    drop(homes);
+    Ok((snapshot, processing, live_attributions))
 }
 
 fn log_file(path: &Path) -> bool {
@@ -2979,6 +3034,7 @@ impl Index {
                 );
                 snapshot.issues += state.issues;
                 snapshot.activity_truncated |= state.activity_truncated;
+                snapshot.execution_truncated |= state.execution_truncated;
                 snapshot.bytes_read += state.bytes_read;
             }
         }
@@ -3117,6 +3173,9 @@ impl Index {
                     tools.insert((tool.call.session.clone(), tool.id.clone()), tool.clone());
                 }
             }
+            snapshot
+                .execution_calls
+                .extend(state.execution_calls.iter().cloned());
         }
         // 真正有独立头部的会话不是另一个会话的别名。
         for state in self
@@ -3777,6 +3836,24 @@ impl FileState {
         {
             self.tools.shrink_to_fit();
         }
+        let now = Local::now().timestamp_millis();
+        let execution_cutoff = executions::retention_start(now);
+        let executions_before = self.execution_calls.len();
+        self.execution_calls.retain_mut(|call| {
+            if DateTime::from_timestamp_millis(call.at)
+                .unwrap()
+                .with_timezone(&Local)
+                .date_naive()
+                < execution_cutoff
+            {
+                return false;
+            }
+            call.compact(now);
+            true
+        });
+        if self.execution_calls.len() < executions_before {
+            self.execution_calls.shrink_to_fit();
+        }
         self.calls.retain(|_, call| {
             DateTime::parse_from_rfc3339(&call.timestamp)
                 .is_ok_and(|time| time.with_timezone(&Local).date_naive() >= cutoff)
@@ -3946,6 +4023,7 @@ impl FileState {
                     // 文件读完后释放扩容余量，给后续日期的计量记录留出配额。
                     self.events.shrink_to_fit();
                     self.tools.shrink_to_fit();
+                    self.execution_calls.shrink_to_fit();
                     self.calls.shrink_to_fit();
                     self.exec_skills.shrink_to_fit();
                     self.exec_polls.shrink_to_fit();
@@ -4074,22 +4152,23 @@ impl FileState {
         }
         // 忽略消息/推理正文，而不是把多 MB 的文本分配成 Value。
         if envelope.kind == "response_item" {
-            #[derive(Deserialize)]
-            struct Item<'a> {
-                #[serde(rename = "type")]
-                kind: &'a str,
-                call_id: Option<&'a str>,
-            }
-            let Ok(item) = serde_json::from_str::<Item>(envelope.payload.get()) else {
+            let Ok(item) = serde_json::from_str::<executions::Item>(envelope.payload.get()) else {
+                #[derive(Deserialize)]
+                struct Kind<'a> {
+                    #[serde(rename = "type")]
+                    kind: &'a str,
+                }
+                self.execution_truncated |= serde_json::from_str::<Kind>(envelope.payload.get())
+                    .is_ok_and(|item| executions::Item::is_call_kind(item.kind));
                 return;
             };
-            if !matches!(
-                item.kind,
-                "function_call"
-                    | "custom_tool_call"
-                    | "function_call_output"
-                    | "custom_tool_call_output"
-            ) {
+            if inherited
+                || !item.is_call()
+                    && !matches!(
+                        item.kind,
+                        "function_call_output" | "custom_tool_call_output"
+                    )
+            {
                 return;
             }
             // 活动配额用尽只截断工具记录，仍读取后续 token 和累计水位。
@@ -4097,8 +4176,41 @@ impl FileState {
                 self.activity_truncated = true;
                 return;
             }
+            if item.is_call() && !item.is_poll() {
+                let now = Local::now().timestamp_millis();
+                let cutoff = executions::retention_start(now);
+                if let Some(time) = envelope
+                    .timestamp
+                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                {
+                    if time.with_timezone(&Local).date_naive() >= cutoff {
+                        if let Some(call) = executions::Observation::capture(
+                            &item,
+                            &self.session,
+                            time.timestamp_millis(),
+                            now,
+                        ) {
+                            self.execution_calls.push(call);
+                        } else {
+                            self.execution_truncated = true;
+                        }
+                    }
+                } else {
+                    self.execution_truncated = true;
+                }
+            }
+            // 普通工具的索引只需借用式调用元数据，避免为完整参数分配 Value。
+            if item.kind == "local_shell_call"
+                || item.is_call()
+                    && !item.is_poll()
+                    && !item.name().starts_with("mcp__")
+                    && !item.namespace().starts_with("mcp__")
+                    && !tool_receipts::may_read_skill(item.name())
+            {
+                return;
+            }
             if item.kind.ends_with("_output")
-                && item.call_id.is_none_or(|id| {
+                && item.call_id().is_none_or(|id| {
                     !self.calls.contains_key(id) && !self.exec_polls.contains_key(id)
                 })
             {
@@ -4527,7 +4639,7 @@ impl FileState {
         let Some(id) = payload["call_id"]
             .as_str()
             .or_else(|| payload["id"].as_str())
-            .filter(|id| id.len() <= 300)
+            .filter(|id| !id.is_empty())
             .map(str::to_owned)
         else {
             return;
@@ -4545,28 +4657,36 @@ impl FileState {
                 struct PollArgs {
                     session_id: Option<u64>,
                 }
-                if let Ok(args) = serde_json::from_str::<PollArgs>(arguments) {
-                    let session = args.session_id.map(|id| id.to_string());
-                    if let Some(session) = session.filter(|id| self.exec_skills.contains_key(id)) {
-                        if self.exec_polls.len() >= 512 {
-                            self.exec_polls.clear();
-                        }
-                        self.exec_polls.insert(id, session);
+                let session_id = payload["arguments"]
+                    .get("session_id")
+                    .and_then(Value::as_u64)
+                    .or_else(|| serde_json::from_str::<PollArgs>(arguments).ok()?.session_id);
+                if let Some(session) = session_id
+                    .map(|id| id.to_string())
+                    .filter(|id| self.exec_skills.contains_key(id))
+                {
+                    if self.exec_polls.len() >= 512 {
+                        self.exec_polls.clear();
                     }
+                    self.exec_polls.insert(id, session);
                 }
                 return;
             }
-            if !name.starts_with("mcp__")
-                && !namespace.starts_with("mcp__")
-                && !arguments.to_lowercase().contains("skill.md")
-            {
-                return;
-            }
-            if arguments.len() > 64_000 {
-                self.issues += 1;
+            let mcp = name.starts_with("mcp__") || namespace.starts_with("mcp__");
+            if !mcp && !tool_receipts::may_read_skill(name) {
                 return;
             }
             payload = tool_receipts::call(&payload);
+            if let Some(observation) = self.execution_calls.last_mut() {
+                observation.classify_skill(&id, &timestamp, &payload);
+            }
+            if !mcp
+                && !payload["arguments"]["skillNames"]
+                    .as_array()
+                    .is_some_and(|names| !names.is_empty())
+            {
+                return;
+            }
             if self.calls.len() >= 512 {
                 if let Some(oldest) = self
                     .calls
@@ -4612,10 +4732,12 @@ impl FileState {
             let failed = payload["isError"] == true
                 || payload["error"].is_object()
                 || payload["error"].is_string()
+                || payload["error"] == true
                 || payload["output"]["success"] == false
                 || payload["output"]["isError"] == true
                 || payload["output"]["error"].is_object()
                 || payload["output"]["error"].is_string()
+                || payload["output"]["error"] == true
                 || matches!(
                     payload["output"]["status"].as_str(),
                     Some("failed" | "error" | "cancelled" | "canceled" | "interrupted")
@@ -4664,7 +4786,7 @@ impl FileState {
                 .to_owned();
             // 不返回完整工具输入/输出正文，保持调用身份与失败判定所需字段。
             let mut output = json!({"type":kind,"call_id":id,"timestamp":timestamp,"output":payload["output"],
-                "isError":payload["isError"],"error":payload["error"].is_object() || payload["error"].is_string()});
+                "isError":payload["isError"],"error":payload["error"].is_object() || payload["error"].is_string() || payload["error"] == true});
             if !evidence.is_empty() {
                 output["skillReadEvidence"] = json!(evidence);
             }
@@ -4690,14 +4812,9 @@ fn exec_receipt(value: &Value) -> Option<(bool, String)> {
     let text = value.as_str()?.trim();
     for line in text.lines() {
         let line = line.trim_end();
-        if [
-            "Chunk ID:",
-            "Wall time:",
-            "Original token count:",
-            "Final output:",
-        ]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
+        if ["Chunk ID:", "Wall time:", "Original token count:"]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
         {
             continue;
         }

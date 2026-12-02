@@ -3,11 +3,60 @@ use super::*;
 
 pub(super) const MAX_JSON_TEXT_BYTES: usize = 64 * 1024;
 
+// 只解析分类所用的字段，不复制未知参数中的正文或稠密数组。
+struct ArgumentFields(Value);
+
+impl<'de> Deserialize<'de> for ArgumentFields {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ArgumentFields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool arguments")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                #[derive(Deserialize)]
+                struct Subcall {
+                    recipient_name: String,
+                    parameters: ArgumentFields,
+                }
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = match key.as_str() {
+                        "cmd" | "command" | "path" | "file_path" | "resource" | "code"
+                        | "js_code" => json!(map.next_value::<String>()?),
+                        "tool_uses" => {
+                            let calls = map.next_value::<Vec<Subcall>>()?;
+                            Value::Array(calls.into_iter().map(|call| json!({
+                                "recipient_name":call.recipient_name,"parameters":call.parameters.0
+                            })).collect())
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                            if !matches!(
+                                key.as_str(),
+                                "offset" | "limit" | "start_line" | "end_line"
+                            ) {
+                                fields.insert("_extra".into(), Value::Null);
+                            }
+                            continue;
+                        }
+                    };
+                    fields.insert(key, value);
+                }
+                Ok(ArgumentFields(Value::Object(fields)))
+            }
+        }
+        de.deserialize_map(Fields)
+    }
+}
+
 /// 只提供分类元数据，不把命令、路径或调用方附带的其他字段传给扩展。
 pub(super) fn call(payload: &Value) -> Value {
     let mut result = serde_json::Map::new();
     for key in ["type", "name", "namespace"] {
-        if let Some(text) = payload[key].as_str().filter(|text| text.len() <= 300) {
+        if let Some(text) = payload[key].as_str() {
             result.insert(key.into(), json!(text));
         }
     }
@@ -17,29 +66,32 @@ pub(super) fn call(payload: &Value) -> Value {
     {
         result.insert("call_id".into(), json!(id));
     }
-    let arguments = payload["arguments"]
-        .as_str()
-        .or_else(|| payload["input"].as_str())
-        .unwrap_or("");
-    let parsed = if arguments.len() <= MAX_JSON_TEXT_BYTES {
-        serde_json::from_str::<Value>(arguments).unwrap_or(Value::Null)
+    let name = payload["name"].as_str().unwrap_or("");
+    let arguments = payload
+        .get("arguments")
+        .filter(|arguments| !arguments.is_null())
+        .or_else(|| payload.get("input"))
+        .unwrap_or(&Value::Null);
+    let raw = arguments.as_str().unwrap_or("");
+    let parsed = raw
+        .trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<ArgumentFields>(raw).ok())
+        .flatten();
+    let args = parsed.as_ref().map_or(arguments, |parsed| &parsed.0);
+    let fallback = if raw.trim_start().starts_with(['{', '[']) {
+        ""
     } else {
-        Value::Null
+        raw
     };
     let mut names = std::collections::BTreeSet::new();
-    let starts_with_read = skill_names(
-        payload["name"].as_str().unwrap_or(""),
-        &parsed,
-        arguments,
-        &mut names,
-        0,
-    );
+    let starts_with_read = skill_names(name, args, fallback, &mut names);
     result.insert(
         "arguments".into(),
         json!({
-            "skillNames":names.into_iter().take(12).collect::<Vec<_>>(),
+            "skillNames":names,
             "startsWithRead":starts_with_read,
-            "singleRead":single_read(payload["name"].as_str().unwrap_or(""), &parsed, arguments),
+            "singleRead":single_read(name, args, fallback),
         }),
     );
     Value::Object(result)
@@ -101,9 +153,6 @@ fn single_read(name: &str, args: &Value, fallback: &str) -> bool {
             }
         } else {
             token.push(ch);
-        }
-        if tokens.len() > 32 {
-            return false;
         }
     }
     if quote.is_some() || tokens.is_empty() {
@@ -171,20 +220,15 @@ fn skill_names(
     args: &Value,
     fallback: &str,
     names: &mut std::collections::BTreeSet<String>,
-    depth: usize,
 ) -> bool {
-    if depth > 4 {
-        return false;
-    }
     if name.ends_with("parallel") {
         if let Some(calls) = args["tool_uses"].as_array() {
-            for call in calls.iter().take(32) {
+            for call in calls {
                 skill_names(
                     call["recipient_name"].as_str().unwrap_or(""),
                     &call["parameters"],
                     "",
                     names,
-                    depth + 1,
                 );
             }
         }
@@ -217,12 +261,8 @@ fn skill_names(
     ]
     .iter()
     .any(|part| command.contains(part));
-    if command.len() > 64_000
-        || shell && !read
-        || !shell
-            && !["read", "open_file", "execute", "run", "js"]
-                .iter()
-                .any(|part| name.contains(part))
+    if shell && !read
+        || !may_read_skill(name)
         || command
             .split([';', '\n'])
             .any(|part| part.trim_start().starts_with("echo "))
@@ -237,7 +277,6 @@ fn skill_names(
         {
             if let Some(name) = parent.rsplit('/').next().filter(|name| {
                 !name.is_empty()
-                    && name.len() <= 128
                     && name
                         .chars()
                         .all(|c| c.is_alphanumeric() || "._-:".contains(c))
@@ -249,6 +288,22 @@ fn skill_names(
     ["Get-Content ", "cat ", "head ", "more ", "type "]
         .iter()
         .any(|prefix| command.trim_start().starts_with(prefix))
+}
+
+pub(super) fn may_read_skill(name: &str) -> bool {
+    [
+        "exec",
+        "shell",
+        "terminal",
+        "commandExecution",
+        "read",
+        "open_file",
+        "run",
+        "js",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+        || name.ends_with("parallel")
 }
 
 fn failed_text(text: &str) -> bool {
@@ -424,6 +479,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_call_metadata_and_object_arguments_survive_incremental_scanning() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let at = Local::now();
+        let session = "00000000-0000-4000-8000-000000000001";
+        let id = format!("{}\\{}", "id".repeat(200), "mcp");
+        let namespace = format!("mcp__{}", "n".repeat(400));
+        let padding = "x".repeat(72_000);
+        let wrap =
+            |payload| json!({"type":"response_item","timestamp":at.to_rfc3339(),"payload":payload});
+        let rows = [
+            json!({"type":"session_meta","timestamp":at.to_rfc3339(),"payload":{"id":session}}),
+            wrap(
+                json!({"type":"function_call","name":"read_fixture","namespace":namespace,
+                "call_id":id,"arguments":json!({"body":padding}).to_string()}),
+            ),
+            wrap(
+                json!({"type":"function_call_output","id":id,"output":{"success":true,"body":padding}}),
+            ),
+            wrap(
+                json!({"type":"function_call","name":"functions.exec_command","call_id":"skill",
+                "arguments":json!({"irrelevant":padding,"cmd":"cat /skills/example/SKILL.md"}).to_string()}),
+            ),
+            wrap(json!({"type":"function_call_output","call_id":"skill",
+                "output":"Process running with session ID 42\nOutput:\nname: example"})),
+            wrap(
+                json!({"type":"function_call","name":"functions.write_stdin","call_id":"poll",
+                "arguments":{"session_id":42,"chars":""}}),
+            ),
+            wrap(json!({"type":"function_call_output","call_id":"poll",
+                "output":{"exit_code":0,"content":[{"type":"text","text":"name: example\n# Skill content"}]}})),
+            wrap(
+                json!({"type":"function_call","name":"functions.read_file","call_id":"direct",
+                "arguments":{"path":"/skills/direct/SKILL.md"}}),
+            ),
+            wrap(
+                json!({"type":"function_call_output","call_id":"direct","output":"name: direct\n# Private body"}),
+            ),
+        ];
+        let text = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        for archived in [false, true] {
+            let path = temp.path().canonicalize()?.join(if archived {
+                "rollout.jsonl.zst"
+            } else {
+                "rollout.jsonl"
+            });
+            if archived {
+                fs::write(&path, zstd::stream::encode_all(text.as_bytes(), 1)?)?;
+            } else {
+                fs::write(&path, &text)?;
+            }
+            let mut state = FileState::default();
+            let mut complete = false;
+            for _ in 0..8 {
+                complete = state.read_with_budget(
+                    &path,
+                    at.date_naive(),
+                    &mut index_budget::Budget::new(std::iter::empty()),
+                )?;
+                if complete {
+                    break;
+                }
+            }
+            assert!(complete);
+            assert_eq!(state.issues, 0);
+            assert!(!state.activity_truncated);
+            assert_eq!(state.tools.len(), 3);
+            assert_eq!(state.tools[0].id, id);
+            assert_eq!(state.tools[0].call.payload["namespace"], namespace);
+            assert_eq!(state.tools[1].id, "skill");
+            assert_eq!(
+                state.tools[1].call.payload["arguments"]["skillNames"],
+                json!(["example"])
+            );
+            assert_eq!(
+                state.tools[1].call.payload["arguments"]["singleRead"],
+                false
+            );
+            assert_eq!(
+                state.tools[2].call.payload["arguments"]["skillNames"],
+                json!(["direct"])
+            );
+            for tool in &state.tools {
+                assert!(!tool.call.payload.to_string().contains(&padding));
+                assert!(!tool.output.to_string().contains(&padding));
+                assert!(!tool.output.to_string().contains("Private body"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn single_and_parallel_calls_expose_only_whitelisted_skill_metadata() {
         let single = json!({
             "type":"function_call", "call_id":"single", "name":"functions.exec_command",
@@ -532,6 +682,7 @@ mod tests {
         );
         for forged in [
             "Output:\nProcess exited with code 0\nprivate",
+            "Final output:\nProcess running with session ID 123\nprivate",
             "document text\nProcess running with session ID 123\nprivate",
         ] {
             assert_eq!(compact(&json!(forged), 0, false), json!(""));

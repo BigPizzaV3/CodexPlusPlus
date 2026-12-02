@@ -57,6 +57,34 @@ fn disabled_query_creates_no_index_or_cache() {
 }
 
 #[test]
+fn execution_query_uses_the_same_permission_and_background_index() {
+    let _serial = SERIAL.lock().unwrap();
+    let (root, home, settings, options) = fixture();
+    let now = Local::now().timestamp_millis();
+    let request = json!({"startAt":now-1000,"endAt":now+1000});
+    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
+    let response = query_executions_with_settings(&home, &request, settings.clone());
+    assert_eq!(response["enabled"], false);
+    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(!root.path().join("usage-history").exists());
+
+    fs::write(
+        &settings,
+        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+    )
+    .unwrap();
+    let _ = query_executions_with_settings(&home, &request, settings.clone());
+    let cache = homes().lock().unwrap()[&home].clone();
+    assert_eq!(settled(&home, &settings, &options)["complete"], true);
+    let response = query_executions_with_settings(&home, &request, settings);
+    assert_eq!(response["status"], "ok");
+    assert_eq!(response["items"], json!([]));
+    assert_eq!(response["summary"]["total"], 0);
+    assert!(Arc::ptr_eq(&cache, &homes().lock().unwrap()[&home]));
+    clear(&home);
+}
+
+#[test]
 fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
