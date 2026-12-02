@@ -828,12 +828,16 @@
     const bundle = codexPlusUsageState.turnUsage.get(threadId);
     const byTurn = bundle?.byTurn instanceof Map ? bundle.byTurn : new Map();
     const rows = [...document.querySelectorAll(".turn-action-controls")]
-      .filter((row) => row.querySelector("[data-assistant-message-sent-time]"));
+      .filter((row) => row.querySelector("[data-assistant-message-sent-time]")
+        || row.closest("[data-local-conversation-final-assistant]"));
     const rowTurns = new Map();
     const latestByTurn = new Map();
     for (const row of rows) {
       const turnId = row.closest("[data-content-search-turn-key]")
-        ?.getAttribute("data-content-search-turn-key") || "";
+        ?.getAttribute("data-content-search-turn-key")
+        || row.closest("[data-response-update-turn]")
+          ?.getAttribute("data-response-update-turn")
+        || "";
       rowTurns.set(row, turnId);
       if (turnId) latestByTurn.set(turnId, row);
     }
