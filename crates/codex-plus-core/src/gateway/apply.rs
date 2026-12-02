@@ -1058,6 +1058,99 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
     fields
 }
 
+/// Agent 模型列表一项在网关目录里的能力，供写入 `~/.pi/agent/models.json` 等配置时对照。
+pub struct ModelEntryCatalogCaps {
+    /// 与目录条目的 `input_modalities` 一致；多家时取交集，模型组设了图像输入模型时同样补上 image（#3150）。
+    /// 都没声明时为空，写入端再回退为 `["text"]`。
+    pub input_modalities: Vec<String>,
+    /// 目录条目的 `supported_reasoning_levels` 是否非空（模型组取第一个成员，与目录一致）。
+    pub reasoning: bool,
+}
+
+/// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
+pub fn model_entry_catalog_caps(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> ModelEntryCatalogCaps {
+    let relays = route::binding_pool_relays(gateway, binding);
+    let mut cache = vec![None; relays.len()];
+    let members = route::model_entry_members(gateway, binding, model);
+    let member_fields: Vec<Map<String, Value>> = members
+        .iter()
+        .filter_map(|(relay, upstream)| {
+            let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
+            member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+        })
+        .map(|entry| catalog_ui_fields(&entry))
+        .collect();
+    let mut fields = Map::new();
+    narrow_image_capability(&mut fields, &member_fields);
+    if let Some(id) = model
+        .get(..GROUP_MODEL_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX))
+        .map(|_| &model[GROUP_MODEL_PREFIX.len()..])
+        && let Some(group) = gateway
+            .groups
+            .iter()
+            .find(|group| group.id.eq_ignore_ascii_case(id))
+        && !group.image_input_model.trim().is_empty()
+    {
+        let image_fields: Vec<Map<String, Value>> =
+            route::group_image_input_members(gateway, binding, group)
+                .iter()
+                .filter_map(|(relay, upstream)| {
+                    let index = relays
+                        .iter()
+                        .position(|candidate| candidate.id == relay.id)?;
+                    member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+                })
+                .map(|entry| catalog_ui_fields(&entry))
+                .collect();
+        open_image_capability(&mut fields, &image_fields);
+    }
+    let input_modalities = fields
+        .get("input_modalities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|modality| !modality.is_empty())
+        .map(str::to_string)
+        .collect();
+    let reasoning = member_fields
+        .first()
+        .and_then(|fields| fields.get("supported_reasoning_levels"))
+        .and_then(Value::as_array)
+        .is_some_and(|levels| {
+            levels.iter().any(|level| {
+                level
+                    .as_str()
+                    .map(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        level
+                            .get("effort")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| !name.trim().is_empty())
+                    })
+            })
+        });
+    ModelEntryCatalogCaps {
+        input_modalities,
+        reasoning,
+    }
+}
+
+/// Agent 模型列表里一项的输入模态：与同一轮写入的网关目录 `input_modalities` 一致。
+pub fn model_entry_input_modalities(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Vec<String> {
+    model_entry_catalog_caps(gateway, binding, model).input_modalities
+}
+
 /// 一项会发给几家（模型组、多家自动切换、未知声明按默认模型兜底）时，图片能力取各家的交集：
 /// `input_modalities` 只留每家都声明了的，`supports_image_detail_original` 有一家为 false 就是 false。
 /// 没写这个字段的那家不参与收窄；第一家都没写时不凭空补。
@@ -5150,6 +5243,66 @@ mod tests {
         relay.relay_mode = RelayMode::PureApi;
         relay.model_metadata.clear();
         assert_eq!(catalog(&gateway)["gpt-6.2-astra"]["service_tiers"], json!([]));
+    }
+
+    #[test]
+    fn model_entry_input_modalities_matches_gateway_catalog() {
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "codexplus".into(),
+                    protocol: RelayProtocol::ChatCompletions,
+                    base_url: "https://gateway.test/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "gpt-6.2-sol".into(),
+                    model_list: "gpt-6.2-sol\ndeepseek-v4-flash".into(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let binding = AgentBinding {
+            model: "gpt-6.2-sol".into(),
+            extra_models: vec!["deepseek-v4-flash".into()],
+            token: crate::gateway::store::new_client_token(&ToolId::Unknown("pi".into())),
+            ..AgentBinding::default()
+        };
+        let modalities = |gateway: &GatewaySettings, model: &str| {
+            model_entry_input_modalities(gateway, &binding, model)
+        };
+        assert_eq!(modalities(&gateway, "gpt-6.2-sol"), vec!["text", "image"]);
+        assert_eq!(modalities(&gateway, "deepseek-v4-flash"), vec!["text"]);
+
+        let catalog = codex_gateway_model_catalog(&gateway, &binding);
+        let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        for model in ["gpt-6.2-sol", "deepseek-v4-flash"] {
+            assert_eq!(
+                metadata[model]["input_modalities"],
+                json!(modalities(&gateway, model)),
+                "{model}"
+            );
+        }
+
+        let models = crate::gateway::agents::connect::wiring(&gateway, &binding, "pi", 57321).models;
+        let by_id = |id: &str| models.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(by_id("gpt-6.2-sol").input_modalities, vec!["text", "image"]);
+        assert!(by_id("gpt-6.2-sol").supports_reasoning);
+        assert_eq!(by_id("deepseek-v4-flash").input_modalities, vec!["text"]);
+        assert!(by_id("deepseek-v4-flash").supports_reasoning);
+
+        gateway.providers[0].relay.model_metadata =
+            r#"{"gpt-6.2-sol":{"input_modalities":["text"]}}"#.into();
+        assert_eq!(modalities(&gateway, "gpt-6.2-sol"), vec!["text"]);
+        let models = crate::gateway::agents::connect::wiring(&gateway, &binding, "pi", 57321).models;
+        assert_eq!(
+            models
+                .iter()
+                .find(|entry| entry.id == "gpt-6.2-sol")
+                .unwrap()
+                .input_modalities,
+            vec!["text"]
+        );
     }
 
     /// #2746：没登录时的托管供应商要被原生 Fast 认成本机 API 配置；登录后是 openai 身份，
