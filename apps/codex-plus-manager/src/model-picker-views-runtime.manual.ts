@@ -308,6 +308,40 @@ export const pickerViewScenarios: Array<{
   name: string; baseline?: boolean; run: (fixture: any, browser: any) => Promise<void>;
 }> = [
   {
+    name: "provider groups follow the gateway pool in both views when the default group appears first in the native rows",
+    async run({ page }) {
+      await page.evaluate(() => {
+        const w = window as any;
+        w.__codexPlusModelPickerGroupsRuntime.releaseDom();
+        const defaultGroup = "provider-hanhe";
+        w.fixtureModels = [
+          ...w.fixtureModels.filter((item: any) => item.group === defaultGroup),
+          ...w.fixtureModels.filter((item: any) => item.group !== defaultGroup),
+        ];
+        w.codexModelCatalog.gatewayProviderOrder = ["provider-unavailable", "provider-fusheng", defaultGroup];
+        w.fixtureMountMenu();
+        w.__codexPlusModelPickerGroupsRuntime.scan();
+      });
+      const headers = page.locator("[data-codex-plus-model-group-id]:visible");
+      const visualOrder = () => headers.evaluateAll((nodes: HTMLElement[]) => nodes.map((node) => {
+        const { x, y } = node.getBoundingClientRect();
+        return { id: node.getAttribute("data-codex-plus-model-group-id"), x, y };
+      }).sort((left, right) => left.y - right.y || left.x - right.x).map((item) => item.id));
+      const expected = ["provider-fusheng", "provider-hanhe", "codex-plus-gateway-groups", "codex-plus-gateway-auto"];
+      assert.deepEqual(await visualOrder(), expected);
+      await switchToList(page);
+      assert.deepEqual(await visualOrder(), expected);
+      assert.match(await headers.nth(0).getAttribute("aria-label"), /默认供应商/);
+      await page.evaluate(() => {
+        const w = window as any;
+        w.codexModelCatalog.gatewayProviderOrder = ["provider-hanhe", "provider-fusheng"];
+        w.__codexPlusModelPickerGroupsRuntime.scan();
+      });
+      assert.deepEqual(await visualOrder(), ["provider-hanhe", "provider-fusheng", ...expected.slice(2)]);
+      await assertNativeRowsUntouched(page);
+    },
+  },
+  {
     name: "list prices keep fixed colors and half-segment edges in a narrow panel",
     async run({ page, inject }) {
       await page.evaluate(() => {

@@ -28171,7 +28171,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       group.entries.push(entry);
     }
-    return groups;
+    const providerOrder = codexModelCatalog?.gatewayProviderOrder;
+    if (!Array.isArray(providerOrder) || providerOrder.length < 2) return groups;
+    const orderedProviders = new Set(providerOrder.map((id) => identified.get(id)).filter(Boolean));
+    const nextProvider = orderedProviders.values();
+    // 只重排在供应商池里出现的分组。原生账号、模型组等保留各自的位置。
+    return groups.map((group) => orderedProviders.has(group) ? nextProvider.next().value : group);
   }
 
   /**
