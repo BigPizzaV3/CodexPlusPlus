@@ -156,7 +156,7 @@ import {
   type ToolId,
   visibleActiveTool,
 } from "./routes";
-import { filterVisibleSidebarTools, normalizeHiddenSidebarAgents } from "./sidebar-agents";
+import { filterVisibleSessionAgents, filterVisibleSidebarTools, normalizeHiddenSidebarAgents, resolveVisibleSessionTab } from "./sidebar-agents";
 import { CodexMultiLaunchScreen } from "./MultiLaunchScreen";
 import { SessionRepairPanel } from "./SessionRepairPanel";
 import { HomeScreen } from "./HomeScreen";
@@ -3485,6 +3485,13 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTool, hiddenSidebarAgents, route]);
 
+  // 会话页当前选中的 Agent 页签被用户隐藏时，回退到第一个可见的 Agent 页签。
+  useEffect(() => {
+    const visibleTabs = filterVisibleSessionAgents(["codex", "claude", "grok"] as const, hiddenSidebarAgents);
+    const nextTab = resolveVisibleSessionTab<SessionTab>(sessionTab, visibleTabs);
+    if (nextTab !== sessionTab) setSessionTab(nextTab);
+  }, [hiddenSidebarAgents, sessionTab]);
+
   // 停在不属于当前 Agent 的页面上：回到当前 Agent 的落脚页。
   useEffect(() => {
     const currentRoute = routes.find((candidate) => candidate.id === route);
@@ -3799,11 +3806,11 @@ export function App() {
             </div>
           ) : null}
           {/* Codex 页签是完整的会话管理，其余页签是各 Agent 的会话列表。 */}
-          {route === "sessions" ? <SessionAgentTabs onChange={setSessionTab} value={sessionTab} /> : null}
+          {route === "sessions" ? <SessionAgentTabs hiddenAgents={hiddenSidebarAgents} onChange={setSessionTab} value={sessionTab} /> : null}
           {route === "sessions" && sessionTab !== "codex" ? (
             <div className="mg-page gateway-page">
               <div className="mg-content gw-content">
-                <SessionsView agent={sessionTab} notify={actions.showMessage} />
+                <SessionsView agent={sessionTab} hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} />
               </div>
             </div>
           ) : null}
@@ -3837,6 +3844,7 @@ export function App() {
           {route === "context" ? (
             <McpPage
               entries={mcpPageEntries}
+              hiddenAgents={hiddenSidebarAgents}
               onSave={(kind, id, body) => actions.applyContextEntry(settingsForm, kind, id, body)}
               onDelete={(entry) => actions.applyContextEntry(settingsForm, entry.kind, entry.id, null)}
               onRefresh={async () => { await Promise.all([actions.refreshLiveContextEntries(), actions.refreshRelayFiles()]); }}
@@ -3849,7 +3857,7 @@ export function App() {
               notify={actions.showMessage}
             />
           ) : null}
-          {route === "skills" ? <SkillsPage notify={actions.showMessage} /> : null}
+          {route === "skills" ? <SkillsPage hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} /> : null}
           {route === "weixin" ? (
             <WeixinConnectScreen
               form={settingsForm}
