@@ -1503,7 +1503,9 @@ fn strip_compaction_trigger(mut body: Value) -> Value {
 
 /// 把压缩摘要请求改写成上游能理解的普通生成请求：
 /// - input 末尾注入 user 摘要指令；
-/// - tools/parallel_tool_calls 清空，避免摘要阶段触发工具调用。
+/// - tools/parallel_tool_calls 清空，避免摘要阶段触发工具调用；
+/// - 移除 tool_choice：无工具时传 `tool_choice: "none"` 无语义，且会被按字段筛选上游的聚合中转当成能力约束而 404（#3395）。
+///   若后续 `ensure_web_search_tool_for_history` 补回 `web_search` 声明，它内部会自行设回 `"none"`。
 fn rewrite_request_for_compaction(mut body: Value) -> Value {
     if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
         items.push(json!({
@@ -1513,7 +1515,9 @@ fn rewrite_request_for_compaction(mut body: Value) -> Value {
         }));
     }
     body["tools"] = json!([]);
-    body["tool_choice"] = json!("none");
+    if let Some(object) = body.as_object_mut() {
+        object.remove("tool_choice");
+    }
     body["parallel_tool_calls"] = json!(false);
     body
 }
@@ -11056,6 +11060,10 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, context: &CodexToolContext
                 "function": { "name": upstream_name }
             }))
         }
+        // 隐式默认不发给 Chat 上游：存在 tools 时不写 tool_choice 即为 auto；
+        // 原样转发会被按字段筛选上游的聚合中转当成显式 tool_choice 能力要求而 404（#3395）。
+        Value::Null => None,
+        Value::String(value) if value.eq_ignore_ascii_case("auto") => None,
         other => Some(other.clone()),
     }
 }
@@ -12867,6 +12875,43 @@ mod response_compatibility_tests {
             responses_to_chat_completions_with_options(request, true).unwrap()["reasoning_effort"],
             "high"
         );
+    }
+
+    #[test]
+    fn responses_to_chat_omits_implicit_auto_tool_choice_but_keeps_explicit_ones() {
+        let base = |choice: Value| {
+            json!({
+                "model": "deepseek-v4.1-flash",
+                "input": "hi",
+                "tools": [{
+                    "type": "function",
+                    "name": "get_time",
+                    "parameters": { "type": "object", "properties": {} }
+                }],
+                "tool_choice": choice
+            })
+        };
+        let auto = responses_to_chat_completions(base(json!("auto"))).unwrap();
+        assert!(auto.get("tool_choice").is_none(), "隐式 auto 不应发给 Chat 上游：{auto}");
+        let null_choice = responses_to_chat_completions(base(Value::Null)).unwrap();
+        assert!(null_choice.get("tool_choice").is_none(), "null 不应发给 Chat 上游：{null_choice}");
+
+        assert_eq!(responses_to_chat_completions(base(json!("none"))).unwrap()["tool_choice"], "none");
+        assert_eq!(responses_to_chat_completions(base(json!("required"))).unwrap()["tool_choice"], "required");
+        assert_eq!(
+            responses_to_chat_completions(base(json!({ "type": "function", "name": "get_time" })))
+                .unwrap()["tool_choice"],
+            json!({ "type": "function", "function": { "name": "get_time" } })
+        );
+
+        let compacted = rewrite_request_for_compaction(json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [{ "type": "message", "role": "user", "content": "hi" }],
+            "tools": [{ "type": "function", "name": "get_time" }],
+            "tool_choice": "auto"
+        }));
+        assert_eq!(compacted["tools"], json!([]));
+        assert!(compacted.get("tool_choice").is_none(), "空 tools 的压缩请求不应再带 tool_choice：{compacted}");
     }
 
     #[test]
