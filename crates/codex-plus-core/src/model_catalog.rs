@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -1385,7 +1385,11 @@ pub async fn fetch_relay_profile_model_ids(
     let source = relay_profile_model_source(profile)?;
     let endpoint = models_endpoint(&source.base_url);
     let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
-    let (models, status) = fetch_models_from_source(&client, &source).await;
+    let (models, status, payload) =
+        fetch_models_payload_from_source(&client, &source, MODELS_FETCH_TIMEOUT).await;
+    if let Some(payload) = payload.as_ref() {
+        remember_upstream_modalities(profile, payload);
+    }
     if models.is_empty() {
         let message = status
             .get("message")
@@ -1624,6 +1628,106 @@ fn usable_endpoint_marks(
             &["chat/completions", "responses", "messages", "images/"]
         }
     }
+}
+
+/// 上游 `/models` 里每个模型声明的输入 / 输出模态：`architecture.input_modalities` /
+/// `architecture.output_modalities`，也认放在顶层的同名字段。键是去掉 `[1M]` 后缀的小写模型名。
+///
+/// 网关的模型列表把这份声明原样转给客户端：DSH 的模型发现只认 `architecture`，
+/// 拿不到就按「只能收文本」兜底，识图模型也发不了图。上游没给这些字段时返回空表，
+/// 网关输出与改动前逐字节一致。
+pub fn payload_model_modalities(
+    payload: &Value,
+) -> BTreeMap<String, crate::gateway::store::SyncedModalities> {
+    fn declared(entry: &Map<String, Value>, key: &str) -> Vec<String> {
+        entry
+            .get("architecture")
+            .and_then(Value::as_object)
+            .and_then(|architecture| architecture.get(key))
+            .or_else(|| entry.get(key))
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn slug_key(model: &str) -> String {
+        crate::model_suffix::parse_model_suffix(model.trim())
+            .0
+            .to_ascii_lowercase()
+    }
+    fn walk(value: &Value, out: &mut BTreeMap<String, crate::gateway::store::SyncedModalities>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Value::Object(object) => {
+                if let Some(id) = ["id", "model", "name"].iter().find_map(|key| {
+                    object
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .map(|value| model_id_from_field(key, value))
+                }) {
+                    let key = slug_key(id);
+                    let input = declared(object, "input_modalities");
+                    let output = declared(object, "output_modalities");
+                    if !key.is_empty() && (!input.is_empty() || !output.is_empty()) {
+                        out.insert(
+                            key,
+                            crate::gateway::store::SyncedModalities { input, output },
+                        );
+                    }
+                }
+                for key in ["data", "models", "items"] {
+                    if let Some(nested) = object.get(key) {
+                        walk(nested, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut modalities = BTreeMap::new();
+    walk(payload, &mut modalities);
+    modalities
+}
+
+/// 把这次拉到的模态记进对应的网关供应商（`provider_page` / 管理器「从上游获取」都会走到这里）。
+/// 没有同名供应商、或者上游没给模态时什么都不写。
+fn remember_upstream_modalities(profile: &RelayProfile, payload: &Value) {
+    let modalities = payload_model_modalities(payload);
+    if modalities.is_empty() {
+        return;
+    }
+    let store = crate::gateway::store::GatewayStore::default();
+    // 只是普通供应商（没有同名的网关供应商）时不建/不碰 gateway.json。
+    let Ok(existing) = store.load() else {
+        return;
+    };
+    if !existing
+        .providers
+        .iter()
+        .any(|provider| provider.relay.id == profile.id)
+    {
+        return;
+    }
+    let _ = store.update(|gateway| {
+        if let Some(provider) = gateway
+            .providers
+            .iter_mut()
+            .find(|provider| provider.relay.id == profile.id)
+        {
+            provider.upstream_meta.modalities = modalities.clone();
+        }
+        Ok(())
+    });
 }
 
 fn parse_model_payload(
@@ -2243,6 +2347,29 @@ mod model_fetch_tests {
                 "anthropic/claude-sonnet-5",
             ]
         );
+    }
+
+    #[test]
+    fn payload_model_modalities_reads_architecture_fields() {
+        // 网关模型列表要原样把上游声明的输入 / 输出模态转给客户端（DSH 拉模型时读）。
+        let payload = json!({
+            "data": [
+                {"id": "openai/gpt-5.5",
+                 "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+                {"id": "openai/gpt-4o-transcribe",
+                 "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]}},
+                {"id": "alibaba/wan-3.0[1M]",
+                 "architecture": {"input_modalities": ["text", "video"], "output_modalities": ["video"]}},
+                {"id": "plain-model"}
+            ]
+        });
+        let modalities = payload_model_modalities(&payload);
+        assert_eq!(modalities.len(), 3);
+        assert_eq!(modalities["openai/gpt-5.5"].input, vec!["text", "image"]);
+        assert_eq!(modalities["openai/gpt-5.5"].output, vec!["text"]);
+        // 后缀不参与键名，大小写归一。
+        assert_eq!(modalities["alibaba/wan-3.0"].output, vec!["video"]);
+        assert!(!modalities.contains_key("plain-model"), "没声明模态的模型不进表");
     }
 
     #[tokio::test]
