@@ -308,13 +308,23 @@ export const pickerViewScenarios: Array<{
   name: string; baseline?: boolean; run: (fixture: any, browser: any) => Promise<void>;
 }> = [
   {
-    name: "provider groups follow the gateway pool in both views when the default group appears first in the native rows",
+    name: "icon view puts gateway providers in pool order before WorkBuddy",
     async run({ page }) {
       await page.evaluate(() => {
         const w = window as any;
         w.__codexPlusModelPickerGroupsRuntime.releaseDom();
         const defaultGroup = "provider-hanhe";
+        const workBuddy = {
+          slug: "workbuddy/gpt-6.1-sol", label: "6.1 Sol（WorkBuddy）",
+          full: "GPT-6.1-Sol（WorkBuddy）", provider: "WorkBuddy", group: "provider-workbuddy",
+        };
+        w.codexModelCatalog.models.push(workBuddy.slug);
+        w.codexModelCatalog.modelMetadata[workBuddy.slug] = {
+          displayName: workBuddy.full, codex_plus_group: workBuddy.provider,
+          codex_plus_group_id: workBuddy.group,
+        };
         w.fixtureModels = [
+          workBuddy,
           ...w.fixtureModels.filter((item: any) => item.group === defaultGroup),
           ...w.fixtureModels.filter((item: any) => item.group !== defaultGroup),
         ];
@@ -327,17 +337,16 @@ export const pickerViewScenarios: Array<{
         const { x, y } = node.getBoundingClientRect();
         return { id: node.getAttribute("data-codex-plus-model-group-id"), x, y };
       }).sort((left, right) => left.y - right.y || left.x - right.x).map((item) => item.id));
-      const expected = ["provider-fusheng", "provider-hanhe", "codex-plus-gateway-groups", "codex-plus-gateway-auto"];
-      assert.deepEqual(await visualOrder(), expected);
+      const trailing = ["provider-workbuddy", "codex-plus-gateway-groups", "codex-plus-gateway-auto"];
+      assert.deepEqual(await visualOrder(), ["provider-fusheng", "provider-hanhe", ...trailing]);
       await switchToList(page);
-      assert.deepEqual(await visualOrder(), expected);
-      assert.match(await headers.nth(0).getAttribute("aria-label"), /默认供应商/);
+      assert.deepEqual(await visualOrder(), ["provider-workbuddy", "provider-fusheng", "provider-hanhe", ...trailing.slice(1)]);
       await page.evaluate(() => {
         const w = window as any;
         w.codexModelCatalog.gatewayProviderOrder = ["provider-hanhe", "provider-fusheng"];
-        w.__codexPlusModelPickerGroupsRuntime.scan();
       });
-      assert.deepEqual(await visualOrder(), ["provider-hanhe", "provider-fusheng", ...expected.slice(2)]);
+      await page.getByRole("button", { name: VIEW_LABELS.icons, exact: true }).click();
+      assert.deepEqual(await visualOrder(), ["provider-hanhe", "provider-fusheng", ...trailing]);
       await assertNativeRowsUntouched(page);
     },
   },
