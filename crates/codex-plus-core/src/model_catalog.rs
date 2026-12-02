@@ -156,6 +156,17 @@ fn live_gateway_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Val
 /// 给目录里每个模型附上公开价格表的单价（`codex_plus_price`），前端模型选择器按它画价格条。
 /// 只读本地缓存的价格表，不阻塞路由；没有缓存时后台预热，本次不带价格。
 fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettings>, home: &Path) -> Value {
+    if catalog["model_provider"] == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        && let Ok(gateway) = crate::gateway::store::GatewayStore::default().load()
+    {
+        catalog["gatewayProviderOrder"] = json!(
+            gateway
+                .providers
+                .into_iter()
+                .map(|provider| provider.relay.id)
+                .collect::<Vec<_>>()
+        );
+    }
     catalog["runtimeContext"] = runtime_context_value(home).unwrap_or_else(|error| {
         json!({ "status": "failed", "message": format!("{error:#}") })
     });
