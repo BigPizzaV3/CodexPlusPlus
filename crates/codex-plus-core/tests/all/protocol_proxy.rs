@@ -1402,6 +1402,94 @@ async fn responses_compaction_v2_falls_back_when_subscription_sharing_rejects_tr
     );
 }
 
+/// #3371：Kimi Code 官方 Responses 明确点名不支持 compaction_trigger。
+/// 既有降级匹配应认出这段正文，剥掉 trigger 后改发摘要压缩。
+const KIMI_COMPACTION_TRIGGER_REJECTION: &str = r#"{"error":{"code":"invalid_request_error","message":"invalid_request_error: invalid_request_error: input.8: item type \"compaction_trigger\" is not supported","type":"invalid_request_error"}}"#;
+
+async fn fallback_after_kimi_trigger_rejection(request_path: &str) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..2 {
+            let (mut stream, _) = if index == 0 {
+                listener.accept().await.unwrap()
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("fallback request should arrive")
+                    .unwrap()
+            };
+            requests.push(
+                String::from_utf8_lossy(&read_async_http_request(&mut stream).await).to_string(),
+            );
+            if index == 0 {
+                write_remote_compaction_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    KIMI_COMPACTION_TRIGGER_REJECTION,
+                )
+                .await;
+            } else {
+                write_remote_compaction_response(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"KIMI_SUMMARY"}]}]}"#,
+                )
+                .await;
+            }
+        }
+        requests
+    });
+
+    let mut result = open_responses_proxy_request_with_settings_for_path(
+        &json!({
+            "model": "kimi-k3.1-pro",
+            "stream": true,
+            "input": [
+                { "type": "message", "role": "user", "content": "history" },
+                { "type": "compaction_trigger" }
+            ]
+        })
+        .to_string(),
+        remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::Responses),
+        request_path,
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+
+    assert_eq!(requests.len(), 2, "path={request_path}");
+    assert!(requests[0].contains("compaction_trigger"), "path={request_path}");
+    assert!(!requests[1].contains("compaction_trigger"), "path={request_path}");
+    assert!(
+        requests[1].contains("CONTEXT CHECKPOINT COMPACTION"),
+        "path={request_path}"
+    );
+    assert_eq!(result.status_code, 200, "path={request_path}");
+    assert!(result.compaction, "path={request_path}");
+    assert!(
+        String::from_utf8(result.read_body().await.unwrap())
+            .unwrap()
+            .contains("KIMI_SUMMARY"),
+        "path={request_path}"
+    );
+}
+
+#[tokio::test]
+async fn responses_compaction_v2_falls_back_when_kimi_rejects_trigger() {
+    fallback_after_kimi_trigger_rejection("/v1/responses").await;
+}
+
+/// #3371：部分客户端把带 compaction_trigger 的 v2 压缩打到旧版 /responses/compact。
+/// 这条路径以前当成旧版原生压缩直接把 400 交回，既有摘要降级不会触发。
+#[tokio::test]
+async fn responses_compaction_v2_falls_back_when_kimi_rejects_trigger_on_compact_path() {
+    fallback_after_kimi_trigger_rejection("/v1/responses/compact").await;
+}
+
 #[tokio::test]
 async fn responses_compaction_v2_empty_output_falls_back_to_summary() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
