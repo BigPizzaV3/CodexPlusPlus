@@ -203,10 +203,15 @@ mod actual_attribution {
                     .unwrap()
                     .remove("cached_input_tokens");
             }
+            let response_id = if case == "paired" {
+                format!("resp_{}", "long".repeat(2_500))
+            } else {
+                "resp_supplier".to_owned()
+            };
             let receipt = json!({
                 "type": "token_usage_record", "timestamp": fixture.at(995),
                 "payload": {
-                    "thread_id": SESSION, "turn_id": "turn-a", "response_id": "resp_supplier",
+                    "thread_id": SESSION, "turn_id": "turn-a", "response_id": response_id,
                     "usage": info["last_token_usage"], "thread_token_usage": info["total_token_usage"]
                 }
             });
@@ -215,7 +220,7 @@ mod actual_attribution {
             let before = &before_snapshot.events[0];
             assert!(!before.delta.cached_known);
             let mut record = proof(before);
-            record.final_response_id = Some("resp_supplier".into());
+            record.final_response_id = Some(response_id);
             record.final_response_evidence = Some("final-response-supplier-v1".into());
             let usage = record.usage.as_mut().unwrap();
             usage.input_tokens = Some(before.delta.input_tokens);

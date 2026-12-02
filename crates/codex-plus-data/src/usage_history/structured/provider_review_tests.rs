@@ -65,6 +65,235 @@ fn attribute(cache: &mut RequestEvidenceCache, events: &mut [UsageEvent]) -> Val
 }
 
 #[test]
+fn uncovered_legacy_window_keeps_accepted_proof_but_never_confirms_new_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let original = event(at);
+    let mut accepted = request(at);
+    accepted.id = "accepted".into();
+    let mut new_request = request(at - 300_000);
+    new_request.id = "new".into();
+    let mut unproven = event(at - 300_000);
+    unproven.id = [8; 32];
+    unproven.original_id = unproven.id;
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    disk.capture_proxy(&[accepted.clone(), new_request.clone()])
+        .unwrap();
+    let mut classifier = RequestEvidenceCache::default();
+    classifier.records.push(accepted.clone());
+    assert_eq!(
+        attribute(&mut classifier, &mut [original.clone()])["recoveredEvents"],
+        1
+    );
+    disk.save(&classifier.verified, &BTreeMap::new()).unwrap();
+    let db =
+        rusqlite::Connection::open(provider_cache::database_path(root.path()).unwrap()).unwrap();
+    db.execute(
+        "UPDATE capture_retention SET floor=?1 WHERE kind='proxy_legacy_until'",
+        [at + 300_000],
+    )
+    .unwrap();
+    drop(db);
+    drop(disk);
+
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    let mut classifier = RequestEvidenceCache::default();
+    classifier.restore_verified(disk.load_verified(cutoff).unwrap());
+    let mut events = [original.clone(), unproven.clone()];
+    let apply = |classifier: &mut RequestEvidenceCache,
+                 events: &mut [UsageEvent],
+                 disk: &provider_cache::ProviderCache| {
+        classifier.supplement_captured(events, &BTreeMap::new(), disk);
+        classifier.attribute_with_cache(events, &mut BTreeMap::new(), &BTreeMap::new(), disk);
+    };
+    apply(&mut classifier, &mut events, &disk);
+    assert_eq!(events[0].provider, "supplier-a");
+    assert!(unknown_provider(&events[1].provider));
+    assert!(!classifier.verified.contains_key(&unproven.id));
+    assert_eq!(events[0].delta, original.delta);
+    assert_eq!(events[1].delta, unproven.delta);
+
+    // 有实存竞争时必须撤回；重启且竞争日志已轮转也不能复用已拒绝证明。
+    let mut competitor = accepted.clone();
+    competitor.id = "competing".into();
+    competitor.relay_id = "supplier-b".into();
+    disk.capture_proxy(&[competitor]).unwrap();
+    let mut events = [original.clone()];
+    apply(&mut classifier, &mut events, &disk);
+    assert!(unknown_provider(&events[0].provider));
+    assert!(classifier.verified[&original.id].rejected);
+    disk.save(&classifier.verified, &BTreeMap::new()).unwrap();
+    drop(disk);
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    let mut reopened = RequestEvidenceCache::default();
+    reopened.restore_verified(disk.load_verified(cutoff).unwrap());
+    let mut events = [original.clone()];
+    apply(&mut reopened, &mut events, &disk);
+    assert!(unknown_provider(&events[0].provider));
+    assert!(reopened.verified[&original.id].rejected);
+}
+
+#[test]
+fn matching_terminal_ids_distinguish_equal_usage_in_the_same_session() {
+    let at = Local::now().timestamp_millis() - 600_000;
+    let root = tempfile::tempdir().unwrap();
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    let mut events = [event(at), event(at + 1_000)];
+    events[1].id = [8; 32];
+    events[1].original_id = events[1].id;
+    let mut requests = Vec::new();
+    for (i, event) in events.iter_mut().enumerate() {
+        let response_id = format!("response-{i}-{}", "r".repeat(9_000));
+        let timestamp = DateTime::parse_from_rfc3339(&event.timestamp)
+            .unwrap()
+            .timestamp_millis();
+        let mut request = request(timestamp);
+        request.id = format!("request-{i}-{}", "q".repeat(400));
+        request.relay_id = format!("supplier-{i}");
+        request.final_response_id = Some(response_id.clone());
+        request.final_response_evidence = Some("final-response-v1".into());
+        event.last = Some(event.delta);
+        event.native_response_id = Some(NativeResponseIdentity {
+            id: response_id.into(),
+            full_counts: true,
+            delayed_at: None,
+        });
+        requests.push(request);
+    }
+    disk.capture_proxy(&requests).unwrap();
+    let db =
+        rusqlite::Connection::open(provider_cache::database_path(root.path()).unwrap()).unwrap();
+    db.execute(
+        "UPDATE capture_retention SET floor=?1 WHERE kind='proxy_legacy_until'",
+        [at + 300_000],
+    )
+    .unwrap();
+    drop(db);
+
+    let original = events.clone();
+    let mut classifier = RequestEvidenceCache::default();
+    classifier.supplement_captured(&events, &BTreeMap::new(), &disk);
+    classifier.attribute_with_cache(&mut events, &mut BTreeMap::new(), &BTreeMap::new(), &disk);
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event.provider, format!("supplier-{i}"));
+        assert_eq!(event.provider_source.as_deref(), Some("request-log-exact"));
+        assert_eq!(event.delta, original[i].delta);
+    }
+
+    // 复用同一终态 ID 的竞争请求不能被长 ID 或窗口裁剪掩盖。
+    let mut competing = requests[0].clone();
+    competing.id = "competing-request".into();
+    competing.relay_id = "competing-supplier".into();
+    disk.capture_proxy(&[competing]).unwrap();
+    let mut events = original;
+    classifier.supplement_captured(&events, &BTreeMap::new(), &disk);
+    classifier.attribute_with_cache(&mut events, &mut BTreeMap::new(), &BTreeMap::new(), &disk);
+    assert!(unknown_provider(&events[0].provider));
+    assert!(classifier.verified[&events[0].id].rejected);
+    assert_eq!(events[1].provider, "supplier-1");
+}
+
+#[test]
+fn concurrent_collector_preserves_fresh_rejections_and_retries_new_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let cutoff = Local::now().date_naive();
+    let now = Local::now().timestamp_millis();
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    let writer =
+        rusqlite::Connection::open(provider_cache::database_path(root.path()).unwrap()).unwrap();
+    let first = request(now);
+    let mut second = request(now + 1);
+    second.id = "second".into();
+    disk.capture_proxy(&[first.clone(), second.clone()])
+        .unwrap();
+    let mut changed_first = first.clone();
+    changed_first.relay_id = "conflict".into();
+    let mut changed_second = second.clone();
+    changed_second.relay_id = "conflict".into();
+    let initial = disk.rejected_proxy_ids([&changed_first]).unwrap();
+    assert_eq!(initial, HashSet::from([first.id.clone()]));
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(disk.rejected_proxy_ids([&first]).unwrap(), initial);
+    assert!(disk.rejected_proxy_ids([&first, &changed_second]).is_err());
+    assert_eq!(
+        disk.rejected_proxy_ids_read_only([&first, &second])
+            .unwrap(),
+        initial
+    );
+    writer.execute_batch("COMMIT").unwrap();
+    let both = HashSet::from([first.id.clone(), second.id.clone()]);
+    assert_eq!(
+        disk.rejected_proxy_ids([&first, &changed_second]).unwrap(),
+        both
+    );
+    drop(disk);
+    let reopened = provider_cache::ProviderCache::read_snapshot(root.path(), cutoff).unwrap();
+    assert_eq!(
+        reopened
+            .rejected_proxy_ids_read_only([&first, &second])
+            .unwrap(),
+        both
+    );
+}
+
+#[test]
+fn successful_request_without_usage_still_competes_after_rotation() {
+    let root = tempfile::tempdir().unwrap();
+    let at = Local::now().timestamp_millis();
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let exact = request(at);
+    let mut competitor = request(at + 1);
+    competitor.id = "request-without-counts".into();
+    competitor.relay_id = "supplier-b".into();
+    competitor.usage = None;
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    disk.capture_proxy(&[exact, competitor.clone()]).unwrap();
+    drop(disk);
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff).unwrap();
+    let saved = disk.captured_proxy(SESSION, at - 1000, at + 1000).unwrap();
+    assert!(saved.rows.contains(&competitor));
+    let mut events = [event(at)];
+    let mut cache = RequestEvidenceCache::default();
+    cache.supplement_captured(&events, &BTreeMap::new(), &disk);
+    cache.attribute_with_cache(&mut events, &mut BTreeMap::new(), &BTreeMap::new(), &disk);
+    assert!(unknown_provider(&events[0].provider));
+    assert!(cache.verified.is_empty());
+}
+
+#[test]
+fn physical_append_window_covers_only_complete_ordered_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("request-log.jsonl");
+    let at = Local::now().timestamp_millis();
+    let mut earlier = json!(request(at));
+    earlier["appendedAtMs"] = json!(at);
+    earlier["displayOnly"] = json!("x".repeat(4 * 1024 * 1024));
+    let mut later = json!(request(at + 10_000));
+    later["id"] = json!("later");
+    later["appendedAtMs"] = json!(at + 10_000);
+    let mut classifier = RequestEvidenceCache::default();
+    for (rows, tail, expected) in [
+        ([&earlier, &later], "", Some((at + 1, at + 9_999))),
+        ([&later, &earlier], "", None),
+        ([&earlier, &later], "{\"id\":\"unfinished\"}", None),
+    ] {
+        fs::write(&path, format!("{}\n{}\n{tail}", rows[0], rows[1])).unwrap();
+        classifier.refresh(&path);
+        assert_eq!(classifier.records.len(), 2);
+        assert_eq!(classifier.replay_window, expected);
+    }
+}
+
+#[test]
 fn enriched_disk_observation_keeps_legacy_projection_after_reopen() {
     let root = tempfile::tempdir().unwrap();
     let at = Local::now().timestamp_millis();
@@ -497,6 +726,48 @@ fn exact_event_evidence_fills_placeholder_model_only_when_counts_match() {
             assert!(unknown_provider(&snapshot.events[0].provider));
         }
     }
+}
+
+#[test]
+fn legacy_inferred_supplier_is_upgraded_by_direct_record_and_revoked_on_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = root.path().join("settings.json");
+    let path = settings.with_file_name("usage-provider-evidence.json");
+    let original = event(Local::now().timestamp_millis());
+    let mut proof = json!({
+        "eventId": original.id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        "session": original.session, "timestamp": original.timestamp, "model": original.model,
+        "role": original.role, "input": 100, "output": 10, "cached": 20,
+        "provider": "supplier-a", "providerName": "Supplier A",
+        "source": SESSION_PROVIDER_INFERENCE
+    });
+    let mut index = Index::default();
+    let mut snapshot = Snapshot {
+        events: vec![original.clone()],
+        ..Snapshot::default()
+    };
+    fs::write(&path, json!({"version":1,"records":[proof.clone()]}).to_string()).unwrap();
+    index.supplement_legacy_evidence(&settings, &mut snapshot);
+    assert_eq!(snapshot.events[0].provider_source.as_deref(), Some(SESSION_PROVIDER_INFERENCE));
+
+    proof["source"] = json!("upstream-exact-bidirectional");
+    proof["provider"] = json!("supplier-b");
+    proof["providerName"] = json!("Supplier B");
+    fs::write(&path, json!({"version":1,"records":[proof]}).to_string()).unwrap();
+    index.supplement_legacy_evidence(&settings, &mut snapshot);
+    assert_eq!(snapshot.events[0].provider, "supplier-b");
+    assert_eq!(snapshot.events[0].provider_source.as_deref(), Some("upstream-exact-bidirectional"));
+    assert_eq!(snapshot.events[0].model, original.model);
+    assert_eq!(snapshot.events[0].delta, original.delta);
+
+    fs::remove_file(&path).unwrap();
+    let mut fresh = Snapshot {
+        events: vec![original.clone()],
+        ..Snapshot::default()
+    };
+    index.supplement_legacy_evidence(&settings, &mut fresh);
+    assert_eq!(fresh.provider_evidence["status"], "absent");
+    assert!(fresh.events[0] == original);
 }
 
 #[test]

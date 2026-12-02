@@ -324,32 +324,28 @@ fn known_supplier_keeps_original_source_and_other_supplier_rejects() {
 }
 
 #[test]
-fn file_bounds_and_signature_cache_capacity_fail_closed() {
+fn large_evidence_document_and_signature_cache_keep_valid_records() {
     let directory = sandbox();
-    let path = directory.path().join("settings.json");
-    let large = File::create(directory.path().join("usage-supplier-evidence-v2.json")).unwrap();
-    large.set_len(LIMIT + 1).unwrap();
-    drop(large);
-    assert_eq!(
-        apply(&mut Cache::default(), &path, vec![event(1)]).supplier_evidence["status"],
-        "rejected"
-    );
     let original = event(1);
-    settings(directory.path(), vec![row(&original, 1)]);
+    let path = settings(directory.path(), vec![row(&original, 1)]);
+    let evidence = directory.path().join("usage-supplier-evidence-v2.json");
+    let mut bytes = fs::read(&evidence).unwrap();
+    bytes.resize(32 * 1024 * 1024 + 1, b' ');
+    fs::write(evidence, bytes).unwrap();
     let mut cache = Cache::default();
     for number in 0..MAX_EVENTS {
         cache.signatures.insert(format!("{number:064x}"), None);
     }
     assert_eq!(
-        apply(&mut cache, &path, vec![original]).supplier_evidence["invalid"],
+        apply(&mut cache, &path, vec![original]).supplier_evidence["appliedEvents"],
         1
     );
-    assert_eq!(cache.signatures.len(), MAX_EVENTS);
+    assert_eq!(cache.signatures.len(), MAX_EVENTS + 1);
     let mut owners = (0..MAX_EVENTS)
         .map(|number| (number.to_string(), None))
         .collect();
-    assert!(!claim(&mut owners, "new", "owner"));
-    assert_eq!(owners.len(), MAX_EVENTS);
+    assert!(claim(&mut owners, "new", "owner"));
+    assert_eq!(owners.len(), MAX_EVENTS + 1);
 }
 
 #[test]
@@ -437,17 +433,29 @@ fn missing_fields_and_invalid_document_count_reject_before_mutation() {
         apply(&mut Cache::default(), &path, vec![original.clone()]).supplier_evidence["status"],
         "rejected"
     );
-    let large = vec![row(&original, 1); MAX_EVENTS + 1];
-    settings(directory.path(), large);
-    assert_eq!(
-        apply(&mut Cache::default(), &path, vec![original.clone()]).supplier_evidence["status"],
-        "rejected"
-    );
     settings(directory.path(), vec![]);
     assert_eq!(
         apply(&mut Cache::default(), &path, vec![original]).supplier_evidence["status"],
         "rejected"
     );
+}
+
+#[test]
+fn v2_direct_evidence_upgrades_only_inferred_supplier_identity() {
+    let directory = sandbox();
+    let original = event(1);
+    let path = settings(directory.path(), vec![row(&original, 1)]);
+    for source in [SESSION_PROVIDER_INFERENCE, MODEL_NAMESPACE_INFERENCE] {
+        let mut inferred = original.clone();
+        inferred.provider = "inferred-supplier".into();
+        inferred.provider_source = Some(source.into());
+        let result = apply(&mut Cache::default(), &path, vec![inferred]);
+        let mut expected = original.clone();
+        expected.provider = "supplier-test".into();
+        expected.provider_source = Some(SOURCE.into());
+        assert!(result.events[0] == expected);
+        assert_eq!(result.supplier_evidence["appliedEvents"], 1);
+    }
 }
 
 #[test]
