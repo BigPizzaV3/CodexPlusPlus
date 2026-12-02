@@ -40,8 +40,14 @@ pub struct ResponsesSseToChatSse {
     failed: bool,
     tools: HashMap<String, ToolState>,
     next_tool_index: u32,
-    /// 已经流式输出过文字 / 推理的 item，完成时不再整段补发。
+    /// call_id → 工具条目的 key。终止事件 output 数组里的项可能与流式阶段算出不同的 key
+    /// （上游缺 item_id 时流式回落 `#output_index`，而终止项有 `id`），按 call_id 找回原条目，
+    /// 避免整段重发参数并分配新 index。
+    tool_by_call_id: HashMap<String, String>,
+    /// 已经流式输出过的文字 / 推理的 item，完成时不再整段补发。
     streamed_items: HashSet<String>,
+    /// 各已流式输出 item 的累计文本；key 对不上时按内容识别已发过，同样不补发。
+    streamed_texts: HashMap<String, String>,
     /// 已经处理过完成事件的 item，防止重复。
     completed_items: HashSet<String>,
     /// 各推理 item 当前所在的摘要段（换段时补两个换行）。
@@ -64,7 +70,9 @@ impl ResponsesSseToChatSse {
             failed: false,
             tools: HashMap::new(),
             next_tool_index: 0,
+            tool_by_call_id: HashMap::new(),
             streamed_items: HashSet::new(),
+            streamed_texts: HashMap::new(),
             completed_items: HashSet::new(),
             summary_index: HashMap::new(),
             usage: None,
@@ -136,7 +144,8 @@ impl ResponsesSseToChatSse {
                 if delta.is_empty() || self.completed_items.contains(&key) {
                     return;
                 }
-                self.streamed_items.insert(key);
+                self.streamed_items.insert(key.clone());
+                self.streamed_texts.entry(key).or_default().push_str(delta);
                 let field = if kind == "response.refusal.delta" {
                     "refusal"
                 } else {
@@ -160,7 +169,8 @@ impl ResponsesSseToChatSse {
                 {
                     text = format!("\n\n{text}");
                 }
-                self.streamed_items.insert(key);
+                self.streamed_items.insert(key.clone());
+                self.streamed_texts.entry(key.clone()).or_default().push_str(&text);
                 self.push_delta(output, json!({ "reasoning_content": text }));
             }
             "response.output_item.added" => {
@@ -181,6 +191,10 @@ impl ResponsesSseToChatSse {
                     ..ToolState::default()
                 };
                 self.tools.insert(key.clone(), tool);
+                let call_id = tool_call_id(item);
+                if !call_id.is_empty() {
+                    self.tool_by_call_id.insert(call_id, key.clone());
+                }
                 self.send_tool_header(&key, output);
             }
             "response.function_call_arguments.delta" => {
@@ -250,21 +264,47 @@ impl ResponsesSseToChatSse {
     }
 
     fn item_done(&mut self, key: &str, item: &Value, output: &mut String) {
-        if self.completed_items.contains(key) {
+        // 终止事件 output 数组里的 key 与流式阶段可能算出不同（上游缺 item_id 时流式回落
+        // `#output_index`，而终止项带 `id`），两种 key 都记入 completed_items，防止重发。
+        let original_key = key.to_string();
+        let mut key = original_key.clone();
+        if !self.completed_items.contains(&key)
+            && item.get("type").and_then(Value::as_str) == Some("function_call")
+        {
+            let call_id = tool_call_id(item);
+            if let Some(existing) = self
+                .tool_by_call_id
+                .get(&call_id)
+                .cloned()
+                .filter(|existing| existing != &key)
+            {
+                if self.completed_items.contains(&existing) {
+                    // 同一 call_id 的条目已经收尾：只标记这个 key，不再发任何内容。
+                    self.completed_items.insert(key);
+                    return;
+                }
+                key = existing;
+            }
+        }
+        if self.completed_items.contains(&key) {
             return;
         }
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
-                if !self.streamed_items.contains(key) {
-                    let text = message_text(item);
+                let text = message_text(item);
+                if !self.streamed_items.contains(&key)
+                    && !self.streamed_texts.values().any(|sent| *sent == text)
+                {
                     if !text.is_empty() {
                         self.push_delta(output, json!({ "content": text }));
                     }
                 }
             }
             Some("reasoning") => {
-                if !self.streamed_items.contains(key) {
-                    let text = reasoning_text(item);
+                let text = reasoning_text(item);
+                if !self.streamed_items.contains(&key)
+                    && !self.streamed_texts.values().any(|sent| *sent == text)
+                {
                     if !text.is_empty() {
                         self.push_delta(output, json!({ "reasoning_content": text }));
                     }
@@ -291,7 +331,7 @@ impl ResponsesSseToChatSse {
                     if !full.is_empty() {
                         tool.arguments = full;
                     }
-                    self.send_tool_header(key, output);
+                    self.send_tool_header(&key, output);
                 } else {
                     // 实时转发过的只补发多出来的后缀；对不上（上游改写了参数）时无法撤回，保持已发内容。
                     let remainder = full
@@ -308,13 +348,14 @@ impl ResponsesSseToChatSse {
                         self.push_delta(output, chunk);
                     }
                 }
-                if let Some(tool) = self.tools.get_mut(key) {
+                if let Some(tool) = self.tools.get_mut(&key) {
                     tool.done = true;
                 }
             }
             _ => {}
         }
-        self.completed_items.insert(key.to_string());
+        self.completed_items.insert(key);
+        self.completed_items.insert(original_key);
     }
 
     /// 发工具调用的头（index、id、name 与已缓冲的参数）；没有名字时先不发，等完成事件补齐。
@@ -1127,6 +1168,33 @@ mod tests {
         let second = converter.push_bytes(b"\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n");
         let text = String::from_utf8_lossy(&[first, second].concat()).to_string();
         assert!(text.contains("hi"), "坏字节之后的事件照常输出：{text}");
+    }
+
+    #[test]
+    fn termination_output_replay_does_not_reissue_completed_items() {
+        // 上游流式事件缺 item_id（回落 `#output_index`），而终止 output 数组里的项带 `id`：
+        // 两种 key 不同，已完成的工具调用与推理曾被当成新条目重发并分配新 index（issue #3388）。
+        let stream = sse(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"pwsh"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"command\":\"a\"}"}),
+            json!({"type":"response.reasoning_text.delta","item_id":"rs_1","delta":"想一想"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"id":"rs_1","type":"reasoning","content":[{"type":"reasoning_text","text":"想一想"}]},
+                {"id":"fc_1","type":"function_call","call_id":"call_1","name":"pwsh","arguments":"{\"command\":\"a\"}"}
+            ]}}),
+        ]);
+        let mut converter = ResponsesSseToChatSse::new("m", false);
+        let (chunks, _) = parse(&converter.push_bytes(stream.as_bytes()));
+        // 同一工具调用只占一个 index、参数不被拼接两遍。
+        assert_eq!(
+            tool_calls(&chunks),
+            vec![(
+                "call_1".to_string(),
+                "pwsh".to_string(),
+                "{\"command\":\"a\"}".to_string()
+            )]
+        );
+        assert_eq!(joined(&chunks, "reasoning_content"), "想一想");
     }
 
     #[test]
