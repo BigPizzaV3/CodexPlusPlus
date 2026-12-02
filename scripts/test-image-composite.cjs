@@ -44,7 +44,8 @@ const fixture = (theme, photo, gif, zoom = 1) => `<!doctype html><html><head><st
   #preview{display:none;position:fixed;inset:0;background:#242424ee;z-index:99}#preview img{width:200px;height:200px;margin:20px}
   </style></head><body><div id="shell"><nav>Navigation<br><button>Native menu</button><div class="translucent">Tree capsules</div></nav>
   <main><button id="menu" role="menuitem">Application</button><button id="model">Model selection</button><button>Summary</button>
-  <h3>Ordinary text and <svg width="20" height="20"><circle cx="10" cy="10" r="8" fill="#62c879"/></svg> icons</h3>
+  <!-- Use axis-aligned SVG paint to compare tint without curved-edge rasterization differences. -->
+  <h3>Ordinary text and <svg width="20" height="20" shape-rendering="crispEdges"><path d="M8 2h4v6h6v4h-6v6H8v-6H2V8h6z" fill="#62c879"/></svg> icons</h3>
   <div id="unknown">Unknown component with custom paint</div><div class="translucent"><input value="Input field"><textarea>Composer</textarea></div>
   <div id="thread"><div id="pictures"><div id="attachment"><img id="photo" class="media" src="${photo}"><button id="remove">X</button></div><img id="gif" class="media" src="${gif}">
   <canvas id="canvas" class="media" width="64" height="64"></canvas><video id="video" class="media" autoplay muted playsinline></video></div><div id="tail"></div></div>
