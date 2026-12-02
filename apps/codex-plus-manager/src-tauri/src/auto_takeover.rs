@@ -454,7 +454,7 @@ fn publish(inputs: &TakeoverInputs, decision: TakeoverDecision) {
 fn collect_inputs() -> Result<TakeoverInputs, String> {
     let state = with_inner(|state| {
         (
-            state.last_attempt,
+            backoff_anchor(state.last_attempt, state.last_failure),
             state.our_launch_at,
             state.last_wake_at,
             // 还没确认接管成功的那次重启，先按一次失败参与退避。
@@ -800,15 +800,18 @@ fn spawn_takeover(actual_port: u16) {
         drop(guard);
         match result {
             Ok(()) => {
+                let finished = Instant::now();
                 with_inner(|state| {
                     if restarting {
-                        // 启动命令成功只说明 App 拉起来了；等探测确认已接管再清退避。
+                        // 启动命令成功只说明 App 拉起来了；等探测确认已接管再清退避，
+                        // 并以结束时刻重锚退避起点，避免启动本身耗时就把退避窗耗光（#3347）。
                         state.restart_unconfirmed = true;
+                        state.last_attempt = Some(finished);
                     } else {
                         state.consecutive_failures = 0;
                     }
-                    state.last_success = Some(Instant::now());
-                    state.our_launch_at = Some(Instant::now());
+                    state.last_success = Some(finished);
+                    state.our_launch_at = Some(finished);
                     state.state = "probing";
                     state.last_error = None;
                 });
@@ -868,9 +871,36 @@ fn load_paused_instance() -> Option<InstanceKey> {
     ))
 }
 
+/// 退避计时锚点：取上次发起尝试与上次失败结束中更晚的那个。
+///
+/// `launcher` 一次失败常耗时 20~35 秒（超过 30 秒的首档退避），若只按发起时刻算，
+/// 刚报 `takeover.degraded` 后 0.3 秒就会再次触发接管重启（#3347）。
+fn backoff_anchor(
+    last_attempt: Option<Instant>,
+    last_failure: Option<Instant>,
+) -> Option<Instant> {
+    match (last_attempt, last_failure) {
+        (Some(attempt), Some(failure)) => Some(attempt.max(failure)),
+        (Some(attempt), None) => Some(attempt),
+        (None, Some(failure)) => Some(failure),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_anchor_uses_later_failure_finish_time() {
+        let now = Instant::now();
+        let started = now.checked_sub(Duration::from_secs(35)).unwrap_or(now);
+        let anchor = backoff_anchor(Some(started), Some(now)).unwrap();
+        assert_eq!(anchor, now);
+        assert_eq!(backoff_anchor(Some(started), None), Some(started));
+        assert_eq!(backoff_anchor(None, Some(now)), Some(now));
+        assert_eq!(backoff_anchor(None, None), None);
+    }
 
     #[test]
     fn default_debug_port_is_a_loopback_port() {
