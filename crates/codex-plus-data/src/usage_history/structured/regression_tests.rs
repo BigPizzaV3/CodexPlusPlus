@@ -1732,13 +1732,13 @@ fn assert_accounting(snapshot: &Snapshot, count: usize) {
 }
 
 #[test]
-fn model_lengths_are_indexed_and_filtered_by_utf8_bytes() {
+fn long_model_names_are_indexed_and_queryable_after_reopen() {
     let mut fixture = Fixture::new();
     let models = [
         "a".repeat(200),
         "b".repeat(201),
-        "c".repeat(256),
-        format!("{}a", "模".repeat(85)),
+        "c".repeat(640),
+        format!("{}a", "模".repeat(240)),
     ];
     let mut rows = Vec::new();
     for (position, model) in models.iter().enumerate() {
@@ -1767,7 +1767,7 @@ fn model_lengths_are_indexed_and_filtered_by_utf8_bytes() {
 }
 
 #[test]
-fn oversized_model_blocks_old_context_evidence_and_duplicate_recovery() {
+fn conflicting_models_stay_ambiguous_when_one_name_is_long() {
     let mut fixture = Fixture::new();
     let oversized = "x".repeat(257);
     let rows = vec![
@@ -1804,12 +1804,21 @@ fn oversized_model_blocks_old_context_evidence_and_duplicate_recovery() {
         assert_eq!(events[0].model, "old-model", "{phase}");
         assert!(events[1].model.is_empty(), "{phase}");
         assert!(events[1].context_conflicts.model, "{phase}");
-        assert_eq!(snapshot.session_info[SESSION]["model"], "", "{phase}");
+        assert_eq!(
+            snapshot.session_info[SESSION]["model"], oversized,
+            "{phase}"
+        );
     }
+    fixture.write_segment(
+        "rollout-c.jsonl",
+        vec![fixture.context(1_500, "other-model")],
+    );
+    let tied = fixture.snapshot();
+    assert_eq!(tied.session_info[SESSION]["model"], "");
 }
 
 #[test]
-fn oversized_context_recovers_on_a_later_continuation() {
+fn long_model_context_survives_continuation_until_the_next_model_change() {
     let mut fixture = Fixture::new();
     let prefix = fixture.paged_segment(
         SESSION,
@@ -1841,7 +1850,7 @@ fn oversized_context_recovers_on_a_later_continuation() {
         let mut events = snapshot.events.clone();
         events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
         assert_eq!(events[0].model, "old-model", "{phase}");
-        assert!(events[1].model.is_empty(), "{phase}");
+        assert_eq!(events[1].model, "x".repeat(257), "{phase}");
         assert_eq!(events[2].model, "new-model", "{phase}");
         assert_eq!(
             snapshot.session_info[SESSION]["model"], "new-model",
@@ -2996,7 +3005,7 @@ fn unsupported_cache_version_is_not_modified() {
 }
 
 #[test]
-fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
+fn native_cache_persists_conflicts_past_the_old_row_limit_after_restart() {
     let mut fixture = Fixture::new();
     fixture.snapshot();
     let db = rusqlite::Connection::open(
@@ -3053,7 +3062,7 @@ fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
     let first = fixture.snapshot();
     assert_eq!(
         snapshot_response(&first)["scan"]["countCacheAvailable"],
-        false
+        true
     );
     let db = rusqlite::Connection::open(
         fixture
@@ -3067,23 +3076,15 @@ fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
             row.get(0)
         })
         .unwrap();
-    assert!(
-        count <= MAX_EVENTS,
-        "native attribution rows exceed budget: {count}"
-    );
-    let guard_at: i64 = db
+    assert_eq!(count, MAX_EVENTS + 1);
+    let guarded: bool = db
         .query_row(
-            "SELECT at FROM structured_count_guard WHERE singleton=1",
+            "SELECT EXISTS(SELECT 1 FROM structured_count_guard)",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(guard_at >= at);
-    db.execute(
-        "DELETE FROM native_attributions WHERE id=CAST(printf('%032d',1) AS BLOB)",
-        [],
-    )
-    .unwrap();
+    assert!(!guarded);
     drop(db);
 
     for name in ["rollout-one-a.jsonl", "rollout-two-a.jsonl"] {
@@ -3094,9 +3095,12 @@ fn native_cache_capacity_keeps_unpersisted_conflicts_closed_after_restart() {
     assert_eq!(snapshot_response(&restarted)["complete"], false);
     assert_eq!(
         snapshot_response(&restarted)["scan"]["countCacheAvailable"],
-        false
+        true
     );
-    assert_eq!(snapshot_response(&restarted)["days"], json!([]));
+    assert_eq!(
+        snapshot_response(&restarted)["scan"]["uncertainCountEvents"],
+        2
+    );
 }
 
 #[test]
