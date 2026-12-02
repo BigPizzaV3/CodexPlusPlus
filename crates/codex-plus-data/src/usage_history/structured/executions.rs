@@ -1,0 +1,814 @@
+//! 分页读取已采集的工具、技能与 MCP 元数据，不读取原会话正文。
+use super::*;
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Serialize;
+use std::borrow::Cow;
+
+const DETAIL_MS: i64 = 86_400_000;
+const LIST_MS: i64 = 7 * DETAIL_MS;
+const RETENTION_DAYS: u64 = 60;
+
+pub(super) fn retention_start(now: i64) -> NaiveDate {
+    DateTime::from_timestamp_millis(now)
+        .unwrap()
+        .with_timezone(&Local)
+        .date_naive()
+        - chrono::Days::new(RETENTION_DAYS - 1)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Item<'a> {
+    #[serde(rename = "type")]
+    pub(super) kind: &'a str,
+    #[serde(borrow)]
+    call_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    namespace: Option<Cow<'a, str>>,
+}
+
+impl Item<'_> {
+    pub(super) fn is_call_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "function_call" | "custom_tool_call" | "local_shell_call"
+        )
+    }
+
+    pub(super) fn is_call(&self) -> bool {
+        Self::is_call_kind(self.kind)
+    }
+
+    pub(super) fn call_id(&self) -> Option<&str> {
+        self.call_id.as_deref().or(self.id.as_deref())
+    }
+
+    pub(super) fn name(&self) -> &str {
+        self.name
+            .as_deref()
+            .unwrap_or(if self.kind == "local_shell_call" {
+                "local_shell"
+            } else {
+                ""
+            })
+    }
+
+    pub(super) fn namespace(&self) -> &str {
+        self.namespace.as_deref().unwrap_or("")
+    }
+
+    pub(super) fn is_poll(&self) -> bool {
+        self.name().rsplit('.').next() == Some("write_stdin")
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Observation {
+    pub(super) at: i64,
+    session: String,
+    id: String,
+    name: String,
+    namespace: String,
+    skills: Vec<String>,
+}
+
+impl Observation {
+    pub(super) fn capture(item: &Item<'_>, session: &str, at: i64, now: i64) -> Option<Self> {
+        if session.is_empty() || item.name().is_empty() && item.namespace().is_empty() {
+            return None;
+        }
+        let mut row = Self {
+            at,
+            session: session.to_owned(),
+            id: item.call_id().filter(|id| !id.is_empty())?.to_owned(),
+            name: item.name().to_owned(),
+            namespace: item.namespace().to_owned(),
+            skills: Vec::new(),
+        };
+        row.compact(now);
+        Some(row)
+    }
+
+    pub(super) fn compact(&mut self, now: i64) {
+        if self.at <= now - LIST_MS && !self.is_mcp() {
+            self.name = String::new();
+            self.namespace = String::new();
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.session.capacity()
+            + self.id.capacity()
+            + self.name.capacity()
+            + self.namespace.capacity()
+            + self.skills.capacity() * std::mem::size_of::<String>()
+            + self.skills.iter().map(String::capacity).sum::<usize>()
+    }
+
+    pub(super) fn classify_skill(&mut self, id: &str, timestamp: &str, payload: &Value) {
+        if self.id == id
+            && DateTime::parse_from_rfc3339(timestamp)
+                .is_ok_and(|time| time.timestamp_millis() == self.at)
+        {
+            self.skills = payload["arguments"]["skillNames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+
+    fn is_mcp(&self) -> bool {
+        self.name.starts_with("mcp__") || self.namespace.starts_with("mcp__")
+    }
+
+    fn metadata(&self, now: i64) -> (&str, &str) {
+        if self.at <= now - LIST_MS && !self.is_mcp() {
+            ("", "")
+        } else {
+            (&self.name, &self.namespace)
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cursor(i64, String, String);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ExecutionQuery {
+    start_at: i64,
+    end_at: i64,
+    scope_session_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    revision: Option<i64>,
+    cursor: Option<String>,
+    #[serde(default)]
+    search: String,
+    kind: Option<String>,
+    #[serde(default)]
+    include_activity_summary: bool,
+}
+
+fn default_limit() -> usize {
+    50
+}
+
+impl ExecutionQuery {
+    pub(super) fn parse(request: &Value) -> Result<Self> {
+        let mut query = Self::deserialize(request)?;
+        ensure!(
+            query.start_at < query.end_at
+                && DateTime::from_timestamp_millis(query.start_at).is_some()
+                && DateTime::from_timestamp_millis(query.end_at - 1).is_some(),
+            "工具时间范围无效"
+        );
+        ensure!((1..=200).contains(&query.limit), "工具分页大小无效");
+        ensure!(
+            query
+                .kind
+                .as_deref()
+                .is_none_or(|kind| matches!(kind, "tool" | "skill" | "mcp")),
+            "工具类别无效"
+        );
+        ensure!(query.revision.is_none_or(|rev| rev >= 0), "工具版本无效");
+        if let Some(scope) = &mut query.scope_session_id {
+            *scope = super::super::normalize_session_id(scope).context("会话范围 ID 无效")?;
+        }
+        if query.cursor.is_some() {
+            ensure!(query.revision.is_some(), "工具游标需要版本");
+            query.cursor()?;
+        }
+        query.search = query.search.trim().to_lowercase();
+        Ok(query)
+    }
+
+    fn cursor(&self) -> Result<Option<Cursor>> {
+        let Some(cursor) = &self.cursor else {
+            return Ok(None);
+        };
+        let cursor: Cursor = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor)?)?;
+        ensure!(
+            super::super::normalize_session_id(&cursor.1).is_some() && !cursor.2.is_empty(),
+            "工具游标无效"
+        );
+        Ok(Some(cursor))
+    }
+
+    pub(super) fn read_page(&self, snapshot: &Snapshot, processing: bool, now: i64) -> Value {
+        let revision = snapshot.updated_at;
+        if self.revision.is_some_and(|rev| rev != revision) {
+            return json!({"status":"stale","complete":false,"revision":revision});
+        }
+        let scope = self
+            .scope_session_id
+            .as_ref()
+            .map(|session| snapshot.scope_members(session).1);
+        let cutoff = retention_start(now);
+        let in_scope = |session: &str| scope.as_ref().is_none_or(|ids| ids.contains(session));
+        let in_range = |at: i64| {
+            (self.start_at..self.end_at).contains(&at)
+                && at <= now
+                && DateTime::from_timestamp_millis(at)
+                    .is_some_and(|at| at.with_timezone(&Local).date_naive() >= cutoff)
+        };
+        let mut identities: BTreeMap<_, (Option<&Observation>, bool)> = BTreeMap::new();
+        for row in &snapshot.execution_calls {
+            if !in_scope(&row.session) {
+                continue;
+            }
+            // 在时间筛选前核对副本，避免区间外的冲突伪装成唯一调用。
+            let relevant = in_range(row.at);
+            identities
+                .entry((row.session.as_str(), row.id.as_str()))
+                .and_modify(|(existing, in_range)| {
+                    *in_range |= relevant;
+                    if existing.is_some_and(|old| {
+                        old.at != row.at
+                            || old.metadata(now) != row.metadata(now)
+                            || old.skills != row.skills
+                    }) {
+                        *existing = None;
+                    }
+                })
+                .or_insert((Some(row), relevant));
+        }
+        let classified: BTreeMap<_, _> = snapshot
+            .tools
+            .iter()
+            .filter_map(Execution::from_tool)
+            .map(|record| ((record.session, record.id), record))
+            .collect();
+        let conflicts = identities
+            .values()
+            .filter(|(row, relevant)| row.is_none() && *relevant)
+            .count();
+        let mut records = Vec::new();
+        for (key, (row, relevant)) in &identities {
+            let Some(row) = row.filter(|_| *relevant) else {
+                continue;
+            };
+            if let Some(classification) = classified.get(key).filter(|tool| tool.at == row.at) {
+                records.push(classification.clone());
+            } else {
+                let (name, namespace) = row.metadata(now);
+                records.push(Execution {
+                    at: row.at,
+                    session: &row.session,
+                    id: &row.id,
+                    kind: if !row.skills.is_empty() {
+                        "skill"
+                    } else if row.is_mcp() {
+                        "mcp"
+                    } else {
+                        "tool"
+                    },
+                    name: if name.is_empty() {
+                        row.skills.first().map_or("", String::as_str)
+                    } else {
+                        name
+                    },
+                    namespace,
+                    skills: row.skills.iter().map(String::as_str).collect(),
+                    duration: None,
+                });
+            }
+        }
+        // 部分覆盖时仍返回旧读器已经采集的技能/MCP 回执。
+        records.extend(classified.into_values().filter(|record| {
+            in_scope(record.session)
+                && in_range(record.at)
+                && !identities.contains_key(&(record.session, record.id))
+        }));
+        records.sort_unstable_by(|a, b| b.key().cmp(&a.key()));
+        let mut skill = 0;
+        let mut mcp = 0;
+        let mut tool = 0;
+        let mut recent_skill = 0;
+        let mut recent_mcp = 0;
+        let mut recent_tool = 0;
+        for record in &records {
+            let (total, recent) = match record.kind {
+                "skill" => (&mut skill, &mut recent_skill),
+                "mcp" => (&mut mcp, &mut recent_mcp),
+                _ => (&mut tool, &mut recent_tool),
+            };
+            *total += 1;
+            *recent += u64::from(record.at > now - DETAIL_MS);
+        }
+        let outside_retention = DateTime::from_timestamp_millis(self.start_at)
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive()
+            < cutoff;
+        let indexed = snapshot.ready
+            && !processing
+            && snapshot.errors == 0
+            && snapshot.issues == 0
+            && !snapshot.activity_truncated
+            && !snapshot.execution_truncated
+            && conflicts == 0;
+        let complete = indexed && !outside_retention;
+        let reason = if outside_retention {
+            "outside-retention"
+        } else if conflicts > 0 {
+            "identity-conflict"
+        } else if !indexed {
+            "discovery-unconfirmed"
+        } else {
+            "indexed"
+        };
+        let count = |value: u64| {
+            if !complete && value == 0 {
+                Value::Null
+            } else {
+                json!(value)
+            }
+        };
+        let filtered: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                (record.kind != "tool" || record.at > now - LIST_MS)
+                    && self.kind.as_deref().is_none_or(|kind| kind == record.kind)
+                    && [record.name, record.namespace]
+                        .into_iter()
+                        .chain(record.skills.iter().copied())
+                        .any(|text| text.to_lowercase().contains(&self.search))
+            })
+            .collect();
+        let cursor = match self.cursor() {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                return json!({"status":"unavailable","complete":false,"message":error.to_string()});
+            }
+        };
+        let mut page = filtered
+            .iter()
+            .filter(|record| {
+                cursor
+                    .as_ref()
+                    .is_none_or(|key| record.key() < (key.0, key.1.as_str(), key.2.as_str()))
+            })
+            .take(self.limit + 1)
+            .copied()
+            .collect::<Vec<_>>();
+        let next = if page.len() > self.limit {
+            page.pop();
+            let (at, session, id) = page.last().unwrap().key();
+            Some(
+                URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&Cursor(at, session.to_owned(), id.to_owned()))
+                        .expect("execution cursor serialization"),
+                ),
+            )
+        } else {
+            None
+        };
+        let activity = if self.include_activity_summary && self.search.is_empty() {
+            Some(self.activity_summary(&filtered, complete))
+        } else {
+            None
+        };
+        json!({
+            "status":if complete {"ok"} else {"partial"},"complete":complete,"revision":revision,
+            "items":page.iter().map(|record| record.value()).collect::<Vec<_>>(),
+            "nextCursor":next,
+            "summary":{
+                "total":count(skill+mcp+tool),"matched":filtered.len(),"conflicts":conflicts,
+                "skill":count(skill),"mcp":count(mcp),"tool":count(tool),
+                "recentSkill":count(recent_skill),"recentMcp":count(recent_mcp),"recentTool":count(recent_tool),
+                "classificationComplete":complete
+            },
+            "dailySummaries":[],
+            "activitySummary":activity,
+            "searchApplied":!self.search.is_empty(),
+            "coverage":{"complete":complete,"precision":"exact","reason":reason},
+            "scan":{"processing":processing}
+        })
+    }
+
+    fn activity_summary(&self, records: &[&Execution<'_>], complete: bool) -> Value {
+        let span = self.end_at - self.start_at;
+        let width = span / 64 + i64::from(span % 64 != 0);
+        let mut groups: BTreeMap<_, BTreeMap<i64, (u64, i64)>> = BTreeMap::new();
+        for record in records.iter().filter(|record| record.kind != "tool") {
+            let bucket = (record.at - self.start_at) / width;
+            let names: Vec<_> = if record.kind == "skill" {
+                record.skills.iter().map(|name| (*name, "")).collect()
+            } else {
+                vec![(record.name, record.namespace)]
+            };
+            for (name, namespace) in names {
+                let (count, first) = groups
+                    .entry((record.kind, name, namespace))
+                    .or_default()
+                    .entry(bucket)
+                    .or_insert((0, record.at));
+                *count += 1;
+                *first = (*first).min(record.at);
+            }
+        }
+        let group_count = groups.len();
+        let mut groups: Vec<_> = groups
+            .into_iter()
+            .map(|(key, timeline)| {
+                let count = timeline.values().map(|(count, _)| count).sum::<u64>();
+                (count, key, timeline)
+            })
+            .collect();
+        groups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let groups = groups
+            .into_iter()
+            .take(100)
+            .map(|(count, (kind, name, namespace), timeline)| {
+                json!({"kind":kind,"name":name,"namespace":namespace,"count":count,
+                    "timeline":timeline.into_iter().map(|(bucket,(count,first))| {
+                        json!([bucket,count,first])
+                    }).collect::<Vec<_>>()})
+            })
+            .collect::<Vec<_>>();
+        json!({"groups":groups,"groupCount":group_count,"startAt":self.start_at,
+            "bucketWidthMs":width,"bucketCount":64,"complete":complete && group_count <= 100})
+    }
+}
+
+#[derive(Clone)]
+struct Execution<'a> {
+    at: i64,
+    session: &'a str,
+    id: &'a str,
+    kind: &'static str,
+    name: &'a str,
+    namespace: &'a str,
+    skills: Vec<&'a str>,
+    duration: Option<u64>,
+}
+
+impl<'a> Execution<'a> {
+    fn from_tool(tool: &'a ToolRecord) -> Option<Self> {
+        let at = DateTime::parse_from_rfc3339(&tool.call.timestamp)
+            .ok()?
+            .timestamp_millis();
+        let payload = &tool.call.payload;
+        let mut skills: Vec<_> = payload["arguments"]["skillNames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        skills.sort_unstable();
+        skills.dedup();
+        let namespace = payload["namespace"].as_str().unwrap_or("");
+        let name = payload["name"].as_str().unwrap_or("");
+        let kind = if !skills.is_empty() {
+            "skill"
+        } else if name.starts_with("mcp__") || namespace.starts_with("mcp__") {
+            "mcp"
+        } else {
+            return None;
+        };
+        let output = &tool.output["output"];
+        // 运行中或状态不明的回执不提供伪造的完成耗时。
+        let receipt = exec_receipt(output);
+        let pending = receipt.as_ref().is_some_and(|(running, _)| *running)
+            || matches!(
+                output["status"].as_str(),
+                Some("unknown" | "pending" | "running" | "in_progress")
+            );
+        let shell =
+            kind == "skill" && matches!(name.rsplit('.').next(), Some("exec_command" | "shell"));
+        let terminal = receipt.as_ref().is_some_and(|(running, _)| !running)
+            || output["exit_code"].is_number()
+            || output["exitCode"].is_number()
+            || output["success"].is_boolean()
+            || output["error"] == true
+            || output["isError"] == true
+            || tool.output["error"] == true
+            || tool.output["isError"] == true
+            || matches!(
+                output["status"].as_str(),
+                Some(
+                    "success"
+                        | "completed"
+                        | "failed"
+                        | "error"
+                        | "cancelled"
+                        | "canceled"
+                        | "interrupted"
+                )
+            );
+        let duration = (!pending && (!shell || terminal))
+            .then(|| {
+                let end = DateTime::parse_from_rfc3339(tool.output["timestamp"].as_str()?).ok()?;
+                u64::try_from(end.timestamp_millis() - at).ok()
+            })
+            .flatten();
+        Some(Self {
+            at,
+            session: &tool.call.session,
+            id: &tool.id,
+            kind,
+            name: if name.is_empty() {
+                skills.first().copied().unwrap_or("")
+            } else {
+                name
+            },
+            namespace,
+            skills,
+            duration,
+        })
+    }
+
+    fn key(&self) -> (i64, &str, &str) {
+        (self.at, self.session, self.id)
+    }
+
+    fn value(&self) -> Value {
+        json!({"timestampMs":self.at,"sessionId":self.session,"id":self.id,
+            "kind":self.kind,"name":self.name,"namespace":self.namespace,
+            "durationMs":self.duration})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PARENT: &str = "00000000-0000-4000-8000-000000000001";
+    const CHILD: &str = "00000000-0000-4000-8000-000000000002";
+    const OTHER: &str = "00000000-0000-4000-8000-000000000003";
+
+    fn time(at: i64) -> String {
+        DateTime::from_timestamp_millis(at).unwrap().to_rfc3339()
+    }
+
+    fn tool(
+        session: &str,
+        id: &str,
+        at: i64,
+        name: &str,
+        skills: &[&str],
+        status: &str,
+    ) -> ToolRecord {
+        ToolRecord {
+            id: id.to_owned(),
+            call: Call {
+                timestamp: time(at),
+                session: session.to_owned(),
+                payload: json!({"name":name,"arguments":{"skillNames":skills,"cmd":"unexposed-body"}}),
+            },
+            output: json!({"timestamp":time(at+17),"output":{"status":status,"body":"unexposed-body"}}),
+            date: Local::now().date_naive(),
+        }
+    }
+
+    fn observed(session: &str, id: &str, at: i64, name: &str, namespace: &str) -> Observation {
+        Observation {
+            at,
+            session: session.to_owned(),
+            id: id.to_owned(),
+            name: name.to_owned(),
+            namespace: namespace.to_owned(),
+            skills: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn paging_search_scope_and_timeline_preserve_known_metadata_only() -> Result<()> {
+        let at = 1_790_000_000_000;
+        let snapshot = Snapshot {
+            ready: true,
+            updated_at: 123,
+            sessions: [PARENT, CHILD, OTHER]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            scope_parents: BTreeMap::from([(CHILD.to_owned(), PARENT.to_owned())]),
+            tools: vec![
+                tool(
+                    PARENT,
+                    "skill-1",
+                    at,
+                    "read_file",
+                    &["alpha", "beta"],
+                    "completed",
+                ),
+                tool(CHILD, "skill-2", at, "exec_command", &["alpha"], "pending"),
+                tool(CHILD, "mcp-1", at + 3, "mcp__fixture", &[], "completed"),
+                tool(OTHER, "outside", at + 4, "mcp__outside", &[], "completed"),
+                tool(PARENT, "ordinary", at + 5, "apply_patch", &[], "completed"),
+            ],
+            execution_calls: vec![
+                observed(PARENT, "skill-1", at, "read_file", ""),
+                observed(CHILD, "skill-2", at, "exec_command", ""),
+                observed(CHILD, "mcp-1", at + 3, "mcp__fixture", ""),
+                observed(OTHER, "outside", at + 4, "mcp__outside", ""),
+                observed(PARENT, "ordinary", at + 5, "apply_patch", ""),
+            ],
+            ..Snapshot::default()
+        };
+        let mut request = json!({"startAt":at,"endAt":at+64,"scopeSessionId":PARENT,
+            "limit":1,"includeActivitySummary":true});
+        let read = |request: &Value| -> Result<Value> {
+            Ok(ExecutionQuery::parse(request)?.read_page(&snapshot, false, at + 64))
+        };
+        let first = read(&request)?;
+        assert_eq!(first["status"], "ok");
+        assert_eq!(first["summary"]["total"], 4);
+        assert_eq!(first["summary"]["tool"], 1);
+        assert_eq!(first["summary"]["skill"], 2);
+        assert_eq!(first["summary"]["mcp"], 1);
+        assert_eq!(first["summary"]["matched"], 4);
+        assert_eq!(first["summary"]["classificationComplete"], true);
+        assert_eq!(first["items"][0]["id"], "ordinary");
+        assert_eq!(first["items"][0]["durationMs"], Value::Null);
+        assert_eq!(first["activitySummary"]["groups"][0]["name"], "alpha");
+        assert_eq!(
+            first["activitySummary"]["groups"][0]["timeline"],
+            json!([[0, 2, at]])
+        );
+        assert!(!first.to_string().contains("unexposed-body"));
+
+        request["revision"] = first["revision"].clone();
+        request["cursor"] = first["nextCursor"].clone();
+        let second = read(&request)?;
+        assert_eq!(second["items"][0]["id"], "mcp-1");
+        assert_eq!(second["items"][0]["durationMs"], 17);
+        request["cursor"] = second["nextCursor"].clone();
+        let third = read(&request)?;
+        assert_eq!(third["items"][0]["id"], "skill-2");
+        assert_eq!(third["items"][0]["durationMs"], Value::Null);
+        request["cursor"] = third["nextCursor"].clone();
+        let fourth = read(&request)?;
+        assert_eq!(fourth["items"][0]["id"], "skill-1");
+        assert_eq!(fourth["nextCursor"], Value::Null);
+        request["revision"] = json!(122);
+        assert_eq!(read(&request)?["status"], "stale");
+
+        let search =
+            read(&json!({"startAt":at,"endAt":at+64,"scopeSessionId":PARENT,"search":"ALPHA"}))?;
+        assert_eq!(search["summary"]["matched"], 2);
+        assert_eq!(search["summary"]["skill"], 2);
+        assert_eq!(search["summary"]["mcp"], 1);
+        assert_eq!(search["items"].as_array().unwrap().len(), 2);
+        let body = read(&json!({"startAt":at,"endAt":at+64,"search":"unexposed-body"}))?;
+        assert_eq!(body["items"], json!([]));
+        let ordinary = read(&json!({"startAt":at,"endAt":at+64,"kind":"tool"}))?;
+        assert_eq!(ordinary["items"][0]["name"], "apply_patch");
+        assert_eq!(ordinary["summary"]["tool"], 1);
+        assert_eq!(ordinary["coverage"]["reason"], "indexed");
+        assert!(
+            ExecutionQuery::parse(&json!({"startAt":at,"endAt":at+64,"cursor":"invalid"})).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_names_preserve_counts_but_not_search_results_and_conflicts_remain_partial()
+    -> Result<()> {
+        let now = 1_790_000_000_000;
+        let boundary = now - LIST_MS;
+        let old = observed(PARENT, "old", boundary, "apply_patch", "functions");
+        let mut compacted = old.clone();
+        compacted.compact(now);
+        assert!(compacted.name.is_empty());
+        assert!(compacted.namespace.is_empty());
+        let mut snapshot = Snapshot {
+            ready: true,
+            updated_at: now,
+            execution_calls: vec![
+                old,
+                compacted,
+                observed(PARENT, "new", boundary + 1, "read_file", "functions"),
+                observed(PARENT, "mcp", boundary - 1, "query", "mcp__fixture"),
+                observed(PARENT, "expired", now - 70 * DETAIL_MS, "old", ""),
+            ],
+            ..Snapshot::default()
+        };
+        let request = json!({"startAt":boundary-2,"endAt":now,"includeActivitySummary":true});
+        let query = ExecutionQuery::parse(&request)?;
+        let page = query.read_page(&snapshot, false, now);
+        assert_eq!(page["summary"]["total"], 3);
+        assert_eq!(page["summary"]["tool"], 2);
+        assert_eq!(page["summary"]["matched"], 2);
+        assert_eq!(page["items"][0]["id"], "new");
+        assert_eq!(page["items"][1]["id"], "mcp");
+        assert_eq!(
+            page["activitySummary"]["groups"][0]["namespace"],
+            "mcp__fixture"
+        );
+        let search = ExecutionQuery::parse(
+            &json!({"startAt":boundary-2,"endAt":now,"search":"apply_patch"}),
+        )?
+        .read_page(&snapshot, false, now);
+        assert_eq!(search["summary"]["matched"], 0);
+        assert_eq!(search["summary"]["total"], 3);
+        snapshot.execution_calls.push(observed(
+            PARENT,
+            "new",
+            boundary - 10,
+            "read_file",
+            "functions",
+        ));
+        let conflicted = query.read_page(&snapshot, false, now);
+        assert_eq!(conflicted["summary"]["conflicts"], 1);
+        assert_eq!(conflicted["summary"]["classificationComplete"], false);
+        assert_eq!(conflicted["summary"]["total"], 2);
+        assert_eq!(conflicted["summary"]["matched"], 1);
+        assert_eq!(conflicted["coverage"]["reason"], "identity-conflict");
+        let old_range = ExecutionQuery::parse(&json!({"startAt":now-80*DETAIL_MS,"endAt":now}))?
+            .read_page(&snapshot, false, now);
+        assert_eq!(old_range["coverage"]["reason"], "outside-retention");
+        assert_eq!(old_range["summary"]["total"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_reader_captures_pending_and_ordinary_calls_without_retaining_body() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let at = Local::now();
+        let body = "private-tool-input".repeat(4_500);
+        let wrap =
+            |payload| json!({"type":"response_item","timestamp":at.to_rfc3339(),"payload":payload});
+        let rows = [
+            json!({"type":"session_meta","timestamp":at.to_rfc3339(),"payload":{"id":PARENT}}),
+            wrap(
+                json!({"type":"function_call","call_id":"ordinary","name":"apply_patch",
+                "arguments":body}),
+            ),
+            wrap(json!({"type":"function_call_output","call_id":"ordinary","output":body})),
+            wrap(json!({"type":"local_shell_call","id":"shell","action":{"command":body}})),
+            wrap(
+                json!({"type":"function_call","call_id":"pending","name":"functions.exec_command",
+                "arguments":{"cmd":"cat /skills/fixture/SKILL.md"}}),
+            ),
+            wrap(
+                json!({"type":"function_call","call_id":"mcp","name":"query","namespace":"mcp__fixture",
+                "arguments":{"secret":body}}),
+            ),
+            wrap(
+                json!({"type":"function_call","call_id":"poll","name":"functions.write_stdin",
+                "arguments":{"session_id":42,"chars":""}}),
+            ),
+        ];
+        let text = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        let path = temp.path().canonicalize()?.join("rollout.jsonl");
+        fs::write(&path, text)?;
+        let mut state = FileState::default();
+        assert!(state.read_with_budget(
+            &path,
+            at.date_naive(),
+            &mut index_budget::Budget::new(std::iter::empty()),
+        )?);
+        assert_eq!(state.execution_calls.len(), 4);
+        assert_eq!(state.execution_calls[2].skills, ["fixture"]);
+        assert!(
+            state
+                .execution_calls
+                .iter()
+                .all(|row| row.heap_bytes() < 200)
+        );
+        assert!(!state.execution_truncated);
+        assert!(state.tools.is_empty());
+        let mut snapshot = Snapshot {
+            ready: true,
+            updated_at: at.timestamp_millis(),
+            execution_calls: state.execution_calls,
+            ..Snapshot::default()
+        };
+        let query = ExecutionQuery::parse(&json!({
+            "startAt":at.timestamp_millis()-1,"endAt":at.timestamp_millis()+1,
+            "includeActivitySummary":true
+        }))?;
+        let page = query.read_page(&snapshot, false, at.timestamp_millis());
+        assert_eq!(page["summary"]["total"], 4);
+        assert_eq!(page["summary"]["tool"], 2);
+        assert_eq!(page["summary"]["mcp"], 1);
+        assert_eq!(page["summary"]["skill"], 1);
+        assert_eq!(page["summary"]["classificationComplete"], true);
+        assert!(!page.to_string().contains("private-tool-input"));
+        assert!(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["id"] != "poll")
+        );
+        snapshot.execution_truncated = true;
+        let partial = query.read_page(&snapshot, false, at.timestamp_millis());
+        assert_eq!(partial["summary"]["total"], 4);
+        assert_eq!(partial["summary"]["classificationComplete"], false);
+        Ok(())
+    }
+}

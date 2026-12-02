@@ -308,6 +308,10 @@ pub trait BridgeDataService: Send + Sync {
             "message": "结构化用量历史服务未接入",
         }))
     }
+    /// 本机工具分类元数据，不读取原会话正文。
+    async fn usage_executions(&self, _query: Value) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable","complete":false}))
+    }
     /// 独立消费者封存，不是原生账单或归属验证，不参与 usage_history。
     async fn usage_archive(&self, _request: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","code":"archive-unavailable"}))
@@ -794,6 +798,16 @@ pub async fn handle_bridge_request(
                     "records": [],
                     "message": "本机用量历史未开启或设置不可用",
                 }))
+            }
+        },
+        "/usage/executions" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => ctx.data.usage_executions(payload.clone()).await,
+            _ => {
+                ctx.data.clear_usage_history().await;
+                Ok(
+                    json!({"status":"unavailable","enabled":false,"complete":false,
+                    "message":"本机用量历史未开启或设置不可用"}),
+                )
             }
         },
         // 大肥鱼（Agent 桌宠拓展）的数据路由：拓展白名单里开放，但只有启用中的拓展在清单里声明了它才干活。
