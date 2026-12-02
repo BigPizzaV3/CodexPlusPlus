@@ -25025,6 +25025,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     patchStatsig: patchStatsigModelDynamicConfig,
     recordRequest: recordModelListRequest,
     patchMcp: patchMcpModelResponseData,
+    resetAgentDefault: handleGatewayAgentReset,
     refresh: () => loadCodexModelCatalog(true),
   };
   window.__codexPlusModelCatalogRuntime = codexModelCatalogRuntime;
@@ -25036,6 +25037,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     || (window.__codexPlusModelCollectionSnapshots = new WeakMap());
   const codexPlusModelDefaultSnapshots = window.__codexPlusModelDefaultSnapshots
     || (window.__codexPlusModelDefaultSnapshots = new WeakMap());
+
+  if (!window.__codexPlusGatewayAgentResetInstalled) {
+    window.__codexPlusGatewayAgentResetInstalled = true;
+    window.addEventListener("click", (event) => window.__codexPlusModelCatalogRuntime.resetAgentDefault(event), true);
+  }
 
   if (window.__CODEX_PLUS_TEST_SERVICE_TIER__) {
     window.__codexPlusServiceTierTest = {
@@ -25076,6 +25082,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       patchModelJsonResponse,
       patchMcpModelResponseData,
       recordModelListRequest,
+      syncNativeModelQueries: syncCodexPlusGroupModelQueries,
       setBackendSettings: (settings = {}) => {
         codexPlusBackendSettings = { ...codexPlusBackendSettings, ...settings };
         codexPlusBackendSettingsLoaded = true;
@@ -25330,25 +25337,32 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     for (const query of queries) {
       const response = query.state.data;
       if (!Array.isArray(response?.data)) continue;
-      let changed = false;
-      const models = response.data.map((model) => {
-        if (!model.model.startsWith("group/")) return model;
+      const models = [...response.data];
+      const previous = codexPlusModelCollectionSnapshots.get(response.data);
+      if (previous) codexPlusModelCollectionSnapshots.set(models, { ...previous });
+      // 请求包装没装上时（新版 Codex 的 model/list 可能不经 sendRequest），原生查询
+      // 拿到的是 app-server 启动时的旧目录（#3038）：在副本上按当前目录补齐 / 剔除，
+      // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
+      let changed = patchModelArray(models, true, "local");
+      models.forEach((model, index) => {
+        if (!model.model.startsWith("group/")) return;
         const metadata = codexPlusModelMetadata(model.model);
-        if (!metadata) return model;
+        if (!metadata) return;
         const next = { ...model };
         for (const key of ["displayName", "description"]) {
           if (typeof metadata[key] === "string" && metadata[key]) next[key] = metadata[key];
         }
-        if (next.displayName === model.displayName && next.description === model.description) return model;
+        if (next.displayName === model.displayName && next.description === model.description) return;
+        models[index] = next;
         changed = true;
-        return next;
       });
-      // 请求包装没装上时（新版 Codex 的 model/list 可能不经 sendRequest），原生查询
-      // 拿到的是 app-server 启动时的旧目录（#3038）：在副本上按当前目录补齐 / 剔除，
-      // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
-      if (patchModelArray(models, true, "local")) changed = true;
+      if (!changed) continue;
       // 原生悬停和输入框都订阅此缓存；发布新对象，并保留网络请求的更新时间。
-      if (changed) client.setQueryData(query.queryKey, { ...response, data: models }, { updatedAt: query.state.dataUpdatedAt });
+      const published = client.setQueryData(query.queryKey, { ...response, data: models }, { updatedAt: query.state.dataUpdatedAt });
+      const snapshot = codexPlusModelCollectionSnapshots.get(models);
+      if (snapshot && published?.data) {
+        codexPlusModelCollectionSnapshots.set(published.data, { ...snapshot, patched: [...published.data] });
+      }
     }
   }
 
@@ -25513,19 +25527,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         changed = true;
       }
     });
-    if (hostId === "local" && codexModelCatalog?.model_provider === "codex-plus-gateway") {
-      const defaultModel = typeof codexModelCatalog.default_model === "string"
-        ? codexModelCatalog.default_model.trim() : "";
-      if (defaultModel) {
-        models.forEach((item) => {
-          const nextDefault = item.model === defaultModel;
-          if (item.isDefault !== nextDefault) {
-            item.isDefault = nextDefault;
-            changed = true;
-          }
-        });
-      }
-    }
     finishModelCollection(models);
     return changed;
   }
@@ -25539,6 +25540,52 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const id = String(codexPlusBackendSettings.activeRelayId || "");
     const matches = profiles.filter((profile) => id && String(profile?.id || "") === id);
     return matches.length === 1 && matches[0]?.relayMode === "pureApi" ? matches[0] : null;
+  }
+
+  function gatewayAgentDefaultSlug() {
+    if (!codexPlusBackendSettingsLoaded || codexModelCatalogActiveProfile()?.id !== "codex-plus-gateway"
+        || codexModelCatalog.status !== "ok" || codexModelCatalog.model_provider !== "codex-plus-gateway") return "";
+    const slug = codexModelCatalog.default_model;
+    return slug && codexModelCatalog.models.includes(slug) && codexPlusModelMetadata(slug)?.hidden !== true ? slug : "";
+  }
+
+  function handleGatewayAgentReset(event) {
+    if (event.defaultPrevented || !codexPlusModelUnlockEnabled()
+        || codexModelCatalogActiveProfile()?.id !== "codex-plus-gateway") return;
+    const reset = event.target?.closest?.('[role="menuitem"][class^="ResetToDefault-"],[role="menuitem"][class*=" ResetToDefault-"]');
+    if (!reset?.closest("[data-model-picker-view]") || reset.matches('[aria-disabled="true"],[data-disabled]')) return;
+    const fiberKey = Object.keys(reset).find((key) => key.startsWith("__reactFiber$"));
+    let fiber = reset[fiberKey];
+    if (fiber?.alternate) {
+      let root = fiber;
+      while (root.return) root = root.return;
+      if (root.stateNode?.current === root.alternate) fiber = fiber.alternate;
+    }
+    for (; fiber; fiber = fiber.return) {
+      const picker = fiber.memoizedProps;
+      if (typeof picker?.onSelectDefault !== "function" || typeof picker.onSelectModel !== "function"
+          || !Array.isArray(picker.models)) continue;
+      const memo = fiber.return?.updateQueue?.memoCache?.data?.flat();
+      const conversation = memo?.find((entry) => entry?.modelSelection && typeof entry.executionHostId === "string");
+      const listing = memo?.find((entry) => entry?.additionalAvailableModels instanceof Set && entry.enabledReasoningEfforts);
+      if (conversation?.executionHostId !== "local" || listing?.hostId !== "local" || picker.isTeamCatalog) return;
+
+      if (picker.daybreak?.isSaving || picker.modelOptionsDisabled) return;
+      const slug = gatewayAgentDefaultSlug();
+      const row = slug && picker.models.find((model) => model.model === slug && !model.hidden);
+      const effort = row?.defaultReasoningEffort;
+      if (!effort || !row.supportedReasoningEfforts.some((item) => item.reasoningEffort === effort)
+          || !picker.modelOptions?.some((option) => option.model.model === slug && option.disabledReason == null)) {
+        sendCodexPlusDiagnostic("gateway_agent_default_reset_unavailable", {});
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (picker.onBeforeSelectModel?.(slug) !== false) {
+        picker.onSelectModel(slug, effort);
+      }
+      return;
+    }
   }
 
   window.__codexPlusGatewayPickerDefault = (conversationHost, modelHost, teamCatalog) => {
@@ -25567,9 +25614,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return !!right && left.length === right.length && left.every((item, index) => item === right[index]);
   }
 
-  function prepareModelCollection(collection, allowed, hostId) {
-    const policy = modelFilterPolicy(allowed) || (hostId === "local" && codexPlusModelNames().length
+  function prepareModelCollection(collection, allowed, hostId, agentDefault = "") {
+    const basePolicy = modelFilterPolicy(allowed) || (hostId === "local" && codexPlusModelNames().length
       ? `local:${JSON.stringify([codexPlusModelNames(), codexModelCatalog.modelMetadata])}` : "");
+    const policy = agentDefault ? `${basePolicy}:${agentDefault}` : basePolicy;
     const previous = codexPlusModelCollectionSnapshots.get(collection);
     let current = [...collection];
     let changed = false;
@@ -25714,7 +25762,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!modelArrayLooksPatchable(models, allowEmpty)) return false;
     if (hostId && hostId !== "local") return prepareModelCollection(models, null);
     const allowed = codexModelAllowedSet(hostId);
-    let changed = prepareModelCollection(models, allowed, hostId);
+    const agentDefault = hostId === "local" ? gatewayAgentDefaultSlug() : "";
+    let changed = prepareModelCollection(models, allowed, hostId, agentDefault);
     const customModels = codexPlusModelNames();
     if (!customModels.length) return changed;
     if (allowed) {
@@ -25734,6 +25783,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           next.hidden = hidden;
           itemChanged = true;
         }
+        if (agentDefault && item.isDefault !== (item.model === agentDefault)) {
+          next.isDefault = item.model === agentDefault;
+          itemChanged = true;
+        }
         if (applyCodexPlusModelMetadata(next, item.model)) itemChanged = true;
         if (itemChanged) {
           models[index] = next;
@@ -25743,7 +25796,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     });
     customModels.forEach((modelName) => {
       if (!existing.has(modelName)) {
-        models.push(codexPlusModelDescriptor(modelName));
+        const descriptor = codexPlusModelDescriptor(modelName);
+        descriptor.isDefault = modelName === agentDefault;
+        models.push(descriptor);
         changed = true;
       }
     });
