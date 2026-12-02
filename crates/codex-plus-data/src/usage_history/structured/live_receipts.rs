@@ -153,6 +153,7 @@ pub(super) fn match_captured_receipts(
         .collect();
     let mut revalidated_legacy = HashMap::new();
     let mut incomplete = HashSet::new();
+    let mut legacy_only_signed = HashSet::new();
     for (session, receipts) in targets {
         let since = receipts
             .iter()
@@ -188,34 +189,38 @@ pub(super) fn match_captured_receipts(
             floor = floor.max(batch.floor);
             captured.extend(batch.rows);
         }
-        let mut uncovered_times = Vec::new();
+        let mut retention_gaps = Vec::new();
+        let mut legacy_gaps = Vec::new();
         for receipt in &receipts {
-            if receipt
+            let since = receipt
                 .timestamp
-                .saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
-                < floor
-                || !coverage.iter().any(|&(first, last)| {
-                    first
-                        <= receipt
-                            .timestamp
-                            .saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
-                        && last >= receipt.timestamp.saturating_add(COMPLETION_LAG_MS)
-                })
-            {
-                uncovered_times.push(receipt.timestamp);
+                .saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            if since < floor {
+                retention_gaps.push(receipt.timestamp);
+            } else if !coverage.iter().any(|&(first, last)| {
+                first <= since && last >= receipt.timestamp.saturating_add(COMPLETION_LAG_MS)
+            }) {
+                legacy_gaps.push(receipt.timestamp);
             }
         }
         // 缺证回执仍可能占用重叠窗口内的请求，不能释放给邻近回执。
-        uncovered_times.sort_unstable();
+        retention_gaps.sort_unstable();
+        legacy_gaps.sort_unstable();
         for receipt in receipts {
             let reach = DELAYED_REQUEST_MATCH_WINDOW_MS + COMPLETION_LAG_MS;
-            let first =
-                uncovered_times.partition_point(|&at| at < receipt.timestamp.saturating_sub(reach));
-            if uncovered_times
-                .get(first)
-                .is_some_and(|&at| at <= receipt.timestamp.saturating_add(reach))
-            {
+            let overlaps = |times: &[i64]| {
+                let first =
+                    times.partition_point(|&at| at < receipt.timestamp.saturating_sub(reach));
+                times
+                    .get(first)
+                    .is_some_and(|&at| at <= receipt.timestamp.saturating_add(reach))
+            };
+            let retention_gap = overlaps(&retention_gaps);
+            if retention_gap || overlaps(&legacy_gaps) {
                 incomplete.insert(receipt.id.clone());
+                if !retention_gap && !receipt.request_ids.is_empty() {
+                    legacy_only_signed.insert(receipt.id.clone());
+                }
             }
         }
         for row in captured.into_iter().filter(|row| row.timestamp_ms >= floor) {
@@ -283,6 +288,14 @@ pub(super) fn match_captured_receipts(
         normalized_input.as_ref().unwrap_or(input),
     );
     let output = result.as_array_mut().unwrap();
+    // 旧读取器覆盖不明不等于已留存的原始证明失效，仍须通过上面的完整复核。
+    for row in output.iter().filter(|row| row["rejected"] != true) {
+        if let Some(id) = row["id"].as_str() {
+            if legacy_only_signed.contains(id) {
+                incomplete.remove(id);
+            }
+        }
+    }
     output.retain(|row| row["id"].as_str().is_none_or(|id| !incomplete.contains(id)));
     for receipt in receipts.iter().filter(|row| incomplete.contains(&row.id)) {
         let delta = receipt.delta().unwrap();
