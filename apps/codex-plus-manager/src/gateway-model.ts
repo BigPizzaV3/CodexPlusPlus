@@ -189,6 +189,8 @@ export type CredentialView = {
   id: string;
   kind: "account" | "key";
   label: string;
+  /** 用户给 API Key 填写的备注名（#3367）。 */
+  note?: string;
   plan: string;
   quota?: ProviderQuota | null;
   settings: CredentialSettings;
@@ -197,14 +199,14 @@ export type CredentialView = {
 /** 已保存的 new-api 访问令牌：只有打码后的样子和用户 ID。 */
 export type NewApiAccessView = { masked: string; userId: string };
 
-/** 供应商已保存的一个 Key：后端只给标识和打码后的样子，原文不出后端。删除 / 替换按 `id`。 */
-export type ProviderKeyView = { id: string; masked: string };
+/** 供应商已保存的一个 Key：后端只给标识、自定义备注和打码后的样子，原文不出后端。删除 / 替换按 `id`。 */
+export type ProviderKeyView = { id: string; name?: string; masked: string };
 
-/** Key 池健康状态里的 Key 标识换成打码后的 Key 显示；只剩一个 Key 时 Key 池按 `primary` 记。找不到就原样显示标识。 */
+/** Key 池健康状态里的 Key 标识换成备注名或打码后的 Key 显示；只剩一个 Key 时 Key 池按 `primary` 记。找不到就原样显示标识。 */
 export function keyLabel(keys: ProviderKeyView[] | undefined, keyId: string): string {
   const list = keys ?? [];
   const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : undefined);
-  return found ? found.masked : keyId;
+  return found ? (found.name?.trim() || found.masked) : keyId;
 }
 
 export type ProviderPrice = { currency: string; input: number; cachedInput: number; output: number };

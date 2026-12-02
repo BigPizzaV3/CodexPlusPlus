@@ -3969,14 +3969,32 @@ fn update_provider_in(
     Ok(())
 }
 
-/// 供应商详情里列出的一个已保存 Key（#2782）：只有标识和打码后的样子，Key 原文不出后端。
+/// 供应商详情里列出的一个已保存 Key（#2782）：只有标识、自定义备注和打码后的样子，Key 原文不出后端。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderKeyView {
     /// 稳定标识：命名 Key 的 id（单 Key 供应商通常是 `default`），删除 / 替换按它找。
     pub id: String,
+    /// 用户给这个 Key 起的备注名（#3367）；未填或只是自动生成的占位（如 `默认`、`Key 1`）时为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// 打码后的 Key，如 `sk-abc…wxyz`。
     pub masked: String,
+}
+
+/// 判断 Key 名称是否为用户手填的备注，过滤自动生成的占位名称（`默认`、`Key 1`、`导入` 等）。
+pub(crate) fn custom_key_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "默认" {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("Key ")
+        && !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Key 打码：只露头尾，露出的总长不超过 Key 的三分之一左右。
@@ -4030,6 +4048,7 @@ pub fn provider_keys(relay: &RelayProfile) -> Vec<ProviderKeyView> {
         .filter(|entry| !entry.api_key.trim().is_empty())
         .map(|entry| ProviderKeyView {
             id: entry.id.clone(),
+            name: custom_key_name(&entry.name).unwrap_or_default(),
             masked: mask_api_key(&entry.api_key),
         })
         .collect()
