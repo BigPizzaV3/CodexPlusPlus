@@ -12306,7 +12306,12 @@ fn apply_chat_reasoning_options(
         return;
     }
 
-    let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str) else {
+    // Responses 形状优先，官方 Chat Completions 扁平字段回退，保持向后兼容。
+    let Some(effort) = body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
+    else {
         return;
     };
     let Some(mapped) = map_chat_reasoning_effort(effort, style) else {
@@ -12338,6 +12343,15 @@ fn apply_chat_reasoning_options(
 
 fn reasoning_requested(body: &Value) -> Option<bool> {
     if let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str) {
+        return Some(!matches!(
+            effort.trim().to_ascii_lowercase().as_str(),
+            "none" | "off" | "disabled"
+        ));
+    }
+
+    // OpenAI Chat Completions 官方扁平字段：按官方 SDK 发请求的客户端（如 DSH）
+    // 只带顶层 reasoning_effort，没有嵌套 reasoning 对象，必须一并读取。
+    if let Some(effort) = body.get("reasoning_effort").and_then(Value::as_str) {
         return Some(!matches!(
             effort.trim().to_ascii_lowercase().as_str(),
             "none" | "off" | "disabled"
@@ -12388,6 +12402,7 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
 
     match style {
         ChatReasoningStyle::DeepSeek => match effort.as_str() {
+            "minimal" | "low" => Some("low"),
             "max" | "xhigh" => Some("max"),
             _ => Some("high"),
         },
@@ -12823,6 +12838,37 @@ mod response_compatibility_tests {
             .map(|message| message["content"].clone())
             .collect();
         assert_eq!(outputs, vec![json!("turn1-output"), json!("turn2-output")], "{converted}");
+    }
+
+    #[test]
+    fn flat_reasoning_effort_is_read_for_deepseek() {
+        // DSH 等官方 SDK 客户端只发顶层扁平 reasoning_effort，没有嵌套 reasoning 对象。
+        let body = responses_to_chat_completions(json!({
+            "model": "deepseek-v4.1-flash",
+            "input": "hi",
+            "reasoning_effort": "max"
+        }))
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], "max");
+
+        // DeepSeek 上游有 low/high/max 三档，low 不应被压成 high。
+        let body = responses_to_chat_completions(json!({
+            "model": "deepseek-v4.1-flash",
+            "input": "hi",
+            "reasoning_effort": "low"
+        }))
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+
+        // 嵌套 Responses 形状优先，保持向后兼容。
+        let body = responses_to_chat_completions(json!({
+            "model": "deepseek-v4.1-flash",
+            "input": "hi",
+            "reasoning": {"effort": "low"},
+            "reasoning_effort": "max"
+        }))
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
     }
 
     #[test]
