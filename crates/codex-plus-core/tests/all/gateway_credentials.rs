@@ -475,3 +475,42 @@ fn saving_an_order_must_name_every_credential_and_removal_keeps_it_tidy() {
     let gateway = credentials::remove_account(&store, "cred-order-save", "account-3").unwrap();
     assert_eq!(gateway.provider("cred-order-save").unwrap().credentials.order, ids(&["primary"]));
 }
+
+#[test]
+fn key_credential_views_carry_custom_notes_but_omit_generated_defaults() {
+    use codex_plus_core::settings::RelayApiKey;
+
+    let mut relay = RelayProfile {
+        id: "key-notes".to_string(),
+        name: "Key Notes".to_string(),
+        base_url: "https://api.example.test/v1".to_string(),
+        api_key: "sk-alpha-1111111111111111".to_string(),
+        api_keys: vec![
+            RelayApiKey {
+                id: "key-1".to_string(),
+                name: "146".to_string(),
+                api_key: "sk-alpha-1111111111111111".to_string(),
+            },
+            RelayApiKey {
+                id: "key-2".to_string(),
+                name: "Key 2".to_string(),
+                api_key: "sk-bravo-2222222222222222".to_string(),
+            },
+            RelayApiKey {
+                id: "key-3".to_string(),
+                name: "默认".to_string(),
+                api_key: "sk-charlie-33333333333333".to_string(),
+            },
+        ],
+        active_api_key_id: "key-1".to_string(),
+        ..RelayProfile::default()
+    };
+    relay.relay_mode = codex_plus_core::settings::RelayMode::PureApi;
+    let provider = GatewayProvider::new(relay, "manual");
+    let views = credentials::views(&provider);
+    assert_eq!(views.len(), 3);
+    assert_eq!(views[0].note, "146");
+    assert!(views[0].label.contains("…"));
+    assert_eq!(views[1].note, "");
+    assert_eq!(views[2].note, "");
+}

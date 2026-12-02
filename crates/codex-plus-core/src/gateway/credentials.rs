@@ -314,6 +314,9 @@ pub struct CredentialView {
     pub kind: &'static str,
     /// 打码后的账号名或 Key。
     pub label: String,
+    /// 用户给 API Key 填写的备注名（#3367）；无自定义备注或登录账号时为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     /// 订阅账号的套餐；Key 为空。
     pub plan: String,
     pub quota: Option<ProviderQuota>,
@@ -333,7 +336,7 @@ pub fn views(provider: &GatewayProvider) -> Vec<CredentialView> {
         .map(|candidate| {
             let view = &candidate.relay;
             let account = login_kind(view).is_some();
-            let label = if account {
+            let (label, note) = if account {
                 let name = if view.account_id.is_empty() {
                     relay.name.clone()
                 } else {
@@ -344,19 +347,23 @@ pub fn views(provider: &GatewayProvider) -> Vec<CredentialView> {
                         .map(|entry| entry.name.clone())
                         .unwrap_or_default()
                 };
-                crate::gateway::accounts::mask_account_name(&name)
+                (crate::gateway::accounts::mask_account_name(&name), String::new())
             } else {
-                masked_keys
+                let key_view = masked_keys
                     .iter()
                     .find(|entry| entry.id == candidate.key.key_id)
-                    .or(masked_keys.first().filter(|_| masked_keys.len() == 1))
+                    .or(masked_keys.first().filter(|_| masked_keys.len() == 1));
+                let label = key_view
                     .map(|entry| entry.masked.clone())
-                    .unwrap_or_else(|| crate::gateway::apply::mask_api_key(&view.api_key))
+                    .unwrap_or_else(|| crate::gateway::apply::mask_api_key(&view.api_key));
+                let note = key_view.map(|entry| entry.name.clone()).unwrap_or_default();
+                (label, note)
             };
             CredentialView {
                 id: candidate.key.key_id.clone(),
                 kind: if account { "account" } else { "key" },
                 label,
+                note,
                 plan: if account {
                     crate::gateway::accounts::account_plan(view)
                 } else {

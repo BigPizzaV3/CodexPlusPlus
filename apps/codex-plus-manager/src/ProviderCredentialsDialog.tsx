@@ -226,17 +226,21 @@ export function ProviderCredentialsDialog({
               {parsed.map(({ item, settings }, index) => {
                 const draft = drafts[item.id] ?? draftOf(item.settings);
                 const name = item.kind === "account" ? maskAccountName(item.label) : item.label;
+                const note = item.kind === "key" ? (item.note ?? "").trim() : "";
+                const displayName = note || name;
                 const open = expanded === item.id;
                 const summary = settingsSummary(settings, weighted);
                 return (
-                  <SortableRow draggable={several} id={item.id} key={item.id} label={name} off={draft.disabled} open={open}>
+                  <SortableRow draggable={several} id={item.id} key={item.id} label={displayName} off={draft.disabled} open={open}>
                     {(handle) => (<>
                     <div className="pcd-row-main">
                       {handle}
                       <span className="pcd-index">{index + 1}</span>
                       <span className="pcd-copy">
                         <span className="pcd-name">
-                          {item.kind === "key" ? <code>{name}</code> : <strong>{name}</strong>}
+                          {item.kind === "key" ? (
+                            note ? <><strong>{note}</strong><code>{name}</code></> : <code>{name}</code>
+                          ) : <strong>{name}</strong>}
                           {item.plan ? <em className="gw-import-badge">{item.plan}</em> : null}
                           {draft.disabled ? <em className="gw-import-badge">{t("已停用")}</em> : null}
                         </span>
@@ -245,10 +249,10 @@ export function ProviderCredentialsDialog({
                       </span>
                       {several ? (
                         <>
-                          <Switch label={tf("使用 {0}", [name])} on={!draft.disabled} onToggle={() => update(item.id, { disabled: !draft.disabled })} />
+                          <Switch label={tf("使用 {0}", [displayName])} on={!draft.disabled} onToggle={() => update(item.id, { disabled: !draft.disabled })} />
                           <button
                             aria-expanded={open}
-                            aria-label={tf("{0} 的设置", [name])}
+                            aria-label={tf("{0} 的设置", [displayName])}
                             className="gw-icon-button pcd-expand"
                             onClick={() => setExpanded(open ? null : item.id)}
                             title={t("权重、只给哪些模型、额度上限")}
