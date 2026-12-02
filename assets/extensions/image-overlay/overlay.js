@@ -12,7 +12,7 @@
       ? Math.min(1, Math.max(0.01, configuredOpacity)) : 0.35;
     const fitMode = ["fill", "fit", "stretch", "tile", "center"].includes(config.fitMode)
       ? config.fitMode : "fit";
-    const engineVersion = 46;
+    const engineVersion = 49;
     const reuse = !!(config.enabled && source && cached?.version === engineVersion && cached.ready && cached.source === source);
     if (reuse && cached.opacity === opacity && cached.fitMode === fitMode &&
       document.getElementById(codexPlusImageOverlayId)?.getAttribute("data-codex-plus-ext") === "image-overlay") return;
@@ -91,12 +91,14 @@
       const translucent = (color, strength = "var(--codex-plus-image-material)") =>
         `color-mix(in srgb, ${color} ${strength}, transparent)`;
       const nativeOnly = ':not(:where([data-codex-plus-ext], [data-codex-plus-ext] *))';
-      const footer = '.absolute.inset-x-0:has(> [data-thread-scroll-footer] > [data-thread-composer-backdrop])';
+      const footerBody = '> [data-thread-scroll-footer] > [data-thread-composer-backdrop] [data-composer-body]';
+      const footer = `${frameSelector} .absolute.inset-x-0:has(${footerBody})${nativeOnly}`;
+      const threadSpacer = '[aria-hidden="true"][class~="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]"]';
+      const transcript = '> :first-child > [data-thread-user-message-navigation-content]';
+      const threadScroll = `${frameSelector} [data-request-input-activity-root].relative > .thread-scroll-container.h-full` +
+        `:has(> .absolute.inset-x-0.bottom-0 ${footerBody}):has(${transcript} ~ ${threadSpacer})${nativeOnly}`;
       const dot = `${frameSelector} .messaging-root.messaging-embedded:not([data-floating])`;
       const composer = `${frameSelector} [data-composer-surface-variant="default"]:not([data-composer-drag-active])${nativeOnly}`;
-      // 会话输入框浮在消息上方（原生 95% 底色 + 毛玻璃），与其它输入框分开处理（#3365）。
-      const threadComposer = `${frameSelector} [data-thread-composer-backdrop] [data-composer-surface-variant="default"]:not([data-composer-drag-active])${nativeOnly}`;
-      const otherComposer = `${composer}:not([data-thread-composer-backdrop] *)`;
       const viewer = '.codex-dialog[role="dialog"]:has([data-testid="image-preview-dismiss-area"], [data-image-preview-toolbar])';
       const viewerBackdrop = '.codex-dialog-overlay:is([class^="imageOverlay-"], [class*=" imageOverlay-"])';
       const viewerControls = `${viewer} :is([class^="controlSurface-"], [class*=" controlSurface-"], [data-image-preview-toolbar] [role="toolbar"][class*="annotationTheme-"])${nativeOnly}`;
@@ -119,10 +121,6 @@
         const floating = `${Math.max(55, (1 - opacity) * 100)}%`;
         const composerTint = "light-dark(var(--color-surface-elevated-secondary, Canvas), var(--color-text, CanvasText))";
         const mainComposerFill = translucent(composerTint, `${(1 - opacity) * 16}%`);
-        // 会话输入框与浮层同级不透明度，叠加原生毛玻璃，滚到下方的消息不再透出（#3365）。
-        const threadComposerFill = translucent("var(--composer-layout-surface-background, var(--color-surface-elevated-secondary))", floating);
-        // 原生底部渐变与输入框下方实色条改用同一壁纸底色重新上色，遮住滚动内容，背景图仍可透出。
-        const footerFill = translucent("var(--codex-plus-image-base)", floating);
         const homeRailFill = translucent(composerTint, `${(1 - opacity) * 8}%`);
         style.textContent = `@media (forced-colors: none) {
           :root {
@@ -173,21 +171,29 @@
             background-image:none!important;
           }
           ${viewerBackdrop}${nativeOnly} { backdrop-filter:none!important; }
-          ${otherComposer} {
+          ${composer} {
             --composer-layout-surface-fill:${mainComposerFill}!important;
             --composer-layout-surface-backdrop-filter:none!important;
           }
-          ${threadComposer} { --composer-layout-surface-fill:${threadComposerFill}!important; }
           ${viewer} ${viewerComposer}${nativeOnly} {
             --composer-layout-surface-fill:${translucent("var(--composer-layout-surface-background, var(--color-surface-elevated-secondary))", floating)}!important;
             --composer-layout-surface-backdrop-filter:none!important;
           }
-          :is(${otherComposer}:not([data-composer-utility-bar-variant="home"]), ${otherComposer}[data-composer-utility-bar-variant="home"] [data-composer-body]),
+          :is(${composer}:not([data-composer-utility-bar-variant="home"]), ${composer}[data-composer-utility-bar-variant="home"] [data-composer-body]),
           ${viewer} ${viewerComposer}${nativeOnly} { backdrop-filter:none!important; }
-          ${frameSelector} ${footer}::before {
-            background-image:linear-gradient(to bottom, transparent, ${footerFill} calc(100% - var(--composer-radius, 0px)))!important;
+          ${footer}::before { background-image:none!important; }
+          ${footer}::after { background-color:transparent!important; }
+          /* 将原生末尾占位换成滚动视口边界。底栏仍绝对定位在外层，不受视口裁剪。 */
+          ${threadScroll} {
+            --codex-plus-thread-footer-space:max(0px, calc(var(--thread-scroll-padding-bottom, 0px) - var(--spacing, 4px) * 4));
+            border-block-end:var(--codex-plus-thread-footer-space) solid transparent;
           }
-          ${frameSelector} ${footer}::after { background-color:${footerFill}!important; }
+          ${threadScroll}:not(:has(> .absolute.inset-x-0 > [data-thread-scroll-footer]:focus-within)) {
+            scroll-padding-bottom:calc(var(--thread-scroll-padding-bottom, 0px) - var(--codex-plus-thread-footer-space));
+          }
+          ${threadScroll} ${transcript} ~ ${threadSpacer} {
+            block-size:0;
+          }
           ${frameSelector} :is([data-codex-composer-root][data-composer-placement="home"], [data-composer-utility-bar-variant="home"]) [data-composer-utility-rail].bg-background-composer-action-bar${nativeOnly} {
             background-color:${homeRailFill}!important;
           }
