@@ -553,10 +553,18 @@ class FakeActionRow {
   textContent = "";
   turnId: string;
   hasTime: boolean;
+  finalAssistant: boolean;
+  responseTurnId: string;
 
-  constructor(turnId: string, hasTime = true) {
+  constructor(
+    turnId: string,
+    hasTime = true,
+    options: { finalAssistant?: boolean; responseTurnId?: string } = {},
+  ) {
     this.turnId = turnId;
     this.hasTime = hasTime;
+    this.finalAssistant = options.finalAssistant === true;
+    this.responseTurnId = options.responseTurnId || "";
     if (hasTime) this.appendChild({ marker: "time" });
   }
 
@@ -594,9 +602,16 @@ class FakeActionRow {
   }
 
   closest(selector: string) {
-    return selector === "[data-content-search-turn-key]"
-      ? { getAttribute: () => this.turnId }
-      : null;
+    if (selector === "[data-content-search-turn-key]") {
+      return this.turnId ? { getAttribute: () => this.turnId } : null;
+    }
+    if (selector === "[data-local-conversation-final-assistant]") {
+      return this.finalAssistant ? this : null;
+    }
+    if (selector === "[data-response-update-turn]") {
+      return this.responseTurnId ? { getAttribute: () => this.responseTurnId } : null;
+    }
+    return null;
   }
 }
 
@@ -644,6 +659,54 @@ test("消息 token 角标只挂在真实 turn 的最后一个 assistant 动作�
   // 重新渲染不能叠出第二个角标。
   runtime.render("thread-1");
   assert.equal(latestRow.querySelectorAll("[data-codex-plus-turn-usage]").length, 1);
+});
+
+test("新版 Codex 回复没有时间戳节点时，最终回复操作栏按 data-response-update-turn 关联回合显示角标（#3391）", () => {
+  const finalRow = new FakeActionRow("", false, {
+    finalAssistant: true,
+    responseTurnId: "turn-9",
+  });
+  const nonFinalRow = new FakeActionRow("", false, {
+    responseTurnId: "turn-9",
+  });
+  const rows = [finalRow, nonFinalRow];
+  const documentStub = {
+    documentElement: { lang: "en-US" },
+    querySelectorAll: (selector: string) => (selector === ".turn-action-controls" ? rows : []),
+    createElement: () => new FakeTurnBadge(),
+  };
+  const source = [
+    ...["codexPlusUsageOwner", "codexPlusUsageState", "codexPlusUsageText",
+      "codexPlusUsageFormatNumber", "codexPlusUsageRenderTurnUsage"].map(declaration),
+    "return { state: codexPlusUsageState, render: codexPlusUsageRenderTurnUsage };",
+  ].join("\n");
+  const runtime = new Function("document", "navigator", source)(
+    documentStub,
+    { language: "en-US" },
+  ) as {
+    state: { turnUsage: Map<string, unknown> };
+    render: (threadId: string) => void;
+  };
+  runtime.state.turnUsage.set("thread-1", {
+    byTurn: new Map([
+      ["turn-9", {
+        usage: { total: 730, input: 100, cached: 600, output: 30, reasoning: 0, contextLimit: 257000 },
+      }],
+    ]),
+  });
+
+  runtime.render("thread-1");
+  assert.equal(nonFinalRow.querySelectorAll("[data-codex-plus-turn-usage]").length, 0);
+  const badges = finalRow.querySelectorAll("[data-codex-plus-turn-usage]");
+  assert.equal(badges.length, 1);
+  const badge = badges[0] as FakeTurnBadge;
+  assert.equal(badge.textContent, "730 tokens");
+  assert.equal(badge.dataset.codexPlusTurnUsage, "turn-9");
+  assert.equal(finalRow.children.indexOf(badge), 0, "无时间戳节点时角标仍在操作栏内");
+
+  // 重新渲染不能叠出第二个角标。
+  runtime.render("thread-1");
+  assert.equal(finalRow.querySelectorAll("[data-codex-plus-turn-usage]").length, 1);
 });
 
 test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面", async () => {
