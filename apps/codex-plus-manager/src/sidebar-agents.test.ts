@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  filterVisibleMcpAgents,
+  filterVisibleSessionAgents,
   filterVisibleSidebarTools,
   normalizeHiddenSidebarAgents,
   resolveVisibleActiveTool,
+  resolveVisibleSessionTab,
   toggleSidebarAgentHidden,
 } from "./sidebar-agents.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
@@ -74,4 +77,26 @@ test("设置 → 通用有「显示的 Agent」开关，并连到侧栏、首页
   assert.match(home, /\{homeTools\.map\(renderAgentCard\)\}/);
   assert.match(readSource("./cx-pages-settings.css"), /:root \.shell \.home-agent-grid:has\(> :only-child\)/);
   assert.match(readSource("./cursor-ui.css"), /:root \.shell \.gw-switch\.is-on:disabled/);
+});
+
+test("隐藏的 Agent 联动过滤 MCP、Skills 与会话页签，并在当前会话页签被隐藏时自动回退（#3368）", () => {
+  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], []), ["codex", "claude", "grok"]);
+  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], ["claude"]), ["codex", "grok"]);
+  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], ["codex"]), ["claude", "grok"]);
+
+  // 会话页的 Claude 页签包含 Claude Desktop 会话：仅当两者都隐藏时才隐去。
+  assert.deepEqual(filterVisibleSessionAgents(["codex", "claude", "grok"], ["claude"]), ["codex", "claude", "grok"]);
+  assert.deepEqual(filterVisibleSessionAgents(["codex", "claude", "grok"], ["claude", "claude-desktop"]), ["codex", "grok"]);
+  assert.deepEqual(filterVisibleSessionAgents(["codex", "claude", "grok"], ["codex"]), ["claude", "grok"]);
+
+  assert.equal(resolveVisibleSessionTab("codex", ["claude", "grok"]), "claude");
+  assert.equal(resolveVisibleSessionTab("claude", ["codex", "grok"]), "codex");
+  assert.equal(resolveVisibleSessionTab("all", ["codex", "grok"]), "all");
+  assert.equal(resolveVisibleSessionTab("all", ["codex"]), "codex");
+
+  const app = readAppSource();
+  assert.match(app, /<SessionAgentTabs hiddenAgents=\{hiddenSidebarAgents\}/);
+  assert.match(app, /<SessionsView agent=\{sessionTab\} hiddenAgents=\{hiddenSidebarAgents\}/);
+  assert.match(app, /<McpPage[\s\S]*?hiddenAgents=\{hiddenSidebarAgents\}/);
+  assert.match(app, /<SkillsPage hiddenAgents=\{hiddenSidebarAgents\}/);
 });
