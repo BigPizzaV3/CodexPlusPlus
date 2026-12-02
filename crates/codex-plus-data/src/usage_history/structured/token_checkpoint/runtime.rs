@@ -19,7 +19,7 @@ use codex_plus_core::settings::USAGE_HISTORY_MAX_PRECISE_DAYS;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,9 @@ pub(in super::super) struct Runtime {
     evidence: Index,
     evidence_cursor: usize,
     evidence_before: BTreeMap<String, RecentClassification>,
-    historical_cursor: Option<(i64, i64)>,
+    historical_queue: VecDeque<(String, i64)>,
+    historical_loaded: bool,
+    historical_limited: BTreeSet<String>,
     historical: Option<Arc<Historical>>,
     historical_verifier: Arc<Mutex<EvidenceVerifier>>,
     published_days: Option<(published_days::Publication, Option<Arc<Historical>>)>,
@@ -131,7 +133,9 @@ impl Runtime {
             retry_full: false,
             evidence_cursor: 0,
             evidence_before: BTreeMap::new(),
-            historical_cursor: Some((0, i64::MAX)),
+            historical_queue: VecDeque::new(),
+            historical_loaded: false,
+            historical_limited: BTreeSet::new(),
             historical: None,
             historical_verifier: Arc::default(),
             published_days: None,
@@ -277,9 +281,38 @@ impl Runtime {
             .expect("successful scan owns a usage index");
         let recent_since = Local::now().timestamp_millis() - super::RECENT_CLASSIFICATION_MS;
         let sessions = store.recent_sessions(recent_since)?;
-        let active: std::collections::BTreeSet<_> = sessions.iter().map(|(id, _)| id).collect();
+        let active: BTreeSet<_> = sessions.iter().map(|(id, _)| id).collect();
+        let paired_only = self.scan.paired_only;
+        if !paired_only {
+            // 未读来源期间只能应用独立终态证明，完整范围恢复后再校验这些旧会话。
+            store.classification_rechecks.append(&mut self.historical_limited);
+        }
+        store.classification_rechecks.extend(
+            self.evidence_before
+                .keys()
+                .filter(|id| !active.contains(*id))
+                .cloned(),
+        );
         self.evidence_before.retain(|id, _| active.contains(id));
-        let slots = sessions.len() + usize::from(self.historical_cursor.is_some());
+        // 已完成的旧会话也可能因来源重投影或范围恢复重新需要补证。
+        // 只在冷启动遍历一次全部历史，随后按实际变化重排对应会话。
+        if !self.historical_loaded {
+            self.historical_queue = store.historical_sessions(recent_since)?.into();
+            self.historical_loaded = true;
+        } else {
+            self.historical_queue.retain(|(session, _)| {
+                !active.contains(session) && !store.classification_rechecks.contains(session)
+            });
+            for session in &store.classification_rechecks {
+                if !active.contains(session)
+                    && let Some(at) = store.classification_before(session, recent_since)?
+                {
+                    self.historical_queue.push_back((session.clone(), at));
+                }
+            }
+        }
+        store.classification_rechecks.clear();
+        let slots = sessions.len() + usize::from(!self.historical_queue.is_empty());
         if slots == 0 {
             return Ok(());
         }
@@ -400,15 +433,21 @@ impl Runtime {
                 }
             } else {
                 for left in (1..=HISTORICAL_CLASSIFICATION_WINDOWS_PER_ROUND).rev() {
-                    let (session_id, before) = self.historical_cursor.unwrap();
-                    let Some((id, session, at)) =
-                        store.historical_classification_before(session_id, before, recent_since)?
-                    else {
-                        self.historical_cursor = None;
+                    let Some((session, at)) = self.historical_queue.front().cloned() else {
                         break;
                     };
                     match classify_page(store, &session, i64::MIN, at, shares * left, &mut remaining) {
-                        Ok(Some(start)) => self.historical_cursor = Some((id, start)),
+                        Ok(Some(start)) => {
+                            if paired_only {
+                                self.historical_limited.insert(session.clone());
+                            }
+                            let previous = store.classification_before(&session, start)?;
+                            self.historical_queue.pop_front();
+                            if let Some(previous) = previous {
+                                // 同一长会话也按页轮转，其他待补证会话不必等待它全部处理完。
+                                self.historical_queue.push_back((session, previous));
+                            }
+                        }
                         Ok(None) => break,
                         Err(error) => {
                             failure.get_or_insert(error);
@@ -1113,7 +1152,7 @@ mod tests {
             };
             let first = pass(&mut worker);
             assert_eq!(exact_models(&first), expected_first, "{first}");
-            assert_eq!(worker.historical_cursor.unwrap().0, 2);
+            assert_eq!(worker.historical_queue.len(), 2);
             let second = pass(&mut worker);
             assert_eq!(
                 exact_models(&second),
@@ -1129,7 +1168,7 @@ mod tests {
             assert_eq!(second["days"][0]["recordCount"], 4);
             assert_eq!(second["classificationStatus"]["uncertainEvents"], 1);
             let complete = pass(&mut worker);
-            assert!(worker.historical_cursor.is_none());
+            assert!(worker.historical_queue.is_empty());
             assert_eq!(complete["revision"], second["revision"]);
             drop(worker);
             let reopened = pass(&mut Runtime::new(storage.clone(), settings.clone()));

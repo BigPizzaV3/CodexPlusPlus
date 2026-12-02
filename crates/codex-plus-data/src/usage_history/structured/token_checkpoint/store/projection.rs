@@ -345,7 +345,10 @@ fn local_midnight(time: DateTime<Local>) -> bool {
         && Local.from_local_datetime(&time.naive_local()).single() == Some(time)
 }
 
-pub(super) fn retract_attribution(db: &Connection, sessions: Option<&str>) -> Result<()> {
+pub(super) fn retract_attribution(
+    db: &Connection,
+    sessions: Option<&str>,
+) -> Result<BTreeSet<String>> {
     let mut changed_days = BTreeSet::new();
     let mut cursor = (0_i64, i64::MIN, [0_u8; 32]);
     let selected = if sessions.is_some() {
@@ -405,6 +408,7 @@ pub(super) fn retract_attribution(db: &Connection, sessions: Option<&str>) -> Re
             break;
         }
     }
+    let rechecks = changed_days.iter().map(|(session, _)| session.clone()).collect();
     if !changed_days.is_empty() {
         let mut update = db.prepare_cached(
             "UPDATE token_days SET groups = ?3 WHERE day = ?2
@@ -420,7 +424,7 @@ pub(super) fn retract_attribution(db: &Connection, sessions: Option<&str>) -> Re
             [Local::now().timestamp_millis()],
         )?;
     }
-    Ok(())
+    Ok(rechecks)
 }
 
 fn retract_append_proofs(
@@ -1611,7 +1615,7 @@ impl Store {
                     "DELETE FROM token_linear_sources WHERE source_id IN
                      (SELECT source_id FROM token_source_links WHERE link = ?1)",
                 )?;
-                for session in prepared.sessions {
+                for session in &prepared.sessions {
                     // 归档后的明细由分批回收处理，日汇总继续保留。
                     remove.execute(params![session, cutoff])?;
                     remove_days.execute(params![session, cutoff])?;
@@ -1666,6 +1670,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.classification_rechecks.extend(prepared.sessions);
         Ok(next)
     }
 
@@ -1739,32 +1744,23 @@ impl Store {
         Ok(Some((start..end, bytes)))
     }
 
-    pub(in super::super) fn historical_classification_before(
+    pub(in super::super) fn historical_sessions(
         &self,
-        session_id: i64,
-        before: i64,
         recent_since: i64,
-    ) -> Result<Option<(i64, String, i64)>> {
-        Ok(self
-            .db
-            .prepare_cached(
-                "SELECT s.id, s.session, (
+    ) -> Result<Vec<(String, i64)>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT s.session, (
                 SELECT r.timestamp_ms FROM token_resolved r
                 WHERE r.session_id = s.id
-                  AND r.timestamp_ms < CASE WHEN s.id = ?1 THEN min(?2, ?3) ELSE ?3 END
                   AND r.day >= (SELECT precise_from FROM token_revision)
                 ORDER BY r.timestamp_ms DESC LIMIT 1
              ) AS latest
              FROM token_sessions s
-             WHERE s.id >= ?1 AND latest IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM token_resolved current
-                   WHERE current.session_id = s.id AND current.timestamp_ms >= ?3)
-             ORDER BY s.id LIMIT 1",
-            )?
-            .query_row(params![session_id, before, recent_since], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()?)
+             WHERE latest < ?1 ORDER BY latest DESC, s.id",
+        )?;
+        Ok(statement
+            .query_map([recent_since], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Re-evaluate a canonical session from its committed native identities, never from

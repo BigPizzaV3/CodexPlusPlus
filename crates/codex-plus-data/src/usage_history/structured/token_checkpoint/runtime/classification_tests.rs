@@ -4,6 +4,177 @@ use rusqlite::params;
 use std::fmt::Write;
 
 #[test]
+fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("sessions"))?;
+    let home = fs::canonicalize(home)?;
+    let settings = root.path().join("settings.json");
+    let log = root.path().join("requests.jsonl");
+    let storage = root.path().join("history");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    let at = Local::now() - TimeDelta::days(3);
+    let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,
+        "reasoning_output_tokens":3,"total_tokens":110});
+    let fixture = |slot: usize| -> Result<RequestEvidence> {
+        let session = format!("00000000-0000-4000-8000-{slot:012}");
+        let rows = [
+            json!({"type":"session_meta","timestamp":at.to_rfc3339(),
+                "payload":{"id":session,"model_provider":"custom"}}),
+            json!({"type":"turn_context","timestamp":at.to_rfc3339(),
+                "payload":{"turn_id":"turn","model":"gpt-fixture"}}),
+            json!({"type":"token_usage_record","timestamp":at.to_rfc3339(),
+                "payload":{"thread_id":session,"turn_id":"turn","response_id":format!("response-{slot}"),
+                    "usage":usage,"thread_token_usage":usage}}),
+            json!({"type":"event_msg","timestamp":at.to_rfc3339(),
+                "payload":{"type":"token_count","info":{"last_token_usage":usage,"total_token_usage":usage}}}),
+        ];
+        fs::write(home.join(format!("sessions/rollout-{slot}.jsonl")),
+            rows.iter().map(|row| format!("{row}\n")).collect::<String>())?;
+        Ok(serde_json::from_value(json!({"id":format!("request-{slot}"),"threadId":session,
+            "model":"gpt-fixture","upstreamModel":"gpt-fixture","relayId":format!("supplier-{slot}"),
+            "success":true,"state":"success","statusCode":200,"timestampMs":at.timestamp_millis(),
+            "startedAtMs":at.timestamp_millis()-100,"attempts":1,"autoRetries":0,
+            "finalResponseEvidence":"final-response-v1","finalResponseId":format!("response-{slot}"),
+            "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}}))?)
+    };
+    let initial = fixture(1)?;
+    fs::write(&log, format!("{}\n", serde_json::to_string(&initial)?))?;
+    let mut worker = Runtime::new(storage, settings);
+    let inspect = |worker: &mut Runtime| -> Result<Vec<Value>> {
+        let state = worker.update_with_request_log(&home, &log);
+        assert!(state.storage_error.is_none(), "{:?}", state.storage_error);
+        assert!(state.classification_error.is_none(), "{:?}", state.classification_error);
+        let db = &worker.store.as_ref().unwrap().db;
+        let mut query = db.prepare("SELECT payload FROM token_resolved ORDER BY session_id")?;
+        let rows = query.query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.iter().map(|row| serde_json::from_slice(row)).collect::<serde_json::Result<_>>()?)
+    };
+    let initial_rows = inspect(&mut worker)?;
+    assert_eq!(initial_rows.len(), 1);
+    assert_eq!(initial_rows[0]["provider"], "supplier-1");
+    assert_eq!(initial_rows[0]["provider_source"], "request-log-exact");
+    for _ in 0..3 {
+        assert_eq!(inspect(&mut worker)?, initial_rows);
+    }
+    worker.evidence.provider_cache.capture_proxy(&[initial.clone()])?;
+    fs::write(&log, "")?;
+    let coverage = super::super::store::Coverage {
+        pending_sources: 1, issues: 0, maintenance_blocked: false,
+    };
+    // Simulate a scan temporarily losing the scope of its old sources.
+    let store = worker.store.as_mut().unwrap();
+    store.record_coverage(coverage, true)?;
+    let payload: Vec<u8> = store.db.query_row("SELECT payload FROM token_resolved", [], |row| row.get(0))?;
+    assert!(serde_json::from_slice::<Value>(&payload)?["provider_source"].is_null());
+    assert_eq!(inspect(&mut worker)?, initial_rows, "accepted proof must recover after scope restoration");
+
+    let late = fixture(2)?;
+    worker.evidence.provider_cache.capture_proxy(&[late])?;
+    let recovered = inspect(&mut worker)?;
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0], initial_rows[0]);
+    assert_eq!(recovered[1]["provider"], "supplier-2", "late historical source must be classified");
+    assert_eq!(recovered[1]["provider_source"], "request-log-exact");
+    for row in &recovered {
+        for key in ["delta", "total", "timestamp"] {
+            assert_eq!(row[key], initial_rows[0][key]);
+        }
+    }
+    // An admitted historical sweep may skip a session with a temporary count gap.
+    // Clearing that gap must make the session eligible again even after the queue drains.
+    let blocked_source = home.join("sessions/rollout-1.jsonl");
+    worker.store.as_mut().unwrap().record_scoped_coverage(
+        coverage,
+        &std::collections::BTreeSet::from([blocked_source]),
+        &Default::default(),
+    )?;
+    worker.classify_retained(
+        &home,
+        at.date_naive() - Days::new(1),
+        MAX_RETAINED_BYTES,
+        &log,
+        &mut worker.initial_state(),
+    )?;
+    assert!(worker.historical_queue.is_empty());
+    let payload: Vec<u8> = worker.store.as_ref().unwrap().db.query_row(
+        "SELECT r.payload FROM token_resolved r JOIN token_sessions s ON r.session_id=s.id
+         WHERE s.session=?1",
+        [&initial.thread_id],
+        |row| row.get(0),
+    )?;
+    assert!(serde_json::from_slice::<Value>(&payload)?["provider_source"].is_null());
+    assert_eq!(inspect(&mut worker)?, recovered, "cleared count gap must restore the proof");
+
+    let mut conflict = initial;
+    conflict.relay_id = "conflicting-supplier".into();
+    worker.evidence.provider_cache.capture_proxy(&[conflict])?;
+    worker.store.as_mut().unwrap().record_coverage(coverage, true)?;
+    let withdrawn = inspect(&mut worker)?;
+    assert!(withdrawn[0]["provider_source"].is_null(), "real supplier conflict must remain withdrawn");
+    assert_eq!(withdrawn[0]["delta"], initial_rows[0]["delta"]);
+    assert_eq!(withdrawn[1]["provider"], "supplier-2");
+    Ok(())
+}
+
+#[test]
+fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("sessions"))?;
+    let home = fs::canonicalize(home)?;
+    let settings = root.path().join("settings.json");
+    let log = root.path().join("requests.jsonl");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    let at = Local::now() - TimeDelta::days(3);
+    let session = "00000000-0000-4000-8000-000000000001";
+    let stamp = at.to_rfc3339();
+    let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10});
+    let rows = [
+        json!({"type":"session_meta","timestamp":stamp,
+            "payload":{"id":session,"model_provider":"custom"}}),
+        json!({"type":"turn_context","timestamp":stamp,
+            "payload":{"turn_id":"turn","model":"gpt-fixture"}}),
+        json!({"type":"event_msg","timestamp":stamp,"payload":{
+            "type":"token_count","info":{"last_token_usage":usage,"total_token_usage":usage}}}),
+    ];
+    fs::write(home.join("sessions/rollout-limited-history.jsonl"),
+        rows.iter().map(|row| format!("{row}\n")).collect::<String>())?;
+    let request = json!({"id":"request","threadId":session,"model":"gpt-fixture",
+        "upstreamModel":"gpt-fixture","relayId":"supplier","success":true,"state":"success",
+        "timestampMs":at.timestamp_millis(),"startedAtMs":at.timestamp_millis()-100,
+        "attempts":1,"autoRetries":0,"statusCode":200,
+        "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}});
+    fs::write(&log, format!("{request}\n"))?;
+    let mut worker = Runtime::new(root.path().join("history"), settings);
+    let cutoff = at.date_naive() - Days::new(1);
+    let (_, available) = worker.evidence.load_evidence(&home, cutoff, &log);
+    assert!(available);
+    let mut state = worker.initial_state();
+    assert!(worker.refresh(&home, cutoff, 64 << 20, &mut state)?);
+    let payload = |worker: &Runtime| -> Result<Value> {
+        let bytes: Vec<u8> = worker.store.as_ref().unwrap().db.query_row(
+            "SELECT payload FROM token_resolved", [], |row| row.get(0),
+        )?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    worker.scan.paired_only = true;
+    worker.classify_retained(&home, cutoff, MAX_RETAINED_BYTES, &log, &mut state)?;
+    assert!(worker.historical_queue.is_empty());
+    let limited = payload(&worker)?;
+    assert_ne!(limited["provider_source"], "request-log-exact", "{limited}");
+    worker.scan.paired_only = false;
+    worker.classify_retained(&home, cutoff, MAX_RETAINED_BYTES, &log, &mut state)?;
+    let restored = payload(&worker)?;
+    assert_eq!(restored["provider"], "supplier");
+    assert_eq!(restored["provider_source"], "request-log-exact");
+    assert_eq!(restored["delta"], limited["delta"]);
+    assert_eq!(restored["total"], limited["total"]);
+    Ok(())
+}
+
+#[test]
 fn namespace_inference_reopens_retracts_and_upgrades_to_delivered_supplier() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");

@@ -50,6 +50,7 @@ fn decode_path(bytes: Vec<u8>) -> Result<PathBuf> {
 
 pub(super) struct Store {
     pub(super) db: Connection,
+    pub(super) classification_rechecks: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +231,10 @@ impl Store {
         ))?;
         projection::compact_range::initialize(&tx)?;
         tx.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            classification_rechecks: BTreeSet::new(),
+        })
     }
 
     pub(super) fn record_coverage(
@@ -239,12 +243,15 @@ impl Store {
         unknown_count_scope: bool,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
+        let mut rechecks = Self::unblocked_sessions(&tx, "[]")?;
         if unknown_count_scope {
-            projection::retract_attribution(&tx, None)?;
+            rechecks.extend(projection::retract_attribution(&tx, None)?);
         }
         tx.execute("DELETE FROM token_attribution_coverage", [])?;
         Self::write_coverage(&tx, coverage)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        self.classification_rechecks.extend(rechecks);
+        Ok(())
     }
 
     pub(super) fn record_scoped_coverage(
@@ -276,21 +283,38 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )?)
         };
-        if !invalidated_sources.is_empty() {
-            projection::retract_attribution(&tx, Some(&affected_sessions(invalidated_sources)?))?;
-        }
+        let mut rechecks = if invalidated_sources.is_empty() {
+            BTreeSet::new()
+        } else {
+            projection::retract_attribution(&tx, Some(&affected_sessions(invalidated_sources)?))?
+        };
         // 对未变更的旧前缀暂停新归属；只有回读实际改变计数或竞争关系时才撤回旧证明。
         let blocked = invalidated_sources.union(rechecking_sources).cloned().collect();
+        let blocked = affected_sessions(&blocked)?;
+        rechecks.extend(Self::unblocked_sessions(&tx, &blocked)?);
         tx.execute(
             "INSERT INTO token_attribution_coverage
              SELECT 1,revision,?1 FROM token_revision WHERE singleton=1
              ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,
                 blocked_sessions=excluded.blocked_sessions
              WHERE (revision,blocked_sessions) != (excluded.revision,excluded.blocked_sessions)",
-            [affected_sessions(&blocked)?],
+            [blocked],
         )?;
         Self::write_coverage(&tx, coverage)?;
-        Ok(tx.commit()?)
+        tx.commit()?;
+        self.classification_rechecks.extend(rechecks);
+        Ok(())
+    }
+
+    fn unblocked_sessions(tx: &Connection, blocked: &str) -> Result<BTreeSet<String>> {
+        let mut statement = tx.prepare_cached(
+            "SELECT s.session FROM token_attribution_coverage a
+             JOIN json_each(a.blocked_sessions) b JOIN token_sessions s ON s.id=b.value
+             WHERE b.value NOT IN (SELECT value FROM json_each(?1))",
+        )?;
+        Ok(statement
+            .query_map([blocked], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     fn write_coverage(tx: &Connection, coverage: Coverage) -> Result<()> {
