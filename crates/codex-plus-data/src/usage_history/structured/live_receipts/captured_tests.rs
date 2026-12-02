@@ -82,6 +82,47 @@ fn cache_only_receipts_survive_rotation_without_scanned_events_or_writes() {
 }
 
 #[test]
+fn legacy_coverage_gap_preserves_revalidated_proof_but_not_new_assignments() {
+    let (root, mut cache, at) = fixture();
+    let record = request("original", at, 0, 10, 2, 3);
+    cache.capture_proxy(&[record.clone()]).unwrap();
+    let input = json!([receipt("live", at, 10, 2, 3)]);
+    let proof = check(root.path(), &[], &input);
+    assert!(positive(&proof), "{proof}");
+    let mut saved = input.clone();
+    for key in ["model", "provider", "requestIds", "requestSignatures"] {
+        saved[0][key] = proof[0][key].clone();
+    }
+    let db = Connection::open(provider_cache::database_path(root.path()).unwrap()).unwrap();
+    db.execute(
+        "UPDATE capture_retention SET floor=?1 WHERE kind='proxy_legacy_until'",
+        [at + COMPLETION_LAG_MS],
+    )
+    .unwrap();
+    assert_eq!(check(root.path(), &[], &saved), proof);
+    assert_eq!(check(root.path(), &[], &input)[0]["rejected"], true);
+
+    db.execute(
+        "INSERT INTO capture_retention VALUES('completed_proxy_requests',?1)",
+        [at - DELAYED_REQUEST_MATCH_WINDOW_MS],
+    )
+    .unwrap();
+    assert_eq!(check(root.path(), &[], &saved)[0]["rejected"], true);
+    db.execute(
+        "DELETE FROM capture_retention WHERE kind='completed_proxy_requests'",
+        [],
+    )
+    .unwrap();
+    let mut changed = record;
+    changed.relay_id = "another-supplier".into();
+    assert_eq!(check(root.path(), &[changed], &saved)[0]["rejected"], true);
+    cache
+        .capture_proxy(&[request("competing", at, 0, 10, 2, 3)])
+        .unwrap();
+    assert_eq!(check(root.path(), &[], &saved)[0]["rejected"], true);
+}
+
+#[test]
 fn versioned_retry_contract_survives_cache_reload_and_saved_proof_revalidation() {
     let (root, mut cache, at) = fixture();
     let mut record = request("retried", at, -10, 10, 2, 3);
