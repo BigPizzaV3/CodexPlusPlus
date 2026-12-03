@@ -442,23 +442,26 @@ fn local_evidence_placeholder_is_never_a_verified_model() {
 
 #[test]
 fn local_missing_initial_baseline_does_not_assign_lifetime_usage_to_today() {
-    let mut fixture = Fixture::new();
-    let mut segment = fixture.usage(2_000, 100);
-    segment["payload"]["info"]["last_token_usage"] = Value::Null;
-    let prefix = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 99)]);
-    let continuation = fixture.paged_segment(
-        SESSION,
-        Some((BASE_ROLLOUT, 2, prefix.len())),
-        vec![segment],
-    );
-    fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
-    let response = snapshot_response(&fixture.snapshot());
-    assert_eq!(response["complete"], false);
-    assert_eq!(response["days"], json!([]));
-    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
-    let response = snapshot_response(&fixture.snapshot());
-    assert_eq!(response["complete"], true);
-    assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+    for persistent in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.index.use_token_snapshot = persistent;
+        let mut segment = fixture.usage(2_000, 100);
+        segment["payload"]["info"]["last_token_usage"] = Value::Null;
+        let prefix = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 99)]);
+        let continuation = fixture.paged_segment(
+            SESSION,
+            Some((BASE_ROLLOUT, 2, prefix.len())),
+            vec![segment],
+        );
+        fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
+        let response = snapshot_response(&fixture.snapshot());
+        assert_eq!(response["complete"], false);
+        assert_eq!(response["days"], json!([]));
+        fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+        let response = snapshot_response(&fixture.snapshot());
+        assert_eq!(response["complete"], true);
+        assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+    }
 }
 
 #[test]
@@ -542,20 +545,24 @@ fn local_fork_and_revert_bind_physical_prefix_instead_of_later_source_tail() {
 
 #[test]
 fn local_revert_uses_expired_count_as_baseline_without_replaying_it() {
-    let mut fixture = Fixture::new();
-    let mut old_count = fixture.usage(1_000, 1);
-    old_count["timestamp"] = json!((Local::now() - Days::days(RETENTION_DAYS + 2)).to_rfc3339());
-    let prefix = fixture.paged_segment(SESSION, None, vec![old_count]);
-    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
-    let mut next = fixture.usage(2_000, 2);
-    next["payload"]["info"]["last_token_usage"] = Value::Null;
-    fixture.write_paged_segment(
-        NEXT_ROLLOUT,
-        &fixture.paged_segment(SESSION, Some((BASE_ROLLOUT, 2, prefix.len())), vec![next]),
-    );
-    let response = snapshot_response(&fixture.snapshot());
-    assert_eq!(response["complete"], true);
-    assert_eq!(response["days"][0]["usage"]["inputTokens"], 100);
+    for persistent in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.index.use_token_snapshot = persistent;
+        let mut old_count = fixture.usage(1_000, 1);
+        old_count["timestamp"] =
+            json!((Local::now() - Days::days(RETENTION_DAYS + 2)).to_rfc3339());
+        let prefix = fixture.paged_segment(SESSION, None, vec![old_count]);
+        fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+        let mut next = fixture.usage(2_000, 2);
+        next["payload"]["info"]["last_token_usage"] = Value::Null;
+        fixture.write_paged_segment(
+            NEXT_ROLLOUT,
+            &fixture.paged_segment(SESSION, Some((BASE_ROLLOUT, 2, prefix.len())), vec![next]),
+        );
+        let response = snapshot_response(&fixture.snapshot());
+        assert_eq!(response["complete"], true);
+        assert_eq!(response["days"][0]["usage"]["inputTokens"], 100);
+    }
 }
 
 #[test]
