@@ -74,6 +74,11 @@ pub fn delete_local_from_paths(
     session: &SessionRef,
     codex_home: Option<&Path>,
 ) -> DeleteResult {
+    let db_paths: Vec<_> = db_paths.into_iter().collect();
+    let thread_id = normalize_codex_thread_id(&session.session_id);
+    if let Err(error) = check_history_base_before_delete(&db_paths, codex_home, &thread_id) {
+        return failed(&thread_id, error.to_string());
+    }
     let mut result = failed(
         &session.session_id,
         "Thread not found in local storage".to_string(),
@@ -141,7 +146,6 @@ pub fn delete_local_from_paths(
     // 数据库里没有不代表索引里没有，这里退一步清索引：真清掉了就算删除成功，
     // 索引里也没有才是真的找不到。
     if only_not_found && let Some(home) = codex_home {
-        let thread_id = normalize_codex_thread_id(&session.session_id);
         let mut cleanup_failed = false;
         match crate::provider_sync::remove_session_index_entry(home, &thread_id) {
             Ok(removed) if removed > 0 => {
@@ -308,6 +312,14 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn delete_local(&self, session: &SessionRef) -> DeleteResult {
+        let thread_id = normalize_codex_thread_id(&session.session_id);
+        if let Err(error) = check_history_base_before_delete(
+            &self.allowed_db_paths,
+            self.codex_home.as_deref(),
+            &thread_id,
+        ) {
+            return failed(&thread_id, error.to_string());
+        }
         self.delete_local_classified(session).0
     }
 
@@ -826,17 +838,6 @@ impl SQLiteStorageAdapter {
                 "rollout backup unreadable; database and original files were not deleted: {}",
                 unreadable_rollouts.join("; ")
             );
-        }
-        if let Some(dependent) = find_history_base_dependent(
-            db,
-            self.codex_home.as_deref(),
-            &thread_id,
-            &file_sources,
-        )? {
-            return Ok(failed(
-                &thread_id,
-                format!("forked history still references it (referenced by {dependent})"),
-            ));
         }
         self.add_thread_sidebar_backups(&mut tables, &thread_id)?;
         let (token, file_backups) = self.backup_store.write_backup_with_files(
@@ -2031,72 +2032,63 @@ fn delete_related_rows(
     Ok(())
 }
 
-/// 为 threads 行里的每个 rollout 文件生成 `__files` 备份条目。
-///
-/// issue #162：WSL 模式下 codex 写入 `threads.rollout_path` 的是 WSL 视角路径
-/// （如 `/mnt/c/Users/.../rollout-xxx.jsonl`），Windows 侧进程按原路径读不到文件。
-/// 这里先按原路径读取，失败再尝试互转后的另一种视角（见 [`wsl_path_alternative`]）；
-/// 两种视角下文件都确实不存在时才跳过（与旧行为一致，视为文件已缺失）。
-/// 文件存在但读取失败时记入 unreadable，交由调用方拒绝静默成功。
-/// 检查目标会话或其 rollout 文件是否仍被其他本地会话通过 `history_base` 直接或间接引用（#3390）。
-///
-/// 命中时返回引用方的标识，供 `delete_codex_thread` 在备份和删除前直接拒绝，
-/// 避免永久删除父历史后导致分叉或续接会话丢失早期记录。
-fn find_history_base_dependent(
-    db: &Connection,
+/// 在修改任何候选库前检查 `history_base`。不同库的线程记录可能指向同一个 rollout。
+fn check_history_base_before_delete(
+    db_paths: &[PathBuf],
     codex_home: Option<&Path>,
     thread_id: &str,
-    file_sources: &[BackupFileSource],
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<()> {
     use std::collections::HashMap;
 
-    let mut targets: HashSet<uuid::Uuid> = HashSet::new();
-    if let Ok(uuid) = uuid::Uuid::parse_str(thread_id.trim()) {
-        targets.insert(uuid);
-    }
-    let mut target_paths: HashSet<PathBuf> = HashSet::new();
-    for source in file_sources {
-        target_paths.insert(canonical_or_raw(&source.path));
-        if let Some(id) = rollout_uuid_from_path(&source.path) {
-            targets.insert(id);
+    let mut targets: HashSet<_> = uuid::Uuid::parse_str(thread_id.trim())
+        .into_iter()
+        .collect();
+    let mut seen_paths = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut found_target = false;
+    for db_path in db_paths {
+        if !db_path.try_exists()? {
+            continue;
         }
-        if let Some((meta_id, _)) = read_rollout_meta_ids(&source.path) {
-            if let Some(id) = meta_id {
-                targets.insert(id);
-            }
+        let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !has_columns(&db, "threads", &["id", "rollout_path"])? {
+            continue;
         }
-    }
-    if targets.is_empty() {
-        return Ok(None);
-    }
-
-    // 收集除目标会话外的所有本地 rollout 路径（数据库 threads 表 + sessions / archived_sessions 目录）。
-    let mut candidates: Vec<(Option<String>, PathBuf)> = Vec::new();
-    let mut seen_paths: HashSet<PathBuf> = target_paths.clone();
-    if has_table(db, "threads")? && has_columns(db, "threads", &["id", "rollout_path"])? {
-        let mut stmt =
-            db.prepare("SELECT id, rollout_path FROM threads WHERE id != ?1 AND rollout_path IS NOT NULL")?;
+        let mut stmt = db.prepare(
+            "SELECT id, rollout_path FROM threads
+             WHERE id IS NOT NULL AND (id = ?1 OR rollout_path IS NOT NULL)",
+        )?;
         let rows = stmt.query_map([thread_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })?;
         for row in rows {
-            let (other_id, raw_path) = row?;
-            let raw_path = raw_path.trim();
-            if raw_path.is_empty() {
+            let (id, raw_path) = row?;
+            let is_target = id == thread_id;
+            found_target |= is_target;
+            let Some(raw_path) = raw_path.as_deref().filter(|path| !path.trim().is_empty()) else {
                 continue;
-            }
-            for view in std::iter::once(raw_path.to_string()).chain(wsl_path_alternative(raw_path)) {
-                let candidate = PathBuf::from(&view);
-                if candidate.is_file() {
-                    let key = canonical_or_raw(&candidate);
-                    if seen_paths.insert(key) {
-                        candidates.push((Some(other_id.clone()), candidate));
-                    }
-                    break;
+            };
+            let Some(path) = std::iter::once(raw_path.to_string())
+                .chain(wsl_path_alternative(raw_path))
+                .map(PathBuf::from)
+                .find(|path| path.is_file())
+            else {
+                continue;
+            };
+            if is_target {
+                targets.extend(rollout_uuid_from_path(&path));
+                if seen_paths.insert(canonical_or_raw(&path)) {
+                    targets.extend(read_rollout_meta_ids(&path).and_then(|(id, _)| id));
                 }
+            } else {
+                candidates.push((Some(id), path));
             }
         }
     }
+    if !found_target || targets.is_empty() {
+        return Ok(());
+    }
+    candidates.retain(|(_, path)| seen_paths.insert(canonical_or_raw(path)));
     if let Some(home) = codex_home {
         for folder in ["sessions", "archived_sessions"] {
             collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
@@ -2136,7 +2128,7 @@ fn find_history_base_dependent(
         let mut visited: HashSet<uuid::Uuid> = HashSet::new();
         loop {
             if targets.contains(&current) {
-                return Ok(Some(label));
+                anyhow::bail!("forked history still references it (referenced by {label})");
             }
             if !visited.insert(current) {
                 break;
@@ -2147,7 +2139,7 @@ fn find_history_base_dependent(
             }
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
@@ -2225,6 +2217,13 @@ fn read_rollout_meta_ids(path: &Path) -> Option<(Option<uuid::Uuid>, Option<uuid
     Some((meta_id, history_base))
 }
 
+/// 为 threads 行里的每个 rollout 文件生成 `__files` 备份条目。
+///
+/// issue #162：WSL 模式下 codex 写入 `threads.rollout_path` 的是 WSL 视角路径
+/// （如 `/mnt/c/Users/.../rollout-xxx.jsonl`），Windows 侧进程按原路径读不到文件。
+/// 这里先按原路径读取，失败再尝试互转后的另一种视角（见 [`wsl_path_alternative`]）；
+/// 两种视角下文件都确实不存在时才跳过（与旧行为一致，视为文件已缺失）。
+/// 文件存在但读取失败时记入 unreadable，交由调用方拒绝静默成功。
 fn rollout_file_sources(thread_rows: Option<&Vec<Value>>) -> (Vec<BackupFileSource>, Vec<String>) {
     let mut sources = Vec::new();
     let mut unreadable = Vec::new();
@@ -2532,6 +2531,85 @@ mod history_base_delete_guard_tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn permanent_delete_keeps_parent_referenced_from_another_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let parent = "00000000-0000-4000-8000-0000000000a1";
+        let child = "00000000-0000-4000-8000-0000000000a2";
+        let parent_path = sessions.join(format!("rollout-2026-12-01T10-00-00-{parent}.jsonl"));
+        let parent_bytes = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":parent}})
+        );
+        fs::write(&parent_path, &parent_bytes).unwrap();
+        let child_path = temp
+            .path()
+            .join(format!("rollout-2026-12-01T10-05-00-{child}.jsonl"));
+        let child_bytes = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{
+                "id":child,"history_mode":"paginated",
+                "history_base":{"thread_id":parent,"end_ordinal_exclusive":1,"end_byte_offset":parent_bytes.len()}
+            }})
+        );
+        fs::write(&child_path, &child_bytes).unwrap();
+        let index_path = home.join("session_index.jsonl");
+        let index_bytes = format!("{}\n", json!({"id":parent,"thread_name":"parent"}));
+        fs::write(&index_path, &index_bytes).unwrap();
+
+        let first_path = home.join("first.sqlite");
+        let second_path = home.join("second.sqlite");
+        let first_db = create_threads_db(&first_path);
+        let second_db = create_threads_db(&second_path);
+        for db in [&first_db, &second_db] {
+            db.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                [parent, parent_path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        second_db
+            .execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                [child, child_path.to_str().unwrap()],
+            )
+            .unwrap();
+
+        let backup_dir = temp.path().join("backups");
+        let result = delete_local_from_paths(
+            [first_path, second_path],
+            BackupStore::new(&backup_dir),
+            &SessionRef::new(parent, "parent").unwrap(),
+            Some(&home),
+        );
+
+        assert_eq!(result.status, DeleteStatus::Failed, "{}", result.message);
+        assert!(
+            result
+                .message
+                .contains("forked history still references it")
+        );
+        assert!(result.message.contains(child));
+        assert!(
+            parent_path.is_file(),
+            "rejected deletion removed the source rollout"
+        );
+        assert!(result.undo_token.is_none());
+        assert!(!backup_dir.exists());
+        assert_eq!(fs::read_to_string(&parent_path).unwrap(), parent_bytes);
+        assert_eq!(fs::read_to_string(&child_path).unwrap(), child_bytes);
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), index_bytes);
+        for db in [&first_db, &second_db] {
+            assert!(
+                db.query_row("SELECT 1 FROM threads WHERE id = ?1", [parent], |_| Ok(()))
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
