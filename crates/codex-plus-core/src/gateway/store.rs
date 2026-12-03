@@ -512,6 +512,35 @@ pub struct ProviderPrice {
     pub output: f64,
 }
 
+/// 已删除供应商留下的价格存档（见 [`GatewaySettings::forgotten_prices`]）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPriceArchive {
+    /// 没单独填价的模型用的默认价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<ProviderPrice>,
+    /// 按模型的价格：键是上游模型名（不带供应商前缀）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_prices: BTreeMap<String, ProviderPrice>,
+}
+
+impl ProviderPriceArchive {
+    /// 与 [`GatewayProvider::price_for`] 同一规则：先按模型找（忽略大小写和 `[1M]` 这类窗口后缀），
+    /// 找不到用默认价。
+    pub fn price_for(&self, model: &str) -> Option<&ProviderPrice> {
+        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+        let slug = slug.trim();
+        self.model_prices
+            .iter()
+            .find(|(name, _)| {
+                let (name, _) = crate::model_suffix::parse_model_suffix(name.trim());
+                name.trim().eq_ignore_ascii_case(slug)
+            })
+            .map(|(_, price)| price)
+            .or(self.price.as_ref())
+    }
+}
+
 fn enabled_by_default() -> bool {
     true
 }
@@ -883,6 +912,10 @@ pub struct GatewaySettings {
     /// 网关的共享供应商（顺序即同一模型多家时的尝试顺序）。
     #[serde(default)]
     pub providers: Vec<GatewayProvider>,
+    /// 已删除供应商的价格存档：键是供应商 id。供应商被删（账号退出登录、直连供应商没了、
+    /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forgotten_prices: BTreeMap<String, ProviderPriceArchive>,
     /// 网关的路由组。
     #[serde(default)]
     pub groups: Vec<GatewayGroup>,
@@ -957,6 +990,7 @@ impl Default for GatewaySettings {
             restore_on_exit: false,
             restored_at_exit: false,
             providers: Vec::new(),
+            forgotten_prices: BTreeMap::new(),
             groups: Vec::new(),
             tray_panel: true,
             lightweight_on_close: false,
@@ -982,6 +1016,12 @@ impl GatewaySettings {
         self.providers
             .iter()
             .find(|provider| provider.relay.id == id)
+    }
+
+    /// 已删除供应商（[`Self::forgotten_prices`]）按原价找某个模型的价格：
+    /// 「用量」里旧记录的估算兜底。供应商还在时一律用 [`Self::provider`] 的现价。
+    pub fn forgotten_price_for(&self, id: &str, model: &str) -> Option<&ProviderPrice> {
+        self.forgotten_prices.get(id)?.price_for(model)
     }
 
     /// 按凭据引用（`<供应商 id>` 或 `<供应商 id>~<账号 id>`，见 [`RelayProfile::credential_ref`]）
