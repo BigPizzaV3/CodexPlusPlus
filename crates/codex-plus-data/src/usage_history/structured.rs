@@ -1110,6 +1110,10 @@ impl RequestEvidenceCache {
                 if !unknown_provider(&event.provider) && event.provider != saved.request.relay_id {
                     saved.rejected = true;
                     saved.identity_conflict = true;
+                    event.provider.clear();
+                    event.context_conflicts.provider = true;
+                    direct_conflicts += 1;
+                    continue;
                 }
             }
             let mut delayed_pair = None;
