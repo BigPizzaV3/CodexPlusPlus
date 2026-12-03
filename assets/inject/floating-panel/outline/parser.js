@@ -58,10 +58,15 @@
     return /^#{1,6}$/.test(value);
   }
 
+  // Short-title heuristic: only applied to pseudo headings. Semantic h1-h6 come from
+  // explicit markdown markers, so a short title like "总计" is still a real heading.
+  function outlineIsShortNoiseTitle(text) {
+    return text.length <= 4 && !/[0-9一二三四五六七八九十#：:]/.test(text) && !outlineHasChapterHeading(text);
+  }
+
   function outlineIsNoiseTitle(text) {
     if (!text || outlineIsMarkerOnlyTitle(text)) return true;
     if (text.length < MIN_OUTLINE_TITLE_LEN || text.length > MAX_OUTLINE_TITLE_LEN) return true;
-    if (text.length <= 4 && !/[0-9一二三四五六七八九十#：:]/.test(text) && !outlineHasChapterHeading(text)) return true;
     if (/^https?:\/\//i.test(text)) return true;
     if (/^[\w./~-]+\.(js|ts|json|md|py|sh|log|png|jpg)$/i.test(text)) return true;
     if (/^\$ |^>`|^```/.test(text)) return true;
@@ -184,6 +189,7 @@
     }
 
     if (outlineInTableLike(node)) return null;
+    if (outlineIsShortNoiseTitle(displayText)) return null;
     const childCount = node.children?.length || 0;
     if (childCount > 3 || node.querySelector("p,div,li,h1,h2,h3,h4,h5,h6,table,pre")) return null;
 
