@@ -3483,6 +3483,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         "same",
         "unidentified",
         "pending",
+        "pending-after-record",
         "identity-conflict",
         "inherited",
     ] {
@@ -3518,6 +3519,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             "same" => format!("{}\n\0\0\n", header(SESSION)),
             "unidentified" => "\0\0\n".into(),
             "pending" => "{".into(),
+            "pending-after-record" => format!("{}\n{{", header(OTHER)),
             "identity-conflict" => format!("{}\n{}\n\0\0\n", header(OTHER), header(SESSION)),
             "inherited" => format!(
                 "{}\n{}\n\0\0\n",
@@ -3543,7 +3545,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             assert_eq!(snapshot.events.len(), 1, "{kind}");
             assert_eq!(snapshot.events[0].delta, event.delta, "{kind}");
             assert_eq!(snapshot.events[0].id, event.id, "{kind}");
-            if kind == "complete" {
+            if matches!(kind, "complete" | "pending") {
                 assert_eq!(
                     snapshot.events[0].provider, "supplier-a",
                     "restart={restart}"
