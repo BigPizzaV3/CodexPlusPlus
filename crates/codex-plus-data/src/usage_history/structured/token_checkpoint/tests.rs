@@ -366,6 +366,7 @@ fn large_records_resume_at_their_original_positions() {
             json!({"thread_id":SESSION,"turn_id":"turn","response_id":response,
             "usage":last,"thread_token_usage":receipt_cumulative}),
         ),
+        ("ignored", json!(null)),
         (
             "event_msg",
             json!({"type":"token_count","info":{
@@ -373,10 +374,12 @@ fn large_records_resume_at_their_original_positions() {
         ),
     ];
     let encode = |padding: &str| {
+        let ignored = json!(padding);
         rows.iter()
             .enumerate()
             .map(|(ordinal, (kind, payload))| {
-                let padding = if matches!(ordinal, 1 | 3 | 4) { padding } else { "" };
+                let padding = if matches!(ordinal, 1 | 3 | 5) { padding } else { "" };
+                let payload = if *kind == "ignored" { &ignored } else { payload };
                 format!(
                     "{{\"type\":\"{kind}\",\"ordinal\":{ordinal},\"timestamp\":\"2026-01-02T12:00:0{ordinal}Z\",\"padding\":\"{padding}\",\"payload\":{payload}}}\n"
                 )
@@ -416,7 +419,7 @@ fn large_records_resume_at_their_original_positions() {
 
     let lines = encode(&"x".repeat(MAX_LINE + 256));
     let first_end = lines[..3].iter().map(String::len).sum::<usize>() as u64;
-    let receipt_end = first_end + lines[3].len() as u64;
+    let count_start = first_end + lines[3..5].iter().map(String::len).sum::<usize>() as u64;
     let text = lines.concat();
     for compressed in [false, true] {
         let path = root.join(if compressed {
@@ -434,7 +437,7 @@ fn large_records_resume_at_their_original_positions() {
         } else {
             fs::write(&path, &text).unwrap();
         }
-        for line_start in [first_end, receipt_end] {
+        for line_start in [first_end, count_start] {
             let key = line_start.to_le_bytes();
             let db = root.join(if compressed {
                 "compressed.sqlite"
@@ -449,7 +452,7 @@ fn large_records_resume_at_their_original_positions() {
             assert_eq!(state.offset, line_start + MAX_LINE as u64 + 64);
             assert!(state.oversized.is_some());
             assert_eq!(state.events.len(), 1);
-            assert_eq!(state.pending_response.is_some(), line_start == receipt_end);
+            assert_eq!(state.pending_response.is_some(), line_start == count_start);
             let revision = store::Store::open(&db)
                 .unwrap()
                 .save(&key, None, &state)
@@ -472,6 +475,7 @@ fn large_records_resume_at_their_original_positions() {
             }
             assert!(passes > 1);
             assert_eq!(state.issues, 0);
+            assert!(!state.activity_truncated);
             assert!(!state.rollout_out_of_order);
             let revision = store.save(&key, Some(revision), &state).unwrap();
             drop(store);
@@ -491,7 +495,7 @@ fn large_records_resume_at_their_original_positions() {
             expected[0].source_end = first_end;
             expected[0].rollout_position = Some((2, first_end - lines[2].len() as u64, first_end));
             expected[1].source_end = end;
-            expected[1].rollout_position = Some((4, receipt_end, end));
+            expected[1].rollout_position = Some((5, count_start, end));
             assert!(
                 events == expected,
                 "projection changed identity or counts (compressed={compressed}, cutoff={line_start})"
