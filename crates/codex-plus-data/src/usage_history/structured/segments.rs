@@ -43,21 +43,27 @@ pub(super) fn referenced_prefixes(
         return BTreeMap::new();
     }
     // thread_id 指物理 rollout ID。只使用已扫描的本机会话，不从记录中读取任何路径。
-    let mut rollouts = HashMap::new();
+    let mut rollouts: HashMap<_, Vec<_>> = HashMap::new();
     for (path, state) in files {
         if let Some(rollout) = rollout_id(path) {
-            rollouts
-                .entry(rollout)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(state));
+            rollouts.entry(rollout).or_default().push(state);
         }
     }
     fn count_before<'a>(
         mut base: &'a HistoryBase,
-        rollouts: &HashMap<uuid::Uuid, Option<&'a super::FileState>>,
+        rollouts: &HashMap<uuid::Uuid, Vec<&'a super::FileState>>,
     ) -> Option<PrefixCount> {
         loop {
-            let source = rollouts.get(&base.rollout)?.as_ref()?;
+            // 压缩归档可能停在较早位置；序号和字节都未到达引用边界的副本不能提供基线。
+            let mut copies = rollouts.get(&base.rollout)?.iter().copied().filter(|copy| {
+                !copy.rollout_extent.is_some_and(|(_, last, bytes)| {
+                    last.saturating_add(1) < base.end_ordinal && bytes < base.end_offset
+                })
+            });
+            let source = copies.next()?;
+            if copies.next().is_some() {
+                return None;
+            }
             let (start, last, parsed_offset) = source.rollout_extent?;
             if source.identity_conflict
                 || source.invalid_counts
