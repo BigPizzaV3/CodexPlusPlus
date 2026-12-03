@@ -18,14 +18,19 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
 }
 
 fn settled(home: &Path, settings: &Path, options: &Query) -> Value {
+    settled_request(home, settings, options, &json!({}))
+}
+
+fn settled_request(home: &Path, settings: &Path, options: &Query, request: &Value) -> Value {
+    let mode = request["tokenSnapshot"] == true && !options.include_activity;
     for _ in 0..1000 {
-        let response = query_with_settings(home, options, &json!({}), settings.to_owned());
+        let response = query_with_settings(home, options, request, settings.to_owned());
         if response["scan"]["processing"] == false {
             if response["complete"] == true {
                 return response;
             }
             // 采集器并发写缓存时允许本轮 partial，等待重试后的完整快照。
-            if let Some(cache) = homes().lock().unwrap().get(home) {
+            if let Some(cache) = homes().lock().unwrap().get(&(home.to_owned(), mode)) {
                 cache.lock().unwrap().refreshed = None;
             }
         }
@@ -41,7 +46,13 @@ fn disabled_query_creates_no_index_or_cache() {
     fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
     let response = query_with_settings(&home, &options, &json!({}), settings);
     assert_eq!(response["enabled"], false);
-    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(
+        !homes()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(path, _)| path == &home)
+    );
     assert!(!root.path().join("usage-history").exists());
 }
 
@@ -50,16 +61,23 @@ fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
     assert_eq!(settled(&home, &settings, &options)["complete"], true);
-    let cache = homes().lock().unwrap()[&home].clone();
+    let key = (home.clone(), false);
+    let cache = homes().lock().unwrap()[&key].clone();
     let weak = Arc::downgrade(&cache);
     cache.lock().unwrap().touched = Instant::now() - IDLE_TIMEOUT - Duration::from_secs(1);
-    assert!(evict_idle(&home, &cache));
+    assert!(evict_idle(&key, &cache));
     drop(cache);
     assert!(weak.upgrade().is_none());
     assert!(collectors().lock().unwrap().contains_key(&home));
     let _ = query_with_settings(&home, &options, &json!({}), settings);
     clear(&home);
-    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(
+        !homes()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(path, _)| path == &home)
+    );
     assert!(!collectors().lock().unwrap().contains_key(&home));
 }
 
@@ -85,7 +103,13 @@ fn enabled_recording_captures_without_a_history_query_and_stops_when_disabled() 
     let started = sync_provider_capture(&home, &settings);
     codex_plus_core::request_log::set_request_log_path_for_tests(None);
     started.unwrap();
-    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(
+        !homes()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(path, _)| path == &home)
+    );
     let storage = provider_cache::storage_dir(&home, &settings);
     let captured = |id: &str| {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -119,9 +143,10 @@ fn enabled_recording_captures_without_a_history_query_and_stops_when_disabled() 
     sync_provider_capture(&home, &settings).unwrap();
     assert!(lock.try_lock_exclusive().is_err());
     assert_eq!(settled(&home, &settings, &options)["complete"], true);
-    let cache = homes().lock().unwrap()[&home].clone();
+    let key = (home.clone(), false);
+    let cache = homes().lock().unwrap()[&key].clone();
     cache.lock().unwrap().touched = Instant::now() - IDLE_TIMEOUT - Duration::from_secs(1);
-    assert!(evict_idle(&home, &cache));
+    assert!(evict_idle(&key, &cache));
     let mut log = fs::OpenOptions::new()
         .append(true)
         .open(&request_log)
@@ -165,7 +190,65 @@ fn invalid_scope_and_half_open_time_bounds_are_rejected() {
             "unavailable"
         );
     }
-    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(
+        !homes()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(path, _)| path == &home)
+    );
+}
+
+#[test]
+fn token_snapshot_is_opt_in_and_activity_and_rollback_keep_the_legacy_reader() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    let storage = provider_cache::storage_dir(&home, &settings);
+    let database = storage.join(super::super::TOKEN_SNAPSHOT_DB);
+    let legacy = settled(&home, &settings, &options);
+    assert_eq!(legacy["tokenReader"], "legacy");
+    assert!(!database.exists());
+
+    let request = json!({"tokenSnapshot":true});
+    let persistent = settled_request(&home, &settings, &options, &request);
+    assert_eq!(persistent["tokenReader"], "sqlite");
+    assert_eq!(persistent["days"], legacy["days"]);
+    assert!(database.is_file());
+    let cache = homes().lock().unwrap()[&(home.clone(), true)].clone();
+    let activity = json!({"tokenSnapshot":true,"includeActivity":true});
+    let activity_options = Query::parse(&activity, Local::now().date_naive()).unwrap();
+    let response = settled_request(&home, &settings, &activity_options, &activity);
+    assert_eq!(response["tokenReader"], "legacy");
+    assert!(response["activityRecords"].is_array());
+    assert_eq!(settled(&home, &settings, &options)["tokenReader"], "legacy");
+    assert!(Arc::ptr_eq(
+        &cache,
+        &homes().lock().unwrap()[&(home.clone(), true)]
+    ));
+    clear(&home);
+    assert!(
+        !homes()
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(path, _)| path == &home)
+    );
+    assert!(database.is_file());
+    drop(cache);
+
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.pragma_update(None, "user_version", 99).unwrap();
+    drop(db);
+    let before = fs::read(&database).unwrap();
+    let fallback = settled_request(&home, &settings, &options, &request);
+    assert_eq!(fallback["tokenReader"], "legacy");
+    assert_eq!(
+        fallback["tokenSnapshotError"],
+        "unsupported Token snapshot version 99"
+    );
+    assert_eq!(fallback["days"], legacy["days"]);
+    clear(&home);
+    assert_eq!(fs::read(&database).unwrap(), before);
 }
 
 #[test]

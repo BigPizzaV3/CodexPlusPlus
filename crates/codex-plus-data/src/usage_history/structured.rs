@@ -19,7 +19,6 @@ mod provider_cache;
 mod provider_capture;
 mod segments;
 mod supplier_evidence;
-#[cfg(test)]
 mod token_checkpoint;
 mod tool_receipts;
 
@@ -1692,7 +1691,6 @@ struct NativeResponseIdentity {
 
 #[derive(Clone, PartialEq, Eq)]
 struct UsageEvent {
-    #[cfg(test)]
     source_end: u64,
     native_response_id: Option<NativeResponseIdentity>,
     id: [u8; 32],
@@ -2017,7 +2015,6 @@ enum PendingUsageReceipt {
 
 #[derive(Default)]
 struct FileState {
-    #[cfg(test)]
     source_generation: u64,
     pending_response: Option<PendingUsageReceipt>,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
@@ -2062,6 +2059,8 @@ struct FileState {
 
 #[derive(Default)]
 struct Index {
+    use_token_snapshot: bool,
+    token_runtime: Option<token_checkpoint::Runtime>,
     supplier_evidence: supplier_evidence::Cache,
     collision_families: HashSet<[u8; 32]>,
     settings_path: Option<PathBuf>,
@@ -2081,6 +2080,8 @@ struct Index {
 
 #[derive(Default)]
 struct Snapshot {
+    token_reader: bool,
+    token_snapshot_error: Option<String>,
     supplier_evidence: Value,
     live_requests: Vec<RequestEvidence>,
     events: Vec<UsageEvent>,
@@ -2118,7 +2119,8 @@ struct Cache {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-type HistoryCaches = Mutex<HashMap<PathBuf, Arc<Mutex<Cache>>>>;
+type CacheKey = (PathBuf, bool);
+type HistoryCaches = Mutex<HashMap<CacheKey, Arc<Mutex<Cache>>>>;
 
 fn homes() -> &'static HistoryCaches {
     static HOMES: OnceLock<HistoryCaches> = OnceLock::new();
@@ -2185,8 +2187,10 @@ pub(super) fn clear(home: &Path) {
     let Ok(mut homes) = homes().lock() else {
         return;
     };
-    if let Some(cache) = homes.remove(home) {
-        stop_cache(cache);
+    for mode in [false, true] {
+        if let Some(cache) = homes.remove(&(home.to_owned(), mode)) {
+            stop_cache(cache);
+        }
     }
     collectors()
         .lock()
@@ -2224,12 +2228,12 @@ fn require_history_enabled(settings: &Path) -> Result<(), Value> {
     }
 }
 
-fn evict_idle(home: &Path, cache: &Arc<Mutex<Cache>>) -> bool {
+fn evict_idle(key: &CacheKey, cache: &Arc<Mutex<Cache>>) -> bool {
     let Ok(mut homes) = homes().lock() else {
         return true;
     };
     if !homes
-        .get(home)
+        .get(key)
         .is_some_and(|current| Arc::ptr_eq(current, cache))
     {
         return true;
@@ -2240,19 +2244,19 @@ fn evict_idle(home: &Path, cache: &Arc<Mutex<Cache>>) -> bool {
     {
         return false;
     }
-    if let Some(removed) = homes.remove(home) {
+    if let Some(removed) = homes.remove(key) {
         // 注册表锁覆盖退出过程，并发 clear 不能漏等已移除的任务。
         stop_cache(removed);
     }
     true
 }
 
-fn expire_idle(home: PathBuf, cache: std::sync::Weak<Mutex<Cache>>) {
+fn expire_idle(key: CacheKey, cache: std::sync::Weak<Mutex<Cache>>) {
     loop {
         let Some(shared) = cache.upgrade() else {
             return;
         };
-        if evict_idle(&home, &shared) {
+        if evict_idle(&key, &shared) {
             return;
         }
         let delay = shared
@@ -2304,7 +2308,11 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
     if let Err(error) = require_history_enabled(&settings) {
         return error;
     }
-    if !homes.contains_key(home) && homes.len() >= 2 {
+    // 第一阶段只切换 Token 读取；活动请求仍使用原读取器。
+    let use_token_snapshot = request["tokenSnapshot"] == true && !options.include_activity;
+    // 对账及工具活动查询不能反复销毁另一读取器的工作状态。
+    let key = (home.to_owned(), use_token_snapshot);
+    if !homes.contains_key(&key) && homes.len() >= 2 {
         // 只回收空闲索引；运行中的扫描不能因另一个 home 查询而被反复创建。
         let idle = homes
             .iter()
@@ -2318,13 +2326,14 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             return json!({"status":"unavailable","complete":false});
         }
     }
-    let cache = if let Some(cache) = homes.get(home) {
+    let cache = if let Some(cache) = homes.get(&key) {
         cache.clone()
     } else {
         let storage_dir = provider_cache::storage_dir(home, &settings);
         let cache = Arc::new(Mutex::new(Cache {
             settings_path: settings.clone(),
             index: Some(Index {
+                use_token_snapshot,
                 settings_path: Some(settings.clone()),
                 storage_dir: Some(storage_dir),
                 ..Index::default()
@@ -2336,7 +2345,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             worker: None,
         }));
         let weak = Arc::downgrade(&cache);
-        let identity = home.to_owned();
+        let identity = key.clone();
         if std::thread::Builder::new()
             .name("usage-history-expiry".into())
             .spawn(move || expire_idle(identity, weak))
@@ -2344,7 +2353,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         {
             return json!({"status":"unavailable","complete":false});
         }
-        homes.insert(home.to_owned(), cache.clone());
+        homes.insert(key, cache.clone());
         cache
     };
     let Ok(mut state) = cache.lock() else {
@@ -2366,6 +2375,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
     {
         let mut index = state.index.take().unwrap_or_else(|| Index {
+            use_token_snapshot,
             settings_path: Some(state.settings_path.clone()),
             storage_dir: Some(provider_cache::storage_dir(home, &state.settings_path)),
             ..Index::default()
@@ -2416,6 +2426,14 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         request["startAt"].as_i64().zip(request["endAt"].as_i64()),
     );
     super::legacy_summary::attach(&mut response, &storage, options, request);
+    response["tokenReader"] = json!(if snapshot.token_reader {
+        "sqlite"
+    } else {
+        "legacy"
+    });
+    if let Some(error) = &snapshot.token_snapshot_error {
+        response["tokenSnapshotError"] = json!(error);
+    }
     if let Some(session) = scope_session {
         response["scopedUsage"] = snapshot.scoped_usage(
             &session,
@@ -2805,39 +2823,73 @@ impl Index {
             }
         }
         snapshot.provider_names = self.provider_names.clone();
-        let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
-        let existing: HashSet<_> = paths.iter().cloned().collect();
-        self.files.retain(|path, _| existing.contains(path));
-        let mut budget = index_budget::Budget::new(self.files.values());
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
         let mut pending_first_lines = 0;
-        for path in paths {
-            snapshot.files += 1;
-            snapshot.compressed += usize::from(path.extension().is_some_and(|ext| ext == "zst"));
-            let state = self.files.entry(path.clone()).or_default();
-            state.bytes_read = 0;
-            let previous_usage = index_budget::Usage::of(state);
-            budget.replace(previous_usage, index_budget::Usage::default());
-            match state.read_with_budget(&path, cutoff, &mut budget) {
-                Err(_) => {
-                    snapshot.errors += 1;
-                    // 下次从有效文件头重试，不能让失败的解压流留下错误累计基线。
-                    *state = FileState::default();
+        if self.use_token_snapshot && self.token_runtime.is_none() {
+            match token_checkpoint::Runtime::open(self.storage_dir.as_deref().unwrap_or(home)) {
+                Ok(runtime) => {
+                    self.files.clear();
+                    self.token_runtime = Some(runtime);
                 }
-                Ok(true) => snapshot.indexed += 1,
-                Ok(false) => {
-                    snapshot.errors += 1;
-                    pending_first_lines += usize::from(state.waiting_for_first_line);
+                Err(error) => snapshot.token_snapshot_error = Some(error.to_string()),
+            }
+        }
+        if let Some(runtime) = &mut self.token_runtime {
+            let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
+            match runtime.refresh(paths, cutoff, &mut self.files, &mut snapshot) {
+                Ok(pending) => {
+                    snapshot.token_reader = true;
+                    pending_first_lines = pending;
+                }
+                Err(error) => {
+                    // SQLite 失败时明确回到原始文件，不混合两种来源的半成品。
+                    self.token_runtime = None;
+                    self.files.clear();
+                    snapshot.token_snapshot_error = Some(error.to_string());
+                    snapshot.files = 0;
+                    snapshot.compressed = 0;
+                    snapshot.indexed = 0;
+                    snapshot.errors = 0;
+                    snapshot.issues = 0;
+                    snapshot.bytes_read = 0;
+                    snapshot.activity_truncated = false;
                 }
             }
-            budget.replace(
-                index_budget::Usage::default(),
-                index_budget::Usage::of(state),
-            );
-            snapshot.issues += state.issues;
-            snapshot.activity_truncated |= state.activity_truncated;
-            snapshot.bytes_read += state.bytes_read;
+        }
+        if !snapshot.token_reader {
+            let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
+            let existing: HashSet<_> = paths.iter().cloned().collect();
+            self.files.retain(|path, _| existing.contains(path));
+            let mut budget = index_budget::Budget::new(self.files.values());
+            for path in paths {
+                snapshot.files += 1;
+                snapshot.compressed +=
+                    usize::from(path.extension().is_some_and(|ext| ext == "zst"));
+                let state = self.files.entry(path.clone()).or_default();
+                state.bytes_read = 0;
+                let previous_usage = index_budget::Usage::of(state);
+                budget.replace(previous_usage, index_budget::Usage::default());
+                match state.read_with_budget(&path, cutoff, &mut budget) {
+                    Err(_) => {
+                        snapshot.errors += 1;
+                        // 下次从有效文件头重试，不能让失败的解压流留下错误累计基线。
+                        *state = FileState::default();
+                    }
+                    Ok(true) => snapshot.indexed += 1,
+                    Ok(false) => {
+                        snapshot.errors += 1;
+                        pending_first_lines += usize::from(state.waiting_for_first_line);
+                    }
+                }
+                budget.replace(
+                    index_budget::Usage::default(),
+                    index_budget::Usage::of(state),
+                );
+                snapshot.issues += state.issues;
+                snapshot.activity_truncated |= state.activity_truncated;
+                snapshot.bytes_read += state.bytes_read;
+            }
         }
         // 原有事件 ID 保持不变；仅给有明确不同轮次的碰撞分配独立身份。
         let mut turns = HashMap::<[u8; 32], (bool, HashSet<String>, i64)>::new();
@@ -3673,7 +3725,6 @@ impl FileState {
                     || old.0 == stamp.0 && old.1 != stamp.1)
         }) {
             *self = Self {
-                #[cfg(test)]
                 source_generation: self.source_generation + 1,
                 ..Self::default()
             };
@@ -4312,7 +4363,6 @@ impl FileState {
                     })
                 });
         self.events.push(UsageEvent {
-            #[cfg(test)]
             source_end: self.offset,
             native_response_id: receipt.and_then(|receipt| {
                 let PendingUsageReceipt::One {
