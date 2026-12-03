@@ -231,6 +231,8 @@ impl Budget {
             + state.exec_skills.capacity()
                 * (std::mem::size_of::<(String, super::ExecSkill)>() + 32)
             + state.exec_polls.capacity() * (std::mem::size_of::<(String, String)>() + 32)
+            + state.execution_polls.capacity()
+                * (std::mem::size_of::<(String, (String, i64, u64))>() + 32)
             + state.model_observations.capacity()
                 * (std::mem::size_of::<(String, super::SessionModelObservation)>() + 32)
             + [
@@ -307,13 +309,8 @@ fn skips_tool_before_parsing(line: &[u8]) -> bool {
     if envelope.kind != "response_item" {
         return false;
     }
-    serde_json::from_str::<super::executions::Item<'_>>(envelope.payload.get()).is_ok_and(|item| {
-        item.is_call()
-            || matches!(
-                item.kind,
-                "function_call_output" | "custom_tool_call_output"
-            )
-    })
+    serde_json::from_str::<super::executions::Item<'_>>(envelope.payload.get())
+        .is_ok_and(|item| item.is_call() || item.is_output())
 }
 
 // 不复制 token 字段的解析规则；有歧义时保守等待事件配额。
@@ -399,6 +396,7 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
                         | "local_shell_call"
                         | "function_call_output"
                         | "custom_tool_call_output"
+                        | "local_shell_call_output"
                 ) {
                     return LINE_OVERHEAD;
                 }
@@ -564,6 +562,13 @@ impl Meter {
             + state.execution_calls.capacity()
                 * std::mem::size_of::<super::executions::Observation>()
             + self.execution_heap
+            + state.execution_polls.capacity()
+                * (std::mem::size_of::<(String, (String, i64, u64))>() + 32)
+            + state
+                .execution_polls
+                .iter()
+                .map(|(poll, (call, _, _))| poll.capacity() + call.capacity())
+                .sum::<usize>()
             + state.calls.capacity() * (std::mem::size_of::<(String, super::Call)>() + 32)
             + state
                 .calls

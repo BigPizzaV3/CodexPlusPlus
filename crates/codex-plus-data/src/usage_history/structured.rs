@@ -2131,6 +2131,7 @@ struct FileState {
     exec_polls: HashMap<String, String>,
     tools: Vec<ToolRecord>,
     execution_calls: Vec<executions::Observation>,
+    execution_polls: HashMap<String, (String, i64, u64)>,
     execution_truncated: bool,
     issues: usize,
     bytes_read: u64,
@@ -3854,6 +3855,7 @@ impl FileState {
         if self.execution_calls.len() < executions_before {
             self.execution_calls.shrink_to_fit();
         }
+        executions::compact_polls(self);
         self.calls.retain(|_, call| {
             DateTime::parse_from_rfc3339(&call.timestamp)
                 .is_ok_and(|time| time.with_timezone(&Local).date_naive() >= cutoff)
@@ -4024,6 +4026,7 @@ impl FileState {
                     self.events.shrink_to_fit();
                     self.tools.shrink_to_fit();
                     self.execution_calls.shrink_to_fit();
+                    self.execution_polls.shrink_to_fit();
                     self.calls.shrink_to_fit();
                     self.exec_skills.shrink_to_fit();
                     self.exec_polls.shrink_to_fit();
@@ -4162,13 +4165,7 @@ impl FileState {
                     .is_ok_and(|item| executions::Item::is_call_kind(item.kind));
                 return;
             };
-            if inherited
-                || !item.is_call()
-                    && !matches!(
-                        item.kind,
-                        "function_call_output" | "custom_tool_call_output"
-                    )
-            {
+            if inherited || !item.is_call() && !item.is_output() {
                 return;
             }
             // 活动配额用尽只截断工具记录，仍读取后续 token 和累计水位。
@@ -4176,28 +4173,28 @@ impl FileState {
                 self.activity_truncated = true;
                 return;
             }
-            if item.is_call() && !item.is_poll() {
-                let now = Local::now().timestamp_millis();
-                let cutoff = executions::retention_start(now);
-                if let Some(time) = envelope
-                    .timestamp
-                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+            let now = Local::now().timestamp_millis();
+            if let Some(at) = envelope
+                .timestamp
+                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+            {
+                if item.is_output() || item.is_poll() {
+                    executions::accept_receipt(self, &item, at.timestamp_millis(), now);
+                } else if at.with_timezone(&Local).date_naive() >= executions::retention_start(now)
                 {
-                    if time.with_timezone(&Local).date_naive() >= cutoff {
-                        if let Some(call) = executions::Observation::capture(
-                            &item,
-                            &self.session,
-                            time.timestamp_millis(),
-                            now,
-                        ) {
-                            self.execution_calls.push(call);
-                        } else {
-                            self.execution_truncated = true;
-                        }
+                    if let Some(call) = executions::Observation::capture(
+                        &item,
+                        &self.session,
+                        at.timestamp_millis(),
+                        now,
+                    ) {
+                        self.execution_calls.push(call);
+                    } else {
+                        self.execution_truncated = true;
                     }
-                } else {
-                    self.execution_truncated = true;
                 }
+            } else if item.is_call() && !item.is_poll() {
+                self.execution_truncated = true;
             }
             // 普通工具的索引只需借用式调用元数据，避免为完整参数分配 Value。
             if item.kind == "local_shell_call"
@@ -4209,7 +4206,7 @@ impl FileState {
             {
                 return;
             }
-            if item.kind.ends_with("_output")
+            if item.is_output()
                 && item.call_id().is_none_or(|id| {
                     !self.calls.contains_key(id) && !self.exec_polls.contains_key(id)
                 })
