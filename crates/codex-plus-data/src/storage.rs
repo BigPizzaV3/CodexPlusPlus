@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+mod fork_history;
 mod session_paging;
 pub use session_paging::{
     LocalSessionFilter, LocalSessionPage, LocalSessionPager, normalized_project_path,
@@ -76,9 +77,10 @@ pub fn delete_local_from_paths(
 ) -> DeleteResult {
     let db_paths: Vec<_> = db_paths.into_iter().collect();
     let thread_id = normalize_codex_thread_id(&session.session_id);
-    if let Err(error) = check_history_base_before_delete(&db_paths, codex_home, &thread_id) {
-        return failed(&thread_id, error.to_string());
-    }
+    let history = match fork_history::Deletion::plan(&db_paths, codex_home, &thread_id) {
+        Ok(plan) => plan,
+        Err(error) => return failed(&thread_id, format!("{error:#}")),
+    };
     let mut result = failed(
         &session.session_id,
         "Thread not found in local storage".to_string(),
@@ -95,7 +97,7 @@ pub fn delete_local_from_paths(
             }
             None => SQLiteStorageAdapter::new(db_path, backup_store.clone()),
         };
-        let (candidate_result, disposition) = adapter.delete_local_classified(session);
+        let (candidate_result, disposition) = adapter.delete_local_classified(session, &history);
         only_not_found &= disposition == DeleteDisposition::NotFound;
         if let Some(token) = candidate_result.undo_token.as_ref() {
             let tokens =
@@ -204,13 +206,21 @@ enum DeleteDisposition {
 
 fn codex_thread_filter(db: &Connection) -> anyhow::Result<String> {
     let mut subagent_filters = Vec::new();
+    if has_columns(db, "threads", &["source"])? {
+        // 原生重建 SQLite 时也会扫描保留段，按段专用来源排除这些记录。
+        subagent_filters.push(format!(
+            "COALESCE(threads.source, '') <> '{}'",
+            fork_history::SOURCE
+        ));
+    }
     if has_table(db, "thread_spawn_edges")?
         && table_columns(db, "thread_spawn_edges")?
             .iter()
             .any(|column| column == "child_thread_id")
     {
         subagent_filters.push(
-            "NOT EXISTS (SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = threads.id)",
+            "NOT EXISTS (SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id = threads.id)"
+                .to_string(),
         );
     }
     if has_table(db, "agent_job_items")?
@@ -219,7 +229,8 @@ fn codex_thread_filter(db: &Connection) -> anyhow::Result<String> {
             .any(|column| column == "assigned_thread_id")
     {
         subagent_filters.push(
-            "NOT EXISTS (SELECT 1 FROM agent_job_items j WHERE j.assigned_thread_id = threads.id)",
+            "NOT EXISTS (SELECT 1 FROM agent_job_items j WHERE j.assigned_thread_id = threads.id)"
+                .to_string(),
         );
     }
     Ok(if subagent_filters.is_empty() {
@@ -313,17 +324,22 @@ impl SQLiteStorageAdapter {
 
     pub fn delete_local(&self, session: &SessionRef) -> DeleteResult {
         let thread_id = normalize_codex_thread_id(&session.session_id);
-        if let Err(error) = check_history_base_before_delete(
+        let history = match fork_history::Deletion::plan(
             &self.allowed_db_paths,
             self.codex_home.as_deref(),
             &thread_id,
         ) {
-            return failed(&thread_id, error.to_string());
-        }
-        self.delete_local_classified(session).0
+            Ok(plan) => plan,
+            Err(error) => return failed(&thread_id, format!("{error:#}")),
+        };
+        self.delete_local_classified(session, &history).0
     }
 
-    fn delete_local_classified(&self, session: &SessionRef) -> (DeleteResult, DeleteDisposition) {
+    fn delete_local_classified(
+        &self,
+        session: &SessionRef,
+        history: &fork_history::Deletion,
+    ) -> (DeleteResult, DeleteDisposition) {
         match fs::metadata(&self.db_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return (
@@ -380,7 +396,7 @@ impl SQLiteStorageAdapter {
             }
             match kind {
                 SchemaKind::GenericSessions => self.delete_generic_session(&mut db, session),
-                SchemaKind::CodexThreads => self.delete_codex_thread(&mut db, session),
+                SchemaKind::CodexThreads => self.delete_codex_thread(&mut db, session, history),
                 SchemaKind::CodexAutomationRuns => {
                     self.delete_codex_automation_run(&mut db, session)
                 }
@@ -785,6 +801,7 @@ impl SQLiteStorageAdapter {
         &self,
         db: &mut Connection,
         session: &SessionRef,
+        history: &fork_history::Deletion,
     ) -> anyhow::Result<DeleteResult> {
         let thread_id = normalize_codex_thread_id(&session.session_id);
         let thread_rows = select_dicts(db, "SELECT * FROM threads WHERE id = ?1", &[&thread_id])?;
@@ -831,7 +848,7 @@ impl SQLiteStorageAdapter {
             "assigned_thread_id = ?1",
             &[&thread_id],
         )?;
-        let (file_sources, unreadable_rollouts) =
+        let (mut file_sources, unreadable_rollouts) =
             rollout_file_sources(tables.get("threads").and_then(Value::as_array));
         if !unreadable_rollouts.is_empty() {
             anyhow::bail!(
@@ -839,6 +856,7 @@ impl SQLiteStorageAdapter {
                 unreadable_rollouts.join("; ")
             );
         }
+        history.add_rollouts(&mut file_sources)?;
         self.add_thread_sidebar_backups(&mut tables, &thread_id)?;
         let (token, file_backups) = self.backup_store.write_backup_with_files(
             &thread_id,
@@ -870,6 +888,9 @@ impl SQLiteStorageAdapter {
                 )?;
             }
             tx.execute("DELETE FROM threads WHERE id = ?1", [&thread_id])?;
+            for file in &file_backups {
+                history.preserve(self.codex_home.as_deref(), file)?;
+            }
             tx.commit()?;
             Ok(())
         })();
@@ -1459,6 +1480,8 @@ fn restore_backups(
             tables,
             backup_store,
             backup["token"].as_str().unwrap_or(""),
+            codex_home,
+            backup["session_id"].as_str().unwrap(),
         )?;
         preflight_restore_rows(&db, tables)?;
         if let Some(sidebar) = tables.get("__sidebar") {
@@ -1489,6 +1512,9 @@ fn restore_backups(
         if let Some(files) = tables.get("__files").and_then(Value::as_array) {
             for file in files {
                 backup_store.restore_file(backup["token"].as_str().unwrap_or(""), file)?;
+                if let Some(home) = codex_home {
+                    fork_history::remove_retained(home, Path::new(file["path"].as_str().unwrap()))?;
+                }
             }
         }
         if let Some(entries) = tables.get("__session_index").and_then(Value::as_array) {
@@ -1899,6 +1925,8 @@ fn detect_file_restore_conflicts(
     tables: &Map<String, Value>,
     backup_store: &BackupStore,
     token: &str,
+    codex_home: Option<&Path>,
+    thread_id: &str,
 ) -> anyhow::Result<()> {
     let Some(files) = tables.get("__files").and_then(Value::as_array) else {
         return Ok(());
@@ -1906,7 +1934,11 @@ fn detect_file_restore_conflicts(
     let allowed_paths = allowed_backup_file_paths(tables);
     for file in files {
         if let Some(path) = file.get("path").and_then(Value::as_str) {
-            if !allowed_paths.contains(path) {
+            if !allowed_paths.contains(path)
+                && !codex_home.is_some_and(|home| {
+                    fork_history::is_owned_rollout(home, Path::new(path), thread_id)
+                })
+            {
                 anyhow::bail!("unexpected backup file path: {path}");
             }
             if Path::new(path).exists() {
@@ -2030,191 +2062,6 @@ fn delete_related_rows(
         )?;
     }
     Ok(())
-}
-
-/// 在修改任何候选库前检查 `history_base`。不同库的线程记录可能指向同一个 rollout。
-fn check_history_base_before_delete(
-    db_paths: &[PathBuf],
-    codex_home: Option<&Path>,
-    thread_id: &str,
-) -> anyhow::Result<()> {
-    use std::collections::HashMap;
-
-    let mut targets: HashSet<_> = uuid::Uuid::parse_str(thread_id.trim())
-        .into_iter()
-        .collect();
-    let mut seen_paths = HashSet::new();
-    let mut candidates = Vec::new();
-    let mut found_target = false;
-    for db_path in db_paths {
-        if !db_path.try_exists()? {
-            continue;
-        }
-        let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        if !has_columns(&db, "threads", &["id", "rollout_path"])? {
-            continue;
-        }
-        let mut stmt = db.prepare(
-            "SELECT id, rollout_path FROM threads
-             WHERE id IS NOT NULL AND (id = ?1 OR rollout_path IS NOT NULL)",
-        )?;
-        let rows = stmt.query_map([thread_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (id, raw_path) = row?;
-            let is_target = id == thread_id;
-            found_target |= is_target;
-            let Some(raw_path) = raw_path.as_deref().filter(|path| !path.trim().is_empty()) else {
-                continue;
-            };
-            let Some(path) = std::iter::once(raw_path.to_string())
-                .chain(wsl_path_alternative(raw_path))
-                .map(PathBuf::from)
-                .find(|path| path.is_file())
-            else {
-                continue;
-            };
-            if is_target {
-                targets.extend(rollout_uuid_from_path(&path));
-                if seen_paths.insert(canonical_or_raw(&path)) {
-                    targets.extend(read_rollout_meta_ids(&path).and_then(|(id, _)| id));
-                }
-            } else {
-                candidates.push((Some(id), path));
-            }
-        }
-    }
-    if !found_target || targets.is_empty() {
-        return Ok(());
-    }
-    candidates.retain(|(_, path)| seen_paths.insert(canonical_or_raw(path)));
-    if let Some(home) = codex_home {
-        for folder in ["sessions", "archived_sessions"] {
-            collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
-        }
-    }
-
-    // 解析每个非目标 rollout 首行 session_meta，构建 child_uuid -> parent_uuid 依赖链。
-    let mut parent_of: HashMap<uuid::Uuid, uuid::Uuid> = HashMap::new();
-    let mut direct_edges: Vec<(String, uuid::Uuid)> = Vec::new();
-    for (db_id, path) in &candidates {
-        let Some((meta_id, history_base)) = read_rollout_meta_ids(path) else {
-            continue;
-        };
-        let Some(base_uuid) = history_base else {
-            continue;
-        };
-        let self_uuid = rollout_uuid_from_path(path).or(meta_id);
-        let label = db_id
-            .clone()
-            .or_else(|| self_uuid.map(|id| id.to_string()))
-            .unwrap_or_else(|| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("unknown")
-                    .to_string()
-            });
-        if let Some(self_uuid) = self_uuid {
-            if !targets.contains(&self_uuid) {
-                parent_of.insert(self_uuid, base_uuid);
-            }
-        }
-        direct_edges.push((label, base_uuid));
-    }
-
-    for (label, first_parent) in direct_edges {
-        let mut current = first_parent;
-        let mut visited: HashSet<uuid::Uuid> = HashSet::new();
-        loop {
-            if targets.contains(&current) {
-                anyhow::bail!("forked history still references it (referenced by {label})");
-            }
-            if !visited.insert(current) {
-                break;
-            }
-            match parent_of.get(&current) {
-                Some(&next) => current = next,
-                None => break,
-            }
-        }
-    }
-    Ok(())
-}
-
-fn canonical_or_raw(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn rollout_uuid_from_path(path: &Path) -> Option<uuid::Uuid> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name
-        .strip_suffix(".zst")
-        .unwrap_or(name)
-        .strip_suffix(".jsonl")?;
-    uuid::Uuid::parse_str(stem.get(stem.len().saturating_sub(36)..)?).ok()
-}
-
-fn collect_rollout_files(
-    dir: &Path,
-    seen: &mut HashSet<PathBuf>,
-    out: &mut Vec<(Option<String>, PathBuf)>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            collect_rollout_files(&path, seen, out);
-        } else if file_type.is_file() && rollout_uuid_from_path(&path).is_some() {
-            let key = canonical_or_raw(&path);
-            if seen.insert(key) {
-                out.push((None, path));
-            }
-        }
-    }
-}
-
-/// 只读 rollout（`.jsonl` 或 `.jsonl.zst`）首行 `session_meta`，提取 `(payload.id, payload.history_base.thread_id)`。
-fn read_rollout_meta_ids(path: &Path) -> Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)> {
-    const MAX_META_LINE_BYTES: u64 = 1024 * 1024;
-    let file = File::open(path).ok()?;
-    let is_zst = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".zst"));
-    let mut line = String::new();
-    if is_zst {
-        let decoder = zstd::stream::read::Decoder::new(file).ok()?;
-        let mut reader = BufReader::new(decoder.take(MAX_META_LINE_BYTES));
-        reader.read_line(&mut line).ok()?;
-    } else {
-        let mut reader = BufReader::new(file.take(MAX_META_LINE_BYTES));
-        reader.read_line(&mut line).ok()?;
-    }
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(trimmed).ok()?;
-    if parsed.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return None;
-    }
-    let payload = parsed.get("payload")?;
-    let meta_id = payload
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| uuid::Uuid::parse_str(id.trim()).ok());
-    let history_base = payload
-        .get("history_base")
-        .and_then(|base| base.get("thread_id"))
-        .and_then(Value::as_str)
-        .and_then(|id| uuid::Uuid::parse_str(id.trim()).ok());
-    Some((meta_id, history_base))
 }
 
 /// 为 threads 行里的每个 rollout 文件生成 `__files` 备份条目。
@@ -2516,7 +2363,7 @@ mod wsl_path_tests {
 }
 
 #[cfg(test)]
-mod history_base_delete_guard_tests {
+mod fork_history_delete_tests {
     use super::*;
     use codex_plus_core::models::DeleteStatus;
 
@@ -2526,40 +2373,73 @@ mod history_base_delete_guard_tests {
             "CREATE TABLE threads (
                 id TEXT PRIMARY KEY,
                 rollout_path TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT ''
+                title TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'vscode',
+                archived INTEGER NOT NULL DEFAULT 0
             );",
         )
         .unwrap();
         db
     }
 
+    fn rollout(id: &str, ordinal: u64, base: Option<(&str, usize)>) -> String {
+        let timestamp = "2026-12-03T00:00:00.000Z";
+        let mut meta = json!({"timestamp":timestamp,"ordinal":ordinal,"type":"session_meta","payload":{
+            "id":id,"session_id":id,"timestamp":timestamp,"cwd":"C:/probe/project",
+            "originator":"codex-probe","cli_version":"0.167.0-alpha.3.2","source":"vscode",
+            "history_mode":"paginated","base_instructions":{"text":"test system instructions"}
+        }});
+        if let Some((parent, end)) = base {
+            meta["payload"]["history_base"] = json!({
+                "thread_id":parent,"end_ordinal_exclusive":ordinal,"end_byte_offset":end
+            });
+        }
+        format!("{meta}\n")
+    }
+
+    fn retained_history(home: &Path, id: &str) -> (PathBuf, String) {
+        let folder = home.join("archived_sessions/.codex-plus-fork-history");
+        let id = uuid::Uuid::parse_str(id).unwrap().simple().to_string();
+        let path = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(&format!("_{id}.jsonl.zst"))
+            })
+            .expect("missing history prefix");
+        let decoded = zstd::stream::decode_all(File::open(&path).unwrap()).unwrap();
+        (path, String::from_utf8(decoded).unwrap())
+    }
+
     #[test]
-    fn permanent_delete_keeps_parent_referenced_from_another_database() {
+    fn deletes_across_databases_preserving_only_the_inherited_prefix_and_undoes() {
         let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("codex-home");
+        // 多开实例位于管理器状态目录内，保留段的完整路径在 Windows 上可超过 MAX_PATH。
+        let home = temp.path().join("i".repeat(128)).join("codex-home");
         let sessions = home.join("sessions");
         fs::create_dir_all(&sessions).unwrap();
         let parent = "00000000-0000-4000-8000-0000000000a1";
         let child = "00000000-0000-4000-8000-0000000000a2";
         let parent_path = sessions.join(format!("rollout-2026-12-01T10-00-00-{parent}.jsonl"));
-        let parent_bytes = format!(
-            "{}\n",
-            json!({"type":"session_meta","payload":{"id":parent}})
-        );
+        let parent_header = rollout(parent, 0, None);
+        let inherited = "{\"ordinal\":1,\"type\":\"response_item\",\"payload\":\"inherited\"}\n";
+        let tail = "{\"ordinal\":2,\"type\":\"response_item\",\"payload\":\"parent-only\"}\n";
+        let parent_bytes = format!("{parent_header}{inherited}{tail}");
         fs::write(&parent_path, &parent_bytes).unwrap();
         let child_path = temp
             .path()
             .join(format!("rollout-2026-12-01T10-05-00-{child}.jsonl"));
-        let child_bytes = format!(
-            "{}\n",
-            json!({"type":"session_meta","payload":{
-                "id":child,"history_mode":"paginated",
-                "history_base":{"thread_id":parent,"end_ordinal_exclusive":1,"end_byte_offset":parent_bytes.len()}
-            }})
-        );
+        let cutoff = parent_header.len() + inherited.len();
+        let child_bytes = rollout(child, 2, Some((parent, cutoff)));
         fs::write(&child_path, &child_bytes).unwrap();
         let index_path = home.join("session_index.jsonl");
-        let index_bytes = format!("{}\n", json!({"id":parent,"thread_name":"parent"}));
+        let index_bytes = format!(
+            "{}\n",
+            json!({"id":parent,"thread_name":"parent","updated_at":"2026-12-03T00:00:00Z"})
+        );
         fs::write(&index_path, &index_bytes).unwrap();
 
         let first_path = home.join("first.sqlite");
@@ -2580,40 +2460,77 @@ mod history_base_delete_guard_tests {
             )
             .unwrap();
 
-        let backup_dir = temp.path().join("backups");
+        let backups = BackupStore::new(temp.path().join("backups"));
         let result = delete_local_from_paths(
-            [first_path, second_path],
-            BackupStore::new(&backup_dir),
+            [first_path.clone(), second_path.clone()],
+            backups.clone(),
             &SessionRef::new(parent, "parent").unwrap(),
             Some(&home),
         );
 
-        assert_eq!(result.status, DeleteStatus::Failed, "{}", result.message);
-        assert!(
-            result
-                .message
-                .contains("forked history still references it")
+        assert_eq!(
+            result.status,
+            DeleteStatus::LocalDeleted,
+            "{}",
+            result.message
         );
-        assert!(result.message.contains(child));
-        assert!(
-            parent_path.is_file(),
-            "rejected deletion removed the source rollout"
-        );
-        assert!(result.undo_token.is_none());
-        assert!(!backup_dir.exists());
-        assert_eq!(fs::read_to_string(&parent_path).unwrap(), parent_bytes);
+        assert!(!parent_path.exists());
         assert_eq!(fs::read_to_string(&child_path).unwrap(), child_bytes);
-        assert_eq!(fs::read_to_string(&index_path).unwrap(), index_bytes);
+        assert!(!fs::read_to_string(&index_path).unwrap().contains(parent));
+        let (retained_path, retained) = retained_history(&home, parent);
+        let head = retained.find('\n').unwrap() + 1;
+        assert_eq!(head, parent_header.len());
+        assert_eq!(&retained[head..cutoff], inherited);
+        assert_eq!(retained.len(), parent_bytes.len());
+        assert_eq!(&retained[cutoff..], " ".repeat(tail.len()));
+        let retained_meta: Value = serde_json::from_str(&retained[..head]).unwrap();
+        let retained_id = retained_meta["payload"]["id"].as_str().unwrap();
+        assert_ne!(retained_id, parent);
+        assert_eq!(retained_meta["payload"]["session_id"], retained_id);
+        second_db
+            .execute(
+                "INSERT INTO threads (id, rollout_path, source, archived) VALUES (?1, ?2, ?3, 1)",
+                [
+                    retained_id,
+                    retained_path.to_str().unwrap(),
+                    fork_history::SOURCE,
+                ],
+            )
+            .unwrap();
+        let adapter = SQLiteStorageAdapter::new(second_path, backups)
+            .with_allowed_db_paths([first_path])
+            .with_codex_home(&home);
+        assert_eq!(
+            adapter
+                .list_local_sessions()
+                .unwrap()
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            [child]
+        );
         for db in [&first_db, &second_db] {
             assert!(
                 db.query_row("SELECT 1 FROM threads WHERE id = ?1", [parent], |_| Ok(()))
-                    .is_ok()
+                    .optional()
+                    .unwrap()
+                    .is_none()
             );
+        }
+
+        let undone = adapter.undo(result.undo_token.as_deref().unwrap());
+        assert_eq!(undone.status, DeleteStatus::Undone, "{}", undone.message);
+        assert_eq!(fs::read_to_string(&parent_path).unwrap(), parent_bytes);
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), index_bytes);
+        assert!(!retained_path.exists());
+        for db in [&first_db, &second_db] {
+            db.query_row("SELECT 1 FROM threads WHERE id = ?1", [parent], |_| Ok(()))
+                .unwrap();
         }
     }
 
     #[test]
-    fn permanent_delete_rejects_directly_and_indirectly_referenced_history_bases() {
+    fn preserves_referenced_revert_segments_and_removes_unreferenced_rollouts() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join(".codex");
         let sessions = home.join("sessions");
@@ -2624,89 +2541,28 @@ mod history_base_delete_guard_tests {
         let db_path = home.join("state_5.sqlite");
         let db = create_threads_db(&db_path);
 
-        // 1. 普通 .jsonl 父会话被子分叉直接引用
-        let parent_a = "00000000-0000-4000-8000-0000000000a1";
-        let child_a = "00000000-0000-4000-8000-0000000000a2";
-        let parent_a_path = sessions.join(format!("rollout-2026-12-01T10-00-00-{parent_a}.jsonl"));
-        let child_a_path = sessions.join(format!("rollout-2026-12-01T10-05-00-{child_a}.jsonl"));
-        fs::write(
-            &parent_a_path,
-            format!(
-                "{}\n",
-                json!({"type":"session_meta","payload":{"id":parent_a}})
-            ),
-        )
-        .unwrap();
-        fs::write(
-            &child_a_path,
-            format!(
-                "{}\n",
-                json!({"type":"session_meta","payload":{
-                    "id":child_a,
-                    "history_base":{"thread_id":parent_a,"end_ordinal_exclusive":3,"end_byte_offset":120}
-                }})
-            ),
-        )
-        .unwrap();
-
-        // 2. 压缩的 .jsonl.zst 父历史通过中间续接段被孙分叉间接引用
-        let parent_zst = "00000000-0000-4000-8000-0000000000b1";
+        let parent = "00000000-0000-4000-8000-0000000000b1";
         let mid_cont = "00000000-0000-4000-8000-0000000000b2";
         let leaf_child = "00000000-0000-4000-8000-0000000000b3";
-        let parent_zst_path =
-            archived.join(format!("rollout-2026-11-30T10-00-00-{parent_zst}.jsonl.zst"));
-        let mid_cont_path =
-            archived.join(format!("rollout-2026-11-30T11-00-00-{mid_cont}.jsonl.zst"));
-        let leaf_child_path =
-            sessions.join(format!("rollout-2026-12-01T12-00-00-{leaf_child}.jsonl"));
-        let write_zst = |path: &Path, payload: Value| {
-            let line = format!("{payload}\n");
-            let compressed = zstd::bulk::compress(line.as_bytes(), 1).unwrap();
-            fs::write(path, compressed).unwrap();
-        };
-        write_zst(
-            &parent_zst_path,
-            json!({"type":"session_meta","payload":{"id":parent_zst}}),
-        );
-        write_zst(
-            &mid_cont_path,
-            json!({"type":"session_meta","payload":{
-                "id":mid_cont,
-                "history_base":{"thread_id":parent_zst,"end_ordinal_exclusive":5,"end_byte_offset":200}
-            }}),
-        );
-        fs::write(
-            &leaf_child_path,
-            format!(
-                "{}\n",
-                json!({"type":"session_meta","payload":{
-                    "id":leaf_child,
-                    "history_base":{"thread_id":mid_cont,"end_ordinal_exclusive":8,"end_byte_offset":320}
-                }})
-            ),
-        )
-        .unwrap();
-
-        // 3. 无引用的独立会话，应正常删除
-        let standalone = "00000000-0000-4000-8000-0000000000c1";
-        let standalone_path =
-            sessions.join(format!("rollout-2026-12-02T08-00-00-{standalone}.jsonl"));
-        fs::write(
-            &standalone_path,
-            format!(
-                "{}\n",
-                json!({"type":"session_meta","payload":{"id":standalone}})
-            ),
-        )
-        .unwrap();
-
-        for (id, path) in [
-            (parent_a, &parent_a_path),
-            (child_a, &child_a_path),
-            (parent_zst, &parent_zst_path),
-            (leaf_child, &leaf_child_path),
-            (standalone, &standalone_path),
-        ] {
+        let current = "00000000-0000-4000-8000-0000000000b4";
+        let parent_path = archived.join(format!("rollout-2026-11-30T10-00-00-{parent}.jsonl.zst"));
+        let mid_path = archived.join(format!(
+            "rollout-2026-11-30T11-00-00-{parent}_{mid_cont}.jsonl"
+        ));
+        let leaf_path = sessions.join(format!("rollout-2026-12-01T12-00-00-{leaf_child}.jsonl"));
+        let current_path = archived.join(format!(
+            "rollout-2026-12-02T08-00-00-{parent}_{current}.jsonl"
+        ));
+        let original = rollout(parent, 0, None);
+        let middle = rollout(parent, 1, Some((parent, original.len())));
+        let parent_zst = zstd::bulk::compress(original.as_bytes(), 1).unwrap();
+        let leaf = rollout(leaf_child, 2, Some((mid_cont, middle.len())));
+        let latest = rollout(parent, 1, Some((parent, original.len())));
+        fs::write(&parent_path, &parent_zst).unwrap();
+        fs::write(&mid_path, &middle).unwrap();
+        fs::write(&leaf_path, &leaf).unwrap();
+        fs::write(&current_path, &latest).unwrap();
+        for (id, path) in [(parent, &current_path), (leaf_child, &leaf_path)] {
             db.execute(
                 "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
                 [id, path.to_str().unwrap()],
@@ -2715,24 +2571,41 @@ mod history_base_delete_guard_tests {
         }
         drop(db);
 
-        let adapter = SQLiteStorageAdapter::new(
-            db_path,
-            BackupStore::new(temp.path().join("backups")),
-        )
-        .with_codex_home(home);
+        let adapter =
+            SQLiteStorageAdapter::new(db_path, BackupStore::new(temp.path().join("backups")))
+                .with_codex_home(&home);
 
-        let direct = adapter.delete_local(&SessionRef::new(parent_a, "parent_a").unwrap());
-        assert_eq!(direct.status, DeleteStatus::Failed);
-        assert!(direct.message.contains("forked history still references it"));
-        assert!(parent_a_path.exists(), "直接被引用的 .jsonl 不应被删除");
+        let deleted = adapter.delete_local(&SessionRef::new(parent, "parent").unwrap());
+        assert_eq!(
+            deleted.status,
+            DeleteStatus::LocalDeleted,
+            "{}",
+            deleted.message
+        );
+        for path in [&parent_path, &mid_path, &current_path] {
+            assert!(!path.exists());
+        }
+        assert_eq!(fs::read_to_string(&leaf_path).unwrap(), leaf);
+        let (base_path, base) = retained_history(&home, parent);
+        let (middle_path, kept_middle) = retained_history(&home, mid_cont);
+        let kept_middle: Value = serde_json::from_str(&kept_middle).unwrap();
+        assert_eq!(kept_middle["payload"]["history_base"]["thread_id"], parent);
+        assert_eq!(
+            kept_middle["payload"]["history_base"]["end_byte_offset"],
+            original.len()
+        );
+        assert_eq!(base.len(), original.len());
+        assert_eq!(
+            fs::read_dir(base_path.parent().unwrap()).unwrap().count(),
+            2
+        );
 
-        let indirect = adapter.delete_local(&SessionRef::new(parent_zst, "parent_zst").unwrap());
-        assert_eq!(indirect.status, DeleteStatus::Failed);
-        assert!(indirect.message.contains("forked history still references it"));
-        assert!(parent_zst_path.exists(), "经续接段间接引用的 .jsonl.zst 不应被删除");
-
-        let unreferenced = adapter.delete_local(&SessionRef::new(standalone, "standalone").unwrap());
-        assert_eq!(unreferenced.status, DeleteStatus::LocalDeleted);
-        assert!(!standalone_path.exists(), "无引用的对照会话应正常删除");
+        let undone = adapter.undo(deleted.undo_token.as_deref().unwrap());
+        assert_eq!(undone.status, DeleteStatus::Undone, "{}", undone.message);
+        assert!(!base_path.exists());
+        assert!(!middle_path.exists());
+        assert_eq!(fs::read(parent_path).unwrap(), parent_zst);
+        assert_eq!(fs::read_to_string(mid_path).unwrap(), middle);
+        assert_eq!(fs::read_to_string(current_path).unwrap(), latest);
     }
 }
