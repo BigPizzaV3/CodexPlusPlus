@@ -544,6 +544,69 @@ fn local_fork_and_revert_bind_physical_prefix_instead_of_later_source_tail() {
 }
 
 #[test]
+fn sqlite_parent_continuation_preserves_verified_fork_usage() {
+    const FORK: &str = "00000000-0000-4000-8000-000000000083";
+    const PARENT_CONTINUATION: &str = "00000000-0000-4000-8000-000000000084";
+    let mut fixture = Fixture::new();
+    fixture.index.use_token_snapshot = true;
+    let parent = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 1)]);
+    fixture.write_paged_segment(BASE_ROLLOUT, &parent);
+    let base = Some((BASE_ROLLOUT, 2, parent.len()));
+    fixture.write_paged_segment(
+        NEXT_ROLLOUT,
+        &fixture.paged_segment(
+            FORK,
+            base,
+            vec![fixture.context(1_500, "model-a"), fixture.usage(2_000, 2)],
+        ),
+    );
+    let proof = RequestEvidence {
+        thread_id: FORK.into(),
+        timestamp_ms: fixture.start + 1_990,
+        started_at_ms: fixture.start + 1_900,
+        ..request()
+    };
+    fs::write(&fixture.log, format!("{}\n", json!(proof))).unwrap();
+
+    let before = fixture.snapshot();
+    assert!(before.token_reader && before.token_snapshot_error.is_none());
+    let mut fork_events = before.events.iter().filter(|event| event.session == FORK);
+    let original = fork_events.next().unwrap();
+    assert!(fork_events.next().is_none());
+    assert_eq!(original.provider, "supplier-a");
+    assert_eq!(
+        original.provider_source.as_deref(),
+        Some("request-log-exact")
+    );
+    assert_eq!(original.delta.total_tokens, 110);
+
+    fs::write(&fixture.log, "").unwrap();
+    fixture.write_paged_segment(
+        PARENT_CONTINUATION,
+        &fixture.paged_segment(SESSION, base, vec![fixture.usage(3_000, 2)]),
+    );
+    let after = fixture.snapshot();
+    assert!(after.token_reader && after.token_snapshot_error.is_none());
+    assert!(after.events.iter().any(|event| {
+        event.session == SESSION
+            && DateTime::parse_from_rfc3339(&event.timestamp)
+                .unwrap()
+                .timestamp_millis()
+                == fixture.start + 3_000
+            && event.delta.total_tokens == 110
+    }));
+    let mut fork_events = after.events.iter().filter(|event| event.session == FORK);
+    let retained = fork_events.next().unwrap();
+    assert!(fork_events.next().is_none());
+    assert_eq!(retained.provider, original.provider);
+    assert_eq!(retained.provider_source, original.provider_source);
+    assert_eq!(retained.id, original.id);
+    assert_eq!(retained.delta, original.delta);
+    assert_eq!(retained.last, original.last);
+    assert_eq!(retained.total, original.total);
+}
+
+#[test]
 fn local_revert_uses_expired_count_as_baseline_without_replaying_it() {
     for persistent in [false, true] {
         let mut fixture = Fixture::new();
