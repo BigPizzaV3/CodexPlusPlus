@@ -47,12 +47,15 @@ SQLite Token 断点快照，`tokenReader` 表示实际使用的 `sqlite` 或 `le
 `/usage/executions` 复用同一索引，分页和搜索已采集的调用元数据。
 `startAt` / `endAt` 为半开区间，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、
 `kind`（`skill`、`mcp`、`tool`）、`search`（名称、命名空间或技能名称）。
-返回 `items`（含调用 ID、会话 ID、时间、分类和已证实的完成耗时）、`summary`、
+返回 `items`（含调用 ID、会话 ID、时间、分类、状态和已证实的历时）、`summary`、
 `revision`、`nextCursor` 和 `coverage`。后续页传回同一查询的 `revision` 和游标；
 快照改变时返回 `stale`，应从第一页重查。`includeActivitySummary: true` 提供技能
 和 MCP 的分组时间轴；搜索不会改变分类总数。
 普通工具名称列表和搜索保留最近 7 天，更早调用保留身份并计入范围总数。
 Skill/MCP 名称与时间轴仍可读到最近 60 个本地日期的明细边界。
+调用状态为 `pending`（没有回执）、`running`、`completed`（已返回但未明确成功）、
+`success`、`failed` 或 `unknown`。`durationMs` 是从调用到匹配完成回执的时间差，
+没有完成证据时为 `null`；后台命令只在匹配到退出回执后更新原调用，不重复计数。
 内存索引未覆盖、调用身份冲突或请求超出保留期时返回 `partial`，已知数量是下限；
 `null` 表示当前无法确认数量，不能把缺失计数解释为零。旧读器不持久化日汇总，
 因此 `dailySummaries` 为空；更长范围的持续保留由持久索引完成。

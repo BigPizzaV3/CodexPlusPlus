@@ -29,6 +29,14 @@ pub(super) struct Item<'a> {
     name: Option<Cow<'a, str>>,
     #[serde(borrow)]
     namespace: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+    #[serde(rename = "isError")]
+    is_error: Option<bool>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
 }
 
 impl Item<'_> {
@@ -41,6 +49,13 @@ impl Item<'_> {
 
     pub(super) fn is_call(&self) -> bool {
         Self::is_call_kind(self.kind)
+    }
+
+    pub(super) fn is_output(&self) -> bool {
+        matches!(
+            self.kind,
+            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output"
+        )
     }
 
     pub(super) fn call_id(&self) -> Option<&str> {
@@ -64,6 +79,194 @@ impl Item<'_> {
     pub(super) fn is_poll(&self) -> bool {
         self.name().rsplit('.').next() == Some("write_stdin")
     }
+
+    fn poll_process(&self) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Poll {
+            session_id: u64,
+        }
+        let arguments = self.arguments?.get();
+        let decoded;
+        let arguments = if arguments.starts_with('"') {
+            decoded = serde_json::from_str::<String>(arguments).ok()?;
+            &decoded
+        } else {
+            arguments
+        };
+        serde_json::from_str::<Poll>(arguments)
+            .ok()
+            .map(|poll| poll.session_id)
+    }
+
+    fn failed(&self) -> bool {
+        self.is_error == Some(true)
+            || self
+                .error
+                .is_some_and(|error| !matches!(error.get(), "null" | "false"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Status {
+    #[default]
+    Pending,
+    Running(Option<u64>),
+    Completed,
+    Success,
+    Failed,
+    Unknown,
+    Conflict,
+}
+
+impl Status {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Success | Self::Failed)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running(_) => "running",
+            Self::Completed => "completed",
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Unknown | Self::Conflict => "unknown",
+        }
+    }
+
+    fn from_compact(value: &Value, shell: bool) -> Option<Self> {
+        if shell && let Some((running, process)) = exec_receipt(value) {
+            return if running {
+                Some(Self::Running(process.parse().ok()))
+            } else {
+                let code = value.as_str()?.lines().find_map(|line| {
+                    line.strip_prefix("Process exited with code ")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<i32>()
+                        .ok()
+                })?;
+                Some(if code == 0 {
+                    Self::Success
+                } else {
+                    Self::Failed
+                })
+            };
+        }
+        if value
+            .as_str()
+            .is_some_and(|text| text.starts_with("Error:"))
+        {
+            return Some(Self::Failed);
+        }
+        let direct = if value["isError"] == true
+            || value["error"] == true
+            || value["success"] == false
+            || ["exit_code", "exitCode"]
+                .iter()
+                .any(|key| value[key].as_i64().is_some_and(|code| code != 0))
+        {
+            Some(Self::Failed)
+        } else {
+            match value["status"].as_str() {
+                Some("failed" | "error" | "cancelled" | "canceled" | "interrupted") => {
+                    Some(Self::Failed)
+                }
+                Some("unknown") => Some(Self::Unknown),
+                Some("pending") => Some(Self::Pending),
+                Some("running" | "in_progress") => Some(Self::Running(None)),
+                Some("success") => Some(Self::Success),
+                Some("completed") => Some(Self::Completed),
+                _ if value["success"] == true
+                    || value["isError"] == false
+                    || value["exit_code"] == 0
+                    || value["exitCode"] == 0 =>
+                {
+                    Some(Self::Success)
+                }
+                _ => None,
+            }
+        };
+        // 文本/数组形式的回执可能把执行状态包在 MCP content 中。
+        value
+            .as_array()
+            .or_else(|| value["content"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|value| Self::from_compact(value, shell))
+            .chain(
+                value
+                    .get("text")
+                    .and_then(|value| Self::from_compact(value, shell)),
+            )
+            .chain(direct)
+            .max_by_key(|status| match status {
+                Self::Conflict => 7,
+                Self::Failed => 6,
+                Self::Unknown => 5,
+                Self::Running(Some(_)) => 4,
+                Self::Running(_) => 3,
+                Self::Pending => 2,
+                Self::Success => 1,
+                Self::Completed => 0,
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Completion {
+    status: Status,
+    duration: Option<u64>,
+}
+
+impl Completion {
+    fn from_output(output: &Value, failed: bool, shell: bool, start: i64, end: i64) -> Self {
+        let compact = tool_receipts::compact(output, 0, false);
+        let status = if failed {
+            Status::Failed
+        } else {
+            Status::from_compact(&compact, shell).unwrap_or(if shell || output.is_null() {
+                Status::Unknown
+            } else {
+                Status::Completed
+            })
+        };
+        Self {
+            status,
+            duration: status
+                .terminal()
+                .then(|| u64::try_from(end - start).ok())
+                .flatten(),
+        }
+    }
+
+    // 不完整副本不覆盖已确认回执；两个相互冲突的完成回执不提供伪造状态或耗时。
+    fn merge(self, other: Self) -> Self {
+        use Status::{Conflict, Pending, Running, Unknown};
+        match (self.status, other.status) {
+            _ if self == other => self,
+            (Conflict, _) | (_, Conflict) => Self {
+                status: Conflict,
+                duration: None,
+            },
+            (Pending, _) => other,
+            (_, Pending) => self,
+            (a, b) if a.terminal() && b.terminal() => Self {
+                status: Conflict,
+                duration: None,
+            },
+            (a, _) if a.terminal() => self,
+            (_, b) if b.terminal() => other,
+            (Running(_), Running(_)) => Self {
+                status: Running(None),
+                duration: None,
+            },
+            _ => Self {
+                status: Unknown,
+                duration: None,
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -74,6 +277,7 @@ pub(super) struct Observation {
     name: String,
     namespace: String,
     skills: Vec<String>,
+    completion: Completion,
 }
 
 impl Observation {
@@ -88,6 +292,7 @@ impl Observation {
             name: item.name().to_owned(),
             namespace: item.namespace().to_owned(),
             skills: Vec::new(),
+            completion: Completion::default(),
         };
         row.compact(now);
         Some(row)
@@ -97,6 +302,7 @@ impl Observation {
         if self.at <= now - LIST_MS && !self.is_mcp() {
             self.name = String::new();
             self.namespace = String::new();
+            self.completion = Completion::default();
         }
     }
 
@@ -128,6 +334,14 @@ impl Observation {
         self.name.starts_with("mcp__") || self.namespace.starts_with("mcp__")
     }
 
+    fn is_shell(&self) -> bool {
+        !self.is_mcp()
+            && matches!(
+                self.name.rsplit('.').next(),
+                Some("exec_command" | "shell" | "local_shell")
+            )
+    }
+
     fn metadata(&self, now: i64) -> (&str, &str) {
         if self.at <= now - LIST_MS && !self.is_mcp() {
             ("", "")
@@ -135,6 +349,72 @@ impl Observation {
             (&self.name, &self.namespace)
         }
     }
+}
+
+pub(super) fn accept_receipt(state: &mut FileState, item: &Item<'_>, at: i64, now: i64) {
+    let Some(id) = item.call_id() else {
+        return;
+    };
+    if item.is_call() && item.is_poll() {
+        if let Some(process) = item.poll_process() {
+            let mut active = state.execution_calls.iter().filter(|call| {
+                call.session == state.session
+                    && call.at <= at
+                    && call.completion.status == Status::Running(Some(process))
+            });
+            if let Some(call) = active.next()
+                && active.next().is_none()
+            {
+                state
+                    .execution_polls
+                    .insert(id.to_owned(), (call.id.clone(), call.at, process));
+            }
+        }
+        return;
+    }
+    let poll = state.execution_polls.remove(id);
+    let Some(call) = state.execution_calls.iter_mut().rev().find(|call| {
+        call.session == state.session
+            && poll.as_ref().map_or(call.id == id, |(id, start, process)| {
+                call.id == *id
+                    && call.at == *start
+                    && call.completion.status == Status::Running(Some(*process))
+            })
+    }) else {
+        return;
+    };
+    if at < call.at
+        || call.completion.status.terminal()
+        || call.at <= now - LIST_MS && !call.is_mcp()
+    {
+        return;
+    }
+    let output = item
+        .output
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+        .unwrap_or(Value::Null);
+    let completion = Completion::from_output(&output, item.failed(), call.is_shell(), call.at, at);
+    if poll.is_some()
+        && (!completion.status.terminal()
+            || !(exec_receipt(&output).is_some_and(|(running, _)| !running)
+                || output["exit_code"].is_number()
+                || output["exitCode"].is_number()))
+    {
+        // 轮询失败不等于命令退出，只有进程退出回执才能结束原调用。
+        return;
+    }
+    call.completion = completion;
+}
+
+pub(super) fn compact_polls(state: &mut FileState) {
+    state.execution_polls.retain(|_, (id, start, process)| {
+        state.execution_calls.iter().any(|call| {
+            call.session == state.session
+                && call.id == *id
+                && call.at == *start
+                && call.completion.status == Status::Running(Some(*process))
+        })
+    });
 }
 
 #[derive(Deserialize, Serialize)]
@@ -219,7 +499,7 @@ impl ExecutionQuery {
                 && DateTime::from_timestamp_millis(at)
                     .is_some_and(|at| at.with_timezone(&Local).date_naive() >= cutoff)
         };
-        let mut identities: BTreeMap<_, (Option<&Observation>, bool)> = BTreeMap::new();
+        let mut identities: BTreeMap<_, (Option<&Observation>, bool, Completion)> = BTreeMap::new();
         for row in &snapshot.execution_calls {
             if !in_scope(&row.session) {
                 continue;
@@ -228,8 +508,9 @@ impl ExecutionQuery {
             let relevant = in_range(row.at);
             identities
                 .entry((row.session.as_str(), row.id.as_str()))
-                .and_modify(|(existing, in_range)| {
+                .and_modify(|(existing, in_range, completion)| {
                     *in_range |= relevant;
+                    *completion = completion.merge(row.completion);
                     if existing.is_some_and(|old| {
                         old.at != row.at
                             || old.metadata(now) != row.metadata(now)
@@ -238,7 +519,7 @@ impl ExecutionQuery {
                         *existing = None;
                     }
                 })
-                .or_insert((Some(row), relevant));
+                .or_insert((Some(row), relevant, row.completion));
         }
         let classified: BTreeMap<_, _> = snapshot
             .tools
@@ -248,15 +529,19 @@ impl ExecutionQuery {
             .collect();
         let conflicts = identities
             .values()
-            .filter(|(row, relevant)| row.is_none() && *relevant)
+            .filter(|(row, relevant, _)| row.is_none() && *relevant)
             .count();
         let mut records = Vec::new();
-        for (key, (row, relevant)) in &identities {
+        for (key, (row, relevant, completion)) in &identities {
             let Some(row) = row.filter(|_| *relevant) else {
                 continue;
             };
             if let Some(classification) = classified.get(key).filter(|tool| tool.at == row.at) {
-                records.push(classification.clone());
+                let mut record = classification.clone();
+                if completion.status != Status::Pending {
+                    record.completion = *completion;
+                }
+                records.push(record);
             } else {
                 let (name, namespace) = row.metadata(now);
                 records.push(Execution {
@@ -277,7 +562,7 @@ impl ExecutionQuery {
                     },
                     namespace,
                     skills: row.skills.iter().map(String::as_str).collect(),
-                    duration: None,
+                    completion: *completion,
                 });
             }
         }
@@ -448,7 +733,7 @@ struct Execution<'a> {
     name: &'a str,
     namespace: &'a str,
     skills: Vec<&'a str>,
-    duration: Option<u64>,
+    completion: Completion,
 }
 
 impl<'a> Execution<'a> {
@@ -474,42 +759,20 @@ impl<'a> Execution<'a> {
         } else {
             return None;
         };
-        let output = &tool.output["output"];
-        // 运行中或状态不明的回执不提供伪造的完成耗时。
-        let receipt = exec_receipt(output);
-        let pending = receipt.as_ref().is_some_and(|(running, _)| *running)
-            || matches!(
-                output["status"].as_str(),
-                Some("unknown" | "pending" | "running" | "in_progress")
-            );
         let shell =
             kind == "skill" && matches!(name.rsplit('.').next(), Some("exec_command" | "shell"));
-        let terminal = receipt.as_ref().is_some_and(|(running, _)| !running)
-            || output["exit_code"].is_number()
-            || output["exitCode"].is_number()
-            || output["success"].is_boolean()
-            || output["error"] == true
-            || output["isError"] == true
-            || tool.output["error"] == true
-            || tool.output["isError"] == true
-            || matches!(
-                output["status"].as_str(),
-                Some(
-                    "success"
-                        | "completed"
-                        | "failed"
-                        | "error"
-                        | "cancelled"
-                        | "canceled"
-                        | "interrupted"
+        let completion = tool.output["timestamp"]
+            .as_str()
+            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+            .map_or_else(Completion::default, |end| {
+                Completion::from_output(
+                    &tool.output["output"],
+                    tool.output["error"] == true || tool.output["isError"] == true,
+                    shell,
+                    at,
+                    end.timestamp_millis(),
                 )
-            );
-        let duration = (!pending && (!shell || terminal))
-            .then(|| {
-                let end = DateTime::parse_from_rfc3339(tool.output["timestamp"].as_str()?).ok()?;
-                u64::try_from(end.timestamp_millis() - at).ok()
-            })
-            .flatten();
+            });
         Some(Self {
             at,
             session: &tool.call.session,
@@ -522,7 +785,7 @@ impl<'a> Execution<'a> {
             },
             namespace,
             skills,
-            duration,
+            completion,
         })
     }
 
@@ -533,7 +796,7 @@ impl<'a> Execution<'a> {
     fn value(&self) -> Value {
         json!({"timestampMs":self.at,"sessionId":self.session,"id":self.id,
             "kind":self.kind,"name":self.name,"namespace":self.namespace,
-            "durationMs":self.duration})
+            "status":self.completion.status.name(),"durationMs":self.completion.duration})
     }
 }
 
@@ -577,6 +840,7 @@ mod tests {
             name: name.to_owned(),
             namespace: namespace.to_owned(),
             skills: Vec::new(),
+            completion: Completion::default(),
         }
     }
 
@@ -628,6 +892,7 @@ mod tests {
         assert_eq!(first["summary"]["matched"], 4);
         assert_eq!(first["summary"]["classificationComplete"], true);
         assert_eq!(first["items"][0]["id"], "ordinary");
+        assert_eq!(first["items"][0]["status"], "pending");
         assert_eq!(first["items"][0]["durationMs"], Value::Null);
         assert_eq!(first["activitySummary"]["groups"][0]["name"], "alpha");
         assert_eq!(
@@ -640,6 +905,7 @@ mod tests {
         request["cursor"] = first["nextCursor"].clone();
         let second = read(&request)?;
         assert_eq!(second["items"][0]["id"], "mcp-1");
+        assert_eq!(second["items"][0]["status"], "completed");
         assert_eq!(second["items"][0]["durationMs"], 17);
         request["cursor"] = second["nextCursor"].clone();
         let third = read(&request)?;
@@ -667,6 +933,131 @@ mod tests {
         assert!(
             ExecutionQuery::parse(&json!({"startAt":at,"endAt":at+64,"cursor":"invalid"})).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn execution_list_matches_direct_and_background_receipts_without_copying_bodies() -> Result<()>
+    {
+        let now = Local::now().timestamp_millis();
+        let at = now - 1_000;
+        let mut state = FileState::default();
+        let cutoff = retention_start(now);
+        let line = |kind, timestamp, payload| {
+            json!({"type":kind,"timestamp":time(at + timestamp),"payload":payload}).to_string()
+        };
+        state.accept(
+            line("session_meta", 0, json!({"id":PARENT})).as_bytes(),
+            cutoff,
+        );
+        let rows = [
+            (
+                1,
+                json!({"type":"function_call","call_id":"ordinary","name":"apply_patch",
+                       "arguments":"private-input"}),
+            ),
+            (
+                14,
+                json!({"type":"function_call_output","call_id":"ordinary",
+                        "output":"private-output"}),
+            ),
+            (
+                21,
+                json!({"type":"custom_tool_call","call_id":"failed","name":"fixture"}),
+            ),
+            (
+                35,
+                json!({"type":"custom_tool_call_output","call_id":"failed","error":"private-error"}),
+            ),
+            (
+                36,
+                json!({"type":"local_shell_call","id":"shell","action":{"command":"private-shell"}}),
+            ),
+            (
+                70,
+                json!({"type":"local_shell_call_output","id":"shell",
+                        "output":"Chunk ID: fixture\nWall time: 0.01 seconds\nProcess exited with code 2\nOutput:\nprivate-process"}),
+            ),
+            (
+                80,
+                json!({"type":"function_call","call_id":"unknown","name":"functions.exec_command",
+                        "arguments":r#"{"cmd":"private-shell"}"#}),
+            ),
+            (
+                90,
+                json!({"type":"function_call_output","call_id":"unknown",
+                        "output":"Output:\nProcess exited with code 0\nprivate-output"}),
+            ),
+            (
+                91,
+                json!({"type":"function_call","call_id":"background","name":"functions.exec_command",
+                        "arguments":r#"{"cmd":"private-shell"}"#}),
+            ),
+            (
+                92,
+                json!({"type":"function_call_output","call_id":"background",
+                        "output":"Process running with session ID 42\nOutput:\nprivate-output"}),
+            ),
+            (
+                93,
+                json!({"type":"function_call","call_id":"failed-poll","name":"functions.write_stdin",
+                        "arguments":{"session_id":42,"chars":""}}),
+            ),
+            (
+                94,
+                json!({"type":"function_call_output","call_id":"failed-poll","isError":true,
+                        "output":"Tool call error: private-poll-failure"}),
+            ),
+        ];
+        for (offset, payload) in rows {
+            state.accept(line("response_item", offset, payload).as_bytes(), cutoff);
+        }
+        let query = ExecutionQuery::parse(&json!({"startAt":at,"endAt":now}))?;
+        let page = |state: &FileState| {
+            let snapshot = Snapshot {
+                ready: true,
+                updated_at: now,
+                execution_calls: state.execution_calls.clone(),
+                ..Snapshot::default()
+            };
+            query.read_page(&snapshot, false, now)
+        };
+        let running = page(&state);
+        assert_eq!(running["items"][0]["id"], "background");
+        assert_eq!(running["items"][0]["status"], "running");
+        assert!(running["items"][0]["durationMs"].is_null());
+        assert!(state.execution_polls.is_empty());
+        for (offset, payload) in [
+            (
+                110,
+                json!({"type":"function_call","call_id":"poll","name":"functions.write_stdin",
+                         "arguments":r#"{"session_id":42,"chars":""}"#}),
+            ),
+            (
+                125,
+                json!({"type":"function_call_output","call_id":"poll",
+                         "output":"Process exited with code 0\nOutput:\nprivate-output"}),
+            ),
+        ] {
+            state.accept(line("response_item", offset, payload).as_bytes(), cutoff);
+        }
+        let complete = page(&state);
+        assert_eq!(complete["summary"]["tool"], 5);
+        let rows = complete["items"].as_array().unwrap();
+        for (id, status, duration) in [
+            ("background", "success", json!(34)),
+            ("unknown", "unknown", Value::Null),
+            ("shell", "failed", json!(34)),
+            ("failed", "failed", json!(14)),
+            ("ordinary", "completed", json!(13)),
+        ] {
+            let row = rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(row["status"], status, "{id}");
+            assert_eq!(row["durationMs"], duration, "{id}");
+        }
+        assert!(state.execution_polls.is_empty());
+        assert!(state.tools.is_empty());
+        assert!(!complete.to_string().contains("private-"));
         Ok(())
     }
 
