@@ -18,3 +18,10 @@ test("新版 ProviderAdder 从目录进入表单后点取消会返回目录；�
   assert.match(adder, /if \(startWith === "catalog"\) setCatalogOpen\(true\);/);
   assert.match(adder, /const agentPicks = effectiveScope \? null : <AgentPicks/);
 });
+
+test("Codex 页聚合模式下添加供应商（含自定义配置）回退到共享池创建，不再写进直连列表（#3409）", () => {
+  const app = readAppSource().replace(/\r\n/g, "\n");
+  const submit = app.slice(app.indexOf("const submitCodexFromAdder"));
+  assert.match(submit, /if \(mode === "aggregate"\) return "fallback";/);
+  assert.match(app, /const mode: CodexConnectionMode = viewMode;/);
+});
