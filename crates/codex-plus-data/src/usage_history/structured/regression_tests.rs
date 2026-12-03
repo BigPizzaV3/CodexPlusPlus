@@ -294,8 +294,8 @@ fn cold_scan_reads_recently_changed_rollout_before_historical_backlog() {
         "type":"response_item",
         "payload":{"type":"message","text":"a".repeat(128 * 1024)}
     });
-    // 一个旧来源就可耗尽整轮 4 MiB 读取配额。
-    fixture.write_segment("rollout-a.jsonl", vec![tool_free_row; 40]);
+    // 一个旧来源就可耗尽整轮读取配额。
+    fixture.write_segment("rollout-a.jsonl", vec![tool_free_row; 144]);
     fixture.write_segment(
         "rollout-z.jsonl",
         vec![
@@ -365,14 +365,13 @@ fn request_evidence_waits_for_in_process_log_trimming() {
 
 #[test]
 fn local_large_json_strings_keep_only_safe_skill_receipts() {
-    let dense = format!("[{}0]", "0,".repeat(40_000));
-    assert!(dense.len() > tool_receipts::MAX_JSON_TEXT_BYTES);
-    assert_eq!(tool_receipts::compact(&json!(dense), 0, false), json!(""));
+    let dense = format!("[{}0]", "0,".repeat(256 * 1024));
+    assert_eq!(tool_receipts::compact(&json!(dense), false), json!(""));
     let receipt = format!(
         "Wall time: 0.1 seconds\nProcess exited with code 0\nname: pdf\n# Skill\n{}",
         "private body ".repeat(7_000)
     );
-    let compact = tool_receipts::compact(&json!(receipt), 0, true);
+    let compact = tool_receipts::compact(&json!(receipt), true);
     let text = compact.as_str().unwrap();
     assert!(text.contains("Process exited with code 0"));
     assert!(text.contains("name: pdf"));
@@ -380,7 +379,7 @@ fn local_large_json_strings_keep_only_safe_skill_receipts() {
     assert!(!text.contains("private body"));
     let wrapped = json!({"success":true, "content":[{"type":"text", "text":"name: pdf\n# Skill"}]})
         .to_string();
-    let compact = tool_receipts::compact(&json!(wrapped), 0, true);
+    let compact = tool_receipts::compact(&json!(wrapped), true);
     assert_eq!(compact["success"], true);
     assert!(
         compact["content"][0]["text"]
@@ -395,7 +394,271 @@ fn local_large_json_strings_keep_only_safe_skill_receipts() {
 }
 
 #[test]
-fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
+fn tool_metadata_survives_large_arguments_and_nested_results() {
+    for compressed in [false, true] {
+        let fixture = Fixture::new();
+        let root = fs::canonicalize(fixture._root.path()).unwrap();
+        let path = root.join(if compressed {
+            "wrapped.jsonl.zst"
+        } else {
+            "wrapped.jsonl"
+        });
+        let private = "private output ".repeat(20_000);
+        let mut subcalls = vec![json!({"recipient_name":"functions.write_stdin",
+            "parameters":{"chars":private}})];
+        subcalls.extend((0..40).map(|_| {
+            json!({"recipient_name":"functions.write_stdin",
+            "parameters":{"chars":"private"}})
+        }));
+        subcalls.extend((0..16).map(|n| {
+            json!({"recipient_name":"functions.exec_command",
+            "parameters":{"cmd":format!("cat /skills/fixture-{n:02}/SKILL.md")}})
+        }));
+        let mut content = vec![json!({"type":"image", "data":private})];
+        content.extend((0..40).map(|_| json!({"type":"image", "data":"private"})));
+        let nested = (0..8).fold(
+            json!({"type":"text","text":"name: fixture-15\n# Skill"}),
+            |value, _| json!({"content":[value]}),
+        );
+        content.push(nested);
+        let rows = [
+            json!({"type":"session_meta", "payload":{"id":SESSION,"model_provider":"supplier-a"}}),
+            fixture.context(500, "model-a"),
+            json!({"type":"response_item", "timestamp":fixture.at(600), "payload":{
+                "type":"function_call", "call_id":"parallel", "name":"multi_tool_use.parallel",
+                "arguments":json!({"tool_uses":subcalls}).to_string()}}),
+            json!({"type":"response_item", "timestamp":fixture.at(700), "payload":{
+                "type":"function_call_output", "call_id":"parallel",
+                "output":json!({"success":true,"content":content}).to_string()}}),
+            json!({"type":"response_item", "timestamp":fixture.at(800), "payload":{
+                "type":"function_call", "id":"mcp", "name":"mcp__fixture__read", "arguments":"{}"}}),
+            json!({"type":"response_item", "timestamp":fixture.at(900), "payload":{
+                "type":"function_call_output", "id":"mcp",
+                "output":json!({"isError":true,"error":private}).to_string()}}),
+            fixture.usage(1_000, 1),
+        ];
+        let text = rows
+            .into_iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        if compressed {
+            fs::write(&path, zstd::bulk::compress(text.as_bytes(), 1).unwrap()).unwrap();
+        } else {
+            fs::write(&path, text).unwrap();
+        }
+        let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
+        let mut state = FileState::default();
+        let mut budget = index_budget::Budget::new(std::iter::empty());
+        assert!(state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+        assert_eq!(state.issues, 0);
+        assert_eq!(state.tools.len(), 2);
+        let names = state.tools[0].call.payload["arguments"]["skillNames"]
+            .as_array()
+            .unwrap();
+        assert_eq!(names.len(), 16);
+        assert_eq!(names.last().unwrap(), "fixture-15");
+        assert_eq!(state.tools[0].output["output"]["success"], true);
+        assert!(
+            state.tools[0]
+                .output
+                .to_string()
+                .contains("name: fixture-15")
+        );
+        assert_eq!(state.tools[1].output["output"]["isError"], true);
+        assert!(
+            !state
+                .tools
+                .iter()
+                .any(|tool| tool.output.to_string().contains("private output"))
+        );
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0].delta.total_tokens, 110);
+    }
+}
+
+#[test]
+fn oversized_activity_preserves_mcp_and_skill_completion() {
+    for compressed in [false, true] {
+        let fixture = Fixture::new();
+        let root = fs::canonicalize(fixture._root.path()).unwrap();
+        let path = root.join(if compressed {
+            "tools.jsonl.zst"
+        } else {
+            "tools.jsonl"
+        });
+        let body = "private output ".repeat(MAX_LINE / 15 + 1);
+        let rows = [
+            json!({"type":"session_meta", "payload":{"id":SESSION, "model_provider":"provider-a"}}),
+            fixture.context(500, "model-a"),
+            json!({"type":"response_item", "timestamp":fixture.at(600), "payload":{
+                "type":"function_call", "call_id":"mcp", "name":"mcp__fixture__read",
+                "arguments":json!({"padding":body}).to_string()}}),
+            json!({"type":"response_item", "timestamp":fixture.at(700), "payload":{
+                "type":"function_call_output", "call_id":"mcp", "output":{
+                    "isError":true, "content":[{"type":"text", "text":body}]}}}),
+            json!({"type":"response_item", "timestamp":fixture.at(800), "payload":{
+                "type":"function_call", "call_id":"skill", "name":"multi_tool_use.parallel",
+                "arguments":json!({"tool_uses":[
+                    {"recipient_name":"functions.exec_command", "parameters":{"cmd":"cat /skills/pdf/SKILL.md"}},
+                    {"recipient_name":"functions.write_stdin", "parameters":{"chars":body}}
+                ]}).to_string()}}),
+            json!({"type":"response_item", "timestamp":fixture.at(900), "payload":{
+                "type":"function_call_output", "call_id":"skill", "output":format!(
+                    "Wall time: 0.5 seconds\nProcess exited with code 0\nname: pdf\n# Skill\n{body}")}}),
+            fixture.usage(1_000, 1),
+        ];
+        for row in &rows[2..6] {
+            assert!(row.to_string().len() > MAX_LINE);
+        }
+        let text = rows
+            .into_iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        if compressed {
+            fs::write(&path, zstd::bulk::compress(text.as_bytes(), 1).unwrap()).unwrap();
+        } else {
+            fs::write(&path, &text).unwrap();
+        }
+        let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
+        let mut state = FileState::default();
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let mut budget = index_budget::Budget::new(std::iter::empty());
+            if state.read_with_budget(&path, cutoff, &mut budget).unwrap() {
+                break;
+            }
+            assert!(passes < 6);
+        }
+        assert!(passes > 1);
+        assert_eq!(state.issues, 0);
+        assert!(!state.activity_truncated);
+        assert_eq!(state.tools.len(), 2);
+        assert_eq!(state.tools[0].call.payload["name"], "mcp__fixture__read");
+        assert_eq!(state.tools[0].output["output"]["isError"], true);
+        assert_eq!(
+            state.tools[1].call.payload["arguments"]["skillNames"],
+            json!(["pdf"])
+        );
+        assert!(
+            state.tools[1].output["output"]
+                .as_str()
+                .unwrap()
+                .contains("Process exited with code 0")
+        );
+        for tool in &state.tools {
+            assert!(!tool.output.to_string().contains("private output"));
+            assert!(!tool.call.payload.to_string().contains("private output"));
+        }
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0].provider, "provider-a");
+        assert_eq!(state.previous.unwrap().total_tokens, 110);
+    }
+}
+
+#[test]
+fn local_index_reads_past_the_previous_file_event_and_activity_limits() {
+    use std::io::{BufWriter, Write};
+
+    let mut fixture = Fixture::new();
+    fixture.start = Local::now()
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let files = 4_097_u64;
+    let events = 100_001_u64;
+    let activities = 12_289_u64;
+    let header =
+        json!({"type":"session_meta", "payload":{"id":SESSION,"model_provider":"supplier-a"}});
+    let context = fixture.context(0, "model-a");
+    let dir = fixture.home.join("sessions");
+    for i in 0..files {
+        let mut file =
+            BufWriter::new(File::create(dir.join(format!("rollout-{i:04}.jsonl"))).unwrap());
+        writeln!(file, "{header}\n{context}").unwrap();
+        let start = i * events / files;
+        let end = (i + 1) * events / files;
+        for (ordinal, n) in (start..end).enumerate() {
+            let at = n as i64 * 100;
+            if n < activities {
+                let call = json!({"type":"response_item", "timestamp":fixture.at(at), "payload":{
+                    "type":"function_call", "call_id":format!("call-{n}"), "name":"mcp__fixture__read", "arguments":"{}"}});
+                let output = json!({"type":"response_item", "timestamp":fixture.at(at + 1), "payload":{
+                    "type":"function_call_output", "call_id":format!("call-{n}"), "output":{"success":true}}});
+                writeln!(file, "{call}\n{output}").unwrap();
+            }
+            writeln!(file, "{}", fixture.usage(at + 2, ordinal as u64 + 1)).unwrap();
+        }
+        file.flush().unwrap();
+    }
+    let query = Query::parse(
+        &json!({"period":"all","includeActivity":true}),
+        Local::now().date_naive(),
+    )
+    .unwrap();
+    let mut expected = None;
+    for reopen in [false, true] {
+        if reopen {
+            reopen_index(&mut fixture);
+        }
+        let mut passes = 0;
+        let snapshot = loop {
+            passes += 1;
+            let snapshot = fixture
+                .index
+                .update_with_request_log(&fixture.home, &fixture.log);
+            if snapshot.indexed == snapshot.files {
+                break snapshot;
+            }
+            assert!(
+                passes < 8,
+                "indexed {} of {} files, observed {} events",
+                snapshot.indexed,
+                snapshot.files,
+                snapshot.events.len()
+            );
+        };
+        assert!(passes > 1);
+        assert_eq!(snapshot.files as u64, files);
+        assert_eq!(snapshot.events.len() as u64, events);
+        assert_eq!(snapshot.tools.len() as u64, activities);
+        let page = snapshot.response_page(&query, false, 25, None, None);
+        assert_eq!(page["complete"], true);
+        assert_eq!(page["activityComplete"], true);
+        assert_eq!(page["activityPagination"]["pages"], 25);
+        assert_eq!(page["activityPagination"]["total"], activities);
+        assert_eq!(page["activityRecords"].as_array().unwrap().len(), 1);
+        assert_eq!(page["activityRecords"][0]["call"]["call_id"], "call-12288");
+        assert_eq!(
+            page["activityRecords"][0]["output"]["output"]["success"],
+            true
+        );
+        let day = &page["days"][0];
+        assert_eq!(day["recordCount"], events);
+        for (key, per_event) in [
+            ("inputTokens", 100),
+            ("cachedInputTokens", 20),
+            ("outputTokens", 10),
+            ("reasoningOutputTokens", 2),
+            ("totalTokens", 110),
+        ] {
+            assert_eq!(day["usage"][key], events * per_event, "{key}");
+        }
+        assert_eq!(day["breakdowns"][0]["provider"], "supplier-a");
+        if let Some(expected) = &expected {
+            assert_eq!(&page["days"], expected);
+        } else {
+            expected = Some(page["days"].clone());
+        }
+    }
+}
+
+#[test]
+fn local_unterminated_large_line_releases_buffer_and_resumes_tokens() {
     use std::io::Write;
     let fixture = Fixture::new();
     let root = fs::canonicalize(fixture._root.path()).unwrap();
@@ -406,7 +669,7 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     let mut state = FileState::default();
     let mut budget = index_budget::Budget::new(std::iter::empty());
     assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
-    assert!(state.skipping);
+    assert!(state.oversized.is_some());
     assert!(state.reader.is_none());
     assert_eq!(state.pending.capacity(), 0);
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
@@ -414,7 +677,7 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     drop(file);
     let mut budget = index_budget::Budget::new(std::iter::empty());
     assert!(state.read_with_budget(&path, cutoff, &mut budget).unwrap());
-    assert!(!state.skipping);
+    assert!(state.oversized.is_none());
     assert_eq!(state.events.len(), 1);
     assert_eq!(state.pending.capacity(), 0);
 }

@@ -166,13 +166,18 @@ struct Checkpoint {
     #[serde(default)]
     scope_parent_candidates: BTreeMap<String, HashSet<Option<String>>>,
     issues: usize,
+    // 旧版读取器仍要求这个字段；未处理的长行从行首重开。
     skipping: bool,
 }
 
 impl Checkpoint {
     fn capture(state: &FileState) -> (u64, Self) {
         // 未处理的尾行留在原会话文件，重开后从该行起点重读。
-        let offset = state.offset - state.pending.len() as u64;
+        let uncommitted = state
+            .oversized
+            .as_ref()
+            .map_or(state.pending.len() as u64, |line| line.bytes);
+        let offset = state.offset - uncommitted;
         (
             offset,
             Self {
@@ -194,9 +199,7 @@ impl Checkpoint {
                         ),
                     }),
                 stamp: state.stamp,
-                resume_pending: state.resume_pending
-                    || state.reader.is_some()
-                    || !state.pending.is_empty(),
+                resume_pending: state.resume_pending || state.reader.is_some() || uncommitted != 0,
                 session: state.session.clone(),
                 model: state.model.clone(),
                 model_unavailable: state.model_unavailable,
@@ -223,7 +226,7 @@ impl Checkpoint {
                 legacy_header: state.legacy_header.clone(),
                 scope_parent_candidates: state.scope_parent_candidates.clone(),
                 issues: state.issues,
-                skipping: state.skipping,
+                skipping: false,
             },
         )
     }
@@ -272,7 +275,6 @@ impl Checkpoint {
             legacy_header: self.legacy_header,
             scope_parent_candidates: self.scope_parent_candidates,
             issues: self.issues,
-            skipping: self.skipping,
             ..FileState::default()
         }
     }

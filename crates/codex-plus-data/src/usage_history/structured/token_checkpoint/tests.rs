@@ -1,5 +1,7 @@
 use super::*;
-use crate::usage_history::structured::{Index, Query, RETENTION_DAYS, index_budget::Budget};
+use crate::usage_history::structured::{
+    Index, MAX_LINE, Query, RETENTION_DAYS, index_budget::Budget,
+};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
 use serde_json::json;
@@ -327,6 +329,175 @@ fn checkpoint_does_not_treat_an_unread_suffix_as_end_of_an_unchanged_file() {
             .unwrap()
     );
     assert_eq!(resumed.events.len(), 4);
+}
+
+#[test]
+fn large_records_resume_at_their_original_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let model = "model-".repeat(100);
+    let provider = "provider-".repeat(40);
+    let response = "resp-".repeat(110);
+    let first = json!({"input_tokens":10,"cached_input_tokens":4,"cache_write_input_tokens":3,
+        "output_tokens":5,"reasoning_output_tokens":2,"total_tokens":22});
+    let last = json!({"input_tokens":6,"cached_input_tokens":2,"cache_write_input_tokens":1,
+        "output_tokens":3,"reasoning_output_tokens":1,"total_tokens":12});
+    let combined = json!({"input_tokens":16,"cached_input_tokens":6,"cache_write_input_tokens":4,
+        "output_tokens":8,"reasoning_output_tokens":3,"total_tokens":34});
+    let mut receipt_cumulative = combined.clone();
+    receipt_cumulative["input_tokens"] = json!(26);
+    let rows = [
+        (
+            "session_meta",
+            json!({"id":SESSION,"model_provider":"default"}),
+        ),
+        (
+            "turn_context",
+            json!({"model":model,"modelProvider":provider,"turn_id":"turn"}),
+        ),
+        (
+            "event_msg",
+            json!({"type":"token_count","info":{
+            "total_token_usage":first,"last_token_usage":first}}),
+        ),
+        (
+            "token_usage_record",
+            json!({"thread_id":SESSION,"turn_id":"turn","response_id":response,
+            "usage":last,"thread_token_usage":receipt_cumulative}),
+        ),
+        (
+            "event_msg",
+            json!({"type":"token_count","info":{
+            "total_token_usage":combined,"last_token_usage":last}}),
+        ),
+    ];
+    let encode = |padding: &str| {
+        rows.iter()
+            .enumerate()
+            .map(|(ordinal, (kind, payload))| {
+                let padding = if matches!(ordinal, 1 | 3 | 4) { padding } else { "" };
+                format!(
+                    "{{\"type\":\"{kind}\",\"ordinal\":{ordinal},\"timestamp\":\"2026-01-02T12:00:0{ordinal}Z\",\"padding\":\"{padding}\",\"payload\":{payload}}}\n"
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let short_path = root.join("short.jsonl");
+    fs::write(&short_path, encode("").concat()).unwrap();
+    let mut expected = FileState::default();
+    assert!(
+        expected
+            .read_with_budget(&short_path, cutoff, &mut Budget::new(std::iter::empty()))
+            .unwrap()
+    );
+    assert_eq!(expected.events.len(), 2);
+    let expected_last = &expected.events[1];
+    let counts = expected_last.delta;
+    assert_eq!(
+        (
+            counts.input_tokens,
+            counts.cached_input_tokens,
+            counts.output_tokens,
+            counts.reasoning_output_tokens,
+            counts.total_tokens,
+            counts.cached_known
+        ),
+        (9, 2, 3, Some(1), 12, true)
+    );
+    assert_eq!(
+        (&expected_last.model, &expected_last.provider),
+        (&model, &provider)
+    );
+    assert_eq!(expected_last.turn, "turn");
+    let receipt = expected_last.native_response_id.as_ref().unwrap();
+    assert_eq!(receipt.id.as_ref(), response);
+    assert!(receipt.full_counts);
+
+    let lines = encode(&"x".repeat(MAX_LINE + 256));
+    let first_end = lines[..3].iter().map(String::len).sum::<usize>() as u64;
+    let receipt_end = first_end + lines[3].len() as u64;
+    let text = lines.concat();
+    for compressed in [false, true] {
+        let path = root.join(if compressed {
+            "long.jsonl.zst"
+        } else {
+            "long.jsonl"
+        });
+        let end = text.len() as u64 - u64::from(compressed);
+        if compressed {
+            fs::write(
+                &path,
+                zstd::bulk::compress(text.trim_end().as_bytes(), 1).unwrap(),
+            )
+            .unwrap();
+        } else {
+            fs::write(&path, &text).unwrap();
+        }
+        for line_start in [first_end, receipt_end] {
+            let key = line_start.to_le_bytes();
+            let db = root.join(if compressed {
+                "compressed.sqlite"
+            } else {
+                "plain.sqlite"
+            });
+            let mut state = FileState::default();
+            let mut budget = Budget::new(std::iter::empty());
+            budget.read_left = line_start + MAX_LINE as u64 + 64;
+            budget.source_left = budget.read_left;
+            assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+            assert_eq!(state.offset, line_start + MAX_LINE as u64 + 64);
+            assert!(state.oversized.is_some());
+            assert_eq!(state.events.len(), 1);
+            assert_eq!(state.pending_response.is_some(), line_start == receipt_end);
+            let revision = store::Store::open(&db)
+                .unwrap()
+                .save(&key, None, &state)
+                .unwrap();
+            drop(state);
+
+            let mut store = store::Store::open(&db).unwrap();
+            let (saved_revision, mut state) = store.checkpoint(&key).unwrap().unwrap();
+            assert_eq!(saved_revision, revision);
+            assert_eq!(state.offset, line_start);
+            let mut passes = 0;
+            loop {
+                passes += 1;
+                let mut budget = Budget::new(std::iter::empty());
+                budget.read_left = MAX_LINE as u64;
+                if state.read_with_budget(&path, cutoff, &mut budget).unwrap() {
+                    break;
+                }
+                assert!(passes < 8);
+            }
+            assert!(passes > 1);
+            assert_eq!(state.issues, 0);
+            assert!(!state.rollout_out_of_order);
+            let revision = store.save(&key, Some(revision), &state).unwrap();
+            drop(store);
+
+            let store = store::Store::open(&db).unwrap();
+            let events = store.observations(&key).unwrap();
+            let (saved_revision, mut resumed) = store.checkpoint(&key).unwrap().unwrap();
+            assert_eq!(saved_revision, revision);
+            assert_eq!(resumed.offset, end);
+            assert!(
+                resumed
+                    .read_with_budget(&path, cutoff, &mut Budget::new(std::iter::empty()))
+                    .unwrap()
+            );
+            assert!(resumed.events.is_empty());
+            let mut expected = expected.events.clone();
+            expected[0].source_end = first_end;
+            expected[0].rollout_position = Some((2, first_end - lines[2].len() as u64, first_end));
+            expected[1].source_end = end;
+            expected[1].rollout_position = Some((4, receipt_end, end));
+            assert!(
+                events == expected,
+                "projection changed identity or counts (compressed={compressed}, cutoff={line_start})"
+            );
+        }
+    }
 }
 
 #[test]
@@ -737,8 +908,7 @@ fn reopened_duplicate_rollouts_match_the_live_resolver_and_daily_totals() {
 }
 
 #[test]
-fn bounded_batches_commit_beyond_the_in_memory_observation_limit() {
-    use crate::usage_history::structured::MAX_EVENTS;
+fn bounded_batches_commit_more_than_one_hundred_thousand_observations() {
     use std::io::BufWriter;
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -749,7 +919,8 @@ fn bounded_batches_commit_beyond_the_in_memory_observation_limit() {
     let mut file = BufWriter::new(fs::File::create(&path).unwrap());
     file.write_all(&source_rows()[0]).unwrap();
     let at = DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap();
-    for n in 1..=MAX_EVENTS + 1 {
+    let count = 100_001;
+    for n in 1..=count {
         let timestamp = at + chrono::Duration::milliseconds(n as i64);
         let row = json!({"type":"event_msg","timestamp":timestamp.to_rfc3339(),
             "payload":{"type":"token_count","info":{"total_token_usage":{
@@ -786,10 +957,10 @@ fn bounded_batches_commit_beyond_the_in_memory_observation_limit() {
     }
     drop(store);
     let db = Connection::open(&db).unwrap();
-    let count: usize = db
+    let stored: usize = db
         .query_row("SELECT count(*) FROM token_observations", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, MAX_EVENTS + 1);
+    assert_eq!(stored, count);
 }

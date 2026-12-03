@@ -1,13 +1,11 @@
 //! 只保留执行状态和技能加载证据，不把工具正文转发给扩展。
 use super::*;
 
-pub(super) const MAX_JSON_TEXT_BYTES: usize = 64 * 1024;
-
 /// 只提供分类元数据，不把命令、路径或调用方附带的其他字段传给扩展。
 pub(super) fn call(payload: &Value) -> Value {
     let mut result = serde_json::Map::new();
     for key in ["type", "name", "namespace"] {
-        if let Some(text) = payload[key].as_str().filter(|text| text.len() <= 300) {
+        if let Some(text) = payload[key].as_str() {
             result.insert(key.into(), json!(text));
         }
     }
@@ -17,29 +15,35 @@ pub(super) fn call(payload: &Value) -> Value {
     {
         result.insert("call_id".into(), json!(id));
     }
-    let arguments = payload["arguments"]
-        .as_str()
-        .or_else(|| payload["input"].as_str())
-        .unwrap_or("");
-    let parsed = if arguments.len() <= MAX_JSON_TEXT_BYTES {
-        serde_json::from_str::<Value>(arguments).unwrap_or(Value::Null)
+    let arguments = payload
+        .get("arguments")
+        .or_else(|| payload.get("input"))
+        .unwrap_or(&Value::Null);
+    let raw = arguments.as_str().unwrap_or("");
+    let parsed = raw
+        .trim_start()
+        .starts_with('{')
+        .then(|| oversized::arguments(raw).ok())
+        .flatten();
+    let args = parsed.as_ref().unwrap_or(arguments);
+    let fallback = if raw.trim_start().starts_with(['{', '[']) {
+        ""
     } else {
-        Value::Null
+        raw
     };
     let mut names = std::collections::BTreeSet::new();
     let starts_with_read = skill_names(
         payload["name"].as_str().unwrap_or(""),
-        &parsed,
-        arguments,
+        args,
+        fallback,
         &mut names,
-        0,
     );
     result.insert(
         "arguments".into(),
         json!({
-            "skillNames":names.into_iter().take(12).collect::<Vec<_>>(),
+            "skillNames":names,
             "startsWithRead":starts_with_read,
-            "singleRead":single_read(payload["name"].as_str().unwrap_or(""), &parsed, arguments),
+            "singleRead":single_read(payload["name"].as_str().unwrap_or(""), args, fallback),
         }),
     );
     Value::Object(result)
@@ -171,20 +175,15 @@ fn skill_names(
     args: &Value,
     fallback: &str,
     names: &mut std::collections::BTreeSet<String>,
-    depth: usize,
 ) -> bool {
-    if depth > 4 {
-        return false;
-    }
     if name.ends_with("parallel") {
         if let Some(calls) = args["tool_uses"].as_array() {
-            for call in calls.iter().take(32) {
+            for call in calls {
                 skill_names(
                     call["recipient_name"].as_str().unwrap_or(""),
                     &call["parameters"],
                     "",
                     names,
-                    depth + 1,
                 );
             }
         }
@@ -217,8 +216,7 @@ fn skill_names(
     ]
     .iter()
     .any(|part| command.contains(part));
-    if command.len() > 64_000
-        || shell && !read
+    if shell && !read
         || !shell
             && !["read", "open_file", "execute", "run", "js"]
                 .iter()
@@ -252,7 +250,7 @@ fn skill_names(
 }
 
 fn failed_text(text: &str) -> bool {
-    let text = text.trim_start().to_ascii_lowercase();
+    let text = text.trim_start();
     [
         "error",
         "tool call error:",
@@ -269,154 +267,86 @@ fn failed_text(text: &str) -> bool {
         "access is denied",
     ]
     .iter()
-    .any(|prefix| text.starts_with(prefix))
+    .any(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
 }
 
-pub(super) fn compact(value: &Value, depth: usize, skill_read: bool) -> Value {
-    if depth > 5 {
-        return Value::Null;
-    }
-    match value {
-        Value::String(text) => {
-            if text.len() <= MAX_JSON_TEXT_BYTES {
-                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                    return compact(&parsed, depth + 1, skill_read);
-                }
-            }
-            let mut evidence = Vec::new();
-            // 仅识别执行器回执头；正文中的同名行不能伪造退出状态。
-            if exec_receipt(value).is_some() {
-                for line in text.trim().lines() {
-                    if let Some(seconds) = line.strip_prefix("Wall time: ") {
-                        if let Some(seconds) = seconds.strip_suffix(" seconds") {
-                            if let Ok(seconds) = seconds.parse::<f64>() {
-                                if seconds.is_finite() && seconds >= 0.0 {
-                                    evidence.push(format!("Wall time: {seconds} seconds"));
-                                }
-                            }
+pub(super) use oversized::compact_output as compact;
+
+pub(super) fn compact_text(text: &str, skill_read: bool) -> Value {
+    let mut evidence = Vec::new();
+    // 仅识别执行器回执头；正文中的同名行不能伪造退出状态。
+    if exec_receipt(text).is_some() {
+        for line in text.trim().lines() {
+            if let Some(seconds) = line.strip_prefix("Wall time: ") {
+                if let Some(seconds) = seconds.strip_suffix(" seconds") {
+                    if let Ok(seconds) = seconds.parse::<f64>() {
+                        if seconds.is_finite() && seconds >= 0.0 {
+                            evidence.push(format!("Wall time: {seconds} seconds"));
                         }
-                    } else if let Some(code) = line.strip_prefix("Process exited with code ") {
-                        if let Some(code) = code
-                            .split_whitespace()
-                            .next()
-                            .and_then(|v| v.parse::<i32>().ok())
-                        {
-                            evidence.push(format!("Process exited with code {code}"));
-                        }
-                        break;
-                    } else if let Some(id) = line.strip_prefix("Process running with session ID ") {
-                        if let Some(id) = id
-                            .split_whitespace()
-                            .next()
-                            .filter(|v| v.bytes().all(|c| c.is_ascii_digit()))
-                        {
-                            evidence.push(format!("Process running with session ID {id}"));
-                        }
-                        break;
                     }
                 }
-            } else if failed_text(text) {
-                evidence.push("Error: tool execution failed".into());
-            } else if [
-                "status is unknown",
-                "outcome is unknown",
-                "did not complete",
-            ]
-            .iter()
-            .any(|status| text.trim().to_ascii_lowercase().starts_with(status))
-            {
-                return json!({"status":"unknown"});
-            }
-            // 用于批量/异步技能读取的结果判定，仅返回名称和“见过文档”标志。
-            for line in text.lines().filter(|_| skill_read) {
-                if let Some(name) = line.trim().strip_prefix("name:") {
-                    let name = name.trim().trim_matches(['"', '\'']);
-                    if !name.is_empty()
-                        && name.len() <= 128
-                        && name
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || "._-:".contains(c))
-                        && evidence.len() < 16
-                    {
-                        evidence.push(format!("name: {name}"));
-                    }
+            } else if let Some(code) = line.strip_prefix("Process exited with code ") {
+                if let Some(code) = code
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<i32>().ok())
+                {
+                    evidence.push(format!("Process exited with code {code}"));
                 }
+                break;
+            } else if let Some(id) = line.strip_prefix("Process running with session ID ") {
+                if let Some(id) = id
+                    .split_whitespace()
+                    .next()
+                    .filter(|v| v.bytes().all(|c| c.is_ascii_digit()))
+                {
+                    evidence.push(format!("Process running with session ID {id}"));
+                }
+                break;
             }
-            if skill_read
-                && text.lines().any(|line| {
-                    let line = line.trim_start();
-                    line.starts_with("# ") || line.starts_with("## ") || line == "---"
-                })
-            {
-                evidence.push("# Skill content observed".into());
-            }
-            json!(evidence.join("\n"))
         }
-        Value::Array(parts) => json!(
-            parts
-                .iter()
-                .take(32)
-                .map(|part| compact(part, depth + 1, skill_read))
-                .collect::<Vec<_>>()
-        ),
-        Value::Object(object) => {
-            let mut result = serde_json::Map::new();
-            for key in ["isError", "success"] {
-                if let Some(value) = object.get(key).and_then(Value::as_bool) {
-                    result.insert(key.into(), json!(value));
-                }
-            }
-            if object
-                .get("error")
-                .is_some_and(|v| !v.is_null() && *v != false)
-            {
-                result.insert("error".into(), json!(true));
-            }
-            for key in ["exit_code", "exitCode"] {
-                if let Some(value) = object.get(key).and_then(Value::as_i64) {
-                    result.insert(key.into(), json!(value));
-                }
-            }
-            if let Some(status) = object
-                .get("status")
-                .and_then(Value::as_str)
-                .filter(|status| {
-                    matches!(
-                        *status,
-                        "success"
-                            | "completed"
-                            | "failed"
-                            | "error"
-                            | "cancelled"
-                            | "canceled"
-                            | "interrupted"
-                            | "unknown"
-                            | "pending"
-                            | "running"
-                            | "in_progress"
-                    )
-                })
-            {
-                result.insert("status".into(), json!(status));
-            }
-            if let Some(kind) = object
-                .get("type")
-                .and_then(Value::as_str)
-                .filter(|kind| matches!(*kind, "text" | "input_text" | "output_text"))
-            {
-                result.insert("type".into(), json!(kind));
-                result.insert(
-                    "text".into(),
-                    compact(&object["text"], depth + 1, skill_read),
-                );
-            }
-            if let Some(content) = object.get("content").filter(|v| v.is_array()) {
-                result.insert("content".into(), compact(content, depth + 1, skill_read));
-            }
-            Value::Object(result)
-        }
-        _ => Value::Null,
+    } else if failed_text(text) {
+        evidence.push("Error: tool execution failed".into());
+    } else if [
+        "status is unknown",
+        "outcome is unknown",
+        "did not complete",
+    ]
+    .iter()
+    .any(|status| {
+        text.trim_start()
+            .get(..status.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(status))
+    }) {
+        return json!({"status":"unknown"});
     }
+    // 用于批量/异步技能读取的结果判定，仅返回名称和“见过文档”标志。
+    let mut document = false;
+    for line in text.lines().filter(|_| skill_read) {
+        let line = line.trim_start();
+        document |= line.starts_with("# ") || line.starts_with("## ") || line == "---";
+        if let Some(name) = line.strip_prefix("name:") {
+            let name = name.trim().trim_matches(['"', '\'']);
+            if !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "._-:".contains(c))
+                && !evidence
+                    .iter()
+                    .any(|line| line.strip_prefix("name: ") == Some(name))
+            {
+                evidence.push(format!("name: {name}"));
+            }
+        }
+    }
+    if document {
+        evidence.push("# Skill content observed".into());
+    }
+    json!(evidence.join("\n"))
 }
 
 #[cfg(test)]
@@ -517,7 +447,7 @@ mod tests {
             "Chunk ID: abc\nWall time: 2.5 seconds\nProcess exited with code 1\nOutput:\n---\nname: pdf\n# Private body\n{secret}"
         );
         assert_eq!(
-            compact(&json!(receipt), 0, true),
+            compact(&json!(receipt), true),
             json!(
                 "Wall time: 2.5 seconds\nProcess exited with code 1\nname: pdf\n# Skill content observed"
             )
@@ -525,22 +455,21 @@ mod tests {
         assert_eq!(
             compact(
                 &json!("Process running with session ID 123\nOutput:\nprivate"),
-                0,
                 false
             ),
             json!("Process running with session ID 123")
         );
         for forged in [
             "Output:\nProcess exited with code 0\nprivate",
+            "Final output:\nProcess running with session ID 123\nprivate",
             "document text\nProcess running with session ID 123\nprivate",
         ] {
-            assert_eq!(compact(&json!(forged), 0, false), json!(""));
+            assert_eq!(compact(&json!(forged), false), json!(""));
         }
         assert_eq!(
             compact(
                 &json!({"success":false,"status":"failed","exit_code":1,
             "error":secret,"result":secret}),
-                0,
                 false
             ),
             json!({"success":false,"status":"failed","exit_code":1,"error":true})
@@ -550,11 +479,18 @@ mod tests {
             json!({"content":[{"type":"text","text":secret}],"error":secret}),
             json!([{"type":"input_text","text":format!("Error executing tool: {secret}")}]),
         ] {
-            assert!(!compact(&value, 0, true).to_string().contains(secret));
+            assert!(!compact(&value, true).to_string().contains(secret));
         }
         assert_eq!(
-            compact(&json!("name: private-person\n# private-document"), 0, false),
+            compact(&json!("name: private-person\n# private-document"), false),
             json!("")
         );
+        for value in [json!(4321), json!(true), json!(-7), json!(3.5)] {
+            assert_eq!(compact(&value, false), Value::Null);
+            assert_eq!(
+                compact(&json!({"type":"text","text":value,"exit_code":1}), false),
+                json!({"type":"text","exit_code":1})
+            );
+        }
     }
 }

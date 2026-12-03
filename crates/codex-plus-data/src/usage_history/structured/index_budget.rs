@@ -8,13 +8,14 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ROUND_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ROUND_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 static PENDING_BYTES: AtomicUsize = AtomicUsize::new(0);
-// 解压窗口限制为 2 MiB，另给输入/输出缓冲及解码器管理结构留出余量。
-pub(super) const CURSOR_BYTES: usize = 3 * 1024 * 1024;
-const LINE_OVERHEAD: usize = 4096;
+const ZSTD_WINDOW_LOG: u32 = 23;
+// 解压窗口外再给缓冲区和解码器留 1 MiB。
+pub(super) const CURSOR_BYTES: usize = (1 << ZSTD_WINDOW_LOG) + 1024 * 1024;
+pub(super) const LINE_OVERHEAD: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct PendingLine {
@@ -60,15 +61,6 @@ impl PendingLine {
 
     pub(super) fn clear(&mut self) {
         *self = Self::default();
-    }
-
-    pub(super) fn shrink_to_fit(&mut self) {
-        self.bytes.shrink_to_fit();
-        let capacity = self.bytes.capacity();
-        if capacity < self.reserved {
-            PENDING_BYTES.fetch_sub(self.reserved - capacity, Ordering::AcqRel);
-            self.reserved = capacity;
-        }
     }
 
     fn reserve(bytes: usize) -> bool {
@@ -167,12 +159,17 @@ impl Budget {
         self.read_limit(state) > 0
     }
 
+    pub(super) fn can_buffer(&self, state: &FileState, length: usize) -> bool {
+        length.saturating_sub(state.pending.capacity())
+            <= self.memory_left(state).saturating_sub(LINE_OVERHEAD)
+    }
+
     pub(super) fn can_accept_activity(&self, state: &FileState) -> bool {
         self.used.activity + Usage::of(state).activity + 4 <= self.activity_limit
     }
 
-    pub(super) fn can_skip_activity_line(&self, state: &FileState) -> bool {
-        self.memory_left(state) >= LINE_OVERHEAD && skips_tool_before_parsing(&state.pending)
+    pub(super) fn can_skip_activity_line(&self, state: &FileState, line: &[u8]) -> bool {
+        self.memory_left(state) >= LINE_OVERHEAD && skips_tool_before_parsing(line)
     }
 
     pub(super) fn can_open(&self, state: &FileState) -> bool {
@@ -186,11 +183,11 @@ impl Budget {
         self.read_left -= bytes as u64;
     }
 
-    pub(super) fn accept_line(&self, state: &FileState) -> bool {
-        if self.event_limit_reached(state) && may_record_event(&state.pending) {
+    pub(super) fn accept_line(&self, state: &FileState, line: &[u8]) -> bool {
+        if self.event_quota_blocks(state, line) {
             return false;
         }
-        let reserve = self.line_reserve(state);
+        let reserve = parse_reserve(line, !self.can_accept_activity(state));
         if reserve == LINE_OVERHEAD {
             return self.memory_left(state) >= reserve;
         }
@@ -248,25 +245,19 @@ impl Budget {
         true
     }
 
-    pub(super) fn line_exceeds_budget(&self, state: &FileState) -> bool {
-        if skips_tool_before_parsing(&state.pending) {
+    pub(super) fn line_exceeds_budget(&self, state: &FileState, line: &[u8]) -> bool {
+        if skips_tool_before_parsing(line) {
             return false;
         }
-        if self.event_limit_reached(state) && may_record_event(&state.pending) {
-            return false;
-        }
-        self.line_reserve(state)
+        parse_reserve(line, !self.can_accept_activity(state))
             .saturating_add(CURSOR_BYTES)
             .saturating_add(state.pending.capacity())
             > self.memory_limit
     }
 
-    fn event_limit_reached(&self, state: &FileState) -> bool {
+    pub(super) fn event_quota_blocks(&self, state: &FileState, line: &[u8]) -> bool {
         self.used.events.saturating_add(state.events.len()) >= self.event_limit
-    }
-
-    fn line_reserve(&self, state: &FileState) -> usize {
-        parse_reserve(&state.pending, !self.can_accept_activity(state))
+            && may_record_event(line)
     }
 }
 
@@ -346,7 +337,6 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
         #[serde(rename = "type")]
         kind: &'a str,
     }
-    let mut nested_reserve = 0;
     if let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) {
         // 与实际入口共用校验；立即拒绝或忽略的行不应占住唯一 reader 等待完整解析空间。
         if !matches!(
@@ -396,12 +386,6 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
                 if skip_activity && skips_tool_before_parsing(line) {
                     return LINE_OVERHEAD;
                 }
-                if skips_tool_before_parsing(line) {
-                    nested_reserve = line
-                        .len()
-                        .min(super::tool_receipts::MAX_JSON_TEXT_BYTES)
-                        .saturating_mul(64);
-                }
             } else {
                 return LINE_OVERHEAD;
             }
@@ -413,9 +397,7 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
     // 全行乘 64 会让不到 1 MiB 的普通工具输出永久等不到解析配额。
     let mut quoted = false;
     let mut escaped = false;
-    let mut reserve = LINE_OVERHEAD
-        .saturating_add(nested_reserve)
-        .saturating_add(line.len().saturating_mul(2));
+    let mut reserve = LINE_OVERHEAD.saturating_add(line.len().saturating_mul(2));
     for &byte in line {
         reserve = reserve.saturating_add(if quoted { 4 } else { 64 });
         if escaped {
@@ -646,7 +628,7 @@ impl ReadCursor {
         };
         let input: Box<dyn BufRead + Send> = if compressed {
             let mut decoder = zstd::stream::read::Decoder::new(source)?;
-            decoder.window_log_max(21)?;
+            decoder.window_log_max(ZSTD_WINDOW_LOG)?;
             Box::new(BufReader::with_capacity(128 * 1024, decoder))
         } else {
             Box::new(BufReader::with_capacity(128 * 1024, source))
@@ -955,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn full_parse_reserve_still_applies_to_other_large_rows() {
+    fn large_rows_use_projection_when_full_parse_would_block_under_pressure() {
         for compressed in [false, true] {
             for case in ["activity_allowed", "invalid_call_id", "token"] {
                 let temp = tempfile::tempdir().unwrap();
@@ -963,18 +945,18 @@ mod tests {
                 let target = match case {
                     "activity_allowed" => {
                         json!({"type":"response_item", "timestamp":timestamp, "payload":{
-                            "type":"function_call", "call_id":"test-call", "name":"test",
-                            "arguments":"x".repeat(200 * 1024)
+                            "type":"function_call", "call_id":"test-call", "name":"mcp__fixture__test",
+                            "arguments":"{}", "padding":vec![Value::Null; 40_000]
                         }})
                     }
                     "invalid_call_id" => {
                         json!({"type":"response_item", "timestamp":timestamp, "payload":{
-                            "type":"function_call", "call_id":42, "arguments":"x".repeat(200 * 1024)
+                            "type":"function_call", "call_id":42, "padding":vec![Value::Null; 40_000]
                         }})
                     }
                     _ => {
                         let mut row = token_row(2, &timestamp);
-                        row["payload"]["padding"] = json!("x".repeat(200 * 1024));
+                        row["payload"]["padding"] = json!(vec![Value::Null; 40_000]);
                         row
                     }
                 };
@@ -992,41 +974,25 @@ mod tests {
                 } else {
                     0
                 };
-                let mut budget = pressured_budget(activity_limit);
-                if case == "activity_allowed" {
-                    assert!(
-                        state
-                            .read_with_budget(&path, cutoff(), &mut budget)
-                            .unwrap()
-                    );
-                    assert!(state.activity_truncated);
-                    assert!(state.reader.is_none());
-                    assert!(state.pending.is_empty());
-                    assert_events(&state, 1..=tail);
-                    continue;
-                }
+                let mut budget = Budget::new(std::iter::empty());
+                budget.activity_limit = activity_limit;
+                budget.used.bytes = budget.memory_limit - CURSOR_BYTES - 4 * 1024 * 1024;
                 assert!(
-                    !state
+                    parse_reserve(target.to_string().as_bytes(), activity_limit == 0)
+                        > 4 * 1024 * 1024
+                );
+                assert!(
+                    state
                         .read_with_budget(&path, cutoff(), &mut budget)
                         .unwrap(),
                     "compressed={compressed}, case={case}"
                 );
-                assert_eq!(&state.pending[..], format!("{target}\n").as_bytes());
-                assert_eq!(state.previous.unwrap().total_tokens, 1);
-                assert_events(&state, 1..=1);
-                let offset = state.offset;
-                let mut same = pressured_budget(activity_limit);
-                assert!(!state.read_with_budget(&path, cutoff(), &mut same).unwrap());
-                assert_eq!(state.offset, offset);
-                assert_eq!(&state.pending[..], format!("{target}\n").as_bytes());
-                assert_eq!(state.previous.unwrap().total_tokens, 1);
-                assert_events(&state, 1..=1);
-                let mut relaxed = Budget::new(std::iter::empty());
-                relaxed.activity_limit = activity_limit;
-                assert!(
-                    state
-                        .read_with_budget(&path, cutoff(), &mut relaxed)
-                        .unwrap()
+                assert!(state.reader.is_none());
+                assert!(state.oversized.is_none());
+                assert_eq!(state.issues, 0);
+                assert_eq!(
+                    state.calls.contains_key("test-call"),
+                    case == "activity_allowed"
                 );
                 assert!(!state.activity_truncated);
                 assert_events(&state, 1..=tail);
@@ -1211,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn event_limit_preserves_large_token_before_permanent_memory_rejection() {
+    fn event_limit_preserves_large_token_until_quota_recovers() {
         for compressed in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let timestamp = Local::now().to_rfc3339();
@@ -1234,7 +1200,10 @@ mod tests {
                     .read_with_budget(&path, cutoff(), &mut budget)
                     .unwrap()
             );
-            assert_eq!(&state.pending[..], blocked_line.as_bytes());
+            assert_eq!(
+                state.pending.len() as u64 + state.oversized.as_ref().map_or(0, |line| line.bytes),
+                blocked_line.len() as u64
+            );
             assert_eq!(state.previous.unwrap().total_tokens, 2);
             assert_events(&state, 1..=2);
             let mut relaxed = Budget::new(std::iter::empty());
@@ -1244,16 +1213,9 @@ mod tests {
                     .read_with_budget(&path, cutoff(), &mut relaxed)
                     .unwrap()
             );
-            assert_eq!(state.issues, 1);
+            assert_eq!(state.issues, 0);
             assert_eq!(state.previous.unwrap().total_tokens, 4);
-            assert_eq!(
-                state
-                    .events
-                    .iter()
-                    .map(|event| event.total.total_tokens)
-                    .collect::<Vec<_>>(),
-                vec![1, 2, 4]
-            );
+            assert_events(&state, 1..=4);
         }
     }
 
@@ -1413,12 +1375,12 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(state.events.len(), 6);
-        assert!(state.skipping);
-        assert_eq!(state.issues, 1);
+        assert!(state.oversized.is_some());
+        assert_eq!(state.issues, 0);
 
         let mut next = Budget::new(std::iter::empty());
         assert!(state.read_with_budget(&path, cutoff(), &mut next).unwrap());
-        assert!(!state.skipping);
+        assert!(state.oversized.is_none());
         assert_eq!(state.issues, 1);
         assert_eq!(
             state
@@ -1536,14 +1498,14 @@ mod tests {
         let mut budget = Budget::new(std::iter::empty());
         budget.memory_limit = state.retained_charge + LINE_OVERHEAD;
         assert_eq!(state.events.len(), state.events.capacity());
-        assert!(budget.accept_line(&state));
+        assert!(budget.accept_line(&state, &state.pending));
         state.pending.clear();
         assert!(
             state
                 .pending
                 .try_extend(token_row(2, &timestamp).to_string().as_bytes())
         );
-        assert!(!budget.accept_line(&state));
-        assert!(!budget.can_skip_activity_line(&state));
+        assert!(!budget.accept_line(&state, &state.pending));
+        assert!(!budget.can_skip_activity_line(&state, &state.pending));
     }
 }

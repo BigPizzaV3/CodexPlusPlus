@@ -105,7 +105,6 @@ impl Store {
         expected_revision: Option<i64>,
         state: &FileState,
     ) -> Result<i64> {
-        ensure!(!state.skipping, "cannot checkpoint within a skipped line");
         let (offset, checkpoint) = Checkpoint::capture(state);
         let previous: Option<(i64, u64, u64)> = tx
             .query_row(

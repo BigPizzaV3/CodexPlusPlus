@@ -1,7 +1,7 @@
 use super::*;
 
 const SOURCE: &str = "upstream-counter-bidirectional-supplier-only";
-const MAX_MODEL_DETAILS: usize = 128;
+const MAX_MODEL_DETAILS: usize = 512;
 
 #[derive(Default)]
 pub(super) struct Cache {

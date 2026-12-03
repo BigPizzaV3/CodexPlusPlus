@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
 const INTERVAL: Duration = Duration::from_secs(10);
-const ID_WINDOW: i64 = 16_384;
-const ROW_LIMIT: usize = 512;
+const ID_WINDOW: i64 = 131_072;
+const ROW_LIMIT: usize = 4_096;
 const LOCK_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct ProviderCollector {
@@ -383,7 +383,7 @@ impl Collector {
                 [position],
                 |row| row.get(0),
             )?;
-            // 数字 ID 大缺口直接跳到首个真实行；每轮仍至多覆盖 16384 个主键。
+            // 数字 ID 大缺口直接跳到首个真实行，每轮扫描一个主键窗口。
             let upper = high.min(first.saturating_add(ID_WINDOW - 1));
             let mut checkpoint = upper;
             let mut last_target = position;
@@ -627,6 +627,70 @@ mod backend_recovery_tests {
         let saved = serde_json::to_value(&captured.rows[0]).unwrap();
         assert_eq!(saved["turn"], turn);
         assert_eq!(saved["provider"], "supplier-b");
+    }
+
+    #[test]
+    fn collector_resumes_after_a_full_batch_without_duplicate_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let log_path = root.path().join("logs_1.sqlite");
+        let mut db = Connection::open(&log_path).unwrap();
+        db.execute_batch("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)").unwrap();
+        let at = Local::now().timestamp_millis();
+        let session = "batched-session";
+        let url = "https://relay.example/v1/responses";
+        let count = ROW_LIMIT + 9;
+        let tx = db.transaction().unwrap();
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO logs VALUES(?1,?2,?3,?4,?5,'codex_http_client::client')")
+                .unwrap();
+            for n in 1..=count {
+                let time = at + n as i64;
+                let body = format!(
+                    "{{thread.id={session} turn.id=turn-{n} model=model}}: Request completed method=POST url={url} status=200 headers={{}}"
+                );
+                insert
+                    .execute(params![
+                        n as i64,
+                        time / 1000,
+                        time % 1000 * 1_000_000,
+                        body,
+                        session
+                    ])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let storage = root.path().join("cache");
+        let today = Local::now().date_naive();
+        let source = native_endpoints::source_identity(&log_path).unwrap();
+        for end in [ROW_LIMIT, count, count] {
+            let mut collector = Collector {
+                endpoints: BTreeMap::from([(url.into(), Some("supplier-b".into()))]),
+                since: at - 1,
+                ..Default::default()
+            };
+            collector.cache.open(&storage, today).unwrap();
+            assert_eq!(collector.read_source(&log_path).unwrap(), end < count);
+            assert_eq!(
+                collector.cache.capture_cursor(&source).unwrap().unwrap().0,
+                end as i64
+            );
+            let captured = collector
+                .cache
+                .captured_native(session, at, at + count as i64)
+                .unwrap();
+            assert_eq!(captured.complete, end == count);
+            assert_eq!(captured.rows.len(), end);
+            assert_eq!(
+                serde_json::to_value(&captured.rows[0]).unwrap()["turn"],
+                format!("turn-{end}")
+            );
+            assert_eq!(
+                serde_json::to_value(&captured.rows[0]).unwrap()["provider"],
+                "supplier-b"
+            );
+        }
     }
 
     #[test]

@@ -24,11 +24,10 @@ mod token_checkpoint;
 mod tool_receipts;
 
 const RETENTION_DAYS: i64 = 365;
-const MAX_ACTIVITY: usize = 12_000;
-const MAX_EVENTS: usize = 100_000;
-const MAX_FILES: usize = 4096;
-// 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
-const MAX_LINE: usize = 1024 * 1024;
+const MAX_ACTIVITY: usize = 64_000;
+const MAX_EVENTS: usize = 500_000;
+// 更长的行走流式字段提取，避免把整段正文放进内存。
+const MAX_LINE: usize = 8 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_MATCH_WINDOW_MS: i64 = 30_000;
@@ -2027,7 +2026,7 @@ struct FileState {
     reader: Option<index_budget::ReadCursor>,
     retained_charge: usize,
     pending: index_budget::PendingLine,
-    skipping: bool,
+    oversized: Option<oversized::Spool>,
     skip_activity: bool,
     activity_truncated: bool,
     session: String,
@@ -2410,7 +2409,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
     let mut response = snapshot.response_page(
         options,
         processing,
-        request["activityPage"].as_u64().unwrap_or(1).clamp(1, 24) as usize,
+        request["activityPage"].as_u64().unwrap_or(1).max(1),
         request["activityRevision"].as_i64(),
         request["startAt"].as_i64().zip(request["endAt"].as_i64()),
     );
@@ -2477,10 +2476,6 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
                     pending.push(entry.path());
                 }
             } else if kind.is_file() && log_file(&entry.path()) {
-                if files.len() >= MAX_FILES {
-                    *errors += 1;
-                    continue;
-                }
                 match fs::canonicalize(entry.path()) {
                     Ok(path) if path.starts_with(home) => {
                         // 修改时间只用于冷启动排序；读取时仍校验路径和文件身份。
@@ -2530,8 +2525,7 @@ impl Index {
             let mut input = BufReader::new(file).take(metadata.len());
             let document: Document = serde_json::from_reader(&mut input)?;
             anyhow::ensure!(
-                input.limit() == 0
-                    && stamp(&fs::symlink_metadata(&path)?) == stamp(&metadata),
+                input.limit() == 0 && stamp(&fs::symlink_metadata(&path)?) == stamp(&metadata),
                 "evidence changed"
             );
             anyhow::ensure!(document.version == 1, "evidence version");
@@ -2947,10 +2941,6 @@ impl Index {
                         previous.merge_duplicate_context(event, &self.provider_names);
                     }
                     continue;
-                }
-                if snapshot.events.len() == MAX_EVENTS {
-                    snapshot.issues += 1;
-                    break;
                 }
                 let cursor = snapshot
                     .cursors
@@ -3496,10 +3486,6 @@ impl Index {
                 .cmp(&b.call.timestamp)
                 .then(a.id.cmp(&b.id))
         });
-        if snapshot.tools.len() > MAX_ACTIVITY {
-            snapshot.activity_truncated = true;
-            snapshot.tools.drain(..snapshot.tools.len() - MAX_ACTIVITY);
-        }
         snapshot.ready = true;
         snapshot.updated_at = Local::now().timestamp_millis();
         snapshot.elapsed_ms = started.elapsed().as_millis();
@@ -3646,7 +3632,7 @@ impl FileState {
         };
         meter.refresh(self, cursor_bytes);
         if self.stamp == Some(stamp) && self.reader.is_none() && !self.resume_pending {
-            return Ok(self.pending.is_empty() && !self.skipping);
+            return Ok(self.pending.is_empty() && self.oversized.is_none());
         }
         if self.stamp.is_some_and(|old| {
             old != stamp
@@ -3707,23 +3693,24 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if self.pending.last() == Some(&b'\n') {
-                    if !self.accept_pending_line(cutoff, budget, &mut meter) {
-                        return Ok(false);
-                    }
+                if (self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|line| line.complete))
+                    && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
+                {
+                    return Ok(false);
                 }
                 if !budget.can_read(self) {
                     return Ok(false);
                 }
                 let bytes = input.fill_buf()?;
                 if bytes.is_empty() {
-                    if compressed && !self.pending.is_empty() {
-                        if !self.accept_pending_line(cutoff, budget, &mut meter) {
-                            return Ok(false);
-                        }
+                    let has_pending = !self.pending.is_empty() || self.oversized.is_some();
+                    if compressed && has_pending {
+                        return self
+                            .accept_pending_line(path, compressed, cutoff, budget, &mut meter);
                     }
-                    waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
-                    return Ok(self.pending.is_empty() && !self.skipping);
+                    waiting_for_append = has_pending;
+                    return Ok(!has_pending);
                 }
                 let length = bytes
                     .iter()
@@ -3734,30 +3721,23 @@ impl FileState {
                     return Ok(false);
                 }
                 let part = &bytes[..length];
-                let complete = part.last() == Some(&b'\n');
                 let pending_capacity = self.pending.capacity();
-                if !self.skipping {
-                    if self.pending.len() + part.len() <= MAX_LINE {
-                        if !self.pending.try_extend(part) {
-                            return Ok(false);
-                        }
-                    } else {
-                        let affects_usage = oversized::may_affect_usage(&self.pending);
-                        self.issues += usize::from(affects_usage);
-                        self.activity_truncated |= !affects_usage;
-                        self.pending_response = None;
-                        self.pending.clear();
-                        self.skipping = true;
-                    }
+                if let Some(line) = &mut self.oversized {
+                    line.extend(part)?;
+                } else if self.pending.len() + part.len() > MAX_LINE
+                    || !budget.can_buffer(self, self.pending.len() + part.len())
+                    || !self.pending.try_extend(part)
+                {
+                    let mut line = oversized::Spool::new(&self.pending, compressed)?;
+                    line.extend(part)?;
+                    self.pending.clear();
+                    self.oversized = Some(line);
                 }
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
                 budget.charge_read(length);
                 self.retained_charge =
                     self.retained_charge.saturating_sub(pending_capacity) + self.pending.capacity();
-                if complete && self.skipping {
-                    self.skipping = false;
-                }
                 input.consume(length);
             }
         })();
@@ -3797,35 +3777,62 @@ impl FileState {
 
     fn accept_pending_line(
         &mut self,
+        path: &Path,
+        compressed: bool,
         cutoff: NaiveDate,
         budget: &index_budget::Budget,
         meter: &mut index_budget::Meter,
-    ) -> bool {
-        let accepted = budget.accept_line(self);
-        let skip_for_memory = !accepted && budget.can_skip_activity_line(self);
-        if !accepted && !skip_for_memory {
-            if !budget.line_exceeds_budget(self) {
-                return false;
+    ) -> io::Result<bool> {
+        if self.oversized.is_none() && !budget.accept_line(self, &self.pending) {
+            if budget.event_quota_blocks(self, &self.pending) {
+                return Ok(false);
             }
-            // 即使空索引也无法容纳的行不能无限重试；标记不完整并继续后续记录。
-            self.pending_response = None;
+            if self.pending.len() <= index_budget::LINE_OVERHEAD {
+                if !budget.can_skip_activity_line(self, &self.pending) {
+                    return Ok(false);
+                }
+                let line = std::mem::take(&mut self.pending);
+                self.skip_activity = true;
+                self.accept_record(&line, cutoff, line.len() as u64);
+                meter.refresh(self, index_budget::CURSOR_BYTES);
+                return Ok(true);
+            }
+            self.oversized = Some(oversized::Spool::new(&self.pending, compressed)?);
             self.pending.clear();
-            self.issues += 1;
+            meter.refresh(self, index_budget::CURSOR_BYTES);
+        }
+        if let Some(large) = &mut self.oversized {
+            let line_bytes = large.bytes;
+            let line = large.project(path, self.offset, self.stamp.unwrap().2)?;
+            let line = line.as_deref().unwrap_or(b"!\n");
+            let accepted = budget.accept_line(self, line);
+            if accepted || budget.can_skip_activity_line(self, line) {
+                self.skip_activity = !accepted || !budget.can_accept_activity(self);
+                self.accept_record(line, cutoff, line_bytes);
+            } else if !budget.event_quota_blocks(self, line)
+                && budget.line_exceeds_budget(self, line)
+            {
+                self.pending_response = None;
+                self.issues += 1;
+            } else {
+                return Ok(false);
+            }
+            self.oversized = None;
         } else {
             let line = std::mem::take(&mut self.pending);
-            self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
-            self.accept(&line, cutoff);
-            if line.capacity() < 256 * 1024 {
-                self.pending = line;
-                self.pending.clear();
-            }
+            self.skip_activity = !budget.can_accept_activity(self);
+            self.accept_record(&line, cutoff, line.len() as u64);
         }
-        self.skipping = false;
         meter.refresh(self, index_budget::CURSOR_BYTES);
-        true
+        Ok(true)
     }
 
+    #[cfg(test)]
     fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
+        self.accept_record(line, cutoff, line.len() as u64);
+    }
+
+    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64) {
         if self.identity_conflict {
             return;
         }
@@ -3917,6 +3924,7 @@ impl FileState {
                 #[serde(rename = "type")]
                 kind: &'a str,
                 call_id: Option<&'a str>,
+                id: Option<&'a str>,
             }
             let Ok(item) = serde_json::from_str::<Item>(envelope.payload.get()) else {
                 return;
@@ -3936,7 +3944,7 @@ impl FileState {
                 return;
             }
             if item.kind.ends_with("_output")
-                && item.call_id.is_none_or(|id| {
+                && item.call_id.or(item.id).is_none_or(|id| {
                     !self.calls.contains_key(id) && !self.exec_polls.contains_key(id)
                 })
             {
@@ -4229,21 +4237,12 @@ impl FileState {
         let delta = total.usage_delta(self.previous, last);
         self.previous = Some(total);
         self.previous_cache_accounting = cumulative;
-        let rollout_position = ordinal.map(|ordinal| {
-            (
-                ordinal,
-                self.offset.saturating_sub(line.len() as u64),
-                self.offset,
-            )
-        });
+        let rollout_position =
+            ordinal.map(|ordinal| (ordinal, self.offset.saturating_sub(line_bytes), self.offset));
         if date < cutoff {
             if let Some(position) = rollout_position {
                 self.expired_count = Some((position, total));
             }
-            return;
-        }
-        if self.events.len() >= MAX_EVENTS {
-            self.issues += 1;
             return;
         }
         let (owner, model, model_unavailable, turn, provider, role) = if inherited {
@@ -4366,7 +4365,6 @@ impl FileState {
         let Some(id) = payload["call_id"]
             .as_str()
             .or_else(|| payload["id"].as_str())
-            .filter(|id| id.len() <= 300)
             .map(str::to_owned)
         else {
             return;
@@ -4375,53 +4373,36 @@ impl FileState {
         if matches!(kind.as_str(), "function_call" | "custom_tool_call") {
             let name = payload["name"].as_str().unwrap_or("");
             let namespace = payload["namespace"].as_str().unwrap_or("");
-            let arguments = payload["arguments"]
-                .as_str()
-                .or_else(|| payload["input"].as_str())
-                .unwrap_or("");
+            let arguments = payload.get("arguments").or_else(|| payload.get("input"));
             if name.rsplit('.').next() == Some("write_stdin") {
-                #[derive(Deserialize)]
-                struct PollArgs {
-                    session_id: Option<u64>,
-                }
-                if let Ok(args) = serde_json::from_str::<PollArgs>(arguments) {
-                    let session = args.session_id.map(|id| id.to_string());
-                    if let Some(session) = session.filter(|id| self.exec_skills.contains_key(id)) {
-                        if self.exec_polls.len() >= 512 {
-                            self.exec_polls.clear();
-                        }
-                        self.exec_polls.insert(id, session);
-                    }
+                let parsed = arguments
+                    .and_then(Value::as_str)
+                    .and_then(|text| oversized::arguments(text).ok());
+                let session = parsed
+                    .as_ref()
+                    .or(arguments)
+                    .and_then(|args| args["session_id"].as_u64())
+                    .map(|id| id.to_string());
+                if let Some(session) = session.filter(|id| self.exec_skills.contains_key(id)) {
+                    self.exec_polls.insert(id, session);
                 }
                 return;
             }
+            let call = tool_receipts::call(&payload);
             if !name.starts_with("mcp__")
                 && !namespace.starts_with("mcp__")
-                && !arguments.to_lowercase().contains("skill.md")
+                && call["arguments"]["skillNames"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
             {
                 return;
-            }
-            if arguments.len() > 64_000 {
-                self.issues += 1;
-                return;
-            }
-            payload = tool_receipts::call(&payload);
-            if self.calls.len() >= 512 {
-                if let Some(oldest) = self
-                    .calls
-                    .iter()
-                    .min_by(|a, b| a.1.timestamp.cmp(&b.1.timestamp))
-                    .map(|(id, _)| id.clone())
-                {
-                    self.calls.remove(&oldest);
-                }
             }
             self.calls.insert(
                 id,
                 Call {
                     timestamp,
                     session: self.session.clone(),
-                    payload,
+                    payload: call,
                 },
             );
         } else if matches!(
@@ -4447,14 +4428,14 @@ impl FileState {
                 && call.payload["name"].as_str().is_some_and(|name| {
                     name.contains("exec") || name.contains("shell") || name.contains("terminal")
                 });
-            let receipt = exec_receipt(&payload["output"]);
+            payload["output"] = tool_receipts::compact(&payload["output"], skill_read);
+            let receipt = payload["output"].as_str().and_then(exec_receipt);
             let failed = payload["isError"] == true
                 || payload["error"].is_object()
                 || payload["error"].is_string()
                 || payload["output"]["success"] == false
                 || payload["output"]["isError"] == true
-                || payload["output"]["error"].is_object()
-                || payload["output"]["error"].is_string()
+                || payload["output"]["error"] == true
                 || matches!(
                     payload["output"]["status"].as_str(),
                     Some("failed" | "error" | "cancelled" | "canceled" | "interrupted")
@@ -4478,16 +4459,6 @@ impl FileState {
             {
                 let session = session.or_else(|| receipt.map(|(_, id)| id)).unwrap();
                 let evidence = compact_evidence(&evidence, &payload["output"]);
-                if self.exec_skills.len() >= 256 {
-                    if let Some(oldest) = self
-                        .exec_skills
-                        .iter()
-                        .min_by(|a, b| a.1.call.timestamp.cmp(&b.1.call.timestamp))
-                        .map(|(id, _)| id.clone())
-                    {
-                        self.exec_skills.remove(&oldest);
-                    }
-                }
                 let mut call = call;
                 // 后台完成时间包含轮询等待，不能作为同步技能读取耗时。
                 call.payload["arguments"]["singleRead"] = json!(false);
@@ -4495,7 +4466,6 @@ impl FileState {
                     .insert(session, ExecSkill { call, evidence });
                 return;
             }
-            payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
             let id = call.payload["call_id"]
                 .as_str()
                 .or_else(|| call.payload["id"].as_str())
@@ -4510,10 +4480,6 @@ impl FileState {
             let date = DateTime::parse_from_rfc3339(&call.timestamp)
                 .map(|time| time.with_timezone(&Local).date_naive())
                 .unwrap_or(date);
-            if self.tools.len() >= MAX_ACTIVITY {
-                self.tools.remove(0);
-                self.issues += 1;
-            }
             self.tools.push(ToolRecord {
                 id,
                 call,
@@ -4525,15 +4491,13 @@ impl FileState {
 }
 
 // 只识别执行器回执头，正文里的示例不能建立后台会话关联。
-fn exec_receipt(value: &Value) -> Option<(bool, String)> {
-    let text = value.as_str()?.trim();
-    for line in text.lines() {
+fn exec_receipt(text: &str) -> Option<(bool, String)> {
+    for line in text.trim().lines() {
         let line = line.trim_end();
         if [
             "Chunk ID:",
             "Wall time:",
             "Original token count:",
-            "Final output:",
         ]
         .iter()
         .any(|prefix| line.starts_with(prefix))
@@ -4559,7 +4523,6 @@ fn exec_receipt(value: &Value) -> Option<(bool, String)> {
 }
 
 fn compact_evidence(previous: &str, output: &Value) -> String {
-    let output = compact_output(output, 0);
     let text = format!("{previous}\n{}", output.as_str().unwrap_or(""));
     if text.chars().count() <= 6000 {
         return text;
@@ -4574,10 +4537,6 @@ fn compact_evidence(previous: &str, output: &Value) -> String {
         .rev()
         .collect();
     format!("{prefix}\n{suffix}")
-}
-
-fn compact_output(value: &Value, depth: usize) -> Value {
-    tool_receipts::compact(value, depth, true)
 }
 
 fn usage_provider<'a>(
@@ -4851,7 +4810,7 @@ impl Snapshot {
         &self,
         query: &Query,
         processing: bool,
-        activity_page: usize,
+        activity_page: u64,
         revision: Option<i64>,
         bounds: Option<(i64, i64)>,
     ) -> Value {
@@ -4876,9 +4835,15 @@ impl Snapshot {
             .collect();
         let unchanged = revision == Some(self.updated_at);
         let page_size = 512;
+        let pages = selected_tools.len().div_ceil(page_size).max(1);
+        let skip = activity_page
+            .checked_sub(1)
+            .and_then(|page| usize::try_from(page).ok())
+            .filter(|page| *page < pages)
+            .map_or(selected_tools.len(), |page| page * page_size);
         let tools: Vec<_> = selected_tools
             .iter()
-            .skip((activity_page - 1) * page_size)
+            .skip(skip)
             .take(if unchanged { 0 } else { page_size })
             .map(|tool| {
                 json!({"conversationKey":tool.call.session,"timestamp":tool.call.timestamp,
@@ -4905,7 +4870,7 @@ impl Snapshot {
             "supplierEvidence":self.supplier_evidence,
             "sessionIds":self.sessions.iter().collect::<Vec<_>>(),"sessionAliases":self.aliases,
             "activityRecords":tools,"activityTruncated":self.activity_truncated,
-            "activityPagination":{"page":activity_page,"pages":selected_tools.len().div_ceil(page_size).max(1),
+            "activityPagination":{"page":activity_page,"pages":pages,
                 "total":selected_tools.len(),"unchanged":unchanged},
             "scan":{"discoveredFiles":self.files,"indexedFiles":self.indexed,
                 "ready":self.ready,
