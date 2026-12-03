@@ -1272,8 +1272,7 @@ impl RequestEvidenceCache {
                                     == Some("final-response-v1")
                                 && request.valid_request_counts()
                                 && request.started_at_ms <= *at
-                                && request.timestamp_ms.abs_diff(*at)
-                                    <= REQUEST_MATCH_WINDOW_MS as u64)
+                                && request.timestamp_ms <= at.saturating_add(REQUEST_MATCH_WINDOW_MS))
                                 .then_some(i)
                         })
                     });
@@ -1297,21 +1296,7 @@ impl RequestEvidenceCache {
                 {
                     return None;
                 }
-                let paired = !event.inherited
-                    && request.thread_id == event.session
-                    && terminal
-                    && event
-                        .native_response_id
-                        .as_ref()
-                        .is_some_and(|proof| proof.full_counts && proof.delayed_at.is_none())
-                    && native_id.is_some()
-                    && native_id == final_id
-                    && request.valid_request_counts()
-                    && request.started_at_ms <= *at
-                    && request.timestamp_ms.abs_diff(*at) <= REQUEST_MATCH_WINDOW_MS as u64
-                    && event
-                        .last
-                        .is_some_and(|last| last.cached_known && last.same_counts(event.delta));
+                let paired = paired_index.is_some();
                 if let Some(records) = uncertain_requests.get(&key.session) {
                     let start = records.partition_point(|record| {
                         record.timestamp_ms < at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
@@ -1357,7 +1342,7 @@ impl RequestEvidenceCache {
                 if delayed_reverse[i] != 1 && !paired {
                     return None;
                 }
-                if request.timestamp_ms.abs_diff(*at) <= REQUEST_MATCH_WINDOW_MS as u64 {
+                if paired || request.timestamp_ms.abs_diff(*at) <= REQUEST_MATCH_WINDOW_MS as u64 {
                     paired_receipt = paired;
                     return Some((i, false));
                 }

@@ -234,7 +234,8 @@ fn matching_terminal_ids_distinguish_equal_usage_in_the_same_session() {
         let timestamp = DateTime::parse_from_rfc3339(&event.timestamp)
             .unwrap()
             .timestamp_millis();
-        let mut request = request(timestamp);
+        // The second native count was written after the usual 30-second matching window.
+        let mut request = request(if i == 1 { timestamp - 40_302 } else { timestamp });
         request.id = format!("request-{i}-{}", "q".repeat(400));
         request.relay_id = format!("supplier-{i}");
         request.final_response_id = Some(response_id.clone());
