@@ -2027,6 +2027,7 @@ struct FileState {
     reader: Option<index_budget::ReadCursor>,
     retained_charge: usize,
     pending: index_budget::PendingLine,
+    waiting_for_first_line: bool,
     skipping: bool,
     skip_activity: bool,
     activity_truncated: bool,
@@ -2809,6 +2810,7 @@ impl Index {
         let mut budget = index_budget::Budget::new(self.files.values());
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
+        let mut pending_first_lines = 0;
         for path in paths {
             snapshot.files += 1;
             snapshot.compressed += usize::from(path.extension().is_some_and(|ext| ext == "zst"));
@@ -2823,7 +2825,10 @@ impl Index {
                     *state = FileState::default();
                 }
                 Ok(true) => snapshot.indexed += 1,
-                Ok(false) => snapshot.errors += 1,
+                Ok(false) => {
+                    snapshot.errors += 1;
+                    pending_first_lines += usize::from(state.waiting_for_first_line);
+                }
             }
             budget.replace(
                 index_budget::Usage::default(),
@@ -3393,7 +3398,16 @@ impl Index {
             self.provider_endpoint_since,
             &snapshot.aliases,
             &self.provider_cache,
-            scan_complete && snapshot.count_cache_available,
+            if scan_complete && snapshot.count_cache_available {
+                native_endpoints::ScanCoverage::Complete
+            } else if snapshot.count_cache_available
+                && snapshot.issues == 0
+                && snapshot.errors == pending_first_lines
+            {
+                native_endpoints::ScanCoverage::FirstLinePending
+            } else {
+                native_endpoints::ScanCoverage::Incomplete
+            },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
         self.supplier_evidence.supplement(&settings, &mut snapshot);
@@ -3648,6 +3662,7 @@ impl FileState {
         if self.stamp == Some(stamp) && self.reader.is_none() && !self.resume_pending {
             return Ok(self.pending.is_empty() && !self.skipping);
         }
+        self.waiting_for_first_line = false;
         if self.stamp.is_some_and(|old| {
             old != stamp
                 && (compressed
@@ -3723,6 +3738,10 @@ impl FileState {
                         }
                     }
                     waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
+                    // 首行尚未提交，文件里还没有可以竞争同一回执的用量记录。
+                    self.waiting_for_first_line = waiting_for_append
+                        && !self.skipping
+                        && self.offset == self.pending.len() as u64;
                     return Ok(self.pending.is_empty() && !self.skipping);
                 }
                 let length = bytes
