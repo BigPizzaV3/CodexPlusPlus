@@ -514,3 +514,213 @@ fn key_credential_views_carry_custom_notes_but_omit_generated_defaults() {
     assert_eq!(views[1].note, "");
     assert_eq!(views[2].note, "");
 }
+
+fn chatgpt_auth(email: &str) -> String {
+    json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "account_id": format!("acct-{email}"),
+            "access_token": format!("tok-{email}"),
+        }
+    })
+    .to_string()
+}
+
+fn chatgpt_relay(id: &str, emails: &[&str]) -> RelayProfile {
+    RelayProfile {
+        id: id.to_string(),
+        name: format!("ChatGPT Plus · {}", emails[0]),
+        relay_mode: RelayMode::Official,
+        protocol: RelayProtocol::Responses,
+        auth_contents: chatgpt_auth(emails[0]),
+        model_list: "gpt-a".to_string(),
+        accounts: emails[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, email)| RelayAccount {
+                id: format!("account-{}", index + 2),
+                name: format!("ChatGPT Plus · {email}"),
+                auth_contents: chatgpt_auth(email),
+            })
+            .collect(),
+        ..RelayProfile::default()
+    }
+}
+
+#[test]
+fn removing_the_only_enabled_account_reenables_the_remaining_one() {
+    // 场景 1：ChatGPT 官方账号被停用，移除唯一启用的第二个账号后，剩下的 official 必须恢复启用。
+    let mut chatgpt = GatewayProvider::new(
+        chatgpt_relay("cred-remove-official", &["a@example.test", "b@example.test"]),
+        "login:chatgpt",
+    );
+    chatgpt.credentials.settings.insert(
+        key_pool::OFFICIAL_KEY_ID.to_string(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    let (_dir, store) = store_with(vec![chatgpt]);
+    let gateway = credentials::remove_account(&store, "cred-remove-official", "account-2").unwrap();
+    let provider = gateway.provider("cred-remove-official").unwrap();
+    assert!(provider.relay.accounts.is_empty());
+    assert!(
+        provider.credentials.settings.is_empty(),
+        "仅剩一个账号且原先只有 disabled 标记时应清理掉默认值条目"
+    );
+    assert_eq!(
+        order(&provider.relay, "gpt-a", &provider.credentials, None),
+        [key_pool::OFFICIAL_KEY_ID]
+    );
+
+    // 场景 2：移除主账号，顶替上来的副账号原本被停用且带权重；顶替后应取消停用但保留权重。
+    let mut promote = GatewayProvider::new(
+        copilot_relay("cred-remove-promote", &["alice", "bob"]),
+        "login:copilot",
+    );
+    promote.credentials.settings.insert(
+        "account-2".to_string(),
+        CredentialSettings {
+            disabled: true,
+            weight: Some(5),
+            ..Default::default()
+        },
+    );
+    let (_dir, store) = store_with(vec![promote]);
+    let gateway = credentials::remove_account(&store, "cred-remove-promote", "primary").unwrap();
+    let provider = gateway.provider("cred-remove-promote").unwrap();
+    let promoted = provider.credentials.settings_for("primary").unwrap();
+    assert!(!promoted.disabled, "唯一剩下的账号不能保持停用");
+    assert_eq!(promoted.weight, Some(5), "其余自定义设置应保留");
+    assert_eq!(order(&provider.relay, "gpt-a", &provider.credentials, None), ["primary"]);
+
+    // 场景 3：3 个账号里 2 个停用，移除唯一启用的那个后，按用户排序恢复排在最前的账号。
+    let mut three = GatewayProvider::new(
+        copilot_relay("cred-remove-order", &["alice", "bob", "carol"]),
+        "login:copilot",
+    );
+    three.credentials.order = vec![
+        "account-2".to_string(),
+        "primary".to_string(),
+        "account-3".to_string(),
+    ];
+    three.credentials.settings.insert(
+        "primary".to_string(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    three.credentials.settings.insert(
+        "account-2".to_string(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    let (_dir, store) = store_with(vec![three]);
+    let gateway = credentials::remove_account(&store, "cred-remove-order", "account-3").unwrap();
+    let provider = gateway.provider("cred-remove-order").unwrap();
+    assert!(
+        provider.credentials.settings_for("account-2").is_none(),
+        "排在前面的 account-2 应恢复启用"
+    );
+    assert!(
+        provider
+            .credentials
+            .settings_for("primary")
+            .is_some_and(|settings| settings.disabled),
+        "其余账号维持原本的停用设置"
+    );
+    assert_eq!(order(&provider.relay, "gpt-a", &provider.credentials, None), ["account-2"]);
+}
+
+#[test]
+fn deleting_the_only_enabled_api_key_reenables_the_first_remaining_key() {
+    let mut provider = GatewayProvider::new(
+        keyed_relay("cred-delete-key", &["sk-one-11111111", "sk-two-22222222", "sk-three-33333333"]),
+        "custom",
+    );
+    provider.credentials.order = vec![
+        "key-1".to_string(),
+        "key-3".to_string(),
+        "key-2".to_string(),
+    ];
+    provider.credentials.settings.insert(
+        "key-1".to_string(),
+        CredentialSettings {
+            weight: Some(2),
+            ..Default::default()
+        },
+    );
+    provider.credentials.settings.insert(
+        "key-2".to_string(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    provider.credentials.settings.insert(
+        "key-3".to_string(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    let (_dir, store) = store_with(vec![provider]);
+    let gateway =
+        codex_plus_core::gateway::apply::delete_provider_key(&store, "cred-delete-key", "key-1")
+            .unwrap();
+    let provider = gateway.provider("cred-delete-key").unwrap();
+    assert!(provider.credentials.settings_for("key-1").is_none());
+    assert!(!provider.credentials.order.iter().any(|id| id == "key-1"));
+    assert!(
+        provider.credentials.settings_for("key-3").is_none(),
+        "按排序最前的剩余 key-3 应恢复启用"
+    );
+    assert!(
+        provider
+            .credentials
+            .settings_for("key-2")
+            .is_some_and(|settings| settings.disabled),
+        "另一个 Key 维持原本的停用设置"
+    );
+    assert_eq!(order(&provider.relay, "m", &provider.credentials, None), ["key-3"]);
+}
+
+#[test]
+fn loading_a_store_heals_all_disabled_credentials_from_older_versions() {
+    let mut broken = GatewayProvider::new(
+        chatgpt_relay("cred-heal-load", &["a@example.test"]),
+        "login:chatgpt",
+    );
+    broken.credentials.settings.insert(
+        key_pool::OFFICIAL_KEY_ID.to_string(),
+        CredentialSettings {
+            disabled: true,
+            ..Default::default()
+        },
+    );
+    let (_dir, store) = store_with(vec![broken]);
+    assert!(
+        std::fs::read_to_string(&store.path)
+            .unwrap()
+            .contains("\"disabled\": true"),
+        "模拟旧版写坏的 gateway.json"
+    );
+
+    let loaded = store.load().unwrap();
+    let provider = loaded.provider("cred-heal-load").unwrap();
+    assert!(provider.credentials.settings.is_empty());
+    assert_eq!(
+        order(&provider.relay, "gpt-a", &provider.credentials, None),
+        [key_pool::OFFICIAL_KEY_ID]
+    );
+    assert!(
+        !std::fs::read_to_string(&store.path)
+            .unwrap()
+            .contains("\"disabled\": true"),
+        "加载自愈后应写回磁盘，避免残留坏状态"
+    );
+}
