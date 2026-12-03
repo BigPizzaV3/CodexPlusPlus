@@ -2114,6 +2114,10 @@ fn find_history_base_dependent(
             continue;
         };
         let self_uuid = rollout_uuid_from_path(path).or(meta_id);
+        // issue #3419：meta_id 是逻辑对话 ID。候选文件的 meta_id 属于目标对话时，
+        // 它是同一对话自身的历史续接段（而非外部分支），不能作为删除拒绝方；
+        // 但仍要记录 parent_of，使经它续接的外部会话继续被识别和保护。
+        let is_internal_continuation = meta_id.is_some_and(|id| targets.contains(&id));
         let label = db_id
             .clone()
             .or_else(|| self_uuid.map(|id| id.to_string()))
@@ -2127,6 +2131,10 @@ fn find_history_base_dependent(
             if !targets.contains(&self_uuid) {
                 parent_of.insert(self_uuid, base_uuid);
             }
+        }
+        // 同一对话的内部续接段不算外部引用方，不应阻止删除（issue #3419）。
+        if is_internal_continuation {
+            continue;
         }
         direct_edges.push((label, base_uuid));
     }
@@ -2534,8 +2542,131 @@ mod history_base_delete_guard_tests {
         db
     }
 
+    fn write_meta(path: &Path, payload: Value) {
+        fs::write(
+            path,
+            format!("{}\n", json!({"type": "session_meta", "payload": payload})),
+        )
+        .unwrap();
+    }
+
+    /// issue #3419：同一逻辑对话的三段历史 T / R1 / R2（`session_meta.payload.id` 均为 T），
+    /// 数据库只有 T 一行且 `rollout_path` 指向 R2。R1 → T 是对话自身的续接段，
+    /// 不是外部分支，不应阻止删除。
+    #[test]
+    fn permanent_delete_allows_same_conversation_continuation_segments() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        let db = create_threads_db(&db_path);
+
+        let logical = "00000000-0000-4000-8000-000000000e01";
+        let base_seg = "00000000-0000-4000-8000-000000000e02";
+        let mid_seg = "00000000-0000-4000-8000-000000000e03";
+        let leaf_seg = "00000000-0000-4000-8000-000000000e04";
+        let base_path = sessions.join(format!("rollout-2026-12-03T09-00-00-{base_seg}.jsonl"));
+        let mid_path = sessions.join(format!("rollout-2026-12-03T09-30-00-{mid_seg}.jsonl"));
+        let leaf_path = sessions.join(format!("rollout-2026-12-03T10-00-00-{leaf_seg}.jsonl"));
+        write_meta(&base_path, json!({"id": logical}));
+        write_meta(
+            &mid_path,
+            json!({"id": logical, "history_base": {"thread_id": logical}}),
+        );
+        write_meta(
+            &leaf_path,
+            json!({"id": logical, "history_base": {"thread_id": mid_seg}}),
+        );
+        db.execute(
+            "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+            [logical, leaf_path.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(db);
+
+        let adapter = SQLiteStorageAdapter::new(
+            db_path,
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home);
+
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(
+            result.status,
+            DeleteStatus::LocalDeleted,
+            "内部续接段不应阻止删除：{}",
+            result.message
+        );
+        assert!(!leaf_path.exists(), "当前 rollout 文件应被删除");
+        assert!(
+            base_path.exists() && mid_path.exists(),
+            "不在数据库 rollout_path 中的历史段不应被误删"
+        );
+    }
+
+    /// 对照：外部会话仍经中间续接段引用目标历史时，继续拒绝删除（issue #3419）。
+    #[test]
+    fn permanent_delete_still_blocks_external_fork_of_continuation_segment() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        let db = create_threads_db(&db_path);
+
+        let logical = "00000000-0000-4000-8000-000000000d01";
+        let mid_seg = "00000000-0000-4000-8000-000000000d03";
+        let leaf_seg = "00000000-0000-4000-8000-000000000d04";
+        let external = "00000000-0000-4000-8000-000000000d05";
+        let mid_path = sessions.join(format!("rollout-2026-12-03T09-30-00-{mid_seg}.jsonl"));
+        let leaf_path = sessions.join(format!("rollout-2026-12-03T10-00-00-{leaf_seg}.jsonl"));
+        let external_path = sessions.join(format!("rollout-2026-12-03T11-00-00-{external}.jsonl"));
+        write_meta(
+            &mid_path,
+            json!({"id": logical, "history_base": {"thread_id": logical}}),
+        );
+        write_meta(
+            &leaf_path,
+            json!({"id": logical, "history_base": {"thread_id": mid_seg}}),
+        );
+        write_meta(
+            &external_path,
+            json!({"id": external, "history_base": {"thread_id": mid_seg}}),
+        );
+        for (id, path) in [(logical, &leaf_path), (external, &external_path)] {
+            db.execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                [id, path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let adapter = SQLiteStorageAdapter::new(
+            db_path,
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home);
+
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains("forked history still references it"),
+            "外部分支引用仍应拒绝删除：{}",
+            result.message
+        );
+        assert!(
+            result.message.contains(external),
+            "应指出外部引用方：{}",
+            result.message
+        );
+        assert!(leaf_path.exists(), "被拒绝时不应删除 rollout 文件");
+    }
+
     #[test]
     fn permanent_delete_rejects_directly_and_indirectly_referenced_history_bases() {
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join(".codex");
         let sessions = home.join("sessions");
