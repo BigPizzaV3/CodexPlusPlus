@@ -12363,11 +12363,28 @@ fn apply_chat_reasoning_options(
 }
 
 fn reasoning_requested(body: &Value) -> Option<bool> {
+    // Responses 的嵌套形状优先，保持既有行为。
     if let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str) {
         return Some(!matches!(
             effort.trim().to_ascii_lowercase().as_str(),
             "none" | "off" | "disabled"
         ));
+    }
+    // `reasoning_effort` 是 OpenAI Chat Completions 的官方扁平字段。对本进程的网关入口是
+    // 防御性冗余：`chat_inbound` 自 #3302 起就优先读扁平字段并转成嵌套形状，从网关进来的
+    // 请求到不了这里。但 `apply_chat_reasoning_options` 也可能被直接喂 Chat 形状的请求体，
+    // 那时只认嵌套形状就会把档位丢掉。
+    if let Some(value) = body.get("reasoning_effort") {
+        if let Some(effort) = value.as_str() {
+            return Some(!matches!(
+                effort.trim().to_ascii_lowercase().as_str(),
+                "none" | "off" | "disabled"
+            ));
+        }
+        // 显式 `"reasoning_effort": null` 视同没开；其余类型沿用下面的 reasoning 判据。
+        if value.is_null() {
+            return Some(false);
+        }
     }
 
     body.get("reasoning").map(|value| !value.is_null())
@@ -12413,8 +12430,11 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
     }
 
     match style {
+        // DeepSeek 只有 low / high / max 三档（Codex++ 自己的 catalog 也是这么写的）。
+        // 只把上游没有的 medium 收敛到 high；low 必须留在 low，否则选了「低」也按 high 跑。
         ChatReasoningStyle::DeepSeek => match effort.as_str() {
             "max" | "xhigh" => Some("max"),
+            "minimal" | "low" => Some("low"),
             _ => Some("high"),
         },
         ChatReasoningStyle::LowHigh => match effort.as_str() {

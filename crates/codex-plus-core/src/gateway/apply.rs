@@ -1036,6 +1036,10 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         // 纯文本模型也宣称收图，供应商里声明了收图的模型反而丢掉声明。
         "input_modalities",
         "supports_image_detail_original",
+        // 单次输出上限：写 DSH/Pi 配置时优先用它，没有才按窗口推算。
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output_tokens",
     ] {
         if let Some(value) = entry.get(key).filter(|value| !value.is_null()) {
             fields.insert(key.to_string(), value.clone());
@@ -1065,6 +1069,12 @@ pub struct ModelEntryCatalogCaps {
     pub input_modalities: Vec<String>,
     /// 目录条目的 `supported_reasoning_levels` 是否非空（模型组取第一个成员，与目录一致）。
     pub reasoning: bool,
+    /// 目录条目的 `default_reasoning_level`：选择器的初始档。取第一个声明了它的成员，
+    /// 且必须落在该项自己的档位表里（写进 DSH 配置时，不在表里会让整条路由不可用）。
+    pub default_reasoning_level: Option<String>,
+    /// 目录条目的单次输出上限：多家声明过的取最小值（与窗口取最小一致，宁小勿大）。
+    /// 都没声明时为空，写入端再按窗口推算。
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
@@ -1119,26 +1129,53 @@ pub fn model_entry_catalog_caps(
         .filter(|modality| !modality.is_empty())
         .map(str::to_string)
         .collect();
-    let reasoning = member_fields
+    // 该项声明的思考档位名（模型组取第一个成员，与目录口径一致）。
+    let declared_levels: Vec<String> = member_fields
         .first()
         .and_then(|fields| fields.get("supported_reasoning_levels"))
         .and_then(Value::as_array)
-        .is_some_and(|levels| {
-            levels.iter().any(|level| {
-                level
-                    .as_str()
-                    .map(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        level
-                            .get("effort")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| !name.trim().is_empty())
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| {
+                    level.as_str().or_else(|| {
+                        level.get("effort").and_then(Value::as_str)
                     })
-            })
-        });
+                })
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let reasoning = !declared_levels.is_empty();
+    // 默认档：取第一个声明了它的成员，且必须落在上面那张表里——不在表里的档位写进
+    // DSH 配置会让整条路由不可用，宁可不给。
+    let default_reasoning_level = member_fields
+        .iter()
+        .find_map(|fields| {
+            fields
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|level| !level.is_empty())
+                .map(str::to_string)
+        })
+        .filter(|level| declared_levels.iter().any(|known| known == level));
+    // 输出上限：多家声明过的取最小值，与窗口取最小一致（宁小勿大，保证每家都装得下）。
+    let max_output_tokens = member_fields
+        .iter()
+        .filter_map(|fields| {
+            ["max_output_tokens", "max_completion_tokens", "output_tokens"]
+                .iter()
+                .find_map(|key| fields.get(*key).and_then(Value::as_u64))
+        })
+        .min();
     ModelEntryCatalogCaps {
         input_modalities,
         reasoning,
+        default_reasoning_level,
+        max_output_tokens,
     }
 }
 

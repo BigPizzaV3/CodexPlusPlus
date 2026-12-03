@@ -328,6 +328,19 @@ fn convert_tool_choice(choice: &Value) -> Option<Value> {
 }
 
 /// 推理强度：Chat 的 `reasoning_effort`，或 OpenRouter 风格的 `reasoning.effort`。
+///
+/// `max` 原样保留，不再折成 `xhigh`。两者不是同一档：`xhigh` 是 Codex/Responses 的
+/// 档位名，`max` 是 DeepSeek 一类上游真实存在的档位，pi-ai 也会直接发（DSH 的
+/// `reasoningEfforts` 就把 `max` 写成 `max`）。
+///
+/// 早先 `max` 折成 `xhigh` 的问题不在「Chat 客户端没有出站收敛」——出站会经过
+/// [`crate::protocol_proxy::apply_chat_reasoning_options`]，按供应商方言收敛 `xhigh`：
+/// 标准 OpenAI 协议（Default 方言）原样 `xhigh`，未开且型号含 `deepseek`（DeepSeek 方言）
+/// 映射回 `max`。所以 `max → xhigh → max` 在 DeepSeek 方言上是闭环，在 Default 方言上
+/// 才断。同一版本换个供应商开关，结论会反过来。
+///
+/// 入站保留原值后，档位名从入口到出口始终一致，各家按自己的方言收敛，不再依赖
+/// 「入站改一个名、出站再改回来」这种互补关系。
 fn reasoning_effort(object: &Map<String, Value>) -> Option<String> {
     let effort = object
         .get("reasoning_effort")
@@ -340,8 +353,7 @@ fn reasoning_effort(object: &Map<String, Value>) -> Option<String> {
         .trim()
         .to_ascii_lowercase();
     Some(match effort.as_str() {
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => effort,
-        "max" => "xhigh".to_string(),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => effort,
         _ => "medium".to_string(),
     })
 }
@@ -817,6 +829,40 @@ mod tests {
         let plain = chat_to_responses(&json!({ "model": "m", "messages": [] })).unwrap();
         assert!(plain.get("reasoning").is_none());
         assert!(plain.get("text").is_none());
+    }
+
+    /// `max` 是 DSH 这类 pi-ai 客户端会真的发出来的档位名，它和 `xhigh` 不是同一档。
+    /// 早先这里把它折成 `xhigh`，Chat 客户端出站又没有档位收敛，上游收到不认识的
+    /// `xhigh` 就按默认档（通常 high）跑，用户选了 max 实际跑 high。
+    #[test]
+    fn reasoning_effort_keeps_max_distinct_from_xhigh() {
+        for effort in ["max", "xhigh", "high", "low", "medium", "minimal", "none"] {
+            let body = chat_to_responses(&json!({
+                "model": "m",
+                "messages": [],
+                "reasoning_effort": effort,
+            }))
+            .unwrap();
+            assert_eq!(body["reasoning"]["effort"], effort, "flat {effort} 应原样保留");
+
+            let nested = chat_to_responses(&json!({
+                "model": "m",
+                "messages": [],
+                "reasoning": { "effort": effort },
+            }))
+            .unwrap();
+            assert_eq!(nested["reasoning"]["effort"], effort, "nested {effort} 应原样保留");
+        }
+
+        // `ultra` 不是 pi-ai 认可的档位名（见 `dsh_reasoning_efforts` 的说明），
+        // 入站不认识它就按 medium 处理，不把陌生词透传给上游。
+        let body = chat_to_responses(&json!({
+            "model": "m",
+            "messages": [],
+            "reasoning_effort": "ultra",
+        }))
+        .unwrap();
+        assert_eq!(body["reasoning"]["effort"], "medium");
     }
 
     #[test]
