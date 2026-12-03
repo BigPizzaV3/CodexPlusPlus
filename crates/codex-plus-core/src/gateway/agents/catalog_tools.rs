@@ -302,17 +302,47 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
     thinking.then_some(Value::Object(efforts))
 }
 
+/// 把一份档位表里的档位名映射成 pi-ai 的写法，供路由级 `reasoning` 使用。
+///
+/// 目录里的档位名（`none` / `low` / `high` / `max` / `ultra`）与 pi-ai 的档位名
+/// （`off` / `low` / `medium` / `high` / `xhigh` / `max`）不是同一套，而且每个模型声明过
+/// 的档位不一定包含默认档：只在表里真有对应档位时才给，否则交给上游默认。
+fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
+    let table = efforts.as_object()?;
+    let candidates: &[&str] = match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "high", "low"],
+        "high" => &["high", "medium", "low"],
+        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
+        _ => &["medium"],
+    };
+    candidates
+        .iter()
+        .find(|candidate| table.contains_key(**candidate))
+        .map(|candidate| (*candidate).to_string())
+}
+
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
     let models: Vec<Value> = wiring
         .models
         .iter()
         .map(|model| {
-            // pi-ai 的模型条目缺 `input` 时只当文本模型，dsh 就不让发图（#3042）。
-            // 网关的 Chat 入站会把 image_url 转成 input_image，图片按各供应商的图片处理设置走，
-            // 与 Codex 侧一样声明可收图。
-            let mut entry = json!({ "id": model.id, "name": model.display_name, "input": ["text", "image"] });
+            // `input` 按目录声明的模态写：上游没声明时回退「文本+图片」（#3042——缺省只当
+            // 文本模型，dsh 就不让发图）。声明了纯文本的模型不再宣称收图。
+            let modalities: Vec<String> = if model.input_modalities.is_empty() {
+                vec!["text".to_string(), "image".to_string()]
+            } else {
+                model.input_modalities.clone()
+            };
+            let mut entry = json!({ "id": model.id, "name": model.display_name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
+            }
+            // 有真实输出上限就用它，没有才按窗口推算。
+            if let Some(max) = model.max_output_tokens {
+                entry["maxTokens"] = json!(max);
+            } else if let Some(window) = model.context_window {
                 entry["maxTokens"] = json!(output_limit(window));
             }
             // 有档位元数据才写：选择器只给声明过档位的模型显示「推理强度」。
@@ -323,13 +353,27 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
             entry
         })
         .collect();
-    let route = json!({
+    // 默认档位写在路由上（pi-ai 的模型条目没有这个字段）。取主模型声明过的默认档，且必须
+    // 落在它自己的档位表里——写进去一个它没有的档位会让整条路由不可用，所以校验不过就不写。
+    let default_effort = wiring
+        .models
+        .iter()
+        .find(|model| model.id == wiring.default_model)
+        .and_then(|model| {
+            let efforts = dsh_reasoning_efforts(&model.reasoning_levels)?;
+            let level = model.default_reasoning_level.as_deref()?;
+            dsh_default_effort(&efforts, level)
+        });
+    let mut route = json!({
         "displayName": PROVIDER_NAME,
         "apiKeyEnv": DSH_KEY_ENV,
         "api": "openai-completions",
         "baseURL": wiring.v1(),
         "models": models,
     });
+    if let Some(level) = default_effort {
+        route["reasoning"] = json!(level);
+    }
     let mut config = YamlDoc::parse(user_config.unwrap_or_default());
     yaml_set_child(&mut config, "providers", PROVIDER_ID, Some(&route));
 
@@ -2050,6 +2094,8 @@ mod tests {
                     reasoning_levels: Vec::new(),
                     input_modalities: Vec::new(),
                     supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
@@ -2058,6 +2104,8 @@ mod tests {
                     reasoning_levels: Vec::new(),
                     input_modalities: Vec::new(),
                     supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
             ],
         }
@@ -2385,6 +2433,56 @@ mod tests {
         // 只有 none、或没有档位：不写，pi-ai 不接受只有 off 的表
         assert_eq!(dsh_reasoning_efforts(&levels(&["none"])), None);
         assert_eq!(dsh_reasoning_efforts(&[]), None);
+    }
+
+    /// `dsh_block` 按模型资料写能力：`input` 用声明的模态、`maxTokens` 用真实输出上限、
+    /// 默认档位写到路由级 `reasoning` 上。上游没声明时保持旧行为（回退文本+图片、按窗口推算）。
+    #[test]
+    fn dsh_block_maps_declared_capabilities() {
+        let mut model = wiring("dsh");
+        model.models[0].input_modalities = vec!["text".to_string()];
+        model.models[0].max_output_tokens = Some(8_192);
+        model.models[0].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string(), "max".to_string()];
+        model.models[0].default_reasoning_level = Some("max".to_string());
+        // 夹具第二项也要声明，否则它仍按「没声明」回退 text+image，干扰下面的断言。
+        model.models[1].input_modalities = vec!["text".to_string()];
+        let block = dsh_block(&model, None);
+
+        // 只声明了文本就不再宣称收图（旧行为是硬编码 text+image）。
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(!block.contains("- \"image\""), "纯文本模型不该写 image：{block}");
+        // 有真实输出上限时不再按窗口推算。
+        assert!(block.contains("maxTokens: 8192"), "{block}");
+        // 默认档位写在路由上，且落在模型自己的档位表里。
+        assert!(block.contains("reasoning: \"max\""), "{block}");
+
+        // 目录默认档不在自己的档位表里时不写，pi-ai 会拒绝整条路由。
+        let mut mismatch = wiring("dsh");
+        mismatch.models[0].reasoning_levels = vec!["none".to_string(), "low".to_string()];
+        mismatch.models[0].default_reasoning_level = Some("max".to_string());
+        assert!(!dsh_block(&mismatch, None).contains("reasoning: \"max\""));
+
+        // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
+        let plain = dsh_block(&wiring("dsh"), None);
+        assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// 默认档位映射：目录的档位名和 pi-ai 的档位名不是同一套，只在表里真有对应档位时才给。
+    #[test]
+    fn dsh_default_effort_maps_only_present_levels() {
+        let names: Vec<String> = ["none", "low", "high", "max"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let efforts = dsh_reasoning_efforts(&names).unwrap();
+        assert_eq!(dsh_default_effort(&efforts, "max").as_deref(), Some("max"));
+        assert_eq!(dsh_default_effort(&efforts, "ultra").as_deref(), Some("max"));
+        assert_eq!(dsh_default_effort(&efforts, "high").as_deref(), Some("high"));
+        assert_eq!(dsh_default_effort(&efforts, "low").as_deref(), Some("low"));
+        assert_eq!(dsh_default_effort(&efforts, "none").as_deref(), Some("off"));
+        // 表里没有 medium：退到 high，而不是凭空写一个 pi-ai 不认的组合。
+        assert_eq!(dsh_default_effort(&efforts, "medium").as_deref(), Some("high"));
     }
 
     #[test]
