@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 type NavigationHandler = Arc<dyn Fn(Value) -> Result<()> + Send + Sync>;
 static NAVIGATION_HANDLER: OnceLock<Mutex<Option<NavigationHandler>>> = OnceLock::new();
@@ -68,12 +69,14 @@ impl StartupReply {
     fn send(self, result: Result<()>) -> std::result::Result<(), mpsc::SendError<Result<()>>> {
         if result.is_ok() {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.ready = true;
-            record_session_probe(
-                &state.options,
-                state.status_started_at_ms,
-                state.launch_extra_args.clone(),
-            );
+            if !state.closing {
+                state.ready = true;
+                record_session_probe(
+                    &state.options,
+                    state.status_started_at_ms,
+                    state.launch_extra_args.clone(),
+                );
+            }
         }
         self.reply.send(result)
     }
@@ -198,20 +201,19 @@ enum RuntimeCommand {
     Shutdown(SessionReply),
 }
 
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct EmbeddedSession {
-    stop: tokio::sync::oneshot::Sender<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: std::thread::JoinHandle<()>,
-    finished: tokio::sync::oneshot::Receiver<()>,
+    finished: Option<tokio::sync::oneshot::Receiver<()>>,
     state: Arc<Mutex<SessionState>>,
 }
 
 impl EmbeddedSession {
-    fn is_finished(&mut self) -> bool {
+    fn is_finished(&self) -> bool {
         self.thread.is_finished()
-            || !matches!(
-                self.finished.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            )
     }
 
     fn spawn(
@@ -246,9 +248,13 @@ impl EmbeddedSession {
                     Ok(runtime) => {
                         tokio::task::LocalSet::new()
                             .block_on(&runtime, runner(options, cancelled, ready));
+                        let backend_shutdown = runtime.block_on(
+                            codex_plus_core::extension_backend::stop_current_runtime_backends(),
+                        );
                         // 核心 helper/CDP 会 spawn 附属任务。销毁 session runtime 后再通知完成，
                         // 避免它们在 GUI 留存期间跨到下次启动。
                         drop(runtime);
+                        drop(backend_shutdown);
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error.into()));
@@ -257,25 +263,46 @@ impl EmbeddedSession {
                 let _ = done.send(());
             })?;
         Ok(Self {
-            stop,
+            stop: Some(stop),
             thread,
-            finished,
+            finished: Some(finished),
             state,
         })
     }
 
-    async fn join(self) -> Result<()> {
-        tokio::task::spawn_blocking(move || self.thread.join())
-            .await?
-            .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
+    fn request_stop(&mut self) {
+        mark_session_closing(&self.state);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
     }
+}
 
-    async fn stop(self) -> Result<()> {
-        let _ = self.stop.send(());
-        tokio::task::spawn_blocking(move || self.thread.join())
-            .await?
-            .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
+async fn finish_session(session: &mut Option<EmbeddedSession>, timeout: Duration) -> Result<()> {
+    let Some(current) = session.as_ref() else {
+        return Ok(());
+    };
+    // Keep ownership on timeout. A later Start must not overlap this session.
+    tokio::time::timeout(timeout, async {
+        while !current.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("旧 Codex 会话在 {} 秒内未完成清理", timeout.as_secs_f32()))?;
+    let current = session.take().expect("finished session is still owned");
+    clear_session_probe();
+    current
+        .thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("Codex session 运行时异常退出"))
+}
+
+async fn stop_session(session: &mut Option<EmbeddedSession>, timeout: Duration) -> Result<()> {
+    if let Some(current) = session.as_mut() {
+        current.request_stop();
     }
+    finish_session(session, timeout).await
 }
 
 struct RuntimeWorker {
@@ -285,6 +312,14 @@ struct RuntimeWorker {
 
 impl RuntimeWorker {
     fn spawn(runner: SessionRunner, activate: ActivationRunner) -> Result<Self> {
+        Self::spawn_with_stop_timeout(runner, activate, SESSION_STOP_TIMEOUT)
+    }
+
+    fn spawn_with_stop_timeout(
+        runner: SessionRunner,
+        activate: ActivationRunner,
+        stop_timeout: Duration,
+    ) -> Result<Self> {
         let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (ready, initialized) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -303,7 +338,7 @@ impl RuntimeWorker {
                 let _ = ready.send(Ok(()));
                 // LaunchHooks 的 future 不要求 Send，始终留在专用线程的 LocalSet。
                 tokio::task::LocalSet::new()
-                    .block_on(&runtime, runtime_commands(receiver, runner, activate));
+                    .block_on(&runtime, runtime_commands(receiver, runner, activate, stop_timeout));
             })?;
         if let Err(error) = initialized.recv().context("Codex++ 后台运行时初始化失败")? {
             let _ = thread.join();
@@ -368,10 +403,18 @@ fn runtime_commands_sender() -> Result<tokio::sync::mpsc::UnboundedSender<Runtim
 
 fn send_runtime_command(command: impl FnOnce(SessionReply) -> RuntimeCommand) -> Result<()> {
     let (reply, result) = mpsc::channel();
+    let command = command(reply);
+    let is_stop = matches!(&command, RuntimeCommand::Stop(_));
     runtime_commands_sender()?
-        .send(command(reply))
+        .send(command)
         .map_err(|_| anyhow::anyhow!("Codex++ 后台运行时已退出"))?;
-    result.recv().context("Codex++ 后台运行时未返回结果")?
+    if is_stop {
+        result
+            .recv_timeout(SESSION_STOP_TIMEOUT + Duration::from_secs(3))
+            .context("等待 Codex++ 后台停止命令返回超时或连接已断开")?
+    } else {
+        result.recv().context("Codex++ 后台运行时未返回结果")?
+    }
 }
 
 /// 启动官方 Codex 并等待增强初始化完成；宿主应从 blocking 工作线程调用。
@@ -483,7 +526,9 @@ fn shutdown_worker(current: RuntimeWorker) -> Result<()> {
         .send(RuntimeCommand::Shutdown(reply))
         .is_ok();
     let cleanup = if sent {
-        result.recv().context("Codex++ 后台运行时未返回退出结果")?
+        result
+            .recv_timeout(SESSION_SHUTDOWN_TIMEOUT + Duration::from_secs(2))
+            .context("等待 Codex++ 后台退出结果超时或连接已断开")?
     } else {
         Ok(())
     };
@@ -498,6 +543,7 @@ async fn runtime_commands(
     mut commands: tokio::sync::mpsc::UnboundedReceiver<RuntimeCommand>,
     runner: SessionRunner,
     activate: ActivationRunner,
+    stop_timeout: Duration,
 ) {
     let mut session: Option<EmbeddedSession> = None;
     loop {
@@ -506,9 +552,8 @@ async fn runtime_commands(
             command = commands.recv() => {
                 match command {
                     Some(RuntimeCommand::Start(options, requested_at_ms, attach_only, ready)) => {
-                        if session.as_mut().is_some_and(EmbeddedSession::is_finished) {
-                            if let Some(previous) = session.take() { let _ = previous.join().await; }
-                            clear_session_probe();
+                        if session.as_ref().is_some_and(EmbeddedSession::is_finished) {
+                            let _ = finish_session(&mut session, stop_timeout).await;
                         }
                         if let Some(current) = &session {
                             let current_options = {
@@ -517,7 +562,7 @@ async fn runtime_commands(
                                     let _ = ready.send(Err(StartupBusy.into()));
                                     continue;
                                 }
-                                state.ready.then(|| (state.options.clone(), state.status_started_at_ms, state.launch_extra_args.clone()))
+                                (state.ready && !state.closing).then(|| (state.options.clone(), state.status_started_at_ms, state.launch_extra_args.clone()))
                             };
                             if let Some((current_options, started_at_ms, launch_extra_args)) = current_options {
                                 let result = if attach_only { Ok(()) } else { activate(current_options.clone(), started_at_ms, current.state.clone()).await };
@@ -531,9 +576,11 @@ async fn runtime_commands(
                             }
                         }
                         // 先等退出中的会话释放 helper/runtime，再走完整启动；不取消已开始的恢复事务。
-                        if let Some(previous) = session.take() {
-                            let _ = previous.join().await;
-                            clear_session_probe();
+                        if let Err(error) = finish_session(&mut session, stop_timeout).await
+                            && session.is_some()
+                        {
+                            let _ = ready.send(Err(error));
+                            continue;
                         }
                         match EmbeddedSession::spawn(options, requested_at_ms, attach_only, ready.clone(), runner.clone()) {
                             Ok(current) => session = Some(current),
@@ -541,29 +588,29 @@ async fn runtime_commands(
                         }
                     }
                     Some(RuntimeCommand::Stop(reply)) => {
-                        let result = match session.take() { Some(current) => current.stop().await, None => Ok(()) };
-                        clear_session_probe();
+                        let result = stop_session(&mut session, stop_timeout).await;
                         let _ = reply.send(result);
                     }
                     Some(RuntimeCommand::Shutdown(reply)) => {
-                        let result = match session.take() { Some(current) => current.stop().await, None => Ok(()) };
-                        clear_session_probe();
+                        let result = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT)).await;
                         let _ = reply.send(result);
                         break;
                     }
                     None => {
-                        if let Some(current) = session.take() { let _ = current.stop().await; }
-                        clear_session_probe();
+                        let _ = stop_session(&mut session, stop_timeout.min(SESSION_SHUTDOWN_TIMEOUT)).await;
                         break;
                     }
                 }
             }
             _ = async {
-                if let Some(current) = &mut session { let _ = (&mut current.finished).await; }
+                if let Some(finished) = session.as_mut().and_then(|current| current.finished.as_mut()) { let _ = finished.await; }
                 else { std::future::pending::<()>().await; }
             } => {
-                if let Some(current) = session.take() { let _ = current.join().await; }
-                clear_session_probe();
+                if let Some(current) = session.as_mut() {
+                    current.finished = None;
+                    mark_session_closing(&current.state);
+                }
+                let _ = finish_session(&mut session, stop_timeout).await;
             }
         }
     }
@@ -2801,12 +2848,65 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(std::fs::read(fixture.path().join("completed")).unwrap(), b"ok");
+            if cfg!(windows) {
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+            }
             return;
         }
         let launched = Arc::new(AtomicUsize::new(0));
         let cleaned = Arc::new(AtomicUsize::new(0));
         let activations = Arc::new(AtomicUsize::new(0));
         let connections_dropped = Arc::new(AtomicUsize::new(0));
+        #[cfg(windows)]
+        let node_fixture = codex_plus_core::extension_node::require_node()
+            .ok()
+            .map(|node| {
+                let root = PathBuf::from(child_root.as_ref().unwrap());
+                let user = root.join("user");
+                let extension = user.join("restart-probe");
+                std::fs::create_dir_all(&extension).unwrap();
+                std::fs::write(
+                    extension.join("codexpp.json"),
+                    r#"{"id":"restart-probe","name":"Restart probe","backend":{"script":"backend.mjs"}}"#,
+                )
+                .unwrap();
+                std::fs::write(
+                    extension.join("backend.mjs"),
+                    "export default () => ({ pid: () => process.pid });",
+                )
+                .unwrap();
+                let manager = UserScriptManager::new(
+                    root.join("builtin"),
+                    user,
+                    root.join("user_scripts.json"),
+                );
+                (node, manager, Arc::new(Mutex::new(Vec::<u32>::new())))
+            });
+        #[cfg(windows)]
+        let assert_backend_exited = |index: usize| {
+            use std::os::windows::process::CommandExt;
+            let Some((node, _, processes)) = &node_fixture else {
+                println!("Node unavailable; skipped the launcher child-process check");
+                return;
+            };
+            let pid = processes.lock().unwrap()[index];
+            let result = std::process::Command::new(node)
+                .args(["-e", r#"
+                  const deadline = Date.now() + 1500;
+                  const poll = () => {
+                    try { process.kill(Number(process.argv[1]), 0); }
+                    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+                    if (Date.now() >= deadline) process.exit(1);
+                    else setTimeout(poll, 25);
+                  };
+                  poll();
+                "#, &pid.to_string()])
+                .creation_flags(codex_plus_core::windows_create_no_window())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "Node backend PID {pid} remained after session cleanup");
+            println!("Node backend PID {pid} exited");
+        };
         struct ConnectionGuard(Arc<AtomicUsize>);
         impl Drop for ConnectionGuard {
             fn drop(&mut self) {
@@ -2817,10 +2917,14 @@ mod tests {
             let launched = launched.clone();
             let cleaned = cleaned.clone();
             let connections_dropped = connections_dropped.clone();
+            #[cfg(windows)]
+            let node_fixture = node_fixture.clone();
             Arc::new(move |_, stop, ready| {
                 let launched = launched.clone();
                 let cleaned = cleaned.clone();
                 let connections_dropped = connections_dropped.clone();
+                #[cfg(windows)]
+                let node_fixture = node_fixture.clone();
                 Box::pin(async move {
                     // Rc 横跨 await，验证宿主无需把 ?Send hook future 送进多线程 executor。
                     let local = std::rc::Rc::new(1);
@@ -2830,6 +2934,21 @@ mod tests {
                         std::future::pending::<()>().await;
                     });
                     tokio::task::yield_now().await;
+                    #[cfg(windows)]
+                    if let Some((_, manager, processes)) = node_fixture {
+                        let reply = codex_plus_core::extension_backend::call(
+                            &manager,
+                            "user:restart-probe",
+                            "pid",
+                            Value::Null,
+                            Duration::from_secs(3),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                        let pid = u32::try_from(reply.as_u64().unwrap()).unwrap();
+                        processes.lock().unwrap().push(pid);
+                    }
                     ready.state.lock().unwrap().launch_extra_args =
                         Some(vec!["--user-data-dir=C:\\test\\started-instance".to_string()]);
                     ready.send(Ok(())).unwrap();
@@ -2877,6 +2996,8 @@ mod tests {
         send_test_command(&worker, RuntimeCommand::Stop).unwrap();
         assert_eq!(cleaned.load(Ordering::SeqCst), 1);
         assert_eq!(connections_dropped.load(Ordering::SeqCst), 1);
+        #[cfg(windows)]
+        assert_backend_exited(0);
         send_test_command(&worker, |reply| {
             test_start_command(LaunchOptions::default(), reply)
         })
@@ -2886,6 +3007,8 @@ mod tests {
         worker.thread.join().unwrap();
         assert_eq!(cleaned.load(Ordering::SeqCst), 2);
         assert_eq!(connections_dropped.load(Ordering::SeqCst), 2);
+        #[cfg(windows)]
+        assert_backend_exited(1);
         std::fs::write(PathBuf::from(child_root.unwrap()).join("completed"), b"ok").unwrap();
     }
 
@@ -2913,6 +3036,55 @@ mod tests {
         send_test_command(&worker, RuntimeCommand::Stop).unwrap();
         send_test_command(&worker, RuntimeCommand::Shutdown).unwrap();
         worker.thread.join().unwrap();
+    }
+
+    #[test]
+    fn stop_timeout_preserves_the_old_session_until_its_blocking_work_finishes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(Some(blocked));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = launches.clone();
+        let runner: SessionRunner = Arc::new(move |_, stop, ready| {
+            let wait = blocked.lock().unwrap().take();
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let blocking_task = wait.map(|wait| {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = wait.recv();
+                    })
+                });
+                ready.send(Ok(())).unwrap();
+                let _ = stop.await;
+                if let Some(task) = blocking_task {
+                    task.await.unwrap();
+                }
+            })
+        });
+        let worker = RuntimeWorker::spawn_with_stop_timeout(
+            runner,
+            Arc::new(|_, _, _| panic!("a stopping session must not be activated")),
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        let start = |reply| test_start_command(LaunchOptions::default(), reply);
+        send_test_command(&worker, start).unwrap();
+
+        let stopped = send_test_command(&worker, RuntimeCommand::Stop);
+        let premature_start = send_test_command(&worker, start);
+        let launches_while_stopping = launches.load(Ordering::SeqCst);
+        release.send(()).unwrap();
+        send_test_command(&worker, RuntimeCommand::Stop).unwrap();
+        send_test_command(&worker, start).unwrap();
+        let launches_after_cleanup = launches.load(Ordering::SeqCst);
+        send_test_command(&worker, RuntimeCommand::Shutdown).unwrap();
+        worker.thread.join().unwrap();
+
+        assert!(stopped.unwrap_err().to_string().contains("未完成清理"));
+        assert!(premature_start.unwrap_err().to_string().contains("未完成清理"));
+        assert_eq!(launches_while_stopping, 1);
+        assert_eq!(launches_after_cleanup, 2);
     }
 
     #[test]
