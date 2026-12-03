@@ -94,6 +94,44 @@ fn catalog_slugs(catalog: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// 成员模型列表里混进从聚合目录复制来的已发布 ID（`cpx-<聚合>/模型`）时，
+/// 原样发布会产生双前缀条目（`cpx-<成员>/cpx-<聚合>/模型`），选择器里出现同名重复、
+/// 数量对不上直连模式；且 `cpx-` 带分隔符是保留命名空间，上游根本不认识这个模型名。
+/// 应剐到裸名与手写条目归并。
+#[test]
+fn copied_aggregate_ids_in_member_list_collapse_to_bare_upstream() {
+    let aggregate = aggregate(&["relay-a"], "relay-a");
+    let mut relay_a = member("relay-a", "供应商 A");
+    relay_a.model = "cpx-agg/relay-a-main".to_string();
+    relay_a.model_list = "relay-a-mini\ncpx-agg/relay-a-mini".to_string();
+    let settings = settings(vec![relay_a], &aggregate);
+
+    let catalog = catalog(&settings, &aggregate);
+    let slugs = catalog_slugs(&catalog);
+    assert!(
+        slugs.contains(&"relay-a-main") && slugs.contains(&"relay-a-mini"),
+        "默认成员应按裸名发布：{:?}",
+        slugs
+    );
+    assert!(
+        slugs.iter().all(|slug| !slug.contains("cpx-agg/")),
+        "复制来的聚合 ID 应剐掉归并，不该原样发布：{:?}",
+        slugs
+    );
+
+    // 绑定与请求解析都归并到同一裸名上游。
+    let bindings = active_model_bindings(&settings).unwrap();
+    let bound = bindings
+        .iter()
+        .find(|binding| binding.catalog_model == "cpx-relay-a/relay-a-main")
+        .expect("归并后的模型应有对应绑定");
+    assert_eq!(bound.upstream_model, "relay-a-main");
+    let resolved = resolve_active_model(&settings, "cpx-relay-a/relay-a-main")
+        .unwrap()
+        .expect("归并后的模型应可解析");
+    assert_eq!(resolved.upstream_model, "relay-a-main");
+}
+
 /// 默认成员：显示名仍是裸名（不加「（供应商）」后缀），但分组身份照写——
 /// 它是「默认供应商」分组，不能留空。
 #[test]

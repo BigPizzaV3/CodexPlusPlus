@@ -65,7 +65,7 @@ pub fn active_model_bindings(
     };
     let mut bindings = Vec::new();
     for relay in member_profiles(settings, &aggregate)? {
-        for entry in member_upstream_catalog_entries(relay)? {
+        for entry in member_upstream_catalog_entries(relay, &aggregate.id)? {
             bindings.push(AggregateModelBinding {
                 catalog_model: aggregate_model_id(&relay.id, &entry.slug),
                 relay_id: relay.id.clone(),
@@ -118,7 +118,7 @@ pub fn resolve_active_model(
             anyhow::bail!("聚合成员「{}」当前不可用：成员供应商不存在", member.name);
         };
         let relay = &settings.relay_profiles[relay_index];
-        if let Some(upstream_model) = member_upstream_catalog_entries(relay)?
+        if let Some(upstream_model) = member_upstream_catalog_entries(relay, &aggregate.id)?
             .into_iter()
             .find(|entry| aggregate_model_id(&relay.id, &entry.slug) == catalog_model)
             .map(|entry| entry.slug)
@@ -344,17 +344,29 @@ fn strip_member_model_prefix(relay_id: &str, value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// 成员模型列表里复制来的本聚合已发布 ID（`cpx-<聚合>/模型`）不是真实上游模型名：
+/// `cpx-` 带分隔符是聚合保留命名空间（见 `is_aggregate_model`），原样转发上游必报错。
+/// 剥到裸名，与手写的裸名条目归并，避免选择器出现同名重复、数量对不上直连模式。
+/// 跨成员引用（`cpx-<其他成员>/...`）不受影响，语义保持原样。
+fn strip_copied_aggregate_prefix(aggregate_id: &str, value: &str) -> String {
+    strip_member_model_prefix(aggregate_id, value)
+}
+
 /// 请求解析和绑定列表必须使用与发布目录相同的上游 slug，否则目录中的单层 ID
 /// 会因原始条目仍带本成员前缀而无法解析。保留原始读取入口，供目录先按原配置键
 /// 应用窗口和元数据，再归一化身份，避免已有覆盖配置失效。
 fn member_upstream_catalog_entries(
     profile: &RelayProfile,
+    aggregate_id: &str,
 ) -> anyhow::Result<Vec<ModelCatalogEntry>> {
     let mut seen = HashSet::new();
     Ok(profile_catalog_entries(profile)?
         .into_iter()
         .filter_map(|mut entry| {
-            entry.slug = strip_member_model_prefix(&profile.id, &entry.slug);
+            entry.slug = strip_copied_aggregate_prefix(
+                aggregate_id,
+                &strip_member_model_prefix(&profile.id, &entry.slug),
+            );
             (!entry.slug.is_empty() && seen.insert(entry.slug.clone())).then_some(entry)
         })
         .collect())
@@ -497,16 +509,22 @@ pub fn build_catalog_json(
         // （`model` 在列表最前，与目录原本的优先级一致）。
         let mut seen_upstream = HashSet::new();
         for mut model in payload["models"].as_array().into_iter().flatten().cloned() {
-            let upstream = strip_member_model_prefix(
-                &relay.id,
-                model["slug"].as_str().unwrap_or_default(),
+            let upstream = strip_copied_aggregate_prefix(
+                &aggregate.id,
+                &strip_member_model_prefix(
+                    &relay.id,
+                    model["slug"].as_str().unwrap_or_default(),
+                ),
             );
             if upstream.is_empty() || !seen_upstream.insert(upstream.clone()) {
                 continue;
             }
             let display = {
                 let raw = model["display_name"].as_str().unwrap_or(&upstream).to_string();
-                strip_member_model_prefix(&relay.id, &raw)
+                strip_copied_aggregate_prefix(
+                    &aggregate.id,
+                    &strip_member_model_prefix(&relay.id, &raw),
+                )
             };
             model["slug"] = if is_default_member {
                 json!(upstream)
