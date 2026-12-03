@@ -1,13 +1,15 @@
 //! 大图压缩：请求体里的 base64 data URL 图片超过阈值时，缩放并转成 JPEG，
 //! 避免撑爆上游的请求体上限（413）。默认关闭，按供应商开关（`imageCompress`）。
 //!
-//! 纯 Rust（`image` crate）解码与编码，三平台一致；压缩失败、非图片、解码失败时
-//! 一律原样放行，不阻断请求。压缩结果按原图内容哈希缓存：Codex 每轮都会重发
-//! 完整历史，同一张图在后续请求里命中缓存、输出逐字节一致，不会破坏上游的
-//! 提示词缓存。
+//! 纯 Rust（`image` crate）解码与编码，三平台一致；解码/编码在 `spawn_blocking`
+//! 里执行，单张图 30s 超时。压缩失败、超时、非图片、解码失败时一律原样放行，
+//! 不阻断请求。压缩结果按原图内容哈希缓存：Codex 每轮都会重发完整历史，同一张
+//! 图在后续请求里命中缓存、输出逐字节一致，不会破坏上游的提示词缓存；超时属于
+//! 瞬态情况，不写负缓存。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -20,6 +22,8 @@ pub const IMAGE_COMPRESS_MAX_DIMENSION: u32 = 1600;
 pub const IMAGE_COMPRESS_JPEG_QUALITY: u8 = 60;
 /// 压缩缓存容量（张）。每项存的是压缩后的 data URL（几百 KB 级）。
 const CACHE_CAPACITY: usize = 64;
+/// 单张图的压缩超时；超时原样放行，且属于瞬态情况、不写负缓存。
+const IMAGE_COMPRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 单张图的压缩缓存：键为原图 data URL 的 sha256；值为压缩结果（None 表示不压缩，
 /// 例如解码失败或压缩后更大），负结果同样缓存，避免每轮重复尝试。
@@ -82,12 +86,20 @@ pub async fn compress_image_data_urls(messages: &mut [Value]) -> usize {
             Some(value) => value,
             None => {
                 let source = url.clone();
-                let result = tokio::task::spawn_blocking(move || compress_data_url(&source))
-                    .await
-                    .ok()
-                    .flatten();
-                cache_lock().insert(key, result.clone());
-                result
+                match tokio::time::timeout(
+                    IMAGE_COMPRESS_TIMEOUT,
+                    tokio::task::spawn_blocking(move || compress_data_url(&source)),
+                )
+                .await
+                {
+                    Ok(joined) => {
+                        let value = joined.ok().flatten();
+                        cache_lock().insert(key, value.clone());
+                        value
+                    }
+                    // 超时是瞬态情况（机器忙）：原样放行，不写负缓存，下次请求重试。
+                    Err(_) => None,
+                }
             }
         };
         // 只在结果确实更小时才替换；个别图（高熵纹理）转 JPEG 后可能不降反升。
