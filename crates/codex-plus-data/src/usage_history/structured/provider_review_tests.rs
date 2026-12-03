@@ -930,7 +930,9 @@ fn duplicate_provider_conflicts_cannot_be_masked_by_model_namespace() {
 fn conflicting_saved_attribution_stays_rejected_after_reopen() {
     let at = Local::now().timestamp_millis();
     let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
-    for case in ["model", "provider", "role", "turn", "recorded-provider"] {
+    for case in [
+        "model", "provider", "role", "turn", "recorded-provider", "uncertain-recorded-provider",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut disk = provider_cache::ProviderCache::default();
         disk.open(dir.path(), cutoff).unwrap();
@@ -950,18 +952,21 @@ fn conflicting_saved_attribution_stays_rejected_after_reopen() {
             "role" => conflicting.context_conflicts.role = true,
             "turn" => conflicting.context_conflicts.turn = true,
             "recorded-provider" => conflicting.provider = "supplier-b".into(),
+            "uncertain-recorded-provider" => {
+                conflicting.provider = "supplier-b".into();
+                conflicting.count_uncertain = true;
+            }
             _ => unreachable!(),
         }
         let mut events = vec![conflicting];
-        assert_eq!(
-            attribute(&mut cache, &mut events)["recoveredEvents"],
-            0,
-            "{case}"
-        );
+        let report = attribute(&mut cache, &mut events);
+        assert_eq!(report["recoveredEvents"], 0, "{case}");
         assert!(cache.verified[&events[0].id].rejected, "{case}");
-        if case == "recorded-provider" {
-            assert!(events[0].provider.is_empty());
+        if matches!(case, "recorded-provider" | "uncertain-recorded-provider") {
+            assert!(events[0].provider.is_empty(), "{case}");
             assert!(events[0].context_conflicts.provider);
+            assert_eq!(report["directProviderConflicts"], 1);
+            assert_eq!(events[0].delta, original[0].delta);
         }
         disk.save(&cache.verified, &BTreeMap::new()).unwrap();
         drop(disk);
