@@ -59,7 +59,7 @@ export function contextSeries(requests: FlowEntry[]) {
   return [...requests].sort((a, b) => requestTime(a) - requestTime(b)).map(entry => {
     const context = requestContext(entry);
     const printable = flowStatus(entry) === "ok" && !isContextCompaction(entry);
-    return { entry, ratio: printable ? context.ratio : null };
+    return { entry, ratio: printable ? context.ratio : null, input: printable ? context.input : null };
   });
 }
 
