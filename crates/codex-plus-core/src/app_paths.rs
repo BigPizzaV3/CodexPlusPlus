@@ -995,7 +995,7 @@ fn codex_manifest_version(app_dir: &Path) -> Option<String> {
 ///
 /// 逐字段按数值比较，不能按字符串比较：`"115"` 在字典序上小于 `"20"`，
 /// 会把 `…7827.115` 判成低于 `…7827.20`。
-fn compare_version_strings(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_version_strings(left: &str, right: &str) -> std::cmp::Ordering {
     let parts = |version: &str| {
         version
             .split('.')

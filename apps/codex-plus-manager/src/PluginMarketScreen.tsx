@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { getLanguage, t, tf } from "./i18n";
 import { appConfirm } from "./app-dialog";
-import { PluginConfigPanel, installedPluginCount, type PluginConfigEntry } from "./PluginConfigPanel";
+import { PluginConfigPanel, installedPluginCount, type NativeInstalledPlugin, type PluginConfigEntry } from "./PluginConfigPanel";
 import { applyPluginInstallation, filterMarketPlugins, isPluginMarketSuccess, mergePluginMarketCatalog, pluginMarketConnector, pluginMarketPage, pluginMarketShelves, PluginMarketRequests, type MarketCatalogs, type MarketConnector, type MarketFilter, type MarketPlugin, type MarketResult, type MarketSource } from "./plugin-market-model";
 import { CxBanner, CxCard, CxEmpty, CxFilters, CxToolbar } from "./cx-layout";
 import "./PluginMarketScreen.css";
@@ -63,6 +63,8 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   // 只有完整库一个来源；旧公开库已并入它。
   const source: MarketSource = "full";
   const [catalogs, setCatalogs] = useState<MarketCatalogs>({});
+  const [nativeInstalled, setNativeInstalled] = useState<NativeInstalledPlugin[]>([]);
+  const [nativeError, setNativeError] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -89,7 +91,14 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     if (sequence === null) return;
     const cached = catalogRef.current[nextSource];
     setError("");
+    setNativeError("");
+    const loadNative = invoke<NativeInstalledPlugin[]>("list_native_installed_plugins").then((result) => {
+      if (requests.isCurrentCatalog(sequence)) setNativeInstalled(result);
+    }).catch((cause) => {
+      if (requests.isCurrentCatalog(sequence)) setNativeError(String(cause));
+    });
     if (cached && !refresh) {
+      await loadNative;
       requests.finishCatalog(sequence);
       setLoading(false);
       return;
@@ -110,6 +119,7 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         setError(String(cause));
       }
     } finally {
+      await loadNative;
       if (requests.finishCatalog(sequence)) setLoading(false);
     }
   }, [requests]);
@@ -222,6 +232,11 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     }
   };
   const busy = !!installing || !!uninstalling;
+  const nativePlugins = useMemo(() => new Map(nativeInstalled.map((plugin) => [plugin.id, plugin])), [nativeInstalled]);
+  const nativeOnly = useMemo(() => {
+    const configured = new Set(configEntries?.map((entry) => entry.id));
+    return nativeInstalled.filter((plugin) => !configured.has(plugin.id));
+  }, [configEntries, nativeInstalled]);
   // 各筛选的数量只随插件列表变，不必每次输入搜索词都把整份列表再过一遍。
   const filterCounts = useMemo(() => market ? {
     installed: filterMarketPlugins(plugins, "", "installed").length,
@@ -229,7 +244,7 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   } : null, [market, plugins]);
   const filterItems: Array<{ id: MarketFilter; label: string; count?: number }> = [
     { id: "all", label: t("全部插件") },
-    { id: "installed", label: t("已安装"), count: configList && configEntries ? installedPluginCount(configEntries, plugins) : filterCounts?.installed },
+    { id: "installed", label: t("已安装"), count: configList && configEntries ? installedPluginCount(configEntries, plugins, nativeOnly) : filterCounts?.installed },
     { id: "updates", label: t("有更新"), count: filterCounts?.updates },
   ];
   // 顶部最多一条提示：进行中的安装 / 卸载 > 加载错误 > 上一次操作的结果。
@@ -316,9 +331,9 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         <div aria-live="polite" className="plugin-market-feedback" role="status">
           <CxBanner icon={<LoaderCircle aria-hidden="true" className="plugin-market-spinner" />} title={progress} />
         </div>
-      ) : error ? (
+      ) : error || (filter === "installed" && nativeError) ? (
         <div className="plugin-market-feedback plugin-market-error" role="alert">
-          <CxBanner icon={<X aria-hidden="true" />} title={error} tone="warn">
+          <CxBanner icon={<X aria-hidden="true" />} title={error || nativeError} tone="warn">
             <button className="cx-secondary" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} type="button">{t("重试")}</button>
           </CxBanner>
         </div>
@@ -342,6 +357,8 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         <PluginConfigPanel
           busy={busy}
           entries={configEntries}
+          nativePlugins={nativePlugins}
+          nativeOnly={nativeOnly}
           icon={(plugin) => <PluginIcon plugin={plugin} />}
           onOpenDetails={(plugin, trigger) => { detailTrigger.current = trigger as HTMLButtonElement; setDetailPlugin(plugin); }}
           onSave={onSaveConfig}
