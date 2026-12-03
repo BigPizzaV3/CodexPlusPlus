@@ -856,6 +856,9 @@ impl RequestEvidenceCache {
         aliases: &BTreeMap<String, String>,
         cache: Option<&provider_cache::ProviderCache>,
     ) -> Value {
+        use codex_plus_core::request_log::{
+            FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
+        };
         let aliases = RequestSessionAliases::new(aliases);
         let cutoff = provider_cache::ProviderCache::since(
             Local::now().date_naive() - Days::days(RETENTION_DAYS - 1),
@@ -1041,9 +1044,10 @@ impl RequestEvidenceCache {
                 }
             }
             for request in &requests {
-                if request.final_response_evidence.as_deref()
-                    == Some(codex_plus_core::request_log::FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
-                    && request.known_cached().is_none()
+                if matches!(
+                    request.final_response_evidence.as_deref(),
+                    Some(FINAL_RESPONSE_EVIDENCE_V1 | FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                )
                     && let Some(id) = request.final_response_id.as_deref()
                     && seen.contains(id)
                     && !repeated_response_ids.contains(id)
@@ -1082,7 +1086,8 @@ impl RequestEvidenceCache {
         let mut supplier_only = 0usize;
         let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
-        for (event, evidence) in events.iter_mut().zip(&event_keys) {
+        let mut supplier_fallbacks = Vec::new();
+        for (index, (event, evidence)) in events.iter_mut().zip(&event_keys).enumerate() {
             // 请求日志没有轮次身份，不能把旧证明复用于拆分后的碰撞事件。
             if self.collision_families.contains(&event.original_id) {
                 continue;
@@ -1110,9 +1115,6 @@ impl RequestEvidenceCache {
                 && let Some(at) = native.delayed_at
                 && !repeated_response_ids.contains(&*native.id)
             {
-                use codex_plus_core::request_log::{
-                    FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
-                };
                 // 回执已按同一文件和轮次配对，只在终态时间附近查这个响应 ID。
                 // 不把较早的请求加入常规计数匹配，也不重新记账。
                 let since = at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
@@ -1174,6 +1176,7 @@ impl RequestEvidenceCache {
                     Err(_) => delayed_supplier_lookup_failed = true,
                 }
             }
+            let mut terminal_request = None;
             if self.captured_id_check_error.is_none()
                 && !event.count_uncertain
                 && !event.count_incomplete
@@ -1194,9 +1197,22 @@ impl RequestEvidenceCache {
                 && request.usage.is_some_and(|usage| {
                     usage.input_tokens == Some(event.delta.input_tokens)
                         && usage.output_tokens == Some(event.delta.output_tokens)
+                        && (!event.delta.cached_known
+                            || request
+                                .known_cached()
+                                .is_none_or(|cached| cached == event.delta.cached_input_tokens))
                 })
-                && DateTime::parse_from_rfc3339(&event.timestamp)
-                    .is_ok_and(|at| request.started_at_ms <= at.timestamp_millis())
+                && DateTime::parse_from_rfc3339(&event.timestamp).is_ok_and(|at| {
+                    let at = at.timestamp_millis();
+                    let supplier_only = request.final_response_evidence.as_deref()
+                        == Some(FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                        && request.known_cached().is_none();
+                    request.started_at_ms <= at
+                        && (supplier_only
+                            || !native.full_counts
+                                && request.valid_request_counts()
+                                && request.timestamp_ms.abs_diff(at) <= REQUEST_MATCH_WINDOW_MS as u64)
+                })
             {
                 // 双端终态身份只确认实际供应商，不补造缓存计数或改写原生模型。
                 if !unknown_provider(&event.provider) && event.provider != request.relay_id {
@@ -1204,16 +1220,16 @@ impl RequestEvidenceCache {
                     event.context_conflicts.provider = true;
                     self.reject_conflicting_event(event);
                     direct_conflicts += 1;
-                } else {
-                    event.provider.clone_from(&request.relay_id);
-                    event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
-                    let name = names.entry(event.provider.clone()).or_default();
-                    if name.trim().is_empty() {
-                        *name = request.provider_name().to_owned();
-                    }
-                    supplier_only += 1;
+                    continue;
                 }
-                continue;
+                let no_cached = request.known_cached().is_none();
+                if no_cached || unknown_provider(&event.provider) {
+                    supplier_fallbacks.push((index, *request));
+                }
+                if no_cached {
+                    continue;
+                }
+                terminal_request = Some(request.id.as_str());
             }
             if self.captured_id_check_error.is_some()
                 || event.count_uncertain
@@ -1270,7 +1286,6 @@ impl RequestEvidenceCache {
                 let native_id = event
                     .native_response_id
                     .as_ref()
-                    .filter(|proof| proof.full_counts)
                     .map(|proof| &*proof.id);
                 let final_id = request.final_response_id.as_deref();
                 let terminal =
@@ -1288,7 +1303,7 @@ impl RequestEvidenceCache {
                     && event
                         .native_response_id
                         .as_ref()
-                        .is_some_and(|proof| proof.delayed_at.is_none())
+                        .is_some_and(|proof| proof.full_counts && proof.delayed_at.is_none())
                     && native_id.is_some()
                     && native_id == final_id
                     && request.valid_request_counts()
@@ -1351,7 +1366,7 @@ impl RequestEvidenceCache {
                     && request.attempts == Some(1)
                     && request.auto_retries == Some(0))
                 .then_some((i, true))
-            });
+            }).filter(|&(i, _)| terminal_request.is_none_or(|id| requests[i].id == id));
             if let Some(saved) = self.verified.get_mut(&event.id) {
                 let mut saved_key = saved.key.clone();
                 if unknown_model(&saved_key.model) {
@@ -1369,6 +1384,7 @@ impl RequestEvidenceCache {
                         .is_none_or(|(key, at)| *key != saved_key || *at != saved.at)
                     || blocked.contains(&saved.request.id)
                     || !uncertain_competition
+                        && terminal_request != Some(saved.request.id.as_str())
                         && candidate.is_none_or(|(i, _)| {
                             requests[i].merge_observation(&saved.request).is_none()
                         })
@@ -1500,6 +1516,23 @@ impl RequestEvidenceCache {
                 delayed_tokens = delayed_tokens.saturating_add(event.delta.total_tokens);
             }
             retained += usize::from(!current.contains(&request.id));
+        }
+        // 先保留能够独立复核的精确计量，剩余回执仅补供应商。
+        for (i, request) in supplier_fallbacks {
+            let event = &mut events[i];
+            if event.context_conflicts.any()
+                || event.provider_source.as_deref() == Some("request-log-exact")
+                || self.verified.get(&event.id).is_some_and(|saved| saved.rejected)
+            {
+                continue;
+            }
+            event.provider.clone_from(&request.relay_id);
+            event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
+            let name = names.entry(event.provider.clone()).or_default();
+            if name.trim().is_empty() {
+                *name = request.provider_name().to_owned();
+            }
+            supplier_only += 1;
         }
         for id in missing_names {
             let name = names.entry(id.clone()).or_default();

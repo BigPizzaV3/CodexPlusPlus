@@ -65,6 +65,87 @@ fn attribute(cache: &mut RequestEvidenceCache, events: &mut [UsageEvent]) -> Val
 }
 
 #[test]
+fn partial_native_receipt_recovers_only_supplier_from_retained_gateway_proof() -> anyhow::Result<()> {
+    use codex_plus_core::request_log::FINAL_RESPONSE_EVIDENCE_V1;
+
+    let root = tempfile::tempdir()?;
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let mut original = event(at);
+    original.model = "group/model-a".into();
+    original.last = Some(original.delta);
+    original.native_response_id = Some(NativeResponseIdentity {
+        id: "response-a".into(),
+        full_counts: false,
+        delayed_at: None,
+    });
+    let mut proof = request(at);
+    proof.model.clone_from(&original.model);
+    proof.final_response_evidence = Some(FINAL_RESPONSE_EVIDENCE_V1.into());
+    proof.final_response_id = Some("response-a".into());
+
+    let classify = |disk: &provider_cache::ProviderCache, rows: &mut [UsageEvent]| {
+        let mut index = RequestEvidenceCache::default();
+        index.supplement_captured(rows, &BTreeMap::new(), disk);
+        assert!(index.legacy_uncovered.contains(&original.id));
+        index.attribute_with_cache(rows, &mut BTreeMap::new(), &BTreeMap::new(), disk);
+    };
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    disk.capture_proxy(std::slice::from_ref(&proof))?;
+    let mut exact = original.clone();
+    let mut index = RequestEvidenceCache::default();
+    index.supplement_captured(std::slice::from_ref(&exact), &BTreeMap::new(), &disk);
+    index.attribute_with_cache(
+        std::slice::from_mut(&mut exact),
+        &mut BTreeMap::new(),
+        &BTreeMap::new(),
+        &disk,
+    );
+    assert_eq!(exact.provider_source.as_deref(), Some("request-log-exact"));
+    assert_eq!(exact.model, proof.upstream_model);
+    drop(disk);
+    let db = rusqlite::Connection::open(provider_cache::database_path(root.path())?)?;
+    db.execute(
+        "UPDATE capture_retention SET floor=?1 WHERE kind='proxy_legacy_until'",
+        [at],
+    )?;
+    drop(db);
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+
+    let mut classified = original.clone();
+    classify(&disk, std::slice::from_mut(&mut classified));
+    assert_eq!(classified.provider, "supplier-a");
+    assert_eq!(
+        classified.provider_source.as_deref(),
+        Some(REQUEST_SUPPLIER_PROOF)
+    );
+    classified.provider.clone_from(&original.provider);
+    classified.provider_source = None;
+    assert!(classified == original);
+
+    let mut different_cache = original.clone();
+    different_cache.delta.cached_input_tokens += 1;
+    classify(&disk, std::slice::from_mut(&mut different_cache));
+    assert!(unknown_provider(&different_cache.provider));
+
+    let mut competing_native = original.clone();
+    competing_native.id = [8; 32];
+    competing_native.original_id = competing_native.id;
+    let mut rows = [original.clone(), competing_native];
+    classify(&disk, &mut rows);
+    assert!(rows.iter().all(|event| unknown_provider(&event.provider)));
+
+    proof.id = "other-request".into();
+    proof.relay_id = "supplier-b".into();
+    disk.capture_proxy(&[proof])?;
+    classify(&disk, std::slice::from_mut(&mut classified));
+    assert!(classified == original);
+    Ok(())
+}
+
+#[test]
 fn uncovered_legacy_window_keeps_accepted_proof_but_never_confirms_new_counts() {
     let root = tempfile::tempdir().unwrap();
     let at = Local::now().timestamp_millis() - 600_000;
