@@ -621,6 +621,7 @@ pub fn run() {
             commands::recover_provider_sync,
             commands::load_ads,
             commands::refresh_script_market,
+            commands::list_native_installed_plugins,
             commands::refresh_plugin_market,
             commands::install_plugin_market_item,
             commands::uninstall_plugin_market_item,

@@ -7777,6 +7777,18 @@ pub async fn refresh_script_market(force: Option<bool>) -> CommandResult<ScriptM
 }
 
 #[tauri::command]
+pub async fn list_native_installed_plugins() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        codex_plus_core::plugin_market::native_installed_plugins(
+            &codex_plus_core::codex_home::default_codex_home_dir(),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn refresh_plugin_market(source: String, refresh: bool) -> Value {
     match codex_plus_core::plugin_market::list_plugins(
         &codex_plus_core::codex_home::default_codex_home_dir(),
