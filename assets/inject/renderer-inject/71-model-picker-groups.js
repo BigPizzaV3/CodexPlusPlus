@@ -1166,7 +1166,17 @@
       }
       group.entries.push(entry);
     }
-    return groups;
+    const providerOrder = typeof codexModelCatalog === "undefined"
+      ? undefined : codexModelCatalog?.gatewayProviderOrder;
+    if (!Array.isArray(providerOrder) || providerOrder.length < 2) return groups;
+    const orderedProviderList = providerOrder.map((id) => identified.get(id)).filter(Boolean);
+    const orderedProviders = new Set(orderedProviderList);
+    if (codexPlusModelPickerGroupsState.viewMode === "icons") {
+      return [...orderedProviderList, ...groups.filter((group) => !orderedProviders.has(group))];
+    }
+    const nextProvider = orderedProviders.values();
+    // 只重排在供应商池里出现的分组。原生账号、模型组等保留各自的位置。
+    return groups.map((group) => orderedProviders.has(group) ? nextProvider.next().value : group);
   }
 
   /**
