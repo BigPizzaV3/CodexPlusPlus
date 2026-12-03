@@ -352,8 +352,7 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
         if !matches!(
             envelope.kind,
             "session_meta" | "turn_context" | "event_msg" | "response_item" | "token_usage_record"
-        ) || envelope.kind == "token_usage_record" && line.len() > super::MAX_NATIVE_RECEIPT_LINE
-        {
+        ) {
             return LINE_OVERHEAD;
         }
         if matches!(envelope.kind, "session_meta" | "turn_context") {
@@ -777,12 +776,15 @@ mod tests {
     }
 
     #[test]
-    fn native_receipt_reserves_parse_memory_only_within_its_read_limit() {
+    fn native_receipt_reserves_parse_memory_for_long_ids() {
         let row = br#"{"type":"token_usage_record","payload":{"usage":{}}}"#;
         assert!(parse_reserve(row, true) > LINE_OVERHEAD);
-        let mut oversized = row.to_vec();
-        oversized.resize(super::super::MAX_NATIVE_RECEIPT_LINE + 1, b' ');
-        assert_eq!(parse_reserve(&oversized, true), LINE_OVERHEAD);
+        let long = json!({
+            "type": "token_usage_record",
+            "payload": {"usage": {}, "response_id": "x".repeat(10_000)}
+        })
+        .to_string();
+        assert!(parse_reserve(long.as_bytes(), true) > LINE_OVERHEAD);
     }
 
     #[test]

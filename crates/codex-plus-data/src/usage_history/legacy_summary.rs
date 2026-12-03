@@ -135,7 +135,7 @@ fn sanitize_day(date: &str, value: &mut Value) -> Result<NaiveDate, &'static str
 }
 
 fn load(path: &Path) -> Result<Option<Arc<LegacySummary>>, String> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("读取旧摘要状态失败: {error}")),
@@ -189,6 +189,8 @@ pub(super) fn attach(response: &mut Value, storage: &Path, query: &Query, reques
     if request["includeLegacySummary"] != true
         || response["status"] == "unavailable"
         || !request["scopeSessionId"].is_null()
+        || !request["startAt"].is_null()
+        || !request["endAt"].is_null()
         || query.session_id.is_some()
         || query.model.is_some()
         || query.turn_id.is_some()
@@ -314,6 +316,18 @@ mod tests {
         ] {
             assert!(response(&home, &settings, request)["legacyDays"].is_null());
         }
+    }
+
+    #[test]
+    fn legacy_is_not_returned_for_half_open_time_range() {
+        let (_root, home, settings) = setup(&fixture());
+        let result = response(
+            &home,
+            &settings,
+            json!({"includeLegacySummary":true,"startAt":1794268800000_i64,"endAt":1794272400000_i64}),
+        );
+        assert!(result.get("legacyDays").is_none());
+        assert_eq!(result["days"][0]["recordCount"], 4);
     }
 
     #[test]

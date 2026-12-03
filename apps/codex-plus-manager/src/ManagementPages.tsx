@@ -1,7 +1,7 @@
 /** 页面结构、尺寸参考 cc-switch v7 (MIT), Jason Young / farion1231。
  * https://github.com/farion1231/cc-switch — Codex 写入使用本仓库的原有后端。
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
@@ -12,6 +12,7 @@ import { matchesManagementQuery } from "./management-model";
 import { TopbarActions } from "./TopbarActions";
 import { AgentGlyph } from "./hub-shared";
 import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
+import { filterVisibleMcpAgents } from "./sidebar-agents";
 import "./ManagementPages.css";
 
 type Result = { status: string; message: string };
@@ -136,14 +137,22 @@ async function copyValue(text: string, notify: Notify) {
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify }: {
+export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents }: {
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
-  onImport: (json: string) => Promise<boolean>; notify: Notify;
+  onImport: (json: string) => Promise<boolean>; notify: Notify; hiddenAgents?: readonly string[];
 }) {
   const [query, setQuery] = useState("");
   // 插件配置挪到了「Codex 插件」页的「本机配置」；这一页只管 MCP。
   const kind = "mcp" as const;
+  const agents = useMemo<McpAgentId[]>(
+    () => filterVisibleMcpAgents(kind === "mcp" ? MCP_AGENTS : ["codex"], hiddenAgents),
+    [kind, hiddenAgents],
+  );
+  const remoteAgents = useMemo<Array<"claude" | "grok">>(
+    () => (["claude", "grok"] as const).filter((agent) => agents.includes(agent)),
+    [agents],
+  );
   const [editor, setEditor] = useState<{ row?: McpRow } | null>(null);
   const [importing, setImporting] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<McpRow | null>(null);
@@ -153,11 +162,17 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const [agentErrors, setAgentErrors] = useState<Partial<Record<"claude" | "grok", string>>>({});
   const [busy, setBusy] = useState(false); const lock = useRef(false);
   const loadRequest = useRef(0);
-  const loadAgents = async () => {
+  const loadAgents = async (targets: readonly ("claude" | "grok")[] = remoteAgents) => {
     const request = ++loadRequest.current;
+    if (!targets.length) {
+      setAgentConfigs({});
+      setAgentErrors({});
+      setAgentsLoading(false);
+      return;
+    }
     setAgentsLoading(true);
     // 几个 Agent 的配置文件互不相干，并行读。
-    const results = await Promise.all((["claude", "grok"] as const).map(async (agent) => {
+    const results = await Promise.all(targets.map(async (agent) => {
       try {
         const result = await invoke<Result & { config?: AgentMcpConfig }>("load_agent_mcp", { agent });
         return succeeded(result) && result.config ? { agent, config: result.config } : { agent, error: result.message };
@@ -174,14 +189,19 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     setAgentErrors(errors);
     setAgentsLoading(false);
   };
-  useEffect(() => { void loadAgents(); }, []);
-  const failedAgents = (Object.keys(agentErrors) as Array<"claude" | "grok">).filter((agent) => agentErrors[agent]);
+  useEffect(() => { void loadAgents(remoteAgents); }, [remoteAgents]);
+  const failedAgents = remoteAgents.filter((agent) => agentErrors[agent]);
   const codexEntries = entries.filter((entry) => entry.kind === kind);
+  const visibleCodexEntries = agents.includes("codex")
+    ? codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled }))
+    : [];
   const rows = kind === "mcp"
-    ? mergeMcpRows(codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled })), { claude: agentConfigs.claude?.entries, grok: agentConfigs.grok?.entries })
-    : mergeMcpRows(codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled })), {});
+    ? mergeMcpRows(visibleCodexEntries, {
+      claude: agents.includes("claude") ? agentConfigs.claude?.entries : undefined,
+      grok: agents.includes("grok") ? agentConfigs.grok?.entries : undefined,
+    })
+    : mergeMcpRows(visibleCodexEntries, {});
   const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
-  const agents: McpAgentId[] = kind === "mcp" ? MCP_AGENTS : ["codex"];
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
     try { return await task(); } catch (e) { await notify("MCP", String(e), "failed"); return false; } finally { lock.current = false; setBusy(false); }

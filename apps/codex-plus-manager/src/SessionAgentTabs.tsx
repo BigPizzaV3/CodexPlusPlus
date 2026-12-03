@@ -3,16 +3,30 @@
 import { t } from "./i18n";
 import type { SessionAgent } from "./gateway-model";
 import { AgentGlyph } from "./hub-shared";
+import { filterVisibleSessionAgents } from "./sidebar-agents";
 
 export type SessionTab = SessionAgent | "all";
 
-export function SessionAgentTabs({ value, onChange }: { value: SessionTab; onChange: (next: SessionTab) => void }) {
-  const tabs: Array<{ id: SessionTab; label: string }> = [
-    { id: "codex", label: "Codex" },
-    { id: "claude", label: "Claude Code" },
-    { id: "grok", label: "Grok" },
-    { id: "all", label: t("全部") },
-  ];
+const ALL_SESSION_TABS: Array<{ id: SessionAgent; label: string }> = [
+  { id: "codex", label: "Codex" },
+  { id: "claude", label: "Claude Code" },
+  { id: "grok", label: "Grok" },
+];
+
+export function SessionAgentTabs({
+  value,
+  onChange,
+  hiddenAgents,
+}: {
+  value: SessionTab;
+  onChange: (next: SessionTab) => void;
+  hiddenAgents?: readonly string[];
+}) {
+  const visibleIds = new Set(filterVisibleSessionAgents(ALL_SESSION_TABS.map((item) => item.id), hiddenAgents));
+  const agentTabs = ALL_SESSION_TABS.filter((item) => visibleIds.has(item.id));
+  const tabs: Array<{ id: SessionTab; label: string }> = agentTabs.length > 1
+    ? [...agentTabs, { id: "all", label: t("全部") }]
+    : agentTabs;
   return (
     // 一组切换按钮（aria-pressed），和「按项目 / 按时间」一样；不是完整的 tab 模式，不声明 tablist / tab。
     <div aria-label={t("按 Agent 查看会话")} className="tp-tabs" role="group">

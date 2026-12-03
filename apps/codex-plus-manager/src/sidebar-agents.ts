@@ -59,3 +59,37 @@ export function resolveVisibleActiveTool(
   if (toolId && !fixedHidden.has(toolId) && !userHidden.has(toolId)) return toolId;
   return toggleableSidebarAgents.find((id) => !fixedHidden.has(id) && !userHidden.has(id)) ?? "codex";
 }
+
+/** 按用户隐藏设置过滤 MCP / Skills 页要展示的 Agent 列（只隐藏用户在通用设置里关闭的 Agent）。 */
+export function filterVisibleMcpAgents<T extends string>(
+  agents: readonly T[],
+  hiddenAgents?: readonly string[] | null,
+): T[] {
+  const userHidden = new Set<string>(normalizeHiddenSidebarAgents(hiddenAgents));
+  const filtered = agents.filter((agent) => !userHidden.has(agent));
+  return filtered.length ? filtered : [...agents];
+}
+
+/** 按用户隐藏设置过滤「会话」页的 Agent 页签：Claude 会话页合并了 Claude Code 与 Claude Desktop，两者都隐藏时才隐去该页签。 */
+export function filterVisibleSessionAgents<T extends string>(
+  agents: readonly T[],
+  hiddenAgents?: readonly string[] | null,
+): T[] {
+  const userHidden = new Set<string>(normalizeHiddenSidebarAgents(hiddenAgents));
+  const hideClaudeSessions = userHidden.has("claude") && userHidden.has("claude-desktop");
+  const filtered = agents.filter((agent) => {
+    if (agent === "claude") return !hideClaudeSessions;
+    return !userHidden.has(agent);
+  });
+  return filtered.length ? filtered : [...agents];
+}
+
+/** 计算「会话」页当前应选中的页签：若当前 Agent 已被用户隐藏，回退到第一个可见 Agent。 */
+export function resolveVisibleSessionTab<T extends string>(
+  current: T,
+  visibleAgents: readonly T[],
+): T {
+  if (current === "all" && visibleAgents.length > 1) return current;
+  if (visibleAgents.includes(current)) return current;
+  return visibleAgents[0] ?? current;
+}
