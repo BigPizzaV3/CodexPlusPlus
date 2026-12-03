@@ -292,8 +292,11 @@ describe("provider preparation timeout", () => {
     const calls: string[] = [];
     let prepares = 0;
     const client = {
-      async unsubscribeInactiveConversation() { calls.push("unsubscribe"); await unsubscribe.promise; },
-      async sendRequest(method: string) { calls.push(method); return {}; },
+      async sendRequest(method: string) {
+        calls.push(method);
+        if (method === "thread/unsubscribe") await unsubscribe.promise;
+        return {};
+      },
       async resumeThread() { calls.push("resumeThread"); return {}; },
     };
     const env = rpcRuntime(clock, Promise.resolve(client), async () => { prepares++; return null; }, {
@@ -313,7 +316,7 @@ describe("provider preparation timeout", () => {
     env.port.postMessage(candidate(1, "A"));
     await settle();
     assert.equal(prepares, 1);
-    assert.deepEqual(calls, ["context:A", "unsubscribe"]);
+    assert.deepEqual(calls, ["context:A", "thread/unsubscribe"]);
     await clock.advance(70_000);
     assert.equal(env.sent.some((frame) => frame[0] === "reject" && frame[1] === -0.25), false);
     await clock.advance(60_000);
@@ -325,7 +328,7 @@ describe("provider preparation timeout", () => {
     unsubscribe.resolve();
     await settle();
     assert.equal(prepares, 2);
-    assert.deepEqual(calls, ["context:A", "unsubscribe", "context:B"]);
+    assert.deepEqual(calls, ["context:A", "thread/unsubscribe", "context:B"]);
     assert.equal(env.sent.some((frame) => frame[0] === "resolve" && frame[1] === -0.25), false);
     assert.equal(env.sent.some((frame) => frame[0] === "resolve" && frame[1] === -1.25), true);
     assert.deepEqual(env.failures, []);
@@ -337,8 +340,11 @@ describe("provider preparation timeout", () => {
       const unsubscribe = deferred<void>();
       const calls: string[] = [];
       const client = {
-        async unsubscribeInactiveConversation() { calls.push("unsubscribe"); await unsubscribe.promise; },
-        async sendRequest(method: string) { calls.push(method); return {}; },
+        async sendRequest(method: string) {
+          calls.push(method);
+          if (method === "thread/unsubscribe") await unsubscribe.promise;
+          return {};
+        },
       };
       const env = rpcRuntime(clock, Promise.resolve(client), async () => null, {
         context: true,
@@ -352,13 +358,13 @@ describe("provider preparation timeout", () => {
         start: { request: { threadId: "thread", input: [[]] } },
       }]);
       await settle();
-      assert.deepEqual(calls, ["unsubscribe"]);
+      assert.deepEqual(calls, ["thread/unsubscribe"]);
       env.port.dispatchEvent(new env.window.MessageEvent("message", {
         data: event === "release" ? ["release", -0.25, 1] : null,
       }));
       unsubscribe.resolve();
       await settle();
-      assert.deepEqual(calls, ["unsubscribe"]);
+      assert.deepEqual(calls, ["thread/unsubscribe"]);
       assert.equal(env.sent.some((frame) => ["resolve", "reject"].includes(frame[0]) && frame[1] === -0.25), false);
       assert.equal(env.window.__codexPlusRpcResumeGates.get(env.port).pending.size, 0);
       assert.deepEqual(env.failures, []);
