@@ -3854,6 +3854,14 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Ok(shutdown) => shutdown,
         Err(error) => {
             let message = restart_stop_failure_message(&error);
+            if matches!(error, RestartStopError::Runtime(_)) {
+                let _ = save_requested_launch_status(
+                    &request,
+                    "failed",
+                    &message,
+                    current_timestamp_ms(),
+                );
+            }
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.restart_stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
