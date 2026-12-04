@@ -42,6 +42,17 @@ test("上下文序列按开始时间，失败、压缩、进行中不是已测�
   ]);
 });
 
+test("older request logs retain measured token history without an invented capacity", () => {
+  const series = contextSeries([
+    request("first", 1, { usage: { inputTokens: 74500, outputTokens: 10 } }),
+    request("second", 2, { usage: { inputTokens: 81200, outputTokens: 20 } }),
+    request("error", 3, { success: false, usage: { inputTokens: 90000, outputTokens: 0 } }),
+  ]);
+  assert.deepEqual(series.map(({ ratio, input }) => ({ ratio, input })), [
+    { ratio: null, input: 74500 }, { ratio: null, input: 81200 }, { ratio: null, input: null },
+  ]);
+});
+
 test("锁定历史请求不受新会话刷新影响，逐条模式不选被过滤的请求", () => {
   const old = request("old", 1, { threadId: "A" });
   const newer = request("newer", 2, { threadId: "A" });
