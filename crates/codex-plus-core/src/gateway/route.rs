@@ -861,16 +861,29 @@ pub(super) fn retired_codex_model(gateway: &GatewaySettings, binding: &AgentBind
         && !codex_model_available(gateway, binding, model)
 }
 
+/// #3445：登记的选择失效（供应商被编辑 / 重建、与上游自带的同名条目冲突等）不代表模型死了——
+/// 只要池里仍有供应商把它当模型名声明（或组还能展开），它照常能路由，就不能从模型列表里剔除；
+/// 只有真的没人服务了才判不可用（写 patch 与 `GET /gw/<agent>/v1/models` 共用本判断）。
+fn listed_unavailable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if !unavailable_registered_model(gateway, binding, model) {
+        return false;
+    }
+    if let Some(group) = group_by_model(gateway, model) {
+        return expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty();
+    }
+    !declared_by_any(&binding_pool_relays(gateway, binding), model)
+}
+
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models = Vec::new();
     let default = binding_default_model(gateway, binding);
-    if !default.is_empty() && !unavailable_registered_model(gateway, binding, &default) {
+    if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
     let unlisted = unlisted_members(gateway);
     for model in pool_models(gateway, binding) {
-        if unavailable_registered_model(gateway, binding, &model) {
+        if listed_unavailable(gateway, binding, &model) {
             for relay in binding_pool_relays(gateway, binding) {
                 if serves(relay, &model)
                     && let Some(pinned) = qualified_catalog_model(gateway, binding, relay, &model)
@@ -886,7 +899,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     }
     for model in binding.declared_models() {
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.contains(&model)
         {
             models.push(model);
@@ -895,7 +908,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     for selection in &binding.model_selections {
         let model = selection.model_name();
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.iter().any(|known| known.eq_ignore_ascii_case(&model))
         {
             models.push(model);

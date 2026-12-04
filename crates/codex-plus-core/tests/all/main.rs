@@ -98,6 +98,7 @@ mod installers;
 mod issue_20261018_compat;
 mod issue_renderer_regressions;
 mod issue_repair_safety;
+mod issue_3445_stale_selection;
 mod jiajia;
 mod launcher;
 mod live_anthropic_upstream;
