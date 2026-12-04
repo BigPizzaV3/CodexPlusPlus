@@ -91,12 +91,11 @@ require_makepkg() {
 install_system_deps() {
     echo ">>> 安装系统依赖..."
     require_makepkg
-    # base-devel 提供 makepkg 需要的编译工具链；Rust 走 rustup 或 pacman 自带的 cargo
-    # dbus 是 tao（Tauri 的窗口层）在 Linux 上编译 libdbus-sys 需要的 pkg-config 依赖。
+    # base-devel 提供 makepkg 需要的编译工具链；Rust 走 rustup 或 pacman 自带的 cargo。
+    # DEPENDS 是包的运行依赖，makepkg 打包前会逐个检查，这里一并装上：
+    # 少了 dbus 编译不了 libdbus-sys，少了 alsa-lib 打包时会报 Missing dependencies。
     sudo pacman -S --needed --noconfirm \
-        base-devel pkgconf nodejs npm \
-        webkit2gtk-4.1 libsoup3 gtk3 libayatana-appindicator \
-        openssl sqlite dbus
+        base-devel pkgconf nodejs npm "${DEPENDS[@]}"
     echo ">>> 系统依赖安装完成"
 }
 
