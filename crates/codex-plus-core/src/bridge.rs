@@ -945,14 +945,16 @@ fn spawn_app_server_client_capture(websocket_url: &str, generation: BridgeGenera
     spawn_app_server_client_capture_with(websocket_url, generation, false);
 }
 
-/// 同一桥接代际里已按需开过捕获的代际号，避免拓展反复请求时叠出多个调试会话。
+/// 同一代际里已启动过 app-server 客户端捕获的代际号：启动路径与按需补开共用，
+/// 避免同一页面叠出两套 Debugger 同时暂停/恢复渲染进程（renderer 卡死）。
 static ON_DEMAND_CAPTURE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// 拓展挂了 `codex/request` 中间件、而客户端类还没捕获时，由渲染层经内部路由请求补开捕获。
 ///
 /// 平时捕获只在「模型白名单解锁 / 会话删除」开启时于桥接连接那一刻启动；这里复用该页面
-/// 当前的桥接代际，页面重载后循环随代际退出。每个代际最多开一次。返回是否真的新开了。
+/// 当前的桥接代际，页面重载后循环随代际退出。是否真的新开由 `run_app_server_client_capture`
+/// 在登记代际时决定（启动捕获已在跑时直接退出），这里只做快速存在性判断。
 pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
     let Some(id) = CURRENT_BRIDGE_GENERATIONS
         .lock()
@@ -962,10 +964,10 @@ pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
     else {
         return false;
     };
-    if !ON_DEMAND_CAPTURE_GENERATIONS
+    if ON_DEMAND_CAPTURE_GENERATIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(id)
+        .contains(&id)
     {
         return false;
     }
@@ -980,7 +982,12 @@ pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
 fn spawn_app_server_client_capture_with(websocket_url: &str, generation: BridgeGeneration, force: bool) {
     let websocket_url = websocket_url.to_string();
     tokio::spawn(async move {
-        if let Err(error) = run_app_server_client_capture(&websocket_url, generation, force).await {
+        if let Err(error) = run_app_server_client_capture(&websocket_url, generation.clone(), force).await {
+            // 失败时释放代际登记，让后续按需请求可以重试，而不是整个代际都没有捕获。
+            ON_DEMAND_CAPTURE_GENERATIONS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&generation.id);
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.app_server_client_capture_failed",
                 json!({ "message": format!("{error:#}") }),
@@ -997,6 +1004,16 @@ async fn run_app_server_client_capture(
     // 模型白名单解锁被拓展顶替时按「关」处理（会话删除仍可能需要捕获）。
     let settings = crate::builtin_takeover::load_effective_settings().unwrap_or_default();
     if !force && !settings.codex_app_model_whitelist_unlock && !settings.codex_app_session_delete {
+        return Ok(());
+    }
+    // 同一代际只允许一套捕获调试会话：启动捕获与 /extensions/request-capture 都在这里
+    // 登记，谁先登记谁运行，后来者直接退出。两套会话同时 Debugger.pause/resume 同一
+    // 渲染页面会出现 "Can only perform operation while paused" 并把页面卡死。
+    if !ON_DEMAND_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(generation.id)
+    {
         return Ok(());
     }
     let socket = connect_cdp_websocket(websocket_url).await?;
