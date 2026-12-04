@@ -1211,11 +1211,16 @@
           ? `<button type="button" class="codex-plus-action-button" data-codex-provider-use="${escapeHtml(profile.id)}" ${busy ? "disabled" : ""}>使用</button>`
           : `<button type="button" class="codex-plus-action-button" data-codex-provider-use-account="${escapeHtml(entry.id)}" data-name="${escapeHtml(entry.name || entry.id)}" title="把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务" ${busy ? "disabled" : ""}>使用</button>`;
     }
-    // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；最后是删除。
+    // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；
+    // Key 在冷却 / 熔断 / 停用（如额度耗尽）时给「重置 Key 状态」（#3458），最后是删除。
+    const hasHealthIssue = Boolean(entry && (
+      (payload?.health?.keys ?? []).some((key) => key.relayId === entry.id && key.state !== "ok")
+      || (payload?.health?.providers ?? []).some((item) => item.relayId === entry.id && item.breakerOpen)
+    ));
     const menu = profile
       ? [["edit", "编辑"], ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
       : entry
-        ? [["edit", "编辑"], ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
+        ? [["edit", "编辑"], ["test", "测试", !enabled], ...(hasHealthIssue ? [["reset-health", "重置 Key 状态"]] : []), ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
         : [];
     return `<div class="codex-plus-provider-item" role="listitem" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
         <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
@@ -1257,6 +1262,19 @@
     if (action === "toggle") {
       const enabled = entry.enabled === false;
       await codexPlusGatewayMutate("set_gateway_provider_enabled", { id, enabled }, { busy: `member:${id}`, success: enabled ? `已启用「${entry.name}」。` : `已停用「${entry.name}」。` });
+      return;
+    }
+    if (action === "reset-health") {
+      // 同管理器「重置 Key 状态」：清掉冷却 / 熔断 / 停用，额度耗尽的提示立刻消失，不用等冷却结束（#3458）。
+      const result = await codexPlusGatewayCall("reset_gateway_key_health", { relayId: id });
+      if (result?.status === "ok" || result?.status === "warning") {
+        codexPlusGatewayApplyResult(result);
+        codexPlusGatewaySetStatus(result.message || `已重置「${entry.name}」的 Key 状态。`, "ok");
+        showToast(result.message || `已重置「${entry.name}」的 Key 状态。`, { type: "success" });
+      } else {
+        codexPlusGatewaySetStatus(result?.message || "重置失败", "error");
+      }
+      renderCodexPlusProviderPage();
       return;
     }
     if (action === "delete") {
