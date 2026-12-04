@@ -9697,3 +9697,264 @@ data: [DONE]
     assert!(sse.contains("I can't help with that."));
     assert!(!sse.contains("event: response.completed"));
 }
+
+/// 真实 HTTP 端到端测试（#3408）：Claude Desktop Anthropic Messages 请求（带 MCP 缺 description、
+/// required: null、array 缺 items、tool_use.input: null、thinking + output_config.effort=max、图片）
+/// 经 `anthropic_to_responses` + `gateway::pipeline::open` 走真实 TCP Socket 发给本地 mock Copilot 服务器，
+/// 抓取线上实际 HTTP 请求头与 JSON 请求体验证清洗结果，并验证 200 响应完整返回。
+#[tokio::test]
+async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
+    use codex_plus_core::gateway::anthropic_inbound::anthropic_to_responses;
+    use codex_plus_core::gateway::pipeline::{self, GatewayRequest, GatewayUpstream};
+    use codex_plus_core::gateway::route;
+    use codex_plus_core::gateway::store::{AgentBinding, GatewayProvider, GatewaySettings};
+    use codex_plus_core::tools::ToolId;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<(String, Value)>));
+    let captured_server = captured.clone();
+
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (end, length) = loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..pos]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                break (pos + 4, length);
+            }
+        };
+        while buffer.len() < end + length {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let body: Value = serde_json::from_slice(&buffer[end..end + length]).unwrap();
+        *captured_server.lock().await = Some((head, body));
+
+        let resp_body = json!({
+            "id": "chatcmpl_copilot_e2e",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "claude-sonnet-4.5",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Copilot E2E OK" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16 }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    // 1) 模拟真实 Claude Desktop 发给 /gw/claude-desktop-local/v1/messages 的 Anthropic 请求
+    let anthropic_req = json!({
+        "model": "claude-sonnet-4.5",
+        "max_tokens": 4096,
+        "stream": false,
+        "thinking": { "type": "adaptive" },
+        "output_config": { "effort": "max" },
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search" },
+            {
+                "name": "mcp_list_files",
+                "description": null,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "description": null }
+                    },
+                    "required": null
+                }
+            }
+        ],
+        "tool_choice": { "type": "tool", "name": "web_search" },
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe image" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "prior thought", "signature": "sig" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "mcp_list_files", "input": null }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "done" }
+                ]
+            }
+        ]
+    });
+    let responses_body = anthropic_to_responses(&anthropic_req).unwrap();
+
+    // 2) 配置一个新鲜的 Copilot 账号供应商，指向本地 mock 服务器
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    let copilot_provider = GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
+        enabled: true,
+        source: String::new(),
+        price: None,
+        model_prices: Default::default(),
+        model_windows: Default::default(),
+        context_window: None,
+        proxy: String::new(),
+        key_rpm: None,
+        key_concurrency: None,
+        upstream_new: Vec::new(),
+        upstream_gone: Vec::new(),
+        models_checked_at_ms: 0,
+        newapi_access: None,
+        subscription_policy: None,
+        upstream_meta: Default::default(),
+        upstream_reasoning: None,
+        auto_compact: Default::default(),
+        relay: RelayProfile {
+            id: "copilot-e2e-3408".into(),
+            name: "Copilot E2E".into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: format!("http://{addr}"),
+            api_key: String::new(),
+            model_list: "claude-sonnet-4.5".into(),
+            auth_contents: json!({
+                "codex_plus_account": "copilot",
+                "copilot_token": "tid=mock-copilot-token",
+                "expires_at_ms": future_ms,
+                "api_base": format!("http://{addr}")
+            })
+            .to_string(),
+            ..RelayProfile::default()
+        },
+        extra: Default::default(),
+        credentials: Default::default(),
+    };
+    let mut gw = GatewaySettings {
+        providers: vec![copilot_provider],
+        auto_models: false,
+        ..GatewaySettings::default()
+    };
+    gw.bindings.insert(
+        "claude".into(),
+        AgentBinding {
+            enabled: true,
+            model: "claude-sonnet-4.5".into(),
+            ..AgentBinding::default()
+        },
+    );
+    let plan = route::resolve_plan(&gw, &ToolId::Claude, "claude-sonnet-4.5", None).unwrap();
+
+    let outcome = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body,
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: None,
+                thread_id: None,
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3) 断言真实 HTTP 返回 200
+    let response = match outcome.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        GatewayUpstream::Native(_) => panic!("期望走 Pipeline 代理链路，实际走了 Native"),
+        GatewayUpstream::Cooling(_) => panic!("期望走 Pipeline 代理链路，实际返回 Cooling"),
+    };
+    assert_eq!(response.status_code, 200);
+    let body_bytes = response
+        .response
+        .expect("应拿到真实 HTTP 响应体")
+        .bytes()
+        .await
+        .unwrap();
+    let upstream_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(upstream_json["choices"][0]["message"]["content"], "Copilot E2E OK");
+
+    // 4) 断言 mock Copilot 服务端在线路上真正收到的 HTTP 头和 JSON body 完全合规
+    let (raw_head, wire_body) = captured
+        .lock()
+        .await
+        .clone()
+        .expect("mock Copilot 服务端应收到真实 HTTP 请求");
+    assert!(
+        raw_head.starts_with("POST /chat/completions "),
+        "应打到 /chat/completions：{raw_head}"
+    );
+    assert!(
+        raw_head.to_ascii_lowercase().contains("copilot-vision-request: true"),
+        "含图片请求必须带 Copilot-Vision-Request: true：{raw_head}"
+    );
+    // claude-sonnet-4.5 不在 OpenAI reasoning_effort 白名单里，应干净省略而不发未知字段
+    assert!(wire_body.get("reasoning_effort").is_none(), "{wire_body}");
+    assert!(wire_body.get("thinking").is_none(), "{wire_body}");
+    assert!(wire_body.get("enable_thinking").is_none(), "{wire_body}");
+    assert!(wire_body.get("reasoning_split").is_none(), "{wire_body}");
+    assert!(wire_body.get("tool_choice").is_none(), "悬空的 web_search tool_choice 应被移除：{wire_body}");
+    let func = &wire_body["tools"][0]["function"];
+    assert!(func.get("description").is_none(), "null description 不应下发：{func}");
+    assert!(func.get("strict").is_none(), "不应下发 strict: false：{func}");
+    assert_eq!(func["parameters"]["required"], json!([]), "null required 应正规化为空数组：{func}");
+    assert_eq!(func["parameters"]["properties"]["paths"]["items"], json!({}));
+    assert!(func["parameters"]["properties"]["paths"].get("description").is_none(), "嵌套属性 description: null 不应下发：{func}");
+    let assistant_msg = wire_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert!(assistant_msg.get("reasoning_content").is_none(), "{assistant_msg}");
+    assert_eq!(assistant_msg["tool_calls"][0]["function"]["arguments"], "{}");
+}

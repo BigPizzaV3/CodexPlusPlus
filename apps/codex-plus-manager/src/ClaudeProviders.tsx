@@ -295,7 +295,7 @@ export function ClaudeProviders({
             {!enabled ? <CxBadge>{t("已停用")}</CxBadge> : null}
             {folded ? <CxBadge>{t("仅聚合")}</CxBadge> : null}
             <OwnerBadge entry={entry} page="claude" />
-            {status && (status.state !== "idle" || status.text.includes("冷却中")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
+            {status && (status.state !== "idle" || status.text.includes("冷却中") || status.text.includes("已停用")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
         detail={<>{providerRowSubtitle(entry, payload)}<ProviderRowReadings entry={entry} /></>}

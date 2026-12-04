@@ -291,6 +291,22 @@ export function MemberStatusLabel({ status }: { status: MemberStatus }) {
       </>
     );
   }
+  if (status.text === "{0} 个 Key · {1} 个已停用") {
+    return (
+      <>
+        <KeyCount count={Number(status.args[0])} />
+        {tf("{0} 个已停用", [status.args[1]])}
+      </>
+    );
+  }
+  if (status.text === "{0} 个 Key · {1} 个已停用 · {2} 个冷却中") {
+    return (
+      <>
+        <KeyCount count={Number(status.args[0])} />
+        {tf("{0} 个已停用 · {1} 个冷却中", [status.args[1], status.args[2]])}
+      </>
+    );
+  }
   return <>{status.args.length ? tf(status.text, status.args) : t(status.text)}</>;
 }
 
