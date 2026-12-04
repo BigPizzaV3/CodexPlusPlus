@@ -980,24 +980,8 @@ where
         }
         timeline.mark("sanitize_historical_model_suffixes_done", 50);
         // issue #2081：切换时只记录了待迁移项，这里 Codex 尚未启动，再回填旧会话模型。
-        match crate::codex_sqlite::apply_pending_thread_model_migration(
-            &home,
-            settings.thread_model_follow_switch_enabled,
-        ) {
-            Ok(0) => {}
-            Ok(updated) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration",
-                    serde_json::json!({ "updated": updated }),
-                );
-            }
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration_failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-            }
-        }
+        // 必须在下面的 align_live_config_model_with_goal_thread 之后执行（#3441）：
+        // 对齐要先看到待迁移记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
         // issue #2632：纯 API 供应商下 Work 视图要求 ChatGPT 账号身份，发送即失败。
         // 开关打开时在 Codex 启动前把详情模式写回 Codex 视图；失败不阻断启动。
         match crate::work_view::apply_detail_mode_preference(&home, &settings) {
@@ -1042,6 +1026,26 @@ where
                         }),
                     );
                 }
+            }
+        }
+        // issue #2081：消费待迁移记录，回填旧会话模型。放在目标模型对齐之后
+        // （#3441）：对齐要先看到记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
+        match crate::codex_sqlite::apply_pending_thread_model_migration(
+            &home,
+            settings.thread_model_follow_switch_enabled,
+        ) {
+            Ok(0) => {}
+            Ok(updated) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration",
+                    serde_json::json!({ "updated": updated }),
+                );
+            }
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration_failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
             }
         }
         if protocol_proxy_enabled {
