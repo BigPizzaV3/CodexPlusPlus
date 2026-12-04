@@ -158,24 +158,109 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|addr| addr.is_loopback())
 }
 
+fn toml_item_contains_wsl_target(item: &toml_edit::Item) -> bool {
+    if let Some(value) = item.as_str() {
+        return value.trim().eq_ignore_ascii_case("wsl");
+    }
+    if let Some(table) = item.as_table_like() {
+        return table
+            .iter()
+            .any(|(_, value)| toml_item_contains_wsl_target(value));
+    }
+    false
+}
+
+/// 读取 Codex `config.toml` 中的 WSL 运行设置（纯函数，#2591 / #3457）：
+/// - `[desktop] runCodexInWindowsSubsystemForLinux = true`
+/// - 顶层或 `[desktop]` 下 `integratedTerminalShell = "wsl"`
+/// - `[desktop.open-in-target-preferences]` 或 `[open-in-target-preferences]` 下存在 `"wsl"` 目标
+/// 明确配置为 WSL 返回 `Some(true)`；明确写 `runCodexInWindowsSubsystemForLinux = false` 且无其他 WSL 键返回 `Some(false)`；未声明返回 `None`。
+pub fn codex_config_wsl_mode(config: &str) -> Option<bool> {
+    let doc = config.parse::<toml_edit::DocumentMut>().ok()?;
+    let desktop = doc.get("desktop");
+    let explicit = desktop
+        .and_then(|section| section.get("runCodexInWindowsSubsystemForLinux"))
+        .and_then(toml_edit::Item::as_bool);
+    if explicit == Some(true) {
+        return Some(true);
+    }
+    let terminal_is_wsl = doc
+        .get("integratedTerminalShell")
+        .or_else(|| desktop.and_then(|section| section.get("integratedTerminalShell")))
+        .and_then(toml_edit::Item::as_str)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("wsl"));
+    if terminal_is_wsl {
+        return Some(true);
+    }
+    let open_in_wsl = desktop
+        .and_then(|section| section.get("open-in-target-preferences"))
+        .is_some_and(toml_item_contains_wsl_target)
+        || doc
+            .get("open-in-target-preferences")
+            .is_some_and(toml_item_contains_wsl_target);
+    if open_in_wsl {
+        return Some(true);
+    }
+    explicit
+}
+
+/// 读取 `<codex_home>/.codex-global-state.json` 中新版 Codex Desktop 记录的 WSL 偏好（#3457）。
+pub fn codex_global_state_uses_wsl(codex_home: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(codex_home.join(".codex-global-state.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    if value
+        .get("integratedTerminalShell")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|shell| shell.trim().eq_ignore_ascii_case("wsl"))
+    {
+        return true;
+    }
+    if let Some(prefs) = value.get("open-in-target-preferences") {
+        if prefs
+            .get("global")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|target| target.trim().eq_ignore_ascii_case("wsl"))
+        {
+            return true;
+        }
+        if prefs
+            .get("perPath")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|map| {
+                map.values().any(|target| {
+                    target
+                        .as_str()
+                        .is_some_and(|text| text.trim().eq_ignore_ascii_case("wsl"))
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Codex 桌面版 `config.toml` 里的「在 WSL 中运行」（纯函数）。
 pub fn codex_runs_in_wsl_config(config: &str) -> bool {
-    config
-        .parse::<toml_edit::DocumentMut>()
-        .ok()
-        .and_then(|doc| {
-            doc.get("desktop")?
-                .get("runCodexInWindowsSubsystemForLinux")?
-                .as_bool()
-        })
-        .unwrap_or(false)
+    codex_config_wsl_mode(config).unwrap_or(false)
 }
 
 /// 当前机器上 Codex 是否在 WSL 里运行：只在 Windows 上读设置，其它平台恒为 false。
 pub fn codex_runs_in_wsl(codex_home: &Path) -> bool {
-    cfg!(windows)
-        && std::fs::read_to_string(codex_home.join("config.toml"))
-            .is_ok_and(|text| codex_runs_in_wsl_config(&text))
+    if !cfg!(windows) {
+        return false;
+    }
+    match std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|text| codex_config_wsl_mode(&text))
+    {
+        Some(value) => value,
+        None => codex_global_state_uses_wsl(codex_home),
+    }
 }
 
 /// `.wslconfig` 是否开了 mirrored 网络（纯函数）：`[wsl2]` 下 `networkingMode=mirrored`。
@@ -746,6 +831,18 @@ mod tests {
     fn reads_codex_desktop_wsl_setting() {
         assert!(codex_runs_in_wsl_config(
             "[desktop]\nrunCodexInWindowsSubsystemForLinux = true\n"
+        ));
+        assert!(codex_runs_in_wsl_config(
+            "integratedTerminalShell = \"wsl\"\n"
+        ));
+        assert!(codex_runs_in_wsl_config(
+            "[desktop]\nintegratedTerminalShell = \"wsl\"\n"
+        ));
+        assert!(codex_runs_in_wsl_config(
+            "[desktop.open-in-target-preferences]\nglobal = \"wsl\"\n"
+        ));
+        assert!(codex_runs_in_wsl_config(
+            "[desktop]\nrunCodexInWindowsSubsystemForLinux = false\n[desktop.open-in-target-preferences]\nglobal = \"wsl\"\n"
         ));
         assert!(!codex_runs_in_wsl_config(
             "[desktop]\nrunCodexInWindowsSubsystemForLinux = false\n"

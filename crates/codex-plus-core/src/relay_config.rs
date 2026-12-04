@@ -3856,8 +3856,15 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
             merge_toml_item(&mut target_doc["desktop"], &live_desktop);
         }
     }
-    // Windows 沙盒实现属于本机设置，切换模板时保留，避免重启后重新要求设置。
-    for key in ["sandbox_mode", "approval_policy", "sandbox_workspace_write", "windows"] {
+    // Windows 沙盒实现及终端偏好属于本机设置，切换模板时保留，避免重启后重新要求设置或丢失 WSL 偏好（#3457）。
+    for key in [
+        "sandbox_mode",
+        "approval_policy",
+        "sandbox_workspace_write",
+        "windows",
+        "integratedTerminalShell",
+        "open-in-target-preferences",
+    ] {
         if let Some(live_value) = live_doc.get(key).cloned() {
             merge_toml_item(&mut target_doc[key], &live_value);
         }
@@ -4577,15 +4584,18 @@ fn apply_model_catalog_to_config(
 }
 
 fn wsl_catalog_paths_enabled(home: &Path, config: &str) -> bool {
-    let read = |text: &str| -> Option<bool> {
-        let doc = parse_toml_document(text).ok()?;
-        doc.get("desktop")?.get("runCodexInWindowsSubsystemForLinux")?.as_bool()
-    };
     // 与最终写盘的 preserve_live_app_settings 保持相同优先级：桌面运行环境
-    // 属于本机设置，不能让供应商快照里过期的 true/false 改变目录解析方式。
-    read_optional_text(&home.join("config.toml")).ok().and_then(|text| read(&text))
-        .or_else(|| read(config))
-        .unwrap_or(false)
+    // 属于本机设置，不能让供应商快照里过期的 true/false 改变目录解析方式（#2591 / #3457）。
+    let live_mode = read_optional_text(&home.join("config.toml"))
+        .ok()
+        .and_then(|text| crate::wsl_network::codex_config_wsl_mode(&text));
+    if let Some(enabled) = live_mode {
+        return enabled;
+    }
+    if crate::wsl_network::codex_global_state_uses_wsl(home) {
+        return true;
+    }
+    crate::wsl_network::codex_config_wsl_mode(config).unwrap_or(false)
 }
 
 pub(crate) fn managed_catalog_pointer(home: &Path, relative: &str, config: &str) -> anyhow::Result<String> {
