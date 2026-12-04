@@ -464,3 +464,58 @@ jobs:
           name: codex-plus-plus-linux-amd64-deb
           path: dist/linux/*.deb
           if-no-files-found: error
+
+  # 与 DEB 一样只在手动触发时打包；PR 和推送 main 只跑 Ubuntu 上的测试。
+  linux-pacman:
+    name: Linux pacman (Arch Linux, x86_64)
+    if: github.event_name == 'workflow_dispatch'
+    # makepkg 拒绝以 root 运行，所以在官方 Arch 容器里建普通用户，打包仍走本地同一个 build-pacman.sh。
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install container prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git sudo rust nodejs npm
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare non-root build user
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd --create-home --shell /bin/bash builder
+          echo 'builder ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/builder
+          chmod 440 /etc/sudoers.d/builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Build pacman package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -u builder -H bash -c "cd \"$GITHUB_WORKSPACE\" && bash scripts/installer/linux/build-pacman.sh"
+
+      - name: Verify package metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_file="$(find dist/linux -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg_file"
+          pacman -Qip "$pkg_file"
+          test "$(pacman -Qip "$pkg_file" | awk -F': ' '/^Name/ {print $2}')" = "codex-plus-plus"
+          test "$(pacman -Qip "$pkg_file" | awk -F': ' '/^Architecture/ {print $2}')" = "x86_64"
+          # 真装一次：依赖名写错（例如 Arch 仓库里没有某个包）会在这里直接失败。
+          pacman -U --noconfirm "$pkg_file"
+          test -x /usr/bin/codex-plus-plus
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+
+      - name: Upload pacman package
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-plus-plus-linux-x86_64-pacman
+          path: dist/linux/*.pkg.tar.zst
+          if-no-files-found: error

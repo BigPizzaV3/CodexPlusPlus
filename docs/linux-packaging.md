@@ -50,7 +50,7 @@ ldd /usr/bin/codex-plus-plus
 ```
 
 The package contains exactly one executable, `/usr/bin/codex-plus-plus`.
-The PR build workflow verifies Linux release compilation and `.deb` package generation via the `linux-deb` job in `.github/workflows/pr-build.yml`.
+The PR build workflow verifies Linux release compilation and `.deb` package generation via the `linux-deb` job in `.github/workflows/pr-build.yml`; the `linux-pacman` job there verifies the Arch package when the workflow is dispatched manually.
 
 The CI build and package installation check is not a substitute for a manual GUI launch
 test in a real desktop session.
@@ -101,5 +101,10 @@ one executable, plus the desktop entry, icon and frontend entry point) and runs
 `ldd` on the unpacked binary, failing if any library is `not found`. It does not
 install the package itself; installation stays an explicit `pacman -U` step.
 
-The `linux-deb` CI jobs only produce the `.deb`; pacman packaging is built locally
-on an Arch-based machine with `makepkg`.
+The `linux-pacman` jobs build the package in an official `archlinux:latest` container
+(the same `build-pacman.sh` as local builds, run as a non-root user because `makepkg`
+refuses root) and publish `CodexPlusPlus-<version>-linux-x86_64.pkg.tar.zst` to the
+Release in `release-assets.yml`. Pull requests and pushes to `main` do not build it;
+manually dispatching `pr-build.yml` does and uploads it as a build artifact. Like the
+`.deb`, a failed pacman build does not block a Release: rerun the missing platform with
+`gh workflow run "Release assets" -f tag=vX.Y.Z -f platform=linux`.
