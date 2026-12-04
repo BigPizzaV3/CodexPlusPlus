@@ -2414,6 +2414,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         request["activityRevision"].as_i64(),
         request["startAt"].as_i64().zip(request["endAt"].as_i64()),
     );
+    super::legacy_summary::attach(&mut response, &storage, options, request);
     if let Some(session) = scope_session {
         response["scopedUsage"] = snapshot.scoped_usage(
             &session,
