@@ -143,7 +143,7 @@ pub fn remove_account(
             bail!("这家只有一个账号；不用了请直接删除这家供应商");
         }
         let primary = is_primary_credential(credential_id);
-        if primary {
+        let forgotten = if primary {
             if crate::official_login::is_lent_to_codex(&provider.relay) {
                 bail!("这个账号正借给 Codex 登录，先在 Codex 里换掉它再移除");
             }
@@ -162,11 +162,11 @@ pub fn remove_account(
             if let Some(slot) = order.iter_mut().find(|id| **id == next.id) {
                 *slot = primary_id;
             }
-            Ok(vec![
+            vec![
                 key_pool::PRIMARY_KEY_ID.to_string(),
                 key_pool::OFFICIAL_KEY_ID.to_string(),
                 next.id,
-            ])
+            ]
         } else {
             let Some(position) = provider
                 .relay
@@ -179,8 +179,10 @@ pub fn remove_account(
             provider.relay.accounts.remove(position);
             provider.credentials.settings.remove(credential_id);
             provider.credentials.order.retain(|id| id != credential_id);
-            Ok(vec![credential_id.to_string()])
-        }
+            vec![credential_id.to_string()]
+        };
+        ensure_enabled_credential(provider);
+        Ok(forgotten)
     })?;
     for key_id in forgotten {
         key_pool::forget_key(provider_id, &key_id);
@@ -204,6 +206,40 @@ fn primary_credential_id(relay: &RelayProfile) -> String {
     } else {
         key_pool::PRIMARY_KEY_ID.to_string()
     }
+}
+
+/// 保证一家供应商至少有一个凭据未被停用。
+///
+/// 移除账号、删减 Key 或加载已被旧版写坏的配置后，可能出现剩余凭据全部为 `disabled: true`
+/// （只剩一个凭据时界面甚至没有停用开关可恢复）。按当前顺序恢复第一个凭据的启用状态，避免整家报 502。
+pub(crate) fn ensure_enabled_credential(provider: &mut GatewayProvider) -> bool {
+    if provider.credentials.settings.is_empty() {
+        return false;
+    }
+    let mut candidates = key_pool::expand_keys(&provider.relay);
+    if candidates.is_empty() {
+        return false;
+    }
+    provider
+        .credentials
+        .sort_by_order(&mut candidates, |candidate| candidate.key.key_id.as_str());
+    let all_disabled = candidates.iter().all(|candidate| {
+        provider
+            .credentials
+            .settings_for(&candidate.key.key_id)
+            .is_some_and(|settings| settings.disabled)
+    });
+    if !all_disabled {
+        return false;
+    }
+    let first_id = candidates[0].key.key_id.clone();
+    if let Some(settings) = provider.credentials.settings.get_mut(&first_id) {
+        settings.disabled = false;
+        if settings.is_default() {
+            provider.credentials.settings.remove(&first_id);
+        }
+    }
+    true
 }
 
 /// 设这家的分法；None 表示跟全局的 Key 策略。

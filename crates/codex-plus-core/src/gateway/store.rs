@@ -1387,7 +1387,9 @@ fn read_store(path: &Path) -> anyhow::Result<(GatewaySettings, crate::gateway::c
             None => (Default::default(), false),
         }
     };
-    normalize_providers(&mut settings);
+    if normalize_providers(&mut settings) {
+        report.changed = true;
+    }
     // 引用记录的兼容快照（#3358）缺了或过期了（在 Codex 里改过连接资料）：顺手写回刷新。
     // 只在这次真按 settings.json 同步过时判断，没读到 settings.json 时不动快照。
     if synced
@@ -1441,7 +1443,8 @@ fn parse_store(path: &Path) -> anyhow::Result<(GatewaySettings, BTreeMap<String,
     Ok((settings, snapshots))
 }
 
-fn normalize_providers(settings: &mut GatewaySettings) {
+fn normalize_providers(settings: &mut GatewaySettings) -> bool {
+    let mut repaired = false;
     // 地址、默认模型、Key 落盘时存在 config / auth 文本里，读回来要像 settings.json 一样还原出来。
     for provider in &mut settings.providers {
         let mut normalized = provider.relay.clone();
@@ -1454,7 +1457,11 @@ fn normalize_providers(settings: &mut GatewaySettings) {
         provider.adopt_relay_windows();
         // 发请求时只认网关自己的代理设置，不按 id 去查直连模式的代理表。
         provider.relay.gateway_proxy = Some(provider.proxy.clone());
+        if crate::gateway::credentials::ensure_enabled_credential(provider) {
+            repaired = true;
+        }
     }
+    repaired
 }
 
 fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
