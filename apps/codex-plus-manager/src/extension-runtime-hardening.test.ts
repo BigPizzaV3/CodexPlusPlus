@@ -317,14 +317,16 @@ describe("改写后的帧发不出去时改发原帧", () => {
     assert.equal(env.attempts.length, 2);
   });
 
-  it("resolve（带上下文刷新、单独等待的那条路径）：同样改发原帧", async () => {
+  it("resolve（带上下文刷新）：扩展参数不可克隆时，原参数仍须经过会话门禁", async () => {
     const env = harness({ native: { context: true, chain: withCallback } });
     const turn = turnFrame();
     env.port.postMessage(turn);
     await flush();
-    assert.equal(env.sent.length, 1);
-    assert.equal(env.sent[0], turn);
-    assert.equal(env.attempts.length, 2);
+    assert.deepEqual(env.sent, [
+      ["resolve", turn[1], { ...turn[2], conversationId: ["promise", -0.25] }],
+      ["resolve", -0.25, turn[2].conversationId],
+    ]);
+    assert.equal(env.attempts.length, 3);
   });
 
   it("拓展拒绝本轮时，拒绝帧发不出去也不改发原帧", async () => {

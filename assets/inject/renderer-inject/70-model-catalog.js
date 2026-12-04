@@ -1299,22 +1299,8 @@
   }
 
   function codexThreadContextSignature(config) {
-    // 路由别名交给原生 turn/start；只有实际窗口配置变化才需要卸载线程。
-    return JSON.stringify([config.model_context_window, config.model_auto_compact_token_limit]);
-  }
-
-  function codexThreadContextMatches(cached, context) {
-    if (cached === context.signature) return true;
-    try {
-      // 热重注入保留了旧版内存缓存：[modelAlias, config]。
-      const previous = JSON.parse(cached);
-      return Array.isArray(previous) && previous.length === 2
-        && typeof previous[0] === "string" && previous[1]
-        && typeof previous[1] === "object" && !Array.isArray(previous[1])
-        && codexThreadContextSignature(previous[1]) === context.signature;
-    } catch {
-      return false;
-    }
+    // 路由别名交给原生 turn/start。热重注入时不能信任旧版未确认卸载就写下的签名。
+    return JSON.stringify(["native", config.model_context_window, config.model_auto_compact_token_limit]);
   }
 
   // 强制刷新失败（如桥接迟回超时，#3137）时，只有成功快照与当前供应商、目录指纹完全一致才退回它；
@@ -1395,7 +1381,7 @@
     const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
     if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
     // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
-    const needsRefresh = !codexThreadContextMatches(contexts.get(threadId), context)
+    const needsRefresh = contexts.get(threadId) !== context.signature
       || (mismatch && attempts.get(threadId) !== target);
     if (!needsRefresh && !options?.sessionContext) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
@@ -1414,6 +1400,18 @@
         if (mismatch) attempts.set(threadId, target);
         return null;
       }
+      if (options?.sessionContext || context.override !== null) {
+        // The on-disk catalog may be newer than the native process. Its unknown-model fallback
+        // has a fixed window ceiling, so even a cold resume cannot apply this override.
+        let cursor = null;
+        do {
+          const page = await originalSendRequest("model/list", { cursor, includeHidden: true }, recoveryOptions);
+          const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
+          if (nativeModels.some((item) => item.model === context.model)) break;
+          cursor = page.nextCursor;
+          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
+        } while (cursor);
+      }
       if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
         if (options?.sessionContext) return "deferred";
@@ -1425,8 +1423,11 @@
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
+        if (options?.sessionContext || context.override !== null) {
+          throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
+        }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
-        return options?.sessionContext ? "deferred" : null;
+        return null;
       }
       const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
       if (!["idle", "systemError"].includes(current.thread.status.type)) {
@@ -1438,7 +1439,16 @@
       resumeParams.config = { ...resumeParams.config, ...context.config };
       resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
       resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+      contexts.delete(threadId);
       await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+      // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
+      const unloadDeadline = Date.now() + 70000;
+      for (;;) {
+        const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
+        if (!loaded.data.includes(threadId)) break;
+        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
       contexts.set(threadId, context.signature);
