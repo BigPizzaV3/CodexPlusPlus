@@ -24,6 +24,13 @@
 //! （`array_above_max_length`）。只有上游明确这样报、且点名的 `input[N]` 确实是带明文的推理项时，
 //! 才把所有推理项的 `content` 清空（`summary`、`encrypted_content` 保留）后重发一次，
 //! 并按「上游（[`memory_scope`]）+ 模型」记住，同一对话后面的请求发往这一家这个模型时提前清空。
+//!
+//! Chat 形状的同源拒收（#3408）：Responses→Chat 转换把历史推理项回放成 assistant 的
+//! `reasoning_content`（DeepSeek 等需要它续接思考），但 Copilot 等 Chat 上游整条拒绝，
+//! 只回一句笼统的 invalid request body，没有可认的措辞。这类上游的判定放宽为：
+//! 4xx（排除鉴权 / 限流 / 不存在等与请求体无关的状态码）+ 这次请求确实带着推理明文，
+//! 就清空所有 assistant 的 `reasoning_content` 重发一次，并按同一套「上游 + 模型」记住。
+//! 清空只去掉思考过程回放，不会把本来有效的请求改坏，误判的代价只是多一次重发。
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -486,10 +493,161 @@ fn strip_remembered_reasoning_content_at(
     empty_reasoning_content(body)
 }
 
+/// Chat 请求（`responses_to_chat_completions_*` 的产物）里，assistant 消息带着非空
+/// `reasoning_content`：这是 Responses 历史里的推理项回放成 Chat 形状后的思考过程。
+fn chat_message_has_reasoning_content(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("assistant")
+        && message
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// 请求里有没有带 `reasoning_content` 的 assistant 消息（Chat 形状）：没有时上游的错误与这里无关，
+/// 不必预读错误体。
+pub fn has_chat_reasoning_content(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.iter().any(chat_message_has_reasoning_content))
+}
+
+/// 去掉所有 assistant 消息的 `reasoning_content`，返回清空了几条。
+fn empty_chat_reasoning_content(body: &mut Value) -> usize {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut emptied = 0;
+    for message in messages.iter_mut() {
+        if chat_message_has_reasoning_content(message) {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("reasoning_content");
+            }
+            emptied += 1;
+        }
+    }
+    emptied
+}
+
+/// Chat 形状没有 #2917 那样的错误措辞可认（Copilot 等只回一句笼统的 invalid request body），
+/// 也不像 `input[N].content` 那样点名位置。但清空 `reasoning_content` 只会去掉思考过程回放，
+/// 不可能把本来有效的请求改坏，所以 4xx 里除了鉴权 / 限流 / 不存在这类与请求体无关的
+/// 状态码，都可以在带着推理明文时先清空重发一次再认输。
+fn is_chat_body_rejection_status(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 404 | 408 | 429)
+}
+
+/// 上游对 Chat 形状请求回 4xx、且这次发出的请求确实带着推理明文回放：
+/// 认定是「上游不收 assistant 的 `reasoning_content`」。
+pub fn is_chat_reasoning_content_rejection(status: u16, body: &Value) -> bool {
+    is_chat_body_rejection_status(status) && has_chat_reasoning_content(body)
+}
+
+/// 上游拒收 Chat 请求里的推理明文后清空所有 assistant 的 `reasoning_content`，
+/// 并记住 `scope`（见 [`memory_scope`]）的这个模型不收，调用方随后对同一候选重发。
+/// 返回清空了几条；0 表示请求里没有可清的，错误照常交回。
+pub fn strip_rejected_chat_reasoning_content(scope: &str, body: &mut Value) -> usize {
+    let now = Instant::now();
+    let emptied = empty_chat_reasoning_content(body);
+    if emptied > 0 {
+        let mut memory = content_memory()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        memory.forget_expired(now);
+        memory.remember(content_memory_key(scope, body), now);
+    }
+    emptied
+}
+
+/// `scope`（见 [`memory_scope`]）的这个模型之前拒收过 Chat 形状的推理明文：提前清空，
+/// 返回清空了几条。
+pub fn strip_remembered_chat_reasoning_content(scope: &str, body: &mut Value) -> usize {
+    if !has_chat_reasoning_content(body) {
+        return 0;
+    }
+    let now = Instant::now();
+    let mut memory = content_memory()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if memory.entries.is_empty() {
+        return 0;
+    }
+    memory.forget_expired(now);
+    if !memory.touch(&content_memory_key(scope, body), now) {
+        return 0;
+    }
+    drop(memory);
+    empty_chat_reasoning_content(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chat_reasoning_content_detection_and_stripping() {
+        let chat = json!({
+            "model": "gemini-4-carbon",
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "assistant", "content": "hi", "reasoning_content": "想一想" },
+                { "role": "user", "content": "go" }
+            ]
+        });
+        assert!(has_chat_reasoning_content(&chat));
+        assert!(is_chat_reasoning_content_rejection(400, &chat));
+        // 鉴权 / 限流 / 不存在这类与请求体无关的 4xx 不算。
+        assert!(!is_chat_reasoning_content_rejection(401, &chat));
+        assert!(!is_chat_reasoning_content_rejection(429, &chat));
+        assert!(!is_chat_reasoning_content_rejection(500, &chat));
+        let mut next = chat.clone();
+        assert_eq!(
+            strip_rejected_chat_reasoning_content("relay#k", &mut next),
+            1
+        );
+        assert!(!has_chat_reasoning_content(&next));
+        assert_eq!(
+            next["messages"][1],
+            json!({ "role": "assistant", "content": "hi" })
+        );
+        // 空白 reasoning_content 不算带明文。
+        let blank = json!({ "messages": [{ "role": "assistant", "reasoning_content": "  " }] });
+        assert!(!has_chat_reasoning_content(&blank));
+        // Responses 形状（body.input）不是 Chat 消息，不算。
+        let responses = json!({ "input": [{ "type": "reasoning", "content": [{ "type": "reasoning_text", "text": "想" }] }] });
+        assert!(!has_chat_reasoning_content(&responses));
+    }
+
+    #[test]
+    fn chat_reasoning_content_memory_skips_preemptively() {
+        let mut body = json!({
+            "model": "gpt-6-sol",
+            "messages": [{ "role": "assistant", "reasoning_content": "思考" }]
+        });
+        assert_eq!(
+            strip_rejected_chat_reasoning_content("chat#k", &mut body),
+            1
+        );
+        let mut replay = json!({
+            "model": "gpt-6-sol",
+            "messages": [{ "role": "assistant", "reasoning_content": "思考" }]
+        });
+        assert_eq!(
+            strip_remembered_chat_reasoning_content("chat#k", &mut replay),
+            1
+        );
+        assert!(!has_chat_reasoning_content(&replay));
+        // 其他模型 / 其他上游不受记忆影响。
+        let mut other = json!({
+            "model": "gemini-4-argon",
+            "messages": [{ "role": "assistant", "reasoning_content": "思考" }]
+        });
+        assert_eq!(
+            strip_remembered_chat_reasoning_content("chat#k", &mut other),
+            0
+        );
+        assert!(has_chat_reasoning_content(&other));
+    }
 
     #[test]
     fn recognizes_openai_and_wrapped_rejections_on_4xx_only() {

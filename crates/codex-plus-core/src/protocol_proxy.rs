@@ -4712,6 +4712,25 @@ async fn open_responses_proxy_request_once(
                     }),
                 );
             }
+        } else if wire_api == UpstreamWireApi::ChatCompletions {
+            // #3408：Chat 上游同样可能不收推理明文回放（Responses→Chat 转换把历史推理项
+            // 变成 assistant 的 `reasoning_content`，Copilot 等直接整条 400 invalid request
+            // body）。拒收过一次后按同一套「供应商 + Key + 模型」记忆提前清空。
+            let emptied = crate::foreign_reasoning::strip_remembered_chat_reasoning_content(
+                &foreign_scope,
+                &mut upstream_body,
+            );
+            if emptied > 0 {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.reasoning_content_skipped",
+                    json!({
+                        "relayId": relay.id,
+                        "relayName": relay.name,
+                        "emptied": emptied,
+                        "wireApi": "chatCompletions"
+                    }),
+                );
+            }
         }
         let header_timeout =
             responses_request_header_timeout(is_stream, is_compaction_request, via_gateway);
@@ -4995,8 +5014,10 @@ async fn open_responses_proxy_request_once(
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let content_rejection_possible = !reasoning_content_retried
-            && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
-        if foreign_reasoning_handled
+            && (crate::foreign_reasoning::has_reasoning_content(&upstream_body)
+                || (wire_api == UpstreamWireApi::ChatCompletions
+                    && crate::foreign_reasoning::has_chat_reasoning_content(&upstream_body)));
+        if (foreign_reasoning_handled || wire_api == UpstreamWireApi::ChatCompletions)
             && (400..500).contains(&status_code)
             && (foreign_rejection_possible || content_rejection_possible)
         {
@@ -5007,9 +5028,12 @@ async fn open_responses_proxy_request_once(
                 upstream,
                 |status, _, body| {
                     if content_rejection_possible
-                        && crate::foreign_reasoning::is_reasoning_content_rejection(
+                        && (crate::foreign_reasoning::is_reasoning_content_rejection(
                             status, body, sent_body,
-                        )
+                        ) || (wire_api == UpstreamWireApi::ChatCompletions
+                            && crate::foreign_reasoning::is_chat_reasoning_content_rejection(
+                                status, sent_body,
+                            )))
                     {
                         rejection = Some(HistoryRejection::ReasoningContent);
                     } else if foreign_rejection_possible
@@ -5955,7 +5979,11 @@ fn prepare_reasoning_content_retry(
     retry_reasons: &mut Vec<String>,
     scope: &str,
 ) -> bool {
-    let emptied = crate::foreign_reasoning::strip_rejected_reasoning_content(scope, upstream_body);
+    let emptied = if upstream_body.get("messages").is_some() {
+        crate::foreign_reasoning::strip_rejected_chat_reasoning_content(scope, upstream_body)
+    } else {
+        crate::foreign_reasoning::strip_rejected_reasoning_content(scope, upstream_body)
+    };
     if emptied == 0 {
         return false;
     }
