@@ -167,3 +167,51 @@ fn invalid_scope_and_half_open_time_bounds_are_rejected() {
     }
     assert!(!homes().lock().unwrap().contains_key(&home));
 }
+
+#[test]
+fn history_query_exposes_legacy_days_only_when_requested() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    let native = settled(&home, &settings, &options);
+    let directory = provider_cache::storage_dir(&home, &settings);
+    fs::create_dir_all(&directory).unwrap();
+    let legacy = json!({
+        "version":1,"capturedAt":"2026-11-10T04:00:00Z","scope":"all","coverage":"partial",
+        "days":{"2026-11-09":{
+            "date":"2026-11-09","usage":{"inputTokens":80,"outputTokens":20},
+            "recordCount":1,"models":[],"breakdowns":[],"legacyStatus":{}
+        }}
+    });
+    fs::write(
+        directory.join("daily-legacy-summary.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let without = query_with_settings(&home, &options, &json!({}), settings.clone());
+    assert!(without.get("legacyDays").is_none());
+    let request = json!({"includeLegacySummary":true,"from":"2026-11-09","to":"2026-11-09"});
+    let options = Query::parse(&request, Local::now().date_naive()).unwrap();
+    let response = query_with_settings(&home, &options, &request, settings.clone());
+    assert_eq!(response["days"], native["days"]);
+    assert_eq!(response["complete"], native["complete"]);
+    assert_eq!(response["legacyDays"], legacy["days"]);
+    assert_eq!(response["legacyCapturedAt"], legacy["capturedAt"]);
+    assert_eq!(response["legacyStatus"]["coverage"], "partial");
+    let scoped = json!({
+        "includeLegacySummary":true,
+        "scopeSessionId":"00000000-0000-4000-8000-000000000001"
+    });
+    let options = Query::parse(&scoped, Local::now().date_naive()).unwrap();
+    let response = query_with_settings(&home, &options, &scoped, settings.clone());
+    assert!(response.get("legacyDays").is_none());
+    clear(&home);
+    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
+    let response = query_with_settings(
+        &home,
+        &options,
+        &json!({"includeLegacySummary":true}),
+        settings,
+    );
+    assert_eq!(response["enabled"], false);
+    assert!(response.get("legacyDays").is_none());
+}
