@@ -112,11 +112,8 @@
   function codexPlusRpcContextSendRequest(client, signal) {
     return async (method, params, options) => {
       signal?.throwIfAborted();
-      if (method === "thread/unsubscribe") {
-        await client.unsubscribeInactiveConversation(params.threadId);
-        signal?.throwIfAborted();
-        // 原生方法会记录并吞掉失败；幂等请求让调用方收到错误。
-      }
+      // Keep the desktop cache attached during native unload, so the composer does not resume
+      // the thread with its old config while we wait for thread/loaded/list.
       const result = method === "thread/resume" && params.config
         ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
       signal?.throwIfAborted();
@@ -618,12 +615,12 @@
     if (!codexPlusRpcIsPlainObject(value)) return null;
     const hasStart = codexPlusRpcIsPlainObject(value.start?.request) && Array.isArray(value.start.request.input);
     const hasSteer = codexPlusRpcIsPlainObject(value.steer) && Array.isArray(value.steer.input);
-    const refreshContext = hasStart && value.executionHostId === "local" && codexPlusRpcContextEnabled();
     if (!hasStart && !hasSteer) return null;
-    const localResume = value.executionHostId === "local"
-      && codexPlusRpcIsPlainObject(value.resume)
-      && typeof value.conversationId === "string" && value.conversationId === value.resume.conversationId
+    const localTurn = value.executionHostId === "local" && typeof value.conversationId === "string"
       && (value.start?.request?.threadId === undefined || value.start.request.threadId === value.conversationId);
+    const refreshContext = hasStart && localTurn && codexPlusRpcContextEnabled();
+    const localResume = localTurn && codexPlusRpcIsPlainObject(value.resume)
+      && value.conversationId === value.resume.conversationId;
     const prepareGateway = hasStart && localResume
       && typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled();
     const prepareProvider = localResume && typeof prepareCodexThreadProviderResume === "function"
@@ -690,7 +687,7 @@
         }
         if (!refreshContext) return nextFrame;
         await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client, signal),
-          "turn/start", decoded.start.request);
+          "turn/start", { ...decoded.start.request, threadId: decoded.conversationId });
         signal?.throwIfAborted();
         return nextFrame;
       };
@@ -766,6 +763,11 @@
         signal?.throwIfAborted();
         return conversationId;
       };
+    }
+    if (refreshContext && !prepareProvider) {
+      // Required context preparation uses the per-turn gate, not the fail-open extension timeout.
+      plan.resumeIndex = "conversationId";
+      plan.before = (conversationId) => conversationId;
     }
     return plan;
   }
