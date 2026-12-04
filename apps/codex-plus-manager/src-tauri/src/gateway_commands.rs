@@ -585,6 +585,9 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     } else {
         String::new()
     };
+    let selected_ref = codex_plus_core::native_auth::selection_account_ref(&settings);
+    let mut scope_slot: std::collections::HashMap<String, (usize, u8)> =
+        std::collections::HashMap::new();
     for provider in &gateway.providers {
         if codex_plus_core::official_login::official_login_from_auth_contents(
             &provider.relay.auth_contents,
@@ -599,20 +602,40 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
         let name = provider.relay.name.clone();
         if !live.trim().is_empty()
             && codex_plus_core::native_auth::same_account(&live, &provider.relay.auth_contents)
-            && (actual_account_ref.is_none()
-                || codex_plus_core::native_auth::selection_account_ref(&settings)
-                    == Some(provider.relay.id.as_str()))
+            && (actual_account_ref.is_none() || selected_ref == Some(provider.relay.id.as_str()))
         {
             actual_account_ref = Some(provider.relay.id.clone());
             actual_label = name.clone();
         }
-        accounts.push(NativeAuthAccount {
+        let item = NativeAuthAccount {
             id: provider.relay.id.clone(),
             name,
             email: String::new(),
             workspace_id: account_id,
             source: provider.source.clone(),
-        });
+        };
+        // 同一个 ChatGPT 账号可能存在多个未选中的 native:external 历史备份（#3451）：
+        // 下拉列表按账号去重，优先保留当前选中项 > 共享池正式账号 > 最新备份。
+        let priority = if selected_ref == Some(provider.relay.id.as_str()) {
+            3
+        } else if provider.source != "native:external" {
+            2
+        } else {
+            1
+        };
+        if let Some(scope) =
+            codex_plus_core::native_auth::account_scope(&provider.relay.auth_contents)
+        {
+            if let Some((slot, prev_priority)) = scope_slot.get_mut(&scope) {
+                if priority >= *prev_priority {
+                    accounts[*slot] = item;
+                    *prev_priority = priority;
+                }
+                continue;
+            }
+            scope_slot.insert(scope, (accounts.len(), priority));
+        }
+        accounts.push(item);
     }
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {

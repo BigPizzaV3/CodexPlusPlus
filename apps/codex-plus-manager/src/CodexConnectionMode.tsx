@@ -318,6 +318,11 @@ export function CodexProviderList({
       await run(`exclude:${entry.id}`, "set_gateway_pool_member", { agents: ["codex"], id: entry.id, used: !aggOn }, t("保存供应商开关"), true);
     };
 
+    const hasHealthIssue = Boolean(entry && (
+      (payload?.health.keys ?? []).some((key) => key.relayId === entry.id && key.state !== "ok")
+      || (payload?.health.providers ?? []).some((item) => item.relayId === entry.id && item.breakerOpen)
+    ));
+
     return (
       <CxRow
         badges={(
@@ -339,6 +344,17 @@ export function CodexProviderList({
         title={maskAccountName(item.name)}
         {...sortProps}
       >
+        {entry && hasHealthIssue ? (
+          <button
+            className="cx-secondary"
+            disabled={busy !== null}
+            onClick={() => void run(`reset:${entry.id}`, "reset_gateway_key_health", { relayId: entry.id }, t("重置 Key 状态"), true)}
+            title={t("重置 Key 状态")}
+            type="button"
+          >
+            {t("重置")}
+          </button>
+        ) : null}
         {folded ? null : mode === "aggregate" && entry ? (
           <Switch
             label={tf("给 Codex 用 {0}", [maskAccountName(entry.name)])}
@@ -382,6 +398,11 @@ export function CodexProviderList({
               {entry && hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
+              {entry && hasHealthIssue ? (
+                <MenuItem onClick={() => void run(`reset:${entry.id}`, "reset_gateway_key_health", { relayId: entry.id }, t("重置 Key 状态"), true)}>
+                  {t("重置 Key 状态")}
+                </MenuItem>
+              ) : null}
               <MenuItem
                 disabled={isAggregateRelayProfile(profile)}
                 onClick={() => {
@@ -423,6 +444,11 @@ export function CodexProviderList({
               </MenuItem>
               {hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
+              ) : null}
+              {hasHealthIssue ? (
+                <MenuItem onClick={() => void run(`reset:${entry.id}`, "reset_gateway_key_health", { relayId: entry.id }, t("重置 Key 状态"), true)}>
+                  {t("重置 Key 状态")}
+                </MenuItem>
               ) : null}
               <MenuItem
                 disabled={!enabled}

@@ -25,3 +25,15 @@ test("Codex 页聚合模式下添加供应商（含自定义配置）回退到�
   assert.match(submit, /if \(mode === "aggregate"\) return "fallback";/);
   assert.match(app, /const mode: CodexConnectionMode = viewMode;/);
 });
+
+test("Codex 页空共享池时点「聚合」先进入聚合视图，避免无法添加共享供应商的死循环（#3414）", () => {
+  const relay = readFileSync(new URL("./RelayScreen.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(relay, /onAggregate=\{\(\) => \{[\s\S]*?setViewMode\("aggregate"\);[\s\S]*?if \(!takenOverByGateway\) onConnectGateway\?\.\(\);/);
+});
+
+test("Codex 与 Claude 供应商页在 Key 冷却/停用或熔断时均提供「重置 Key 状态」入口（#3386）", () => {
+  for (const name of ["CodexConnectionMode.tsx", "ClaudeProviders.tsx"]) {
+    const source = readFileSync(new URL(`./${name}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+    assert.match(source, /reset_gateway_key_health/, `${name} should invoke reset_gateway_key_health`);
+  }
+});

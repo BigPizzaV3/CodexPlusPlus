@@ -225,10 +225,10 @@ impl UsageStore {
             for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
-                let price = gateway
-                    .provider(&row.provider_id)
-                    .and_then(|provider| provider.price_for(&row.model))
-                    .or_else(|| gateway.forgotten_price_for(&row.provider_id, &row.model));
+                let price = match gateway.provider(&row.provider_id) {
+                    Some(provider) => provider.price_for(&row.model),
+                    None => gateway.forgotten_price_for(&row.provider_id, &row.model),
+                };
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -347,10 +347,10 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     if usage.input_tokens == 0 && usage.output_tokens == 0 {
         return None;
     }
-    let price = gateway
-        .provider(&entry.relay_id)
-        .and_then(|provider| provider.price_for(entry.usage_model()))
-        .or_else(|| gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()))?;
+    let price = match gateway.provider(&entry.relay_id) {
+        Some(provider) => provider.price_for(entry.usage_model()),
+        None => gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()),
+    }?;
     let counts = UsageCounts {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,

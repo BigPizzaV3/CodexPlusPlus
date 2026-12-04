@@ -3232,8 +3232,13 @@ export function App() {
       const draft = { ...draftFromBinding(previous), ...(model ? { model } : {}) };
       const issue = validateDraft(draft, payload);
       if (issue) {
-        await showNotice(t("切换到本地服务"), t(issue), "failed");
-        void navigate(issue.includes("共享供应商是空的") ? "relay" : "gateway");
+        const emptyPool = issue.includes("共享供应商是空的");
+        await showNotice(
+          t("切换到本地服务"),
+          emptyPool ? t("还没有可用于聚合的供应商，先在这里点「添加供应商」添加一家。") : t(issue),
+          emptyPool ? "warning" : "failed",
+        );
+        void navigate(emptyPool ? "relay" : "gateway");
         return;
       }
       const result = await invoke<GatewayResult>("save_gateway_binding", { agent: "codex", binding: { ...bindingFromDraft(draft, previous), enabled: true }, reconnect: true });

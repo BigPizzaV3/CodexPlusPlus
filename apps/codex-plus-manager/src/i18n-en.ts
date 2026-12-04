@@ -1220,6 +1220,8 @@ export const EN_PLAIN: Record<string, string> = {
   "退出 Codex++ 时恢复直连": "Restore direct connections when Codex++ exits",
   "重置": "Reset",
   "重置 Key 状态": "Reset key status",
+  "输入 Token": "Input tokens",
+  "还没有可用于聚合的供应商，先在这里点「添加供应商」添加一家。": "No providers available for aggregate mode yet. Click \"Add provider\" here to add one first.",
   "重置历史模型选择": "Reset model selection history",
   "重置 {0} 的历史模型选择": "Reset model selection history for {0}",
   "重置后，历史会话可能按当前路由规则选择供应商。有效的当前默认模型供应商身份会保留；失效的当前默认选择会清除。是否继续？": "After resetting, existing conversations may select a provider according to the current routing rules. The current default model's provider identity is kept when valid; an invalid current default selection is cleared. Continue?",
