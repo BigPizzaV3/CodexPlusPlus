@@ -579,6 +579,7 @@ fn cli_args(provider: Provider, session_id: &str, model: &str) -> Vec<String> {
             "--json",
             "--color",
             "never",
+            "--skip-git-repo-check",
             "-c",
             "approval_policy=\"never\"",
             "-",
@@ -587,6 +588,7 @@ fn cli_args(provider: Provider, session_id: &str, model: &str) -> Vec<String> {
             "exec",
             "resume",
             "--json",
+            "--skip-git-repo-check",
             "-c",
             "approval_policy=\"never\"",
             session_id,
@@ -699,6 +701,7 @@ async fn supervise(
         stdin.shutdown().await
     });
     let mut writer_done = false;
+    let mut writer_failed = false;
     let mut state = ProtocolState::new(provider, task.session_id.clone());
     let mut pending = Vec::new();
     let mut stdout_buf = [0_u8; 8192];
@@ -709,6 +712,7 @@ async fn supervise(
     let mut stdout_closed = false;
     let mut stderr_closed = false;
     let mut exit_status = None;
+    let mut early_exit_deadline: Option<tokio::time::Instant> = None;
     let deadline = tokio::time::Instant::now() + runtime_limit;
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -727,6 +731,23 @@ async fn supervise(
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
                 break Some((timeout_message.as_str(), "interrupted"));
+            }
+            _ = async {
+                if let Some(limit) = early_exit_deadline {
+                    tokio::time::sleep_until(limit).await;
+                }
+            }, if early_exit_deadline.is_some() => {
+                if exit_status.is_none() {
+                    if let Ok(status) = child.try_wait() {
+                        exit_status = status;
+                    }
+                }
+                let reason = if writer_failed && !stdout_closed {
+                    "无法将提示词交给 CLI；请检查原生 CLI 是否能够正常启动"
+                } else {
+                    "CLI 输出提前结束，未收到明确完成结果"
+                };
+                break Some((reason, "failed"));
             }
             _ = tick.tick() => {
                 match store.worker_should_stop(&task.id) {
@@ -760,7 +781,14 @@ async fn supervise(
             result = &mut writer, if !writer_done => {
                 writer_done = true;
                 if !matches!(result, Ok(Ok(()))) {
-                    break Some(("无法将提示词交给 CLI；请检查原生 CLI 是否能够正常启动", "failed"));
+                    // 子进程提前失败退出时写 stdin 常会触发 BrokenPipe：保留宽限时间把 stderr 与真实退出码读完整（#3456）。
+                    writer_failed = true;
+                    if exit_status.is_none() {
+                        if let Ok(status) = child.try_wait() {
+                            exit_status = status;
+                        }
+                    }
+                    early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
                 }
             }
             result = stdout.read(&mut stdout_buf), if !stdout_closed => {
@@ -822,10 +850,15 @@ async fn supervise(
             }
         }
         if stdout_closed && !state.succeeded && state.failure.is_none() {
-            break Some((
-                "CLI 输出提前结束，未收到明确完成结果；请检查原生登录和模型配置",
-                "failed",
-            ));
+            // stdout 关闭不代表 stderr 已读完或子进程已退出；先回收退出状态并给短暂宽限读完 stderr，避免遮蔽原始诊断（#3456）。
+            if exit_status.is_none() {
+                if let Ok(status) = child.try_wait() {
+                    exit_status = status;
+                }
+            }
+            if !(exit_status.is_some() && stderr_closed) {
+                early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
+            }
         }
         if stdout_closed && state.failure.is_some() && exit_status.is_none() {
             // 已无协议输出却仍等待其他交互时，不让 GUI 中的任务一直挂起。
@@ -839,10 +872,22 @@ async fn supervise(
     }
     if let Some((reason, status)) = stop_reason {
         terminate(&mut child, &mut process_group).await;
+        let error = state.failure.unwrap_or_else(|| {
+            if status == "failed" {
+                format_cli_failure_error(
+                    exit_status,
+                    stderr_tail.make_contiguous(),
+                    writer_failed,
+                    Some(reason),
+                )
+            } else {
+                reason.to_owned()
+            }
+        });
         return Ok(Outcome {
             status,
             answer: String::new(),
-            error: state.failure.unwrap_or_else(|| reason.to_owned()),
+            error,
             session_id: state.session_id,
         });
     }
@@ -866,14 +911,12 @@ async fn supervise(
         });
     }
     let error = state.failure.unwrap_or_else(|| {
-        let diagnostic = String::from_utf8_lossy(stderr_tail.make_contiguous()).to_lowercase();
-        if diagnostic.contains("auth") || diagnostic.contains("login") || diagnostic.contains("api key") || diagnostic.contains("sign in") {
-            "CLI 未成功完成，请检查原生登录与模型路由。DeepSeek 账户登录可在子 Agent 设置中启用复用 DSH 已保存认证，并指定 deepseek-account 模型路由。".to_owned()
-        } else if !success_exit {
-            format!("CLI 异常退出（{}），请检查原生登录、模型配置和权限；已执行的工作区操作可能仍然保留", exit_status.map(|status| status.to_string()).unwrap_or_else(|| "未知退出状态".to_owned()))
-        } else {
-            "CLI 未返回明确成功事件和最终答案，任务结果不确定".to_owned()
-        }
+        format_cli_failure_error(
+            exit_status,
+            stderr_tail.make_contiguous(),
+            writer_failed,
+            None,
+        )
     });
     Ok(Outcome {
         status: "failed",
@@ -881,6 +924,79 @@ async fn supervise(
         error,
         session_id: state.session_id,
     })
+}
+
+/// 整理 CLI stderr 尾部诊断为可读单行摘要，供失败回传时透出原始报错（#3456）。
+fn format_stderr_excerpt(raw: &[u8]) -> Option<String> {
+    const MAX_CHARS: usize = 400;
+    let text = String::from_utf8_lossy(raw);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" | ");
+    if joined.chars().count() <= MAX_CHARS {
+        return Some(joined);
+    }
+    let truncated: String = joined.chars().take(MAX_CHARS).collect();
+    Some(format!("{truncated}…"))
+}
+
+/// 生成 CLI 失败提示：始终优先透出真实退出码和原始 stderr，不再被泛化提示遮蔽（#3456）。
+fn format_cli_failure_error(
+    exit_status: Option<std::process::ExitStatus>,
+    stderr_bytes: &[u8],
+    writer_failed: bool,
+    fallback_reason: Option<&str>,
+) -> String {
+    let excerpt = format_stderr_excerpt(stderr_bytes);
+    let diagnostic = excerpt
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let exit_label = exit_status.map(|status| status.to_string());
+    let success_exit = exit_status.is_some_and(|status| status.success());
+
+    if diagnostic.contains("auth")
+        || diagnostic.contains("login")
+        || diagnostic.contains("api key")
+        || diagnostic.contains("sign in")
+    {
+        let status_part = exit_label
+            .as_deref()
+            .map(|label| format!("（{label}）"))
+            .unwrap_or_default();
+        let detail = excerpt.unwrap_or_default();
+        return format!(
+            "CLI 未成功完成{status_part}：{detail}。请检查原生登录与模型路由；DeepSeek 账户登录可在子 Agent 设置中启用复用 DSH 已保存认证并指定 deepseek-account 模型路由。"
+        );
+    }
+    if !success_exit && exit_label.is_some() {
+        let status_part = exit_label.unwrap();
+        return match excerpt {
+            Some(detail) => format!(
+                "CLI 异常退出（{status_part}）：{detail}；已执行的工作区操作可能仍然保留"
+            ),
+            None => format!(
+                "CLI 异常退出（{status_part}），请检查原生登录、模型配置和权限；已执行的工作区操作可能仍然保留"
+            ),
+        };
+    }
+    if let Some(detail) = excerpt {
+        let prefix = fallback_reason.unwrap_or("CLI 未返回明确成功事件和最终答案");
+        return format!("{prefix}：{detail}");
+    }
+    if let Some(reason) = fallback_reason {
+        return reason.to_owned();
+    }
+    if writer_failed {
+        return "无法将提示词交给 CLI；请检查原生 CLI 是否能够正常启动".to_owned();
+    }
+    "CLI 未返回明确成功事件和最终答案，任务结果不确定".to_owned()
 }
 
 /// 只管理以 process_group(0) 创建的本次任务组，不向用户现有 CLI/桌面进程发信号。
@@ -2284,5 +2400,67 @@ mod tests {
         );
         assert_eq!(none.path, None);
         assert!(none.configured_missing);
+    }
+
+    #[test]
+    fn codex_cli_args_include_skip_git_repo_check() {
+        // #3456：非 Git 目录下运行 Codex 子 Agent 必须带 --skip-git-repo-check。
+        let fresh = cli_args(Provider::Codex, "", "deepseek-flash");
+        assert_eq!(fresh[0], "exec");
+        assert_eq!(&fresh[1..3], ["--model", "deepseek-flash"]);
+        assert!(fresh.iter().any(|arg| arg == "--skip-git-repo-check"), "{fresh:?}");
+
+        let resumed = cli_args(Provider::Codex, "sess-123", "deepseek-flash");
+        assert_eq!(&resumed[0..2], ["exec", "resume"]);
+        assert_eq!(&resumed[2..4], ["--model", "deepseek-flash"]);
+        assert!(resumed.iter().any(|arg| arg == "--skip-git-repo-check"), "{resumed:?}");
+        assert!(resumed.iter().any(|arg| arg == "sess-123"), "{resumed:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervise_preserves_exit_code_and_stderr_when_stdout_closes_early() {
+        // #3456：stdout 为空且子进程非零退出时，真实退出码与原始 stderr 不能被通用提示遮蔽。
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("collab.sqlite3"));
+        let mut config = store.config().unwrap();
+        config.enabled = true;
+        if let Some(codex) = config.agents.iter_mut().find(|agent| agent.id == "codex") {
+            codex.enabled = true;
+        }
+        store.save_config(config).unwrap();
+        let task = store
+            .submit(super::super::TaskRequest {
+                agent_id: "codex".to_owned(),
+                prompt: "Reply only OK.".to_owned(),
+                cwd: temp.path().to_string_lossy().to_string(),
+                continue_task_id: None,
+            })
+            .unwrap();
+
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "echo 'Not inside a trusted directory and --skip-git-repo-check was not specified.' >&2; exit 1",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let outcome = supervise(&store, &task, Provider::Codex, child, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert!(
+            outcome.error.contains("Not inside a trusted directory"),
+            "原始 stderr 被遮蔽：{}",
+            outcome.error
+        );
+        assert!(
+            outcome.error.contains("1"),
+            "未包含真实退出码：{}",
+            outcome.error
+        );
     }
 }
