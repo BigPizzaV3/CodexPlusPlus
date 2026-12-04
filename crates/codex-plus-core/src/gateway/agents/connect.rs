@@ -34,7 +34,7 @@ pub fn wiring(
         .map(|model| {
             let caps = crate::gateway::apply::model_entry_catalog_caps(gateway, binding, &model);
             ModelEntry {
-                display_name: route::model_display_name(gateway, &model).to_string(),
+                display_name: route::model_entry_display_name(gateway, binding, &model),
                 context_window: route::model_entry_window(gateway, binding, &model)
                     .or(binding.context_window),
                 reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),

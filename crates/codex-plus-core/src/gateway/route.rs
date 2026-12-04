@@ -1382,6 +1382,35 @@ pub fn model_display_name<'a>(gateway: &'a GatewaySettings, model: &'a str) -> &
         .unwrap_or(model)
 }
 
+/// Agent 模型列表里一项的展示名：模型组取组名；其余取它会发给的各家模型资料里写的
+/// `display_name`（用户在模型资料里设的唯一显示名，自带供应商区分），都没写回落到模型 id。
+/// 与 [`model_display_name`] 的差别：非组模型不再直接用裸 id，避免「group/x」的组名和
+/// 裸名 x 撞成同一个展示名（DSH 模型选择器按展示名折叠，撞名条目选不到）。
+pub fn model_entry_display_name(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> String {
+    if let Some(group) = group_by_model(gateway, model) {
+        return group.name.clone();
+    }
+    let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+    let slug = slug.to_ascii_lowercase();
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .find_map(|(relay, _)| {
+            crate::relay_config::parse_model_metadata_map(&relay.model_metadata)
+                .ok()?
+                .get(&slug)?
+                .get("display_name")?
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| model.to_string())
+}
+
 fn group_by_model<'a>(gateway: &'a GatewaySettings, model: &str) -> Option<&'a GatewayGroup> {
     let prefix = model.get(..GROUP_MODEL_PREFIX.len())?;
     if !prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX) {
@@ -3460,6 +3489,44 @@ mod tests {
         assert_eq!(
             metadata[collision]["input_modalities"],
             serde_json::json!(["text", "image"])
+        );
+    }
+
+    #[test]
+    fn agent_model_entry_display_name_prefers_metadata_display_name() {
+        let model = "glm-5.3-flash";
+        let mut gateway = gateway(model);
+        let mut rhythm = provider("rhythm", model);
+        rhythm.relay.model_metadata = serde_json::json!({
+            (model): { "display_name": "GLM-5.3-Flash" }
+        })
+        .to_string();
+        gateway.providers = vec![rhythm];
+
+        // 裸模型：优先取模型资料里的唯一 display_name，不再用裸 id——
+        // 否则组名（glm-5.3-flash）和裸 id 在 DSH 选择器里撞成一条。
+        let bare_display_name = {
+            let binding = gateway.binding(&ToolId::Claude).unwrap();
+            model_entry_display_name(&gateway, binding, model)
+        };
+        assert_eq!(bare_display_name, "GLM-5.3-Flash");
+
+        // 模型组：仍取组名。
+        gateway.groups.push(group(
+            "glm-5.3-flash",
+            GroupMode::InOrder,
+            vec![member(model)],
+        ));
+        let binding = gateway.binding(&ToolId::Claude).unwrap();
+        assert_eq!(
+            model_entry_display_name(&gateway, binding, "group/glm-5.3-flash"),
+            "glm-5.3-flash"
+        );
+
+        // 资料里没写 display_name：回落到模型 id。
+        assert_eq!(
+            model_entry_display_name(&gateway, binding, "kimi-k3"),
+            "kimi-k3"
         );
     }
 
