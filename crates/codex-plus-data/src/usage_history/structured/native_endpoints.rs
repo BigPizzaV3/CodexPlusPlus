@@ -5,6 +5,13 @@ use std::collections::BTreeSet;
 
 pub(super) const WINDOW_MS: i64 = 600_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanCoverage {
+    Complete,
+    FirstLinePending,
+    Incomplete,
+}
+
 pub(super) fn timestamp_ms(seconds: i64, nanos: i64) -> Option<i64> {
     if !(0..1_000_000_000).contains(&nanos) {
         return None;
@@ -705,7 +712,7 @@ impl Cache {
         binding_since: i64,
         session_aliases: &BTreeMap<String, String>,
         captured: &provider_cache::ProviderCache,
-        scan_complete: bool,
+        scan: ScanCoverage,
     ) -> Value {
         let aliases = RequestSessionAliases::new(session_aliases);
         let blocked_sessions: HashSet<_> = events
@@ -737,7 +744,8 @@ impl Cache {
             let Some((key, at)) = key else {
                 continue;
             };
-            if !scan_complete
+            if scan == ScanCoverage::Incomplete
+                || (scan == ScanCoverage::FirstLinePending && !self.verified.contains_key(&event.id))
                 || event.count_uncertain
                 || event.context_conflicts.any()
                 || blocked_sessions.contains(&key.session)
@@ -890,7 +898,7 @@ impl Cache {
             }
         }
         // 部分读取不能建立唯一性；旧的独立证据仍可保留。
-        if unavailable {
+        if unavailable || scan == ScanCoverage::FirstLinePending {
             // 成功读到的反证必须保留；其他来源失败仅禁止建立新的唯一性证明。
             for (_, complete) in coverage.values_mut() {
                 *complete = false;
@@ -920,7 +928,7 @@ impl Cache {
             &records,
             binding_since,
             &coverage,
-            scan_complete,
+            scan != ScanCoverage::Incomplete,
             &blocked_sessions,
         );
         for (event, key) in events.iter().zip(&keys) {
@@ -1198,7 +1206,7 @@ mod tests {
             floor - 1,
             &BTreeMap::new(),
             &storage,
-            true,
+            ScanCoverage::Complete,
         );
         assert_eq!(stats["capturedRequestsRead"], 20_001);
         assert_eq!(stats["logRowsRead"], 0);
@@ -1251,7 +1259,8 @@ mod tests {
         let endpoints = BTreeMap::from([(endpoint.clone(), Some("supplier-b".into()))]);
         let attribute = |cache: &mut Cache,
                          events: &mut [UsageEvent],
-                         storage: &provider_cache::ProviderCache| {
+                         storage: &provider_cache::ProviderCache,
+                         scan| {
             cache.attribute(
                 || log_paths(root.path()),
                 events,
@@ -1259,13 +1268,13 @@ mod tests {
                 since,
                 &BTreeMap::new(),
                 storage,
-                true,
+                scan,
             )
         };
 
         let mut cache = Cache::default();
         let mut events = original.clone();
-        let stats = attribute(&mut cache, &mut events, &storage);
+        let stats = attribute(&mut cache, &mut events, &storage, ScanCoverage::Complete);
         assert_eq!(stats["recoveredEvents"], 259);
         assert_eq!(stats["limited"], false);
         assert!(events.iter().all(|event| event.provider == "supplier-a"));
@@ -1297,8 +1306,16 @@ mod tests {
             "session-256"
         ]).unwrap();
         drop(log);
+        // 首行还没写完时，只复核已有证明，新的归属等完整扫描再建立。
+        let mut pending = original[257..].to_vec();
+        let stats = attribute(&mut cache, &mut pending, &storage, ScanCoverage::FirstLinePending);
+        assert_eq!(stats["recoveredEvents"], 0);
+        assert!(cache.verified[&pending[0].id].rejected);
+        assert!(!cache.verified.contains_key(&pending[1].id));
+        assert!(pending.iter().all(|event| unknown_provider(&event.provider)));
+
         let mut events = original;
-        let stats = attribute(&mut cache, &mut events, &storage);
+        let stats = attribute(&mut cache, &mut events, &storage, ScanCoverage::Complete);
         assert_eq!(stats["capturedRequestsRead"], 260);
         assert_eq!(stats["limited"], false);
         assert_eq!(stats["logRowsRead"], 20_002);
@@ -1327,7 +1344,7 @@ mod tests {
         unproven.provider.clear();
         cache.verified.remove(&unproven.id);
         let mut window = [previous.clone(), independent, unproven];
-        let stats = attribute(&mut cache, &mut window, &storage);
+        let stats = attribute(&mut cache, &mut window, &storage, ScanCoverage::Complete);
         assert_eq!(stats["recoveredEvents"], 1);
         assert_eq!(window[0].provider, "supplier-a");
         assert_eq!(window[1].provider, "gateway-confirmed");
@@ -1349,7 +1366,12 @@ mod tests {
                 "later",
             )
             .unwrap();
-        let stats = attribute(&mut cache, std::slice::from_mut(&mut previous), &storage);
+        let stats = attribute(
+            &mut cache,
+            std::slice::from_mut(&mut previous),
+            &storage,
+            ScanCoverage::Complete,
+        );
         assert_eq!(stats["recoveredEvents"], 0);
         assert!(unknown_provider(&previous.provider));
         assert!(cache.verified[&previous.id].rejected);
