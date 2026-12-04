@@ -227,7 +227,8 @@ impl UsageStore {
                 summary.totals.add(&row.counts);
                 let price = gateway
                     .provider(&row.provider_id)
-                    .and_then(|provider| provider.price_for(&row.model));
+                    .and_then(|provider| provider.price_for(&row.model))
+                    .or_else(|| gateway.forgotten_price_for(&row.provider_id, &row.model));
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -347,8 +348,9 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
         return None;
     }
     let price = gateway
-        .provider(&entry.relay_id)?
-        .price_for(entry.usage_model())?;
+        .provider(&entry.relay_id)
+        .and_then(|provider| provider.price_for(entry.usage_model()))
+        .or_else(|| gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()))?;
     let counts = UsageCounts {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -630,6 +632,44 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn costs_survive_provider_deletion_via_forgotten_prices() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        record_entry_in(&store, &entry(Some("claude"), "ds", 1_000_000, 200_000, 400_000)).unwrap();
+
+        let day = local_day(1_790_000_000_000);
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "ds".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        );
+        provider.price = Some(ProviderPrice {
+            currency: "cny".to_string(),
+            input: 2.0,
+            cached_input: 0.5,
+            output: 8.0,
+        });
+        gateway.providers.push(provider);
+        let summary = store.summary(&day, Some(7), &gateway).unwrap();
+        assert_eq!(summary.costs.len(), 1);
+        assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
+
+        // 供应商被删（如账号退出登录）后，旧记录仍按存档的原价估算费用。
+        assert!(super::super::apply::forget_provider_in(&mut gateway, "ds"));
+        assert!(gateway.provider("ds").is_none());
+        assert!(gateway.forgotten_price_for("ds", "deepseek-v4-pro").is_some());
+        let summary = store.summary(&day, Some(7), &gateway).unwrap();
+        assert_eq!(summary.costs.len(), 1);
+        assert_eq!(summary.costs[0].currency, "CNY");
+        assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
+        // 没存档的供应商（没填过价格）照旧没有费用。
+        assert!(gateway.forgotten_price_for("codex-relay", "gpt-6.1-sol").is_none());
     }
 
     fn entry(
