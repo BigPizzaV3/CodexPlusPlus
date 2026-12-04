@@ -615,9 +615,11 @@ export function RelayScreen({
   }, [detailProfileId, newProfileDraft, normalized.activeRelayId]);
   const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdding(true); };
   const mode: CodexConnectionMode = viewMode;
-  /** Codex 原生支持的协议（Responses / Chat）统一写进直连列表（后端会以引用同步给聚合模式，直连和聚合两边都立即可用）；
-   *  Anthropic / Gemini 协议只能经本地服务协议转换，回退到共享池创建。 */
+  /** Codex 原生支持的协议（Responses / Chat）在直连模式下写进直连列表（后端会以引用同步给聚合模式，直连和聚合两边都立即可用）；
+   *  聚合模式下则回退到共享池创建（#3409）：落点由当前「聚合 / 直连」模式决定，聚合模式里添加不再悄悄变成直连供应商。
+   *  Anthropic / Gemini 协议只能经本地服务协议转换，任何模式下都回退到共享池创建。 */
   const submitCodexFromAdder = async (draft: ProviderDraft): Promise<"done" | "fallback" | "cancel"> => {
+    if (mode === "aggregate") return "fallback";
     if (draft.protocol === "anthropicMessages" || draft.protocol === "gemini") return "fallback";
     const keys = draft.keys.split(/[\r\n,]+/).map((item) => item.trim()).filter(Boolean);
     const models = draft.modelList.split(/[\r\n,]+/).map((item) => item.trim()).filter(Boolean);
