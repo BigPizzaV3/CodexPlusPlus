@@ -502,7 +502,12 @@ fn record_failure(response: &ActiveResponse, status: u16, body: &[u8]) {
             &reqwest::header::HeaderMap::new(),
             body,
         );
-        crate::gateway::pipeline::record_key_failure(&candidate.key, &candidate.upstream_model, &class);
+        crate::gateway::pipeline::record_key_failure(
+            &candidate.key,
+            &candidate.upstream_model,
+            &class,
+            gateway.plan.disable_on_auth_error,
+        );
         crate::gateway::speed::record_failure(&candidate.relay.id, &candidate.upstream_model);
     }
     if let Some(settings) = &response.ready.rotation {

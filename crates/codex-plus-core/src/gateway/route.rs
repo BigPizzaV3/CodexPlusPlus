@@ -70,6 +70,8 @@ pub struct RoutePlan {
     /// 候选为空时，冷却中的 Key（按恢复先后排）：最早的那个很快恢复时，候选循环等一等再试它，
     /// 不马上回本地 429（#2802）。有可用候选时为空。
     pub waiting: Vec<WaitingCandidate>,
+    /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
+    pub disable_on_auth_error: bool,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -2132,6 +2134,7 @@ fn resolve_plan_with(
         candidates,
         cooling,
         waiting: waiting_candidates,
+        disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
     })
 }
 

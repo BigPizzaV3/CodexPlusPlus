@@ -1302,11 +1302,12 @@ pub fn reset_gateway_model_selections(agent: String) -> CommandResult<Option<Gat
     respond("已清除历史模型选择。", "清除历史模型选择失败", refresh_agents(result))
 }
 
-/// 网关全局选项：Key 轮换方式、退出时恢复直连。
+/// 网关全局选项：Key 轮换方式、认证失败自动停用 Key、退出时恢复直连。
 #[tauri::command]
 pub fn save_gateway_options(
     key_rotation: String,
     restore_on_exit: bool,
+    disable_on_auth_error: Option<bool>,
 ) -> CommandResult<Option<GatewayPayload>> {
     let result = (|| {
         let (gateway, ()) = GatewayStore::default().update(|gateway| {
@@ -1314,9 +1315,15 @@ pub fn save_gateway_options(
                 "roundRobin" => KeyRotationMode::RoundRobin,
                 _ => KeyRotationMode::Sticky,
             };
+            if let Some(enabled) = disable_on_auth_error {
+                gateway.key_policy.disable_on_auth_error = enabled;
+            }
             gateway.restore_on_exit = restore_on_exit;
             Ok(())
         })?;
+        if disable_on_auth_error == Some(false) {
+            codex_plus_core::gateway::key_pool::clear_auth_disabled();
+        }
         Ok(gateway)
     })();
     respond("网关选项已保存。", "保存网关选项失败", result)

@@ -5267,6 +5267,11 @@ fn spawn_weixin_connect(
     drop(runtime);
     let status = weixin_status();
     if let Ok(mut current) = status.lock() {
+        if !current.account_id.is_empty() && current.account_id != config.account_id {
+            current.processed_messages = 0;
+            current.failed_messages = 0;
+            current.recent_failures.clear();
+        }
         current.state = "starting".to_string();
         current.message = "正在启动微信连接...".to_string();
         current.account_id = config.account_id.clone();

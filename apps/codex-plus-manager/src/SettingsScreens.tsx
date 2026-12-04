@@ -649,8 +649,18 @@ export function AgentSettingsScreen({
   return (
     <>
       <TopbarActions><SettingsAutoSave className="cx-set-autosave" dirty={dirty} form={form} actions={actions} /></TopbarActions>
+      <CxRow
+        detail={t("启动 Codex 时跳过云端会话连接（设置 CODEX_APP_SERVER_FORCE_CLI=1），解决纯 API / 未登录 ChatGPT 模式下打开设置触发高频重连卡死。重启 Codex 后生效。")}
+        title={t("跳过云会话连接")}
+      >
+        <Switch
+          label={t("跳过云会话连接")}
+          on={Boolean(form.codexAppSkipCloudSession)}
+          onToggle={() => onFormChange({ ...form, codexAppSkipCloudSession: !form.codexAppSkipCloudSession })}
+        />
+      </CxRow>
       {/* 放在「高级」卡片里，默认收起；填了参数时标题旁显示条数，不用展开也知道有没有设。 */}
-      <details className="cx-set-disclosure cx-set-disclosure-first" open={count > 0 || undefined}>
+      <details className="cx-set-disclosure" open={count > 0 || undefined}>
         <summary>
           {t("额外启动参数")}
           <span className="cx-set-summary-hint">{count ? tf("已设 {0} 个", [count]) : t("启动 Codex App 时追加的命令行参数")}</span>

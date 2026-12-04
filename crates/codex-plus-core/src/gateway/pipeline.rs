@@ -383,8 +383,12 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover =
-                        record_key_failure(&candidate.key, &candidate.upstream_model, &class);
+                    let failover = record_key_failure(
+                        &candidate.key,
+                        &candidate.upstream_model,
+                        &class,
+                        plan.disable_on_auth_error,
+                    );
                     // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
                     crate::gateway::speed::record_failure(
                         &candidate.relay.id,
@@ -408,6 +412,7 @@ async fn open_candidates(
                         &candidate.key,
                         &candidate.upstream_model,
                         &FailureClass::ServerError,
+                        plan.disable_on_auth_error,
                     );
                     crate::gateway::speed::record_failure(
                         &candidate.relay.id,
@@ -470,6 +475,7 @@ pub(crate) fn record_key_failure(
     key: &key_pool::KeyRef,
     upstream_model: &str,
     class: &FailureClass,
+    disable_on_auth_error: bool,
 ) -> bool {
     let replaced = match class {
         FailureClass::RateLimited { .. } | FailureClass::QuotaExhausted { .. } => {
@@ -481,7 +487,13 @@ pub(crate) fn record_key_failure(
     if replaced {
         return class.should_failover();
     }
-    key_pool::record_failure(key, upstream_model, class, Instant::now())
+    key_pool::record_failure_with_policy(
+        key,
+        upstream_model,
+        class,
+        disable_on_auth_error,
+        Instant::now(),
+    )
 }
 
 /// 所有 Key 都在冷却时，最早恢复的那个最多等这么久（#2802）。
