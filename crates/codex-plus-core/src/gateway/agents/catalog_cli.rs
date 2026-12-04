@@ -1279,6 +1279,8 @@ mod tests {
                     reasoning_levels: Vec::new(),
                     input_modalities: Vec::new(),
                     supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
@@ -1287,6 +1289,8 @@ mod tests {
                     reasoning_levels: Vec::new(),
                     input_modalities: Vec::new(),
                     supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
             ],
         }
@@ -1375,6 +1379,8 @@ mod tests {
             reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
             input_modalities: vec!["text".into(), "image".into()],
             supports_reasoning: true,
+            default_reasoning_level: None,
+            max_output_tokens: None,
         };
         let text_only = ModelEntry {
             id: "deepseek-v4-flash".to_string(),
@@ -1383,6 +1389,8 @@ mod tests {
             reasoning_levels: Vec::new(),
             input_modalities: vec!["text".into()],
             supports_reasoning: false,
+            default_reasoning_level: None,
+            max_output_tokens: None,
         };
         let missing = ModelEntry {
             id: "custom".to_string(),
@@ -1391,6 +1399,8 @@ mod tests {
             reasoning_levels: Vec::new(),
             input_modalities: Vec::new(),
             supports_reasoning: false,
+            default_reasoning_level: None,
+            max_output_tokens: None,
         };
         assert_eq!(
             pi_model(&vision),

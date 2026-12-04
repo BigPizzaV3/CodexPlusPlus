@@ -40,6 +40,8 @@ pub fn wiring(
                 reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),
                 input_modalities: caps.input_modalities,
                 supports_reasoning: caps.reasoning,
+                default_reasoning_level: caps.default_reasoning_level,
+                max_output_tokens: caps.max_output_tokens,
                 id: model,
             }
         })

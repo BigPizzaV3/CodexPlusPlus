@@ -62,6 +62,11 @@ pub struct ModelEntry {
     pub input_modalities: Vec<String>,
     /// 是否支持思考：与同一轮写入的网关目录 `supported_reasoning_levels` 是否非空一致。
     pub supports_reasoning: bool,
+    /// 默认思考档位（与目录的 `default_reasoning_level` 一致，且已确认落在 `reasoning_levels` 里）。
+    /// 没有资料时为空，写入端不写默认档、交给上游。
+    pub default_reasoning_level: Option<String>,
+    /// 单次输出上限（目录里多家声明过的取最小值）；没有资料时为空，写入端按窗口推算。
+    pub max_output_tokens: Option<u64>,
 }
 
 /// 接入一个 Agent 时写配置需要的全部信息。
