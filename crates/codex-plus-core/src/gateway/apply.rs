@@ -3959,6 +3959,7 @@ fn update_provider_in(
         provider.newapi_access = None;
     }
     provider.relay = relay;
+    crate::gateway::credentials::ensure_enabled_credential(provider);
     provider.price = clean_price(input.price.clone());
     if let Some(prices) = &input.model_prices {
         provider.model_prices = clean_model_prices(prices.clone());
@@ -4067,10 +4068,10 @@ fn clean_new_key(key: &str) -> anyhow::Result<String> {
 }
 
 /// 找到要改 Key 的供应商；订阅账号这类不用 Key 的报错。
-fn keyed_relay_mut<'a>(
+fn keyed_provider_mut<'a>(
     gateway: &'a mut GatewaySettings,
     id: &str,
-) -> anyhow::Result<&'a mut RelayProfile> {
+) -> anyhow::Result<&'a mut GatewayProvider> {
     let Some(provider) = gateway
         .providers
         .iter_mut()
@@ -4083,7 +4084,14 @@ fn keyed_relay_mut<'a>(
         bail!("这个供应商不用 API Key（订阅账号请重新登录）");
     }
     ensure_named_keys(&mut provider.relay);
-    Ok(&mut provider.relay)
+    Ok(provider)
+}
+
+fn keyed_relay_mut<'a>(
+    gateway: &'a mut GatewaySettings,
+    id: &str,
+) -> anyhow::Result<&'a mut RelayProfile> {
+    Ok(&mut keyed_provider_mut(gateway, id)?.relay)
 }
 
 /// 改完 Key 后整理：当前选中的 Key 被删时换成第一个，`api_key` 跟上，导入时带的 auth / config 文本同步。
@@ -4163,11 +4171,17 @@ pub fn delete_provider_key(
     key_id: &str,
 ) -> anyhow::Result<GatewaySettings> {
     store.update(|gateway| {
-        let relay = keyed_relay_mut(gateway, id)?;
-        let Some(position) = relay.api_keys.iter().position(|entry| entry.id == key_id) else {
+        let provider = keyed_provider_mut(gateway, id)?;
+        let Some(position) = provider
+            .relay
+            .api_keys
+            .iter()
+            .position(|entry| entry.id == key_id)
+        else {
             bail!("这个 Key 已经不在了，刷新后再试");
         };
-        let remaining = relay
+        let remaining = provider
+            .relay
             .api_keys
             .iter()
             .filter(|entry| entry.id != key_id && !entry.api_key.trim().is_empty())
@@ -4175,8 +4189,12 @@ pub fn delete_provider_key(
         if remaining == 0 {
             bail!("至少要保留一个 Key；要换掉它请用「替换」");
         }
-        relay.api_keys.remove(position);
-        finish_key_edit(relay)
+        provider.relay.api_keys.remove(position);
+        finish_key_edit(&mut provider.relay)?;
+        provider.credentials.settings.remove(key_id);
+        provider.credentials.order.retain(|item| item != key_id);
+        crate::gateway::credentials::ensure_enabled_credential(provider);
+        Ok(())
     })?;
     forget_key_state(id, key_id);
     store.load()
