@@ -170,12 +170,18 @@ function ContextHistory({ entry, requests, onPick }: { entry: FlowEntry; request
     if (left < container.scrollLeft) container.scrollLeft = left;
     else if (right > container.scrollLeft + container.clientWidth) container.scrollLeft = right - container.clientWidth;
   }, [entry.id, series.length]);
-  const peak = Math.max(...series.map(point => point.ratio ?? 0));
-  const scale = [.01, .02, .05, .1, .25, .5, 1].find(value => value >= peak) ?? Math.max(1, peak);
+  const percentages = series.some(point => point.ratio !== null);
+  const values = series.map(point => percentages ? point.ratio : point.input);
+  const peak = Math.max(0, ...values.map(value => value ?? 0));
+  const scale = percentages
+    ? [.01, .02, .05, .1, .25, .5, 1].find(value => value >= peak) ?? Math.max(1, peak)
+    : Math.max(1, peak * 1.1);
   const y = (value: number) => 98 - value / scale * 90;
-  const curve = contextCurve(series.map(point => point.ratio), scale, 1000, 98, 8);
+  const curve = contextCurve(values, scale, 1000, 98, 8);
   return <div className="route-context-history">
-    <div className="route-context-title-row"><b>{t("本会话请求")}</b><small>{tf("{0} 条 · 占比刻度 0–{1}", [series.length, contextPercent(scale)])}{curve.gaps && ` · ${t("虚线：中间请求无读数")}`}</small></div>
+    <div className="route-context-title-row"><b>{t("本会话请求")}</b><small>{percentages
+      ? tf("{0} 条 · 占比刻度 0–{1}", [series.length, contextPercent(scale)])
+      : `${series.length} · ${t("输入 Token")} · 0–${tokens(scale)}`}{curve.gaps && ` · ${t("虚线：中间请求无读数")}`}</small></div>
     <div ref={scroller} className="route-context-series-scroller"><div className="route-context-series" style={{ minWidth: `${series.length * 30}px` }}>
       <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
         <path className="route-history-guide" d="M0 8H1000M0 53H1000M0 98H1000" />
@@ -183,13 +189,15 @@ function ContextHistory({ entry, requests, onPick }: { entry: FlowEntry; request
         <path className="route-history-line" d={curve.observed} vectorEffect="non-scaling-stroke" />
         <path className="route-history-line route-history-gap" d={curve.gaps} vectorEffect="non-scaling-stroke" />
       </svg>
-      {series.map(({ entry: request, ratio }, index) => {
+      {series.map(({ entry: request, ratio, input }, index) => {
+        const value = values[index];
         const label = [tf("请求 {0}", [index + 1]), clockTime(requestTime(request)), t(statuses[flowStatus(request)]),
-          isContextCompaction(request) ? t("压缩请求") : ratio === null ? t("未报告") : `${tokens(requestContext(request).input)} · ${contextPercent(ratio)}`].join(" · ");
+          isContextCompaction(request) ? t("压缩请求") : input === null ? t("未报告")
+            : `${tokens(input)} token${ratio === null ? "" : ` · ${contextPercent(ratio)}`}`].join(" · ");
         return <button type="button" key={request.id} ref={entry.id === request.id ? selected : undefined} title={label} aria-label={label} aria-current={entry.id === request.id}
           onClick={() => onPick(request)}>
-          <span aria-hidden="true" data-missing={ratio === null || undefined} data-compact={isContextCompaction(request) || undefined}>
-            {ratio !== null && <i style={{ top: `${y(ratio)}%` }} />}
+          <span aria-hidden="true" data-missing={value === null || undefined} data-compact={isContextCompaction(request) || undefined}>
+            {value !== null && <i style={{ top: `${y(value)}%` }} />}
           </span><small>{index + 1}</small>
         </button>;
       })}
