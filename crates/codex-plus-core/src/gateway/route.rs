@@ -553,6 +553,29 @@ pub fn model_entry_window(
         .min()
 }
 
+/// Agent 模型列表里一项的显示名覆盖：它实际会发到的各家里，modelMetadata 写了 display_name 的
+/// 取第一家（与窗口、思考档位同一套成员展开）。都没写返回 None，调用方回落到组名或裸 id——
+/// 裸 id 会和同名的模型组撞显示名，导致 DSH 模型选择器折叠（#3444）。
+pub fn model_entry_display_name(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<String> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .find_map(|(relay, upstream)| {
+            let slug = crate::model_suffix::parse_model_suffix(upstream.trim()).0;
+            let map = crate::relay_config::parse_model_metadata_map(&relay.model_metadata).ok()?;
+            let metadata = map.get(&slug.to_ascii_lowercase())?;
+            metadata
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// 这一项只发给官方账号供应商时，本机 Codex 官方缓存给这些模型的窗口（取最小）。
 /// 有一家不是官方账号、或缓存里没有这个模型时返回 None，不替别家猜窗口（#3161）。
 pub fn official_native_window(
@@ -2139,6 +2162,25 @@ fn resolve_plan_with(
 mod tests {
     use super::*;
     use crate::settings::RelayMode;
+
+    #[test]
+    fn model_entry_display_name_prefers_model_metadata_over_bare_id() {
+        // #3444：裸模型 id 和同名模型组写进 DSH patch 时 name 相同，选择器折叠；
+        // modelMetadata 里写了 display_name 就优先用它。
+        let mut gateway = gateway("glm-5.3-flash");
+        gateway.providers[0].relay.model_metadata = serde_json::json!({
+            "glm-5.3-flash": { "display_name": "GLM-5.3-Flash" }
+        })
+        .to_string();
+        let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
+        assert_eq!(
+            model_entry_display_name(&gateway, &binding, "glm-5.3-flash")
+                .as_deref(),
+            Some("GLM-5.3-Flash")
+        );
+        // 模型组没有 metadata 覆盖：返回 None，调用方回落组名 / 裸 id。
+        assert_eq!(model_entry_display_name(&gateway, &binding, "group/fast"), None);
+    }
 
     #[test]
     fn chat_models_leave_out_video_audio_and_embedding_models() {

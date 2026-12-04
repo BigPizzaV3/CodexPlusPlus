@@ -33,8 +33,16 @@ pub fn wiring(
         .filter(|model| !model.is_empty())
         .map(|model| {
             let caps = crate::gateway::apply::model_entry_catalog_caps(gateway, binding, &model);
+            // 裸模型优先用 modelMetadata 的 display_name（缺省回落裸 id），模型组保持组名：
+            // 裸 id 和同名模型组落到 DSH patch 里 name 相同会把选择器折叠（#3444）。
+            let fallback = route::model_display_name(gateway, &model).to_string();
+            let display_name = if model.starts_with(crate::gateway::store::GROUP_MODEL_PREFIX) {
+                None
+            } else {
+                route::model_entry_display_name(gateway, binding, &model)
+            };
             ModelEntry {
-                display_name: route::model_display_name(gateway, &model).to_string(),
+                display_name: display_name.unwrap_or(fallback),
                 context_window: route::model_entry_window(gateway, binding, &model)
                     .or(binding.context_window),
                 reasoning_levels: route::model_entry_reasoning_levels(gateway, binding, &model),
