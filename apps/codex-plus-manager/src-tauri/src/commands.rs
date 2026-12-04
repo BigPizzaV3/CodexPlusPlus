@@ -1085,6 +1085,18 @@ pub struct CodexMultiWorkerOptions {
     /// 显式路径为准（同时仍设置 `CODEX_PLUS_STATE_DIR` 覆盖子进程）。
     #[serde(default)]
     pub state_dir: String,
+    /// 实例自己的 CODEX_HOME。显式写入 options，便于 worker 在桌面启动完成后
+    /// 重新对齐会被 Codex 插件物化流程覆盖的官方运行时文件。
+    #[serde(default)]
+    pub codex_home: String,
+    /// 主 Codex Home 只作为官方插件代码和用户级 Computer Use 服务的来源；
+    /// 不从这里读取 auth、会话、数据库或浏览器资料。
+    #[serde(default)]
+    pub default_codex_home: String,
+    /// 宿主登录用户的真实家目录。多开 worker 的 HOME 故意指向隔离目录，Sky 的
+    /// 用户级 native pipe 不能再从 worker HOME 推导。
+    #[serde(default)]
+    pub default_user_home: String,
 }
 
 /// 一个已经由「Codex 多开」创建过的实例。记录文件放在实例自己的隔离目录，
@@ -1602,6 +1614,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     }
 
     let default_home = codex_plus_core::relay_config::default_codex_home_dir();
+    let default_user_home = multi_instance_default_user_home(&default_home);
     let common_config = if settings.relay_profiles_enabled {
         settings.relay_common_config_contents.as_str()
     } else {
@@ -1781,6 +1794,9 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         debug_port,
         helper_port,
         state_dir: worker_state_dir.to_string_lossy().to_string(),
+        codex_home: codex_home.to_string_lossy().to_string(),
+        default_codex_home: default_home.to_string_lossy().to_string(),
+        default_user_home: default_user_home.to_string_lossy().to_string(),
     };
     let worker_options_bytes = match serde_json::to_vec_pretty(&worker_options) {
         Ok(bytes) => bytes,
@@ -2814,13 +2830,26 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
     // 状态文件也显式指向实例目录：`StatusStore::default()` 会解析主实例路径，
     // worker 只应写自己那份 latest-status.json。
     let instance_status_store = StatusStore::new(instance_state_dir.join("latest-status.json"));
+    let codex_home = (!options.codex_home.trim().is_empty())
+        .then(|| PathBuf::from(options.codex_home.trim()))
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from));
+    let default_codex_home = (!options.default_codex_home.trim().is_empty())
+        .then(|| PathBuf::from(options.default_codex_home.trim()));
+    let default_user_home = (!options.default_user_home.trim().is_empty())
+        .then(|| PathBuf::from(options.default_user_home.trim()))
+        .or_else(|| {
+            default_codex_home
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        });
     let launch_options = codex_plus_launcher::LaunchOptions {
         app_dir: Some(PathBuf::from(&options.app_path)),
         debug_port: options.debug_port,
         helper_port: options.helper_port,
         status_store: instance_status_store.clone(),
         state_dir: Some(instance_state_dir.clone()),
-        codex_home: std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        codex_home: codex_home.clone(),
         sqlite_home: std::env::var_os("CODEX_SQLITE_HOME").map(PathBuf::from),
         // 多开实例自带 --user-data-dir，与主实例的单实例锁无关，绝不结束主 Codex。
         replace_blocking_main_instance: false,
@@ -2859,6 +2888,28 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
     };
     let endpoint_ready =
         wait_for_multi_instance_ready(receipt.debug_port, MULTI_LAUNCH_READY_TIMEOUT);
+    // Codex Desktop 会在启动后的插件物化阶段再次生成 `.mcp.json`。纯 API 多开没有
+    // ChatGPT 插件目录登录态时，生成结果可能暂时退化成 browser-only；在这段启动窗口
+    // 内持续恢复主 Codex 的官方运行时声明，后续 node_repl 才能拿到 Sky 服务。
+    let capability_alignment_error = if endpoint_ready {
+        match (
+            codex_home.as_deref(),
+            default_codex_home.as_deref(),
+            default_user_home.as_deref(),
+        ) {
+            (Some(codex_home), Some(default_codex_home), Some(default_user_home)) =>
+                stabilize_multi_instance_runtime_capability_files(
+                    codex_home,
+                    default_codex_home,
+                    default_user_home,
+                    MULTI_INSTANCE_CAPABILITY_SETTLE_TIMEOUT,
+                )
+                .err(),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let captured = if endpoint_ready {
         tauri::async_runtime::block_on(
             codex_plus_core::multi_worker::capture_codex_instance_identity(
@@ -2879,6 +2930,9 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         .as_ref()
         .is_some_and(|status| status.status == "running_degraded");
     let mut message = multi_launch_result_message(ready, receipt.debug_port, latest.as_ref());
+    if let Some(error) = &capability_alignment_error {
+        message.push_str(&format!(" 官方工具运行时对齐失败：{error:#}"));
+    }
     if let Err(error) = &captured {
         message.push_str(&format!(" 实例身份验证失败：{error:#}"));
     }
@@ -2894,7 +2948,7 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
             identity: identity.clone(),
             status: if !ready {
                 "failed"
-            } else if injection_degraded {
+            } else if injection_degraded || capability_alignment_error.is_some() {
                 "ready_degraded"
             } else {
                 "ready"
@@ -3339,8 +3393,9 @@ fn write_multi_instance_codex_home(
     // 多开隔离的是身份、会话和浏览器数据，不应把 Codex 官方工具能力一起隔离掉。
     // bundled marketplace 是 Codex 保留来源，路径必须属于当前 CODEX_HOME；直接沿用主
     // ~/.codex 的路径会被 Codex 过滤，随后 Browser / Chrome / Computer Use 都不会注册。
-    seed_multi_instance_capability_files(codex_home, default_home)?;
-    align_multi_instance_capability_config(codex_home, default_home)?;
+    let default_user_home = multi_instance_default_user_home(default_home);
+    seed_multi_instance_capability_files(codex_home, default_home, &default_user_home)?;
+    align_multi_instance_capability_config(codex_home, default_home, &default_user_home)?;
     if profile.id == codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID
         && let Some(catalog) = codex_plus_core::model_catalog::gateway_catalog_path(default_home)
         && catalog == default_home.join("model-catalogs/codex-plus-gateway.json")
@@ -3370,6 +3425,28 @@ const MULTI_INSTANCE_CAPABILITY_TREES: [&str; 5] = [
     "plugins/cache/openai-bundled-alpha",
     "computer-use",
 ];
+
+const MULTI_INSTANCE_RUNTIME_CAPABILITY_TREES: [&str; 2] = [
+    "plugins/cache/openai-bundled/unified-computer-use",
+    "plugins/cache/openai-bundled-alpha/unified-computer-use",
+];
+
+const MULTI_INSTANCE_CAPABILITY_SETTLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+fn multi_instance_default_user_home(default_home: &Path) -> PathBuf {
+    codex_plus_core::user_dirs::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .or_else(|| default_home.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| default_home.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn multi_instance_sky_native_pipe_path(default_user_home: &Path) -> PathBuf {
+    default_user_home.join(
+        "Library/Group Containers/2DC432GLL2.com.openai.sky.CUAService/IPC/computeruse.sock",
+    )
+}
 
 fn multi_instance_capability_plugin(id: &str) -> bool {
     id.rsplit_once('@').is_some_and(|(_, marketplace)| {
@@ -3407,6 +3484,94 @@ fn rebase_multi_instance_path_text(text: &str, default_home: &Path, codex_home: 
     let escaped_from = from.replace('\\', "\\\\");
     let escaped_to = to.replace('\\', "\\\\");
     text.replace(&escaped_from, &escaped_to).replace(from.as_ref(), to.as_ref())
+}
+
+fn preserve_json_key(source: &Value, target: &mut Value, key: &str) -> bool {
+    match (source, target) {
+        (Value::Object(source), Value::Object(target)) => {
+            let mut preserved = false;
+            for (name, source_value) in source {
+                if name == key {
+                    target.insert(name.clone(), source_value.clone());
+                    preserved = true;
+                } else if let Some(target_value) = target.get_mut(name) {
+                    preserved |= preserve_json_key(source_value, target_value, key);
+                }
+            }
+            preserved
+        }
+        (Value::Array(source), Value::Array(target)) => source
+            .iter()
+            .zip(target.iter_mut())
+            .fold(false, |preserved, (source, target)| {
+                preserve_json_key(source, target, key) || preserved
+            }),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_sky_native_pipe_path(value: &mut Value, path: &Path) -> bool {
+    match value {
+        Value::Object(object) => {
+            let has_sky = object.contains_key("SKY_CUA_SERVICE_PATH")
+                || object
+                    .get("NODE_REPL_TRUSTED_SERVICES")
+                    .and_then(Value::as_str)
+                    .is_some_and(|services| services.contains("@oai/sky/service"));
+            let mut changed = false;
+            if has_sky {
+                let path_value = Value::String(path.to_string_lossy().to_string());
+                if object.get("SKY_CUA_SERVICE_NATIVE_PIPE_PATH") != Some(&path_value) {
+                    object.insert(
+                        "SKY_CUA_SERVICE_NATIVE_PIPE_PATH".to_string(),
+                        path_value,
+                    );
+                    changed = true;
+                }
+            }
+            for child in object.values_mut() {
+                changed |= set_sky_native_pipe_path(child, path);
+            }
+            changed
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .fold(false, |changed, value| set_sky_native_pipe_path(value, path) || changed),
+        _ => false,
+    }
+}
+
+fn rebase_multi_instance_mcp_json(
+    text: &str,
+    default_home: &Path,
+    codex_home: &Path,
+    default_user_home: &Path,
+) -> String {
+    let rebased = rebase_multi_instance_path_text(text, default_home, codex_home);
+    let (Ok(source), Ok(mut target)) = (
+        serde_json::from_str::<Value>(text),
+        serde_json::from_str::<Value>(&rebased),
+    ) else {
+        return rebased;
+    };
+    // SkyComputerUseService 使用固定 bundle id 和用户级 IPC socket，是同一登录用户下的
+    // 单例服务。身份、会话和 Browser profile 仍按实例隔离，但服务二进制必须与主 Codex
+    // 共享；把这个路径重写到实例副本会尝试启动第二个同 bundle 服务并导致 native pipe 失败。
+    let mut changed = preserve_json_key(&source, &mut target, "SKY_CUA_SERVICE_PATH");
+    #[cfg(target_os = "macos")]
+    {
+        changed |= set_sky_native_pipe_path(
+            &mut target,
+            &multi_instance_sky_native_pipe_path(default_user_home),
+        );
+    }
+    if !changed {
+        return rebased;
+    }
+    serde_json::to_string_pretty(&target)
+        .map(|text| format!("{text}\n"))
+        .unwrap_or(rebased)
 }
 
 fn replace_multi_instance_capability_entries(
@@ -3463,14 +3628,36 @@ fn replace_multi_instance_capability_entries(
 fn align_multi_instance_capability_config(
     codex_home: &Path,
     default_home: &Path,
+    default_user_home: &Path,
 ) -> anyhow::Result<()> {
     let source_text = match std::fs::read_to_string(default_home.join("config.toml")) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let original_source = source_text.parse::<toml_edit::DocumentMut>()?;
+    let shared_sky_service_path = original_source
+        .get("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|servers| servers.get("node_repl"))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|node_repl| node_repl.get("env"))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|env| env.get("SKY_CUA_SERVICE_PATH"))
+        .cloned();
     let source_text = rebase_multi_instance_path_text(&source_text, default_home, codex_home);
     let mut source = source_text.parse::<toml_edit::DocumentMut>()?;
+    if let Some(shared_sky_service_path) = shared_sky_service_path
+        && let Some(env) = source
+            .get_mut("mcp_servers")
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|servers| servers.get_mut("node_repl"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|node_repl| node_repl.get_mut("env"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        env.insert("SKY_CUA_SERVICE_PATH", shared_sky_service_path);
+    }
     // 插件表只需要同步启用状态；即使以后官方插件增加账号型配置，也不能把它带进多开。
     keep_multi_instance_plugin_enable_state(&mut source);
     let config_path = codex_home.join("config.toml");
@@ -3488,6 +3675,29 @@ fn align_multi_instance_capability_config(
     replace_multi_instance_capability_entries(&mut target, &source, "mcp_servers", |id| {
         MULTI_INSTANCE_CAPABILITY_MCP_SERVERS.contains(&id)
     });
+
+    #[cfg(target_os = "macos")]
+    if let Some(env) = target
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|servers| servers.get_mut("node_repl"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|node_repl| node_repl.get_mut("env"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+        && env
+            .get("NODE_REPL_TRUSTED_SERVICES")
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|services| services.contains("@oai/sky/service"))
+    {
+        env.insert(
+            "SKY_CUA_SERVICE_NATIVE_PIPE_PATH",
+            toml_edit::value(
+                multi_instance_sky_native_pipe_path(default_user_home)
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+        );
+    }
 
     if let Some(notify) = source.get("notify")
         && notify.to_string().contains("computer-use")
@@ -3569,6 +3779,7 @@ fn copy_multi_instance_capability_tree(
     destination: &Path,
     default_home: &Path,
     codex_home: &Path,
+    default_user_home: &Path,
 ) -> anyhow::Result<()> {
     let metadata = match std::fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
@@ -3592,6 +3803,7 @@ fn copy_multi_instance_capability_tree(
                 &destination.join(entry.file_name()),
                 default_home,
                 codex_home,
+                default_user_home,
             )?;
         }
         return Ok(());
@@ -3604,7 +3816,12 @@ fn copy_multi_instance_capability_tree(
     }
     if source.file_name().is_some_and(|name| name == ".mcp.json") {
         let contents = std::fs::read_to_string(source)?;
-        let contents = rebase_multi_instance_path_text(&contents, default_home, codex_home);
+        let contents = rebase_multi_instance_mcp_json(
+            &contents,
+            default_home,
+            codex_home,
+            default_user_home,
+        );
         if std::fs::read_to_string(destination).ok().as_deref() != Some(contents.as_str()) {
             codex_plus_core::settings::atomic_write(destination, contents.as_bytes())?;
         }
@@ -3630,6 +3847,7 @@ fn copy_multi_instance_capability_tree(
 fn seed_multi_instance_capability_files(
     codex_home: &Path,
     default_home: &Path,
+    default_user_home: &Path,
 ) -> anyhow::Result<()> {
     for relative in MULTI_INSTANCE_CAPABILITY_TREES {
         copy_multi_instance_capability_tree(
@@ -3637,9 +3855,67 @@ fn seed_multi_instance_capability_files(
             &codex_home.join(relative),
             default_home,
             codex_home,
+            default_user_home,
         )?;
     }
     Ok(())
+}
+
+fn sync_multi_instance_runtime_capability_files(
+    codex_home: &Path,
+    default_home: &Path,
+    default_user_home: &Path,
+) -> anyhow::Result<bool> {
+    let mut found = false;
+    for relative in MULTI_INSTANCE_RUNTIME_CAPABILITY_TREES {
+        let source = default_home.join(relative);
+        if std::fs::symlink_metadata(&source).is_err() {
+            continue;
+        }
+        found = true;
+        copy_multi_instance_capability_tree(
+            &source,
+            &codex_home.join(relative),
+            default_home,
+            codex_home,
+            default_user_home,
+        )?;
+    }
+    Ok(found)
+}
+
+fn sync_multi_instance_runtime_capabilities(
+    codex_home: &Path,
+    default_home: &Path,
+    default_user_home: &Path,
+) -> anyhow::Result<bool> {
+    // Desktop 的插件物化不仅会覆盖 `.mcp.json`，还会重写 config.toml 里的
+    // node_repl.env。两处必须在同一个启动稳定窗口内一起恢复，否则 cua_repl
+    // 可用而普通 node_repl 仍会因缺少 Sky socket 路径而失败。
+    align_multi_instance_capability_config(codex_home, default_home, default_user_home)?;
+    sync_multi_instance_runtime_capability_files(codex_home, default_home, default_user_home)
+}
+
+fn stabilize_multi_instance_runtime_capability_files(
+    codex_home: &Path,
+    default_home: &Path,
+    default_user_home: &Path,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !sync_multi_instance_runtime_capabilities(
+            codex_home,
+            default_home,
+            default_user_home,
+        )? {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 fn seed_multi_instance_onboarding_state(home: &Path) -> anyhow::Result<()> {
@@ -15960,7 +16236,23 @@ NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S = 'fixture-hash'
         .unwrap();
         std::fs::write(
             unified_cache.join(".mcp.json"),
-            format!(r#"{{"env":{{"CODEX_HOME":"{main}"}}}}"#),
+            serde_json::to_vec_pretty(&json!({
+                "mcpServers": {
+                    "cua_repl": {
+                        "env": {
+                            "CODEX_HOME": main.as_ref(),
+                            "NODE_REPL_TRUSTED_SERVICES": format!(
+                                r#"{{"browser":"{main}/plugins/cache/openai-bundled/browser/1/scripts/browser-service.mjs","sky":"@oai/sky/service"}}"#
+                            ),
+                            "SKY_CUA_SERVICE_PATH": format!(
+                                "{main}/computer-use/Codex Computer Use.app"
+                            ),
+                            "CUA_REPL_ENABLED_SURFACES": "browser,computer"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
         )
         .unwrap();
         #[cfg(unix)]
@@ -16066,6 +16358,28 @@ enabled = true
         assert!(services.contains(instance_home.to_string_lossy().as_ref()), "{services}");
         assert!(services.contains("@oai/sky/service"), "{services}");
         assert_eq!(
+            doc["mcp_servers"]["node_repl"]["env"]["SKY_CUA_SERVICE_PATH"].as_str(),
+            Some(
+                main_home
+                    .join("computer-use/Codex Computer Use.app")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{config}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            doc["mcp_servers"]["node_repl"]["env"]
+                ["SKY_CUA_SERVICE_NATIVE_PIPE_PATH"]
+                .as_str(),
+            Some(
+                multi_instance_sky_native_pipe_path(&multi_instance_default_user_home(&main_home))
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{config}"
+        );
+        assert_eq!(
             doc["shell_environment_policy"]["set"]
                 ["NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S"]
                 .as_str(),
@@ -16096,12 +16410,146 @@ enabled = true
             .unwrap(),
             instance_home.join("plugins/cache/openai-bundled/chrome/1")
         );
-        let mcp = std::fs::read_to_string(
-            instance_home.join("plugins/cache/openai-bundled/unified-computer-use/1/.mcp.json"),
+        let instance_mcp =
+            instance_home.join("plugins/cache/openai-bundled/unified-computer-use/1/.mcp.json");
+        let mcp_text = std::fs::read_to_string(&instance_mcp).unwrap();
+        let mcp: Value = serde_json::from_str(&mcp_text).unwrap();
+        let mcp_env = &mcp["mcpServers"]["cua_repl"]["env"];
+        assert_eq!(
+            mcp_env["CODEX_HOME"].as_str(),
+            Some(instance_home.to_string_lossy().as_ref()),
+            "{mcp_text}"
+        );
+        assert!(
+            mcp_env["NODE_REPL_TRUSTED_SERVICES"]
+                .as_str()
+                .unwrap()
+                .contains(instance_home.to_string_lossy().as_ref()),
+            "{mcp_text}"
+        );
+        assert_eq!(
+            mcp_env["SKY_CUA_SERVICE_PATH"].as_str(),
+            Some(
+                main_home
+                    .join("computer-use/Codex Computer Use.app")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{mcp_text}"
+        );
+        assert_eq!(
+            mcp_env["CUA_REPL_ENABLED_SURFACES"].as_str(),
+            Some("browser,computer"),
+            "{mcp_text}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            mcp_env["SKY_CUA_SERVICE_NATIVE_PIPE_PATH"].as_str(),
+            Some(
+                multi_instance_sky_native_pipe_path(&multi_instance_default_user_home(&main_home))
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{mcp_text}"
+        );
+
+        // Desktop 启动阶段可能把运行时文件重新物化成 browser-only；worker 的
+        // post-launch 对齐必须能恢复 computer surface 和共享 Sky 服务路径。
+        std::fs::write(
+            &instance_mcp,
+            serde_json::to_vec_pretty(&json!({
+                "mcpServers": {
+                    "cua_repl": {
+                        "env": {
+                            "CODEX_HOME": instance_home.to_string_lossy(),
+                            "NODE_REPL_TRUSTED_SERVICES":
+                                r#"{"browser":"@oai/browser-desktop/service"}"#,
+                            "CUA_REPL_ENABLED_SURFACES": "browser"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
         )
         .unwrap();
-        assert!(mcp.contains(instance_home.to_string_lossy().as_ref()), "{mcp}");
-        assert!(!mcp.contains(main_home.to_string_lossy().as_ref()), "{mcp}");
+
+        let config_path = instance_home.join("config.toml");
+        let mut rewritten_config = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let rewritten_env = rewritten_config["mcp_servers"]["node_repl"]["env"]
+            .as_table_mut()
+            .unwrap();
+        rewritten_env.remove("SKY_CUA_SERVICE_PATH");
+        rewritten_env.remove("SKY_CUA_SERVICE_NATIVE_PIPE_PATH");
+        codex_plus_core::settings::atomic_write(
+            &config_path,
+            rewritten_config.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            sync_multi_instance_runtime_capabilities(
+                &instance_home,
+                &main_home,
+                &multi_instance_default_user_home(&main_home),
+            )
+            .unwrap()
+        );
+        let repaired_text = std::fs::read_to_string(&instance_mcp).unwrap();
+        let repaired: Value = serde_json::from_str(&repaired_text).unwrap();
+        let repaired_env = &repaired["mcpServers"]["cua_repl"]["env"];
+        assert_eq!(
+            repaired_env["CUA_REPL_ENABLED_SURFACES"].as_str(),
+            Some("browser,computer"),
+            "{repaired_text}"
+        );
+        assert_eq!(
+            repaired_env["SKY_CUA_SERVICE_PATH"].as_str(),
+            Some(
+                main_home
+                    .join("computer-use/Codex Computer Use.app")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{repaired_text}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            repaired_env["SKY_CUA_SERVICE_NATIVE_PIPE_PATH"].as_str(),
+            Some(
+                multi_instance_sky_native_pipe_path(&multi_instance_default_user_home(&main_home))
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{repaired_text}"
+        );
+        let repaired_config = std::fs::read_to_string(&config_path).unwrap();
+        let repaired_config_doc = repaired_config.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            repaired_config_doc["mcp_servers"]["node_repl"]["env"]
+                ["SKY_CUA_SERVICE_PATH"]
+                .as_str(),
+            Some(
+                main_home
+                    .join("computer-use/Codex Computer Use.app")
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{repaired_config}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            repaired_config_doc["mcp_servers"]["node_repl"]["env"]
+                ["SKY_CUA_SERVICE_NATIVE_PIPE_PATH"]
+                .as_str(),
+            Some(
+                multi_instance_sky_native_pipe_path(&multi_instance_default_user_home(&main_home))
+                    .to_string_lossy()
+                    .as_ref()
+            ),
+            "{repaired_config}"
+        );
         assert!(!instance_home.join("sessions").exists());
         assert_eq!(
             std::fs::read_to_string(main_home.join("config.toml")).unwrap(),
