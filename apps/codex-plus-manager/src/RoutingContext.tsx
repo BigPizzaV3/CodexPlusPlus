@@ -175,7 +175,7 @@ function ContextHistory({ entry, requests, onPick }: { entry: FlowEntry; request
   const peak = Math.max(0, ...values.map(value => value ?? 0));
   const scale = percentages
     ? [.01, .02, .05, .1, .25, .5, 1].find(value => value >= peak) ?? Math.max(1, peak)
-    : Math.max(1, peak * 1.1);
+    : Math.max(1, Math.ceil(peak * 1.1));
   const y = (value: number) => 98 - value / scale * 90;
   const curve = contextCurve(values, scale, 1000, 98, 8);
   return <div className="route-context-history">

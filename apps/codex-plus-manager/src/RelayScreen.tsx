@@ -785,8 +785,9 @@ export function RelayScreen({
                   mode={mode}
                   notify={actions.showMessage}
                   onAggregate={() => {
-                    if (takenOverByGateway) setViewMode("aggregate");
-                    else onConnectGateway?.();
+                    // 即使共享供应商池还是空的，也先切到聚合视图，让用户能直接在这里添加共享供应商（#3414）。
+                    setViewMode("aggregate");
+                    if (!takenOverByGateway) onConnectGateway?.();
                   }}
                   onDirect={() => setViewMode("direct")}
                   payload={gatewayPayload}

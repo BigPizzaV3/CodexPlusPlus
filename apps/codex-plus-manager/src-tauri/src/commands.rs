@@ -5532,7 +5532,7 @@ pub fn save_settings(
                 &previous.codex_app_dream_skin_theme_config,
             );
             failed(
-                &format!("保存设置失败：{error}"),
+                &format!("保存设置失败：{error:#}"),
                 fallback_settings_payload(),
             )
         }

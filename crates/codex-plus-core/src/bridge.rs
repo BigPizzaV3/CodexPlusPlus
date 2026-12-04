@@ -90,16 +90,23 @@ fn next_bridge_generation(target: &str) -> BridgeGeneration {
 }
 
 fn publish_bridge_generation(generation: &BridgeGeneration) -> bool {
-    let mut generations = CURRENT_BRIDGE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if generations
-        .get(&generation.target)
-        .is_some_and(|current| *current > generation.id)
-    {
-        return false;
+    let previous = {
+        let mut generations = CURRENT_BRIDGE_GENERATIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generations
+            .get(&generation.target)
+            .is_some_and(|current| *current > generation.id)
+        {
+            return false;
+        }
+        generations.insert(generation.target.clone(), generation.id)
+    };
+    if let Some(old_id) = previous {
+        if old_id != generation.id {
+            release_capture_generation(old_id);
+        }
     }
-    generations.insert(generation.target.clone(), generation.id);
     true
 }
 
@@ -121,6 +128,8 @@ fn release_bridge_generation(generation: &BridgeGeneration) {
     {
         generations.remove(&generation.target);
     }
+    drop(generations);
+    release_capture_generation(generation.id);
 }
 
 pub fn build_bridge_script(binding_name: &str) -> String {
@@ -942,17 +951,33 @@ where
 }
 
 fn spawn_app_server_client_capture(websocket_url: &str, generation: BridgeGeneration) {
-    spawn_app_server_client_capture_with(websocket_url, generation, false);
+    spawn_app_server_client_capture_with(websocket_url, generation, false, false);
 }
 
-/// 同一桥接代际里已按需开过捕获的代际号，避免拓展反复请求时叠出多个调试会话。
-static ON_DEMAND_CAPTURE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// 同一桥接代际里已启动捕获（无论是桥接启动还是按需请求）的代际号。
+/// 保证同一代际最多开一套 CDP Debugger，避免两套调试器在同一断点上竞争 pause/resume 把渲染页卡死（#3447）。
+static ACTIVE_CAPTURE_GENERATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn try_claim_capture_generation(id: u64) -> bool {
+    ACTIVE_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id)
+}
+
+fn release_capture_generation(id: u64) {
+    ACTIVE_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+}
 
 /// 拓展挂了 `codex/request` 中间件、而客户端类还没捕获时，由渲染层经内部路由请求补开捕获。
 ///
 /// 平时捕获只在「模型白名单解锁 / 会话删除」开启时于桥接连接那一刻启动；这里复用该页面
-/// 当前的桥接代际，页面重载后循环随代际退出。每个代际最多开一次。返回是否真的新开了。
+/// 当前的桥接代际，页面重载后循环随代际退出。每个代际（含启动捕获与按需捕获）最多开一次。返回是否真的新开了。
 pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
     let Some(id) = CURRENT_BRIDGE_GENERATIONS
         .lock()
@@ -962,25 +987,28 @@ pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
     else {
         return false;
     };
-    if !ON_DEMAND_CAPTURE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(id)
-    {
+    if !try_claim_capture_generation(id) {
         return false;
     }
     let generation = BridgeGeneration {
         target: websocket_url.to_string(),
         id,
     };
-    spawn_app_server_client_capture_with(websocket_url, generation, true);
+    spawn_app_server_client_capture_with(websocket_url, generation, true, true);
     true
 }
 
-fn spawn_app_server_client_capture_with(websocket_url: &str, generation: BridgeGeneration, force: bool) {
+fn spawn_app_server_client_capture_with(
+    websocket_url: &str,
+    generation: BridgeGeneration,
+    force: bool,
+    already_claimed: bool,
+) {
     let websocket_url = websocket_url.to_string();
     tokio::spawn(async move {
-        if let Err(error) = run_app_server_client_capture(&websocket_url, generation, force).await {
+        if let Err(error) =
+            run_app_server_client_capture(&websocket_url, generation, force, already_claimed).await
+        {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.app_server_client_capture_failed",
                 json!({ "message": format!("{error:#}") }),
@@ -993,10 +1021,16 @@ async fn run_app_server_client_capture(
     websocket_url: &str,
     generation: BridgeGeneration,
     force: bool,
+    already_claimed: bool,
 ) -> anyhow::Result<()> {
     // 模型白名单解锁被拓展顶替时按「关」处理（会话删除仍可能需要捕获）。
     let settings = crate::builtin_takeover::load_effective_settings().unwrap_or_default();
     if !force && !settings.codex_app_model_whitelist_unlock && !settings.codex_app_session_delete {
+        return Ok(());
+    }
+    // 只有确认要启动捕获时才占住该代际（开关全关时不占位，允许后续拓展按需补开）；
+    // 若已被按需请求抢先占住，则直接退出，避免同一代际叠出两套 Debugger。
+    if !already_claimed && !try_claim_capture_generation(generation.id) {
         return Ok(());
     }
     let socket = connect_cdp_websocket(websocket_url).await?;
@@ -2986,5 +3020,23 @@ mod websocket_size_tests {
         assert!(received.is_text());
         assert_eq!(received.len(), payload_bytes);
         sender.await.unwrap();
+    }
+
+    #[test]
+    fn capture_generation_claim_blocks_duplicate_on_demand_debugger() {
+        let target = "ws://127.0.0.1:0/devtools/page/capture-dedup-test";
+        let generation = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&generation));
+        // 模拟桥接启动捕获已占住该代际，后续按需请求必须被拦截，不再叠开第二套 Debugger。
+        assert!(try_claim_capture_generation(generation.id));
+        assert!(!request_app_server_client_capture(target));
+        assert!(!try_claim_capture_generation(generation.id));
+
+        // 释放代际后旧记录被清理，新代际可正常占位。
+        release_bridge_generation(&generation);
+        let next = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&next));
+        assert!(try_claim_capture_generation(next.id));
+        release_bridge_generation(&next);
     }
 }

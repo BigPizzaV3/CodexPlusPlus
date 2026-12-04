@@ -2117,7 +2117,8 @@ fn find_history_base_dependent(
         // issue #3419：meta_id 是逻辑对话 ID。候选文件的 meta_id 属于目标对话时，
         // 它是同一对话自身的历史续接段（而非外部分支），不能作为删除拒绝方；
         // 但仍要记录 parent_of，使经它续接的外部会话继续被识别和保护。
-        let is_internal_continuation = meta_id.is_some_and(|id| targets.contains(&id));
+        let is_internal_continuation =
+            db_id.is_none() && meta_id.is_some_and(|id| targets.contains(&id));
         let label = db_id
             .clone()
             .or_else(|| self_uuid.map(|id| id.to_string()))

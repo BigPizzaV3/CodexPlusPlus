@@ -605,6 +605,15 @@ fn installer_file_version(name: &str) -> Option<Vec<u64>> {
 }
 
 fn is_installer_asset_path(path: &Path) -> bool {
+    if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".pkg.tar.zst")
+            || lower.ends_with(".pkg.tar.xz")
+            || lower.ends_with(".tar.gz")
+        {
+            return true;
+        }
+    }
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -650,15 +659,102 @@ fn platform_asset_rank(name: &str) -> u8 {
         return windows_asset_rank(name, std::env::consts::ARCH);
     }
     if cfg!(target_os = "linux") {
-        if !is_linux_installer_asset(name) {
-            return 2;
-        }
-        if is_linux_native_arch_asset(name) {
-            return 0;
-        }
-        return 1;
+        return linux_asset_rank(name, std::env::consts::ARCH, detect_linux_package_manager());
     }
     2
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxPackageManager {
+    Dpkg,
+    Pacman,
+    Rpm,
+    Other,
+}
+
+fn linux_package_manager_from_os_release(contents: &str) -> Option<LinuxPackageManager> {
+    let mut id = None;
+    let mut id_like = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if let Some(value) = line.strip_prefix("ID=") {
+            id = Some(value.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+        } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
+            id_like = Some(value.trim_matches('"').trim_matches('\'').to_ascii_lowercase());
+        }
+    }
+    let classify = |tokens: &str| -> Option<LinuxPackageManager> {
+        for token in tokens.split_whitespace() {
+            match token {
+                "arch" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "artix"
+                | "steamos" => return Some(LinuxPackageManager::Pacman),
+                "debian" | "ubuntu" | "linuxmint" | "pop" | "kali" | "raspbian" | "deepin"
+                | "uos" => return Some(LinuxPackageManager::Dpkg),
+                "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "opensuse"
+                | "opensuse-tumbleweed" | "opensuse-leap" | "suse" | "nobara" | "bazzite" => {
+                    return Some(LinuxPackageManager::Rpm);
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    id.as_deref()
+        .and_then(classify)
+        .or_else(|| id_like.as_deref().and_then(classify))
+}
+
+fn detect_linux_package_manager() -> LinuxPackageManager {
+    if let Ok(contents) = std::fs::read_to_string("/etc/os-release") {
+        if let Some(pm) = linux_package_manager_from_os_release(&contents) {
+            return pm;
+        }
+    }
+    if Path::new("/var/lib/pacman").is_dir() && Path::new("/usr/bin/pacman").is_file() {
+        return LinuxPackageManager::Pacman;
+    }
+    if Path::new("/var/lib/dpkg/status").is_file() && Path::new("/usr/bin/dpkg").is_file() {
+        return LinuxPackageManager::Dpkg;
+    }
+    if Path::new("/usr/bin/rpm").is_file() {
+        return LinuxPackageManager::Rpm;
+    }
+    LinuxPackageManager::Other
+}
+
+fn linux_asset_arch_compatible(lower: &str, arch: &str) -> bool {
+    let has_x64 = lower.contains("amd64") || lower.contains("x86_64") || lower.contains("x64");
+    let has_arm64 = lower.contains("arm64") || lower.contains("aarch64");
+    match arch {
+        "x86_64" => !has_arm64 || has_x64,
+        "aarch64" => !has_x64 || has_arm64,
+        _ => true,
+    }
+}
+
+/// Linux 安装包打分：按发行版包管理器只匹配兼容格式（避免非 dpkg 系统下载 .deb，#3449）。
+/// - 0 = 当前包管理器原生格式 + 架构匹配
+/// - 1 = 通用包（AppImage / tar.gz）+ 架构匹配
+/// - 2 = 不兼容（其他包管理器格式或架构不匹配）
+fn linux_asset_rank(name: &str, arch: &str, pm: LinuxPackageManager) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if !(lower.contains("codex") && lower.contains("plus")) {
+        return 2;
+    }
+    if !linux_asset_arch_compatible(&lower, arch) {
+        return 2;
+    }
+    let is_deb = lower.ends_with(".deb");
+    let is_pacman = lower.ends_with(".pkg.tar.zst") || lower.ends_with(".pkg.tar.xz");
+    let is_rpm = lower.ends_with(".rpm");
+    let is_generic = lower.ends_with(".appimage") || lower.ends_with(".tar.gz");
+    match pm {
+        LinuxPackageManager::Dpkg if is_deb => 0,
+        LinuxPackageManager::Pacman if is_pacman => 0,
+        LinuxPackageManager::Rpm if is_rpm => 0,
+        _ if is_generic => 1,
+        _ => 2,
+    }
 }
 
 fn is_macos_native_arch_asset(name: &str) -> bool {
@@ -687,25 +783,6 @@ fn is_macos_native_arch_asset(name: &str) -> bool {
     }
     // No arch token at all — assume it matches the current arch.
     true
-}
-
-fn is_linux_installer_asset(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("codex")
-        && lower.contains("plus")
-        && (lower.ends_with(".deb")
-            || lower.ends_with(".appimage")
-            || lower.ends_with(".tar.gz"))
-}
-
-fn is_linux_native_arch_asset(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let native_tokens: &[&str] = match std::env::consts::ARCH {
-        "x86_64" => &["amd64", "x86_64", "x64"],
-        "aarch64" => &["arm64", "aarch64"],
-        _ => return true,
-    };
-    native_tokens.iter().any(|token| lower.contains(token))
 }
 
 /// Windows 安装包打分，架构作为参数传入以便测试覆盖 x64 / arm64 两种机器。
@@ -961,5 +1038,77 @@ mod tests {
                 "arch {arch}"
             );
         }
+    }
+
+    fn select_linux_asset(names: &[&str], arch: &str, pm: LinuxPackageManager) -> Option<String> {
+        select_update_asset_by(&assets_from_names(names), |name| {
+            linux_asset_rank(name, arch, pm)
+        })
+        .map(|asset| asset.name)
+    }
+
+    #[test]
+    fn linux_non_dpkg_never_selects_deb_installer() {
+        let deb_only = [
+            "CodexPlusPlus-2.9.3-linux-amd64.deb",
+            "CodexPlusPlus-2.9.3-macos-arm64.dmg",
+        ];
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Dpkg).as_deref(),
+            Some("CodexPlusPlus-2.9.3-linux-amd64.deb")
+        );
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Pacman),
+            None
+        );
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Rpm),
+            None
+        );
+        assert_eq!(
+            select_linux_asset(&deb_only, "x86_64", LinuxPackageManager::Other),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_selects_native_package_or_generic_fallback() {
+        let mixed = [
+            "CodexPlusPlus-2.9.3-linux-amd64.deb",
+            "codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst",
+            "CodexPlusPlus-2.9.3-x86_64.rpm",
+            "CodexPlusPlus-2.9.3-x86_64.AppImage",
+        ];
+        assert_eq!(
+            select_linux_asset(&mixed, "x86_64", LinuxPackageManager::Pacman).as_deref(),
+            Some("codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst")
+        );
+        assert_eq!(
+            select_linux_asset(&mixed, "x86_64", LinuxPackageManager::Rpm).as_deref(),
+            Some("CodexPlusPlus-2.9.3-x86_64.rpm")
+        );
+        assert_eq!(
+            select_linux_asset(&mixed, "x86_64", LinuxPackageManager::Other).as_deref(),
+            Some("CodexPlusPlus-2.9.3-x86_64.AppImage")
+        );
+        assert_eq!(
+            select_linux_asset(&mixed, "aarch64", LinuxPackageManager::Pacman),
+            None
+        );
+        assert!(is_installer_asset_path(Path::new(
+            "codex-plus-plus-2.9.3-1-x86_64.pkg.tar.zst"
+        )));
+        assert_eq!(
+            linux_package_manager_from_os_release("ID=cachyos\nID_LIKE=arch\n"),
+            Some(LinuxPackageManager::Pacman)
+        );
+        assert_eq!(
+            linux_package_manager_from_os_release("ID=ubuntu\nID_LIKE=debian\n"),
+            Some(LinuxPackageManager::Dpkg)
+        );
+        assert_eq!(
+            linux_package_manager_from_os_release("ID=fedora\n"),
+            Some(LinuxPackageManager::Rpm)
+        );
     }
 }
