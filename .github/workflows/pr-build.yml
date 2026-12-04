@@ -520,10 +520,15 @@ jobs:
           test -x /usr/bin/codex-plus-plus
           ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
           ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          # epoch=1 时 makepkg 产物文件名含冒号（1:x.y.z-1），upload-artifact@v4 禁止路径中出现 ':'；
+          # 与 release-assets.yml 保持一致，复制到不含冒号的统一文件名后再上传。
+          version="$(node -p 'require("./apps/codex-plus-manager/package.json").version')"
+          mkdir -p dist/release
+          cp "$pkg_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.pkg.tar.zst"
 
       - name: Upload pacman package
         uses: actions/upload-artifact@v4
         with:
           name: codex-plus-plus-linux-x86_64-pacman
-          path: dist/linux/*.pkg.tar.zst
+          path: dist/release/*.pkg.tar.zst
           if-no-files-found: error

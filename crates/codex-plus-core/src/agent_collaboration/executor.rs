@@ -2427,6 +2427,7 @@ mod tests {
         config.enabled = true;
         if let Some(codex) = config.agents.iter_mut().find(|agent| agent.id == "codex") {
             codex.enabled = true;
+            codex.executable = "/bin/sh".to_owned();
         }
         store.save_config(config).unwrap();
         let task = store
