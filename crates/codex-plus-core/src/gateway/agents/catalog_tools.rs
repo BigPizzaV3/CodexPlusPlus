@@ -323,11 +323,84 @@ fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
         .map(|candidate| (*candidate).to_string())
 }
 
+/// 生成 DSH `cordis.patch.yml` 的模型显示名（#3444）：
+/// - 常规模型优先用友好显示名（`pretty_model_name`，保留 `<供应商>/` 前缀）；
+/// - 模型组不撞名时原样用组名，避免破坏已有展示；
+/// - 大小写不敏感撞名时自动消歧（例如 `group/glm-5.3-flash` 与裸 `glm-5.3-flash`），
+///   保证每条模型 `name` 唯一，不再被 DSH 选择器折叠。
+fn dsh_model_names(models: &[super::ModelEntry]) -> Vec<String> {
+    let is_group = |id: &str| {
+        id.get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("group/"))
+    };
+    let bases: Vec<String> = models
+        .iter()
+        .map(|model| {
+            let trimmed = model.display_name.trim();
+            if is_group(&model.id) {
+                if trimmed.is_empty() {
+                    model.id.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            } else if !trimmed.is_empty() && trimmed != model.id {
+                trimmed.to_string()
+            } else {
+                crate::gateway::apply::pretty_model_name(&model.id)
+            }
+        })
+        .collect();
+
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut group_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (model, base) in models.iter().zip(&bases) {
+        let key = base.to_ascii_lowercase();
+        *counts.entry(key.clone()).or_insert(0) += 1;
+        if is_group(&model.id) {
+            *group_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(models.len());
+    for (model, base) in models.iter().zip(bases) {
+        let key = base.to_ascii_lowercase();
+        let mut candidate = if counts.get(&key).copied().unwrap_or(0) <= 1 {
+            base.clone()
+        } else if is_group(&model.id) && group_counts.get(&key).copied().unwrap_or(0) == 1 {
+            format!("{base}（模型组）")
+        } else {
+            format!("{base} ({})", model.id)
+        };
+        if !seen.insert(candidate.to_ascii_lowercase()) {
+            let fallback = format!("{base} ({})", model.id);
+            if seen.insert(fallback.to_ascii_lowercase()) {
+                candidate = fallback;
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let numbered = format!("{fallback} #{suffix}");
+                    if seen.insert(numbered.to_ascii_lowercase()) {
+                        candidate = numbered;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+        }
+        resolved.push(candidate);
+    }
+    resolved
+}
+
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
+    let display_names = dsh_model_names(&wiring.models);
     let models: Vec<Value> = wiring
         .models
         .iter()
-        .map(|model| {
+        .zip(display_names)
+        .map(|(model, name)| {
             // `input` 按目录声明的模态写：上游没声明时回退「文本+图片」（#3042——缺省只当
             // 文本模型，dsh 就不让发图）。声明了纯文本的模型不再宣称收图。
             let modalities: Vec<String> = if model.input_modalities.is_empty() {
@@ -335,7 +408,7 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
             } else {
                 model.input_modalities.clone()
             };
-            let mut entry = json!({ "id": model.id, "name": model.display_name, "input": modalities });
+            let mut entry = json!({ "id": model.id, "name": name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
             }
@@ -2497,6 +2570,36 @@ mod tests {
         // 没有档位元数据的模型不写这个字段，选择器就不出现这一行
         let plain = dsh_block(&wiring("dsh"), None);
         assert_eq!(plain.matches("reasoningEfforts").count(), 0, "{plain}");
+    }
+
+    #[test]
+    fn dsh_model_names_prettify_and_disambiguate_group_and_bare_collisions() {
+        let entry = |id: &str, display_name: &str| ModelEntry {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            context_window: None,
+            reasoning_levels: Vec::new(),
+            input_modalities: Vec::new(),
+            supports_reasoning: false,
+            default_reasoning_level: None,
+            max_output_tokens: None,
+        };
+        // #3444：模型组与同名裸模型不能输出相同 name，否则 DSH 选择器会折叠。
+        let models = vec![
+            entry("group/glm-5.3-flash", "glm-5.3-flash"),
+            entry("glm-5.3-flash", "glm-5.3-flash"),
+            entry("rhythm/glm-5.3-flash", "rhythm/glm-5.3-flash"),
+            entry("group/work", "6.1 Sol"),
+        ];
+        let names = dsh_model_names(&models);
+        assert_eq!(names[0], "glm-5.3-flash（模型组）");
+        assert_eq!(names[1], "GLM-5.3-Flash (glm-5.3-flash)");
+        assert_eq!(names[2], "rhythm/GLM-5.3-Flash");
+        // 不撞名的模型组保持原始组名。
+        assert_eq!(names[3], "6.1 Sol");
+        let unique: std::collections::HashSet<String> =
+            names.iter().map(|name| name.to_ascii_lowercase()).collect();
+        assert_eq!(unique.len(), names.len());
     }
 
     #[test]

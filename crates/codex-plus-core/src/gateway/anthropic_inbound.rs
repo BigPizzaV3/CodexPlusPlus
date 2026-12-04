@@ -314,6 +314,7 @@ fn convert_assistant_message(content: &Value, input: &mut Vec<Value>) {
                 flush_assistant_text(&mut parts, input);
                 let arguments = block
                     .get("input")
+                    .filter(|value| !value.is_null())
                     .map(Value::to_string)
                     .unwrap_or_else(|| "{}".to_string());
                 input.push(json!({
@@ -339,7 +340,11 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
                 // 服务端搜索：映射成 Responses 原生 web_search；Chat 上游会在代理里被剔除。
                 return Some(json!({ "type": "web_search" }));
             }
-            let name = tool.get("name").and_then(Value::as_str)?;
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
             if kind != "custom" && tool.get("input_schema").is_none() {
                 // 其它 Anthropic 服务端工具（bash_*/text_editor_* 等）没有 schema，上游无法执行。
                 return None;
@@ -349,6 +354,7 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
                 "name": name,
                 "parameters": tool
                     .get("input_schema")
+                    .filter(|value| !value.is_null())
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
                 "strict": false

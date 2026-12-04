@@ -879,14 +879,28 @@ pub enum KeyRotationMode {
     RoundRobin,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPolicy {
     #[serde(default, deserialize_with = "lenient")]
     pub mode: KeyRotationMode,
+    /// 上游返回 401/403 认证失败时自动在内存中停用该 Key（默认开）；
+    /// 关闭后改为短冷却自动恢复，避免自建中转偶发鉴权报错把单 Key 停死（#3386）。
+    #[serde(default = "enabled_by_default")]
+    pub disable_on_auth_error: bool,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Default for KeyPolicy {
+    fn default() -> Self {
+        Self {
+            mode: KeyRotationMode::default(),
+            disable_on_auth_error: true,
+            extra: Map::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

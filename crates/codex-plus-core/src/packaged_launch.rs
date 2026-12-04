@@ -137,6 +137,25 @@ fn push_no_proxy_line(script: &mut String, no_proxy: &str) {
     }
 }
 
+/// 将额外启动环境变量（例如 `CODEX_APP_SERVER_FORCE_CLI=1`，#3435）安全写入 `.cmd` wrapper。
+fn push_extra_env_lines(script: &mut String, extra_env: &[(&str, String)]) -> anyhow::Result<()> {
+    for (key, value) in extra_env {
+        let valid_key = !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !valid_key {
+            bail!("非法启动环境变量名：{key}");
+        }
+        if value.contains(['"', '\r', '\n', '\0']) {
+            bail!("启动环境变量 {key} 的值包含无法写入脚本的字符");
+        }
+        let escaped = value.replace('%', "%%");
+        script.push_str(&format!("set \"{key}={escaped}\"\r\n"));
+    }
+    Ok(())
+}
+
 /// Chromium「提权启动时自动降权重启」的豁免开关（issue #2789 #2764）。
 ///
 /// Chromium 在 Windows 上发现浏览器进程以「拆分令牌的提权部分」运行（UAC 开启、管理员
@@ -333,6 +352,26 @@ fn build_wrapper_script_for_port(
     user_data_dir: &Path,
     port: u16,
 ) -> anyhow::Result<String> {
+    build_wrapper_script_for_port_with_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        port,
+        &[],
+    )
+}
+
+fn build_wrapper_script_for_port_with_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    port: u16,
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<String> {
     let state_dir_literal = batch_path_literal(state_dir)?;
     let executable_literal = batch_path_literal(executable)?;
     let codex_home_literal = batch_path_literal(codex_home)?;
@@ -350,6 +389,7 @@ fn build_wrapper_script_for_port(
     script.push_str("setlocal\r\n");
     push_env_scrub_lines(&mut script);
     push_no_proxy_line(&mut script, &crate::proxy::codex_launch_no_proxy());
+    push_extra_env_lines(&mut script, extra_env)?;
     script.push_str(&format!("set \"CODEX_HOME={codex_home_literal}\"\r\n"));
     script.push_str(&format!(
         "set \"CODEX_SQLITE_HOME={sqlite_home_literal}\"\r\n"
@@ -423,6 +463,28 @@ pub fn prepare_wrapper_script_with_port(
     debug_port: u16,
     known_ports: &[u16],
 ) -> anyhow::Result<PreparedWrapper> {
+    prepare_wrapper_script_with_port_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        debug_port,
+        known_ports,
+        &[],
+    )
+}
+
+pub fn prepare_wrapper_script_with_port_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    debug_port: u16,
+    known_ports: &[u16],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PreparedWrapper> {
     // 新实例不能复用一个已经监听的 CDP；那可能属于另一实例。
     let debug_port = select_debug_port_with(
         debug_port,
@@ -432,13 +494,14 @@ pub fn prepare_wrapper_script_with_port(
         || crate::ports::find_available_loopback_port(),
     )
     .context("找不到可用的回环调试端口")?;
-    let script = build_wrapper_script_for_port(
+    let script = build_wrapper_script_for_port_with_env(
         state_dir,
         executable,
         codex_home,
         sqlite_home,
         user_data_dir,
         debug_port,
+        extra_env,
     )?;
     Ok(PreparedWrapper {
         path: write_wrapper_script(state_dir, &script)?,
@@ -463,6 +526,14 @@ pub fn build_main_instance_wrapper_script(
     executable: &Path,
     args: &[String],
 ) -> anyhow::Result<String> {
+    build_main_instance_wrapper_script_with_env(executable, args, &[])
+}
+
+pub fn build_main_instance_wrapper_script_with_env(
+    executable: &Path,
+    args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<String> {
     let executable_literal = batch_path_literal(executable)?;
     let executable_dir = executable
         .parent()
@@ -486,6 +557,7 @@ pub fn build_main_instance_wrapper_script(
     ));
     push_env_scrub_lines(&mut script);
     push_no_proxy_line(&mut script, &crate::proxy::codex_launch_no_proxy());
+    push_extra_env_lines(&mut script, extra_env)?;
     if let Some(dir) = executable_dir {
         // 与多开 wrapper 一致：尽力切到 exe 所在目录，失败时 cmd 继续执行下一行。
         script.push_str(&format!("cd /d \"{dir}\"\r\n"));
@@ -783,7 +855,16 @@ pub fn prepare_main_instance_wrapper(
     executable: &Path,
     args: &[String],
 ) -> anyhow::Result<PathBuf> {
-    let script = build_main_instance_wrapper_script(executable, args)?;
+    prepare_main_instance_wrapper_with_env(state_dir, executable, args, &[])
+}
+
+pub fn prepare_main_instance_wrapper_with_env(
+    state_dir: &Path,
+    executable: &Path,
+    args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PathBuf> {
+    let script = build_main_instance_wrapper_script_with_env(executable, args, extra_env)?;
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("创建状态目录失败：{}", state_dir.display()))?;
     let path = state_dir.join(MAIN_WRAPPER_FILE_NAME);
@@ -1305,14 +1386,33 @@ pub fn fallback_direct_launch(
     args: &[String],
     state_dir: &Path,
 ) -> anyhow::Result<u32> {
-    let child = direct_launch_command(executable, args, state_dir)
+    fallback_direct_launch_with_env(executable, args, state_dir, &[])
+}
+
+pub fn fallback_direct_launch_with_env(
+    executable: &Path,
+    args: &[String],
+    state_dir: &Path,
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<u32> {
+    let child = direct_launch_command_with_env(executable, args, state_dir, extra_env)
         .spawn()
         .with_context(|| format!("按路径启动 Codex 失败：{}", executable.display()))?;
     // 句柄直接丢弃：子进程继续跑（std 的 Child drop 不会杀进程），调用方按 PID 跟踪。
     Ok(child.id())
 }
 
+#[allow(dead_code)]
 fn direct_launch_command(executable: &Path, args: &[String], state_dir: &Path) -> Command {
+    direct_launch_command_with_env(executable, args, state_dir, &[])
+}
+
+fn direct_launch_command_with_env(
+    executable: &Path,
+    args: &[String],
+    state_dir: &Path,
+    extra_env: &[(&str, String)],
+) -> Command {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -1321,7 +1421,8 @@ fn direct_launch_command(executable: &Path, args: &[String], state_dir: &Path) -
         .env(STATE_DIR_ENV, state_dir)
         .env("CODEX_PLUS_MULTI_INSTANCE", "1")
         // 与 wrapper 一致：回环地址不走系统代理（issue #3131）。
-        .envs(crate::proxy::codex_launch_no_proxy_env());
+        .envs(crate::proxy::codex_launch_no_proxy_env())
+        .envs(extra_env.iter().map(|(k, v)| (*k, v.as_str())));
     if let Some(user_data_dir) = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--user-data-dir="))
@@ -2768,5 +2869,36 @@ mod tests {
             package_context_launch_observation(None, true),
             "wrapper 已执行"
         );
+    }
+
+    #[test]
+    fn wrapper_scripts_emit_extra_launch_env_vars_safely() {
+        let env = [("CODEX_APP_SERVER_FORCE_CLI", "1".to_string())];
+        let main_script = build_main_instance_wrapper_script_with_env(
+            Path::new(r"C:\app\ChatGPT.exe"),
+            &["--remote-debugging-port=9229".to_string()],
+            &env,
+        )
+        .unwrap();
+        assert!(main_script.contains("set \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"));
+
+        let multi_script = build_wrapper_script_for_port_with_env(
+            Path::new(r"C:\state"),
+            Path::new(r"C:\app\ChatGPT.exe"),
+            Path::new(r"C:\codex"),
+            Path::new(r"C:\codex"),
+            Path::new(r"C:\userdata"),
+            9230,
+            &env,
+        )
+        .unwrap();
+        assert!(multi_script.contains("set \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"));
+
+        assert!(build_main_instance_wrapper_script_with_env(
+            Path::new(r"C:\app\ChatGPT.exe"),
+            &[],
+            &[("BAD\"KEY", "1".to_string())],
+        )
+        .is_err());
     }
 }

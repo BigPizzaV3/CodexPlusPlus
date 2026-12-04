@@ -1118,13 +1118,15 @@ function GatewayView({
   const [rotated, setRotated] = useState<string | null>(null);
   if (!payload) return null;
   const mode = payload.gateway.keyPolicy.mode;
+  const disableOnAuthError = payload.gateway.keyPolicy.disableOnAuthError !== false;
   const restoreOnExit = payload.gateway.restoreOnExit;
   const modelSuffix = payload.gateway.modelSuffix !== false;
   const localDiscovery = payload.gateway.localLoginDiscovery === true;
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
   const websocketHint = t("Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。");
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
-  const saveOptions = (keyRotation: string, restore: boolean) => void run("options", "save_gateway_options", { keyRotation, restoreOnExit: restore }, t("保存本地服务选项"), true);
+  const saveOptions = (keyRotation: string, restore: boolean, disableAuth = disableOnAuthError) =>
+    void run("options", "save_gateway_options", { keyRotation, restoreOnExit: restore, disableOnAuthError: disableAuth }, t("保存本地服务选项"), true);
   const listen = `http://127.0.0.1:${payload.port}`;
   const copy = (key: string, value: string) => {
     void navigator.clipboard?.writeText(value).then(() => {
@@ -1147,6 +1149,9 @@ function GatewayView({
     if (await run(`rotate:${agent}`, "rotate_gateway_token", { agent }, t("更换 token"))) setRotated(agent);
   };
   const keyRotationHint = mode === "roundRobin" ? t("每个请求换下一个 Key，用量更平均，但上游缓存命中会变低。") : t("同一会话固定一个 Key，出错才换；保住上游的提示词缓存。");
+  const disableAuthHint = disableOnAuthError
+    ? t("上游返回 401/403 认证错误时自动停用该 Key，直到更换 Key 或手动重置；适合多 Key 池快速避开失效密钥。")
+    : t("401/403 认证错误不再停用 Key，仅短冷却 10 秒后自动恢复；适合自建中转偶发鉴权报错。");
   const restoreHint = restoreOnExit
     ? t("本地服务只在 Codex++ 运行时可用。退出时把 Agent 切回直连，下次启动再自动指回本地服务。")
     : t("Agent 一直指着本地服务：退出 Codex++ 后连不上，再打开就恢复。安装更新前照样会切回直连。");
@@ -1182,6 +1187,14 @@ function GatewayView({
             ]}
             size="sm"
             value={mode}
+          />
+        </CxRow>
+        <CxRow detail={disableAuthHint} title={t("认证失败时自动停用 Key")}>
+          <Switch
+            pending={busy !== null}
+            label={t("认证失败时自动停用 Key")}
+            on={disableOnAuthError}
+            onToggle={() => saveOptions(mode, restoreOnExit, !disableOnAuthError)}
           />
         </CxRow>
         <CxRow detail={restoreHint} title={t("退出 Codex++ 时恢复直连")}>

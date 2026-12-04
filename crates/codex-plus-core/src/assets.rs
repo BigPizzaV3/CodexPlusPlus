@@ -1011,6 +1011,10 @@ mod tests {
             assert!(managed_dream_skin_css(&settings).is_empty());
             let script = dream_skin_target_runtime_script(&settings, false);
             assert!(script.contains("全尺寸 shell"));
+            assert!(script.contains("data-app-shell-surface-backing"));
+            assert!(script.contains("data-app-action-sidebar-thread-row"));
+            assert!(script.contains("--app-shell-content-fade"));
+            assert!(script.contains("after:bg-linear-to-b"));
             settings.codex_app_dream_skin_paused = true;
             assert!(dream_skin_target_runtime_script(&settings, false).is_empty());
         }

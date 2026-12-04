@@ -109,6 +109,7 @@ export const defaultSettings: BackendSettings = {
   codexAppStatsigGateOverrides: {},
   codexAppReportedUsageCompaction: false,
   codexAppDisableWorkView: false,
+  codexAppSkipCloudSession: false,
   codexAppPetRealMouseLook: false,
   codexAppActivityOverlayRight: false,
   // 「请求避震」默认关闭（#3336），与 Rust 默认值一致。

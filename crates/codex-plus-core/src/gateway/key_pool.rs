@@ -29,6 +29,8 @@ const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 /// 官方登录的 401：凭据由 Codex 的登录维护、指纹不会变，不能永久停用，冷却一会儿再试。
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
+/// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
+const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 /// 连续多少次 5xx/连接失败后熔断供应商，以及熔断时长。
 const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_OPEN: Duration = Duration::from_secs(60);
@@ -726,6 +728,17 @@ pub fn record_failure(
     class: &FailureClass,
     now: Instant,
 ) -> bool {
+    record_failure_with_policy(key, upstream_model, class, true, now)
+}
+
+/// 按网关 Key 策略记一次失败：`disable_on_auth_error` 为 `false` 时，401/403 仅短冷却而不停用 Key（#3386）。
+pub fn record_failure_with_policy(
+    key: &KeyRef,
+    upstream_model: &str,
+    class: &FailureClass,
+    disable_on_auth_error: bool,
+    now: Instant,
+) -> bool {
     let mut state = lock();
     let entry = state
         .keys
@@ -753,6 +766,9 @@ pub fn record_failure(
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
             entry.cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
+        }
+        FailureClass::AuthInvalid if !disable_on_auth_error => {
+            entry.cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
         }
         FailureClass::AuthInvalid => {
             entry.disabled_fingerprint = Some(key.fingerprint);
@@ -813,6 +829,15 @@ pub fn reset(relay_id: &str) {
     state.providers.remove(relay_id);
     state.sticky.retain(|(relay, _), _| relay != relay_id);
     state.round_robin.remove(relay_id);
+}
+
+/// 关闭「认证失败时自动停用 Key」时，立刻解除当前内存中已被 401/403 停用的所有 Key（#3386），
+/// 保留其他仍在进行的限流冷却与熔断状态。
+pub fn clear_auth_disabled() {
+    let mut state = lock();
+    for entry in state.keys.values_mut() {
+        entry.disabled_fingerprint = None;
+    }
 }
 
 /// 某个 Key 被删除或换成新值（#2782）：清掉它的冷却 / 停用记录、限速计数，以及固定到它的会话。
@@ -1734,5 +1759,37 @@ mod tests {
                 .iter()
                 .all(|view| view.relay_id != "kp-limit-health")
         );
+    }
+
+    #[test]
+    fn disable_on_auth_error_false_cools_instead_of_disabling_and_clear_unblocks() {
+        let relay = relay("kp-auth-policy-3386", &[("a", "sk-a")]);
+        let key = expand_keys(&relay)[0].key.clone();
+        let now = Instant::now();
+        record_failure_with_policy(&key, "gpt-5", &FailureClass::AuthInvalid, false, now);
+        let (available, soonest) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
+        assert!(available.is_empty());
+        assert!(
+            soonest.is_some_and(|wait| wait <= AUTH_FAILURE_COOLDOWN),
+            "关闭自动停用后应进入短冷却而不是永久停用"
+        );
+        let (recovered, _) = order_keys(
+            &relay,
+            KeyRotationMode::Sticky,
+            None,
+            now + AUTH_FAILURE_COOLDOWN + Duration::from_secs(1),
+        );
+        assert_eq!(recovered.len(), 1);
+
+        // 开启自动停用后 401 会停用，调 clear_auth_disabled 立即解除。
+        reset("kp-auth-policy-3386");
+        record_failure_with_policy(&key, "gpt-5", &FailureClass::AuthInvalid, true, now);
+        let (disabled, soonest) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
+        assert!(disabled.is_empty());
+        assert_eq!(soonest, None);
+        clear_auth_disabled();
+        let (after_clear, _) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
+        assert_eq!(after_clear.len(), 1);
+        reset("kp-auth-policy-3386");
     }
 }

@@ -120,6 +120,18 @@ impl WeixinConnectConfig {
 
 }
 
+/// 微信连接保留的最近失败消息记录上限（#3278）。
+const MAX_RECENT_FAILURES: usize = 50;
+
+/// 单条失败微信消息的脱敏摘要（绝不存储聊天正文）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeixinMessageFailure {
+    pub peer_id: String,
+    pub failed_at_ms: u64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WeixinConnectStatus {
@@ -130,6 +142,24 @@ pub struct WeixinConnectStatus {
     pub last_peer_id: String,
     pub last_message_at_ms: u64,
     pub processed_messages: u64,
+    pub failed_messages: u64,
+    pub recent_failures: Vec<WeixinMessageFailure>,
+}
+
+impl WeixinConnectStatus {
+    /// 记录一次处理失败：后续消息成功刷新 `message` 后，计数与失败记录仍保留供查看（#3278）。
+    pub fn record_failure(&mut self, peer_id: String, failed_at_ms: u64, reason: String) {
+        self.failed_messages = self.failed_messages.saturating_add(1);
+        self.recent_failures.insert(
+            0,
+            WeixinMessageFailure {
+                peer_id,
+                failed_at_ms,
+                reason,
+            },
+        );
+        self.recent_failures.truncate(MAX_RECENT_FAILURES);
+    }
 }
 
 impl Default for WeixinConnectStatus {
@@ -142,6 +172,8 @@ impl Default for WeixinConnectStatus {
             last_peer_id: String::new(),
             last_message_at_ms: 0,
             processed_messages: 0,
+            failed_messages: 0,
+            recent_failures: Vec::new(),
         }
     }
 }
@@ -501,11 +533,22 @@ async fn run_weixin_connect_with_jiajia(
                                 &message.context_token,
                             )
                             .await;
+                        let sanitized_reason = sanitize_failure_reason(&error.to_string());
                         update_status(&status, &config, |current| {
+                            let failed_at = now_ms();
                             current.state = "running".to_string();
                             current.message = format!("处理微信消息失败，等待下一条消息重试：{error}");
                             current.last_peer_id = message.from_user_id.clone();
-                            current.last_message_at_ms = now_ms();
+                            current.last_message_at_ms = failed_at;
+                            current.record_failure(
+                                message.from_user_id.clone(),
+                                failed_at,
+                                if sanitized_reason.is_empty() {
+                                    "处理失败".to_string()
+                                } else {
+                                    sanitized_reason.clone()
+                                },
+                            );
                         });
                     }
                 }
@@ -906,10 +949,8 @@ fn compact_work_dir(work_dir: &std::path::Path) -> String {
     path.into_owned()
 }
 
-/// 微信端收到的失败回复要带上原因：过去只有一句「处理失败」，用户必须回到电脑上
-/// 打开管理器才知道是 CLI 路径、登录态还是上游错误（#2349）。
-/// 只取首行、隐去用户目录并截断，避免把长堆栈或本机路径整段发到聊天里。
-fn weixin_failure_reply(error: &str) -> String {
+/// 提取脱敏后的单行失败原因：隐去用户家目录并截断，不包含聊天正文或长堆栈（#2349、#3278）。
+fn sanitize_failure_reason(error: &str) -> String {
     const MAX_REASON_CHARS: usize = 160;
     let mut reason = error
         .lines()
@@ -928,6 +969,14 @@ fn weixin_failure_reply(error: &str) -> String {
     if reason.chars().count() > MAX_REASON_CHARS {
         reason = reason.chars().take(MAX_REASON_CHARS).collect::<String>() + "…";
     }
+    reason
+}
+
+/// 微信端收到的失败回复要带上原因：过去只有一句「处理失败」，用户必须回到电脑上
+/// 打开管理器才知道是 CLI 路径、登录态还是上游错误（#2349）。
+/// 只取首行、隐去用户目录并截断，避免把长堆栈或本机路径整段发到聊天里。
+fn weixin_failure_reply(error: &str) -> String {
+    let reason = sanitize_failure_reason(error);
     if reason.is_empty() {
         "Codex 处理失败，请在 Codex++ 管理器中查看连接状态。".to_string()
     } else {
@@ -1708,5 +1757,34 @@ mod tests {
         let footer = append_reply_footer("done", &turn, std::path::Path::new("/tmp/work"));
         assert!(footer.contains("Codex · ctx --"));
         assert!(footer.ends_with("/tmp/work"));
+    }
+
+    #[test]
+    fn failure_records_survive_subsequent_success_and_stay_bounded() {
+        let mut status = WeixinConnectStatus::default();
+        status.record_failure(
+            "peer-a".to_string(),
+            1_700_000_000_000,
+            sanitize_failure_reason("app-server 启动超时\nstack trace line 2"),
+        );
+        // 后续另一条消息处理成功覆盖了 status.message，失败计数与记录必须保留（#3278）。
+        status.processed_messages += 1;
+        status.message = "最近一条微信消息已处理。".to_string();
+        assert_eq!(status.processed_messages, 1);
+        assert_eq!(status.failed_messages, 1);
+        assert_eq!(status.recent_failures.len(), 1);
+        assert_eq!(status.recent_failures[0].peer_id, "peer-a");
+        assert_eq!(status.recent_failures[0].reason, "app-server 启动超时");
+
+        // 超过上限时仅保留最新 MAX_RECENT_FAILURES 条，但累计失败计数准确。
+        for index in 0..(MAX_RECENT_FAILURES + 5) {
+            status.record_failure(format!("peer-{index}"), 1_700_000_000_001 + index as u64, "err".to_string());
+        }
+        assert_eq!(status.failed_messages as usize, MAX_RECENT_FAILURES + 6);
+        assert_eq!(status.recent_failures.len(), MAX_RECENT_FAILURES);
+        assert_eq!(
+            status.recent_failures[0].peer_id,
+            format!("peer-{}", MAX_RECENT_FAILURES + 4)
+        );
     }
 }

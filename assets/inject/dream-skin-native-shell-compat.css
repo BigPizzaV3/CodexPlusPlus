@@ -10,6 +10,22 @@
     main[data-app-shell-main-surface] [class~="@container/skills-grid"] {
     background-color: color-mix(in srgb, var(--ds-panel, var(--color-token-main-surface-primary, Canvas)) 78%, transparent) !important;
   }
+  /* Codex 26.1117 新增独立的表面底板 div[data-app-shell-surface-backing] 与页头 .bg-surface，
+     宽图模式下需要透明化以免在首页与主区盖出一层白底（#3228）。 */
+  html[data-dream-skin="active"][data-dream-art-wide="true"]
+    :is([data-app-shell-surface-backing], [data-app-shell-page-header].bg-surface) {
+    background: transparent !important;
+  }
+  /* Codex 26.1117 会话页顶部与 header 相交处的白色渐变蒙层，宽图模式下清除（#3228）。 */
+  html[data-dream-skin="active"][data-dream-art-wide="true"]
+    :is([data-app-shell-frame], main:is(.main-surface, [data-app-shell-main-surface], [class*="_MainContentSurface_"]))
+    [class~="text-surface"][class*="bg-[image:var(--app-shell-content-fade,"] {
+    background-image: none !important;
+  }
+  html[data-dream-skin="active"][data-dream-art-wide="true"]
+    [class~="after:bg-linear-to-b"][class~="after:from-surface"][class~="after:to-transparent"]::after {
+    background-image: none !important;
+  }
 }
 
 main[data-codex-plus-skin-video-host] { isolation: isolate; }
@@ -32,4 +48,26 @@ main > video[data-codex-plus-ext="dream-skin-video"] {
 html[data-dream-skin="active"][data-dream-upload-alpha="true"]
   [data-ds-part="dialog"][popover]:not([data-anchor-positioning]) {
   backdrop-filter: none !important;
+}
+
+/* Codex 26.1117 把 aria-current="page" 下移到侧栏会话行内的标题按钮上，
+   导致上游规则把选中边框画在标题中间且悬停/选中底色只覆盖半截（#3228）。
+   这里去掉内层按钮的局部边框与底色，改由整行容器承担选中与悬停态（不使用 :has）。 */
+html[data-dream-skin="active"] aside.app-shell-left-panel
+  [data-app-action-sidebar-thread-row] :is([aria-current="page"], [data-thread-title-trigger]:hover) {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+html[data-dream-skin="active"] aside.app-shell-left-panel
+  [data-app-action-sidebar-thread-row]:hover {
+  background: rgb(var(--ds-accent-rgb) / .09) !important;
+  color: var(--ds-text) !important;
+}
+html[data-dream-skin="active"] aside.app-shell-left-panel
+  [data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-active="true"] {
+  background: rgb(var(--ds-accent-rgb) / .12) !important;
+  border: 1px solid rgb(var(--ds-accent-rgb) / .22) !important;
+  box-shadow: 0 4px 16px rgb(var(--ds-bg-rgb) / .12) !important;
+  color: var(--ds-text) !important;
 }

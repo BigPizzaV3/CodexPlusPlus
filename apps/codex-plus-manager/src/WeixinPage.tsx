@@ -376,6 +376,9 @@ export function WeixinConnectScreen({
                 <span title={status?.message ?? t("微信连接未启动。")}>{status?.message ?? t("微信连接未启动。")}</span>
                 <span title={accountLabel}>{t("账号")} <code>{accountLabel}</code></span>
                 <span>{t("已处理消息")} <b>{status?.processedMessages ?? 0}</b></span>
+                {(status?.failedMessages ?? 0) > 0 ? (
+                  <span>{t("失败消息")} <b>{status?.failedMessages ?? 0}</b></span>
+                ) : null}
                 <span title={status?.lastPeerId || t("暂无")}>{t("最近联系人")} <code>{status?.lastPeerId || t("暂无")}</code></span>
               </span>
             )}
@@ -405,6 +408,23 @@ export function WeixinConnectScreen({
               </Menu>
             ) : null}
           </CxRow>
+          {(status?.recentFailures?.length ?? 0) > 0 ? (
+            <details className="cx-set-disclosure">
+              <summary>
+                {t("最近失败记录")}
+                <span className="cx-set-summary-hint">{tf("累计 {0} 条（仅保留脱敏原因，不含消息正文）", [status?.failedMessages ?? status?.recentFailures?.length ?? 0])}</span>
+              </summary>
+              {status?.recentFailures?.map((item, index) => (
+                <CxRow
+                  detail={item.reason}
+                  key={`${item.failedAtMs}-${item.peerId}-${index}`}
+                  title={item.peerId || t("未知联系人")}
+                >
+                  <small>{new Date(item.failedAtMs).toLocaleTimeString()}</small>
+                </CxRow>
+              ))}
+            </details>
+          ) : null}
         </div>
       </CxCard>
 
