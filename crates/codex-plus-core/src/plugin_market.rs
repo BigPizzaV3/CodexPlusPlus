@@ -1882,6 +1882,88 @@ fn configured_plugin_enabled(home: &Path) -> anyhow::Result<BTreeMap<String, boo
         .unwrap_or_default())
 }
 
+/// 管理器的只读安装清单。配置项或原生安装凭据必须有对应的包，
+/// 否则缓存里的旧副本、安装暂存目录及仅配置未下载的插件都不会计入。
+pub fn native_installed_plugins(home: &Path) -> anyhow::Result<Vec<Value>> {
+    let cache = home.join("plugins/cache");
+    let mut configured = configured_plugin_enabled(home)?;
+    let remote_market = "openai-curated-remote";
+    if let Ok(entries) = fs::read_dir(cache.join(remote_market)) {
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !valid_component(&name, false) {
+                continue;
+            }
+            let receipt = fs::read(entry.path().join(".codex-remote-plugin-install.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if receipt.is_some_and(|value| {
+                value["schema_version"] == 1
+                    && value["remote_plugin_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+            }) {
+                configured
+                    .entry(format!("{name}@{remote_market}"))
+                    .or_insert(true);
+            }
+        }
+    }
+    Ok(configured
+        .iter()
+        .filter_map(|(id, enabled)| {
+            let (name, market) = id.split_once('@')?;
+            if !valid_component(name, false) || !valid_component(market, false) || owned_market_name(market) {
+                return None;
+            }
+            let root = cache.join(market).join(name);
+            let (folder_version, manifest) = native_cached_manifest(&root, name)?;
+            let ui = &manifest["interface"];
+            let version = manifest["version"].as_str().filter(|value| !value.is_empty()).unwrap_or(&folder_version);
+            Some(json!({
+                "id": id, "name": name, "nativeMarketplace": market, "enabled": enabled,
+                "displayName": ui["displayName"].as_str().unwrap_or(name),
+                "description": ui["shortDescription"].as_str().or(manifest["description"].as_str()).unwrap_or_default(),
+                "version": version,
+            }))
+        })
+        .collect())
+}
+
+fn native_cached_manifest(root: &Path, name: &str) -> Option<(String, Value)> {
+    let read_manifest = |version: &str| {
+        let package = root.join(version);
+        let path = [".codex-plugin/plugin.json", ".agents-plugin/plugin.json"]
+            .into_iter()
+            .map(|relative| package.join(relative))
+            .find(|path| path.is_file())?;
+        let manifest = serde_json::from_slice::<Value>(&fs::read(path).ok()?).ok()?;
+        (manifest["name"].as_str()? == name).then_some((version.to_owned(), manifest))
+    };
+
+    // local 是原生安装器的默认版本，latest 也用于桌面内置插件的活动副本。
+    read_manifest("local")
+        .or_else(|| read_manifest("latest"))
+        .or_else(|| {
+            fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| {
+                    let version = entry.file_name().into_string().ok()?;
+                    valid_component(&version, true)
+                        .then(|| read_manifest(&version))
+                        .flatten()
+                })
+                .max_by(|(left, _), (right, _)| {
+                    crate::app_paths::compare_version_strings(left, right)
+                        .then_with(|| left.cmp(right))
+                })
+        })
+}
+
 /// 仅返回 Codex++ 插件市场托管的本地安装记录，不枚举其他来源的 Codex 插件。
 /// 不检查包目录、不拉取索引、不创建缓存；source 仅为 public/full，不包含仓库或路径。
 pub fn installed_summary(home: &Path) -> anyhow::Result<Value> {
@@ -3386,6 +3468,55 @@ enabled = true
         assert!(!home.join("plugins").exists());
         assert!(!virtual_market_path(&home, source).exists());
         assert!(response["plugin"]["summary"]["remotePluginId"].is_null());
+    }
+
+    #[test]
+    fn manager_lists_installed_codex_plugins_without_a_codex_plus_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = r#"
+[plugins."sample@openai-bundled"]
+enabled = true
+[plugins."sample@personal"]
+enabled = false
+[plugins."missing@personal"]
+enabled = true
+[plugins."sample@codex-plus-plugin-market-0123456789ab"]
+enabled = true
+"#;
+        fs::write(home.join("config.toml"), config).unwrap();
+        let cache = home.join("plugins/cache");
+        let package = |market: &str, name: &str, version: &str| {
+            let root = cache.join(market).join(name);
+            let manifest = root.join(version).join(".codex-plugin/plugin.json");
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            write_json(&manifest, &json!({ "name": name, "version": version })).unwrap();
+            root
+        };
+        package("openai-bundled", "sample", "1.9.0");
+        package("openai-bundled", "sample", "1.10.0");
+        package("personal", "sample", "2.0.0");
+        package("personal", "stale", "1.0.0");
+        package("codex-plus-plugin-market-0123456789ab", "sample", "1.0.0");
+        let remote = package("openai-curated-remote", "connector", "1.0.0");
+        write_json(
+            &remote.join(".codex-remote-plugin-install.json"),
+            &json!({ "schema_version": 1, "remote_plugin_id": "remote-connector" }),
+        )
+        .unwrap();
+
+        let installed = native_installed_plugins(home).unwrap();
+        assert_eq!(installed.len(), 3);
+        assert_eq!(installed[0]["id"], "connector@openai-curated-remote");
+        assert_eq!(installed[1]["id"], "sample@openai-bundled");
+        assert_eq!(installed[1]["version"], "1.10.0");
+        assert_eq!(installed[2]["id"], "sample@personal");
+        assert_eq!(installed[2]["enabled"], false);
+        assert_eq!(
+            fs::read_to_string(home.join("config.toml")).unwrap(),
+            config
+        );
+        assert!(!market_root(home).exists());
     }
 
     #[tokio::test]
