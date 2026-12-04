@@ -84,7 +84,9 @@ Like the `.deb` script, it reads the default version from
 directory does not matter) and accepts an explicitly supplied version. Arch's
 `pkgver` may not contain `-`, `:`, `/` or whitespace, so a version such as
 `2.9.0-beta.1` is packaged as `2.9.0_beta.1` and the script warns about the rewrite.
-`--pkgrel N` overrides the package revision (default `1`).
+`--pkgrel N` overrides the package revision. Without it, `pkgrel` is the version
+without dots (and without a pre-release suffix), so `2.9.3` becomes
+`codex-plus-plus-2.9.3-293-x86_64.pkg.tar.zst`; an all-zero version falls back to `1`.
 
 The package ships the same layout as the `.deb`: `/usr/bin/codex-plus-plus`, the
 frontend build under `/usr/lib/codex-plus-plus/dist`, the desktop entry

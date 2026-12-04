@@ -16,7 +16,8 @@ PACKAGE_NAME="codex-plus-plus"
 MAINTAINER="BigPizzaV3 <1727732@qq.com>"
 ACTION="all"
 VERSION=""
-PKGREL="1"
+PKGREL=""
+PKGREL_SET=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -24,7 +25,7 @@ while [ $# -gt 0 ]; do
         --frontend-only) ACTION="frontend" ;;
         --rust-only) ACTION="rust" ;;
         --deps-only) ACTION="deps" ;;
-        --pkgrel) PKGREL="${2:-}"; shift ;;
+        --pkgrel) PKGREL="${2:-}"; PKGREL_SET=1; shift ;;
         -h|--help)
             echo "Usage: $0 [--package-only|--frontend-only|--rust-only|--deps-only] [--pkgrel N] [VERSION]"
             exit 0
@@ -37,11 +38,6 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-
-if ! [[ "$PKGREL" =~ ^[0-9]+$ ]] || [ "$PKGREL" -lt 1 ]; then
-    echo "error: invalid pkgrel: $PKGREL" >&2
-    exit 1
-fi
 
 # 版本号：pkver 不允许 '-'、':'、'/'、空白和非 ASCII（makepkg 的 check_pkgver 会拒收），
 # 所以 semver 预发布版本里的 '-' 统一写成 '_'。
@@ -64,6 +60,20 @@ if [[ "$VERSION" == *-* ]]; then
 fi
 if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+]+$ ]]; then
     echo "error: invalid Arch package version: $VERSION" >&2
+    exit 1
+fi
+
+# 默认 pkgrel 取版本号的数字部分（去掉小数点与预发布后缀），例如 2.9.3 打成 2.9.3-293。
+# 显式传 --pkgrel 时以传入值为准。
+if [ "$PKGREL_SET" -eq 0 ]; then
+    version_digits="$(printf '%s' "${VERSION%%[-_+]*}" | tr -cd '0-9')"
+    if [ -n "$version_digits" ]; then
+        PKGREL=$((10#$version_digits))
+    fi
+    [ "${PKGREL:-0}" -gt 0 ] || PKGREL=1
+fi
+if ! [[ "$PKGREL" =~ ^[0-9]+$ ]] || [ "$PKGREL" -lt 1 ]; then
+    echo "error: invalid pkgrel: $PKGREL" >&2
     exit 1
 fi
 
