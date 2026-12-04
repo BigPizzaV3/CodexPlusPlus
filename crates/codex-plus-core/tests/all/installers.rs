@@ -664,3 +664,35 @@ mod macos_install {
         assert_eq!(snapshot(&files), before);
     }
 }
+
+#[test]
+fn pacman_script_sets_epoch_and_workflows_cache_with_timeout() {
+    let script =
+        std::fs::read_to_string("../../scripts/installer/linux/build-pacman.sh").unwrap();
+    assert!(script.contains("EPOCH=\"1\""), "默认应设 epoch=1 压过 AUR 旧包 1:1.2.47-2");
+    assert!(script.contains("PKGREL=\"1\""), "pkgrel 保持标准默认值 1");
+    assert!(script.contains("\"${DEPENDS[@]}\""), "系统依赖安装应覆盖全部运行时 DEPENDS");
+    assert!(script.contains("epoch=${EPOCH}"), "PKGBUILD 应写入 epoch");
+    assert!(script.contains("FULL_VER=\"${EPOCH}:${VERSION}-${PKGREL}\""));
+
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
+        let text =
+            std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
+        let job = text
+            .split_once("  linux-pacman:\n")
+            .expect("应包含 linux-pacman job")
+            .1;
+        assert!(job.contains("timeout-minutes:"), "{workflow} linux-pacman 必须设超时上限");
+        assert!(job.contains("Swatinem/rust-cache@v2"), "{workflow} linux-pacman 必须启用 Rust 缓存");
+        assert!(job.contains("shared-key: linux-pacman"), "{workflow} linux-pacman 缓存键应独立");
+    }
+    let release =
+        std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
+    let latest_section = release.split_once("  latest-json:\n").unwrap().1;
+    let latest_head = latest_section.split_once("    steps:\n").unwrap().0;
+    assert!(latest_head.contains("- linux-pacman"));
+    assert!(
+        !latest_head.contains("needs.linux-pacman.result == 'success'"),
+        "linux-pacman 失败不应阻塞 Windows/macOS 自动发布"
+    );
+}

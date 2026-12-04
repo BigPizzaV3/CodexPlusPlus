@@ -572,6 +572,107 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" dist/release/*.deb --clobber --repo "$GITHUB_REPOSITORY"
 
+  # Arch Linux pacman 包（#3344）。和 .deb 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
+  linux-pacman:
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    name: Linux pacman (Arch Linux, x86_64)
+    timeout-minutes: 45
+    # makepkg 明确拒绝以 root 运行，步骤因此在官方 Arch 容器里建普通用户；
+    # 依赖安装、构建、打包、校验仍走本地同一个 build-pacman.sh，和本地流程完全一致。
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    env:
+      CARGO_HOME: /home/builder/.cargo
+    steps:
+      - name: Install container prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 滚动镜像里的包需要先同步数据库；git / sudo / gh 供 checkout、run-as-user 与上传使用。
+          pacman -Syu --noconfirm --needed git sudo rust nodejs npm github-cli
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-pacman
+
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=target/sherpa-onnx-prebuilt
+          [ -d "$root" ] || { echo "没有预编译缓存，构建时会下载"; exit 0; }
+          for extracted in "$root"/*/; do
+            extracted="${extracted%/}"
+            [ -d "$extracted" ] || continue
+            if [ ! -f "$extracted/lib/libsherpa-onnx-c-api.a" ]; then
+              echo "缺 libsherpa-onnx-c-api.a，清掉 $extracted 和对应压缩包，构建时重新下载"
+              rm -r -- "$extracted"
+              rm -f -- "$extracted.tar.bz2"
+            fi
+          done
+
+      - name: Prepare non-root build user
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd --create-home --shell /bin/bash builder
+          echo 'builder ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/builder
+          chmod 440 /etc/sudoers.d/builder
+          # 脚本里的 install_system_deps 用 sudo pacman，前端、cargo 缓存和产物都归 builder 所有。
+          mkdir -p /home/builder/.cargo
+          chown -R builder:builder /home/builder "$GITHUB_WORKSPACE"
+
+      - name: Build pacman package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          # 与本地相同的一条命令：装依赖 → 构建前端 → cargo build → makepkg → 校验。
+          sudo -u builder -H bash -c "cd \"$GITHUB_WORKSPACE\" && bash scripts/installer/linux/build-pacman.sh \"$version\""
+
+      - name: Stage pacman package
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          pkg_file="$(find dist/linux -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg_file"
+          # 统一成 CodexPlusPlus-<版本>-linux-<arch>.pkg.tar.zst：SHA256SUMS 按 CodexPlusPlus-* 收录。
+          mkdir -p dist/release
+          cp "$pkg_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.pkg.tar.zst"
+          ls -l dist/release
+
+      - name: Install and verify package
+        shell: bash
+        # 真装一次：依赖名写错（例如 Arch 仓库里没有某个包）会在这里直接失败。
+        run: |
+          set -euo pipefail
+          pkg_file="$(find dist/linux -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg_file"
+          pacman -U --noconfirm "$pkg_file"
+          test -x /usr/bin/codex-plus-plus
+          test -f /usr/lib/codex-plus-plus/dist/index.html
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+
+      - name: Upload pacman package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.pkg.tar.zst --clobber --repo "$GITHUB_REPOSITORY"
+
   latest-json:
     name: Upload checksums, latest.json and publish
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
@@ -583,8 +684,9 @@ jobs:
       - windows-installer
       - macos-build
       - macos-dmg
-      # Linux 只等它跑完、不卡发布：它失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
+      # Linux 两个包只等它们跑完、不卡发布：失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
       - linux-deb
+      - linux-pacman
     steps:
       - name: Upload SHA256SUMS.txt
         env:

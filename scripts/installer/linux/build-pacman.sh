@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Codex++ Arch Linux / pacman 包构建脚本（Arch、Manjaro、CachyOS 等 Arch 系发行版）
-# Usage: bash scripts/installer/linux/build-pacman.sh [--package-only|--frontend-only|--rust-only|--deps-only] [--pkgrel N] [VERSION]
+# Usage: bash scripts/installer/linux/build-pacman.sh [--package-only|--frontend-only|--rust-only|--deps-only] [--epoch N] [--pkgrel N] [VERSION]
 #       或分步执行下面的各个函数
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +16,9 @@ PACKAGE_NAME="codex-plus-plus"
 MAINTAINER="BigPizzaV3 <1727732@qq.com>"
 ACTION="all"
 VERSION=""
+# AUR 存在过时的同名旧包（1:1.2.47-2，带 epoch=1）；pacman/vercmp 中 epoch 优先级高于 pkgver/pkgrel，
+# 因此默认设置 epoch=1、pkgrel=1（1:2.9.x-1 > 1:1.2.47-2），避免 yay/paru 误判降级，同时符合 Arch 规范。
+EPOCH="1"
 PKGREL="1"
 
 while [ $# -gt 0 ]; do
@@ -24,9 +27,10 @@ while [ $# -gt 0 ]; do
         --frontend-only) ACTION="frontend" ;;
         --rust-only) ACTION="rust" ;;
         --deps-only) ACTION="deps" ;;
+        --epoch) EPOCH="${2:-}"; shift ;;
         --pkgrel) PKGREL="${2:-}"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--package-only|--frontend-only|--rust-only|--deps-only] [--pkgrel N] [VERSION]"
+            echo "Usage: $0 [--package-only|--frontend-only|--rust-only|--deps-only] [--epoch N] [--pkgrel N] [VERSION]"
             exit 0
             ;;
         --*) echo "error: unknown option $1" >&2; exit 2 ;;
@@ -38,6 +42,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+if ! [[ "$EPOCH" =~ ^[0-9]+$ ]]; then
+    echo "error: invalid epoch: $EPOCH" >&2
+    exit 1
+fi
 if ! [[ "$PKGREL" =~ ^[0-9]+$ ]] || [ "$PKGREL" -lt 1 ]; then
     echo "error: invalid pkgrel: $PKGREL" >&2
     exit 1
@@ -67,6 +75,12 @@ if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+]+$ ]]; then
     exit 1
 fi
 
+if [ "$EPOCH" -gt 0 ]; then
+    FULL_VER="${EPOCH}:${VERSION}-${PKGREL}"
+else
+    FULL_VER="${VERSION}-${PKGREL}"
+fi
+
 ARCH="$(uname -m)"
 NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
 PNPM_BIN="${PNPM_BIN:-$(command -v pnpm || true)}"
@@ -75,7 +89,7 @@ PNPM_BIN="${PNPM_BIN:-$(command -v pnpm || true)}"
 DEPENDS=(glib2 gtk3 webkit2gtk-4.1 libsoup3 openssl sqlite dbus alsa-lib libayatana-appindicator gcc-libs)
 
 echo "=== Codex++ Arch Linux (pacman) 构建 ==="
-echo "版本: $VERSION-$PKGREL"
+echo "版本: $FULL_VER"
 echo "架构: $ARCH"
 echo "仓库: $REPO_DIR"
 
@@ -91,11 +105,11 @@ require_makepkg() {
 install_system_deps() {
     echo ">>> 安装系统依赖..."
     require_makepkg
-    # base-devel 提供 makepkg 需要的编译工具链；Rust 走 rustup 或 pacman 自带的 cargo
+    # base-devel 提供 makepkg 需要的编译工具链；Rust 走 rustup 或 pacman 自带的 cargo。
+    # DEPENDS 是包的运行依赖，makepkg 打包前会逐个检查，这里一并装上：
+    # 少了 dbus 编译不了 libdbus-sys，少了 alsa-lib 打包时会报 Missing dependencies。
     sudo pacman -S --needed --noconfirm \
-        base-devel pkgconf nodejs npm \
-        webkit2gtk-4.1 libsoup3 gtk3 libayatana-appindicator \
-        openssl sqlite
+        base-devel pkgconf nodejs npm "${DEPENDS[@]}"
     echo ">>> 系统依赖安装完成"
 }
 
@@ -136,10 +150,15 @@ post_upgrade() {
 }
 EOF
 
+    local epoch_line=""
+    if [ "$EPOCH" -gt 0 ]; then
+        epoch_line="epoch=${EPOCH}"$'\n'
+    fi
+
     cat > "$PKGBUILD_DIR/PKGBUILD" <<EOF
 # 由 scripts/installer/linux/build-pacman.sh 生成，不要手工修改。
 pkgname=${PACKAGE_NAME}
-pkgver=${VERSION}
+${epoch_line}pkgver=${VERSION}
 pkgrel=${PKGREL}
 pkgdesc="Codex++ 用于配置并启动 OpenAI Codex / ChatGPT 桌面应用"
 arch=('${ARCH}')
@@ -214,9 +233,9 @@ package_pacman() {
 verify_package() {
     echo ">>> 校验 pacman 包..."
     local built
-    built="$(find "$PKGBUILD_DIR" -maxdepth 1 -name "${PACKAGE_NAME}-${VERSION}-${PKGREL}-*.pkg.tar.*" -print -quit)"
+    built="$(find "$PKGBUILD_DIR" -maxdepth 1 -name "${PACKAGE_NAME}-${FULL_VER}-*.pkg.tar.*" -print -quit)"
     if [ -z "$built" ]; then
-        echo "error: makepkg 没有产出 ${PACKAGE_NAME}-${VERSION}-${PKGREL}-*.pkg.tar.*" >&2
+        echo "error: makepkg 没有产出 ${PACKAGE_NAME}-${FULL_VER}-*.pkg.tar.*" >&2
         return 1
     fi
 
@@ -227,7 +246,7 @@ verify_package() {
     # 元数据：包名、版本、架构、依赖
     pacman -Qip "$final" | sed -n '1,20p'
     test "$(pacman -Qip "$final" | awk -F': ' '/^名字|^Name/ {print $2}')" = "$PACKAGE_NAME"
-    test "$(pacman -Qip "$final" | awk -F': ' '/^版本|^Version/ {print $2}')" = "${VERSION}-${PKGREL}"
+    test "$(pacman -Qip "$final" | awk -F': ' '/^版本|^Version/ {print $2}')" = "${FULL_VER}"
     test "$(pacman -Qip "$final" | awk -F': ' '/^架构|^Architecture/ {print $2}')" = "$ARCH"
 
     # 文件清单：必须恰好一个可执行文件，且带桌面项与图标
@@ -273,7 +292,7 @@ main() {
     echo ""
     echo "=== 完成 ==="
     if [ "$ACTION" = "package" ] || [ "$ACTION" = "all" ]; then
-        local pkg_file="$OUT_DIR/${PACKAGE_NAME}-${VERSION}-${PKGREL}-${ARCH}.pkg.tar.zst"
+        local pkg_file="$OUT_DIR/${PACKAGE_NAME}-${FULL_VER}-${ARCH}.pkg.tar.zst"
         echo "包路径: $pkg_file"
         echo "安装命令: sudo pacman -U --noconfirm $pkg_file"
         echo "卸载命令: sudo pacman -Rns $PACKAGE_NAME"
