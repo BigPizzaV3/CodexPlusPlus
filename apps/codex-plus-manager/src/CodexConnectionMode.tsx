@@ -333,7 +333,7 @@ export function CodexProviderList({
               <CxBadge title={t("这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连")}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
-            {status && (status.state !== "idle" || status.text.includes("冷却中")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
+            {status && (status.state !== "idle" || status.text.includes("冷却中") || status.text.includes("已停用")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
         detail={<>{detail}<ProviderRowReadings entry={entry} profile={profile} /></>}

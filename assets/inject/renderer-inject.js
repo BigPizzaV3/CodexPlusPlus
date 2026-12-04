@@ -15541,7 +15541,13 @@ ${count + 1}`;
     }
     const answered = activity.filter((agent) => agent.last?.result === "answered" && agent.last.steps.at(-1)?.relayId === relayId && nowMs - agent.last.finishedAtMs < RECENT_USE_MS).sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
     if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
-    if (unhealthy.length) return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+    if (unhealthy.length) {
+      const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+      const cooling = unhealthy.length - disabled;
+      if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
+      if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+      return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+    }
     return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
   }
   function dispatchStatus(payload, relayId, model, nowMs = Date.now()) {

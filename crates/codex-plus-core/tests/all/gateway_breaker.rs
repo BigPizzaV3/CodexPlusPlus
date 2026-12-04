@@ -265,3 +265,115 @@ async fn open_breaker_still_yields_to_other_providers() {
     assert_eq!(bad_seen.load(Ordering::SeqCst), 0);
     assert_eq!(good_seen.load(Ordering::SeqCst), 1);
 }
+
+/// 真实 HTTP 401 端到端实测：
+/// - `disable_on_auth_error = true` 时，401 自动停用 Key；调用 `clear_auth_disabled()` 立即解除并恢复 200。
+/// - `disable_on_auth_error = false` 时，401 只做短暂冷却而不停用 Key，上游恢复后可继续拿到 200。
+#[tokio::test]
+async fn auth_401_respects_disable_on_auth_error_policy_over_real_http() {
+    async fn mock_auth_upstream(auth_failures: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0; 4096];
+                    let (end, length) = loop {
+                        let read = stream.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (end + 4, length);
+                        }
+                    };
+                    while buffer.len() < end + length {
+                        let read = stream.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                    }
+                    let index = counter.fetch_add(1, Ordering::SeqCst);
+                    let response = if index < auth_failures {
+                        let body = r#"{"error":{"message":"invalid api key"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}),
+                            json!({"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    // 场景 1：默认 disable_on_auth_error = true -> 401 停用 Key，解除后立刻恢复 200
+    let (base1, seen1) = mock_auth_upstream(1).await;
+    let mut gw1 = gateway(vec![provider("auth-401-disable", &base1)]);
+    gw1.key_policy.disable_on_auth_error = true;
+    let out1 = send(&plan(&gw1)).await.unwrap();
+    assert_eq!(status(&out1), Some(401));
+    let snap1 = key_pool::snapshot(Instant::now());
+    assert!(
+        snap1.keys.iter().any(|k| k.relay_id == "auth-401-disable" && k.state == "disabled"),
+        "开启自动停用时 401 应标记为 disabled：{:?}",
+        snap1.keys
+    );
+    // 关闭开关时触发 clear_auth_disabled()，应立即恢复可用
+    key_pool::clear_auth_disabled();
+    let out1_retry = send(&plan(&gw1)).await.unwrap();
+    assert_eq!(status(&out1_retry), Some(200));
+    assert_eq!(seen1.load(Ordering::SeqCst), 2);
+
+    // 场景 2：disable_on_auth_error = false -> 401 只做短暂冷却，不会变成 disabled
+    let (base2, seen2) = mock_auth_upstream(1).await;
+    let mut gw2 = gateway(vec![provider("auth-401-nodisable", &base2)]);
+    gw2.key_policy.disable_on_auth_error = false;
+    let out2 = send(&plan(&gw2)).await.unwrap();
+    assert_eq!(status(&out2), Some(401));
+    let snap2 = key_pool::snapshot(Instant::now());
+    let entry2 = snap2
+        .keys
+        .iter()
+        .find(|k| k.relay_id == "auth-401-nodisable")
+        .expect("应存在健康记录");
+    assert_eq!(entry2.state, "cooling", "关闭自动停用时 401 只能是 cooling，不能是 disabled");
+    assert!(
+        entry2.remaining_ms.is_some_and(|ms| ms <= 10_000),
+        "关闭自动停用时的短冷却应 <= 10s，实际：{:?}",
+        entry2.remaining_ms
+    );
+    // 重置冷却后再试，直接拿到真实 200
+    key_pool::reset("auth-401-nodisable");
+    let out2_retry = send(&plan(&gw2)).await.unwrap();
+    assert_eq!(status(&out2_retry), Some(200));
+    assert_eq!(seen2.load(Ordering::SeqCst), 2);
+}

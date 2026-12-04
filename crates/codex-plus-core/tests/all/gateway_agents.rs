@@ -626,3 +626,99 @@ fn dsh_disconnect_keeps_user_patch_changes() {
         format!("- id: mine\n  config:\n    value: edited\n{added}")
     );
 }
+
+#[test]
+fn dsh_cordis_patch_disambiguates_same_named_group_and_bare_model_on_disk() {
+    use codex_plus_core::gateway::apply::{GroupInput, save_group};
+    use codex_plus_core::gateway::store::{GroupMember, GroupMode, GroupSticky};
+
+    let fixture = fixture();
+    let ctx = &fixture.ctx;
+    create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "Zhipu".into(),
+            base_url: "https://api.zhipu.test/v1".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            keys: vec!["sk-zp".into()],
+            model: "glm-5.3-flash".into(),
+            model_list: "glm-5.3-flash".into(),
+            price: None,
+            model_prices: None,
+            proxy: None,
+            strip_image_generation_tool: None,
+            subscription_policy: None,
+            strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
+            disable_tool_search: None,
+            custom_headers: None,
+        },
+        "preset:zhipu",
+        None,
+    )
+    .unwrap();
+    let pool = ctx.gateway.load().unwrap().providers;
+    let zhipu_id = pool.iter().find(|p| p.relay.name == "Zhipu").unwrap().relay.id.clone();
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: "glm-5.3-flash".into(),
+            name: "GLM-5.3-Flash".into(),
+            mode: GroupMode::InOrder,
+            sticky: GroupSticky::Cache,
+            members: vec![GroupMember {
+                model: format!("{zhipu_id}/glm-5.3-flash"),
+                weight: 1,
+            }],
+            disabled: None,
+            hide_members: false,
+            pick: String::new(),
+            image_input_model: None,
+        },
+    )
+    .unwrap();
+
+    let spec = agents::spec("dsh").unwrap();
+    let path = (spec.config_path)(&ctx.agent_env);
+    let agent = ToolId::Unknown("dsh".into());
+    enable_binding(
+        ctx,
+        &agent,
+        AgentBinding {
+            model: "group/glm-5.3-flash".into(),
+            context_window: Some(128_000),
+            ..AgentBinding::default()
+        },
+    )
+    .unwrap();
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains("id: \"group/glm-5.3-flash\""),
+        "应写入路由组条目：{content}"
+    );
+    assert!(
+        content.contains("id: \"glm-5.3-flash\""),
+        "应写入裸模型条目：{content}"
+    );
+    assert!(
+        content.contains("name: \"GLM-5.3-Flash（模型组）\""),
+        "路由组应带模型组后缀：{content}"
+    );
+    // 解析磁盘上所有 models 条目的 name: 行，确保不存在同名路由导致 dsh 启动报错。
+    let names: Vec<String> = content
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("name:").map(|s| s.trim().trim_matches('"').to_string()))
+        .filter(|name| !name.starts_with("@deepseek-ai/"))
+        .collect();
+    assert!(names.len() >= 2, "应写出至少两条模型路由：{content}");
+    let unique: std::collections::HashSet<&String> = names.iter().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "cordis.patch.yml 里不应有重复的路由 name：{names:?}\n{content}"
+    );
+
+    disable_binding(ctx, &BackendSettings::default(), &agent).unwrap();
+    assert!(!path.exists(), "原本不存在时断开后应清理干净");
+}

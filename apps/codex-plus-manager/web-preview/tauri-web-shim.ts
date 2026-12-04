@@ -22,6 +22,7 @@ const demoSettings = {
   codexAppPath: "/Applications/Codex.app",
   codexAppAutoTakeover: false,
   codexAppAutoTakeoverWhenActive: "defer",
+  codexAppSkipCloudSession: false,
   codexExtraArgs: [],
   dictation: {
     enabled: false,
@@ -340,7 +341,7 @@ const gateway = ok({
       codex: gatewayBinding("group/coding"),
       claude: gatewayBinding("deepseek-v4-pro", { claudeRoles: { opus: "chatgpt-pro/gpt-5.5", sonnet: "deepseek-v4-pro", haiku: "deepseek-v4-flash", subagent: "" } }),
     },
-    keyPolicy: { mode: "sticky" },
+    keyPolicy: { mode: "sticky", disableOnAuthError: true },
     restoreOnExit: true,
     autoModels: true,
     favoriteModels: ["gpt-5.5", "deepseek-v4-pro"],
@@ -730,6 +731,18 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
   switch (command) {
     case "list_tools": return tools as T;
     case "load_gateway": return gateway as T;
+    case "save_gateway_options": {
+      if (typeof args.keyRotation === "string") gateway.gateway.keyPolicy.mode = args.keyRotation;
+      if (typeof args.restoreOnExit === "boolean") gateway.gateway.restoreOnExit = args.restoreOnExit;
+      if (typeof args.disableOnAuthError === "boolean") gateway.gateway.keyPolicy.disableOnAuthError = args.disableOnAuthError;
+      return { ...gateway, gateway: { ...gateway.gateway, keyPolicy: { ...gateway.gateway.keyPolicy } } } as T;
+    }
+    case "reset_gateway_key_health": {
+      const relayId = String(args.relayId ?? "");
+      gateway.health.keys = gateway.health.keys.filter((k) => k.relayId !== relayId);
+      gateway.health.providers = gateway.health.providers.filter((p: { relayId?: string }) => p.relayId !== relayId);
+      return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
+    }
     case "reorder_gateway_providers": {
       // 拖动排序：演示数据跟着换顺序。
       const ids = (args.ids as string[] | undefined) ?? [];
@@ -866,7 +879,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       dingtalk: { enabled: true, hasWebhook: true, hasSecret: true, linkNetwork: "lan", lastResult: "上次通知已送达（10:24）" },
       feishu: { enabled: false, hasWebhook: false, hasSecret: false, linkNetwork: "tailscale", lastResult: null },
     } as T;
-    case "weixin_connect_status": return ok({ state: "disconnected", message: "演示模式", accountId: "", hasToken: false, lastPeerId: "", lastMessageAtMs: 0, processedMessages: 0 }) as T;
+    case "weixin_connect_status": return ok({ state: "disconnected", message: "演示模式", accountId: "", hasToken: false, lastPeerId: "", lastMessageAtMs: 0, processedMessages: 0, failedMessages: 0, recentFailures: [] }) as T;
     case "load_local_sessions":
     case "list_local_sessions": return ok({ dbPath: "演示模式", dbPaths: [], sessions: demoCodexSessions(), offset: 0, limit: 50, hasMore: false, totalCount: 4 }) as T;
     // 多开演示数据：主 Codex 与两个供应商身份的实例都在运行。

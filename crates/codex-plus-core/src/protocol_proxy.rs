@@ -10566,10 +10566,14 @@ fn normalize_chat_tool_parameters(parameters: &Value) -> Value {
     normalized
 }
 
-/// 严格 JSON Schema 校验器（Copilot / OpenAI / Gemini）要求 `type: "array"` 必须带 `items`（#3408）。
+/// 严格 JSON Schema 校验器（Copilot / OpenAI / Gemini）要求 `type: "array"` 必须带 `items`，
+/// 且不能在 schema 节点里出现 `description: null`（#3408）。
 fn repair_array_schemas_missing_items(schema: &mut Value) {
     match schema {
         Value::Object(map) => {
+            if map.get("description").is_some_and(Value::is_null) {
+                map.remove("description");
+            }
             let is_array = map
                 .get("type")
                 .and_then(Value::as_str)
