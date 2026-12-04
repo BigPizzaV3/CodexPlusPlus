@@ -144,6 +144,14 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     </td>
     <td><a href="https://vegaapi.com/"><strong>VegaAPI</strong></a><br>感谢 VegaAPI 赞助本项目！VegaAPI 提供稳定高速的 AI API 服务，一个 API Key 即可接入 GPT、Claude、Gemini、Grok 等主流模型，兼容 OpenAI、Anthropic 和 Gemini 接口，改一下 base_url 就能用。按量计费，支持支付宝和微信充值，10 元起充。欢迎<a href="https://vegaapi.com/">注册使用</a>。</td>
   </tr>
+  <tr>
+    <td align="center">
+      <a href="https://www.deepsiderapi.com/?utm_source=codexplus">
+        <img src="docs/images/sponsor-deepsider-api.jpg" alt="DeepSider API" width="170">
+      </a>
+    </td>
+    <td><a href="https://www.deepsiderapi.com/?utm_source=codexplus"><strong>DeepSider API</strong></a><br>感谢 DeepSider API 赞助本项目！一站式接入 GPT、Claude、Gemini、DeepSeek 等全球主流模型 API。采用大厂官方渠道，非号池、非逆向。调用价格低至官方定价 2.9 折。支持实时用量监控，消费透明、用量清晰，助你以更低成本轻松调用 AI。欢迎<a href="https://www.deepsiderapi.com/?utm_source=codexplus">注册使用</a>。</td>
+  </tr>
 </table>
 
 想支持项目或展示品牌？[联系维护者](mailto:237402563+BigPizzaV3@users.noreply.github.com)。
