@@ -199,6 +199,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
     if (profile.stripResponsesImageDetail === true) return true;
     if (profile.stripResponsesOutputEncryptedContent === true) return true;
+    if (profile.imageCompress === true) return true;
     if (profile.autoReviewModel?.trim()) return true;
     if (profile.strictResponsesReasoning === true) return true;
     try {
@@ -2948,7 +2949,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, disableToolSearch: false };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
