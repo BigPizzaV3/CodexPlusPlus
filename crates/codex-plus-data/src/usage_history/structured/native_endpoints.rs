@@ -5,11 +5,10 @@ use std::collections::BTreeSet;
 
 pub(super) const WINDOW_MS: i64 = 600_000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScanCoverage {
+pub(super) enum ScanCoverage<'a> {
     Complete,
-    FirstLinePending,
-    Incomplete,
+    Partial(&'a HashSet<String>),
+    Unavailable,
 }
 
 pub(super) fn timestamp_ms(seconds: i64, nanos: i64) -> Option<i64> {
@@ -712,14 +711,21 @@ impl Cache {
         binding_since: i64,
         session_aliases: &BTreeMap<String, String>,
         captured: &provider_cache::ProviderCache,
-        scan: ScanCoverage,
+        scan: ScanCoverage<'_>,
     ) -> Value {
         let aliases = RequestSessionAliases::new(session_aliases);
-        let blocked_sessions: HashSet<_> = events
+        let mut blocked_sessions: HashSet<_> = events
             .iter()
             .filter(|event| event.count_incomplete || !event.delta.cached_known)
             .filter_map(|event| aliases.resolve(&event.session))
             .collect();
+        if let ScanCoverage::Partial(incomplete) = scan {
+            blocked_sessions.extend(
+                incomplete.iter().filter_map(|session| aliases.resolve(session)),
+            );
+        }
+        let scan_complete = matches!(scan, ScanCoverage::Complete);
+        let scan_available = !matches!(scan, ScanCoverage::Unavailable);
         let keys: Vec<_> = events
             .iter()
             .map(|event| event_key(event, &aliases))
@@ -744,8 +750,8 @@ impl Cache {
             let Some((key, at)) = key else {
                 continue;
             };
-            if scan == ScanCoverage::Incomplete
-                || (scan == ScanCoverage::FirstLinePending && !self.verified.contains_key(&event.id))
+            if !scan_available
+                || (!scan_complete && !self.verified.contains_key(&event.id))
                 || event.count_uncertain
                 || event.context_conflicts.any()
                 || blocked_sessions.contains(&key.session)
@@ -898,7 +904,7 @@ impl Cache {
             }
         }
         // 部分读取不能建立唯一性；旧的独立证据仍可保留。
-        if unavailable || scan == ScanCoverage::FirstLinePending {
+        if unavailable || !scan_complete {
             // 成功读到的反证必须保留；其他来源失败仅禁止建立新的唯一性证明。
             for (_, complete) in coverage.values_mut() {
                 *complete = false;
@@ -928,7 +934,7 @@ impl Cache {
             &records,
             binding_since,
             &coverage,
-            scan != ScanCoverage::Incomplete,
+            scan_available,
             &blocked_sessions,
         );
         for (event, key) in events.iter().zip(&keys) {
@@ -956,7 +962,7 @@ impl Cache {
         records: &[Request],
         binding_since: i64,
         coverage: &BTreeMap<String, (i64, bool)>,
-        scan_complete: bool,
+        scan_available: bool,
         blocked_sessions: &HashSet<String>,
     ) -> (usize, u64) {
         type Group = (String, String, String);
@@ -993,13 +999,19 @@ impl Cache {
             if event.count_pending {
                 continue;
             }
-            if !scan_complete || !unknown_provider(&event.provider) || event.turn.is_empty() {
+            if !scan_available || !unknown_provider(&event.provider) || event.turn.is_empty() {
                 continue;
             }
             let Some((key, at)) = key else {
                 continue;
             };
             if blocked_sessions.contains(&key.session) {
+                continue;
+            }
+            let complete_floor = coverage
+                .get(&key.session)
+                .and_then(|(since, complete)| complete.then_some(*since));
+            if complete_floor.is_none() && !self.verified.contains_key(&event.id) {
                 continue;
             }
             let group = (key.session.clone(), event.turn.clone(), key.model.clone());
@@ -1065,10 +1077,9 @@ impl Cache {
                     saved.rejected = true;
                 }
             }
-            let complete = coverage
-                .get(&key.session)
-                .is_some_and(|(since, complete)| *complete && floor >= *since);
-            if let Some(provider) = candidate.filter(|_| complete) {
+            if let Some(provider) =
+                candidate.filter(|_| complete_floor.is_some_and(|since| floor >= since))
+            {
                 let since = rows
                     .iter()
                     .map(|row| {
@@ -1306,9 +1317,15 @@ mod tests {
             "session-256"
         ]).unwrap();
         drop(log);
-        // 首行还没写完时，只复核已有证明，新的归属等完整扫描再建立。
+        // 无关会话扫描不完整时仍要处理反证，但不能建立新的归属。
+        let incomplete = HashSet::from(["unrelated".into()]);
         let mut pending = original[257..].to_vec();
-        let stats = attribute(&mut cache, &mut pending, &storage, ScanCoverage::FirstLinePending);
+        let stats = attribute(
+            &mut cache,
+            &mut pending,
+            &storage,
+            ScanCoverage::Partial(&incomplete),
+        );
         assert_eq!(stats["recoveredEvents"], 0);
         assert!(cache.verified[&pending[0].id].rejected);
         assert!(!cache.verified.contains_key(&pending[1].id));
