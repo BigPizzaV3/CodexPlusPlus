@@ -96,6 +96,12 @@ pub fn devin_settings_path() -> PathBuf {
     crate::computer_use::devin_config_dir().join("config.json")
 }
 
+/// BaoCode 的 Claude settings.json：`BAOCODE_CLAUDE_DATA_PATH` / `CLAUDE_CONFIG_DIR` 优先，
+/// 默认与 Claude Code 的 `~/.claude/settings.json` 是同一个文件。
+pub fn baocode_settings_path() -> PathBuf {
+    crate::computer_use::baocode_claude_config_dir().join("settings.json")
+}
+
 /// 钩子安装结果。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -55,11 +55,15 @@ impl TargetRef {
     }
 
     /// 回合钩子要写的配置文件与事件列表；没有回合钩子的目标为 `None`。
-    /// Claude Code 装 `CLAUDE_EVENTS` 全集，Devin 只装 `Stop`（它没有 SubagentStop）。
+    /// Claude Code / BaoCode 装 `CLAUDE_EVENTS` 全集，Devin 只装 `Stop`（它没有 SubagentStop）。
     fn hooks_target(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
         match self {
             Self::Builtin(codex_plus_core::computer_use::Target::ClaudeCode) => Some((
                 codex_plus_core::claude_hooks::claude_settings_path(),
+                &codex_plus_core::claude_hooks::CLAUDE_EVENTS,
+            )),
+            Self::Builtin(codex_plus_core::computer_use::Target::BaoCode) => Some((
+                codex_plus_core::claude_hooks::baocode_settings_path(),
                 &codex_plus_core::claude_hooks::CLAUDE_EVENTS,
             )),
             Self::Builtin(codex_plus_core::computer_use::Target::Devin) => Some((
