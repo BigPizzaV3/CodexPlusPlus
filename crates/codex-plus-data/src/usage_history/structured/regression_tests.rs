@@ -2100,7 +2100,7 @@ fn request_routing_restores_legacy_aggregate_proof() {
             at,
             request: proof,
             rejected: false,
-            identity_conflict: false,
+            ambiguity_rejected: false,
             version: 0,
         },
     );
@@ -2191,7 +2191,7 @@ fn aggregate_original_request_identity_blocks_upstream_only_event_matches() {
                 at,
                 request: record,
                 rejected: false,
-                identity_conflict: false,
+                ambiguity_rejected: false,
                 version: 1,
             },
         );
@@ -2310,7 +2310,7 @@ fn legacy_proof_with_bare_event_restores_after_reopen() {
         at,
         request: record,
         rejected: false,
-        identity_conflict: false,
+        ambiguity_rejected: false,
         version: 0,
     };
     let root = tempfile::tempdir().unwrap();
@@ -2359,7 +2359,7 @@ fn legacy_cpx_request_proof_keeps_its_original_v2_result() {
         at,
         request: record,
         rejected: false,
-        identity_conflict: false,
+        ambiguity_rejected: false,
         version: 0,
     };
     let mut cache = RequestEvidenceCache::default();
@@ -2417,7 +2417,7 @@ fn legacy_cpx_request_proof_does_not_attribute_an_unknown_upstream_model() {
             at,
             request: record,
             rejected: false,
-            identity_conflict: false,
+            ambiguity_rejected: false,
             version: 0,
         },
     );

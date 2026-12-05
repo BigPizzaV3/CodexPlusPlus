@@ -240,6 +240,7 @@ fn fresh_terminal_pair_rechecks_rejected_proof_across_refresh_and_reopen() -> an
     index.records.push(rival);
     attribute(&mut index, &mut [original.clone()]);
     assert!(index.verified[&original.id].rejected);
+    assert!(index.verified[&original.id].ambiguity_rejected);
     disk.save(&index.verified, &BTreeMap::new())?;
     original.native_response_id = Some(NativeResponseIdentity {
         id: "response-a".into(), full_counts: true, delayed_at: Some(at - 40_312),
@@ -269,6 +270,57 @@ fn fresh_terminal_pair_rechecks_rejected_proof_across_refresh_and_reopen() -> an
         assert_eq!((row.last, row.delta, row.total), (original.last, original.delta, original.total));
         disk.save(&index.verified, &BTreeMap::new())?;
     }
+    Ok(())
+}
+
+#[test]
+fn v293_rejected_json_without_reason_stays_rejected_with_fresh_terminal() -> anyhow::Result<()> {
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let root = tempfile::tempdir()?;
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    let mut proof = request(at - 40_304);
+    proof.final_response_evidence = Some("final-response-v1".into());
+    proof.final_response_id = Some("response-a".into());
+    let mut original = event(at);
+    original.last = Some(original.delta);
+    let mut index = RequestEvidenceCache::default();
+    index.records.push(proof.clone());
+    assert_eq!(
+        attribute(&mut index, &mut [original.clone()])["recoveredEvents"],
+        1
+    );
+    let accepted = &index.verified[&original.id];
+    let legacy = json!({
+        "key": &accepted.key, "at": at, "request": &proof,
+        "rejected": true, "version": 1
+    });
+    let db = rusqlite::Connection::open(provider_cache::database_path(root.path())?)?;
+    db.execute(
+        "INSERT INTO verified_requests(id,at,data) VALUES (?1,?2,?3)",
+        rusqlite::params![original.id.as_slice(), at, legacy.to_string()],
+    )?;
+    disk.capture_proxy(&[proof])?;
+    original.native_response_id = Some(NativeResponseIdentity {
+        id: "response-a".into(),
+        full_counts: true,
+        delayed_at: Some(at - 40_312),
+    });
+
+    let mut index = RequestEvidenceCache::default();
+    index.restore_verified(disk.load_verified(cutoff)?);
+    let mut row = original.clone();
+    index.supplement_captured(std::slice::from_ref(&row), &BTreeMap::new(), &disk);
+    index.attribute_with_cache(
+        std::slice::from_mut(&mut row),
+        &mut BTreeMap::new(),
+        &BTreeMap::new(),
+        &disk,
+    );
+    assert!(index.verified[&row.id].rejected);
+    assert!(!index.verified[&row.id].ambiguity_rejected);
+    assert!(row == original);
     Ok(())
 }
 
@@ -538,7 +590,7 @@ fn rotated_legacy_verified_zero_is_reused_only_by_its_original_event() {
         at,
         request: legacy.clone(),
         rejected: false,
-        identity_conflict: false,
+        ambiguity_rejected: false,
         version: 1,
     };
     disk.capture_proxy(std::slice::from_ref(&legacy)).unwrap();
