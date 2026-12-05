@@ -1750,15 +1750,17 @@ impl UserScriptManager {
                     .package
                     .as_ref()
                     .and_then(|package| package.error.as_deref());
+                let compat_error = script.compat_error.as_deref();
+                let blocked_error = package_error.or(compat_error);
                 let fallback_status = if !config.enabled || !script.enabled {
                     "disabled"
-                } else if package_error.is_some() {
+                } else if blocked_error.is_some() {
                     "failed"
                 } else {
                     "not_loaded"
                 };
                 let live = runtime_scripts.and_then(|items| items.get(&script.key));
-                let status = if fallback_status == "disabled" || package_error.is_some() {
+                let status = if fallback_status == "disabled" || blocked_error.is_some() {
                     fallback_status
                 } else {
                     live.and_then(|item| item.get("status").and_then(Value::as_str))
@@ -1766,7 +1768,7 @@ impl UserScriptManager {
                 };
                 let error = if fallback_status == "disabled" {
                     ""
-                } else if let Some(error) = package_error {
+                } else if let Some(error) = blocked_error {
                     error
                 } else {
                     live.and_then(|item| item.get("error").and_then(Value::as_str))
@@ -1879,8 +1881,17 @@ impl UserScriptManager {
                 package.config = resolve_extension_config(&package.config_schema, config.configs.get(&key));
                 package
             });
+            let enabled = config.scripts.get(&key).copied().unwrap_or(true);
+            // 单文件脚本注入前做兼容性检查：改写 React 文本节点的旧汉化脚本会让主窗口进错误页。
+            let compat_error = if package.is_none() && enabled {
+                fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|script_source| react_text_override_error(&script_source))
+            } else {
+                None
+            };
             scripts.push(UserScriptFile {
-                enabled: config.scripts.get(&key).copied().unwrap_or(true),
+                enabled,
                 key,
                 name: package
                     .as_ref()
@@ -1890,6 +1901,7 @@ impl UserScriptManager {
                 path,
                 package,
                 replaced_by: None,
+                compat_error: None,
             });
         }
         Ok(())
@@ -1906,6 +1918,8 @@ struct UserScriptFile {
     package: Option<ExtensionPackage>,
     /// 官方拓展包被哪个启用中的拓展包顶替（那个包的 `replaces` 写了它接替的原内置拓展 id）；顶替时 `enabled` 为 false。
     replaced_by: Option<String>,
+    /// 兼容性拦截原因（见 `react_text_override_error`）：非空的单文件脚本不注入，原因在管理页显示。
+    compat_error: Option<String>,
 }
 
 /// 一个拓展包：目录 + `codexpp.json`。
@@ -3352,9 +3366,41 @@ fn resolve_package_entry(root: &std::path::Path, entry: &str) -> anyhow::Result<
 /// 语法有错、没有进注入包的脚本：脚本 key → 页面编译时的报错。
 type BrokenScripts = BTreeMap<String, String>;
 
-/// 一个脚本进注入包的源码；停用的、清单不合法或版本不兼容的包不注入（原因在管理页显示），返回 None。
+/// 旧式汉化脚本兼容性检查（issue #3495）：脚本一边用 `MutationObserver` 盯着 DOM 变化、
+/// 一边直接给元素写 `innerText`/`textContent`/`innerHTML`/`outerHTML`，就会把 React 管理的
+/// 子节点整个换掉。React 后续更新时 `removeChild` 撞上被换掉的节点，主窗口直接进
+/// 「ChatGPT hit a snag」错误页。这类单文件脚本注入前拦下，让它在管理页显示原因；
+/// 想要中文界面请使用 Codex 内置中文语言设置，翻译类脚本应避免改写 React 管理的节点。
+/// 这是启发式检查：只要求两处特征同时出现，不追踪赋值是否真的发生在 observer 回调里。
+fn react_text_override_error(source: &str) -> Option<String> {
+    let observes_dom = source.contains("new MutationObserver");
+    let overrides_text = [
+        ".innerText =",
+        ".textContent =",
+        ".innerHTML =",
+        ".outerHTML =",
+    ]
+    .iter()
+    .any(|needle| source.contains(needle));
+    if observes_dom && overrides_text {
+        Some(
+            "兼容性：脚本在监听 DOM 变化的同时直接改写 React 管理的文本节点（innerText/textContent/innerHTML），\
+             会让 Codex 页面反复进入错误页（issue #3495）。这个脚本没有被注入；\
+             请改用 Codex 内置中文语言设置（codexAppForceChineseLocale），\
+             或改写脚本避免替换 React 管理的节点。"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// 一个脚本进注入包的源码；停用的、兼容性拦截的、清单不合法或版本不兼容的包不注入（原因在管理页显示），返回 None。
 fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
     if !script.enabled {
+        return None;
+    }
+    if script.compat_error.is_some() {
         return None;
     }
     match &script.package {
@@ -3526,6 +3572,65 @@ fn current_unix_timestamp_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs().to_string())
         .unwrap_or_else(|_| "0".to_string())
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    #[test]
+    fn flags_scripts_that_override_react_text_nodes() {
+        // issue #3495 的旧汉化脚本模式。
+        let harmful = r#"
+            const observer = new MutationObserver(translate);
+            observer.observe(document.body, { childList: true, subtree: true });
+            function translate() {
+              for (const el of document.querySelectorAll("button,span")) {
+                if (el.innerText === from) el.innerText = to;
+              }
+            }
+        "#;
+        assert!(react_text_override_error(harmful).is_some());
+
+        // 只有 observer、没有直接改写文本节点的脚本不拦。
+        assert!(
+            react_text_override_error(
+                "new MutationObserver(() => console.log('change')).observe(document.body, {});"
+            )
+            .is_none()
+        );
+        // 只写文本、不监听 DOM 的脚本不拦。
+        assert!(react_text_override_error("el.textContent = 'hi';").is_none());
+    }
+
+    #[test]
+    fn blocked_scripts_are_not_injected_into_the_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("user");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("zh-translate.user.js"),
+            "new MutationObserver(translate).observe(document.body, { childList: true, subtree: true });\nif (el.innerText === from) el.innerText = to;\n",
+        )
+        .unwrap();
+        fs::write(user_dir.join("harmless.user.js"), "window.__ok = true;\n").unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user_dir,
+            temp.path().join("config.json"),
+        );
+
+        let blocks = manager.enabled_script_blocks().unwrap();
+        let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(
+            !keys.iter().any(|key| key.contains("zh-translate.user.js")),
+            "改写 React 文本节点的脚本不应进注入包：{keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key.contains("harmless.user.js")),
+            "无害脚本应照常注入：{keys:?}"
+        );
+    }
 }
 
 #[cfg(test)]
