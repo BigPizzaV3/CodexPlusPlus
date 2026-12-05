@@ -157,15 +157,28 @@ impl Target {
     /// 配置文件所在目录不存在，说明这台机器没用过该工具：不主动替它建目录。
     fn tool_home_missing(self) -> Option<String> {
         let home = home_dir();
+        if matches!(self, Self::Antigravity) {
+            let standalone = home.join(".gemini").is_dir();
+            let bundled = baocode_data_dir().join("antigravity/home").is_dir();
+            return (!standalone && !bundled).then(|| {
+                format!(
+                    "没检测到 Antigravity（{} 与 BaoCode 的 agy 数据目录都不存在），先打开一次该应用",
+                    home.join(".gemini").display()
+                )
+            });
+        }
         let (dir, name) = match self {
             Self::Dsh => (home.join(".dsh/profiles/desktop"), "DeepSeek Harness"),
             Self::Zcode => (home.join(".zcode"), "ZCode"),
             // 新版 WorkBuddy 的数据目录是 `.workbuddy-ai`，但保留旧版目录的探测。
             Self::WorkBuddy => (workbuddy_config_dir(), "WorkBuddy AI"),
             Self::Devin => (devin_config_dir(), "Devin"),
-            Self::Antigravity => (home.join(".gemini"), "Antigravity"),
             // BaoCode 读的是 Claude Code 的 `~/.claude.json`，不要求它自己的目录存在。
-            Self::ClaudeCode | Self::ClaudeDesktop | Self::Codex | Self::BaoCode => return None,
+            Self::ClaudeCode
+            | Self::ClaudeDesktop
+            | Self::Codex
+            | Self::BaoCode
+            | Self::Antigravity => return None,
         };
         (!dir.is_dir()).then(|| format!("没检测到 {name}（{} 不存在），先打开一次该应用", dir.display()))
     }
@@ -729,6 +742,60 @@ fn antigravity_config_path() -> PathBuf {
     home_dir().join(".gemini/config/mcp_config.json")
 }
 
+/// BaoCode 的数据目录：`BAOCODE_DATA_DIR` → `~/.baocode/config-dir.json` 的 `dataDir`
+/// → 平台默认位置。与 BaoCode 自己的 `DataDirectory` 规则一致。
+fn baocode_data_dir() -> PathBuf {
+    let home = home_dir();
+    if let Some(value) = std::env::var_os("BAOCODE_DATA_DIR") {
+        let dir = PathBuf::from(value);
+        if !dir.as_os_str().is_empty() {
+            return dir;
+        }
+    }
+    if let Ok(text) = fs::read_to_string(home.join(".baocode/config-dir.json"))
+        && let Ok(value) = serde_json::from_str::<Value>(&text)
+        && let Some(dir) = value.get("dataDir").and_then(Value::as_str)
+    {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return expand_tilde(dir, &home);
+        }
+    }
+    if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| home.clone())
+            .join("baocode")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/baocode")
+    } else {
+        home.join(".config/baocode")
+    }
+}
+
+fn expand_tilde(input: &str, home: &Path) -> PathBuf {
+    if input == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = input.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(input)
+    }
+}
+
+/// 写入 Antigravity 配置的路径：独立的 Antigravity IDE/CLI 用 `~/.gemini`，
+/// BaoCode 里的 agy 以 `--gemini-dir <数据目录>/antigravity/home` 启动、读自己的数据目录；
+/// BaoCode 用过 agy 时两份都写。
+fn antigravity_config_paths() -> Vec<PathBuf> {
+    let mut paths = vec![antigravity_config_path()];
+    let bundled_home = baocode_data_dir().join("antigravity/home");
+    if bundled_home.is_dir() {
+        paths.push(bundled_home.join("config/mcp_config.json"));
+    }
+    paths
+}
+
 /// Claude Desktop 的配置路径可能有多个：官方版用 `Claude/`，Codex++ 的增强版副本用
 /// `Claude-3p/`，两者互不读取。存在几个就写几个，避免「官方装了、用户实际跑副本」时
 /// 接入看起来成功却没生效。
@@ -791,7 +858,7 @@ fn config_paths(target: Target) -> Vec<PathBuf> {
         Target::WorkBuddy => vec![workbuddy_config_dir().join("mcp.json")],
         Target::Devin => vec![devin_config_dir().join("mcp_config.json")],
         Target::BaoCode => vec![baocode_config_path()],
-        Target::Antigravity => vec![antigravity_config_path()],
+        Target::Antigravity => antigravity_config_paths(),
     }
 }
 
