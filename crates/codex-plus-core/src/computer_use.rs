@@ -89,10 +89,13 @@ pub enum Target {
     BaoCode,
     /// Google Antigravity：`~/.gemini/config/mcp_config.json` 的 `mcpServers`。
     Antigravity,
+    /// BaoCode 里自带的 Antigravity（agy）：它用 `--gemini-dir <BaoCode 数据目录>/antigravity/home`，
+    /// 读的是那份 `config/mcp_config.json`，与独立 Antigravity 互不相通。
+    AntigravityBaoCode,
 }
 
 impl Target {
-    pub const ALL: [Target; 9] = [
+    pub const ALL: [Target; 10] = [
         Self::ClaudeCode,
         Self::ClaudeDesktop,
         Self::Codex,
@@ -102,6 +105,7 @@ impl Target {
         Self::Devin,
         Self::BaoCode,
         Self::Antigravity,
+        Self::AntigravityBaoCode,
     ];
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
@@ -122,6 +126,7 @@ impl Target {
             Self::Devin => "devin",
             Self::BaoCode => "baocode",
             Self::Antigravity => "antigravity",
+            Self::AntigravityBaoCode => "antigravityBaoCode",
         }
     }
 
@@ -136,6 +141,7 @@ impl Target {
             Self::Devin => "Devin",
             Self::BaoCode => "BaoCode",
             Self::Antigravity => "Antigravity",
+            Self::AntigravityBaoCode => "Antigravity (BaoCode)",
         }
     }
 
@@ -147,7 +153,8 @@ impl Target {
             | Self::WorkBuddy
             | Self::Devin
             | Self::BaoCode
-            | Self::Antigravity => Some(&["mcpServers"]),
+            | Self::Antigravity
+            | Self::AntigravityBaoCode => Some(&["mcpServers"]),
             // ZCode 优先读 `mcp.servers`（嵌套），为空才退回 `~/.agents/mcp.json`。
             Self::Zcode => Some(&["mcp", "servers"]),
             Self::Codex | Self::Dsh => None,
@@ -157,15 +164,23 @@ impl Target {
     /// 配置文件所在目录不存在，说明这台机器没用过该工具：不主动替它建目录。
     fn tool_home_missing(self) -> Option<String> {
         let home = home_dir();
-        if matches!(self, Self::Antigravity) {
-            let standalone = home.join(".gemini").is_dir();
-            let bundled = baocode_data_dir().join("antigravity/home").is_dir();
-            return (!standalone && !bundled).then(|| {
-                format!(
-                    "没检测到 Antigravity（{} 与 BaoCode 的 agy 数据目录都不存在），先打开一次该应用",
-                    home.join(".gemini").display()
-                )
-            });
+        match self {
+            Self::Antigravity => {
+                let dir = home.join(".gemini");
+                return (!dir.is_dir()).then(|| {
+                    format!("没检测到 Antigravity（{} 不存在），先打开一次该应用", dir.display())
+                });
+            }
+            Self::AntigravityBaoCode => {
+                let dir = baocode_data_dir().join("antigravity/home");
+                return (!dir.is_dir()).then(|| {
+                    format!(
+                        "没检测到 BaoCode 里的 Antigravity（{} 不存在），先在 BaoCode 里打开一次 Antigravity",
+                        dir.display()
+                    )
+                });
+            }
+            _ => {}
         }
         let (dir, name) = match self {
             Self::Dsh => (home.join(".dsh/profiles/desktop"), "DeepSeek Harness"),
@@ -178,7 +193,8 @@ impl Target {
             | Self::ClaudeDesktop
             | Self::Codex
             | Self::BaoCode
-            | Self::Antigravity => return None,
+            | Self::Antigravity
+            | Self::AntigravityBaoCode => return None,
         };
         (!dir.is_dir()).then(|| format!("没检测到 {name}（{} 不存在），先打开一次该应用", dir.display()))
     }
@@ -784,16 +800,11 @@ fn expand_tilde(input: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// 写入 Antigravity 配置的路径：独立的 Antigravity IDE/CLI 用 `~/.gemini`，
-/// BaoCode 里的 agy 以 `--gemini-dir <数据目录>/antigravity/home` 启动、读自己的数据目录；
-/// BaoCode 用过 agy 时两份都写。
-fn antigravity_config_paths() -> Vec<PathBuf> {
-    let mut paths = vec![antigravity_config_path()];
-    let bundled_home = baocode_data_dir().join("antigravity/home");
-    if bundled_home.is_dir() {
-        paths.push(bundled_home.join("config/mcp_config.json"));
-    }
-    paths
+/// 写入 Antigravity 配置的路径：独立的 Antigravity IDE/CLI 用 `~/.gemini`；
+/// BaoCode 里的 agy 以 `--gemini-dir <数据目录>/antigravity/home` 启动，
+/// 读 `<数据目录>/antigravity/home/config/mcp_config.json`，两份互不相通。
+fn baocode_agy_config_path() -> PathBuf {
+    baocode_data_dir().join("antigravity/home/config/mcp_config.json")
 }
 
 /// Claude Desktop 的配置路径可能有多个：官方版用 `Claude/`，Codex++ 的增强版副本用
@@ -858,7 +869,8 @@ fn config_paths(target: Target) -> Vec<PathBuf> {
         Target::WorkBuddy => vec![workbuddy_config_dir().join("mcp.json")],
         Target::Devin => vec![devin_config_dir().join("mcp_config.json")],
         Target::BaoCode => vec![baocode_config_path()],
-        Target::Antigravity => antigravity_config_paths(),
+        Target::Antigravity => vec![antigravity_config_path()],
+        Target::AntigravityBaoCode => vec![baocode_agy_config_path()],
     }
 }
 
@@ -917,6 +929,7 @@ impl Target {
             Self::Devin => "mcp_config.json",
             Self::BaoCode => ".claude.json",
             Self::Antigravity => "mcp_config.json",
+            Self::AntigravityBaoCode => "mcp_config.json",
         }
     }
 }
@@ -1264,7 +1277,8 @@ fn status_at(
         | Target::WorkBuddy
         | Target::Devin
         | Target::BaoCode
-        | Target::Antigravity => {
+        | Target::Antigravity
+        | Target::AntigravityBaoCode => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             // 每个 (配置文件, server) 组合算一项：CU 与浏览器任一缺失都要提示更新。
             let mut registered = 0usize;
@@ -1408,7 +1422,8 @@ fn install_at(
         | Target::WorkBuddy
         | Target::Devin
         | Target::BaoCode
-        | Target::Antigravity => {
+        | Target::Antigravity
+        | Target::AntigravityBaoCode => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             let mut changed = false;
             let mut backup: Option<PathBuf> = None;
@@ -1449,7 +1464,8 @@ fn uninstall_at(target: Target, config_paths: &[PathBuf]) -> anyhow::Result<Inst
         | Target::WorkBuddy
         | Target::Devin
         | Target::BaoCode
-        | Target::Antigravity => {
+        | Target::Antigravity
+        | Target::AntigravityBaoCode => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             let mut changed = false;
             let mut backup: Option<PathBuf> = None;
@@ -2511,6 +2527,25 @@ mod tests {
             value["mcpServers"][BROWSER_SERVER_ID]["args"][0],
             "--codex-plus-browser-mcp"
         );
+    }
+
+    #[test]
+    fn baocode_antigravity_is_a_separate_target() {
+        // BaoCode 自带的 agy 用 --gemini-dir 指向自己的数据目录，和独立
+        // Antigravity 的 ~/.gemini 不是同一份配置，界面上也分成两行。
+        assert_eq!(
+            Target::parse("antigravityBaoCode").unwrap(),
+            Target::AntigravityBaoCode
+        );
+        assert_eq!(
+            Target::AntigravityBaoCode.json_key_path().unwrap(),
+            &["mcpServers"][..]
+        );
+        assert_eq!(
+            Target::AntigravityBaoCode.config_file_name(),
+            "mcp_config.json"
+        );
+        assert!(!CUSTOM_KINDS.contains(&Target::AntigravityBaoCode));
     }
 
     #[test]
