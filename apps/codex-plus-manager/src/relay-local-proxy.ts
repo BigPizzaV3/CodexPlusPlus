@@ -29,6 +29,7 @@ export function profileRequiresLocalProxy(profile: RelayProfile): boolean {
   if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
   if (profile.stripResponsesImageDetail === true) return true;
   if (profile.stripResponsesOutputEncryptedContent === true) return true;
+  if (profile.imageCompress === true) return true;
   // 后台任务模型改写（auto_review）与严格 Responses 推理兼容都要过本地代理。
   if (profile.autoReviewModel?.trim()) return true;
   if (profile.strictResponsesReasoning === true) return true;
