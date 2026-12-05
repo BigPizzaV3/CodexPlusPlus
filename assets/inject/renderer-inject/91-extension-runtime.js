@@ -209,6 +209,9 @@
     compact: "thread/compact/start",
   };
   let codexPlusManagerAtom = null;
+  // issue #3480：切换会话时 React 会重建界面 fiber，现取 scope 可能瞬间失败；
+  // 记住上一次成功的 scope 作回退（app 本身没重建时它仍然有效）。
+  let codexPlusLastAppScope = null;
 
   function codexPlusFindAppScope() {
     const scopeFromFiber = (fiber) => {
@@ -301,8 +304,17 @@
   }
 
   async function codexPlusAppServerClient(hostId = "local") {
-    const scope = codexPlusFindAppScope();
+    let scope = codexPlusFindAppScope();
+    if (!scope && codexPlusLastAppScope) scope = codexPlusLastAppScope; // 界面重建瞬间先回退到旧 scope
+    if (!scope) {
+      // issue #3480：切回旧会话时 fiber 链可能还在重建，短退避重试再报错。
+      for (let attempt = 0; attempt < 8 && !scope; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        scope = codexPlusFindAppScope();
+      }
+    }
     if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
+    codexPlusLastAppScope = scope;
     const managerFrom = (atom) => {
       try {
         const manager = scope.get(atom);
