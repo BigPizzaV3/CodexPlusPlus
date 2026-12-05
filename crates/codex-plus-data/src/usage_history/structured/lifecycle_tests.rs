@@ -200,6 +200,77 @@ fn invalid_scope_and_half_open_time_bounds_are_rejected() {
 }
 
 #[test]
+fn reader_modes_share_their_home_slot_and_only_idle_homes_are_evicted() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_first, home_a, settings_a, options) = fixture();
+    let (_second, home_b, settings_b, _) = fixture();
+    let (_third, home_c, settings_c, _) = fixture();
+    let persistent = json!({"tokenSnapshot":true});
+    let legacy = json!({"includeActivity":true});
+    let activity = Query::parse(&legacy, Local::now().date_naive()).unwrap();
+    assert_eq!(
+        settled_request(&home_a, &settings_a, &options, &persistent)["tokenReader"],
+        "sqlite"
+    );
+    assert_eq!(
+        settled_request(&home_a, &settings_a, &activity, &legacy)["tokenReader"],
+        "legacy"
+    );
+    let (a_sqlite, a_legacy) = {
+        let caches = homes().lock().unwrap();
+        (
+            caches[&(home_a.clone(), true)].clone(),
+            caches[&(home_a.clone(), false)].clone(),
+        )
+    };
+    // 模拟第一个 Home 的两个读取器正在扫描，第二个 Home 仍须能建立自己的缓存。
+    a_sqlite.lock().unwrap().active = true;
+    a_legacy.lock().unwrap().active = true;
+    assert_eq!(
+        settled_request(&home_b, &settings_b, &options, &persistent)["tokenReader"],
+        "sqlite"
+    );
+    assert_eq!(
+        settled_request(&home_b, &settings_b, &activity, &legacy)["tokenReader"],
+        "legacy"
+    );
+    let (b_sqlite, b_legacy) = {
+        let caches = homes().lock().unwrap();
+        assert_eq!(caches.len(), 4);
+        assert!(Arc::ptr_eq(&caches[&(home_a.clone(), true)], &a_sqlite));
+        assert!(Arc::ptr_eq(&caches[&(home_a.clone(), false)], &a_legacy));
+        (
+            caches[&(home_b.clone(), true)].clone(),
+            caches[&(home_b.clone(), false)].clone(),
+        )
+    };
+    // 两个 Home 各有一个工作中的读取器，不能只回收某个空闲模式。
+    a_legacy.lock().unwrap().active = false;
+    b_legacy.lock().unwrap().active = true;
+    assert_eq!(
+        query_with_settings(&home_c, &options, &persistent, settings_c.clone())["status"],
+        "unavailable"
+    );
+    assert_eq!(homes().lock().unwrap().len(), 4);
+    b_legacy.lock().unwrap().active = false;
+    assert!(!b_sqlite.lock().unwrap().active);
+    assert_eq!(
+        settled_request(&home_c, &settings_c, &options, &persistent)["tokenReader"],
+        "sqlite"
+    );
+    {
+        let caches = homes().lock().unwrap();
+        assert!(Arc::ptr_eq(&caches[&(home_a.clone(), true)], &a_sqlite));
+        assert!(Arc::ptr_eq(&caches[&(home_a.clone(), false)], &a_legacy));
+        assert!(!caches.keys().any(|(path, _)| path == &home_b));
+    }
+    a_sqlite.lock().unwrap().active = false;
+    for home in [&home_a, &home_b, &home_c] {
+        clear(home);
+    }
+}
+
+#[test]
 fn token_snapshot_is_opt_in_and_activity_and_rollback_keep_the_legacy_reader() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
