@@ -1,10 +1,14 @@
 use super::*;
-use crate::usage_history::structured::{Index, Query, RETENTION_DAYS, index_budget::Budget};
+use crate::usage_history::{
+    TOKEN_SNAPSHOT_DB,
+    structured::{Index, Query, RETENTION_DAYS, Snapshot, index_budget::Budget},
+};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 
 const SESSION: &str = "00000000-0000-4000-8000-000000000010";
 
@@ -404,6 +408,164 @@ fn optional_runtime_matches_legacy_at_the_same_cutoff_after_reopen_and_source_ch
     let replaced = reconcile(&mut legacy, &mut persistent);
     assert_eq!(replaced.events.len(), 1);
     assert_eq!(replaced.events[0].session, new_session);
+}
+
+#[test]
+fn archive_move_reuses_only_the_same_rollout_checkpoint() {
+    for compressed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(directory.path()).unwrap();
+        let sessions = home.join("sessions");
+        let archives = home.join("archived_sessions");
+        fs::create_dir(&sessions).unwrap();
+        fs::create_dir(&archives).unwrap();
+        let name = if compressed {
+            "rollout-move.jsonl.zst"
+        } else {
+            "rollout-move.jsonl"
+        };
+        let live = sessions.join(name);
+        let archived = archives.join(name);
+        let settings = home.join("settings.json");
+        let log = home.join("request-log.jsonl");
+        fs::write(
+            &settings,
+            r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        )
+        .unwrap();
+        let write = |path: &Path, session: &str| {
+            let rows = source_rows_on(Local::now().date_naive());
+            let payload = String::from_utf8(rows[..3].concat())
+                .unwrap()
+                .replace(SESSION, session)
+                .replace("\"custom\"", "\"fixture-supplier\"")
+                .into_bytes();
+            let bytes = if compressed {
+                zstd::bulk::compress(&payload, 1).unwrap()
+            } else {
+                payload
+            };
+            fs::write(path, bytes).unwrap();
+        };
+        let make_index = || Index {
+            use_token_snapshot: true,
+            settings_path: Some(settings.clone()),
+            storage_dir: Some(home.join("index")),
+            ..Index::default()
+        };
+        let update = |index: &mut Index| {
+            let snapshot = index.update_with_request_log(&home, &log);
+            assert!(snapshot.token_reader, "{:?}", snapshot.token_snapshot_error);
+            assert_eq!(snapshot.errors, 0);
+            snapshot
+        };
+        write(&live, SESSION);
+        let before = update(&mut make_index());
+        assert_eq!(before.events.len(), 1);
+        assert_eq!(before.events[0].provider, "fixture-supplier");
+        assert!(before.bytes_read > 0);
+        let store = store::Store::open(&home.join("index").join(TOKEN_SNAPSHOT_DB)).unwrap();
+        let revision = |source: &Path| {
+            store
+                .checkpoint(source.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        let first = revision(&live);
+
+        fs::rename(&live, &archived).unwrap();
+        let mut reopened = make_index();
+        let moved = update(&mut reopened);
+        assert_eq!(moved.bytes_read, 0);
+        assert!(moved.events == before.events);
+        assert_eq!(revision(&archived), first + 1);
+
+        fs::rename(&archived, &live).unwrap();
+        let restored = update(&mut reopened);
+        assert_eq!(restored.bytes_read, 0);
+        assert!(restored.events == before.events);
+        assert_eq!(revision(&live), first + 2);
+
+        fs::rename(&live, home.join("removed")).unwrap();
+        assert!(update(&mut reopened).events.is_empty());
+        let different = "00000000-0000-4000-8000-000000000011";
+        write(&archived, different);
+        let replaced = update(&mut reopened);
+        assert!(replaced.bytes_read > 0);
+        assert_eq!(replaced.events.len(), 1);
+        assert_eq!(replaced.events[0].session, different);
+    }
+}
+
+#[test]
+fn archive_move_resumes_partial_checkpoint_and_advances_its_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(dir.path()).unwrap();
+    let live = home.join("sessions/rollout.jsonl");
+    let archive = home.join("archived_sessions/rollout.jsonl");
+    fs::create_dir(live.parent().unwrap()).unwrap();
+    fs::create_dir(archive.parent().unwrap()).unwrap();
+    let db = home.join(TOKEN_SNAPSHOT_DB);
+    let live_key = live.as_os_str().as_encoded_bytes();
+    let archive_key = archive.as_os_str().as_encoded_bytes();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let rows = source_rows();
+    fs::write(&live, rows[..5].concat()).unwrap();
+    let mut prefix = FileState::default();
+    let mut budget = Budget::new(std::iter::empty());
+    budget.read_left = rows[..3].iter().map(Vec::len).sum::<usize>() as u64;
+    assert!(!prefix.read_with_budget(&live, cutoff, &mut budget).unwrap());
+    let mut store = store::Store::open(&db).unwrap();
+    let first = store.save(live_key, None, &prefix).unwrap();
+    fs::rename(&live, &archive).unwrap();
+    let stale = store
+        .relocate_source(&live, &archive, first - 1)
+        .unwrap_err();
+    assert_eq!(stale.to_string(), "Token source changed before relocation");
+    let (revision, saved) = store.checkpoint(live_key).unwrap().unwrap();
+    assert_eq!(revision, first);
+    assert_eq!(saved.offset, prefix.offset);
+    assert!(store.observations(live_key).unwrap() == prefix.events);
+    assert!(store.checkpoint(archive_key).unwrap().is_none());
+    drop(prefix);
+
+    let mut runtime = Runtime::open(&home, &home).unwrap();
+    let mut files = BTreeMap::new();
+    let mut refresh = |runtime: &mut Runtime, bytes_read| {
+        let mut snapshot = Snapshot::default();
+        runtime
+            .refresh(vec![archive.clone()], cutoff, &mut files, &mut snapshot)
+            .unwrap();
+        assert_eq!(snapshot.errors, 0);
+        assert_eq!(snapshot.bytes_read, bytes_read);
+    };
+    // 同一轮先移动断点，再提交上次未读完的尾部。
+    refresh(&mut runtime, rows[3..5].concat().len() as u64);
+    assert!(store.checkpoint(live_key).unwrap().is_none());
+    assert_eq!(store.checkpoint(archive_key).unwrap().unwrap().0, first + 2);
+    for tail in [&rows[5..8], &rows[8..]] {
+        let tail = tail.concat();
+        OpenOptions::new()
+            .append(true)
+            .open(&archive)
+            .unwrap()
+            .write_all(&tail)
+            .unwrap();
+        refresh(&mut runtime, tail.len() as u64);
+    }
+    assert_eq!(store.checkpoint(archive_key).unwrap().unwrap().0, first + 4);
+    drop(runtime);
+    refresh(&mut Runtime::open(&home, &home).unwrap(), 0);
+
+    let mut expected = FileState::default();
+    assert!(
+        expected
+            .read_with_budget(&archive, cutoff, &mut Budget::new(std::iter::empty()))
+            .unwrap()
+    );
+    assert!(files[&archive].events == expected.events);
+    assert!(store.observations(archive_key).unwrap() == expected.events);
 }
 
 #[test]
