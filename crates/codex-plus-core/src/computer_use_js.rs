@@ -18,8 +18,8 @@
 //! 2. **回合结束**：Claude Code 的 Stop 钩子（`claude_hooks`）触发时发 `turn_ended`，再开新回合。
 //!    钩子是本机全局的，本回合没用过 `js` 就不处理，免得替别的会话结束回合。
 //!    实测：`turn_ended` 之后同一回合号的调用会被拒，所以发完立即换回合号。
-//! 3. **工具面**：只给模型 `js` / `js_reset`。`turn_ended` 由代理自己调，
-//!    `js_add_node_module_dir` 用不上；Codex 的插件配置同样只开放这几个。
+//! 3. **工具面**：只给模型 `js` / `js_reset`。`turn_ended` 由代理自己调；
+//!    `js_add_node_module_dir` 已从新版运行时移除，Codex 的插件配置同样只开放这几个。
 
 use std::collections::BTreeSet;
 

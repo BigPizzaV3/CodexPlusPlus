@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! node <ChatGPT.app>/Contents/Resources/cua_node/lib/node_modules/@oai/cua-repl/bin/cua-repl.mjs
-//!   → tools: js / js_add_node_module_dir / js_reset / turn_ended
+//!   → tools: js / js_reset / turn_ended（turn_ended 隐藏，由代理自己调用）
 //!   → JS 里 await import("@oai/sky") 后 sky.* 才真正操作窗口
 //!   → node_repl 通过 unix socket 连到 OpenAI 签名的 SkyComputerUseService 执行 AX / CGEvent
 //! ```
