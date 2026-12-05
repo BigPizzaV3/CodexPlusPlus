@@ -64,6 +64,7 @@ fn deepseek_input() -> ProviderInput {
         strip_responses_output_encrypted_content: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     }
 }
@@ -89,6 +90,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         strip_responses_output_encrypted_content: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     };
     create_provider(&ctx.gateway, &kimi, "preset:kimi", None).unwrap();
@@ -1671,6 +1673,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             strip_responses_output_encrypted_content: None,
             image_compress: None,
             disable_tool_search: None,
+            multi_agent: None,
             custom_headers: None,
         },
         "",
@@ -1873,6 +1876,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
                 custom_headers: None,
             },
             "",
@@ -4912,6 +4916,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         strip_responses_output_encrypted_content: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     };
     let (_, opencode_id) =
@@ -5107,6 +5112,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         strip_responses_output_encrypted_content: None,
         image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     };
     let (_, go_id) = create_provider(&ctx.gateway, &opencode, "preset:opencode-go", None).unwrap();
@@ -5604,6 +5610,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             strip_responses_output_encrypted_content: None,
             image_compress: None,
             disable_tool_search: None,
+            multi_agent: None,
             custom_headers: None,
         },
         "",
@@ -6013,4 +6020,163 @@ fn set_pool_member_updates_both_claude_bindings_without_connecting() {
 
     assert!(set_pool_member(&ctx.gateway, &agents, "missing", false).is_err());
     assert!(ctx.gateway.load().unwrap().binding(&ToolId::Claude).unwrap().pool_exclude.is_empty());
+}
+
+/// #3486：聚合网关必须保留供应商级与模型级 Multi-Agent 协议选择，多供应商组收敛为 v1，
+/// 且生成的目录含 v1 条目时自动压下 `[features] multi_agent_v2`，避免第三方上游报 409 owner 冲突。
+#[test]
+fn codex_gateway_preserves_multi_agent_v1_narrows_groups_and_gates_feature_flag() {
+    let fixture = fixture(57410);
+    let ctx = &fixture.ctx;
+
+    // 预置用户已手动开启 `[features] multi_agent_v2 = true` 的 live config.toml。
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    std::fs::write(
+        ctx.codex_home.join("config.toml"),
+        "model = \"old\"\n[features]\nmulti_agent_v2 = true\n",
+    )
+    .unwrap();
+
+    // 供应商 A（第三方 Responses）：供应商级设为 v1，同时单独把某模型覆盖为 disabled。
+    let (_, relay_a_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "RelayA".into(),
+            base_url: "https://relay-a.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-a".into()],
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol\ngpt-6.2-sol".into(),
+            multi_agent: Some("v1".into()),
+            ..Default::default()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    // 验证 update_provider 不传 multi_agent 时保留原有 v1 设置。
+    update_provider(
+        &ctx.gateway,
+        &relay_a_id,
+        &ProviderInput {
+            name: "RelayA".into(),
+            base_url: "https://relay-a.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: Vec::new(),
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol\ngpt-6.2-sol".into(),
+            multi_agent: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let loaded = ctx.gateway.load().unwrap();
+    assert_eq!(loaded.provider(&relay_a_id).unwrap().relay.multi_agent, "v1");
+
+    // 供应商 B：显式 v2，与 A 共享 gpt-6.1-sol 形成自动组，并有独占模型 gpt-b-only。
+    let (_, relay_b_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "RelayB".into(),
+            base_url: "https://relay-b.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-b".into()],
+            model: "gpt-6.1-sol".into(),
+            model_list: "gpt-6.1-sol\ngpt-b-only".into(),
+            multi_agent: Some("v2".into()),
+            ..Default::default()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    // 供应商 C：同样 v2，与 B 组成跨供应商模型组（即使两者都是 v2，跨上游仍应收敛到 v1）。
+    let (_, relay_c_id) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "RelayC".into(),
+            base_url: "https://relay-c.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-c".into()],
+            model: "gpt-c-only".into(),
+            model_list: "gpt-c-only".into(),
+            multi_agent: Some("v2".into()),
+            ..Default::default()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+
+    ctx.gateway
+        .update(|gateway| {
+            gateway.auto_models = true;
+            // 给 RelayA 的 gpt-6.2-sol 单独设模型级 disabled，验证模型级 > 供应商级。
+            if let Some(provider) = gateway
+                .providers
+                .iter_mut()
+                .find(|provider| provider.relay.id == relay_a_id)
+            {
+                provider.relay.model_metadata =
+                    r#"{"gpt-6.2-sol":{"multi_agent_version":"disabled"}}"#.to_string();
+            }
+            gateway.groups.push(codex_plus_core::gateway::store::GatewayGroup {
+                id: "mix-v2".into(),
+                name: "Mix V2".into(),
+                mode: codex_plus_core::gateway::store::GroupMode::InOrder,
+                members: vec![
+                    codex_plus_core::gateway::store::GroupMember {
+                        model: format!("{relay_b_id}/gpt-b-only"),
+                        weight: 1,
+                    },
+                    codex_plus_core::gateway::store::GroupMember {
+                        model: format!("{relay_c_id}/gpt-c-only"),
+                        weight: 1,
+                    },
+                ],
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    let mut codex_binding = binding();
+    codex_binding.model = format!("{relay_a_id}/gpt-6.1-sol");
+    enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+
+    // 1. config.toml 的 [features] multi_agent_v2 应被压下为 false。
+    let config_text = codex_config(ctx);
+    let parsed_config: toml::Value = toml::from_str(&config_text).unwrap();
+    assert_eq!(
+        parsed_config["features"]["multi_agent_v2"].as_bool(),
+        Some(false),
+        "含 v1 条目的聚合目录必须压下 features.multi_agent_v2：{config_text}"
+    );
+
+    // 2. 生成的 codex-plus-gateway.json 逐条校验 multi_agent_version。
+    let catalog_path = parsed_config["model_catalog_json"].as_str().unwrap();
+    let catalog_full = if std::path::Path::new(catalog_path).is_absolute() {
+        std::path::PathBuf::from(catalog_path)
+    } else {
+        ctx.codex_home.join(catalog_path)
+    };
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_full).unwrap()).unwrap();
+    let find_version = |slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["slug"].as_str() == Some(slug))
+            .and_then(|item| item["multi_agent_version"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(find_version(&format!("{relay_a_id}/gpt-6.1-sol")).as_deref(), Some("v1"));
+    assert_eq!(find_version("gpt-6.2-sol").as_deref(), Some("disabled"));
+    assert_eq!(find_version(&format!("{relay_b_id}/gpt-6.1-sol")).as_deref(), Some("v2"));
+    assert_eq!(find_version("gpt-b-only").as_deref(), Some("v2"));
+    assert_eq!(find_version("gpt-6.1-sol").as_deref(), Some("v1"), "多供应商自动组应收敛为 v1");
+    assert_eq!(find_version("group/mix-v2").as_deref(), Some("v1"), "跨供应商模型组即使全 v2 也应收敛为 v1");
 }

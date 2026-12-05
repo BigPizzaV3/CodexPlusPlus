@@ -2564,9 +2564,9 @@ function RelayProfileEditor({
                 />
                 <p
                   className="pf-hint"
-                  title={t("子代理协议的供应商级默认；模型元数据里的 multi_agent_version 声明优先于它。选 v1 会在使用该供应商期间压下 [features] multi_agent_v2，切走时自动还原。仅对直连供应商生效，Codex 经本地服务时由本地服务的接入设置决定。仅新会话生效。")}
+                  title={t("子代理协议的供应商级默认；模型元数据里的 multi_agent_version 声明优先于它。选 v1 会在使用该供应商或聚合目录含 v1 时压下 [features] multi_agent_v2，切走时自动还原。重启 Codex 新会话生效。")}
                 >
-                  {t("直连供应商的子代理协议默认版本（仅新会话生效）")}
+                  {t("供应商的子代理协议默认版本（重启 Codex 新会话生效）")}
                 </p>
               </div>
               <label className="pf-field relay-field-user-agent">

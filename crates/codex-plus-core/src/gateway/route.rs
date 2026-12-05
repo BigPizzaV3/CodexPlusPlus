@@ -448,15 +448,11 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
     for relay in &relays {
         let mut block = Vec::new();
         // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
-        // 同时公布两种），都列出来客户端选择器里就出现重复的模型名（#3268）。按剥掉本家前缀
-        // 后的模型名去重，保留先出现的那份。
-        let self_prefix = format!("{}/", relay.id);
+        // 同时公布两种），都列出来客户端选择器里就出现重复的模型名（#3268 / #3488）。按不区分大小写
+        // 剥掉本家前缀后的模型名去重，保留先出现的那份。
         let mut identities: Vec<String> = Vec::new();
         let mut fresh_entry = |entry: &str, block: &mut Vec<String>, identities: &mut Vec<String>| {
-            let identity = entry
-                .strip_prefix(self_prefix.as_str())
-                .unwrap_or(entry)
-                .to_ascii_lowercase();
+            let identity = strip_self_prefix(&relay.id, entry).to_ascii_lowercase();
             if identities.iter().any(|known| *known == identity) {
                 return;
             }
@@ -1294,6 +1290,19 @@ pub(super) fn model_identity_kind(
         "provider"
     } else {
         "bare"
+    }
+}
+
+/// 不区分大小写剥离本家 `<relay.id>/` 前缀；未命中或剥离后为空时原样返回（#3488）。
+pub(crate) fn strip_self_prefix<'a>(relay_id: &str, model: &'a str) -> &'a str {
+    let Some((prefix, rest)) = model.split_once('/') else {
+        return model;
+    };
+    let rest = rest.trim();
+    if !rest.is_empty() && prefix.trim().eq_ignore_ascii_case(relay_id.trim()) {
+        rest
+    } else {
+        model
     }
 }
 
@@ -3925,6 +3934,74 @@ mod tests {
         let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
         assert_eq!(metadata["gpt-6.1-terra"]["visibility"], "hide");
         assert_eq!(routed(&gateway, "gpt-6.1-terra"), vec![pair("krill", "gpt-6.1-terra")]);
+    }
+
+    #[test]
+    fn codex_binding_models_dedupe_single_provider_bare_and_qualified_forms_and_case() {
+        use crate::gateway::store::DefaultModelSelection;
+
+        // 场景 A（#3488）：单供应商模型在默认固定为 `<id>/3.0` 且历史 model_selections 残留
+        // `<id>/2.5` 时，目录保留旧会话可用的 `<id>/2.5` 但标为 visibility=hide，同一供应商下只露 1 条。
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(provider("MyRelay", "xxx-3.0-pro\nxxx-2.5-flash"));
+        gateway.bindings.insert(
+            "codex".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "MyRelay/xxx-3.0-pro".to_string(),
+                model_selections: vec![DefaultModelSelection {
+                    provider_id: "MyRelay".to_string(),
+                    upstream_model: "xxx-2.5-flash".to_string(),
+                    provider_source: String::new(),
+                    provider_removed: false,
+                }],
+                ..AgentBinding::default()
+            },
+        );
+        let binding = gateway.binding(&ToolId::Codex).unwrap().clone();
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+        let listed: Vec<String> = catalog
+            .model_list
+            .lines()
+            .map(|line| crate::model_suffix::parse_model_suffix(line).0)
+            .collect();
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        let visible_25: Vec<&String> = listed
+            .iter()
+            .filter(|m| {
+                (m.eq_ignore_ascii_case("xxx-2.5-flash")
+                    || m.eq_ignore_ascii_case("MyRelay/xxx-2.5-flash"))
+                    && metadata[m.as_str()]["visibility"] != "hide"
+            })
+            .collect();
+        assert_eq!(visible_25.len(), 1, "目录里 2.5 可见条目应只有 1 条：{listed:?}");
+        assert_eq!(metadata["MyRelay/xxx-2.5-flash"]["visibility"], "hide");
+        assert_eq!(metadata["xxx-3.0-pro"]["visibility"], "hide");
+
+        // 场景 B：上游同时公布裸名与大小写不同的 `<id>/<model>` 前缀时，池列表直接去重。
+        let mut mixed_case = GatewaySettings::default();
+        mixed_case.providers.push(provider(
+            "MyRelay",
+            "xxx-2.5-flash\nmyrelay/xxx-2.5-flash",
+        ));
+        mixed_case.bindings.insert(
+            "codex".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "xxx-2.5-flash".to_string(),
+                ..AgentBinding::default()
+            },
+        );
+        let mixed_binding = mixed_case.binding(&ToolId::Codex).unwrap().clone();
+        let pool = codex_pool_models(&mixed_case, &mixed_binding);
+        assert_eq!(
+            pool.iter()
+                .filter(|m| m.eq_ignore_ascii_case("xxx-2.5-flash")
+                    || m.eq_ignore_ascii_case("myrelay/xxx-2.5-flash"))
+                .count(),
+            1,
+            "池列表对大小写不同的本家前缀只应保留 1 条：{pool:?}"
+        );
     }
 
     #[test]
