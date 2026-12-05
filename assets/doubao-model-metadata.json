@@ -88,7 +88,7 @@
       "slug": "doubao-seed-2.1-turbo",
       "display_name": "Doubao-Seed-2.1-Turbo",
       "description": "Volcano Ark cost-balanced model for scaled production coding and agent workloads (256K context, multimodal)",
-      "default_reasoning_level": "medium",
+      "default_reasoning_level": "high",
       "supported_reasoning_levels": [
         { "effort": "low", "description": "Fast reasoning for simple tasks" },
         { "effort": "medium", "description": "Balanced reasoning for general tasks" },
