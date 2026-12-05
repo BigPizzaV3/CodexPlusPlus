@@ -62,10 +62,11 @@ fn execution_query_uses_the_same_permission_and_background_index() {
     let (root, home, settings, options) = fixture();
     let now = Local::now().timestamp_millis();
     let request = json!({"startAt":now-1000,"endAt":now+1000});
+    let key = (home.clone(), false);
     fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
     let response = query_executions_with_settings(&home, &request, settings.clone());
     assert_eq!(response["enabled"], false);
-    assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(!homes().lock().unwrap().contains_key(&key));
     assert!(!root.path().join("usage-history").exists());
 
     fs::write(
@@ -74,13 +75,24 @@ fn execution_query_uses_the_same_permission_and_background_index() {
     )
     .unwrap();
     let _ = query_executions_with_settings(&home, &request, settings.clone());
-    let cache = homes().lock().unwrap()[&home].clone();
+    let cache = homes().lock().unwrap()[&key].clone();
     assert_eq!(settled(&home, &settings, &options)["complete"], true);
+    let persistent_key = (home.clone(), true);
+    let persistent = json!({"tokenSnapshot":true});
+    assert_eq!(
+        settled_request(&home, &settings, &options, &persistent)["tokenReader"],
+        "sqlite"
+    );
+    let persistent_cache = homes().lock().unwrap()[&persistent_key].clone();
     let response = query_executions_with_settings(&home, &request, settings);
     assert_eq!(response["status"], "ok");
     assert_eq!(response["items"], json!([]));
     assert_eq!(response["summary"]["total"], 0);
-    assert!(Arc::ptr_eq(&cache, &homes().lock().unwrap()[&home]));
+    {
+        let homes = homes().lock().unwrap();
+        assert!(Arc::ptr_eq(&cache, &homes[&key]));
+        assert!(Arc::ptr_eq(&persistent_cache, &homes[&persistent_key]));
+    }
     clear(&home);
 }
 
