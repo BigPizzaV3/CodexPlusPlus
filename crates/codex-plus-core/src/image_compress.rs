@@ -401,7 +401,7 @@ mod tests {
         use std::io::Write;
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        let mut chunk = |kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>| {
+        let chunk = |kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>| {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
             out.extend_from_slice(kind);
             out.extend_from_slice(data);
