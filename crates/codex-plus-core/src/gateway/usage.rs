@@ -799,7 +799,8 @@ mod tests {
             .unwrap();
         assert_eq!(summary.costs.len(), 1);
         assert_eq!(summary.costs[0].currency, "CNY");
-        assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
+        // 1M 输入 × 存档价 input 2.0/M（输出与缓存均为 0）= 2.0 CNY。
+        assert!((summary.costs[0].amount - 2.0).abs() < 1e-9);
     }
 
     fn entry(
