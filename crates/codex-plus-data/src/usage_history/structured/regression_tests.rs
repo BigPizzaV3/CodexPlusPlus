@@ -442,23 +442,26 @@ fn local_evidence_placeholder_is_never_a_verified_model() {
 
 #[test]
 fn local_missing_initial_baseline_does_not_assign_lifetime_usage_to_today() {
-    let mut fixture = Fixture::new();
-    let mut segment = fixture.usage(2_000, 100);
-    segment["payload"]["info"]["last_token_usage"] = Value::Null;
-    let prefix = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 99)]);
-    let continuation = fixture.paged_segment(
-        SESSION,
-        Some((BASE_ROLLOUT, 2, prefix.len())),
-        vec![segment],
-    );
-    fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
-    let response = snapshot_response(&fixture.snapshot());
-    assert_eq!(response["complete"], false);
-    assert_eq!(response["days"], json!([]));
-    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
-    let response = snapshot_response(&fixture.snapshot());
-    assert_eq!(response["complete"], true);
-    assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+    for persistent in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.index.use_token_snapshot = persistent;
+        let mut segment = fixture.usage(2_000, 100);
+        segment["payload"]["info"]["last_token_usage"] = Value::Null;
+        let prefix = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 99)]);
+        let continuation = fixture.paged_segment(
+            SESSION,
+            Some((BASE_ROLLOUT, 2, prefix.len())),
+            vec![segment],
+        );
+        fixture.write_paged_segment(NEXT_ROLLOUT, &continuation);
+        let response = snapshot_response(&fixture.snapshot());
+        assert_eq!(response["complete"], false);
+        assert_eq!(response["days"], json!([]));
+        fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+        let response = snapshot_response(&fixture.snapshot());
+        assert_eq!(response["complete"], true);
+        assert_eq!(response["days"][0]["usage"]["totalTokens"], 220);
+    }
 }
 
 #[test]
@@ -541,21 +544,88 @@ fn local_fork_and_revert_bind_physical_prefix_instead_of_later_source_tail() {
 }
 
 #[test]
-fn local_revert_uses_expired_count_as_baseline_without_replaying_it() {
+fn sqlite_parent_continuation_preserves_verified_fork_usage() {
+    const FORK: &str = "00000000-0000-4000-8000-000000000083";
+    const PARENT_CONTINUATION: &str = "00000000-0000-4000-8000-000000000084";
     let mut fixture = Fixture::new();
-    let mut old_count = fixture.usage(1_000, 1);
-    old_count["timestamp"] = json!((Local::now() - Days::days(RETENTION_DAYS + 2)).to_rfc3339());
-    let prefix = fixture.paged_segment(SESSION, None, vec![old_count]);
-    fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
-    let mut next = fixture.usage(2_000, 2);
-    next["payload"]["info"]["last_token_usage"] = Value::Null;
+    fixture.index.use_token_snapshot = true;
+    let parent = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 1)]);
+    fixture.write_paged_segment(BASE_ROLLOUT, &parent);
+    let base = Some((BASE_ROLLOUT, 2, parent.len()));
     fixture.write_paged_segment(
         NEXT_ROLLOUT,
-        &fixture.paged_segment(SESSION, Some((BASE_ROLLOUT, 2, prefix.len())), vec![next]),
+        &fixture.paged_segment(
+            FORK,
+            base,
+            vec![fixture.context(1_500, "model-a"), fixture.usage(2_000, 2)],
+        ),
     );
-    let response = snapshot_response(&fixture.snapshot());
-    assert_eq!(response["complete"], true);
-    assert_eq!(response["days"][0]["usage"]["inputTokens"], 100);
+    let proof = RequestEvidence {
+        thread_id: FORK.into(),
+        timestamp_ms: fixture.start + 1_990,
+        started_at_ms: fixture.start + 1_900,
+        ..request()
+    };
+    fs::write(&fixture.log, format!("{}\n", json!(proof))).unwrap();
+
+    let before = fixture.snapshot();
+    assert!(before.token_reader && before.token_snapshot_error.is_none());
+    let mut fork_events = before.events.iter().filter(|event| event.session == FORK);
+    let original = fork_events.next().unwrap();
+    assert!(fork_events.next().is_none());
+    assert_eq!(original.provider, "supplier-a");
+    assert_eq!(
+        original.provider_source.as_deref(),
+        Some("request-log-exact")
+    );
+    assert_eq!(original.delta.total_tokens, 110);
+
+    fs::write(&fixture.log, "").unwrap();
+    fixture.write_paged_segment(
+        PARENT_CONTINUATION,
+        &fixture.paged_segment(SESSION, base, vec![fixture.usage(3_000, 2)]),
+    );
+    let after = fixture.snapshot();
+    assert!(after.token_reader && after.token_snapshot_error.is_none());
+    assert!(after.events.iter().any(|event| {
+        event.session == SESSION
+            && DateTime::parse_from_rfc3339(&event.timestamp)
+                .unwrap()
+                .timestamp_millis()
+                == fixture.start + 3_000
+            && event.delta.total_tokens == 110
+    }));
+    let mut fork_events = after.events.iter().filter(|event| event.session == FORK);
+    let retained = fork_events.next().unwrap();
+    assert!(fork_events.next().is_none());
+    assert_eq!(retained.provider, original.provider);
+    assert_eq!(retained.provider_source, original.provider_source);
+    assert_eq!(retained.id, original.id);
+    assert_eq!(retained.delta, original.delta);
+    assert_eq!(retained.last, original.last);
+    assert_eq!(retained.total, original.total);
+}
+
+#[test]
+fn local_revert_uses_expired_count_as_baseline_without_replaying_it() {
+    for persistent in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.index.use_token_snapshot = persistent;
+        let mut old_count = fixture.usage(1_000, 1);
+        old_count["timestamp"] =
+            json!((Local::now() - Days::days(RETENTION_DAYS + 2)).to_rfc3339());
+        let prefix = fixture.paged_segment(SESSION, None, vec![old_count]);
+        fixture.write_paged_segment(BASE_ROLLOUT, &prefix);
+        let mut next = fixture.usage(2_000, 2);
+        next["payload"]["info"]["last_token_usage"] = Value::Null;
+        fixture.write_paged_segment(
+            NEXT_ROLLOUT,
+            &fixture.paged_segment(SESSION, Some((BASE_ROLLOUT, 2, prefix.len())), vec![next]),
+        );
+        let response = snapshot_response(&fixture.snapshot());
+        assert_eq!(response["complete"], true);
+        assert_eq!(response["days"][0]["usage"]["inputTokens"], 100);
+    }
 }
 
 #[test]
@@ -3512,7 +3582,7 @@ fn native_conflict_rejection_persists_across_partial_scan_and_index_restart() {
 #[test]
 fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
     const OTHER: &str = "00000000-0000-4000-8000-000000000011";
-    for kind in [
+    let cases = [
         "complete",
         "unrelated",
         "same",
@@ -3521,8 +3591,10 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         "pending-after-record",
         "identity-conflict",
         "inherited",
-    ] {
+    ];
+    for (kind, persistent) in cases.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
         let mut fixture = Fixture::new();
+        fixture.index.use_token_snapshot = persistent;
         let mut context = fixture.context(500, "model-a");
         context["payload"]["turn_id"] = json!("turn-a");
         fixture.write_segment("rollout-a.jsonl", vec![context, fixture.usage(1_000, 1)]);
@@ -3568,10 +3640,12 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         for restart in [false, true] {
             if restart {
                 reopen_index(&mut fixture);
+                fixture.index.use_token_snapshot = persistent;
             }
             let snapshot = fixture
                 .index
                 .update_with_request_log(&fixture.home, &fixture.log);
+            assert_eq!(snapshot.token_reader, persistent, "{kind}");
             assert_eq!(
                 snapshot_response(&snapshot)["complete"],
                 kind == "complete",
