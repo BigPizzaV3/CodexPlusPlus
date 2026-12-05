@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration as Days, Local, NaiveDate};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -2131,7 +2131,12 @@ struct FileState {
     exec_polls: HashMap<String, String>,
     tools: Vec<ToolRecord>,
     execution_calls: Vec<executions::Observation>,
+    execution_by_id: HashMap<String, usize>,
+    execution_running: BTreeSet<(u64, usize)>,
     execution_polls: HashMap<String, (String, i64, u64)>,
+    execution_poll_bytes: usize,
+    execution_charge: usize,
+    skip_executions: bool,
     execution_truncated: bool,
     issues: usize,
     bytes_read: u64,
@@ -3838,24 +3843,7 @@ impl FileState {
             self.tools.shrink_to_fit();
         }
         let now = Local::now().timestamp_millis();
-        let execution_cutoff = executions::retention_start(now);
-        let executions_before = self.execution_calls.len();
-        self.execution_calls.retain_mut(|call| {
-            if DateTime::from_timestamp_millis(call.at)
-                .unwrap()
-                .with_timezone(&Local)
-                .date_naive()
-                < execution_cutoff
-            {
-                return false;
-            }
-            call.compact(now);
-            true
-        });
-        if self.execution_calls.len() < executions_before {
-            self.execution_calls.shrink_to_fit();
-        }
-        executions::compact_polls(self);
+        executions::compact(self, now);
         self.calls.retain(|_, call| {
             DateTime::parse_from_rfc3339(&call.timestamp)
                 .is_ok_and(|time| time.with_timezone(&Local).date_naive() >= cutoff)
@@ -4026,6 +4014,7 @@ impl FileState {
                     self.events.shrink_to_fit();
                     self.tools.shrink_to_fit();
                     self.execution_calls.shrink_to_fit();
+                    self.execution_by_id.shrink_to_fit();
                     self.execution_polls.shrink_to_fit();
                     self.calls.shrink_to_fit();
                     self.exec_skills.shrink_to_fit();
@@ -4057,6 +4046,7 @@ impl FileState {
         } else {
             let line = std::mem::take(&mut self.pending);
             self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
+            self.skip_executions = !budget.can_accept_execution(self);
             self.accept(&line, cutoff);
             if line.capacity() < 256 * 1024 {
                 self.pending = line;
@@ -4168,11 +4158,6 @@ impl FileState {
             if inherited || !item.is_call() && !item.is_output() {
                 return;
             }
-            // 活动配额用尽只截断工具记录，仍读取后续 token 和累计水位。
-            if self.skip_activity {
-                self.activity_truncated = true;
-                return;
-            }
             let now = Local::now().timestamp_millis();
             if let Some(at) = envelope
                 .timestamp
@@ -4182,13 +4167,15 @@ impl FileState {
                     executions::accept_receipt(self, &item, at.timestamp_millis(), now);
                 } else if at.with_timezone(&Local).date_naive() >= executions::retention_start(now)
                 {
-                    if let Some(call) = executions::Observation::capture(
-                        &item,
-                        &self.session,
-                        at.timestamp_millis(),
-                        now,
-                    ) {
-                        self.execution_calls.push(call);
+                    if !self.skip_executions
+                        && let Some(call) = executions::Observation::capture(
+                            &item,
+                            &self.session,
+                            at.timestamp_millis(),
+                            now,
+                        )
+                    {
+                        executions::push(self, call);
                     } else {
                         self.execution_truncated = true;
                     }
@@ -4196,21 +4183,12 @@ impl FileState {
             } else if item.is_call() && !item.is_poll() {
                 self.execution_truncated = true;
             }
-            // 普通工具的索引只需借用式调用元数据，避免为完整参数分配 Value。
-            if item.kind == "local_shell_call"
-                || item.is_call()
-                    && !item.is_poll()
-                    && !item.name().starts_with("mcp__")
-                    && !item.namespace().starts_with("mcp__")
-                    && !tool_receipts::may_read_skill(item.name())
-            {
+            // 工具元数据独立推进；旧的 Skill/MCP 正文证据仍用自己的截断状态。
+            if self.skip_activity {
+                self.activity_truncated = true;
                 return;
             }
-            if item.is_output()
-                && item.call_id().is_none_or(|id| {
-                    !self.calls.contains_key(id) && !self.exec_polls.contains_key(id)
-                })
-            {
+            if !item.needs_activity_payload(self) {
                 return;
             }
         } else if envelope.kind == "event_msg" {
@@ -4725,7 +4703,7 @@ impl FileState {
                 && call.payload["name"].as_str().is_some_and(|name| {
                     name.contains("exec") || name.contains("shell") || name.contains("terminal")
                 });
-            let receipt = exec_receipt(&payload["output"]);
+            let receipt = payload["output"].as_str().and_then(exec_receipt);
             let failed = payload["isError"] == true
                 || payload["error"].is_object()
                 || payload["error"].is_string()
@@ -4805,8 +4783,8 @@ impl FileState {
 }
 
 // 只识别执行器回执头，正文里的示例不能建立后台会话关联。
-fn exec_receipt(value: &Value) -> Option<(bool, String)> {
-    let text = value.as_str()?.trim();
+fn exec_receipt(text: &str) -> Option<(bool, String)> {
+    let text = text.trim();
     for line in text.lines() {
         let line = line.trim_end();
         if ["Chunk ID:", "Wall time:", "Original token count:"]

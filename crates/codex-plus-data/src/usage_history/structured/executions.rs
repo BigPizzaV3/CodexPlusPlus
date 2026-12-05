@@ -8,6 +8,12 @@ use std::borrow::Cow;
 const DETAIL_MS: i64 = 86_400_000;
 const LIST_MS: i64 = 7 * DETAIL_MS;
 const RETENTION_DAYS: u64 = 60;
+const MAX_CALL_ID_BYTES: usize = 8 * 1024;
+const MAX_LABEL_BYTES: usize = 4 * 1024;
+const MAX_PENDING_POLLS: usize = 4_096;
+const MAX_SEARCH_BYTES: usize = 8 * 1024;
+// Keep room for JSON escaping and Base64 encoding of a maximum-length call ID.
+const MAX_CURSOR_BYTES: usize = 128 * 1024;
 
 pub(super) fn retention_start(now: i64) -> NaiveDate {
     DateTime::from_timestamp_millis(now)
@@ -80,6 +86,32 @@ impl Item<'_> {
         self.name().rsplit('.').next() == Some("write_stdin")
     }
 
+    pub(super) fn needs_activity_payload(&self, state: &FileState) -> bool {
+        if self.is_call()
+            && (self
+                .call_id()
+                .is_none_or(|id| id.is_empty() || id.len() > MAX_CALL_ID_BYTES)
+                || self.name().len() > MAX_LABEL_BYTES
+                || self.namespace().len() > MAX_LABEL_BYTES)
+        {
+            return false;
+        }
+        match self.kind {
+            "function_call" | "custom_tool_call" if self.is_poll() => !state.exec_skills.is_empty(),
+            "function_call" | "custom_tool_call" => {
+                self.name().starts_with("mcp__")
+                    || self.namespace().starts_with("mcp__")
+                    || tool_receipts::may_read_skill(self.name())
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                self.call_id().is_some_and(|id| {
+                    state.calls.contains_key(id) || state.exec_polls.contains_key(id)
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn poll_process(&self) -> Option<u64> {
         #[derive(Deserialize)]
         struct Poll {
@@ -135,7 +167,7 @@ impl Status {
     }
 
     fn from_compact(value: &Value, shell: bool) -> Option<Self> {
-        if shell && let Some((running, process)) = exec_receipt(value) {
+        if shell && let Some((running, process)) = value.as_str().and_then(exec_receipt) {
             return if running {
                 Some(Self::Running(process.parse().ok()))
             } else {
@@ -222,10 +254,21 @@ struct Completion {
 impl Completion {
     fn from_output(output: &Value, failed: bool, shell: bool, start: i64, end: i64) -> Self {
         let compact = tool_receipts::compact(output, 0, false);
+        Self::from_metadata(&compact, output.is_null(), failed, shell, start, end)
+    }
+
+    fn from_metadata(
+        compact: &Value,
+        absent: bool,
+        failed: bool,
+        shell: bool,
+        start: i64,
+        end: i64,
+    ) -> Self {
         let status = if failed {
             Status::Failed
         } else {
-            Status::from_compact(&compact, shell).unwrap_or(if shell || output.is_null() {
+            Status::from_compact(compact, shell).unwrap_or(if shell || absent {
                 Status::Unknown
             } else {
                 Status::Completed
@@ -282,13 +325,20 @@ pub(super) struct Observation {
 
 impl Observation {
     pub(super) fn capture(item: &Item<'_>, session: &str, at: i64, now: i64) -> Option<Self> {
-        if session.is_empty() || item.name().is_empty() && item.namespace().is_empty() {
+        if session.is_empty()
+            || item.name().is_empty() && item.namespace().is_empty()
+            || item.name().len() > MAX_LABEL_BYTES
+            || item.namespace().len() > MAX_LABEL_BYTES
+        {
             return None;
         }
         let mut row = Self {
             at,
             session: session.to_owned(),
-            id: item.call_id().filter(|id| !id.is_empty())?.to_owned(),
+            id: item
+                .call_id()
+                .filter(|id| !id.is_empty() && id.len() <= MAX_CALL_ID_BYTES)?
+                .to_owned(),
             name: item.name().to_owned(),
             namespace: item.namespace().to_owned(),
             skills: Vec::new(),
@@ -298,7 +348,7 @@ impl Observation {
         Some(row)
     }
 
-    pub(super) fn compact(&mut self, now: i64) {
+    fn compact(&mut self, now: i64) {
         if self.at <= now - LIST_MS && !self.is_mcp() {
             self.name = String::new();
             self.namespace = String::new();
@@ -313,6 +363,10 @@ impl Observation {
             + self.namespace.capacity()
             + self.skills.capacity() * std::mem::size_of::<String>()
             + self.skills.iter().map(String::capacity).sum::<usize>()
+    }
+
+    pub(super) fn indexed_id_bytes(&self) -> usize {
+        self.id.len()
     }
 
     pub(super) fn classify_skill(&mut self, id: &str, timestamp: &str, payload: &Value) {
@@ -351,39 +405,69 @@ impl Observation {
     }
 }
 
+pub(super) fn push(state: &mut FileState, call: Observation) {
+    state
+        .execution_by_id
+        .insert(call.id.clone(), state.execution_calls.len());
+    state.execution_calls.push(call);
+}
+
 pub(super) fn accept_receipt(state: &mut FileState, item: &Item<'_>, at: i64, now: i64) {
     let Some(id) = item.call_id() else {
         return;
     };
     if item.is_call() && item.is_poll() {
+        if state.execution_running.is_empty() {
+            return;
+        }
         if let Some(process) = item.poll_process() {
-            let mut active = state.execution_calls.iter().filter(|call| {
-                call.session == state.session
-                    && call.at <= at
-                    && call.completion.status == Status::Running(Some(process))
-            });
+            let mut active = state
+                .execution_running
+                .range((process, 0)..=(process, usize::MAX))
+                .map(|&(_, index)| &state.execution_calls[index])
+                .filter(|call| call.session == state.session && call.at <= at);
             if let Some(call) = active.next()
                 && active.next().is_none()
             {
-                state
-                    .execution_polls
-                    .insert(id.to_owned(), (call.id.clone(), call.at, process));
+                if state.skip_executions
+                    || state.execution_polls.len() >= MAX_PENDING_POLLS
+                    || id.len() > MAX_CALL_ID_BYTES
+                {
+                    state.execution_truncated = true;
+                } else {
+                    match state.execution_polls.entry(id.to_owned()) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            state.execution_poll_bytes += id.len() + call.id.len();
+                            entry.insert((call.id.clone(), call.at, process));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            state.execution_poll_bytes = state.execution_poll_bytes
+                                - entry.get().0.capacity()
+                                + call.id.len();
+                            entry.insert((call.id.clone(), call.at, process));
+                        }
+                    }
+                }
             }
         }
         return;
     }
-    let poll = state.execution_polls.remove(id);
-    let Some(call) = state.execution_calls.iter_mut().rev().find(|call| {
-        call.session == state.session
-            && poll.as_ref().map_or(call.id == id, |(id, start, process)| {
-                call.id == *id
-                    && call.at == *start
-                    && call.completion.status == Status::Running(Some(*process))
-            })
-    }) else {
+    let poll = state.execution_polls.remove_entry(id).map(|(poll, call)| {
+        state.execution_poll_bytes -= poll.capacity() + call.0.capacity();
+        call
+    });
+    let Some(&index) = state
+        .execution_by_id
+        .get(poll.as_ref().map_or(id, |p| &p.0))
+    else {
         return;
     };
-    if at < call.at
+    let call = &mut state.execution_calls[index];
+    if call.session != state.session
+        || poll.as_ref().is_some_and(|(_, start, process)| {
+            call.at != *start || call.completion.status != Status::Running(Some(*process))
+        })
+        || at < call.at
         || call.completion.status.terminal()
         || call.at <= now - LIST_MS && !call.is_mcp()
     {
@@ -391,29 +475,91 @@ pub(super) fn accept_receipt(state: &mut FileState, item: &Item<'_>, at: i64, no
     }
     let output = item
         .output
-        .and_then(|raw| serde_json::from_str(raw.get()).ok())
-        .unwrap_or(Value::Null);
-    let completion = Completion::from_output(&output, item.failed(), call.is_shell(), call.at, at);
+        .map_or(Value::Null, tool_receipts::execution_output);
+    let completion = Completion::from_metadata(
+        &output,
+        output.is_null(),
+        item.failed(),
+        call.is_shell(),
+        call.at,
+        at,
+    );
     if poll.is_some()
         && (!completion.status.terminal()
-            || !(exec_receipt(&output).is_some_and(|(running, _)| !running)
+            || !(output
+                .as_str()
+                .and_then(exec_receipt)
+                .is_some_and(|(running, _)| !running)
                 || output["exit_code"].is_number()
                 || output["exitCode"].is_number()))
     {
         // 轮询失败不等于命令退出，只有进程退出回执才能结束原调用。
         return;
     }
+    if let Status::Running(Some(process)) = call.completion.status {
+        state.execution_running.remove(&(process, index));
+    }
     call.completion = completion;
+    if let Status::Running(Some(process)) = completion.status {
+        state.execution_running.insert((process, index));
+    }
 }
 
-pub(super) fn compact_polls(state: &mut FileState) {
-    state.execution_polls.retain(|_, (id, start, process)| {
-        state.execution_calls.iter().any(|call| {
+pub(super) fn compact(state: &mut FileState, now: i64) {
+    let cutoff = retention_start(now);
+    let before = state.execution_calls.len();
+    let mut compacted = false;
+    state.execution_calls.retain_mut(|call| {
+        if DateTime::from_timestamp_millis(call.at)
+            .unwrap()
+            .with_timezone(&Local)
+            .date_naive()
+            < cutoff
+        {
+            return false;
+        }
+        compacted |= matches!(call.completion.status, Status::Running(Some(_)))
+            && call.at <= now - LIST_MS
+            && !call.is_mcp();
+        call.compact(now);
+        true
+    });
+    if state.execution_calls.len() < before {
+        state.execution_calls.shrink_to_fit();
+        state.execution_by_id.clear();
+        state.execution_by_id.extend(
+            state
+                .execution_calls
+                .iter()
+                .enumerate()
+                .map(|(i, call)| (call.id.clone(), i)),
+        );
+        state.execution_by_id.shrink_to_fit();
+        compacted = true;
+    }
+    if compacted {
+        state.execution_running = state
+            .execution_calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, call)| match call.completion.status {
+                Status::Running(Some(process)) => Some((process, i)),
+                _ => None,
+            })
+            .collect();
+    }
+    state.execution_polls.retain(|poll, (id, start, process)| {
+        let keep = state.execution_by_id.get(id).is_some_and(|&i| {
+            let call = &state.execution_calls[i];
             call.session == state.session
                 && call.id == *id
                 && call.at == *start
                 && call.completion.status == Status::Running(Some(*process))
-        })
+        });
+        if !keep {
+            state.execution_poll_bytes -= poll.capacity() + id.capacity();
+        }
+        keep
     });
 }
 
@@ -443,6 +589,18 @@ fn default_limit() -> usize {
 
 impl ExecutionQuery {
     pub(super) fn parse(request: &Value) -> Result<Self> {
+        ensure!(
+            request["search"]
+                .as_str()
+                .is_none_or(|s| s.len() <= MAX_SEARCH_BYTES),
+            "工具搜索词过长"
+        );
+        ensure!(
+            request["cursor"]
+                .as_str()
+                .is_none_or(|s| s.len() <= MAX_CURSOR_BYTES),
+            "工具游标过长"
+        );
         let mut query = Self::deserialize(request)?;
         ensure!(
             query.start_at < query.end_at
@@ -476,7 +634,8 @@ impl ExecutionQuery {
         };
         let cursor: Cursor = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor)?)?;
         ensure!(
-            super::super::normalize_session_id(&cursor.1).is_some() && !cursor.2.is_empty(),
+            super::super::normalize_session_id(&cursor.1).is_some()
+                && (1..=MAX_CALL_ID_BYTES).contains(&cursor.2.len()),
             "工具游标无效"
         );
         Ok(Some(cursor))
@@ -937,6 +1096,21 @@ mod tests {
     }
 
     #[test]
+    fn query_bounds_cover_search_and_round_trip_large_call_id() -> Result<()> {
+        let read = |search: &str, cursor: &str| {
+            ExecutionQuery::parse(&json!({"startAt":1,"endAt":2,"revision":0,
+                "search":search,"cursor":cursor}))
+        };
+        let id = "\u{0001}".repeat(MAX_CALL_ID_BYTES);
+        let cursor =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Cursor(1, PARENT.into(), id.clone()))?);
+        assert_eq!(read(&"查".repeat(1_000), &cursor)?.cursor()?.unwrap().2, id);
+        assert!(read(&"a".repeat(MAX_SEARCH_BYTES + 1), &cursor).is_err());
+        assert!(read("tool", &"a".repeat(MAX_CURSOR_BYTES + 1)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn execution_list_matches_direct_and_background_receipts_without_copying_bodies() -> Result<()>
     {
         let now = Local::now().timestamp_millis();
@@ -1059,6 +1233,65 @@ mod tests {
         assert!(state.tools.is_empty());
         assert!(!complete.to_string().contains("private-"));
         Ok(())
+    }
+
+    #[test]
+    fn bounded_polls_require_an_unambiguous_running_call() {
+        let now = Local::now().timestamp_millis();
+        let mut state = FileState {
+            session: PARENT.into(),
+            ..FileState::default()
+        };
+        let mut original = observed(PARENT, "started", now - 10, "exec_command", "");
+        original.completion.status = Status::Running(Some(7));
+        push(&mut state, original);
+        state.execution_running.insert((7, 0));
+        let raw = |id: &str| {
+            format!(
+                r#"{{"type":"function_call","call_id":"{id}","name":"write_stdin","arguments":{{"session_id":7}}}}"#
+            )
+        };
+        for i in 0..MAX_PENDING_POLLS {
+            accept_receipt(
+                &mut state,
+                &serde_json::from_str(&raw(&i.to_string())).unwrap(),
+                now,
+                now,
+            );
+        }
+        let before = state.execution_poll_bytes;
+        accept_receipt(
+            &mut state,
+            &serde_json::from_str(&raw("overflow")).unwrap(),
+            now,
+            now,
+        );
+        assert_eq!(state.execution_polls.len(), MAX_PENDING_POLLS);
+        assert_eq!(state.execution_poll_bytes, before);
+        assert!(state.execution_truncated);
+        let last = r#"{"type":"function_call_output","call_id":"0","output":{"exit_code":0}}"#;
+        accept_receipt(&mut state, &serde_json::from_str(last).unwrap(), now, now);
+        assert_eq!(state.execution_calls[0].completion.status, Status::Success);
+        assert_eq!(state.execution_calls[0].completion.duration, Some(10));
+        compact(&mut state, now);
+        assert!(state.execution_polls.is_empty());
+        assert_eq!(state.execution_poll_bytes, 0);
+
+        for name in ["first", "second"] {
+            let mut call = observed(PARENT, name, now, "exec_command", "");
+            call.completion.status = Status::Running(Some(7));
+            state
+                .execution_running
+                .insert((7, state.execution_calls.len()));
+            push(&mut state, call);
+        }
+        accept_receipt(
+            &mut state,
+            &serde_json::from_str(&raw("ambiguous")).unwrap(),
+            now,
+            now,
+        );
+        assert!(state.execution_polls.is_empty());
     }
 
     #[test]
