@@ -665,10 +665,12 @@ describe("provider preparation", () => {
       source.indexOf("  /** 把 append")).replaceAll("await import(url)", "await importModule(url)");
     const atom = {};
     const manager = { forHost: (hostId: string) => ({ hostId }) };
-    const discover = new Function("codexPlusFindAppScope", "document", "importModule",
+    const discover = new Function("codexPlusFindAppScope", "codexPlusFindAppScopeViaModules", "document", "importModule",
       "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
       `let codexPlusManagerAtom = null; ${body}\nreturn codexPlusAppServerClient;`)(
       () => ({ get: (candidate: unknown) => candidate === atom ? manager : null }),
+      // 模块缓存探测本用例未命中（fixture 只有 numeric-chunk fallback），走 null 让流程继续。
+      async () => null,
       { scripts: [{ src: "https://fixture/assets/123.abc123.js" }] },
       async () => ({ __webpack_require__: { m: { fixture: function () {
         throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");

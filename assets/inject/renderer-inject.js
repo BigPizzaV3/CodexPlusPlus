@@ -34689,6 +34689,99 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return null;
   }
 
+  // issue #3465/#3466/#3473（治本）：26.1201 起 AppServer scope 彻底离开 React hook 链
+  // （实测全树 10023 个 fiber、158 个带 get 的 hook 状态里没有一个挂 scope），fiber 探测
+  // 无论怎么放宽都必然失败。scope 现在由 signal 框架在模块内部创建并持有（node.key 形如
+  // "/local/<workspaceId>"，实例形状 {get,set,watch,node,query,chain,...}），作为模块单例
+  // 存在于 rspack 模块缓存里。所以治本通道是：入口 chunk → __webpack_require__ → 已执行
+  // 模块缓存（req.c）→ 按能力识别 scope 实例。找到后与旧版完全同构：scope.get(managerAtom)
+  // → manager.forHost(hostId)，下游逻辑零改动。
+  function codexPlusModuleScopeLooksReal(value) {
+    if (!value || typeof value !== "object" && typeof value !== "function") return false;
+    if (typeof value.get !== "function") return false;
+    // node 是 signal 树节点（有 key / signalBindings），MotionValue 等干扰对象没有它。
+    if (!value.node || typeof value.node !== "object") return false;
+    return typeof value.watch === "function" || typeof value.set === "function"
+      || typeof value.when === "function" || value.chain != null;
+  }
+
+  let codexPlusModuleScopePromise = null;
+  let codexPlusModuleScopeFailedAt = 0;
+  const codexPlusModuleScopeRetryDelayMs = 8000;
+
+  async function codexPlusRequireFromEntryScripts() {
+    // 入口 chunk（页面 <script> 直载的那几个）里任意一个都挂着共享的 rspack runtime。
+    // import 同一 URL 有模块缓存，重复调用廉价；拿到 require 后也按 URL 记住。
+    const sources = Array.from(document.scripts || []).map((script) => script.src)
+      .filter((url) => /\/assets\/[^/]+\.js$/.test(url));
+    for (const url of sources) {
+      try {
+        const namespace = await import(/* webpackIgnore: true */ url);
+        const req = namespace?.__webpack_require__;
+        if (req && typeof req === "function" && req.c && req.m) return req;
+      } catch {
+        // 块未落地或不可 import，继续下一个候选。
+      }
+    }
+    return null;
+  }
+
+  function codexPlusFindScopeInModuleCache(req) {
+    // 只扫已执行模块的缓存导出（scope 宿主模块必然已执行——React 树正在消费它），
+    // 顶层 + 一层嵌套，命中即停。不执行任何工厂、不 fetch 任何懒加载分块（#1960 的教训）。
+    const cached = req.c;
+    if (!cached || typeof cached !== "object") return null;
+    const looksReal = (value) => {
+      if (!codexPlusModuleScopeLooksReal(value)) return false;
+      // 顶层工作区 scope 的 node.key 形如 "/local/<uuid>"；至少要有 string key 才是 signal 根。
+      return typeof value.node.key === "string" || value.node.signalBindings != null;
+    };
+    for (const id of Object.keys(cached)) {
+      const exports = cached[id]?.exports;
+      if (!exports || typeof exports !== "object") continue;
+      let values;
+      try { values = Object.values(exports); } catch { continue; }
+      for (const value of values) {
+        if (looksReal(value)) return value;
+        if (!value || typeof value !== "object") continue;
+        let nested;
+        try { nested = Object.values(value).slice(0, 80); } catch { continue; }
+        for (const inner of nested) {
+          if (looksReal(inner)) return inner;
+        }
+      }
+    }
+    return null;
+  }
+
+  async function codexPlusFindAppScopeViaModules() {
+    if (codexPlusModuleScopePromise) return await codexPlusModuleScopePromise;
+    if (Date.now() - codexPlusModuleScopeFailedAt < codexPlusModuleScopeRetryDelayMs) return null;
+    codexPlusModuleScopePromise = (async () => {
+      const req = await codexPlusRequireFromEntryScripts();
+      if (!req) return null;
+      return codexPlusFindScopeInModuleCache(req);
+    })();
+    try {
+      const scope = await codexPlusModuleScopePromise;
+      if (scope) {
+        sendCodexPlusDiagnostic?.("app_scope_module_probe_located", {
+          nodeKey: scope.node?.key != null ? String(scope.node.key).slice(0, 80) : null,
+        });
+      }
+      return scope;
+    } catch (error) {
+      return null;
+    } finally {
+      // 失败不长期缓存 promise（scope 可能稍后就绪），但用退避时间戳防止高频重试。
+      const settled = await codexPlusModuleScopePromise.catch(() => null);
+      if (!settled) {
+        codexPlusModuleScopeFailedAt = Date.now();
+        codexPlusModuleScopePromise = null;
+      }
+    }
+  }
+
   // issue #3044：新版 Codex（rolldown + ESM 分块）把管理器原子从 app-initial-* 搬到
   // app-shared-*，导出名每次构建都变。旧逻辑只按块名和数字分块找，全部落空后报
   // 「版本不兼容」。改为按能力识别：遍历候选 ESM 块的全部导出，认「scope.get 出来的
@@ -34726,7 +34819,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   async function codexPlusAppServerClient(hostId = "local") {
-    const scope = codexPlusFindAppScope();
+    // 治本通道优先：26.1201 起 scope 只活在模块缓存里，fiber 探测必然失败；
+    // 旧版 scope 仍在 hook 链上（模块探测扫不到），所以两者都要，模块优先。
+    const scope = await codexPlusFindAppScopeViaModules() || codexPlusFindAppScope();
     if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
     const managerFrom = (atom) => {
       try {
