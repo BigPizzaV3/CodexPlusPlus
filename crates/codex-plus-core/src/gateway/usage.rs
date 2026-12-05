@@ -189,6 +189,16 @@ impl UsageStore {
         self.summary_with_catalog(today, days, gateway, None)
     }
 
+    /// 是否存在「已删除且无价格存档」的供应商行：只有这种行才需要公开价格表兜底。
+    /// 给轮询调用方用：为真才去读价格表缓存，避免高频路径无谓读盘。
+    pub fn needs_public_price_fallback(&self, gateway: &GatewaySettings) -> anyhow::Result<bool> {
+        let file = self.load()?;
+        Ok(file.days.values().flatten().any(|row| {
+            gateway.provider(&row.provider_id).is_none()
+                && !gateway.forgotten_prices.contains_key(&row.provider_id)
+        }))
+    }
+
     /// 同 [`Self::summary`]，但供应商现价、存档价都拿不到时按公开价格表（models.dev）兜底估算，
     /// 让旧版（2.9.5 之前）就已退出、没有价格存档的账号的历史用量也能显示费用（#3464）。
     pub fn summary_with_catalog(
@@ -215,6 +225,9 @@ impl UsageStore {
             );
         }
         let mut dated_counts = BTreeMap::new();
+        // 公开价格表兜底的按模型查询缓存：多天多行重复模型不再反复线性扫全表。
+        let mut fallback_price_cache: std::collections::HashMap<&str, Option<ProviderPrice>> =
+            std::collections::HashMap::new();
         for (day, rows) in &file.days {
             if rows.is_empty() {
                 continue;
@@ -237,17 +250,25 @@ impl UsageStore {
             for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
+                // 供应商现价、存档价都拿不到时才考虑公开价格表（models.dev，美元）兜底：
+                // 仅限已删除（退出/移除）且没有任何价格存档的供应商，用户刻意不配价的
+                // 在用供应商不兜底，避免被强行按美元公开价计费，也无法通过清空单价关闭估算（#3464）。
                 let price = match gateway.provider(&row.provider_id) {
-                    Some(provider) => provider.price_for(&row.model),
-                    None => gateway.forgotten_price_for(&row.provider_id, &row.model),
+                    Some(provider) => provider.price_for(&row.model).cloned(),
+                    None => gateway
+                        .forgotten_price_for(&row.provider_id, &row.model)
+                        .cloned()
+                        .or_else(|| {
+                            if gateway.forgotten_prices.contains_key(&row.provider_id) {
+                                return None;
+                            }
+                            fallback_price_cache
+                                .entry(row.model.as_str())
+                                .or_insert_with(|| public_price_for(catalog, &row.model))
+                                .clone()
+                        }),
                 };
-                // 供应商现价、存档价都拿不到（如旧版就退出、没赶上价格存档的账号）：
-                // 按公开价格表（models.dev，美元）兜底估算（#3464）。
-                let mut public_price = None;
-                let price = price.or_else(|| {
-                    public_price = public_price_for(catalog, &row.model);
-                    public_price.as_ref()
-                });
+                let price = price.as_ref();
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -728,6 +749,57 @@ mod tests {
         assert_eq!(summary.costs.len(), 1);
         assert_eq!(summary.costs[0].currency, "USD");
         assert!((summary.costs[0].amount - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn public_price_fallback_skips_active_provider_and_keeps_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        record_entry_in(&store, &entry(Some("claude"), "relay", 1_000_000, 0, 0)).unwrap();
+        let day = local_day(1_790_000_000_000);
+        let catalog = crate::model_pricing::PriceCatalog::parse(
+            r#"{"ds": {"id": "ds", "name": "DS", "models": {"deepseek-v4-pro": {"id": "deepseek-v4-pro", "cost": {"input": 1.0, "output": 4.0, "cache_read": 0.2}, "limit": {"context": 128000}}}}}"#,
+        )
+        .unwrap();
+
+        // 在用供应商刻意不配价：不按公开价兜底，用户可通过清空单价关闭估算。
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "relay".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        ));
+        let summary = store
+            .summary_with_catalog(&day, Some(7), &gateway, Some(&catalog))
+            .unwrap();
+        assert!(summary.costs.is_empty());
+
+        // 已删除且有价格存档：按存档原价估算，不被公开价覆盖。
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "relay".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        );
+        provider.price = Some(ProviderPrice {
+            currency: "cny".to_string(),
+            input: 2.0,
+            cached_input: 0.5,
+            output: 8.0,
+        });
+        gateway.providers.clear();
+        gateway.providers.push(provider);
+        assert!(super::super::apply::forget_provider_in(&mut gateway, "relay"));
+        assert!(gateway.provider("relay").is_none());
+        let summary = store
+            .summary_with_catalog(&day, Some(7), &gateway, Some(&catalog))
+            .unwrap();
+        assert_eq!(summary.costs.len(), 1);
+        assert_eq!(summary.costs[0].currency, "CNY");
+        assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
     }
 
     fn entry(

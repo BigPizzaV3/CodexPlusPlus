@@ -3157,17 +3157,41 @@ mod tests {
 pub async fn load_gateway_usage(
     range: String,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
-    // 公开价格表（models.dev）兜底：供应商现价、存档价都拿不到的旧记录也能估算费用（#3464）。
-    // 表有本地缓存（一天）时基本不耗时；下载失败不阻塞用量展示，只是费用退回旧行为。
-    let catalog = codex_plus_core::model_pricing::load_catalog(false).await.ok();
-    tauri::async_runtime::spawn_blocking(move || load_gateway_usage_blocking(&range, catalog.as_ref().map(|(catalog, _)| catalog)))
+    tauri::async_runtime::spawn_blocking(move || load_gateway_usage_blocking(&range))
         .await
         .unwrap_or_else(|error| failed(&format!("读取用量失败：{error}"), None))
 }
 
+/// 带时效的公开价格表内存缓存：轮询路径反复命中时不再每次同步读盘反序列化数 MB JSON。
+fn usage_public_catalog() -> Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>)>> =
+        std::sync::Mutex::new(None);
+    const TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    let mut guard = CACHE.lock().ok()?;
+    if let Some((at, catalog)) = guard.as_ref() {
+        if at.elapsed() < TTL {
+            return catalog.clone();
+        }
+    }
+    let catalog = codex_plus_core::model_pricing::cached_catalog().map(std::sync::Arc::new);
+    *guard = Some((std::time::Instant::now(), catalog.clone()));
+    catalog
+}
+
+/// 缓存缺失时后台拉一次价格表：本次不带兜底费用，下次轮询命中本地缓存后就有了。
+fn warm_public_catalog() {
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let _ = codex_plus_core::model_pricing::load_catalog(false).await;
+        WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 fn load_gateway_usage_blocking(
     range: &str,
-    catalog: Option<&codex_plus_core::model_pricing::PriceCatalog>,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
     use codex_plus_core::gateway::usage::{UsageStore, local_day};
     let days = match range {
@@ -3181,7 +3205,28 @@ fn load_gateway_usage_blocking(
         .map(|value| value.as_millis() as u64)
         .unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default();
-    match UsageStore::default().summary(&local_day(now), days, &gateway) {
+    let store = UsageStore::default();
+    // 公开价格表（models.dev）兜底（#3464）：仅当确实存在「已删除且无价格存档」的供应商行时才读
+    // 本地缓存（阻塞线程、只读盘不联网）；缓存缺失时只后台预热一次，绝不在轮询路径等待网络。
+    let needs_public_fallback = store
+        .needs_public_price_fallback(&gateway)
+        .unwrap_or(false);
+    let catalog = if needs_public_fallback {
+        match usage_public_catalog() {
+            Some(catalog) => Some(catalog),
+            None => {
+                warm_public_catalog();
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let result = match catalog.as_deref() {
+        Some(catalog) => store.summary_with_catalog(&local_day(now), days, &gateway, Some(catalog)),
+        None => store.summary(&local_day(now), days, &gateway),
+    };
+    match result {
         Ok(summary) => ok("用量已加载。", Some(summary)),
         Err(error) => failed(&format!("读取用量失败：{error:#}"), None),
     }
