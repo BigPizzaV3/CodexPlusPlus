@@ -186,6 +186,18 @@ impl UsageStore {
         days: Option<u32>,
         gateway: &GatewaySettings,
     ) -> anyhow::Result<UsageSummary> {
+        self.summary_with_catalog(today, days, gateway, None)
+    }
+
+    /// 同 [`Self::summary`]，但供应商现价、存档价都拿不到时按公开价格表（models.dev）兜底估算，
+    /// 让旧版（2.9.5 之前）就已退出、没有价格存档的账号的历史用量也能显示费用（#3464）。
+    pub fn summary_with_catalog(
+        &self,
+        today: &str,
+        days: Option<u32>,
+        gateway: &GatewaySettings,
+        catalog: Option<&crate::model_pricing::PriceCatalog>,
+    ) -> anyhow::Result<UsageSummary> {
         let file = self.load()?;
         let today_date = Date::parse(today, &Iso8601::DATE)?;
         let first = days.map(|days| {
@@ -229,6 +241,13 @@ impl UsageStore {
                     Some(provider) => provider.price_for(&row.model),
                     None => gateway.forgotten_price_for(&row.provider_id, &row.model),
                 };
+                // 供应商现价、存档价都拿不到（如旧版就退出、没赶上价格存档的账号）：
+                // 按公开价格表（models.dev，美元）兜底估算（#3464）。
+                let mut public_price = None;
+                let price = price.or_else(|| {
+                    public_price = public_price_for(catalog, &row.model);
+                    public_price.as_ref()
+                });
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -360,6 +379,21 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     let mut costs = Vec::new();
     add_cost(&mut costs, price, &counts);
     costs.pop()
+}
+
+/// 按公开价格表（models.dev）兜底查一个模型的估算价格；表格没给或没传时为空。
+/// 查询不带供应商地址：退出后没有原地址可对，走价格表按模型名的全表匹配。
+fn public_price_for(
+    catalog: Option<&crate::model_pricing::PriceCatalog>,
+    model: &str,
+) -> Option<ProviderPrice> {
+    let matched = catalog?.lookup("", model)?;
+    Some(ProviderPrice {
+        currency: matched.currency,
+        input: matched.input,
+        cached_input: matched.cached_input,
+        output: matched.output,
+    })
 }
 
 /// 按每百万 token 的价格估算费用：未命中缓存的输入、命中缓存的输入、输出分别计价。
@@ -670,6 +704,30 @@ mod tests {
         assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
         // 没存档的供应商（没填过价格）照旧没有费用。
         assert!(gateway.forgotten_price_for("codex-relay", "gpt-6.1-sol").is_none());
+    }
+
+    #[test]
+    fn costs_fall_back_to_public_price_catalog_without_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        record_entry_in(&store, &entry(Some("claude"), "ds", 1_000_000, 0, 0)).unwrap();
+
+        let day = local_day(1_790_000_000_000);
+        // 旧版（2.9.5 之前）就退出登录的账号：供应商不在了，也没有价格存档。
+        let gateway = GatewaySettings::default();
+        assert!(store.summary(&day, Some(7), &gateway).unwrap().costs.is_empty());
+
+        // 传入公开价格表后按 models.dev 的美元价兜底估算。
+        let catalog = crate::model_pricing::PriceCatalog::parse(
+            r#"{"ds": {"id": "ds", "name": "DS", "models": {"deepseek-v4-pro": {"id": "deepseek-v4-pro", "cost": {"input": 1.0, "output": 4.0, "cache_read": 0.2}, "limit": {"context": 128000}}}}}"#,
+        )
+        .unwrap();
+        let summary = store
+            .summary_with_catalog(&day, Some(7), &gateway, Some(&catalog))
+            .unwrap();
+        assert_eq!(summary.costs.len(), 1);
+        assert_eq!(summary.costs[0].currency, "USD");
+        assert!((summary.costs[0].amount - 1.0).abs() < 1e-9);
     }
 
     fn entry(
