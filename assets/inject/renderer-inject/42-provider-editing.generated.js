@@ -1767,6 +1767,7 @@ ${key} = ${value}`]);
     failureLabel: () => failureLabel,
     filterSessions: () => filterSessions,
     foreignCompactionDropped: () => foreignCompactionDropped,
+    formatCredits: () => formatCredits,
     formatElapsed: () => formatElapsed,
     formatMoney: () => formatMoney,
     formatQueueWait: () => formatQueueWait,
@@ -3010,7 +3011,7 @@ ${count + 1}`;
   }
   function priceFromDraft(draft) {
     const price = { currency: draft.priceCurrency || "CNY", input: priceNumber(draft.priceInput), cachedInput: priceNumber(draft.priceCached), output: priceNumber(draft.priceOutput) };
-    return price.input || price.cachedInput || price.output ? price : null;
+    return price.currency === "CREDITS" || price.input || price.cachedInput || price.output ? price : null;
   }
   var DIRECT_PROXY = "direct";
   function isDirectProxy(proxy) {
@@ -3068,7 +3069,11 @@ ${count + 1}`;
         return `${currency.toUpperCase()} `;
     }
   }
+  function formatCredits(amount) {
+    return tf("{0} 积分", [Number(amount.toPrecision(8))]);
+  }
   function formatMoney(amount, currency) {
+    if (currency.toUpperCase() === "CREDITS") return formatCredits(amount);
     return `${currencySymbol(currency)}${amount.toFixed(2)}`;
   }
   function cacheHitRate(counts) {

@@ -78,7 +78,7 @@ test("DeepSeek 等厂商的卡片余额和「用量」页共用一份查询，�
   assert.match(billingLine, /loadProviderBalances\(\(\) => invoke<[^>]+>\("load_gateway_balances"\), \{ force \}\)/);
   assert.match(usage, /loadProviderBalances\(\r?\n?\s*\(\) => invoke<[^>]+>\("load_gateway_balances"\),\r?\n?\s*\{ force, maxAge: null \},/);
   assert.doesNotMatch(usage, /memo\.balances/);
-  assert.match(commands, /balance_api: codex_plus_core::gateway::balance::has_balance_api\(relay\),/);
+  assert.match(commands, /balance_api: codex_plus_core::gateway::balance::has_balance_api\(relay\)\s*\|\|\s*credit_billing,/);
 });
 
 test("new-api 访问令牌：详情里可设置，弹窗用密码框、只显示打码，命令已注册", () => {
