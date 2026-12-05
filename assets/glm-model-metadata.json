@@ -193,11 +193,9 @@
       "slug": "glm-5v-turbo",
       "display_name": "GLM-5V-Turbo",
       "description": "Zhipu native multimodal coding base model (2026-04), vision + coding, 200K context; not part of GLM Coding Plan",
-      "default_reasoning_level": "max",
+      "default_reasoning_level": "high",
       "supported_reasoning_levels": [
-        { "effort": "low", "description": "Light reasoning" },
-        { "effort": "high", "description": "Enhanced reasoning" },
-        { "effort": "max", "description": "Deep reasoning (default)" }
+        { "effort": "high", "description": "Enhanced reasoning (thinking.type enabled/disabled switch)" }
       ],
       "shell_type": "shell_command",
       "visibility": "list",
