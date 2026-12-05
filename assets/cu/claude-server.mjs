@@ -579,6 +579,21 @@ async function toDisplayPoint(coord, label = "coordinate", refShot = lastScreens
   return [Math.round(ex) + (d.originX ?? 0), Math.round(ey) + (d.originY ?? 0)];
 }
 
+function readScreenLockState() {
+  try {
+    const state = cu.appScoped?.sessionGuardState?.();
+    return {
+      screenLocked: Boolean(state?.screenLocked),
+      secureInputPid: state?.secureInputPid ?? null,
+    };
+  } catch {
+    return { screenLocked: false, secureInputPid: null };
+  }
+}
+
+const SCREEN_LOCKED_ERR =
+  "The Mac screen is currently LOCKED (screenLocked: true). macOS blocks keyboard/mouse input and window-level Accessibility while locked — unlock the Mac and retry.";
+
 async function captureFullScreen({ scale = 1 } = {}) {
   const s = validateScale(scale, 1);
   const d = await currentDisplay();
@@ -621,6 +636,11 @@ async function captureFullScreen({ scale = 1 } = {}) {
 
   const ptsPer100 = Math.round((100 * d.width) / frameW);
   const notes = [];
+  if (readScreenLockState().screenLocked) {
+    notes.push(
+      "Warning: the Mac screen is currently LOCKED (screenLocked: true). The captured image may show the lock screen or a black frame, and input actions are blocked until unlocked.",
+    );
+  }
   if (s < 1) {
     notes.push(`${s}-scale view; coordinate frame: ${frameW}x${frameH}.`);
   }
@@ -1142,18 +1162,21 @@ async function ensureManualAccessibility(bundleId, windowId) {
         ? await withRunLoopPump(() => cu.appScoped.windowOwner(windowId))
         : null;
     const key = `${bundleId}:${owner?.pid ?? "nopid"}`;
-    if (manualAxEnabledPids.has(key)) return;
+    if (manualAxEnabledPids.has(key)) return false;
     const res = await withRunLoopPump(() => cu.appScoped.setManualAccessibility(bundleId, true));
-    if (res === "failed") return;
+    if (res === "failed") return false;
     manualAxEnabledPids.add(key);
-    if (res === "unsupported" || windowId === undefined) return;
+    if (res === "unsupported" || windowId === undefined) return true;
     const deadline = Date.now() + 450;
     while (Date.now() < deadline) {
       const ready = await withRunLoopPump(() => cu.appScoped.webPageHasContent(bundleId, windowId));
-      if (ready) return;
+      if (ready) return true;
       await sleep(50);
     }
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function wakeCompositorIfAvailable(bundleId, windowId) {
@@ -1275,8 +1298,9 @@ async function handleAppScreenshot(args) {
     );
   }
 
-  await ensureManualAccessibility(bundleId, windowId);
+  const justEnabledAx = await ensureManualAccessibility(bundleId, windowId);
   await wakeCompositorIfAvailable(bundleId, windowId);
+  const { screenLocked } = readScreenLockState();
 
   const bounds = winInfo?.bounds || { w: 1280, h: 800 };
   const [frameW, frameH] = fitToLongEdge(bounds.w, bounds.h, MAX_LONG_EDGE);
@@ -1297,6 +1321,30 @@ async function handleAppScreenshot(args) {
       cursorX: lastPt?.x,
       cursorY: lastPt?.y,
     });
+    // WKWebView / Electron 首次开启无障碍后页面 AX 树可能尚未就绪（只露出左上角 3 个窗口按钮），
+    // 短暂等待后再抓一次即可拿到完整页面控件树，避免必须手动截两次。
+    if (
+      !screenLocked &&
+      (justEnabledAx || !prevSnap) &&
+      Array.isArray(cap.axSummary) &&
+      cap.axSummary.length <= 3
+    ) {
+      await sleep(280);
+      try {
+        const retryCap = await runCaptureWorker({
+          op: "window",
+          bundleId,
+          windowId,
+          outW,
+          outH,
+          cursorX: lastPt?.x,
+          cursorY: lastPt?.y,
+        });
+        if (Array.isArray(retryCap.axSummary) && retryCap.axSummary.length > cap.axSummary.length) {
+          cap = retryCap;
+        }
+      } catch {}
+    }
   } catch (workerErr) {
     try {
       const fbB64 = await fallbackScreencapture(
@@ -1341,6 +1389,11 @@ async function handleAppScreenshot(args) {
   const mimeType = b64?.startsWith("/9j/") ? "image/jpeg" : "image/png";
 
   const notes = [];
+  if (screenLocked) {
+    notes.push(
+      "Warning: the Mac screen is currently LOCKED (screenLocked: true). macOS blocks window-level Accessibility while locked, so <ax-summary> may be empty and background actions will fail until the Mac is unlocked.",
+    );
+  }
   notes.push(
     `Window ${resolvedId} of ${bundleId}` +
       (winInfo?.rawTitle ? ` ("${winInfo.rawTitle}")` : "") +
@@ -1473,6 +1526,9 @@ async function handleAppAxFind(args) {
 }
 
 async function dispatchAppAction(bundleId, args, intent) {
+  if (readScreenLockState().screenLocked) {
+    return errText(SCREEN_LOCKED_ERR);
+  }
   const windowId = await resolveWindowId(bundleId, args.window_id);
   if (windowId === undefined) {
     return errText(`No window found for "${bundleId}". Call app_list_windows or open_application first.`);
@@ -1565,7 +1621,12 @@ async function dispatchAppAction(bundleId, args, intent) {
   let typeSpoofTarget = null;
   let typeSpoofed = false;
   let typeActionDelivered = false;
-  if (intent.kind === "type" && typeof intent.text === "string" && intent.text.length > 0 && appHelper.available) {
+  if (
+    intent.kind === "type" &&
+    typeof intent.text === "string" &&
+    (intent.text.length > 0 || intent.mode === "replace") &&
+    appHelper.available
+  ) {
     try {
       const owner = await withRunLoopPump(() => cu.appScoped.windowOwner(windowId));
       if (owner && owner.bundleId === bundleId) {
@@ -1640,17 +1701,38 @@ async function dispatchAppAction(bundleId, args, intent) {
           chromiumMouseRoute: "no_activation",
         };
 
-        // mode: "replace" 且无聚焦文本时，先发 Cmd+A 再输入
-        if (intent.kind === "type" && intent.mode === "replace" && reasonCode === "no_focused_text") {
-          try {
-            await appHelper.call("dispatchRaw", {
-              ...baseReq,
-              kind: "key",
-              keyName: "a",
-              modifiers: ["cmd"],
-              partOfTextWrite: true,
-            });
-          } catch {}
+        // mode: "replace" 降级到 cgevent 时，WKWebView / 原生后台应用会忽略原始 Cmd+A；
+        // 优先经菜单栏点「编辑 → 全选 / Edit → Select All」（此时外层已持有 keyWindowSpoof），
+        // 菜单项不存在时再回退原始 Cmd+A。
+        if (intent.kind === "type" && intent.mode === "replace") {
+          let selectedViaMenu = false;
+          for (const menuPath of [
+            ["Edit", "Select All"],
+            ["编辑", "全选"],
+          ]) {
+            try {
+              const mRes = await withRunLoopPump(() =>
+                cu.appScoped.menu(bundleId, JSON.stringify({ mode: "press", path: menuPath })),
+              );
+              if (mRes?.outcome === "ok") {
+                selectedViaMenu = true;
+                await sleep(60);
+                break;
+              }
+            } catch {}
+          }
+          if (!selectedViaMenu) {
+            try {
+              await appHelper.call("dispatchRaw", {
+                ...baseReq,
+                kind: "key",
+                keyName: "a",
+                modifiers: ["cmd"],
+                partOfTextWrite: true,
+              });
+              await sleep(40);
+            } catch {}
+          }
         }
 
         let rawRes;
@@ -1691,6 +1773,12 @@ async function dispatchAppAction(bundleId, args, intent) {
             // 等跨进程 WebView / 渲染器排空键击队列后再在 finally 里释放 keyWindowSpoof
             await sleep(250);
           }
+        } else if (rawPayload.kind === "type" && rawPayload.text === "" && intent.mode === "replace") {
+          rawRes = await appHelper.call(
+            "dispatchRaw",
+            { ...baseReq, kind: "key", keyName: "backspace", modifiers: [], partOfTextWrite: true },
+            10000,
+          );
         } else {
           rawRes = await appHelper.call("dispatchRaw", { ...baseReq, ...rawPayload }, 20000);
         }
@@ -1840,6 +1928,9 @@ async function handleAppMenu(args) {
 }
 
 async function handleAppBringToCurrentSpace(args) {
+  if (readScreenLockState().screenLocked) {
+    return errText(SCREEN_LOCKED_ERR);
+  }
   const bundleId = await resolveAppBundleId(args.app);
   const windowId = Number(args.window_id);
   if (!Number.isInteger(windowId)) {
@@ -2740,6 +2831,14 @@ function checkFullScreenGate(toolName) {
 // ── 全屏动作分发（供单步工具和 computer_batch 复用）─────────────────────────────
 
 async function runSingleFullScreenAction(actionName, args, refShot) {
+  const isReadOnlyOrWait =
+    actionName === "screenshot" ||
+    actionName === "zoom" ||
+    actionName === "wait" ||
+    actionName === "cursor_position";
+  if (!isReadOnlyOrWait && readScreenLockState().screenLocked) {
+    return errText(SCREEN_LOCKED_ERR);
+  }
   switch (actionName) {
     case "screenshot":
       return await captureFullScreen({ scale: args.scale });
@@ -3064,10 +3163,13 @@ async function handleToolCall(name, args = {}) {
       return okText(`Copied ${text.length} characters to clipboard`);
     }
     case "check_permissions": {
+      const lockState = readScreenLockState();
       return okText(
         JSON.stringify({
           accessibility: cu.tcc.checkAccessibility(),
           screenRecording: cu.tcc.checkScreenRecording(),
+          screenLocked: lockState.screenLocked,
+          ...(lockState.secureInputPid ? { secureInputPid: lockState.secureInputPid } : {}),
           mode: currentModeName(),
           defaultMode: readConfiguredDefaultMode(),
           backgroundRawInput: appHelper.available,
