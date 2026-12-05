@@ -62,10 +62,11 @@ enum Event {
 
 /// 浏览器能力的 MCP 服务入口。
 pub fn serve() -> anyhow::Result<()> {
-    // JS 档：浏览器已并入 codex-plus-cu 的 `js` 工具（和 Codex 一样，一个 cua_repl 同时开
-    // 桌面与浏览器）。这里只完成握手、不暴露工具，也不拉 cua-repl，免得两个进程抢同一批标签。
-    // 客户端里的注册不用改：切回离散工具档后，新会话照常拿到这些工具。
-    if crate::computer_use_proxy::CuMode::current() == crate::computer_use_proxy::CuMode::Js {
+    // Codex JS 档：浏览器已并入 codex-plus-cu 的 `js` 工具（和 Codex 一样，一个 cua_repl 同时开
+    // 桌面与浏览器）。切到 Claude Desktop 包或离散工具档时，浏览器仍由本 server 单独提供。
+    if crate::computer_use::CuPackage::current() == crate::computer_use::CuPackage::Codex
+        && crate::computer_use_proxy::CuMode::current() == crate::computer_use_proxy::CuMode::Js
+    {
         return serve_merged();
     }
     let runtime = crate::computer_use::locate_runtime()?

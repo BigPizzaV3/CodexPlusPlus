@@ -39,11 +39,19 @@ test("提示文案是整句：不以逗号开头，也不把一句话拆成几�
 test("各操作共用 runExclusive 上锁 / 记 busy / 丢弃卸载后的结果，不再各写一遍", () => {
   assert.equal(page.match(/lock\.current = true;/g)?.length, 1);
   assert.equal(page.match(/setBusy\(""\);/g)?.length, 1);
-  for (const name of ["changeApprovalMode", "changeCuMode", "changePip", "forgetApproval", "loadStatus", "openChatGpt", "mutateTarget", "addCustomTarget", "renameCustomTarget", "removeCustomTarget", "runCheck"]) {
+  for (const name of ["changeApprovalMode", "changeCuMode", "changeCuPackage", "changePip", "forgetApproval", "loadStatus", "openChatGpt", "mutateTarget", "addCustomTarget", "renameCustomTarget", "removeCustomTarget", "runCheck"]) {
     const start = page.indexOf(`const ${name} =`);
     assert.ok(start >= 0, name);
     // 到下一个 const 声明为止就是这个操作的函数体。
     const body = page.slice(start, page.indexOf("\n  const ", start + 10));
     assert.match(body, /runExclusive\(|saveSetting\(/, name);
   }
+});
+
+test("支持选择目标 Computer Use 包（Codex / Claude Desktop）及自定义 Claude 包路径", () => {
+  assert.ok(page.includes("computer_use_package_set"));
+  assert.ok(page.includes("目标 Computer Use 包"));
+  assert.ok(page.includes("Claude Desktop"));
+  assert.ok(page.includes("Claude 包路径"));
+  assert.ok(page.includes("antigravityT3Code"));
 });

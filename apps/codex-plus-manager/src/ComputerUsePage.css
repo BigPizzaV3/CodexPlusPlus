@@ -1,6 +1,7 @@
 /* Computer Use 页面样式；类名统一 cu- 前缀，避免影响既有页面。 */
-.cu-page { min-height:0; }
-.cu-content { display:flex; flex:1; min-height:0; flex-direction:column; gap:12px; overflow:auto; }
+.cu-page { min-width:0; width:100%; min-height:0; }
+.cu-content { display:flex; flex:1; min-width:0; min-height:0; flex-direction:column; gap:12px; overflow-x:hidden; overflow-y:auto; }
+.cu-content .cx-section { min-width:0; max-width:100%; }
 .cu-content :is(h2,p) { margin:0; }
 .cu-content :is(button,summary,code):focus-visible { outline:2px solid hsl(var(--ring)); outline-offset:3px; }
 .cu-content .mg-button { flex-shrink:0; white-space:nowrap; }

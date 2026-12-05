@@ -62,6 +62,91 @@ const MAX_PROBE_FRAME: usize = 512 * 1024;
 /// 见 `assets/cu/shim.mjs` 顶部的说明。
 const SHIM_SOURCE: &str = include_str!("../../../assets/cu/shim.mjs");
 const SHIM_FILE: &str = "cu/shim.mjs";
+/// Claude Desktop 原生 Computer Use MCP server 源码，写入 state 目录后由兼容 Node 执行。
+const CLAUDE_SERVER_SOURCE: &str = include_str!("../../../assets/cu/claude-server.mjs");
+const CLAUDE_SERVER_FILE: &str = "cu/claude-server.mjs";
+
+/// 目标 Computer Use 包：决定 `codex-plus-cu` 底层使用哪一套桌面控制运行时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CuPackage {
+    /// ChatGPT.app / Codex.app 自带的 Computer Use（`cua_repl` / `SkyComputerUseClient`）。
+    Codex,
+    /// Claude Desktop 安装包（或独立提取目录）里的原生 Computer Use。
+    Claude,
+}
+
+impl CuPackage {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "claude" => Self::Claude,
+            _ => Self::Codex,
+        }
+    }
+
+    pub fn current() -> Self {
+        let value = crate::settings::SettingsStore::default()
+            .load()
+            .map(|settings| settings.computer_use_package)
+            .unwrap_or_default();
+        Self::parse(&value)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex (ChatGPT.app)",
+            Self::Claude => "Claude Desktop",
+        }
+    }
+}
+
+pub fn claude_custom_path() -> String {
+    crate::settings::SettingsStore::default()
+        .load()
+        .map(|settings| settings.computer_use_claude_path)
+        .unwrap_or_default()
+}
+
+/// Claude Desktop Computer Use 的运行模式：与官方 Claude Desktop 的 `preferredModeDefault` 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeCuMode {
+    /// 后台控制（默认）：优先使用 `app_*` 后台工具不抢焦点，需要时模型调 `request_full_control` 切换。
+    Background,
+    /// 全屏控制：直接开放全屏工具与 `app_*` 后台工具，可随时 `release_full_control` 切回后台。
+    FullControl,
+}
+
+impl ClaudeCuMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "full_control" | "fullcontrol" | "full" => Self::FullControl,
+            _ => Self::Background,
+        }
+    }
+
+    pub fn current() -> Self {
+        let value = crate::settings::SettingsStore::default()
+            .load()
+            .map(|settings| settings.computer_use_claude_mode)
+            .unwrap_or_default();
+        Self::parse(&value)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::FullControl => "full_control",
+        }
+    }
+}
 
 mod dsh;
 
@@ -92,10 +177,12 @@ pub enum Target {
     /// BaoCode 里自带的 Antigravity（agy）：它用 `--gemini-dir <BaoCode 数据目录>/antigravity/home`，
     /// 读的是那份 `config/mcp_config.json`，与独立 Antigravity 互不相通。
     AntigravityBaoCode,
+    /// T3 Code 里托管的 Antigravity：每个实例有独立的 `~/.t3/userdata/providers/antigravity/<hash>/config/mcp_config.json`。
+    AntigravityT3Code,
 }
 
 impl Target {
-    pub const ALL: [Target; 10] = [
+    pub const ALL: [Target; 11] = [
         Self::ClaudeCode,
         Self::ClaudeDesktop,
         Self::Codex,
@@ -106,6 +193,7 @@ impl Target {
         Self::BaoCode,
         Self::Antigravity,
         Self::AntigravityBaoCode,
+        Self::AntigravityT3Code,
     ];
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
@@ -127,6 +215,7 @@ impl Target {
             Self::BaoCode => "baocode",
             Self::Antigravity => "antigravity",
             Self::AntigravityBaoCode => "antigravityBaoCode",
+            Self::AntigravityT3Code => "antigravityT3Code",
         }
     }
 
@@ -142,6 +231,7 @@ impl Target {
             Self::BaoCode => "BaoCode",
             Self::Antigravity => "Antigravity",
             Self::AntigravityBaoCode => "Antigravity (BaoCode)",
+            Self::AntigravityT3Code => "Antigravity (T3 Code)",
         }
     }
 
@@ -154,7 +244,8 @@ impl Target {
             | Self::Devin
             | Self::BaoCode
             | Self::Antigravity
-            | Self::AntigravityBaoCode => Some(&["mcpServers"]),
+            | Self::AntigravityBaoCode
+            | Self::AntigravityT3Code => Some(&["mcpServers"]),
             // ZCode 优先读 `mcp.servers`（嵌套），为空才退回 `~/.agents/mcp.json`。
             Self::Zcode => Some(&["mcp", "servers"]),
             Self::Codex | Self::Dsh => None,
@@ -180,6 +271,15 @@ impl Target {
                     )
                 });
             }
+            Self::AntigravityT3Code => {
+                let dir = t3_antigravity_root_dir();
+                return t3_antigravity_profile_dirs().is_empty().then(|| {
+                    format!(
+                        "没检测到 T3 Code 里的 Antigravity（{} 下尚无配置目录），先在 T3 Code 里打开一次 Antigravity",
+                        dir.display()
+                    )
+                });
+            }
             _ => {}
         }
         let (dir, name) = match self {
@@ -194,7 +294,8 @@ impl Target {
             | Self::Codex
             | Self::BaoCode
             | Self::Antigravity
-            | Self::AntigravityBaoCode => return None,
+            | Self::AntigravityBaoCode
+            | Self::AntigravityT3Code => return None,
         };
         (!dir.is_dir()).then(|| format!("没检测到 {name}（{} 不存在），先打开一次该应用", dir.display()))
     }
@@ -468,43 +569,109 @@ impl RuntimeLocation {
     }
 
     fn self_command(&self) -> String {
-        std::env::current_exe()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| self.node.clone())
+        self_command_or(Some(self))
     }
 
     /// 写进客户端配置的条目。
     ///
     /// 指向 Codex++ 自己的二进制而不是 `cua-repl`：中间需要一层 MCP 代理处理
     /// `elicitation`（Claude Code 的 MCP 客户端不声明这个能力，直连会在接管 app 的
-    /// 瞬间断掉）。代理内部仍原样拉起 `cua-repl`，工具面与执行器都没有变化。
+    /// 瞬间断掉），并按「目标 Computer Use 包」设置动态分派到 Codex 或 Claude Desktop 运行时。
+    #[cfg(test)]
     fn server_entry(&self) -> Value {
-        entry_with_state_dir(
-            json!({
-                "command": self.self_command(),
-                "args": ["--codex-plus-cu-mcp"],
-            }),
-            crate::paths::state_dir_override(),
-        )
+        server_entry_for(Some(self))
     }
+}
 
-    /// 本功能会写进每个客户端的全部条目：桌面操控 + 浏览器。
-    fn managed_entries(&self) -> [(&'static str, Value); 2] {
-        [
-            (SERVER_ID, self.server_entry()),
-            (BROWSER_SERVER_ID, self.browser_server_entry()),
-        ]
-    }
+fn self_command_or(runtime: Option<&RuntimeLocation>) -> String {
+    std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            runtime
+                .map(|item| item.node.clone())
+                .unwrap_or_else(|| "CodexPlusPlus".to_string())
+        })
+}
 
-    /// 浏览器控制的条目。单独一个 MCP server，和 CU 并列。
-    fn browser_server_entry(&self) -> Value {
-        entry_with_state_dir(
-            json!({
-                "command": self.self_command(),
-                "args": ["--codex-plus-browser-mcp"],
-            }),
-            crate::paths::state_dir_override(),
-        )
+fn server_entry_for(runtime: Option<&RuntimeLocation>) -> Value {
+    entry_with_state_dir(
+        json!({
+            "command": self_command_or(runtime),
+            "args": ["--codex-plus-cu-mcp"],
+        }),
+        crate::paths::state_dir_override(),
+    )
+}
+
+fn browser_server_entry_for(runtime: Option<&RuntimeLocation>) -> Value {
+    entry_with_state_dir(
+        json!({
+            "command": self_command_or(runtime),
+            "args": ["--codex-plus-browser-mcp"],
+        }),
+        crate::paths::state_dir_override(),
+    )
+}
+
+pub(super) fn managed_entries(runtime: Option<&RuntimeLocation>) -> [(&'static str, Value); 2] {
+    [
+        (SERVER_ID, server_entry_for(runtime)),
+        (BROWSER_SERVER_ID, browser_server_entry_for(runtime)),
+    ]
+}
+
+/// 本机 Claude Desktop Computer Use 运行时（`.app` 安装包或独立提取目录）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeRuntimeLocation {
+    pub source_path: String,
+    pub swift_dir: String,
+    pub native_dir: String,
+    pub helper_path: Option<String>,
+    pub node: String,
+    pub electron_run_as_node: bool,
+    pub app_version: Option<String>,
+}
+
+impl ClaudeRuntimeLocation {
+    /// 启动 Claude Computer Use MCP server 时的干净环境（不继承调用方 Key）。
+    pub(crate) fn env(&self) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = NATIVE_ENV_PASSTHROUGH
+            .iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_string(), value)))
+            .collect();
+        env.insert("CU_SWIFT_DIR".into(), self.swift_dir.clone());
+        env.insert("CU_NATIVE_DIR".into(), self.native_dir.clone());
+        env.insert(
+            "CODEX_PLUS_CU_CLAUDE_SWIFT".into(),
+            Path::new(&self.swift_dir)
+                .join("computer_use.node")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "CODEX_PLUS_CU_CLAUDE_NATIVE".into(),
+            Path::new(&self.native_dir)
+                .join("claude-native-binding.node")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "CODEX_PLUS_CU_CLAUDE_MODE".into(),
+            ClaudeCuMode::current().id().to_string(),
+        );
+        if let Some(helper) = &self.helper_path {
+            env.insert("CODEX_PLUS_CU_CLAUDE_HELPER".into(), helper.clone());
+        }
+        let settings_path = crate::paths::default_settings_path();
+        env.insert(
+            "CODEX_PLUS_CU_SETTINGS_PATH".into(),
+            settings_path.to_string_lossy().into_owned(),
+        );
+        if self.electron_run_as_node {
+            env.insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
+        }
+        env
     }
 }
 
@@ -541,12 +708,26 @@ pub struct TargetStatus {
 pub struct StatusReport {
     /// 非 macOS 为 false，前端据此显示「暂不支持」而不是「找不到 ChatGPT」。
     pub platform_supported: bool,
+    /// 当前选中的目标 Computer Use 包：`codex` | `claude`。
+    pub active_package: String,
+    /// 当前选中目标包的运行时是否已就绪。
     pub runtime_found: bool,
+    /// Codex (ChatGPT.app) 运行时是否已找到。
+    pub codex_runtime_found: bool,
+    /// Claude Desktop Computer Use 运行时是否已找到。
+    pub claude_runtime_found: bool,
     /// Claude Desktop 运行中会重写自己的配置，这时改 `mcpServers` 容易在它退出时被覆盖。
     pub claude_desktop_running: bool,
     pub app_path: Option<String>,
     pub package_version: Option<String>,
     pub service_path: Option<String>,
+    pub claude_app_path: Option<String>,
+    pub claude_app_version: Option<String>,
+    pub claude_node_path: Option<String>,
+    pub claude_helper_found: bool,
+    pub claude_mode: String,
+    pub claude_custom_path: String,
+    pub claude_config_hint: Option<String>,
     pub config_hint: Option<String>,
     pub targets: BTreeMap<String, TargetStatus>,
     /// 用户自定义的目标，按添加顺序排列。
@@ -646,17 +827,223 @@ pub fn locate_runtime() -> anyhow::Result<Option<RuntimeLocation>> {
 ///
 /// 内容没变就不重写：MCP 进程每个会话启动一次，无谓的写入会让并发会话互相踩。
 pub fn ensure_shim() -> anyhow::Result<PathBuf> {
-    let path = crate::paths::default_app_state_dir().join(SHIM_FILE);
+    ensure_asset(SHIM_FILE, SHIM_SOURCE)
+}
+
+/// 把内嵌的 Claude Desktop Computer Use MCP server 写到 state 目录，返回绝对路径。
+pub fn ensure_claude_server() -> anyhow::Result<PathBuf> {
+    ensure_asset(CLAUDE_SERVER_FILE, CLAUDE_SERVER_SOURCE)
+}
+
+fn ensure_asset(relative: &str, source: &str) -> anyhow::Result<PathBuf> {
+    let path = crate::paths::default_app_state_dir().join(relative);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("无法创建目录 {}", parent.display()))?;
     }
     let unchanged = fs::read_to_string(&path)
-        .map(|existing| existing == SHIM_SOURCE)
+        .map(|existing| existing == source)
         .unwrap_or(false);
     if !unchanged {
-        fs::write(&path, SHIM_SOURCE).with_context(|| format!("无法写入 {}", path.display()))?;
+        fs::write(&path, source).with_context(|| format!("无法写入 {}", path.display()))?;
     }
     Ok(path)
+}
+
+/// 定位本机 Claude Desktop Computer Use 运行时（支持自定义 `.app` 或独立提取的 `.node` 目录）。
+pub fn locate_claude_runtime() -> anyhow::Result<Option<ClaudeRuntimeLocation>> {
+    let custom = claude_custom_path();
+    locate_claude_runtime_with(&custom)
+}
+
+/// 按给定自定义路径（为空则自动探测本机 Claude.app）定位 Claude Computer Use 运行时。
+pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<ClaudeRuntimeLocation>> {
+    let Some((source_path, swift_dir, native_dir, app_version)) =
+        locate_claude_addons(custom_path)
+    else {
+        return Ok(None);
+    };
+    let Some((node, electron_run_as_node)) = locate_claude_node() else {
+        return Ok(None);
+    };
+    let helper_path = locate_claude_helper(&source_path, &swift_dir)
+        .map(|path| path.to_string_lossy().into_owned());
+    Ok(Some(ClaudeRuntimeLocation {
+        source_path: source_path.to_string_lossy().into_owned(),
+        swift_dir: swift_dir.to_string_lossy().into_owned(),
+        native_dir: native_dir.to_string_lossy().into_owned(),
+        helper_path,
+        node: node.to_string_lossy().into_owned(),
+        electron_run_as_node,
+        app_version,
+    }))
+}
+
+fn locate_claude_helper(source_path: &Path, swift_dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        source_path.join("Contents/Helpers/app-cu-helper"),
+        source_path.join("Helpers/app-cu-helper"),
+        source_path.join("app-cu-helper"),
+        swift_dir.join("app-cu-helper"),
+        PathBuf::from("/Applications/Claude.app/Contents/Helpers/app-cu-helper"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn claude_runtime_hint(custom_path: &str) -> String {
+    if !platform_supported() {
+        return UNSUPPORTED_PLATFORM.to_string();
+    }
+    if locate_claude_addons(custom_path).is_none() {
+        let trimmed = custom_path.trim();
+        if !trimmed.is_empty() {
+            return format!(
+                "所选路径「{trimmed}」里未找到 computer_use.node 与 claude-native-binding.node，请选择 Claude.app 或包含这两个文件的提取目录"
+            );
+        }
+        return "未找到 Claude.app（或未包含原生 computer_use.node）：请安装 Claude Desktop，或在下方手动选择 .app / 提取目录".to_string();
+    }
+    if locate_claude_node().is_none() {
+        return "已找到 Claude Computer Use 原生模块，但未找到兼容的 Node 运行时（不可复用带 OpenAI Team ID 校验的 ChatGPT cua_node）：请安装 Node.js 或设置 CODEX_PLUS_NODE".to_string();
+    }
+    "未找到 Claude Desktop Computer Use 运行时".to_string()
+}
+
+/// 从给定路径解析 `computer_use.node` 与 `claude-native-binding.node` 所在目录。
+/// 支持三种常见形态：
+/// 1. `Claude.app` 安装包（`Contents/Resources/app.asar.unpacked/node_modules/@ant/...`）
+/// 2. `app.asar.unpacked` 或 `node_modules` 目录
+/// 3. 扁平提取目录（直接包含 `computer_use.node` 和 `claude-native-binding.node`）
+fn resolve_claude_addons(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf, Option<String>)> {
+    let pairs = [
+        (
+            root.join("Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-swift/build/Release"),
+            root.join("Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-native"),
+        ),
+        (
+            root.join("node_modules/@ant/claude-swift/build/Release"),
+            root.join("node_modules/@ant/claude-native"),
+        ),
+        (
+            root.join("@ant/claude-swift/build/Release"),
+            root.join("@ant/claude-native"),
+        ),
+        (root.to_path_buf(), root.to_path_buf()),
+    ];
+    for (swift_dir, native_dir) in pairs {
+        if swift_dir.join("computer_use.node").is_file()
+            && native_dir.join("claude-native-binding.node").is_file()
+        {
+            let version = read_bundle_version(root);
+            return Some((root.to_path_buf(), swift_dir, native_dir, version));
+        }
+    }
+    None
+}
+
+fn locate_claude_addons(custom_path: &str) -> Option<(PathBuf, PathBuf, PathBuf, Option<String>)> {
+    let trimmed = custom_path.trim();
+    if !trimmed.is_empty() {
+        let expanded = expand_tilde(trimmed, &home_dir());
+        return resolve_claude_addons(&expanded);
+    }
+    for candidate in candidate_claude_app_paths() {
+        if let Some(found) = resolve_claude_addons(&candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn candidate_claude_app_paths() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/Applications/Claude.app"),
+        home_dir().join("Applications/Claude.app"),
+    ];
+    if let Ok(output) = Command::new("mdfind")
+        .arg("kMDItemCFBundleIdentifier == \"com.anthropic.claudefordesktop\"")
+        .stderr(Stdio::null())
+        .output()
+        && output.status.success()
+    {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let line = line.trim();
+            if line.ends_with(".app") {
+                paths.push(PathBuf::from(line));
+            }
+        }
+    }
+    paths
+}
+
+/// 查找可加载 Anthropic 签名 `.node` 的 Node 运行时。
+///
+/// 不能使用 ChatGPT.app / Codex.app 里的 `cua_node/bin/node`：该二进制启用了 OpenAI Team ID 的
+/// Hardened Runtime Library Validation，`dlopen` Anthropic 签名的 `computer_use.node` 会直接报错。
+fn locate_claude_node() -> Option<(PathBuf, bool)> {
+    if let Some(path) = std::env::var_os("CODEX_PLUS_NODE").map(PathBuf::from)
+        && path.is_absolute()
+        && path.is_file()
+        && !is_openai_cua_node(&path)
+    {
+        return Some((path, false));
+    }
+    if let Some(node) = crate::dsh_plugins::locate_program("node")
+        && !is_openai_cua_node(&node)
+    {
+        return Some((node, false));
+    }
+    let home = home_dir();
+    let extra_nodes = [
+        home.join(".local/share/cu-node/current/bin/node"),
+        home.join(".nvm/current/bin/node"),
+    ];
+    for candidate in extra_nodes {
+        if candidate.is_file() {
+            return Some((candidate, false));
+        }
+    }
+    // nvm 版本目录：按名称倒序取最新可用版本。
+    if let Ok(entries) = fs::read_dir(home.join(".nvm/versions/node")) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("bin/node"))
+            .filter(|path| path.is_file())
+            .collect();
+        versions.sort();
+        if let Some(newest) = versions.pop() {
+            return Some((newest, false));
+        }
+    }
+    // Codex artifact runtime 自带的独立 Node（无 OpenAI Library Validation 限制，实测可加载 Anthropic .node）。
+    if let Ok(entries) = fs::read_dir(
+        home.join("Library/Application Support/Codex/artifact-sessions/runtime-generations"),
+    ) {
+        let mut gens: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("runtime/bin/node"))
+            .filter(|path| path.is_file())
+            .collect();
+        gens.sort();
+        if let Some(newest) = gens.pop() {
+            return Some((newest, false));
+        }
+    }
+    // 兜底：允许 ELECTRON_RUN_AS_NODE=1 且不锁 Library Validation 的 Electron 应用（不可用 Claude.app）。
+    for app in [
+        "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)",
+        "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+    ] {
+        let path = PathBuf::from(app);
+        if path.is_file() {
+            return Some((path, true));
+        }
+    }
+    None
+}
+
+fn is_openai_cua_node(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.contains("/cua_node/") || text.contains("\\cua_node\\")
 }
 
 fn candidate_app_paths() -> Vec<PathBuf> {
@@ -807,6 +1194,37 @@ fn baocode_agy_config_path() -> PathBuf {
     baocode_data_dir().join("antigravity/home/config/mcp_config.json")
 }
 
+/// T3 Code 托管的 Antigravity profile 根目录：`~/.t3/userdata/providers/antigravity`。
+fn t3_antigravity_root_dir() -> PathBuf {
+    home_dir().join(".t3/userdata/providers/antigravity")
+}
+
+fn t3_antigravity_profile_dirs() -> Vec<PathBuf> {
+    let root = t3_antigravity_root_dir();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// T3 Code 里所有 Antigravity 实例的 `config/mcp_config.json` 路径；尚未创建时给一个占位路径。
+fn t3_antigravity_config_paths() -> Vec<PathBuf> {
+    let dirs = t3_antigravity_profile_dirs();
+    if dirs.is_empty() {
+        vec![t3_antigravity_root_dir().join("config/mcp_config.json")]
+    } else {
+        dirs.into_iter()
+            .map(|dir| dir.join("config/mcp_config.json"))
+            .collect()
+    }
+}
+
 /// Claude Desktop 的配置路径可能有多个：官方版用 `Claude/`，Codex++ 的增强版副本用
 /// `Claude-3p/`，两者互不读取。存在几个就写几个，避免「官方装了、用户实际跑副本」时
 /// 接入看起来成功却没生效。
@@ -871,6 +1289,7 @@ fn config_paths(target: Target) -> Vec<PathBuf> {
         Target::BaoCode => vec![baocode_config_path()],
         Target::Antigravity => vec![antigravity_config_path()],
         Target::AntigravityBaoCode => vec![baocode_agy_config_path()],
+        Target::AntigravityT3Code => t3_antigravity_config_paths(),
     }
 }
 
@@ -930,6 +1349,7 @@ impl Target {
             Self::BaoCode => ".claude.json",
             Self::Antigravity => "mcp_config.json",
             Self::AntigravityBaoCode => "mcp_config.json",
+            Self::AntigravityT3Code => "mcp_config.json",
         }
     }
 }
@@ -1133,15 +1553,35 @@ pub fn remove_custom_target(id: &str) -> anyhow::Result<StatusReport> {
 pub fn install_custom(id: &str) -> anyhow::Result<InstallReceipt> {
     let target = custom_target(id)?;
     ensure!(platform_supported(), "{UNSUPPORTED_PLATFORM}");
-    let runtime =
-        locate_runtime()?.context("未找到 Codex 运行时（ChatGPT.app），无法接入 Computer Use")?;
+    let codex_runtime = ensure_active_package_ready()?;
     let file = target.config_path();
     if let Some(dir) = file.parent() {
         ensure!(dir.is_dir(), "目录不存在：{}", dir.display());
     }
-    let mut receipt = install_at(&runtime, target.kind, &[file])?;
+    let mut receipt = install_at(codex_runtime.as_ref(), target.kind, &[file])?;
     receipt.target = target.id;
     Ok(receipt)
+}
+
+/// 确认当前选中的目标 Computer Use 包已就绪；顺带返回已找到的 Codex 运行时（如有）。
+fn ensure_active_package_ready() -> anyhow::Result<Option<RuntimeLocation>> {
+    let package = CuPackage::current();
+    match package {
+        CuPackage::Codex => {
+            let runtime = locate_runtime()?
+                .context("未找到 Codex 运行时（ChatGPT.app），无法接入 Computer Use")?;
+            Ok(Some(runtime))
+        }
+        CuPackage::Claude => {
+            let custom = claude_custom_path();
+            ensure!(
+                locate_claude_runtime_with(&custom)?.is_some(),
+                "{}",
+                claude_runtime_hint(&custom)
+            );
+            Ok(locate_runtime().ok().flatten())
+        }
+    }
 }
 
 pub fn uninstall_custom(id: &str) -> anyhow::Result<InstallReceipt> {
@@ -1160,36 +1600,66 @@ fn lock_path() -> PathBuf {
 // 状态查询
 // ---------------------------------------------------------------------------
 
-/// 汇总三个客户端的接入状态（不启动任何进程）。
+/// 汇总客户端的接入状态与两套 Computer Use 运行时探测结果（不启动任何进程）。
 pub fn status() -> anyhow::Result<StatusReport> {
+    let package = CuPackage::current();
+    let custom_claude_path = claude_custom_path();
     let runtime = locate_runtime()?;
+    let claude_runtime = locate_claude_runtime_with(&custom_claude_path)?;
+    let codex_found = runtime.is_some();
+    let claude_found = claude_runtime.is_some();
+    let active_ready = match package {
+        CuPackage::Codex => codex_found,
+        CuPackage::Claude => claude_found,
+    };
+    let claude_hint = (!claude_found).then(|| claude_runtime_hint(&custom_claude_path));
+    let codex_hint = (!codex_found).then(|| {
+        if platform_supported() {
+            "未找到 ChatGPT.app：请先安装 Codex 桌面版，或把应用放进 /Applications".to_string()
+        } else {
+            UNSUPPORTED_PLATFORM.to_string()
+        }
+    });
+    let active_hint = match package {
+        CuPackage::Codex => codex_hint.clone(),
+        CuPackage::Claude => claude_hint.clone(),
+    };
     let mut targets = BTreeMap::new();
     for target in Target::ALL {
         targets.insert(
             target.id().to_string(),
-            target_status(target, runtime.as_ref()),
+            target_status(target, active_ready, package, runtime.as_ref()),
         );
     }
     let custom_targets = custom_targets()
         .iter()
-        .map(|custom| custom_status(custom, runtime.as_ref()))
+        .map(|custom| custom_status(custom, active_ready, package, runtime.as_ref()))
         .collect();
     Ok(StatusReport {
         platform_supported: platform_supported(),
-        runtime_found: runtime.is_some(),
+        active_package: package.id().to_string(),
+        runtime_found: active_ready,
+        codex_runtime_found: codex_found,
+        claude_runtime_found: claude_found,
         claude_desktop_running: claude_desktop_running(),
         app_path: runtime.as_ref().map(|item| item.app_path.clone()),
         package_version: runtime
             .as_ref()
             .and_then(|item| item.package_version.clone()),
         service_path: runtime.as_ref().and_then(|item| item.service_path.clone()),
-        config_hint: runtime.is_none().then(|| {
-            if platform_supported() {
-                "未找到 ChatGPT.app：请先安装 Codex 桌面版，或把应用放进 /Applications".to_string()
-            } else {
-                UNSUPPORTED_PLATFORM.to_string()
-            }
-        }),
+        claude_app_path: claude_runtime.as_ref().map(|item| item.source_path.clone()),
+        claude_app_version: claude_runtime
+            .as_ref()
+            .and_then(|item| item.app_version.clone()),
+        claude_node_path: claude_runtime.as_ref().map(|item| item.node.clone()),
+        claude_helper_found: claude_runtime
+            .as_ref()
+            .and_then(|item| item.helper_path.as_ref())
+            .is_some(),
+        claude_mode: ClaudeCuMode::current().id().to_string(),
+        claude_custom_path: custom_claude_path,
+        claude_config_hint: claude_hint,
+        config_hint: active_hint,
         targets,
         custom_targets,
     })
@@ -1222,18 +1692,42 @@ pub fn claude_desktop_running() -> bool {
     }
 }
 
-fn target_status(target: Target, runtime: Option<&RuntimeLocation>) -> TargetStatus {
-    status_at(target, &config_paths(target), runtime, target.tool_home_missing())
+fn target_status(
+    target: Target,
+    runtime_ready: bool,
+    package: CuPackage,
+    codex_runtime: Option<&RuntimeLocation>,
+) -> TargetStatus {
+    status_at(
+        target,
+        &config_paths(target),
+        runtime_ready,
+        package,
+        codex_runtime,
+        target.tool_home_missing(),
+    )
 }
 
-fn custom_status(custom: &CustomTarget, runtime: Option<&RuntimeLocation>) -> CustomTargetStatus {
+fn custom_status(
+    custom: &CustomTarget,
+    runtime_ready: bool,
+    package: CuPackage,
+    codex_runtime: Option<&RuntimeLocation>,
+) -> CustomTargetStatus {
     let file = custom.config_path();
     // 自定义目录不存在时不替用户建目录，和内置目标「工具没装」同样处理。
     let dir_missing = file
         .parent()
         .filter(|dir| !dir.is_dir())
         .map(|dir| format!("目录不存在：{}", dir.display()));
-    let mut status = status_at(custom.kind, &[file], runtime, dir_missing);
+    let mut status = status_at(
+        custom.kind,
+        &[file],
+        runtime_ready,
+        package,
+        codex_runtime,
+        dir_missing,
+    );
     status.id = custom.id.clone();
     status.label = custom.display_name();
     CustomTargetStatus {
@@ -1248,7 +1742,9 @@ fn custom_status(custom: &CustomTarget, runtime: Option<&RuntimeLocation>) -> Cu
 fn status_at(
     target: Target,
     config_paths: &[PathBuf],
-    runtime: Option<&RuntimeLocation>,
+    runtime_ready: bool,
+    package: CuPackage,
+    codex_runtime: Option<&RuntimeLocation>,
     home_missing: Option<String>,
 ) -> TargetStatus {
     let path_text = config_paths
@@ -1264,12 +1760,16 @@ fn status_at(
         state: "unsupported".into(),
         message,
     };
-    let Some(runtime) = runtime else {
-        return unsupported("未找到 Codex 运行时（ChatGPT.app）".into());
-    };
+    if !runtime_ready {
+        return unsupported(match package {
+            CuPackage::Codex => "未找到 Codex 运行时（ChatGPT.app）".into(),
+            CuPackage::Claude => "未找到 Claude Desktop Computer Use 运行时".into(),
+        });
+    }
     if let Some(message) = home_missing {
         return unsupported(message);
     }
+    let entries = managed_entries(codex_runtime);
     let outcome = match target {
         Target::ClaudeCode
         | Target::ClaudeDesktop
@@ -1278,7 +1778,8 @@ fn status_at(
         | Target::Devin
         | Target::BaoCode
         | Target::Antigravity
-        | Target::AntigravityBaoCode => {
+        | Target::AntigravityBaoCode
+        | Target::AntigravityT3Code => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             // 每个 (配置文件, server) 组合算一项：CU 与浏览器任一缺失都要提示更新。
             let mut registered = 0usize;
@@ -1286,12 +1787,12 @@ fn status_at(
             let mut foreign: Option<String> = None;
             let mut failure: Option<String> = None;
             for path in config_paths {
-                for (id, expected) in runtime.managed_entries() {
+                for (id, expected) in &entries {
                     match read_json_entry(path, key_path, id) {
-                        Ok(Some(existing)) if entry_matches(&existing, &expected) => {
+                        Ok(Some(existing)) if entry_matches(&existing, expected) => {
                             registered += 1
                         }
-                        Ok(Some(existing)) if looks_like_ours(&existing, runtime) => {
+                        Ok(Some(existing)) if looks_like_ours(&existing, codex_runtime) => {
                             registered += 1;
                             stale += 1;
                         }
@@ -1306,7 +1807,7 @@ fn status_at(
                     }
                 }
             }
-            let total = config_paths.len() * runtime.managed_entries().len();
+            let total = config_paths.len() * entries.len();
             if let Some(failure) = failure {
                 (false, "foreign", failure)
             } else if let Some(foreign) = foreign {
@@ -1328,7 +1829,7 @@ fn status_at(
                 (true, "registered", "已接入".to_string())
             }
         }
-        Target::Dsh => match dsh::status(&config_paths[0], runtime) {
+        Target::Dsh => match dsh::status(&config_paths[0], codex_runtime) {
             Ok(dsh::State::Missing) => (false, "missing", "尚未接入".to_string()),
             Ok(dsh::State::Current) => (true, "registered", "已接入".to_string()),
             Ok(dsh::State::Stale) => (
@@ -1371,7 +1872,7 @@ fn status_at(
         && matches!(state, "registered" | "needs_update")
         && let Ok(Some(existing)) =
             read_json_entry(&claude_code_config_path(), &["mcpServers"], SERVER_ID)
-        && looks_like_ours(&existing, runtime)
+        && looks_like_ours(&existing, codex_runtime)
     {
         message.push_str("；Claude Code 也已接入，Devin 会同时导入 ~/.claude.json 里的同名条目");
     }
@@ -1383,6 +1884,11 @@ fn status_at(
         && matches!(state, "registered" | "needs_update" | "missing")
     {
         message.push_str("；BaoCode 与 Claude Code 共用 ~/.claude.json，两边的接入状态相同");
+    }
+    if target == Target::AntigravityT3Code
+        && matches!(state, "registered" | "needs_update" | "missing")
+    {
+        message.push_str("；T3 Code 的 Claude Code 会话共用 ~/.claude.json（由 Claude Code 条目控制）");
     }
     TargetStatus {
         id: target.id().into(),
@@ -1401,17 +1907,16 @@ fn status_at(
 pub fn install(target: Target) -> anyhow::Result<InstallReceipt> {
     ensure!(target != Target::Codex, "{CODEX_NOT_INSTALLABLE}");
     ensure!(platform_supported(), "{UNSUPPORTED_PLATFORM}");
-    let runtime =
-        locate_runtime()?.context("未找到 Codex 运行时（ChatGPT.app），无法接入 Computer Use")?;
+    let codex_runtime = ensure_active_package_ready()?;
     if let Some(message) = target.tool_home_missing() {
         bail!("{message}");
     }
-    install_at(&runtime, target, &config_paths(target))
+    install_at(codex_runtime.as_ref(), target, &config_paths(target))
 }
 
 /// 把条目写进给定的配置文件。内置目标与自定义目标共用。
 fn install_at(
-    runtime: &RuntimeLocation,
+    runtime: Option<&RuntimeLocation>,
     target: Target,
     config_paths: &[PathBuf],
 ) -> anyhow::Result<InstallReceipt> {
@@ -1423,12 +1928,13 @@ fn install_at(
         | Target::Devin
         | Target::BaoCode
         | Target::Antigravity
-        | Target::AntigravityBaoCode => {
+        | Target::AntigravityBaoCode
+        | Target::AntigravityT3Code => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             let mut changed = false;
             let mut backup: Option<PathBuf> = None;
             for path in config_paths {
-                let receipt = install_json_entry(path, key_path, runtime, target)?;
+                let receipt = install_json_entry_with(path, key_path, runtime, target)?;
                 changed |= receipt.changed;
                 if backup.is_none() {
                     backup = receipt.backup_path.map(PathBuf::from);
@@ -1465,7 +1971,8 @@ fn uninstall_at(target: Target, config_paths: &[PathBuf]) -> anyhow::Result<Inst
         | Target::Devin
         | Target::BaoCode
         | Target::Antigravity
-        | Target::AntigravityBaoCode => {
+        | Target::AntigravityBaoCode
+        | Target::AntigravityT3Code => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             let mut changed = false;
             let mut backup: Option<PathBuf> = None;
@@ -1514,10 +2021,20 @@ fn servers_at<'a>(
     Ok(node)
 }
 
+#[cfg(test)]
 fn install_json_entry(
     path: &Path,
     key_path: &[&str],
     runtime: &RuntimeLocation,
+    target: Target,
+) -> anyhow::Result<InstallReceipt> {
+    install_json_entry_with(path, key_path, Some(runtime), target)
+}
+
+fn install_json_entry_with(
+    path: &Path,
+    key_path: &[&str],
+    runtime: Option<&RuntimeLocation>,
     target: Target,
 ) -> anyhow::Result<InstallReceipt> {
     let before = read_text(path)?;
@@ -1526,7 +2043,7 @@ fn install_json_entry(
 
     // CU 与浏览器是两个独立的 server，各自判定、各自写；只改自己那条。
     let mut changed = false;
-    for (id, expected) in runtime.managed_entries() {
+    for (id, expected) in managed_entries(runtime) {
         if let Some(existing) = servers.get(id) {
             ensure!(
                 looks_like_ours(existing, runtime),
@@ -1633,34 +2150,67 @@ pub fn check() -> HealthReport {
     if !platform_supported() {
         return unsupported_platform_report(elapsed_ms(started));
     }
-    let runtime = match locate_runtime() {
-        Ok(Some(runtime)) => runtime,
-        Ok(None) => {
-            return HealthReport {
-                ok: false,
-                target: "unknown".into(),
-                app_count: None,
-                browser_count: None,
-                sample_apps: vec![],
-                duration_ms: elapsed_ms(started),
-                failure_kind: Some("runtime_missing".into()),
-                failure_detail: Some("未找到 ChatGPT.app 及其 cua_node 运行时".into()),
-            };
+    let package = CuPackage::current();
+    match package {
+        CuPackage::Codex => match locate_runtime() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return HealthReport {
+                    ok: false,
+                    target: "unknown".into(),
+                    app_count: None,
+                    browser_count: None,
+                    sample_apps: vec![],
+                    duration_ms: elapsed_ms(started),
+                    failure_kind: Some("runtime_missing".into()),
+                    failure_detail: Some("未找到 ChatGPT.app 及其 cua_node 运行时".into()),
+                };
+            }
+            Err(error) => {
+                return HealthReport {
+                    ok: false,
+                    target: "unknown".into(),
+                    app_count: None,
+                    browser_count: None,
+                    sample_apps: vec![],
+                    duration_ms: elapsed_ms(started),
+                    failure_kind: Some("error".into()),
+                    failure_detail: Some(error.to_string()),
+                };
+            }
+        },
+        CuPackage::Claude => {
+            let custom = claude_custom_path();
+            match locate_claude_runtime_with(&custom) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return HealthReport {
+                        ok: false,
+                        target: "unknown".into(),
+                        app_count: None,
+                        browser_count: None,
+                        sample_apps: vec![],
+                        duration_ms: elapsed_ms(started),
+                        failure_kind: Some("runtime_missing".into()),
+                        failure_detail: Some(claude_runtime_hint(&custom)),
+                    };
+                }
+                Err(error) => {
+                    return HealthReport {
+                        ok: false,
+                        target: "unknown".into(),
+                        app_count: None,
+                        browser_count: None,
+                        sample_apps: vec![],
+                        duration_ms: elapsed_ms(started),
+                        failure_kind: Some("error".into()),
+                        failure_detail: Some(error.to_string()),
+                    };
+                }
+            }
         }
-        Err(error) => {
-            return HealthReport {
-                ok: false,
-                target: "unknown".into(),
-                app_count: None,
-                browser_count: None,
-                sample_apps: vec![],
-                duration_ms: elapsed_ms(started),
-                failure_kind: Some("error".into()),
-                failure_detail: Some(error.to_string()),
-            };
-        }
-    };
-    let outcome = run_probe(&runtime);
+    }
+    let outcome = run_probe(package);
     HealthReport {
         duration_ms: elapsed_ms(started),
         ..outcome
@@ -1685,7 +2235,7 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
+fn run_probe(package: CuPackage) -> HealthReport {
     // 自检走与客户端完全相同的入口：本二进制 + `--codex-plus-cu-mcp` 代理，
     // 并且**刻意不声明 elicitation**——这样代理一旦退化，自检立刻失败，
     // 而不是像直连那样要等到真正接管窗口时才炸。
@@ -1701,6 +2251,9 @@ fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(dir) = crate::paths::state_dir_override() {
+        command.env(crate::paths::STATE_DIR_ENV, dir);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1753,6 +2306,8 @@ fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
     let mut request_sent = false;
     // JS 档（`computerUseMode = js`）的工具面是 `cua_repl` 的 `js`，按工具面自动判断。
     let mut js_mode = false;
+    let mut claude_mode = package == CuPackage::Claude;
+    let mut claude_apps: Option<(usize, Vec<String>)> = None;
     let mut failure: Option<HealthReport> = None;
 
     if let Err(error) = send_json(
@@ -1826,7 +2381,18 @@ fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
             let names = tool_names(&message);
             let text = names.join(", ");
             js_mode = names.iter().any(|name| name == "js");
-            let tools_ok = if js_mode {
+            claude_mode = package == CuPackage::Claude
+                || (names.iter().any(|name| name == "screenshot")
+                    && names.iter().any(|name| name == "list_apps"));
+            let tools_ok = if claude_mode {
+                names.iter().any(|name| name == "screenshot")
+                    && names.iter().any(|name| name == "left_click")
+                    && names.iter().any(|name| name == "list_apps")
+                    && names.iter().any(|name| name == "app_screenshot")
+                    && names.iter().any(|name| name == "app_click")
+                    && names.iter().any(|name| name == "request_full_control")
+                    && names.iter().any(|name| name == "release_full_control")
+            } else if js_mode {
                 true
             } else {
                 text.contains("get_app_state") && text.contains("click")
@@ -1838,7 +2404,9 @@ fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
                 ));
                 continue;
             }
-            let call = if js_mode {
+            let call = if claude_mode {
+                json!({ "name": "list_apps", "arguments": { "limit": 25 } })
+            } else if js_mode {
                 json!({ "name": "js", "arguments": { "code": crate::computer_use_js::PROBE_CODE } })
             } else {
                 json!({ "name": "list_apps", "arguments": {} })
@@ -1868,6 +2436,26 @@ fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
                 .and_then(|result| result.get("isError"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if claude_mode {
+                if !is_error && let Some(summary) = summarize_claude_apps(&text) {
+                    claude_apps = Some(summary);
+                    let _ = send_json(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": { "name": "check_permissions", "arguments": {} }
+                        }),
+                    );
+                    continue;
+                }
+                failure = Some(probe_failure(
+                    classify(&text, is_error),
+                    &trim_detail(&text),
+                ));
+                continue;
+            }
             // JS 档的首次输出还附带 cua_repl 的使用说明，应用列表在标记之间。
             let apps = if js_mode {
                 crate::computer_use_js::probe_apps(&text).map(str::to_string)
@@ -1893,6 +2481,65 @@ fn run_probe(_runtime: &RuntimeLocation) -> HealthReport {
                 classify(&text, is_error),
                 &trim_detail(&text),
             ));
+        }
+        if id == 4 && claude_mode {
+            let text = message
+                .get("result")
+                .and_then(|result| result.get("content"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let perms = serde_json::from_str::<Value>(&text).ok();
+            let ax = perms
+                .as_ref()
+                .and_then(|v| v.get("accessibility"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sr = perms
+                .as_ref()
+                .and_then(|v| v.get("screenRecording"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (count, samples) = claude_apps.clone().unwrap_or((0, Vec::new()));
+            kill_tree(&mut child);
+            if ax && sr {
+                return HealthReport {
+                    ok: true,
+                    target: "mac (Claude Desktop)".into(),
+                    app_count: Some(count),
+                    browser_count: None,
+                    sample_apps: samples,
+                    duration_ms: 0,
+                    failure_kind: None,
+                    failure_detail: None,
+                };
+            }
+            let mut missing = Vec::new();
+            if !ax {
+                missing.push("辅助功能");
+            }
+            if !sr {
+                missing.push("录屏与系统录音");
+            }
+            return HealthReport {
+                ok: false,
+                target: "mac (Claude Desktop)".into(),
+                app_count: Some(count),
+                browser_count: None,
+                sample_apps: samples,
+                duration_ms: 0,
+                failure_kind: Some("permission_required".into()),
+                failure_detail: Some(format!(
+                    "Claude Computer Use 原生模块加载正常（识别到 {count} 个运行中应用），但当前宿主缺少「{}」权限：请在系统设置里给对应客户端（或 Codex++）授权后重试。",
+                    missing.join("、")
+                )),
+            };
         }
     }
 
@@ -1973,6 +2620,36 @@ fn summarize_apps(text: &str) -> (usize, Vec<String>) {
         }
     }
     (count, samples)
+}
+
+/// Claude `list_apps` 返回 `{ apps: [{ bundleId, displayName, running, pid }], total }`
+/// （同时兼容裸数组格式）。
+fn summarize_claude_apps(text: &str) -> Option<(usize, Vec<String>)> {
+    let parsed = serde_json::from_str::<Value>(text).ok()?;
+    let (items, total) = if let Some(arr) = parsed.as_array() {
+        (arr, arr.len())
+    } else {
+        let arr = parsed.get("apps")?.as_array()?;
+        let total = parsed
+            .get("total")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(arr.len());
+        (arr, total)
+    };
+    let samples = items
+        .iter()
+        .filter_map(|item| {
+            item.get("displayName")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("bundleId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .take(8)
+        .collect();
+    Some((total, samples))
 }
 
 fn classify(text: &str, is_error: bool) -> &'static str {
@@ -2199,7 +2876,7 @@ fn env_of(entry: &Value) -> Option<&Value> {
         .and_then(|env| env.get(crate::paths::STATE_DIR_ENV))
 }
 
-fn looks_like_ours(entry: &Value, runtime: &RuntimeLocation) -> bool {
+fn looks_like_ours(entry: &Value, runtime: Option<&RuntimeLocation>) -> bool {
     let command = entry
         .get("command")
         .and_then(Value::as_str)
@@ -2212,10 +2889,13 @@ fn looks_like_ours(entry: &Value, runtime: &RuntimeLocation) -> bool {
         .unwrap_or_default();
     // CU 与浏览器是两个条目，都算本功能写入的。
     if first_arg == "--codex-plus-cu-mcp" || first_arg == "--codex-plus-browser-mcp" {
-        return command == runtime.self_command() || is_codex_plus_binary(command);
+        return command == self_command_or(runtime) || is_codex_plus_binary(command);
     }
     // 兼容早期直连 cua-repl 的写法：升级后仍能识别成自己的条目并改写。
-    command == runtime.node && first_arg == runtime.cua_repl
+    if let Some(runtime) = runtime {
+        return command == runtime.node && first_arg == runtime.cua_repl;
+    }
+    false
 }
 
 /// 同一份配置可能在 debug / release / 安装位置之间被复用：只认「是不是
@@ -2807,18 +3487,34 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join(".claude.json");
 
-        let before = status_at(Target::ClaudeCode, &[file.clone()], Some(&runtime), None);
+        let before = status_at(
+            Target::ClaudeCode,
+            &[file.clone()],
+            true,
+            CuPackage::Codex,
+            Some(&runtime),
+            None,
+        );
         assert_eq!(before.state, "missing");
         assert_eq!(before.config_path, file.to_string_lossy());
 
         install_json_entry(&file, &["mcpServers"], &runtime, Target::ClaudeCode).unwrap();
-        let after = status_at(Target::ClaudeCode, &[file.clone()], Some(&runtime), None);
+        let after = status_at(
+            Target::ClaudeCode,
+            &[file.clone()],
+            true,
+            CuPackage::Codex,
+            Some(&runtime),
+            None,
+        );
         assert_eq!(after.state, "registered");
 
         // 目录缺失时直接判为不支持，不去读文件。
         let gone = status_at(
             Target::ClaudeCode,
             &[file],
+            true,
+            CuPackage::Codex,
             Some(&runtime),
             Some("目录不存在：x".into()),
         );
@@ -2844,5 +3540,127 @@ mod tests {
             baocode.claude_settings_path(),
             Some(PathBuf::from("/tmp/rec/config/settings.json"))
         );
+    }
+
+    #[test]
+    fn cu_package_parses_and_defaults_to_codex() {
+        assert_eq!(CuPackage::parse("codex"), CuPackage::Codex);
+        assert_eq!(CuPackage::parse("claude"), CuPackage::Claude);
+        assert_eq!(CuPackage::parse("CLAUDE"), CuPackage::Claude);
+        assert_eq!(CuPackage::parse(""), CuPackage::Codex);
+        assert_eq!(CuPackage::parse("unknown"), CuPackage::Codex);
+    }
+
+    #[test]
+    fn resolve_claude_addons_accepts_app_bundle_and_flat_dir() {
+        let temp = TempDir::new().unwrap();
+
+        // 1. 完整 Claude.app 布局
+        let app = temp.path().join("Claude.app");
+        let swift = app.join("Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-swift/build/Release");
+        let native = app.join("Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-native");
+        fs::create_dir_all(&swift).unwrap();
+        fs::create_dir_all(&native).unwrap();
+        fs::write(swift.join("computer_use.node"), b"stub").unwrap();
+        fs::write(native.join("claude-native-binding.node"), b"stub").unwrap();
+        let (src, s_dir, n_dir, _) = resolve_claude_addons(&app).expect("app bundle should resolve");
+        assert_eq!(src, app);
+        assert_eq!(s_dir, swift);
+        assert_eq!(n_dir, native);
+
+        // 2. 扁平独立提取目录
+        let flat = temp.path().join("cu-extracted");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join("computer_use.node"), b"stub").unwrap();
+        fs::write(flat.join("claude-native-binding.node"), b"stub").unwrap();
+        let (src, s_dir, n_dir, _) = resolve_claude_addons(&flat).expect("flat dir should resolve");
+        assert_eq!(src, flat);
+        assert_eq!(s_dir, flat);
+        assert_eq!(n_dir, flat);
+
+        // 3. 缺文件时返回 None
+        let empty = temp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(resolve_claude_addons(&empty).is_none());
+    }
+
+    #[test]
+    fn claude_package_can_install_without_codex_runtime() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join(".claude.json");
+        fs::write(&file, "{}").unwrap();
+        let before = status_at(
+            Target::ClaudeCode,
+            &[file.clone()],
+            true,
+            CuPackage::Claude,
+            None,
+            None,
+        );
+        assert_eq!(before.state, "missing");
+
+        let receipt = install_json_entry_with(&file, &["mcpServers"], None, Target::ClaudeCode).unwrap();
+        assert!(receipt.changed);
+
+        let after = status_at(
+            Target::ClaudeCode,
+            &[file],
+            true,
+            CuPackage::Claude,
+            None,
+            None,
+        );
+        assert_eq!(after.state, "registered");
+    }
+
+    #[test]
+    fn openai_cua_node_is_excluded_for_claude_addons() {
+        assert!(is_openai_cua_node(Path::new(
+            "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
+        )));
+        assert!(!is_openai_cua_node(Path::new("/opt/homebrew/bin/node")));
+    }
+
+    #[test]
+    fn summarize_claude_apps_parses_json_list() {
+        let raw_obj = r#"{"apps":[{"bundleId":"com.tencent.xinWeChat","displayName":"微信","running":true,"pid":1},{"bundleId":"com.tencent.qq","displayName":"QQ","running":true,"pid":2}],"total":42}"#;
+        let (count, names) = summarize_claude_apps(raw_obj).unwrap();
+        assert_eq!(count, 42);
+        assert_eq!(names, vec!["微信", "QQ"]);
+
+        let raw_arr = r#"[{"bundleId":"com.tencent.xinWeChat","displayName":"微信","pid":1}]"#;
+        let (count2, names2) = summarize_claude_apps(raw_arr).unwrap();
+        assert_eq!(count2, 1);
+        assert_eq!(names2, vec!["微信"]);
+    }
+
+    #[test]
+    fn t3_code_antigravity_is_a_separate_target() {
+        assert_eq!(
+            Target::parse("antigravityT3Code").unwrap(),
+            Target::AntigravityT3Code
+        );
+        assert_eq!(
+            Target::AntigravityT3Code.json_key_path().unwrap(),
+            &["mcpServers"][..]
+        );
+        assert_eq!(
+            Target::AntigravityT3Code.config_file_name(),
+            "mcp_config.json"
+        );
+        assert!(!CUSTOM_KINDS.contains(&Target::AntigravityT3Code));
+    }
+
+    #[test]
+    fn claude_cu_mode_defaults_to_background_and_parses_full_control() {
+        assert_eq!(ClaudeCuMode::parse(""), ClaudeCuMode::Background);
+        assert_eq!(ClaudeCuMode::parse("background"), ClaudeCuMode::Background);
+        assert_eq!(ClaudeCuMode::parse("unknown"), ClaudeCuMode::Background);
+        assert_eq!(
+            ClaudeCuMode::parse("full_control"),
+            ClaudeCuMode::FullControl
+        );
+        assert_eq!(ClaudeCuMode::Background.id(), "background");
+        assert_eq!(ClaudeCuMode::FullControl.id(), "full_control");
     }
 }

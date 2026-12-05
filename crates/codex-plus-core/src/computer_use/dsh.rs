@@ -53,7 +53,7 @@ pub(super) enum State {
     Foreign,
 }
 
-pub(super) fn status(path: &Path, runtime: &RuntimeLocation) -> anyhow::Result<State> {
+pub(super) fn status(path: &Path, runtime: Option<&RuntimeLocation>) -> anyhow::Result<State> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(State::Missing),
@@ -73,7 +73,7 @@ pub(super) fn status(path: &Path, runtime: &RuntimeLocation) -> anyhow::Result<S
 /// 返回写入后的全文；已是最新时返回 `None`。
 pub(super) fn install(
     before: Option<&str>,
-    runtime: &RuntimeLocation,
+    runtime: Option<&RuntimeLocation>,
     path: &Path,
 ) -> anyhow::Result<Option<String>> {
     let text = before.unwrap_or("");
@@ -113,13 +113,13 @@ pub(super) fn uninstall(before: &str) -> Option<String> {
     })
 }
 
-fn render(runtime: &RuntimeLocation) -> String {
+fn render(runtime: Option<&RuntimeLocation>) -> String {
     let mut out = String::new();
     out.push_str(BEGIN);
     out.push('\n');
     // 一条 insert 补丁插入多个插件条目；拆成多条 insert 也行，合并更省行数。
     out.push_str("- insert:\n");
-    for (id, entry) in runtime.managed_entries() {
+    for (id, entry) in super::managed_entries(runtime) {
         out.push_str(&format!("    - id: {id}\n"));
         out.push_str(&format!("      name: {}\n", json(&Value::from(PLUGIN))));
         out.push_str("      config:\n");
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn install_appends_block_and_keeps_user_entries() {
         let path = Path::new("/tmp/cordis.patch.yml");
-        let out = install(Some(USER_PATCH), &runtime(), path).unwrap().unwrap();
+        let out = install(Some(USER_PATCH), Some(&runtime()), path).unwrap().unwrap();
         assert!(out.starts_with(USER_PATCH.trim_end()));
         // 条目必须包在 insert 补丁里，否则 loader 按 id 找不到目标就静默跳过。
         assert!(out.contains("\n- insert:\n"));
@@ -259,13 +259,13 @@ mod tests {
         assert!(out.contains("        args: [\"--codex-plus-browser-mcp\"]\n"));
         assert!(out.ends_with(&format!("{END}\n")));
         // 再装一次不改。
-        assert!(install(Some(&out), &runtime(), path).unwrap().is_none());
+        assert!(install(Some(&out), Some(&runtime()), path).unwrap().is_none());
     }
 
     #[test]
     fn uninstall_restores_original_text() {
         let path = Path::new("/tmp/cordis.patch.yml");
-        let installed = install(Some(USER_PATCH), &runtime(), path).unwrap().unwrap();
+        let installed = install(Some(USER_PATCH), Some(&runtime()), path).unwrap().unwrap();
         assert_eq!(uninstall(&installed).unwrap(), USER_PATCH);
         assert!(uninstall(USER_PATCH).is_none());
     }
@@ -274,7 +274,7 @@ mod tests {
     fn empty_flow_list_is_replaced_and_restored() {
         let path = Path::new("/tmp/cordis.patch.yml");
         let original = "# header\n[]\n";
-        let installed = install(Some(original), &runtime(), path).unwrap().unwrap();
+        let installed = install(Some(original), Some(&runtime()), path).unwrap().unwrap();
         assert!(!installed.lines().any(|line| line.trim() == "[]"));
         assert!(installed.starts_with("# header\n"));
         assert_eq!(uninstall(&installed).unwrap(), original);
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn missing_file_gets_only_the_block() {
         let path = Path::new("/tmp/cordis.patch.yml");
-        let installed = install(None, &runtime(), path).unwrap().unwrap();
+        let installed = install(None, Some(&runtime()), path).unwrap().unwrap();
         assert!(installed.starts_with(BEGIN));
         assert_eq!(uninstall(&installed).unwrap(), "[]\n");
     }
@@ -292,20 +292,20 @@ mod tests {
     fn foreign_entry_and_unsupported_shapes_are_refused() {
         let path = Path::new("/tmp/cordis.patch.yml");
         let foreign = format!("{USER_PATCH}- id: codex-plus-cu\n  name: something-else\n");
-        assert!(install(Some(&foreign), &runtime(), path).is_err());
-        assert!(install(Some("[{id: a}]\n"), &runtime(), path).is_err());
-        assert!(install(Some("key: value\n"), &runtime(), path).is_err());
+        assert!(install(Some(&foreign), Some(&runtime()), path).is_err());
+        assert!(install(Some("[{id: a}]\n"), Some(&runtime()), path).is_err());
+        assert!(install(Some("key: value\n"), Some(&runtime()), path).is_err());
     }
 
     #[test]
     fn stale_block_is_rewritten_in_place_of_old_one() {
         let path = Path::new("/tmp/cordis.patch.yml");
-        let installed = install(Some(USER_PATCH), &runtime(), path).unwrap().unwrap();
+        let installed = install(Some(USER_PATCH), Some(&runtime()), path).unwrap().unwrap();
         // 模拟换了构建位置：块里的 command 指向旧二进制。
         let command = json(&Value::from(runtime().self_command()));
         let stale = installed.replace(&command, "\"/old/CodexPlusPlus\"");
         assert_ne!(stale, installed);
-        let rewritten = install(Some(&stale), &runtime(), path).unwrap().unwrap();
+        let rewritten = install(Some(&stale), Some(&runtime()), path).unwrap().unwrap();
         assert_eq!(rewritten.matches(BEGIN_TAG).count(), 1);
         assert!(!rewritten.contains("/old/"));
         assert_eq!(rewritten, installed);
@@ -315,6 +315,6 @@ mod tests {
     fn unterminated_block_is_an_error() {
         let path = Path::new("/tmp/cordis.patch.yml");
         let broken = format!("{USER_PATCH}{BEGIN}\n- id: codex-plus-cu\n");
-        assert!(install(Some(&broken), &runtime(), path).is_err());
+        assert!(install(Some(&broken), Some(&runtime()), path).is_err());
     }
 }

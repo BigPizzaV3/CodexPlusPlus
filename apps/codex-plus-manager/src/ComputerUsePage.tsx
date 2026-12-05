@@ -17,7 +17,7 @@ import { announceBackendSettingsChanged } from "./settings-events";
 import { errorText } from "./lib/utils";
 import "./ComputerUsePage.css";
 
-type CuTargetId = "claudeCode" | "claudeDesktop" | "codex" | "dsh" | "zcode" | "workBuddy" | "devin" | "baocode" | "antigravity" | "antigravityBaoCode";
+type CuTargetId = "claudeCode" | "claudeDesktop" | "codex" | "dsh" | "zcode" | "workBuddy" | "devin" | "baocode" | "antigravity" | "antigravityBaoCode" | "antigravityT3Code";
 type CuTargetState = "registered" | "missing" | "needs_update" | "foreign" | "unsupported";
 type CuTarget = { id: string; label: string; configPath: string; registered: boolean; state: CuTargetState; message: string };
 type CuTargets = Record<CuTargetId, CuTarget>;
@@ -32,11 +32,21 @@ const CUSTOM_NAME_MAX = 40;
 type CuStatus = {
   status: string;
   message: string;
+  activePackage?: CuPackage;
   runtimeFound: boolean;
+  codexRuntimeFound?: boolean;
+  claudeRuntimeFound?: boolean;
   claudeDesktopRunning?: boolean;
   appPath?: string;
   packageVersion?: string;
   servicePath?: string;
+  claudeAppPath?: string;
+  claudeAppVersion?: string;
+  claudeNodePath?: string;
+  claudeHelperFound?: boolean;
+  claudeMode?: ClaudeCuMode;
+  claudeCustomPath?: string;
+  claudeConfigHint?: string;
   configHint?: string;
   targets?: Partial<CuTargets>;
   customTargets?: CuCustomTarget[];
@@ -60,6 +70,10 @@ type CuTab = "overview" | "preview" | "diagnose";
 type CuApprovalMode = "auto" | "claude";
 /** 操作方式：cua_repl 的 js（默认，和 Codex 当前主要路径一致），或离散工具（直通原生 CU）。 */
 type CuMode = "tools" | "js";
+/** 目标 Computer Use 运行时包：Codex（ChatGPT.app）或 Claude Desktop（Claude.app / 提取目录）。 */
+type CuPackage = "codex" | "claude";
+/** Claude Desktop 运行模式：后台应用级控制（默认，不抢焦点）或全屏控制。 */
+type ClaudeCuMode = "background" | "full_control";
 
 /**
  * 本页的几个开关（操作方式、审批策略、悬浮预览）由后端单独写进 settings.json，文件版本号会变。
@@ -74,6 +88,9 @@ type CuApprovalState = {
   message?: string;
   mode?: CuApprovalMode;
   cuMode?: CuMode;
+  cuPackage?: CuPackage;
+  claudeMode?: ClaudeCuMode;
+  claudeCustomPath?: string;
   pip?: boolean;
   approvals?: Array<[string, CuApprovedApp]>;
   lastClient?: CuLastClient | null;
@@ -82,12 +99,13 @@ type CuApprovalState = {
 
 // Codex 自带 Computer Use，不提供接入；status 里的 codex 只用来发现旧版本留下的条目，
 // 那会让 Codex 同时出现两套电脑控制工具，见下方的残留提示。
-const targetIds: CuTargetId[] = ["claudeCode", "baocode", "antigravity", "antigravityBaoCode", "claudeDesktop", "dsh", "zcode", "workBuddy", "devin"];
+const targetIds: CuTargetId[] = ["claudeCode", "baocode", "antigravity", "antigravityBaoCode", "antigravityT3Code", "claudeDesktop", "dsh", "zcode", "workBuddy", "devin"];
 const targetFallback: Record<CuTargetId, { label: string; configPath: string }> = {
   claudeCode: { label: "Claude Code", configPath: "~/.claude.json" },
   baocode: { label: "BaoCode", configPath: "~/.claude.json" },
   antigravity: { label: "Antigravity", configPath: "~/.gemini/config/mcp_config.json" },
   antigravityBaoCode: { label: "Antigravity (BaoCode)", configPath: "~/Library/Application Support/baocode/antigravity/home/config/mcp_config.json" },
+  antigravityT3Code: { label: "Antigravity (T3 Code)", configPath: "~/.t3/userdata/providers/antigravity/*/config/mcp_config.json" },
   claudeDesktop: { label: "Claude Desktop", configPath: "claude_desktop_config.json" },
   codex: { label: "Codex", configPath: "config.toml" },
   dsh: { label: "DeepSeek Harness", configPath: "~/.dsh/profiles/desktop/cordis.patch.yml" },
@@ -109,6 +127,7 @@ const cuAgentIcon: Record<CuTargetId, string> = {
   baocode: "baocode",
   antigravity: "antigravity",
   antigravityBaoCode: "antigravity",
+  antigravityT3Code: "antigravity",
   claudeDesktop: "claude-desktop",
   codex: "codex",
   dsh: "dsh",
@@ -116,14 +135,15 @@ const cuAgentIcon: Record<CuTargetId, string> = {
   workBuddy: "workbuddy-ai",
   devin: "devin",
 };
-// 自定义目标可选的类型：与上面列出的内置目标一致，但 Devin 与 BaoCode 里的 agy 不支持自定义目录（后端 CUSTOM_KINDS 也没有它们）。
-const customKinds: CuTargetId[] = targetIds.filter((id) => id !== "devin" && id !== "antigravityBaoCode");
+// 自定义目标可选的类型：与上面列出的内置目标一致，但 Devin、BaoCode/T3 Code 里的 agy 不支持自定义目录（后端 CUSTOM_KINDS 也没有它们）。
+const customKinds: CuTargetId[] = targetIds.filter((id) => id !== "devin" && id !== "antigravityBaoCode" && id !== "antigravityT3Code");
 // 输入框占位说明：告诉用户该填哪一层目录。渲染时再过 t()。
 const customDirHint: Record<CuTargetId, string> = {
   claudeCode: "CLAUDE_CONFIG_DIR 指向的目录（里面有 .claude.json）",
   baocode: "BaoCode 的 Claude 数据目录（里面有 .claude.json）",
   antigravity: "包含 mcp_config.json 的目录（Antigravity 的「打开 MCP 配置」）",
   antigravityBaoCode: "BaoCode 的数据目录下的 antigravity/home/config",
+  antigravityT3Code: "T3 Code 的 ~/.t3/userdata/providers/antigravity/<hash>/config",
   claudeDesktop: "包含 claude_desktop_config.json 的目录",
   codex: "包含 config.toml 的目录",
   dsh: "包含 cordis.patch.yml 的目录",
@@ -156,14 +176,18 @@ function tfNodes(key: string, nodes: ReactNode[]): ReactNode[] {
   });
 }
 
-function failureText(check: CuCheck): string {
+function failureText(check: CuCheck, cuPackage: CuPackage = "codex"): string {
   switch (check.failureKind) {
     case "unsupported_platform": return t("Computer Use 仅支持 macOS");
-    case "runtime_missing": return t("没找到 ChatGPT.app，请先安装 Codex 桌面版");
+    case "runtime_missing": return check.failureDetail || (cuPackage === "claude"
+      ? t("没找到 Claude Desktop Computer Use 运行时，请安装 Claude.app 或手动选择提取目录")
+      : t("没找到 ChatGPT.app，请先安装 Codex 桌面版"));
     case "untrusted_parent": return t("Computer Use 拒绝了本次调用：ChatGPT.app 版本不兼容，请更新后再试");
-    case "permission_required": return t("请在系统设置里给 ChatGPT 授予辅助功能/屏幕录制权限");
+    case "permission_required": return check.failureDetail || (cuPackage === "claude"
+      ? t("请在系统设置里给对应客户端授予辅助功能与录屏权限")
+      : t("请在系统设置里给 ChatGPT 授予辅助功能/屏幕录制权限"));
     case "client_unsupported": return t("当前客户端不支持审批卡（elicitation）");
-    case "service_unavailable": return t("Computer Use 服务未就绪，先打开一次 Codex 的 Computer Use");
+    case "service_unavailable": return check.failureDetail || t("Computer Use 服务未就绪，先打开一次 Codex 的 Computer Use");
     case "error": return check.failureDetail || check.message || t("自检失败，请查看详情后重试。");
     default: return check.failureDetail || check.message || t("自检失败，请查看详情后重试。");
   }
@@ -271,6 +295,48 @@ function ComputerUseMacPage() {
     await saveSetting("cuMode", "computer_use_mode_set", { mode }, t("操作方式已保存；对新开的客户端会话生效。"), t("保存操作方式失败。"));
   };
 
+  const changeCuPackage = (pkg: CuPackage, claudePath?: string) =>
+    runExclusive("cuPackage", async (alive) => {
+      const args: Record<string, unknown> = { package: pkg };
+      if (claudePath !== undefined) args.claudePath = claudePath;
+      const result = await invoke<CuStatus>("computer_use_package_set", args);
+      if (!alive()) return;
+      if (result.status === "ok") {
+        setStatus(result);
+        setCheck(null);
+        announceSettingsChanged();
+        setNotice(result.message || t("目标 Computer Use 包已更新；对新开的客户端会话生效。"));
+        await loadApproval();
+      } else {
+        setActionError(result.message || t("切换目标 Computer Use 包失败。"));
+      }
+    });
+
+  const changeClaudeMode = (mode: ClaudeCuMode) =>
+    runExclusive("claudeMode", async (alive) => {
+      const result = await invoke<CuStatus>("computer_use_claude_mode_set", { mode });
+      if (!alive()) return;
+      if (result.status === "ok") {
+        setStatus(result);
+        announceSettingsChanged();
+        setNotice(result.message || t("Claude Desktop 运行模式已更新。"));
+        await loadApproval();
+      } else {
+        setActionError(result.message || t("切换 Claude Desktop 运行模式失败。"));
+      }
+    });
+
+  const pickClaudePackage = async () => {
+    try {
+      const picked = await open({ directory: true, multiple: false, title: t("选择 Claude.app 或已提取的 Computer Use 目录") });
+      if (typeof picked === "string" && mounted.current) {
+        await changeCuPackage("claude", picked);
+      }
+    } catch (reason) {
+      if (mounted.current) setActionError(errorText(reason));
+    }
+  };
+
   const changePip = (enabled: boolean) =>
     saveSetting("pip", "computer_use_pip_set", { enabled }, enabled ? t("已开启悬浮预览。") : t("已关闭悬浮预览。"), t("保存失败，请重试。"));
 
@@ -329,8 +395,8 @@ function ComputerUseMacPage() {
   const openChatGpt = () => runExclusive("open", async (alive) => {
     const result = await invoke<CuResult>("computer_use_open_app");
     if (!alive()) return;
-    if (result.status === "ok") setNotice(t("已请求打开 ChatGPT.app。"));
-    else setActionError(result.message || t("打开 ChatGPT.app 失败。"));
+    if (result.status === "ok") setNotice(result.message || t("已请求打开目标应用。"));
+    else setActionError(result.message || t("打开目标应用失败。"));
   });
 
   /** `target` 是内置目标 id 或自定义目标的 `custom-…` id。 */
@@ -454,6 +520,12 @@ function ComputerUseMacPage() {
   ];
   const approvalMode: CuApprovalMode = approval?.mode ?? "auto";
   const cuMode: CuMode = approval?.cuMode ?? "js";
+  const cuPackage: CuPackage = status?.activePackage ?? approval?.cuPackage ?? "codex";
+  const codexFound = status?.codexRuntimeFound ?? (cuPackage === "codex" ? found : false);
+  const claudeFound = status?.claudeRuntimeFound ?? (cuPackage === "claude" ? found : false);
+  const claudeMode: ClaudeCuMode = status?.claudeMode ?? approval?.claudeMode ?? "background";
+  const claudeHelperFound = status?.claudeHelperFound === true;
+  const claudeCustomPath = status?.claudeCustomPath ?? approval?.claudeCustomPath ?? "";
 
   /** 一个接入目标（内置客户端或自定义配置目录）在列表里的一行所需的数据。 */
   type ClientEntry = { id: string; kind: CuTargetId; label: string; target?: CuTarget; configPath: string; custom?: CuCustomTarget };
@@ -475,40 +547,110 @@ function ComputerUseMacPage() {
 
   /** 图下方的设置：一行一项，右侧分段控件 / 开关；长说明放悬停。改了即保存，对新开的客户端会话生效。 */
   const renderSettings = () => {
+    const packageHint = t("选择给外部 Agent 提供的底层 Computer Use 运行时包：Codex 使用 ChatGPT.app 自带运行时；Claude Desktop 复用 Claude.app 里的原生 computer_use.node（也可手动指向独立提取目录）。切换后无需重新接入各客户端，对新开的会话生效。");
     const jsHint = t("推荐 JS：与 Codex 当前的用法一致，桌面和 Chrome 都在同一个 js 工具里；首次使用自带完整说明和确认规则；一次调用能连续做多步操作，更快、更省 token；能用 paste 输入中文和多行文字。");
     const approvalHint = t("弹卡确认同 Codex：由当前连接的客户端（Claude Code、Codex 等）弹卡，拒绝即不放行，勾「始终允许」后这个应用以后不再问；客户端不支持弹卡时退回自动放行。自动放行：不询问，只记审计日志。");
     const noElicitation = approvalMode === "claude" && approval?.lastClient?.elicitation === false;
-    const restartNote = cuMode === "js"
-      ? t("接入后重启对应客户端。JS 方式下桌面与浏览器都用 mcp__codex-plus-cu__js，codex-plus-browser 不提供工具。")
-      : t("接入后重启对应客户端，工具名以 mcp__codex-plus-cu__ 与 mcp__codex-plus-browser__ 开头。");
+    const restartNote = cuPackage === "claude"
+      ? t("接入后重启对应客户端。当前使用 Claude Desktop 原生 Computer Use 包，工具名以 mcp__codex-plus-cu__ 开头，支持截图、局部放大、点击、拖拽、中文输入与快捷键。")
+      : cuMode === "js"
+        ? t("接入后重启对应客户端。JS 方式下桌面与浏览器都用 mcp__codex-plus-cu__js，codex-plus-browser 不提供工具。")
+        : t("接入后重启对应客户端，工具名以 mcp__codex-plus-cu__ 与 mcp__codex-plus-browser__ 开头。");
     // 「接入后重启客户端、工具名」这段注脚收进右侧小字的悬停，卡片下面不再多一段话。
     return <CxSection aside={<span title={restartNote}>{t("对新开的客户端会话生效")}</span>} title={t("codex-plus-cu 设置")}>
       <CxCard>
         <CxRow
-          detail={cuMode === "js" ? t("模型可执行任意 JavaScript（能读写文件、联网）。") : t("离散工具每个动作一次调用，返回都带截图；中文需用 set_value。")}
-          title={t("操作方式")}
-          tooltip={jsHint}
+          badges={status ? <CxBadge tone={found ? "ok" : "warn"}>{found ? t("可用") : t("未找到")}</CxBadge> : null}
+          detail={cuPackage === "claude"
+            ? t("使用 Claude Desktop 原生模块，免登录可用、支持中文输入。")
+            : t("使用 ChatGPT.app 自带运行时（cua_repl / Sky）。")}
+          title={t("目标 Computer Use 包")}
+          tooltip={packageHint}
         >
-          <div className="mg-segmented" role="radiogroup" aria-label={t("操作方式")}>
-            <button type="button" role="radio" aria-checked={cuMode === "js"} data-active={cuMode === "js"} disabled={locked}
-              title={t("和 Codex 一样，用 cua_repl 的 js 工具操作桌面与 Chrome；首次使用会自动下发完整说明与确认规则，支持 paste 输入中文。")} onClick={() => void changeCuMode("js")}>{t("JS（同 Codex）")}<span className="cu-flow-recommend">{t("推荐")}</span></button>
-            <button type="button" role="radio" aria-checked={cuMode === "tools"} data-active={cuMode === "tools"} disabled={locked}
-              title={t("原生 Computer Use 的 10 个离散工具：get_app_state、click、type_text 等。")} onClick={() => void changeCuMode("tools")}>{t("离散工具")}</button>
+          <div className="mg-segmented" role="radiogroup" aria-label={t("目标 Computer Use 包")}>
+            <button type="button" role="radio" aria-checked={cuPackage === "codex"} data-active={cuPackage === "codex"} disabled={locked}
+              title={codexFound ? t("已检测到 ChatGPT.app / Codex 运行时") : t("未检测到 ChatGPT.app / Codex 运行时")}
+              onClick={() => { if (cuPackage !== "codex") void changeCuPackage("codex"); }}>
+              Codex (ChatGPT.app)
+            </button>
+            <button type="button" role="radio" aria-checked={cuPackage === "claude"} data-active={cuPackage === "claude"} disabled={locked}
+              title={claudeFound ? t("已检测到 Claude Desktop Computer Use 运行时") : t("未检测到 Claude.app 或兼容 Node，可手动选择包路径")}
+              onClick={() => { if (cuPackage !== "claude") void changeCuPackage("claude"); }}>
+              Claude Desktop
+            </button>
           </div>
         </CxRow>
-        <CxRow
-          badges={noElicitation ? <CxBadge tone="warn" title={t("最近连接的客户端不支持审批卡，会退回自动放行")}>{t("会退回自动放行")}</CxBadge> : null}
-          detail={approvalMode === "auto" ? t("自动放行所有应用，只记审计日志。") : t("和 Codex 一样，把许可请求转给当前连接的客户端弹卡确认；拒绝即不放行。")}
-          title={t("首次接管某个应用时")}
-          tooltip={approvalHint}
-        >
-          <div className="mg-segmented" role="radiogroup" aria-label={t("审批策略")}>
-            <button type="button" role="radio" aria-checked={approvalMode === "auto"} data-active={approvalMode === "auto"} disabled={locked}
-              title={t("自动放行所有应用，只记审计日志。")} onClick={() => void changeApprovalMode("auto")}>{t("自动放行")}</button>
-            <button type="button" role="radio" aria-checked={approvalMode === "claude"} data-active={approvalMode === "claude"} disabled={locked}
-              title={t("和 Codex 一样，把许可请求转给当前连接的客户端弹卡确认；拒绝即不放行。")} onClick={() => void changeApprovalMode("claude")}>{t("弹卡确认")}</button>
-          </div>
-        </CxRow>
+        {cuPackage === "claude" ? <>
+          <CxRow
+            badges={claudeFound ? (
+              <CxBadge tone={claudeHelperFound ? "ok" : "warn"}>
+                {claudeHelperFound ? t("后台原生输入已就绪") : t("仅 AX 后台")}
+              </CxBadge>
+            ) : null}
+            detail={claudeMode === "background"
+              ? t("默认后台操作窗口不抢焦点；需要时模型可调 request_full_control 切全屏。")
+              : t("默认直接开放全屏与后台 app_* 工具；模型可随时 release_full_control 切回后台。")}
+            title={t("运行模式")}
+            tooltip={t("与官方 Claude Desktop 一致：后台控制优先用 app_* 后台工具（app_screenshot、app_click、app_type、app_menu、app_batch 等）不抢焦点、不占鼠标键盘；全屏控制直接开放全屏截屏与键鼠工具。两种模式均可在会话内通过 request_full_control / release_full_control 随时切换。")}
+          >
+            <div className="mg-segmented" role="radiogroup" aria-label={t("运行模式")}>
+              <button type="button" role="radio" aria-checked={claudeMode === "background"} data-active={claudeMode === "background"} disabled={locked}
+                title={t("默认后台操作指定应用窗口（不抢焦点、不动鼠标）；遇到无法后台处理的场景可由模型调 request_full_control 切换全屏")}
+                onClick={() => { if (claudeMode !== "background") void changeClaudeMode("background"); }}>
+                {t("后台控制")}<span className="cu-flow-recommend">{t("推荐")}</span>
+              </button>
+              <button type="button" role="radio" aria-checked={claudeMode === "full_control"} data-active={claudeMode === "full_control"} disabled={locked}
+                title={t("默认直接开放全屏截屏与键鼠控制，同时保留全部 app_* 后台工具")}
+                onClick={() => { if (claudeMode !== "full_control") void changeClaudeMode("full_control"); }}>
+                {t("全屏控制")}
+              </button>
+            </div>
+          </CxRow>
+          <CxRow
+            detail={hasValue(status?.claudeAppPath)
+              ? <code className="cx-set-path" title={status?.claudeAppPath}>{elidePath(status!.claudeAppPath!, 68)}</code>
+              : hasValue(claudeCustomPath)
+                ? <code className="cx-set-path" title={claudeCustomPath}>{elidePath(claudeCustomPath, 68)}</code>
+                : t("自动检测 /Applications/Claude.app；也可选择任意 Claude.app 或独立提取目录。")}
+            title={t("Claude 包路径")}
+            tooltip={t("支持选择完整的 Claude.app，或者包含 computer_use.node、claude-native-binding.node（以及可选 app-cu-helper）的独立目录。")}
+          >
+            {hasValue(claudeCustomPath) ? (
+              <button className="cx-secondary" type="button" disabled={locked} onClick={() => void changeCuPackage("claude", "")}>
+                {t("恢复自动检测")}
+              </button>
+            ) : null}
+            <button className="cx-secondary" type="button" disabled={locked} onClick={() => void pickClaudePackage()}>
+              <FolderOpen size={14} />{t("选择包 / 目录")}
+            </button>
+          </CxRow>
+        </> : <>
+          <CxRow
+            detail={cuMode === "js" ? t("模型可执行任意 JavaScript（能读写文件、联网）。") : t("离散工具每个动作一次调用，返回都带截图；中文需用 set_value。")}
+            title={t("操作方式")}
+            tooltip={jsHint}
+          >
+            <div className="mg-segmented" role="radiogroup" aria-label={t("操作方式")}>
+              <button type="button" role="radio" aria-checked={cuMode === "js"} data-active={cuMode === "js"} disabled={locked}
+                title={t("和 Codex 一样，用 cua_repl 的 js 工具操作桌面与 Chrome；首次使用会自动下发完整说明与确认规则，支持 paste 输入中文。")} onClick={() => void changeCuMode("js")}>{t("JS（同 Codex）")}<span className="cu-flow-recommend">{t("推荐")}</span></button>
+              <button type="button" role="radio" aria-checked={cuMode === "tools"} data-active={cuMode === "tools"} disabled={locked}
+                title={t("原生 Computer Use 的 10 个离散工具：get_app_state、click、type_text 等。")} onClick={() => void changeCuMode("tools")}>{t("离散工具")}</button>
+            </div>
+          </CxRow>
+          <CxRow
+            badges={noElicitation ? <CxBadge tone="warn" title={t("最近连接的客户端不支持审批卡，会退回自动放行")}>{t("会退回自动放行")}</CxBadge> : null}
+            detail={approvalMode === "auto" ? t("自动放行所有应用，只记审计日志。") : t("和 Codex 一样，把许可请求转给当前连接的客户端弹卡确认；拒绝即不放行。")}
+            title={t("首次接管某个应用时")}
+            tooltip={approvalHint}
+          >
+            <div className="mg-segmented" role="radiogroup" aria-label={t("审批策略")}>
+              <button type="button" role="radio" aria-checked={approvalMode === "auto"} data-active={approvalMode === "auto"} disabled={locked}
+                title={t("自动放行所有应用，只记审计日志。")} onClick={() => void changeApprovalMode("auto")}>{t("自动放行")}</button>
+              <button type="button" role="radio" aria-checked={approvalMode === "claude"} data-active={approvalMode === "claude"} disabled={locked}
+                title={t("和 Codex 一样，把许可请求转给当前连接的客户端弹卡确认；拒绝即不放行。")} onClick={() => void changeApprovalMode("claude")}>{t("弹卡确认")}</button>
+            </div>
+          </CxRow>
+        </>}
         <CxRow
           detail={t("屏幕右上角实时显示目标窗口，需要屏幕录制权限")}
           title={t("操作后台应用时显示悬浮预览")}
@@ -561,7 +703,9 @@ function ComputerUseMacPage() {
           </button>
         </span>
       : label;
-    const blockedReason = status && !found ? t("先安装并打开一次 ChatGPT 后再接入") : undefined;
+    const blockedReason = status && !found
+      ? (cuPackage === "claude" ? t("先准备好 Claude Desktop Computer Use 包后再接入") : t("先安装并打开一次 ChatGPT 后再接入"))
+      : undefined;
     return <CxRow
       key={id}
       badges={<>
@@ -667,10 +811,31 @@ function ComputerUseMacPage() {
         ? <div role="alert"><CxBanner icon={<AlertTriangle />} title={readError ? tf("读取状态失败：{0}", [readError]) : tf("操作失败：{0}", [actionError])} tone="warn" /></div>
         : status && !found
           // 运行时缺失会让所有分页都不可用，放在分页之外，在哪一页都看得到。
-          ? <div role="status"><CxBanner icon={<AlertTriangle />} title={t("没找到 ChatGPT.app")} detail={status.configHint || t("请先安装 Codex 桌面版，安装后点「重新检测」。")} tone="warn">
-              <button className="cx-secondary" type="button" onClick={() => void openChatGpt()} disabled={locked}>
-                {busy === "open" ? <Loader2 size={14} className="cu-spin" /> : <Play size={14} />}{busy === "open" ? t("正在打开…") : t("打开 ChatGPT")}
-              </button>
+          ? <div role="status"><CxBanner
+              icon={<AlertTriangle />}
+              title={cuPackage === "claude" ? t("没找到 Claude Desktop Computer Use 运行时") : t("没找到 ChatGPT.app")}
+              detail={status.configHint || (cuPackage === "claude"
+                ? t("请安装 Claude Desktop，或在下方选择 Claude.app / 提取目录。")
+                : t("请先安装 Codex 桌面版，安装后点「重新检测」。"))}
+              tone="warn"
+            >
+              {cuPackage === "codex" && claudeFound ? (
+                <button className="cx-secondary" type="button" onClick={() => void changeCuPackage("claude")} disabled={locked}>
+                  {t("切换到 Claude Desktop")}
+                </button>
+              ) : cuPackage === "claude" && codexFound ? (
+                <button className="cx-secondary" type="button" onClick={() => void changeCuPackage("codex")} disabled={locked}>
+                  {t("切换到 Codex (ChatGPT.app)")}
+                </button>
+              ) : cuPackage === "claude" ? (
+                <button className="cx-secondary" type="button" onClick={() => void pickClaudePackage()} disabled={locked}>
+                  <FolderOpen size={14} />{t("选择包 / 目录")}
+                </button>
+              ) : (
+                <button className="cx-secondary" type="button" onClick={() => void openChatGpt()} disabled={locked}>
+                  {busy === "open" ? <Loader2 size={14} className="cu-spin" /> : <Play size={14} />}{busy === "open" ? t("正在打开…") : t("打开 ChatGPT")}
+                </button>
+              )}
             </CxBanner></div>
           : notice ? <p className="cx-set-notice" role="status"><CheckCircle2 size={14} />{notice}</p> : null}
       {loading && <p className="cu-loading" role="status"><Loader2 size={15} className="cu-spin" />{t("正在检测本机运行时…")}</p>}
@@ -710,12 +875,16 @@ function ComputerUseMacPage() {
           {othersShown ? <CxCard>{otherClients.map(renderClient)}{renderCustomAdd()}</CxCard> : null}
         </CxSection>
 
-        {/* 工具最终操作的是什么：本机桌面应用经 ChatGPT.app，Chrome 经官方扩展。 */}
-        <CxSection title={<span title={t("Codex++ 把 ChatGPT.app 里现成的 Computer Use 与 Chrome 扩展，通过 MCP（codex-plus-cu、codex-plus-browser）转给其它 AI 客户端。")}>{t("能操作的对象")}</span>}>
+        {/* 工具最终操作的是什么：本机桌面应用经当前所选 Computer Use 包，Chrome 经官方扩展。 */}
+        <CxSection title={<span title={t("Codex++ 把所选 Computer Use 运行时（ChatGPT.app 或 Claude Desktop）与 Chrome 扩展，通过 MCP（codex-plus-cu、codex-plus-browser）转给其它 AI 客户端。")}>{t("能操作的对象")}</span>}>
           <CxCard>
             <CxRow
               badges={!status ? null : <CxBadge tone={found ? "ok" : "warn"}>{found ? t("可用") : t("未找到")}</CxBadge>}
-              detail={!status ? t("检测中…") : found ? t("经 ChatGPT.app 自带的 Computer Use") : t("未找到 ChatGPT.app，先安装 Codex 桌面版")}
+              detail={!status
+                ? t("检测中…")
+                : cuPackage === "claude"
+                  ? (found ? t("经 Claude Desktop 原生 Computer Use") : t("未找到 Claude Desktop Computer Use 运行时"))
+                  : (found ? t("经 ChatGPT.app 自带的 Computer Use") : t("未找到 ChatGPT.app，先安装 Codex 桌面版"))}
               icon={<AppWindow />}
               title={t("本机桌面应用")}
             />
@@ -796,17 +965,33 @@ function ComputerUseMacPage() {
       </>}
 
       {activeTab === "diagnose" && <>
-        <CxSection title={<span title={t("Computer Use 的服务由本机 ChatGPT.app 提供，接入前先确认它能被找到。")}>{t("运行时")}</span>}>
+        <CxSection title={<span title={cuPackage === "claude"
+          ? t("当前目标包为 Claude Desktop：复用其原生 computer_use.node 与 claude-native-binding.node。")
+          : t("Computer Use 的服务由本机 ChatGPT.app 提供，接入前先确认它能被找到。")}>{t("运行时")}</span>}>
           <CxCard>
             <CxRow
               badges={<CxBadge tone={!status ? "neutral" : found ? "ok" : "warn"}>{!status ? t("未检测") : found ? t("已找到") : t("未找到")}</CxBadge>}
-              detail={hasValue(status?.appPath) ? <code className="cx-set-path" title={status?.appPath}>{status?.appPath}</code> : "—"}
+              detail={cuPackage === "claude" ? "Claude Desktop" : "Codex (ChatGPT.app)"}
               icon={<AppWindow />}
-              title={t("应用路径")}
+              title={t("目标 Computer Use 包")}
             />
-            <CxRow detail={hasValue(status?.packageVersion) ? <code className="cx-set-path">{status?.packageVersion}</code> : "—"} title="@oai/cua-repl" />
-            <CxRow detail={<code className="cx-set-path">SkyComputerUseClient</code>} title={t("CU server")} />
-            <CxRow detail={hasValue(status?.servicePath) ? <code className="cx-set-path" title={status?.servicePath}>{status?.servicePath}</code> : "—"} title={t("CU 服务路径")} />
+            {cuPackage === "claude" ? <>
+              <CxRow
+                detail={hasValue(status?.claudeAppPath) ? <code className="cx-set-path" title={status?.claudeAppPath}>{status?.claudeAppPath}</code> : "—"}
+                title={t("包路径")}
+              />
+              <CxRow detail={hasValue(status?.claudeAppVersion) ? <code className="cx-set-path">{status?.claudeAppVersion}</code> : "—"} title={t("应用版本")} />
+              <CxRow detail={hasValue(status?.claudeNodePath) ? <code className="cx-set-path" title={status?.claudeNodePath}>{status?.claudeNodePath}</code> : "—"} title={t("Node 运行时")} />
+              <CxRow detail={<code className="cx-set-path">computer_use.node · claude-native-binding.node</code>} title={t("原生模块")} />
+            </> : <>
+              <CxRow
+                detail={hasValue(status?.appPath) ? <code className="cx-set-path" title={status?.appPath}>{status?.appPath}</code> : "—"}
+                title={t("应用路径")}
+              />
+              <CxRow detail={hasValue(status?.packageVersion) ? <code className="cx-set-path">{status?.packageVersion}</code> : "—"} title="@oai/cua-repl" />
+              <CxRow detail={<code className="cx-set-path">SkyComputerUseClient</code>} title={t("CU server")} />
+              <CxRow detail={hasValue(status?.servicePath) ? <code className="cx-set-path" title={status?.servicePath}>{status?.servicePath}</code> : "—"} title={t("CU 服务路径")} />
+            </>}
           </CxCard>
         </CxSection>
 
@@ -830,7 +1015,11 @@ function ComputerUseMacPage() {
           <CxCard>
             <CxRow
               badges={check ? <CxBadge tone={check.ok ? "ok" : "warn"}>{check.ok ? t("自检通过") : t("自检未通过")}</CxBadge> : null}
-              detail={!check ? t("实际跑一次 MCP 握手并调用 sky.list_apps()，确认工具链可用。") : !check.ok ? failureText(check) : check.message || t("自检通过")}
+              detail={!check
+                ? (cuPackage === "claude"
+                  ? t("实际跑一次 MCP 握手，验证 Claude 原生模块加载、应用列表与系统权限。")
+                  : t("实际跑一次 MCP 握手并调用 sky.list_apps()，确认工具链可用。"))
+                : !check.ok ? failureText(check, cuPackage) : check.message || t("自检通过")}
               icon={check ? (check.ok ? <CheckCircle2 /> : <AlertTriangle />) : <Play />}
               title={t("运行自检")}
               tooltip={check?.message || undefined}

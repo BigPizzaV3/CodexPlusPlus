@@ -455,6 +455,8 @@ pub fn run() {
             computer_use_commands::computer_use_custom_add,
             computer_use_commands::computer_use_custom_rename,
             computer_use_commands::computer_use_mode_set,
+            computer_use_commands::computer_use_package_set,
+            computer_use_commands::computer_use_claude_mode_set,
             computer_use_commands::computer_use_pip_set,
             cu_pip::cu_pip_target,
             cu_pip::cu_pip_dismiss,

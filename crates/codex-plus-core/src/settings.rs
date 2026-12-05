@@ -1387,6 +1387,27 @@ pub struct BackendSettings {
     /// Computer Use 操作后台应用时，在屏幕右上角显示目标窗口的悬浮预览（同 Codex 的画中画）。
     #[serde(rename = "computerUsePip", default = "default_true")]
     pub computer_use_pip: bool,
+    /// 目标 Computer Use 运行时包：
+    /// - `codex`（默认）：ChatGPT.app / Codex.app 自带的 Computer Use（`cua_repl` / `SkyComputerUseClient`）；
+    /// - `claude`：Claude Desktop 安装包（或独立提取目录）里的原生 Computer Use（`computer_use.node` + `claude-native-binding.node`）。
+    ///
+    /// MCP 进程启动时读取，对之后新开的客户端会话生效，无需重新接入客户端。
+    #[serde(
+        rename = "computerUsePackage",
+        default = "default_computer_use_package"
+    )]
+    pub computer_use_package: String,
+    /// 自定义 Claude Computer Use 包路径（`.app` 包路径，或已提取的 `.node` 所在目录）；为空时自动探测本机 Claude.app。
+    #[serde(rename = "computerUseClaudePath", default)]
+    pub computer_use_claude_path: String,
+    /// Claude Desktop Computer Use 的默认运行模式（与官方 Claude Desktop 一致）：
+    /// - `background`（默认）：后台应用级控制（`app_*` 工具，不抢焦点），需要全屏时模型可调 `request_full_control` 切换；
+    /// - `full_control`：默认直接开放全屏控制，同时保留全部 `app_*` 后台工具，可调 `release_full_control` 切回后台。
+    #[serde(
+        rename = "computerUseClaudeMode",
+        default = "default_computer_use_claude_mode"
+    )]
+    pub computer_use_claude_mode: String,
     #[serde(rename = "codexAppPasteFix", default)]
     pub codex_app_paste_fix: bool,
     /// 发送 /prompts:<名字> 参数 时按 CLI 规则展开 $1…$9、$ARGUMENTS、$名字（Codex 应用原生只把参数拼在正文后）。
@@ -1784,6 +1805,9 @@ impl Default for BackendSettings {
             computer_use_approval: default_computer_use_approval(),
             computer_use_mode: default_computer_use_mode(),
             computer_use_pip: true,
+            computer_use_package: default_computer_use_package(),
+            computer_use_claude_path: String::new(),
+            computer_use_claude_mode: default_computer_use_claude_mode(),
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
             codex_app_force_chinese_locale: false,
@@ -2347,6 +2371,16 @@ fn default_whale_balance_scale() -> f64 {
 
 pub fn default_computer_use_mode() -> String {
     "js".to_string()
+}
+
+/// Computer Use 默认使用 Codex（ChatGPT.app）运行时，保持既有用户行为不变。
+pub fn default_computer_use_package() -> String {
+    "codex".to_string()
+}
+
+/// Claude Desktop Computer Use 默认以「后台控制」启动，和官方 Claude Desktop 一致。
+pub fn default_computer_use_claude_mode() -> String {
+    "background".to_string()
 }
 
 pub fn default_relay_base_url() -> String {

@@ -25,7 +25,13 @@ pub async fn computer_use_status() -> CommandResult<Value> {
             let message = if !report.platform_supported {
                 codex_plus_core::computer_use::UNSUPPORTED_PLATFORM
             } else if report.runtime_found {
-                "已找到 Codex 运行时。"
+                if report.active_package == "claude" {
+                    "已找到 Claude Desktop Computer Use 运行时。"
+                } else {
+                    "已找到 Codex 运行时。"
+                }
+            } else if report.active_package == "claude" {
+                "未找到 Claude Desktop Computer Use 运行时。"
             } else {
                 "未找到 ChatGPT.app，Computer Use 暂时不可接入。"
             };
@@ -237,28 +243,39 @@ pub async fn computer_use_check() -> CommandResult<Value> {
     }
 }
 
-/// 打开 ChatGPT.app。运行时缺失时给用户一个明确的下一步动作。
+/// 打开当前目标 Computer Use 包对应的应用（ChatGPT.app 或 Claude.app / 自定义目录）。
 #[tauri::command]
 pub async fn computer_use_open_app() -> CommandResult<Value> {
-    let result = run_blocking(|| -> anyhow::Result<String> {
-        let runtime = codex_plus_core::computer_use::locate_runtime()?
-            .ok_or_else(|| anyhow::anyhow!("未找到 ChatGPT.app"))?;
-        Ok(runtime.app_path)
+    let result = run_blocking(|| -> anyhow::Result<(String, String)> {
+        match codex_plus_core::computer_use::CuPackage::current() {
+            codex_plus_core::computer_use::CuPackage::Codex => {
+                let runtime = codex_plus_core::computer_use::locate_runtime()?
+                    .ok_or_else(|| anyhow::anyhow!("未找到 ChatGPT.app"))?;
+                Ok((runtime.app_path, "ChatGPT".into()))
+            }
+            codex_plus_core::computer_use::CuPackage::Claude => {
+                let runtime = codex_plus_core::computer_use::locate_claude_runtime()?
+                    .ok_or_else(|| anyhow::anyhow!("未找到 Claude.app 或自定义提取目录"))?;
+                Ok((runtime.source_path, "Claude".into()))
+            }
+        }
     })
     .await;
     match result {
-        Ok(app_path) => {
+        Ok((app_path, label)) => {
             let status = std::process::Command::new("open").arg(&app_path).status();
             match status {
                 Ok(status) if status.success() => ok(
-                    "已打开 ChatGPT；请确认 Computer Use 的辅助功能与屏幕录制权限已授予。",
+                    &format!(
+                        "已打开 {label}；请确认 Computer Use 的辅助功能与屏幕录制权限已授予。"
+                    ),
                     json!({ "appPath": app_path }),
                 ),
                 Ok(status) => failed(
-                    &format!("打开 ChatGPT 失败（退出码 {:?}）", status.code()),
+                    &format!("打开 {label} 失败（退出码 {:?}）", status.code()),
                     json!({ "appPath": app_path }),
                 ),
-                Err(error) => failed(&format!("打开 ChatGPT 失败：{error}"), json!({})),
+                Err(error) => failed(&format!("打开 {label} 失败：{error}"), json!({})),
             }
         }
         Err(error) => failed(&error, json!({})),
@@ -338,6 +355,11 @@ pub async fn computer_use_approval_get() -> CommandResult<Value> {
             "mode": mode.id(),
             // 操作方式：tools（离散工具）/ js（cua_repl）。
             "cuMode": codex_plus_core::computer_use_proxy::CuMode::current().id(),
+            // 目标 Computer Use 包：codex（ChatGPT.app）/ claude（Claude Desktop）。
+            "cuPackage": codex_plus_core::computer_use::CuPackage::current().id(),
+            // Claude Desktop 运行模式：background（后台控制，默认）/ full_control（全屏控制）。
+            "claudeMode": codex_plus_core::computer_use::ClaudeCuMode::current().id(),
+            "claudeCustomPath": codex_plus_core::computer_use::claude_custom_path(),
             "pip": codex_plus_core::settings::SettingsStore::default()
                 .load()
                 .map(|settings| settings.computer_use_pip)
@@ -372,6 +394,71 @@ pub async fn computer_use_approval_set(mode: String) -> CommandResult<Value> {
     .await
     {
         Ok(()) => ok("审批策略已保存；对新开的客户端会话生效。", json!({})),
+        Err(error) => failed(&error, json!({})),
+    }
+}
+
+/// 切换目标 Computer Use 包：`codex`（ChatGPT.app）或 `claude`（Claude Desktop），
+/// 可选同时更新自定义 Claude 包路径（`.app` 或提取目录，传空串恢复自动探测）。
+/// 写进 `settings.json`，对新开的客户端会话生效，无需重新写入各客户端配置。
+#[tauri::command]
+pub async fn computer_use_package_set(
+    package: String,
+    claude_path: Option<String>,
+) -> CommandResult<Value> {
+    if !matches!(package.as_str(), "codex" | "claude") {
+        return failed("目标 Computer Use 包只能是 codex 或 claude", json!({}));
+    }
+    let package_label = if package == "claude" {
+        "Claude Desktop"
+    } else {
+        "Codex (ChatGPT.app)"
+    };
+    match run_blocking(move || -> anyhow::Result<codex_plus_core::computer_use::StatusReport> {
+        let store = codex_plus_core::settings::SettingsStore::default();
+        let mut settings = store.load()?;
+        settings.computer_use_package = package;
+        if let Some(path) = claude_path {
+            settings.computer_use_claude_path = path.trim().to_string();
+        }
+        store.save(&settings)?;
+        codex_plus_core::computer_use::status()
+    })
+    .await
+    {
+        Ok(report) => ok(
+            &format!("目标 Computer Use 包已切换为 {package_label}；对新开的客户端会话生效。"),
+            serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+        ),
+        Err(error) => failed(&error, json!({})),
+    }
+}
+
+/// 切换 Claude Desktop Computer Use 运行模式：`background`（后台不抢焦点，默认）或 `full_control`（全屏控制）。
+/// 写进 `settings.json` 的 `computerUseClaudeMode`；正在运行的 MCP 会话未手动切过模式时也会立刻读取新值。
+#[tauri::command]
+pub async fn computer_use_claude_mode_set(mode: String) -> CommandResult<Value> {
+    if !matches!(mode.as_str(), "background" | "full_control") {
+        return failed("Claude 运行模式只能是 background 或 full_control", json!({}));
+    }
+    let label = if mode == "full_control" {
+        "全屏控制"
+    } else {
+        "后台控制（不抢焦点）"
+    };
+    match run_blocking(move || -> anyhow::Result<codex_plus_core::computer_use::StatusReport> {
+        let store = codex_plus_core::settings::SettingsStore::default();
+        let mut settings = store.load()?;
+        settings.computer_use_claude_mode = mode;
+        store.save(&settings)?;
+        codex_plus_core::computer_use::status()
+    })
+    .await
+    {
+        Ok(report) => ok(
+            &format!("Claude Desktop 运行模式已切换为「{label}」。"),
+            serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+        ),
         Err(error) => failed(&error, json!({})),
     }
 }

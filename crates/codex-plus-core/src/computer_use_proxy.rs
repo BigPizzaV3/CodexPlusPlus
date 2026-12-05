@@ -24,14 +24,16 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde_json::{Value, json};
 
-use crate::computer_use::{RuntimeLocation, locate_runtime};
+use crate::computer_use::{
+    CuPackage, RuntimeLocation, ensure_claude_server, locate_claude_runtime, locate_runtime,
+};
 use crate::computer_use_approval::{ApprovalMode, ApprovalStore, Outcome, subject_of};
 use crate::computer_use_js::{ChildFrame, ClientFrame, JsBridge};
 
@@ -180,6 +182,9 @@ enum Frame {
 
 /// 以 stdio MCP server 的身份运行，直到客户端断开。
 pub fn serve() -> anyhow::Result<()> {
+    if CuPackage::current() == CuPackage::Claude {
+        return serve_claude();
+    }
     let runtime =
         locate_runtime()?.context("未找到 Codex 运行时（ChatGPT.app），Computer Use 不可用")?;
     let cu_mode = CuMode::current();
@@ -225,6 +230,72 @@ pub fn serve() -> anyhow::Result<()> {
     child.kill();
     child.wait();
     outcome
+}
+
+/// 以 Claude Desktop 原生模块（`computer_use.node` + `claude-native-binding.node`）
+/// 提供 stdio MCP server。通过 stdin 转发线程监控客户端断开（EOF），一旦客户端退出即
+/// 主动回收 Node 子进程与后台 helper，避免残留孤儿 `claude-server.mjs` 进程。
+fn serve_claude() -> anyhow::Result<()> {
+    let runtime = locate_claude_runtime()?
+        .context("未找到 Claude Desktop Computer Use 运行时（Claude.app 或提取目录 + 兼容 Node）")?;
+    let script = ensure_claude_server()?;
+    let mut command = std::process::Command::new(&runtime.node);
+    command
+        .arg(&script)
+        .env_clear()
+        .envs(runtime.env())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_create_no_window());
+    }
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "无法启动 Claude Computer Use MCP server（{}）",
+            runtime.node
+        )
+    })?;
+    let mut child_stdin = child.stdin.take().context("Claude CU 子进程 stdin 不可用")?;
+    let (eof_tx, eof_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = io::copy(&mut stdin, &mut child_stdin);
+        let _ = child_stdin.flush();
+        drop(child_stdin);
+        let _ = eof_tx.send(());
+    });
+
+    let status = loop {
+        if let Some(status) = child.try_wait().context("等待 Claude Computer Use 子进程失败")? {
+            break status;
+        }
+        if eof_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+            // 客户端已关闭 stdin：给 Node 最多 600ms 优雅清理，超时强杀。
+            let deadline = std::time::Instant::now() + Duration::from_millis(600);
+            let exited = loop {
+                if let Some(status) = child.try_wait()? {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            if let Some(status) = exited {
+                break status;
+            }
+            let _ = child.kill();
+            break child.wait().context("回收 Claude Computer Use 子进程失败")?;
+        }
+    };
+    crate::cu_activity::record("end", 0, "", "");
+    if !status.success() {
+        anyhow::bail!("Claude Computer Use 子进程异常退出：{status}");
+    }
+    Ok(())
 }
 
 /// 拉起 OpenAI 签名的 node 执行 shim，由 shim 直接 spawn 原生 CU server。
