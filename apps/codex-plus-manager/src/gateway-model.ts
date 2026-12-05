@@ -113,6 +113,8 @@ export type GatewayPoolEntry = {
   imageCompress?: boolean;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
+  /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。旧版后端没有。 */
+  multiAgent?: string;
   /** 归哪个 Agent 的页面：codex（引用 Codex 直连供应商的）、claude（Claude 页添加或导入的）；本地服务页加的为空。旧版后端没有。 */
   owner?: "codex" | "claude" | null;
   /** 引用的 Codex 直连供应商 id：地址、Key、模型在 Codex「连接与供应商」里改，共享供应商里只读。旧版后端没有。 */
@@ -1548,11 +1550,13 @@ export type ProviderDraft = {
   imageCompress?: boolean;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
+  /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
+  multiAgent?: string;
   /** 自定义请求头（#3075）：测试、拉模型、实际请求都带上；不带表示不改。 */
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -1587,6 +1591,7 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
     imageCompress: entry.imageCompress === true,
     disableToolSearch: entry.disableToolSearch === true,
+    multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
   };
 }
@@ -1609,6 +1614,7 @@ export function providerInput(draft: ProviderDraft) {
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
     imageCompress: draft.imageCompress === true,
     disableToolSearch: draft.disableToolSearch === true,
+    multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }

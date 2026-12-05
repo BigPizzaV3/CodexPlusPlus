@@ -802,6 +802,7 @@ mod tests {
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
                 disable_tool_search: None,
+                multi_agent: None,
                 custom_headers: None,
             },
             "custom",

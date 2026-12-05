@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { AppSelect } from "./AppSelect";
 import { t, tf } from "./i18n";
 import {
   maskAccountName,
@@ -127,7 +128,8 @@ export function ProviderFormDialog({
     + Number(draft.stripResponsesImageDetail === true)
     + Number(draft.stripResponsesOutputEncryptedContent === true)
     + Number(draft.imageCompress === true)
-    + Number(draft.disableToolSearch === true);
+    + Number(draft.disableToolSearch === true)
+    + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2");
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
 
   // 弹窗外壳：Esc 走全局栈（「从上游获取」的勾选列表开着时 Esc 先收起列表）；改过再关先确认，
@@ -418,7 +420,7 @@ export function ProviderFormDialog({
 
           {(draft.protocol === "responses" || !subscriptionEditing) ? (
             <section className="pf-section pf-advanced-section">
-              {draft.protocol === "responses" ? (
+              {(draft.protocol === "responses" || !subscriptionEditing) ? (
                 <details
                   className="pf-fold"
                   onToggle={(event) => setCompatOpen(event.currentTarget.open)}
@@ -431,7 +433,27 @@ export function ProviderFormDialog({
                     <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
                   </summary>
                   <div className="pf-fold-body pf-compat-list">
-                    <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" />
+                    {draft.protocol === "responses" ? (
+                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" />
+                    ) : null}
+                    {!subscriptionEditing ? (
+                      <div className="pf-field">
+                        <span>{t("Multi Agent 协议")}</span>
+                        <AppSelect
+                          onChange={(value) => update({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
+                          options={[
+                            { value: "auto", label: t("自动（推荐）") },
+                            { value: "v1", label: t("v1（经典，转 Chat / 不兼容加密子代理的中转适用）") },
+                            { value: "v2", label: t("v2（新版，需上游支持加密载荷）") },
+                          ]}
+                          size="sm"
+                          value={draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "auto"}
+                        />
+                        <p className="pf-hint">
+                          {t("子代理协议默认版本；聚合多成员组会自动收敛为 v1，选 v1 时自动压下 [features] multi_agent_v2（重启 Codex 新会话生效）")}
+                        </p>
+                      </div>
+                    ) : null}
                   </div>
                 </details>
               ) : null}

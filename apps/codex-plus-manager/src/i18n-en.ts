@@ -2463,9 +2463,16 @@ export const EN_PLAIN: Record<string, string> = {
   "Multi Agent 协议": "Multi-Agent protocol",
   "自动（推荐）": "Auto (recommended)",
   "v1（经典，转 Chat 中转适用）": "v1 (classic; use for Chat-completions relays)",
+  "v1（经典，转 Chat / 不兼容加密子代理的中转适用）": "v1 (classic; for Chat relays or upstreams without encrypted sub-agent support)",
   "v2（新版，需上游支持加密载荷）": "v2 (new; requires an upstream that supports encrypted payloads)",
   "子代理协议的供应商级默认；模型元数据里的 multi_agent_version 声明优先于它。选 v1 会在使用该供应商期间压下 [features] multi_agent_v2，切走时自动还原。仅对直连供应商生效，Codex 经新版网关接入时由网关配置决定。仅新会话生效。":
     "Provider-level default for the sub-agent protocol; a per-model multi_agent_version declaration in model metadata takes precedence. Choosing v1 forces [features] multi_agent_v2 off only while this provider is active and restores it when you switch away. Direct providers only; when Codex connects through the new gateway this is decided by the gateway configuration. New sessions only.",
+  "子代理协议的供应商级默认；模型元数据里的 multi_agent_version 声明优先于它。选 v1 会在使用该供应商或聚合目录含 v1 时压下 [features] multi_agent_v2，切走时自动还原。重启 Codex 新会话生效。":
+    "Provider-level default for the sub-agent protocol; a per-model multi_agent_version declaration in model metadata takes precedence. Choosing v1 forces [features] multi_agent_v2 off while this provider or an aggregated catalog with v1 entries is active, and restores it when you switch away. Takes effect in new sessions after restarting Codex.",
+  "供应商的子代理协议默认版本（重启 Codex 新会话生效）":
+    "Provider default sub-agent protocol version (takes effect in new sessions after restarting Codex)",
+  "子代理协议默认版本；聚合多成员组会自动收敛为 v1，选 v1 时自动压下 [features] multi_agent_v2（重启 Codex 新会话生效）":
+    "Default sub-agent protocol version; multi-provider groups automatically fall back to v1, and selecting v1 suppresses [features] multi_agent_v2 (takes effect in new sessions after restarting Codex)",
   "跟随供应商设置": "Follow provider setting",
   "v1（经典）": "v1 (classic)",
   "v2（新版）": "v2 (new)",
