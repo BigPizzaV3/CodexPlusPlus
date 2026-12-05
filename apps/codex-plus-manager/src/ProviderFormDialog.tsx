@@ -126,6 +126,7 @@ export function ProviderFormDialog({
     Number(draft.stripImageGenerationTool === true)
     + Number(draft.stripResponsesImageDetail === true)
     + Number(draft.stripResponsesOutputEncryptedContent === true)
+    + Number(draft.imageCompress === true)
     + Number(draft.disableToolSearch === true);
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
 

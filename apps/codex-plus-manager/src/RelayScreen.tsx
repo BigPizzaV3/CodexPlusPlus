@@ -646,6 +646,7 @@ export function RelayScreen({
         stripImageGenerationTool: draft.stripImageGenerationTool,
         stripResponsesImageDetail: draft.stripResponsesImageDetail,
         stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
+        imageCompress: draft.imageCompress,
         disableToolSearch: draft.disableToolSearch,
       },
       { allowGenerateFiles: true },
