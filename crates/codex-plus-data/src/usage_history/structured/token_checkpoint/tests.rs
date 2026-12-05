@@ -1,7 +1,10 @@
 use super::*;
 use crate::usage_history::{
     TOKEN_SNAPSHOT_DB,
-    structured::{Index, Query, RETENTION_DAYS, Snapshot, index_budget::Budget},
+    structured::{
+        Index, Query, REQUEST_SUPPLIER_PROOF, RETENTION_DAYS, RequestEvidence, Snapshot,
+        index_budget::Budget, unknown_provider,
+    },
 };
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
@@ -59,6 +62,223 @@ fn round_trip(state: &FileState) -> FileState {
     serde_json::from_slice::<Checkpoint>(&bytes)
         .unwrap()
         .restore(offset, state.source_generation)
+}
+
+#[test]
+fn sqlite_rechecks_a_late_historical_receipt_before_and_after_capture() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = fs::canonicalize(dir.path())?;
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions)?;
+    let source = sessions.join("rollout-a.jsonl");
+    let log = home.join("requests.jsonl");
+    let settings = home.join("settings.json");
+    let at = Local::now()
+        .date_naive()
+        .and_time(chrono::NaiveTime::MIN)
+        .and_local_timezone(Local)
+        .earliest()
+        .unwrap()
+        - chrono::TimeDelta::days(3)
+        - chrono::TimeDelta::minutes(1);
+    let receipt_at = at.to_rfc3339();
+    let count_at =
+        (at + chrono::TimeDelta::minutes(55)).to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+    let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,
+        "reasoning_output_tokens":3,"total_tokens":110});
+    let make_index = || Index {
+        use_token_snapshot: true,
+        settings_path: Some(settings.clone()),
+        storage_dir: Some(home.join("snapshot")),
+        ..Index::default()
+    };
+    let update = |index: &mut Index| {
+        let snapshot = index.update_with_request_log(&home, &log);
+        assert!(snapshot.token_reader, "{:?}", snapshot.token_snapshot_error);
+        assert_eq!((snapshot.errors, snapshot.issues), (0, 0));
+        snapshot
+    };
+    let rows = [
+        json!({"type":"session_meta","timestamp":receipt_at,
+            "payload":{"id":SESSION,"model_provider":"custom"}}),
+        json!({"type":"turn_context","timestamp":receipt_at,
+            "payload":{"turn_id":"turn-a","model":"model-a"}}),
+        json!({"type":"token_usage_record","timestamp":receipt_at,
+            "payload":{"thread_id":SESSION,"turn_id":"turn-a","response_id":"response-a",
+                "usage":usage,"thread_token_usage":usage}}),
+    ];
+    fs::write(
+        &source,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )?;
+    let mut index = make_index();
+    assert!(update(&mut index).events.is_empty());
+    drop(index);
+    writeln!(
+        OpenOptions::new().append(true).open(&source)?,
+        "{}",
+        json!({"type":"event_msg","timestamp":count_at,
+            "payload":{"type":"token_count","info":{"last_token_usage":usage,"total_token_usage":usage}}}),
+    )?;
+    let mut index = make_index();
+    let original = update(&mut index).events.remove(0);
+    assert!(unknown_provider(&original.provider));
+    assert_eq!(original.timestamp, count_at);
+    assert_eq!(
+        original.native_response_id.as_ref().unwrap().delayed_at,
+        Some(at.timestamp_millis())
+    );
+    let request = json!({"id":"request-a","threadId":SESSION,"model":"model-a","upstreamModel":"model-upstream",
+        "relayId":"supplier-a","success":true,"state":"success","statusCode":200,
+        "timestampMs":at.timestamp_millis(),"startedAtMs":at.timestamp_millis()-100,
+        "attempts":1,"autoRetries":0,"finalResponseEvidence":"final-response-v1","finalResponseId":"response-a",
+        "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}});
+    fs::write(&log, format!("{request}\n"))?;
+    let assert_attribution = |snapshot: Snapshot, assigned| {
+        assert_eq!(snapshot.events.len(), 1);
+        let event = &snapshot.events[0];
+        if assigned {
+            assert_eq!(event.provider, "supplier-a");
+            assert_eq!(
+                event.provider_source.as_deref(),
+                Some(REQUEST_SUPPLIER_PROOF)
+            );
+        } else {
+            assert!(unknown_provider(&event.provider), "{}", event.provider);
+            assert_eq!(event.provider_source, None);
+        }
+        assert_eq!(
+            (event.id, event.original_id),
+            (original.id, original.original_id)
+        );
+        assert_eq!(
+            (&event.model, &event.timestamp),
+            (&original.model, &original.timestamp)
+        );
+        assert_eq!(
+            (event.delta, event.last, event.total),
+            (original.delta, original.last, original.total)
+        );
+    };
+    let late = update(&mut index);
+    assert_eq!(late.bytes_read, 0);
+    assert_attribution(late, true);
+    let request: RequestEvidence = serde_json::from_value(request)?;
+    index
+        .provider_cache
+        .capture_proxy(std::slice::from_ref(&request))?;
+    fs::rename(&log, home.join("past-requests.jsonl"))?;
+    drop(index);
+    let mut index = make_index();
+    assert_attribution(update(&mut index), true);
+
+    let mut conflict = request;
+    conflict.relay_id = "supplier-conflict".into();
+    index.provider_cache.capture_proxy(&[conflict])?;
+    assert_attribution(update(&mut index), false);
+    drop(index);
+    assert_attribution(update(&mut make_index()), false);
+    Ok(())
+}
+
+#[test]
+fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = fs::canonicalize(dir.path())?;
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions)?;
+    let source = sessions.join("rollout-a.jsonl.zst");
+    let log = home.join("requests.jsonl");
+    let settings = home.join("settings.json");
+    let at = Local::now() - chrono::TimeDelta::days(3);
+    let timestamp = at.to_rfc3339();
+    let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10});
+    let mut requests = String::new();
+    let mut source_a = Vec::new();
+    for (session, supplier) in [
+        (SESSION, "a"),
+        ("00000000-0000-4000-8000-000000000011", "b"),
+    ] {
+        let rows = [
+            json!({"type":"session_meta","timestamp":timestamp,
+                "payload":{"id":session,"model_provider":"custom"}}),
+            json!({"type":"turn_context","timestamp":timestamp,
+                "payload":{"turn_id":"fixture-turn","model":"model-a"}}),
+            json!({"type":"event_msg","timestamp":timestamp,
+                "payload":{"type":"token_count","info":{"last_token_usage":usage,"total_token_usage":usage}}}),
+        ].iter().map(|row| format!("{row}\n")).collect::<String>();
+        fs::write(
+            sessions.join(format!("rollout-{supplier}-copy.jsonl")),
+            &rows,
+        )?;
+        if supplier == "a" {
+            source_a = zstd::bulk::compress(rows.as_bytes(), 1)?;
+            fs::write(&source, &source_a)?;
+        }
+        requests.push_str(&format!("{}\n", json!({
+            "id":format!("request-{supplier}"),"threadId":session,"model":"model-a","upstreamModel":"model-a",
+            "relayId":format!("supplier-{supplier}"),"success":true,"state":"success","statusCode":200,
+            "timestampMs":at.timestamp_millis()-5,"startedAtMs":at.timestamp_millis()-100,
+            "attempts":1,"autoRetries":0,"usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}
+        })));
+    }
+    fs::write(&log, requests)?;
+    let make_index = || Index {
+        use_token_snapshot: true,
+        settings_path: Some(settings.clone()),
+        storage_dir: Some(home.join("snapshot")),
+        ..Index::default()
+    };
+    let update = |index: &mut Index| {
+        let mut snapshot = index.update_with_request_log(&home, &log);
+        assert!(snapshot.token_reader, "{:?}", snapshot.token_snapshot_error);
+        assert_eq!(snapshot.events.len(), 2);
+        snapshot.events.sort_by(|a, b| a.session.cmp(&b.session));
+        snapshot
+    };
+    let mut index = make_index();
+    let original = update(&mut index).events;
+    assert_eq!(original[0].provider, "supplier-a");
+    assert_eq!(original[1].provider, "supplier-b");
+    let unrelated = sessions.join("rollout-unidentified.jsonl.zst");
+    fs::write(&unrelated, b"not zstd")?;
+    let partial = update(&mut index);
+    assert_eq!(partial.errors, 1);
+    assert!(partial.events == original);
+    fs::rename(&unrelated, home.join("unidentified.jsonl.zst"))?;
+
+    fs::write(&source, b"corrupt previously indexed source")?;
+    let check_gap = |index: &mut Index| {
+        let partial = update(index);
+        assert_eq!(partial.errors, 1);
+        let affected = &partial.events[0];
+        assert!(
+            unknown_provider(&affected.provider),
+            "{}",
+            affected.provider
+        );
+        assert_eq!(affected.provider_source, None);
+        assert_eq!(affected.id, original[0].id);
+        assert_eq!(
+            (affected.last, affected.delta, affected.total),
+            (original[0].last, original[0].delta, original[0].total)
+        );
+        assert!(partial.events[1] == original[1]);
+        assert!(!index.request_evidence.verified[&affected.id].rejected);
+    };
+    check_gap(&mut index);
+    drop(index);
+    let mut index = make_index();
+    check_gap(&mut index);
+    fs::write(&source, source_a)?;
+    let restored = update(&mut index);
+    assert_eq!(restored.errors, 0);
+    assert!(restored.events == original);
+    drop(index);
+    assert!(update(&mut make_index()).events == original);
+    Ok(())
 }
 
 #[test]
