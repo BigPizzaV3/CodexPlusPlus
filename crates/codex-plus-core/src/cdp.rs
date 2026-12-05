@@ -46,20 +46,24 @@ impl CdpBrowserIdentity {
 
 /// Returns whether the requested loopback port exposes a CDP target list.
 pub fn endpoint_available(debug_port: u16) -> bool {
+    endpoint_available_with_timeout(debug_port, CDP_PROBE_TIMEOUT)
+}
+
+pub fn endpoint_available_with_timeout(debug_port: u16, timeout: Duration) -> bool {
     [
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), debug_port),
         SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), debug_port),
     ]
     .into_iter()
-    .any(|address| probe_endpoint(address, debug_port))
+    .any(|address| probe_endpoint(address, debug_port, timeout))
 }
 
-fn probe_endpoint(address: SocketAddr, debug_port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, CDP_PROBE_TIMEOUT) else {
+fn probe_endpoint(address: SocketAddr, debug_port: u16, timeout: Duration) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(CDP_PROBE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CDP_PROBE_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let request =
         format!("GET /json HTTP/1.1\r\nHost: 127.0.0.1:{debug_port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
@@ -73,6 +77,9 @@ fn probe_endpoint(address: SocketAddr, debug_port: u16) -> bool {
             Ok(0) => break,
             Ok(read) => {
                 response.extend_from_slice(&chunk[..read]);
+                if response_contains_codex_target(&response, debug_port) {
+                    return true;
+                }
             }
             Err(error)
                 if matches!(
