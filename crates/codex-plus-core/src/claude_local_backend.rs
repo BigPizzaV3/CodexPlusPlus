@@ -272,6 +272,7 @@ fn upstream_for(
         // 与启动 Claude Code 时写进 CLAUDE_CODE_MAX_CONTEXT_TOKENS 的值同源。
         default_window: context_tokens(gateway, binding, &binding.model),
         root: wiring.root.clone(),
+        api_format: String::new(),
         token: wiring.token.clone(),
         default_model: wiring.default_model.clone(),
         small_model: wiring.small_model.clone(),
