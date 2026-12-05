@@ -120,20 +120,49 @@ cpSync(bundle, stagingBundle, { recursive: true, verbatimSymlinks: true });
 cpSync(builtBinary, path.join(stagingBundle, "Contents", "MacOS", "CodexPlusPlus"));
 chmodSync(path.join(stagingBundle, "Contents", "MacOS", "CodexPlusPlus"), 0o755);
 const iconUpdated = refreshBundleIcon(stagingBundle);
-// Developer ID 证书按 Team ID 记账，重建后 TCC 授权（屏幕录制等）不会因 cdhash 变化而失效。
-// ad-hoc（"-"）则每次都产生新 cdhash，必须在系统设置里重新授权。
-// 只在 /usr/bin/security 能找到证书时用 Developer ID，否则回退 ad-hoc。
+// 签名身份优先级：
+//   1. Developer ID Application（按 Team ID 记账，重建后 TCC 授权不失效）；
+//   2. 本机专用开发钥匙串 ~/Library/Keychains/codex-local-dev.keychain-db 里的「Codex++ Local Dev」
+//      （生成固定 certificate leaf 哈希作为 Designated Requirement，重建后桌面/录屏/辅助功能授权均不失效，且无钥匙串弹窗）；
+//   3. 回退 ad-hoc（"-"，每次产生新 cdhash）。
 let signingId = "-";
+let signingKeychain = null;
 try {
   const identities = execFileSync("security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" });
   const match = identities.match(/"(Developer ID Application:[^"]+)"/);
   if (match) signingId = match[1];
 } catch {
-  // 找不到证书，沿用 ad-hoc
+  // 找不到 Developer ID 证书，继续检查本机开发钥匙串
 }
-console.log(`签名身份：${signingId === "-" ? "ad-hoc（TCC 授权在重建后会失效）" : signingId}`);
+if (signingId === "-") {
+  const devKeychain = path.join(process.env.HOME ?? "", "Library", "Keychains", "codex-local-dev.keychain-db");
+  if (existsSync(devKeychain)) {
+    try {
+      execFileSync("security", ["unlock-keychain", "-p", "codexdev", devKeychain], { stdio: "ignore" });
+      const devIds = execFileSync("security", ["find-identity", "-p", "codesigning", devKeychain], { encoding: "utf8" });
+      if (devIds.includes('"Codex++ Local Dev"')) {
+        signingId = "Codex++ Local Dev";
+        signingKeychain = devKeychain;
+      }
+    } catch {
+      // 钥匙串不可用时回退 ad-hoc
+    }
+  }
+}
+console.log(
+  `签名身份：${
+    signingId === "-"
+      ? "ad-hoc（TCC 授权在重建后会失效）"
+      : signingKeychain
+        ? `${signingId}（固定本地开发证书，重建后 TCC 授权保持有效）`
+        : signingId
+  }`,
+);
 // 本地实例不公证，不需要苹果的安全时间戳；带上它时苹果时间戳服务一抽风整个重启就失败。
-run("codesign", ["--force", "--deep", "--timestamp=none", "--sign", signingId, stagingBundle]);
+const codesignArgs = ["--force", "--deep", "--timestamp=none"];
+if (signingKeychain) codesignArgs.push("--keychain", signingKeychain);
+codesignArgs.push("--sign", signingId, stagingBundle);
+run("codesign", codesignArgs);
 
 // 停掉固定目录里的旧实例（只匹配固定路径，不要误杀 /Applications 里的正式版）。
 //
