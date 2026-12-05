@@ -1901,7 +1901,7 @@ impl UserScriptManager {
                 path,
                 package,
                 replaced_by: None,
-                compat_error: None,
+                compat_error,
             });
         }
         Ok(())
