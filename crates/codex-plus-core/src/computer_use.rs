@@ -3663,4 +3663,34 @@ mod tests {
         assert_eq!(ClaudeCuMode::Background.id(), "background");
         assert_eq!(ClaudeCuMode::FullControl.id(), "full_control");
     }
+
+    #[test]
+    fn claude_server_holds_key_window_spoof_around_raw_typing() {
+        // 后台 WKWebView 打字必须在 probe 之前就开启 keyWindowSpoof(begin)，并在 cgevent 排空后再在 finally 里释放，
+        // 避免 probe 导致 WKWebView 失焦、或 dispatchRaw 过早 resignKey 截断后续字符。
+        let fn_start = CLAUDE_SERVER_SOURCE
+            .find("async function dispatchAppAction(")
+            .expect("dispatchAppAction should exist");
+        let fn_end = CLAUDE_SERVER_SOURCE[fn_start..]
+            .find("async function handleAppMenu(")
+            .expect("handleAppMenu should follow dispatchAppAction");
+        let body = &CLAUDE_SERVER_SOURCE[fn_start..fn_start + fn_end];
+
+        let begin_pos = body
+            .find(r#"appHelper.call("keyWindowSpoof", { ...typeSpoofTarget, phase: "begin" }"#)
+            .expect("keyWindowSpoof begin should wrap type action");
+        let probe_pos = body
+            .find("cu.appScoped.probe(")
+            .expect("probe should exist inside dispatchAppAction");
+        let drain_pos = body
+            .find("await sleep(250);")
+            .expect("cgevent typing should drain before releasing spoof");
+        let end_pos = body
+            .find(r#"{ ...typeSpoofTarget, phase: "end""#)
+            .expect("keyWindowSpoof end should live in finally");
+
+        assert!(begin_pos < probe_pos, "keyWindowSpoof begin must precede probe");
+        assert!(probe_pos < drain_pos, "drain sleep must follow probe");
+        assert!(drain_pos < end_pos, "keyWindowSpoof end must follow drain sleep");
+    }
 }

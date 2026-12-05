@@ -1557,6 +1557,25 @@ async function dispatchAppAction(bundleId, args, intent) {
     }
   };
 
+  // 后台 WKWebView 等跨进程渲染器有两个坑：
+  // 1) 非活跃态下调用 cu.appScoped.probe 会触发 AppKit/WKWebView 同步失焦，把刚刚聚焦的输入框 blur 掉；
+  // 2) dispatchRaw 发完键击后立刻撤销临时激活，WebContent 尚未消费完队列就收到 windowDidResignKey 而截断。
+  // 所以在 app_type 整段（probe + dispatchRaw + 排空窗口）外层统一用 keyWindowSpoof(begin/end) 护航，
+  // 窗口留在后台不抬起、不抢焦点；命中 AX（Rung 1）时直接结束不额外 sleep，仅降级 cgevent 时等待排空。
+  let typeSpoofTarget = null;
+  let typeSpoofed = false;
+  let typeActionDelivered = false;
+  if (intent.kind === "type" && typeof intent.text === "string" && intent.text.length > 0 && appHelper.available) {
+    try {
+      const owner = await withRunLoopPump(() => cu.appScoped.windowOwner(windowId));
+      if (owner && owner.bundleId === bundleId) {
+        typeSpoofTarget = { pid: owner.pid, windowId };
+        const begin = await appHelper.call("keyWindowSpoof", { ...typeSpoofTarget, phase: "begin" }, 3000);
+        typeSpoofed = Boolean(begin?.applied);
+      }
+    } catch {}
+  }
+
   try {
     // Rung 1: 原生 Accessibility 分发（不抢焦点、不动真实光标）
     const probeRes = await withRunLoopPump(() =>
@@ -1575,6 +1594,7 @@ async function dispatchAppAction(bundleId, args, intent) {
     const reasonCode = d.reasonCode || null;
 
     if (outcome === "ok") {
+      typeActionDelivered = true;
       if (snap) {
         snap.lastWindowPt = winPt;
         lastAppAction = {
@@ -1607,7 +1627,9 @@ async function dispatchAppAction(bundleId, args, intent) {
     const rawPayload = canFallbackToRaw ? buildRawInputPayload(intent) : null;
 
     if (rawPayload) {
-      const owner = await withRunLoopPump(() => cu.appScoped.windowOwner(windowId));
+      const owner = typeSpoofTarget
+        ? { pid: typeSpoofTarget.pid, bundleId }
+        : await withRunLoopPump(() => cu.appScoped.windowOwner(windowId));
       if (owner && owner.bundleId === bundleId) {
         const baseReq = {
           pid: owner.pid,
@@ -1665,10 +1687,15 @@ async function dispatchAppAction(bundleId, args, intent) {
             if (!rawRes?.delivered) break;
             pos = end;
           }
+          if (typeSpoofed && (pos > 0 || rawRes?.delivered)) {
+            // 等跨进程 WebView / 渲染器排空键击队列后再在 finally 里释放 keyWindowSpoof
+            await sleep(250);
+          }
         } else {
           rawRes = await appHelper.call("dispatchRaw", { ...baseReq, ...rawPayload }, 20000);
         }
         if (rawRes?.delivered) {
+          typeActionDelivered = true;
           if (snap) {
             snap.lastWindowPt = winPt;
             lastAppAction = {
@@ -1721,6 +1748,15 @@ async function dispatchAppAction(bundleId, args, intent) {
         `. Try targeting by element_index (via app_ax_find), using app_menu, or calling request_full_control for full-screen control.`,
     );
   } finally {
+    if (typeSpoofed && typeSpoofTarget) {
+      try {
+        await appHelper.call(
+          "keyWindowSpoof",
+          { ...typeSpoofTarget, phase: "end", pressed: typeActionDelivered },
+          3000,
+        );
+      } catch {}
+    }
     await restoreSubstitutions();
   }
 }
