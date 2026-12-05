@@ -1141,13 +1141,30 @@ impl RequestEvidenceCache {
                     if !captured.complete || captured.floor > since {
                         return Ok(None);
                     }
-                    let mut claims = captured
-                        .rows
-                        .into_iter()
+                    // 请求日志可能先于采集器看到历史回执，两边按同一终态身份合并。
+                    let live = supplier_requests
+                        .get(&*native.id)
+                        .and_then(|request| current.get(&request.id))
+                        .map(|&index| &self.records[index])
+                        .filter(|row| {
+                            RequestSessionAliases::identity(&row.thread_id) == event.session
+                                && (since..=until).contains(&row.timestamp_ms)
+                        });
+                    let mut claims = captured.rows.iter().chain(live)
                         .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
                     let Some(request) = claims.next() else {
                         return Ok(None);
                     };
+                    let mut request = std::borrow::Cow::Borrowed(request);
+                    for claim in claims {
+                        match request.merge_observation(claim) {
+                            None => return Ok(None),
+                            Some(std::borrow::Cow::Owned(merged)) => {
+                                request = std::borrow::Cow::Owned(merged);
+                            }
+                            Some(std::borrow::Cow::Borrowed(_)) => {}
+                        }
+                    }
                     if !request.valid_capture()
                         || !matches!(
                             request.final_response_evidence.as_deref(),
@@ -1162,7 +1179,6 @@ impl RequestEvidenceCache {
                                     }))
                         })
                         || blocked.contains(&request.id)
-                        || claims.any(|other| request.merge_observation(&other).is_none())
                         || self
                             .records
                             .iter()
@@ -1172,11 +1188,13 @@ impl RequestEvidenceCache {
                                     || row.final_response_id.as_deref() == Some(&*native.id)
                             })
                             .any(|row| request.merge_observation(row).is_none())
-                        || !cache.rejected_proxy_ids_read_only([&request])?.is_empty()
+                        || !cache
+                            .rejected_proxy_ids_read_only([request.as_ref()])?
+                            .is_empty()
                     {
                         return Ok(None);
                     }
-                    Ok(Some(request))
+                    Ok(Some(request.into_owned()))
                 })();
                 match proof {
                     // 只有此前保存的同一请求可以按完整回执重新核对原计量。
@@ -2997,7 +3015,7 @@ impl Index {
         snapshot.provider_names = self.provider_names.clone();
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
-        let mut incomplete_native_sessions = HashSet::new();
+        let mut incomplete_rollout_sessions = HashSet::new();
         if self.use_token_snapshot && self.token_runtime.is_none() {
             match token_checkpoint::Runtime::open(home, self.storage_dir.as_deref().unwrap_or(home)) {
                 Ok(runtime) => {
@@ -3012,7 +3030,7 @@ impl Index {
             match runtime.refresh(paths, cutoff, &mut self.files, &mut snapshot) {
                 Ok(incomplete) => {
                     snapshot.token_reader = true;
-                    incomplete_native_sessions = incomplete;
+                    incomplete_rollout_sessions = incomplete;
                 }
                 Err(error) => {
                     // SQLite 失败时明确回到原始文件，不混合两种来源的半成品。
@@ -3044,7 +3062,7 @@ impl Index {
                 budget.replace(previous_usage, index_budget::Usage::default());
                 let read = state.read_with_budget(&path, cutoff, &mut budget);
                 if !matches!(&read, Ok(true)) || state.issues != 0 {
-                    state.mark_incomplete_scope(&path, &mut incomplete_native_sessions);
+                    state.mark_incomplete_scope(&path, &mut incomplete_rollout_sessions);
                 }
                 match read {
                     Err(_) => {
@@ -3218,6 +3236,16 @@ impl Index {
         snapshot
             .collect_scope_parents(self.files.values().filter(|state| !state.identity_conflict));
         snapshot.tools = tools.into_values().collect();
+        let aliases = RequestSessionAliases::new(&snapshot.aliases);
+        // SQLite 中可读的副本不代表其关联来源已读完整。暂停补证，不写拒绝。
+        let sqlite_gaps: HashSet<_> = if snapshot.token_reader {
+            incomplete_rollout_sessions
+                .iter()
+                .filter_map(|session| aliases.resolve(session))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         // 无法读取累计输入或输出时，整个会话的增量边界暂时不可核验。
         let incomplete_sessions: HashSet<_> = self
             .files
@@ -3236,7 +3264,11 @@ impl Index {
             .cloned()
             .collect();
         for event in &mut snapshot.events {
-            event.count_incomplete = incomplete_sessions.contains(&event.session);
+            event.count_incomplete = incomplete_sessions.contains(&event.session)
+                || !sqlite_gaps.is_empty()
+                    && aliases
+                        .resolve(&event.session)
+                        .is_some_and(|session| sqlite_gaps.contains(&session));
         }
         let prefixes = segments::referenced_prefixes(&self.files);
         let (components, mut predecessors, contradictory_order) =
@@ -3529,7 +3561,6 @@ impl Index {
             &snapshot.aliases,
             &self.provider_cache,
         );
-        let aliases = RequestSessionAliases::new(&snapshot.aliases);
         let mut observations =
             HashMap::<String, (&SessionModelObservation, bool, bool, bool)>::new();
         let mut unavailable_session_models = HashSet::new();
@@ -3633,7 +3664,7 @@ impl Index {
             } else if scan_complete {
                 native_endpoints::ScanCoverage::Complete
             } else {
-                native_endpoints::ScanCoverage::Partial(&incomplete_native_sessions)
+                native_endpoints::ScanCoverage::Partial(&incomplete_rollout_sessions)
             },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
