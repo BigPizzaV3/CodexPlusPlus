@@ -5296,6 +5296,9 @@ export const EN_BACKEND: Record<string, string> = {
 export const EN_APPENDED: Record<string, string> = {
   "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。":
     "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
+  "图表时间范围": "Chart date range",
+  "起始日期": "Start date",
+  "结束日期": "End date",
 };
 
 // Pattern-based backend translations: [regex, replacement template].

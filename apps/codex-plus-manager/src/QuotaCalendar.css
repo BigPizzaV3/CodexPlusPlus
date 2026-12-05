@@ -15,6 +15,8 @@
 :root .shell .gw-quota-calendar-nav > span { color: hsl(var(--muted-foreground)); font-size: 12px; }
 :root .shell .gw-quota-calendar-scroll { overflow-x: auto; overscroll-behavior-inline: contain; min-width: 0; border: 1px solid hsl(var(--border)); border-radius: 8px; }
 :root .shell .gw-quota-calendar-grid { min-width: 520px; }
+:root .shell .gw-quota-calendar-scroll { touch-action: pan-y; cursor: grab; }
+:root .shell .gw-quota-calendar-scroll:active { cursor: grabbing; }
 :root .shell .gw-quota-calendar[data-range="day"] .gw-quota-calendar-grid { min-width: 360px; }
 :root .shell .gw-quota-calendar-track, :root .shell .gw-quota-calendar-axis { position: relative; }
 :root .shell .gw-quota-calendar-track { height: 51px; }

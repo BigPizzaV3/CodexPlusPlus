@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { type ResetCredit, type GatewayPoolEntry } from "./gateway-model";
@@ -23,6 +23,7 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
 }) {
   const [offset, setOffset] = useState(0);
   const [inspected, setInspected] = useState<Detail>();
+  const drag = useRef<number | null>(null);
   const range = quotaCalendarRange(now, minutes, offset);
   const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
   const date = (at: number) => new Date(at).toLocaleDateString(locale, { month: "2-digit", day: "2-digit" });
@@ -49,7 +50,19 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
         <Button variant="ghost" size="icon" aria-label={t("下一时段")} title={t("下一时段")} onClick={() => move(offset + 1)}><ChevronRight /></Button>
       </div>
     </div>
-    <div className="gw-quota-calendar-scroll">
+    <div className="gw-quota-calendar-scroll"
+      onPointerDown={event => {
+        if (event.button !== 0 || (event.target as Element).closest("button")) return;
+        drag.current = event.clientX;
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerUp={event => {
+        if (drag.current === null) return;
+        const distance = event.clientX - drag.current;
+        drag.current = null;
+        if (Math.abs(distance) >= 40) move(offset + (distance < 0 ? 1 : -1));
+      }}
+      onPointerCancel={() => { drag.current = null; }}>
       <div className="gw-quota-calendar-grid" role="group" aria-label={t("窗口日历")}>
         <div className="gw-quota-calendar-axis">
           {range.ticks.map(at => <span key={at} data-edge={at > range.end - (range.end - range.start) * .06 || undefined}

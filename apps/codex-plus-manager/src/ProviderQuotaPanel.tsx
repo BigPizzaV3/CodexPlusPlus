@@ -128,7 +128,7 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const end = Math.max(...visible.map(item => item.cycle.end));
   const short = !focused && visible.length > 1 ? visible.find(item =>
     item.cycle.current?.fullAt !== undefined && item.cycle.current.fullAt <= now && item.cycle.end > now) : undefined;
-  const shortStart = short?.cycle.current?.fullAt;
+  const shortStart = short?.cycle.start;
   const band = short && shortStart !== undefined ? { start: shortStart, end: short.cycle.end } : undefined;
   const scale = quotaTimeScale(start, end, band);
   const x = (ms: number) => 2 + 476 * scale.position(ms);
