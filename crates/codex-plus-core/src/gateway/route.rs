@@ -883,6 +883,11 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     }
     let unlisted = unlisted_members(gateway);
     for model in pool_models(gateway, binding) {
+        // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
+        // 限定名一并列出——客户端历史上选过的那份不应消失（见
+        // `generic_agent_catalog_retains_available_historical_selection`）。
+        let stale_but_served = unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model);
         if listed_unavailable(gateway, binding, &model) {
             for relay in binding_pool_relays(gateway, binding) {
                 if serves(relay, &model)
@@ -894,7 +899,18 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
                 }
             }
         } else if !is_disabled_group_model(gateway, &model) && !models.contains(&model) {
+            let qualifieds: Vec<String> = if stale_but_served {
+                binding_pool_relays(gateway, binding)
+                    .into_iter()
+                    .filter(|relay| serves(relay, &model))
+                    .filter_map(|relay| qualified_catalog_model(gateway, binding, relay, &model))
+                    .filter(|pinned| !unlisted.contains(&pinned.to_ascii_lowercase()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             models.push(model);
+            models.extend(qualifieds);
         }
     }
     for model in binding.declared_models() {
@@ -937,7 +953,10 @@ fn drop_bare_duplicates_of_pinned(
                 .find(|known| known.eq_ignore_ascii_case(&upstream))?;
             (serving_count(&relays, &bare) == 1
                 && !bare.eq_ignore_ascii_case(&default)
-                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare)))
+                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare))
+                // #3445：裸名上的登记选择已失效但模型仍被服务时，历史选择不该被当成
+                // 冗余重复剔除——裸名与限定名都保留。
+                && !unavailable_registered_model(gateway, binding, &bare))
             .then(|| bare.to_ascii_lowercase())
         })
         .collect();
