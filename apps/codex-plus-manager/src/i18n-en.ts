@@ -391,6 +391,8 @@ export const EN_PLAIN: Record<string, string> = {
   "拓展权限": "Extension permissions",
   "允许拓展读取的本机数据。默认都关闭，按需打开。": "Local data extensions may read. All off by default; turn on only what you need.",
   "允许拓展按需读取本机用量元数据。关闭后停止索引更新，不会删除原会话或已保存的归档。": "Allow extensions to read local usage metadata on demand. Turning it off stops index updates without deleting the original sessions or saved archives.",
+  "工具调用原文与图片": "Tool call content and images",
+  "允许已安装的拓展按调用读取本机日志仍保留的工具输入、输出和内嵌图片，可能含敏感信息。需同时开启本机用量历史。": "Allow installed extensions to read tool inputs, outputs, and embedded images still available in local logs. This may include sensitive information and also requires Local usage history.",
   // cx-pages:gateway —— gateway 组新增词条写在这一行下面
   "每 2 秒读取一次新请求": "Reads new requests every 2 seconds",
   "还没有请求日志": "No request logs yet",

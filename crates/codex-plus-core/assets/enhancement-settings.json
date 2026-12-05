@@ -482,6 +482,17 @@
       "surfaces": [
         "codex"
       ]
+    },
+    {
+      "key": "usageExecutionDetailEnabled",
+      "group": "ext-permissions",
+      "control": "bool",
+      "title": "工具调用原文与图片",
+      "description": "允许已安装的拓展按调用读取本机日志仍保留的工具输入、输出和内嵌图片，可能含敏感信息。需同时开启本机用量历史。",
+      "masterGated": false,
+      "surfaces": [
+        "codex"
+      ]
     }
   ],
   "builtins": [
