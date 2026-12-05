@@ -639,6 +639,7 @@ const demoComputerUseTarget = (id: string, label: string, configPath: string, re
 const demoComputerUseTargets = () => ({
   claudeCode: demoComputerUseTarget("claudeCode", "Claude Code", "~/.claude.json", true),
   baocode: demoComputerUseTarget("baocode", "BaoCode", "~/.claude.json", false),
+  antigravity: demoComputerUseTarget("antigravity", "Antigravity", "~/.gemini/config/mcp_config.json", false),
   claudeDesktop: demoComputerUseTarget("claudeDesktop", "Claude Desktop", "~/Library/Application Support/Claude/claude_desktop_config.json", false),
   dsh: demoComputerUseTarget("dsh", "DeepSeek Harness", "~/.dsh/config.toml", true),
   zcode: demoComputerUseTarget("zcode", "ZCode", "~/.zcode/mcp.json", false),

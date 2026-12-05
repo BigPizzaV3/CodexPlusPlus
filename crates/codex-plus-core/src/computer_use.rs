@@ -87,10 +87,12 @@ pub enum Target {
     /// BaoCode：和 Claude Code 共用 `~/.claude.json` 的 `mcpServers`（见 [`baocode_config_path`]）。
     #[serde(rename = "baocode")]
     BaoCode,
+    /// Google Antigravity：`~/.gemini/config/mcp_config.json` 的 `mcpServers`。
+    Antigravity,
 }
 
 impl Target {
-    pub const ALL: [Target; 8] = [
+    pub const ALL: [Target; 9] = [
         Self::ClaudeCode,
         Self::ClaudeDesktop,
         Self::Codex,
@@ -99,6 +101,7 @@ impl Target {
         Self::WorkBuddy,
         Self::Devin,
         Self::BaoCode,
+        Self::Antigravity,
     ];
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
@@ -118,6 +121,7 @@ impl Target {
             Self::WorkBuddy => "workBuddy",
             Self::Devin => "devin",
             Self::BaoCode => "baocode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -131,6 +135,7 @@ impl Target {
             Self::WorkBuddy => "WorkBuddy AI",
             Self::Devin => "Devin",
             Self::BaoCode => "BaoCode",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -141,7 +146,8 @@ impl Target {
             | Self::ClaudeDesktop
             | Self::WorkBuddy
             | Self::Devin
-            | Self::BaoCode => Some(&["mcpServers"]),
+            | Self::BaoCode
+            | Self::Antigravity => Some(&["mcpServers"]),
             // ZCode 优先读 `mcp.servers`（嵌套），为空才退回 `~/.agents/mcp.json`。
             Self::Zcode => Some(&["mcp", "servers"]),
             Self::Codex | Self::Dsh => None,
@@ -157,6 +163,7 @@ impl Target {
             // 新版 WorkBuddy 的数据目录是 `.workbuddy-ai`，但保留旧版目录的探测。
             Self::WorkBuddy => (workbuddy_config_dir(), "WorkBuddy AI"),
             Self::Devin => (devin_config_dir(), "Devin"),
+            Self::Antigravity => (home.join(".gemini"), "Antigravity"),
             // BaoCode 读的是 Claude Code 的 `~/.claude.json`，不要求它自己的目录存在。
             Self::ClaudeCode | Self::ClaudeDesktop | Self::Codex | Self::BaoCode => return None,
         };
@@ -716,6 +723,12 @@ pub(crate) fn baocode_config_path() -> PathBuf {
     }
 }
 
+/// Google Antigravity 的全局 MCP 配置：`~/.gemini/config/mcp_config.json`。
+/// IDE、CLI 与插件共用同一份 `mcpServers`，格式和 Claude 的相同。
+fn antigravity_config_path() -> PathBuf {
+    home_dir().join(".gemini/config/mcp_config.json")
+}
+
 /// Claude Desktop 的配置路径可能有多个：官方版用 `Claude/`，Codex++ 的增强版副本用
 /// `Claude-3p/`，两者互不读取。存在几个就写几个，避免「官方装了、用户实际跑副本」时
 /// 接入看起来成功却没生效。
@@ -778,6 +791,7 @@ fn config_paths(target: Target) -> Vec<PathBuf> {
         Target::WorkBuddy => vec![workbuddy_config_dir().join("mcp.json")],
         Target::Devin => vec![devin_config_dir().join("mcp_config.json")],
         Target::BaoCode => vec![baocode_config_path()],
+        Target::Antigravity => vec![antigravity_config_path()],
     }
 }
 
@@ -787,13 +801,14 @@ fn config_paths(target: Target) -> Vec<PathBuf> {
 
 /// 允许自定义目录的客户端类型。与前端列出的内置目标一致：Codex 自己会写
 /// `[mcp_servers.computer-use]`，不提供。
-pub const CUSTOM_KINDS: [Target; 6] = [
+pub const CUSTOM_KINDS: [Target; 7] = [
     Target::ClaudeCode,
     Target::ClaudeDesktop,
     Target::Dsh,
     Target::Zcode,
     Target::WorkBuddy,
     Target::BaoCode,
+    Target::Antigravity,
 ];
 
 const CUSTOM_STORE_FILE: &str = "computer-use-targets.json";
@@ -834,6 +849,7 @@ impl Target {
             Self::WorkBuddy => "mcp.json",
             Self::Devin => "mcp_config.json",
             Self::BaoCode => ".claude.json",
+            Self::Antigravity => "mcp_config.json",
         }
     }
 }
@@ -1180,7 +1196,8 @@ fn status_at(
         | Target::Zcode
         | Target::WorkBuddy
         | Target::Devin
-        | Target::BaoCode => {
+        | Target::BaoCode
+        | Target::Antigravity => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             // 每个 (配置文件, server) 组合算一项：CU 与浏览器任一缺失都要提示更新。
             let mut registered = 0usize;
@@ -1323,7 +1340,8 @@ fn install_at(
         | Target::Zcode
         | Target::WorkBuddy
         | Target::Devin
-        | Target::BaoCode => {
+        | Target::BaoCode
+        | Target::Antigravity => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             let mut changed = false;
             let mut backup: Option<PathBuf> = None;
@@ -1363,7 +1381,8 @@ fn uninstall_at(target: Target, config_paths: &[PathBuf]) -> anyhow::Result<Inst
         | Target::Zcode
         | Target::WorkBuddy
         | Target::Devin
-        | Target::BaoCode => {
+        | Target::BaoCode
+        | Target::Antigravity => {
             let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
             let mut changed = false;
             let mut backup: Option<PathBuf> = None;
@@ -2401,6 +2420,30 @@ mod tests {
         assert_eq!(Target::BaoCode.config_file_name(), ".claude.json");
         assert!(CUSTOM_KINDS.contains(&Target::BaoCode));
         assert_eq!(Target::parse("baocode").unwrap(), Target::BaoCode);
+    }
+
+    #[test]
+    fn antigravity_writes_the_gemini_mcp_config() {
+        // Antigravity 的全局配置是 ~/.gemini/config/mcp_config.json；首次打开时
+        // 这个文件可能是空的，安装要能把它当成空对象补上 mcpServers。
+        assert_eq!(Target::Antigravity.json_key_path().unwrap(), &["mcpServers"][..]);
+        assert_eq!(Target::Antigravity.config_file_name(), "mcp_config.json");
+        assert!(CUSTOM_KINDS.contains(&Target::Antigravity));
+        assert_eq!(Target::parse("antigravity").unwrap(), Target::Antigravity);
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("mcp_config.json");
+        fs::write(&path, "").unwrap();
+        let runtime = sample_runtime(temp.path());
+        assert!(install_json_entry(&path, &["mcpServers"], &runtime, Target::Antigravity)
+            .unwrap()
+            .changed);
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["mcpServers"][SERVER_ID]["args"][0], "--codex-plus-cu-mcp");
+        assert_eq!(
+            value["mcpServers"][BROWSER_SERVER_ID]["args"][0],
+            "--codex-plus-browser-mcp"
+        );
     }
 
     #[test]
