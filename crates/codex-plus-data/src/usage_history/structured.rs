@@ -2999,7 +2999,7 @@ impl Index {
         let mut tools = BTreeMap::new();
         let mut incomplete_native_sessions = HashSet::new();
         if self.use_token_snapshot && self.token_runtime.is_none() {
-            match token_checkpoint::Runtime::open(self.storage_dir.as_deref().unwrap_or(home)) {
+            match token_checkpoint::Runtime::open(home, self.storage_dir.as_deref().unwrap_or(home)) {
                 Ok(runtime) => {
                     self.files.clear();
                     self.token_runtime = Some(runtime);
