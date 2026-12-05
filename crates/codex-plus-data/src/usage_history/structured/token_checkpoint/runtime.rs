@@ -97,7 +97,7 @@ impl Runtime {
         cutoff: NaiveDate,
         files: &mut BTreeMap<PathBuf, FileState>,
         snapshot: &mut Snapshot,
-    ) -> Result<usize> {
+    ) -> Result<HashSet<String>> {
         if self.cutoff != Some(cutoff) {
             files.clear();
             self.projected.clear();
@@ -117,7 +117,7 @@ impl Runtime {
         let mut scan_budget = Budget::new(std::iter::empty()).token_only();
         let mut projection_budget = Budget::new(std::iter::empty());
         let mut previous = std::mem::take(files);
-        let mut pending_first_lines = 0;
+        let mut incomplete_sessions = HashSet::new();
         for path in paths {
             snapshot.files += 1;
             snapshot.compressed += usize::from(path.extension().is_some_and(|ext| ext == "zst"));
@@ -142,26 +142,17 @@ impl Runtime {
                 Err(_) => {
                     // 原文件不可读时不发布这个来源的旧版本；已提交的断点留待重试。
                     snapshot.errors += 1;
+                    cursor.state.mark_incomplete_scope(&path, &mut incomplete_sessions);
                     self.projected.remove(&path);
                     continue;
                 }
             };
             cursor.commit(&mut self.store)?;
-            let waiting_for_first_line = cursor.state.waiting_for_first_line;
             let revision = cursor.revision.filter(|_| {
                 cursor.committed.is_some_and(|(_, generation, _, _)| {
                     generation == cursor.state.source_generation
                 })
             });
-            if cursor.state.reader.is_some() {
-                Meter::new(&cursor.state).refresh(
-                    &mut cursor.state,
-                    crate::usage_history::structured::index_budget::CURSOR_BYTES,
-                );
-                scan_budget.replace(Usage::default(), Usage::of(&cursor.state));
-                self.active = Some(cursor);
-            }
-
             // 首个接入阶段复用旧读取器的归并器及其内存预算。
             // 持久读取与归并预算独立，所以长来源仍能继续提交后续观察。
             let key = path.as_os_str().as_encoded_bytes();
@@ -195,11 +186,21 @@ impl Runtime {
                 snapshot.indexed += 1;
             } else {
                 snapshot.errors += 1;
-                pending_first_lines += usize::from(waiting_for_first_line && included);
+            }
+            if !complete || !included || cursor.state.issues != 0 {
+                cursor.state.mark_incomplete_scope(&path, &mut incomplete_sessions);
+            }
+            if cursor.state.reader.is_some() {
+                Meter::new(&cursor.state).refresh(
+                    &mut cursor.state,
+                    crate::usage_history::structured::index_budget::CURSOR_BYTES,
+                );
+                scan_budget.replace(Usage::default(), Usage::of(&cursor.state));
+                self.active = Some(cursor);
             }
         }
         // 本模式不采集工具元数据，活动查询由旧读取器处理。
         snapshot.activity_truncated = true;
-        Ok(pending_first_lines)
+        Ok(incomplete_sessions)
     }
 }

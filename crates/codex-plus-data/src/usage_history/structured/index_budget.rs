@@ -1561,19 +1561,24 @@ mod tests {
     }
 
     #[test]
-    fn growing_first_line_waits_for_eof_before_preserving_proofs() {
+    fn growing_first_line_resumes_after_budget_is_replenished() {
         let temp = tempfile::tempdir().unwrap();
         let path = fixture(temp.path(), "first-line", false, "{");
         let mut state = FileState::default();
         let mut budget = Budget::new(std::iter::empty());
         assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
-        assert!(state.waiting_for_first_line);
+        assert!(state.session.is_empty());
+        assert_eq!(&*state.pending, b"{");
 
-        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"}\n").unwrap();
+        let header = json!({"type":"session_meta","payload":{"id":SESSION}});
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", &header.to_string()[1..]).unwrap();
+        drop(file);
         budget.source_left = 0;
         assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
-        assert!(!state.waiting_for_first_line);
+        assert_eq!(state.offset, 1);
         assert!(state.read_with_budget(&path, cutoff(), &mut Budget::new(std::iter::empty())).unwrap());
+        assert_eq!(state.session, SESSION);
     }
 
     #[test]
