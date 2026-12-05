@@ -17,7 +17,7 @@ import { announceBackendSettingsChanged } from "./settings-events";
 import { errorText } from "./lib/utils";
 import "./ComputerUsePage.css";
 
-type CuTargetId = "claudeCode" | "claudeDesktop" | "codex" | "dsh" | "zcode" | "workBuddy" | "devin" | "baocode" | "antigravity";
+type CuTargetId = "claudeCode" | "claudeDesktop" | "codex" | "dsh" | "zcode" | "workBuddy" | "devin" | "baocode" | "antigravity" | "antigravityBaoCode";
 type CuTargetState = "registered" | "missing" | "needs_update" | "foreign" | "unsupported";
 type CuTarget = { id: string; label: string; configPath: string; registered: boolean; state: CuTargetState; message: string };
 type CuTargets = Record<CuTargetId, CuTarget>;
@@ -82,11 +82,12 @@ type CuApprovalState = {
 
 // Codex 自带 Computer Use，不提供接入；status 里的 codex 只用来发现旧版本留下的条目，
 // 那会让 Codex 同时出现两套电脑控制工具，见下方的残留提示。
-const targetIds: CuTargetId[] = ["claudeCode", "baocode", "antigravity", "claudeDesktop", "dsh", "zcode", "workBuddy", "devin"];
+const targetIds: CuTargetId[] = ["claudeCode", "baocode", "antigravity", "antigravityBaoCode", "claudeDesktop", "dsh", "zcode", "workBuddy", "devin"];
 const targetFallback: Record<CuTargetId, { label: string; configPath: string }> = {
   claudeCode: { label: "Claude Code", configPath: "~/.claude.json" },
   baocode: { label: "BaoCode", configPath: "~/.claude.json" },
   antigravity: { label: "Antigravity", configPath: "~/.gemini/config/mcp_config.json" },
+  antigravityBaoCode: { label: "Antigravity (BaoCode)", configPath: "~/Library/Application Support/baocode/antigravity/home/config/mcp_config.json" },
   claudeDesktop: { label: "Claude Desktop", configPath: "claude_desktop_config.json" },
   codex: { label: "Codex", configPath: "config.toml" },
   dsh: { label: "DeepSeek Harness", configPath: "~/.dsh/profiles/desktop/cordis.patch.yml" },
@@ -107,6 +108,7 @@ const cuAgentIcon: Record<CuTargetId, string> = {
   claudeCode: "claude",
   baocode: "baocode",
   antigravity: "antigravity",
+  antigravityBaoCode: "antigravity",
   claudeDesktop: "claude-desktop",
   codex: "codex",
   dsh: "dsh",
@@ -114,13 +116,14 @@ const cuAgentIcon: Record<CuTargetId, string> = {
   workBuddy: "workbuddy-ai",
   devin: "devin",
 };
-// 自定义目标可选的类型：与上面列出的内置目标一致，但 Devin 不支持自定义目录（后端 CUSTOM_KINDS 也没有它）。
-const customKinds: CuTargetId[] = targetIds.filter((id) => id !== "devin");
+// 自定义目标可选的类型：与上面列出的内置目标一致，但 Devin 与 BaoCode 里的 agy 不支持自定义目录（后端 CUSTOM_KINDS 也没有它们）。
+const customKinds: CuTargetId[] = targetIds.filter((id) => id !== "devin" && id !== "antigravityBaoCode");
 // 输入框占位说明：告诉用户该填哪一层目录。渲染时再过 t()。
 const customDirHint: Record<CuTargetId, string> = {
   claudeCode: "CLAUDE_CONFIG_DIR 指向的目录（里面有 .claude.json）",
   baocode: "BaoCode 的 Claude 数据目录（里面有 .claude.json）",
   antigravity: "包含 mcp_config.json 的目录（Antigravity 的「打开 MCP 配置」）",
+  antigravityBaoCode: "BaoCode 的数据目录下的 antigravity/home/config",
   claudeDesktop: "包含 claude_desktop_config.json 的目录",
   codex: "包含 config.toml 的目录",
   dsh: "包含 cordis.patch.yml 的目录",
