@@ -2,7 +2,7 @@ use super::*;
 use crate::usage_history::structured::{Index, Query, RETENTION_DAYS, index_budget::Budget};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
@@ -580,6 +580,137 @@ fn checkpoint_does_not_treat_an_unread_suffix_as_end_of_an_unchanged_file() {
             .unwrap()
     );
     assert_eq!(resumed.events.len(), 4);
+}
+
+#[test]
+fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(dir.path()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut rows = source_rows();
+    rows.truncate(3);
+    let timestamp = "2026-01-02T12:02:00Z";
+    let response_id = "response-".repeat(1_200);
+    let usage = json!({
+        "input_tokens": 53, "cached_input_tokens": 40, "cache_write_input_tokens": 3,
+        "output_tokens": 5, "reasoning_output_tokens": 2, "total_tokens": 58,
+    });
+    rows[2] = format!(
+        "{}\n",
+        json!({"type":"token_usage_record","timestamp":timestamp,"ordinal":2,"payload":{
+            "thread_id":SESSION,"turn_id":"first","response_id":response_id,
+            "usage":usage,"thread_token_usage":usage,
+        }})
+    )
+    .into_bytes();
+    rows.push(format!(
+        "{}\n",
+        json!({"type":"response_item","ordinal":3,"timestamp":timestamp,"payload":{
+            "type":"function_call_output","call_id":"untracked","output":"short",
+        }})
+    ).into_bytes());
+    rows.push(format!(
+        "{}\n",
+        json!({"type":"event_msg","timestamp":timestamp,"ordinal":4,"payload":{
+            "type":"token_count","info":null,"rate_limits":{},
+        }})
+    ).into_bytes());
+    rows.push(format!(
+        "{}\n",
+        json!({"type":"event_msg","timestamp":"2026-01-02T12:02:01Z","ordinal":5,"payload":{
+            "type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage},
+        }})
+    ).into_bytes());
+    let control = dir.join("control.jsonl");
+    fs::write(&control, rows.concat()).unwrap();
+    let mut expected = FileState::default();
+    assert!(
+        expected
+            .read_with_budget(&control, cutoff, &mut Budget::new(std::iter::empty()))
+            .unwrap()
+    );
+    let [event] = expected.events.as_slice() else {
+        panic!("expected one native count");
+    };
+    let receipt = event.native_response_id.as_ref().unwrap();
+    assert_eq!(&*receipt.id, response_id);
+    assert!(receipt.full_counts);
+
+    // Fixed fixture sizes, independent of the reader's limits.
+    let body = "x".repeat(9 * 1024 * 1024);
+    let dense = vec![(); 250_000];
+    let mut header = serde_json::from_slice::<Value>(&rows[1]).unwrap();
+    header["payload"]["irrelevant"] = json!(dense);
+    rows[1] = format!("{header}\n").into_bytes();
+    let mut output: Value = serde_json::from_slice(&rows[3]).unwrap();
+    output["payload"]["output"] = json!(body);
+    rows[3] = format!("{output}\n").into_bytes();
+    let mut rates: Value = serde_json::from_slice(&rows[4]).unwrap();
+    rates["payload"]["rate_limits"]["irrelevant"] = header["payload"]["irrelevant"].clone();
+    rows[4] = format!("{rates}\n").into_bytes();
+    let mut counter: Value = serde_json::from_slice(&rows[5]).unwrap();
+    counter["payload"]["info"]["irrelevant"] = header["payload"]["irrelevant"].take();
+    rows[5] = format!("{counter}\n").into_bytes();
+    let prefix: usize = rows[..3].iter().map(Vec::len).sum();
+    let counter_start = prefix + rows[3].len() + rows[4].len();
+    let mut expected = expected.events.pop().unwrap();
+    expected.source_end = (counter_start + rows[5].len()) as u64;
+    expected.rollout_position = Some((5, counter_start as u64, expected.source_end));
+    let text = rows.concat();
+
+    for compressed in [false, true] {
+        let path = dir.join(if compressed {
+            "long.jsonl.zst"
+        } else {
+            "long.jsonl"
+        });
+        if compressed {
+            fs::write(&path, zstd::bulk::compress(&text, 1).unwrap()).unwrap();
+        } else {
+            fs::write(&path, &text).unwrap();
+        }
+        let db = path.with_extension("sqlite");
+        let mut state = FileState::default();
+        let mut budget = Budget::new(std::iter::empty()).token_only();
+        budget.read_left = prefix as u64 + 2 * 1024 * 1024;
+        assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+        assert_eq!(Checkpoint::capture(&state).0, prefix as u64);
+        let revision = store::Store::open(&db)
+            .unwrap()
+            .save(b"long", None, &state)
+            .unwrap();
+        drop(state);
+        let mut store = store::Store::open(&db).unwrap();
+        let (saved, mut state) = store.checkpoint(b"long").unwrap().unwrap();
+        assert_eq!(saved, revision);
+        let mut finished = false;
+        for _ in 0..12 {
+            if state
+                .read_with_budget(
+                    &path,
+                    cutoff,
+                    &mut Budget::new(std::iter::empty()).token_only(),
+                )
+                .unwrap()
+            {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "compressed={compressed}");
+        assert_eq!(state.issues, 0);
+        assert!(!state.rollout_out_of_order);
+        store.save(b"long", Some(revision), &state).unwrap();
+        drop(store);
+        let events = store::Store::open(&db)
+            .unwrap()
+            .observations(b"long")
+            .unwrap();
+        assert!(
+            events == [expected.clone()],
+            "compressed={compressed}: usage or receipt changed"
+        );
+    }
 }
 
 #[test]
