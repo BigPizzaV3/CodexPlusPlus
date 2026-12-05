@@ -458,7 +458,10 @@ pub fn start_with_receipt(options: LaunchOptions) -> Result<LaunchReceipt> {
 
 /// 只恢复已有 Codex 的后台服务。调试端点不存在时不启动或重启官方应用。
 pub fn resume_if_running(options: LaunchOptions) -> Result<bool> {
-    if !codex_plus_core::cdp::endpoint_available(options.debug_port) {
+    if !codex_plus_core::cdp::endpoint_available_with_timeout(
+        options.debug_port,
+        std::time::Duration::from_secs(3),
+    ) {
         return Ok(false);
     }
     let requested_at_ms = requested_launch_timestamp(&options);
@@ -1513,7 +1516,10 @@ impl LaunchHooks for LauncherHooks {
     ) -> anyhow::Result<codex_plus_core::launcher::CodexLaunch> {
         if self.attach_only {
             anyhow::ensure!(
-                codex_plus_core::cdp::endpoint_available(debug_port),
+                codex_plus_core::cdp::endpoint_available_with_timeout(
+                    debug_port,
+                    std::time::Duration::from_secs(3),
+                ),
                 "恢复后台服务时 Codex 调试连接已断开"
             );
             return Ok(codex_plus_core::launcher::CodexLaunch::Process {
@@ -2586,6 +2592,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 1024];
             stream.read(&mut request).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(450));
             let body = format!(
                 r#"[{{"id":"codex","type":"page","title":"Codex","url":"app://-/index.html","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#
             );
