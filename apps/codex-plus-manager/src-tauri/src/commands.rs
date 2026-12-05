@@ -3481,9 +3481,51 @@ fn keep_multi_instance_plugin_enable_state(source: &mut toml_edit::DocumentMut) 
 fn rebase_multi_instance_path_text(text: &str, default_home: &Path, codex_home: &Path) -> String {
     let from = default_home.to_string_lossy();
     let to = codex_home.to_string_lossy();
-    let escaped_from = from.replace('\\', "\\\\");
-    let escaped_to = to.replace('\\', "\\\\");
-    text.replace(&escaped_from, &escaped_to).replace(from.as_ref(), to.as_ref())
+    if from.is_empty() || from == to {
+        return text.to_owned();
+    }
+
+    // 同时处理 TOML 字面量、JSON 字符串及其中嵌套的 JSON。只扫描输入，
+    // 避免把刚生成的 ~/.codex-session-delete/... 或已经属于实例的路径再次改写。
+    let escape = |path: &str| path.replace('\\', "\\\\");
+    let escaped_from = escape(&from);
+    let escaped_to = escape(&to);
+    let forms = [
+        (escape(&escaped_from), escape(&escaped_to)),
+        (escaped_from, escaped_to),
+        (from.into_owned(), to.into_owned()),
+    ];
+    let ends_home = |suffix: &str| {
+        suffix.is_empty() || suffix.starts_with(['/', '\\', '"', '\'', ':', ';'])
+    };
+
+    let mut rebased = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (offset, _) in text.char_indices() {
+        if offset < copied || (offset != 0 && !text[..offset].ends_with(['"', '\'', ':', ';', '='])) {
+            continue;
+        }
+        let rest = &text[offset..];
+        for (from, to) in &forms {
+            if !rest.strip_prefix(from.as_str()).is_some_and(ends_home) {
+                continue;
+            }
+            // 实例目录也可能在主目录之下；保留已经指向实例内部的路径。
+            if to
+                .strip_prefix(from.as_str())
+                .is_some_and(|suffix| suffix.starts_with(['/', '\\']))
+                && rest.strip_prefix(to.as_str()).is_some_and(ends_home)
+            {
+                break;
+            }
+            rebased.push_str(&text[copied..offset]);
+            rebased.push_str(to);
+            copied = offset + from.len();
+            break;
+        }
+    }
+    rebased.push_str(&text[copied..]);
+    rebased
 }
 
 fn preserve_json_key(source: &Value, target: &mut Value, key: &str) -> bool {
@@ -16143,10 +16185,57 @@ model_reasoning_effort = "high"
     }
 
     #[test]
+    fn multi_instance_rebases_home_components_once() {
+        let main = Path::new("/Users/test/.codex");
+        let worker = Path::new("/Users/test/.codex-session-delete/codex-multi/worker/codex-home");
+        let text = r#"catalog = "/Users/test/.codex/.tmp/marketplace"
+paths = '/Users/test/.codex:/Users/test/.codex/plugins:/Users/test/.codex-backup:/copy/Users/test/.codex'
+existing = "/Users/test/.codex-session-delete/codex-multi/worker/codex-home"
+"#;
+        let worker_text = worker.to_str().unwrap();
+        let expected = format!(
+            "catalog = \"{worker_text}/.tmp/marketplace\"\npaths = '{worker_text}:{worker_text}/plugins:/Users/test/.codex-backup:/copy/Users/test/.codex'\nexisting = \"{worker_text}\"\n"
+        );
+        let rewritten = rebase_multi_instance_path_text(text, main, worker);
+        assert_eq!(rewritten, expected);
+        assert_eq!(rebase_multi_instance_path_text(&rewritten, main, worker), rewritten);
+
+        let child = main.join("workers/codex-home");
+        let first = rebase_multi_instance_path_text(text, main, &child);
+        assert_eq!(rebase_multi_instance_path_text(&first, main, &child), first);
+    }
+
+    #[test]
+    fn multi_instance_rebases_windows_paths_in_nested_json() {
+        let main = r"C:\Users\test\.codex";
+        let worker = r"C:\Users\test\.codex-session-delete\codex-multi\worker\codex-home";
+        let env = |home: &str| {
+            json!({
+                "CODEX_HOME": home,
+                "NODE_REPL_TRUSTED_SERVICES": json!({
+                    "browser": format!(r"{home}\plugins\browser\service.mjs"),
+                }).to_string(),
+                "UNCHANGED": r"C:\Users\test\.codex-backup\plugins",
+            })
+        };
+        let main_path = Path::new(main);
+        let worker_path = Path::new(worker);
+        let rewritten = rebase_multi_instance_path_text(&env(main).to_string(), main_path, worker_path);
+        assert_eq!(serde_json::from_str::<Value>(&rewritten).unwrap(), env(worker));
+        let literal = format!("home = '{main}'");
+        assert_eq!(
+            rebase_multi_instance_path_text(&literal, main_path, worker_path),
+            format!("home = '{worker}'")
+        );
+    }
+
+    #[test]
     fn multi_instance_inherits_official_capabilities_but_not_private_context() {
         let temp = tempfile::tempdir().unwrap();
-        let main_home = temp.path().join("main-codex");
-        let instance_home = temp.path().join("instance/codex-home");
+        let main_home = temp.path().join(".codex");
+        let instance_home = temp
+            .path()
+            .join(".codex-session-delete/codex-multi/worker/codex-home");
         std::fs::create_dir_all(&main_home).unwrap();
         std::fs::create_dir_all(&instance_home).unwrap();
 
