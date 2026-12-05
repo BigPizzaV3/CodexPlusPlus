@@ -420,6 +420,7 @@ pub fn run() {
             remote_control_commands::remote_control_request,
             remote_control_commands::chat_robot_request,
             commands::load_request_logs,
+            commands::request_context_preview,
             commands::load_request_flow,
             commands::clear_request_logs,
             commands::dictation_local_model_status,

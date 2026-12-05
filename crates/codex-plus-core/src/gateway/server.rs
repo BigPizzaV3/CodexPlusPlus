@@ -965,6 +965,7 @@ async fn handle_claude_messages(
             return write_dialect_error(stream, &dialect, 400, &message).await;
         }
     };
+    request_log.record_context_excerpt(&responses_body);
     let input_estimate = dialect.estimate_input_tokens(&request);
     let outcome = pipeline::open(
         &settings,

@@ -5296,6 +5296,16 @@ export const EN_BACKEND: Record<string, string> = {
 export const EN_APPENDED: Record<string, string> = {
   "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。":
     "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
+  "原文片段": "Message excerpts",
+  "本会话 · 仅内存": "This session · memory only",
+  "默认不采集": "Off by default",
+  "停止并清除": "Stop and clear",
+  "开启片段暂存": "Enable temporary capture",
+  "本地网关的片段预览当前不可用": "Message excerpts are unavailable from the local gateway",
+  "正在读取片段": "Loading excerpts",
+  "本次请求没有可用片段；开启前的请求不会补录。": "No excerpts for this request. Earlier requests are not backfilled.",
+  "已截断": "Truncated",
+  "仅暂存本会话新请求里的用户和助手文本，每条请求最多 8 段。最多保留 10 条请求、10 分钟，不写入日志。会遮蔽常见凭据，正文仍可能含敏感信息。": "Keep up to eight user and assistant excerpts from each new request in this conversation. Up to ten requests stay in memory for ten minutes. Common credentials are masked. Text may still contain sensitive information.",
 };
 
 // Pattern-based backend translations: [regex, replacement template].

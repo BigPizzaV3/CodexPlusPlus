@@ -9766,6 +9766,19 @@ pub fn load_relay_proxies(profile_ids: Vec<String>) -> CommandResult<Value> {
 /// 实时请求流：托盘「流量」页签和总览拓扑图的光点动画每秒轮询它。
 /// 只读日志末尾和进行中的请求，不补会话标题和费用，保持轻量。
 #[tauri::command]
+pub async fn request_context_preview(
+    window: tauri::WebviewWindow,
+    request: codex_plus_core::request_context_preview::PreviewRequest,
+) -> Result<codex_plus_core::request_context_preview::PreviewResponse, String> {
+    if window.label() != "main" {
+        return Err("Request context previews are only available in Manager".into());
+    }
+    codex_plus_core::launcher::request_context_preview(request)
+        .await
+        .map_err(|_| "Local request context preview is unavailable".into())
+}
+
+#[tauri::command]
 pub async fn load_request_flow(limit: Option<usize>, include_thread_titles: Option<bool>) -> CommandResult<Value> {
     let limit = limit.unwrap_or(30).clamp(1, 200);
     let result = tauri::async_runtime::spawn_blocking(move || {

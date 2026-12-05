@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Grid2X2, LayoutPanelTop } from "lucide-react";
 import { contextCurve, contextGrid, contextMap, type ContextMapKind } from "./context-map-model";
+import { ContextSnippets } from "./ContextSnippets";
 import { agentName, formatTokens } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { clockTime, flowAgent, flowStatus, type ContextPart, type ContextPartKind, type FlowEntry } from "./request-flow-model";
@@ -151,6 +152,7 @@ export function RoutingContext({ entry, requests, onPick }: { entry: FlowEntry; 
           </button>}
         </div>}
       </div> : <small className="route-context-unavailable">{t("这条请求未记录内容构成")}</small>}
+      {entry.threadId && <ContextSnippets key={`${flowAgent(entry)}:${entry.threadId}`} agent={flowAgent(entry)} session={entry.threadId} requestId={entry.id} />}
       <div className="route-context-crumb"><span>{agentName(flowAgent(entry))}</span>{session && <span title={session}>› {session}</span>}<code title={entry.id}>› #{entry.id}</code></div>
       {requests.length > 1 && <ContextHistory entry={entry} requests={requests} onPick={onPick} />}
     </div>}

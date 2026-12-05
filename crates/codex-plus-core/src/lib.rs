@@ -106,6 +106,7 @@ pub mod relay_rotation;
 pub mod relay_switch;
 pub mod remote_control;
 pub mod remote_control_recovery;
+pub mod request_context_preview;
 pub mod request_log;
 pub mod resident_helper;
 pub(crate) mod responses_exec;

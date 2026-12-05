@@ -196,3 +196,10 @@
   .route-path-map > svg:nth-last-child(2) { display: none; }
   .route-path-targets { grid-column: 1 / -1; }
 }
+.route-context-snippets { display: grid; gap: 7px; border-block-start: 1px solid hsl(var(--border)); padding-block-start: 7px; }
+.route-snippet-trigger { display: flex; gap: 4px; align-items: center; font-weight: 650; }
+.route-snippet-consent { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 6px 8px; border-inline-start: 2px solid hsl(var(--status-warning)); background: hsl(var(--muted) / .48); }
+.route-snippet-list { display: grid; gap: 4px; min-width: 0; }
+.route-snippet-list details { min-width: 0; border-radius: 4px; background: hsl(var(--muted) / .5); padding: 5px 8px; font-size: 11px; }
+.route-snippet-list summary { cursor: pointer; }
+.route-snippet-list pre { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: hsl(var(--foreground)); }
