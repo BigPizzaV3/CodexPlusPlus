@@ -34634,18 +34634,57 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   };
   let codexPlusManagerAtom = null;
 
+  // issue #3465/#3466/#3473（P0，Codex Desktop 26.1201.5006.0）：新版把 AppServer
+  // scope 从旧的「hook.memoizedState.current 挂 jotai 容器」形状挪走了，旧探测
+  // 在页面完全加载后仍 found=false。修复分两层：
+  //  1) 候选节点不再只依赖 4 个 CSS 锚点（新版 DOM 改名后会全部落空），改为
+  //     全文档扫描带 __reactFiber$ 的元素（限量采样，深度足够覆盖 provider 树）。
+  //  2) hook 链识别放宽：scope 可能挂在 memoizedState.current、memoizedState
+  //     本体、queue.lastRenderedState 等多种容器形状上，按能力（get 函数 + node
+  //     或 getSet/children 任一内部结构特征）识别，不再绑定单一形状。
+  function codexPlusScopeLooksReal(scope) {
+    if (!scope || typeof scope !== "object" && typeof scope !== "function") return false;
+    if (typeof scope.get !== "function") return false;
+    if (scope.node) return true;
+    // 新版容器可能没有 .node，但有这些内部结构特征之一：
+    return typeof scope.getSet === "function"
+      || scope.children instanceof Map
+      || scope.children instanceof Set
+      || (scope.values && typeof scope.values === "object");
+  }
+
+  function codexPlusScopeFromFiber(rootFiber) {
+    for (let fiber = rootFiber, depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
+      let hook = fiber.memoizedState;
+      for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+        // 旧形状：useRef/useMutableSource 容器挂 .current
+        const viaCurrent = hook.memoizedState?.current;
+        if (codexPlusScopeLooksReal(viaCurrent)) return viaCurrent;
+        // 新形状：容器直接是 hook 状态本体
+        if (codexPlusScopeLooksReal(hook.memoizedState)) return hook.memoizedState;
+        // 新形状：useRef 的 .current 包在 queue.lastRenderedState 里
+        const viaQueue = hook.queue?.lastRenderedState;
+        if (codexPlusScopeLooksReal(viaQueue)) return viaQueue;
+      }
+    }
+    return null;
+  }
+
   function codexPlusFindAppScope() {
-    const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
+    const seen = new Set();
+    // 第一轮：优先旧锚点（命中快、语义准）。
+    const anchors = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
+    // 第二轮兜底：全文档采样 fiber 宿主节点，新版 DOM 锚点改名后仍能找到 provider 树。
+    const sampled = Array.from(document.querySelectorAll("body *")).filter((node) =>
+      Object.getOwnPropertyNames(node).some((name) => name.startsWith("__reactFiber$")));
+    const candidates = [...anchors, ...sampled.slice(0, 200)];
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
-      let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-        let hook = fiber.memoizedState;
-        for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
-          if (scope && typeof scope.get === "function" && scope.node) return scope;
-        }
-      }
+      const fiber = key ? node[key] : null;
+      if (!fiber || seen.has(fiber)) continue;
+      seen.add(fiber);
+      const scope = codexPlusScopeFromFiber(fiber);
+      if (scope) return scope;
     }
     return null;
   }
@@ -36518,6 +36557,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return {};
   }
 
+  // issue #3465/#3466/#3473（P0）：scope 探测失败时 codexPlusAppServerClient 会抛
+  // 「Codex 界面还没准备好，稍后再试」/「app-server client unavailable」。探测是我们
+  // 自己的启发式，失配只该让增强功能降级，不能拦用户的消息。其余上下文刷新失败
+  // （目录不可读、网关不可用等）是真实增强失败，维持原有 reject 语义。
+  function codexPlusRpcContextFailureShouldFailOpen(reason) {
+    return typeof reason === "string" && ["Codex 界面还没准备好", "client unavailable"]
+      .some((marker) => reason.includes(marker));
+  }
+
   function codexPlusRpcPlanSendRequest(frame, hostId) {
     const expr = frame[1];
     const args = expr[3];
@@ -36539,7 +36587,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return ["push", [...nextExpr.slice(0, 3), [method, codexPlusRpcEncode(params), ...nextArgs.slice(2)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
-      plan.contextFailure = (reason) => codexPlusRpcRejectPush(frame, reason);
+      // issue #3465/#3466/#3473：仅 scope/client 不可用降级放行；真失败仍 reject。
+      plan.contextFailure = (reason) => {
+        if (!codexPlusRpcContextFailureShouldFailOpen(reason)) return codexPlusRpcRejectPush(frame, reason);
+        codexPlusMarkExtensionFailure("", `本地服务连接不可用，已按默认配置发送：${reason}`);
+        return null;
+      };
     }
     return plan;
   }
@@ -36573,7 +36626,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return ["push", [...nextExpr.slice(0, 3), [codexPlusRpcEncode(params), ...nextArgs.slice(1)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
-      plan.contextFailure = (reason) => codexPlusRpcRejectPush(frame, reason);
+      // issue #3465/#3466/#3473：同上，仅 scope/client 不可用降级放行；真失败仍 reject。
+      plan.contextFailure = (reason) => {
+        if (!codexPlusRpcContextFailureShouldFailOpen(reason)) return codexPlusRpcRejectPush(frame, reason);
+        codexPlusMarkExtensionFailure("", `本地服务连接不可用，已按默认配置发送：${reason}`);
+        return null;
+      };
     }
     return plan;
   }
@@ -36623,12 +36681,30 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         signal?.throwIfAborted();
         return wireParams;
       }
-      const client = await codexPlusAppServerClient(hostId);
-      signal?.throwIfAborted();
-      const prepared = await prepareCodexThreadProviderResume(params, hostId,
-        (method, params, options) => client.sendRequest(method, params, options), client, null, signal,
-        false, previousManaged || inspectManaged);
-      signal?.throwIfAborted();
+      let client = null;
+      let prepared = null;
+      try {
+        client = await codexPlusAppServerClient(hostId);
+        signal?.throwIfAborted();
+        prepared = await prepareCodexThreadProviderResume(params, hostId,
+          (method, params, options) => client.sendRequest(method, params, options), client, null, signal,
+          false, previousManaged || inspectManaged);
+        signal?.throwIfAborted();
+      } catch (error) {
+        signal?.throwIfAborted();
+        // issue #3465/#3466/#3473（P0）：打开旧会话走这里（thread/resume 的 prepareProvider before）。
+        // scope 探测失败的「Codex 界面还没准备好」会经 codexPlusRpcRunPlan 变成 reject 帧，
+        // 官方 UI 随即显示「继续聊天未成功/重试」——只有之前经网关（managed provider）跑过的
+        // 会话才会走到这段，所以表现为部分旧会话打不开。探测失配只该跳过本轮 provider 准备，
+        // 让会话按原样打开；网关/目录等真实失败维持 reject。中止（超时）不降级。
+        const reason = String(error?.message || error);
+        if (!codexPlusRpcContextFailureShouldFailOpen(reason)) throw error;
+        codexPlusMarkExtensionFailure("", `本地服务不可用，已跳过本轮 provider 准备并直接打开会话：${reason}`);
+        if (typeof sendCodexPlusDiagnostic === "function") {
+          sendCodexPlusDiagnostic("resume_provider_fail_open", { errorMessage: reason, hostId });
+        }
+        return wireParams;
+      }
       if (prepared && dataOnly && method === "resumeConversation") {
         const cached = await client.getConversation(params.conversationId);
         signal?.throwIfAborted();
@@ -36715,8 +36791,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           if (!client) throw new Error("app-server client unavailable");
         } catch (error) {
           signal?.throwIfAborted();
-          if (refreshContext) throw error;
-          codexPlusMarkExtensionFailure("", `本地服务连接检查不可用：${String(error?.message || error)}`);
+          // issue #3465/#3466/#3473（P0）：scope 探测失败时这里会抛「Codex 界面还没准备好」，
+          // 经 contextFailure 把整帧 reject，用户消息发不出去。探测是我们自己的启发式，
+          // 失配只该让增强功能降级，不能拦用户的消息——与 codexPlusRpcRunPlan 顶层
+          // 「rpc 拦截失败，已原样发出」的语义保持一致。这里统一 fail-open：
+          // 记诊断事件，原样放行当前帧。
+          codexPlusMarkExtensionFailure("", `本地服务连接检查不可用，已原样发出本轮消息：${String(error?.message || error)}`);
+          if (typeof sendCodexPlusDiagnostic === "function") {
+            sendCodexPlusDiagnostic("composer_context_fail_open", {
+              errorMessage: String(error?.message || error),
+              refreshContext: refreshContext === true,
+              prepareGateway: prepareGateway === true,
+            });
+          }
           return nextFrame;
         }
         signal?.throwIfAborted();
@@ -36731,7 +36818,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         signal?.throwIfAborted();
         return nextFrame;
       };
-      plan.contextFailure = (reason) => ["reject", frame[1], ["error", "Error", reason]];
+      // issue #3465/#3466/#3473：turn/start 的 scope/client 探测失败不再 reject 本轮，
+      // 返回 null 让 codexPlusRpcRunPlan 原样放行当前帧（fail-open）；
+      // 其余上下文/网关预检失败维持原 reject 语义。
+      plan.contextFailure = (reason) => {
+        if (!codexPlusRpcContextFailureShouldFailOpen(reason)) return ["reject", frame[1], ["error", "Error", reason]];
+        codexPlusMarkExtensionFailure("", `本地服务连接不可用，已按默认配置发送：${reason}`);
+        if (typeof sendCodexPlusDiagnostic === "function") {
+          sendCodexPlusDiagnostic("composer_context_fail_open", { errorMessage: String(reason) });
+        }
+        return null;
+      };
     }
     if (prepareProvider) {
       // 暂存纯数据字段，其余候选/export 先交原生导入，失败时照常释放。
@@ -36797,10 +36894,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           }
         }
         if (!codexPlusBackendSettings.providerSyncEnabled && !inspectManaged) return conversationId;
-        client ||= await codexPlusAppServerClient("local");
-        signal?.throwIfAborted();
-        await prepareCodexThreadProviderResume(params, "local", sendRequest, client, null, signal, hasStart, inspectManaged);
-        signal?.throwIfAborted();
+        try {
+          client ||= await codexPlusAppServerClient("local");
+          signal?.throwIfAborted();
+          await prepareCodexThreadProviderResume(params, "local", sendRequest, client, null, signal, hasStart, inspectManaged);
+          signal?.throwIfAborted();
+        } catch (error) {
+          signal?.throwIfAborted();
+          // issue #3465/#3466/#3473（P0）：同 codexPlusRpcPlanResume 的 before——managed 会话
+          // 在这里取不到 scope/client 时会 reject 整个 turn resolve，旧会话打开/续聊失败。
+          // 探测失配降级：跳过本轮 provider 准备，会话按原参数继续；真失败维持 reject。
+          const reason = String(error?.message || error);
+          if (!codexPlusRpcContextFailureShouldFailOpen(reason)) throw error;
+          codexPlusMarkExtensionFailure("", `本地服务不可用，已跳过本轮 provider 准备并按原样继续：${reason}`);
+          if (typeof sendCodexPlusDiagnostic === "function") {
+            sendCodexPlusDiagnostic("resume_provider_fail_open", { errorMessage: reason });
+          }
+        }
         return conversationId;
       };
     }

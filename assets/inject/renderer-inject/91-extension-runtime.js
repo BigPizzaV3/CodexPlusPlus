@@ -210,18 +210,57 @@
   };
   let codexPlusManagerAtom = null;
 
+  // issue #3465/#3466/#3473（P0，Codex Desktop 26.1201.5006.0）：新版把 AppServer
+  // scope 从旧的「hook.memoizedState.current 挂 jotai 容器」形状挪走了，旧探测
+  // 在页面完全加载后仍 found=false。修复分两层：
+  //  1) 候选节点不再只依赖 4 个 CSS 锚点（新版 DOM 改名后会全部落空），改为
+  //     全文档扫描带 __reactFiber$ 的元素（限量采样，深度足够覆盖 provider 树）。
+  //  2) hook 链识别放宽：scope 可能挂在 memoizedState.current、memoizedState
+  //     本体、queue.lastRenderedState 等多种容器形状上，按能力（get 函数 + node
+  //     或 getSet/children 任一内部结构特征）识别，不再绑定单一形状。
+  function codexPlusScopeLooksReal(scope) {
+    if (!scope || typeof scope !== "object" && typeof scope !== "function") return false;
+    if (typeof scope.get !== "function") return false;
+    if (scope.node) return true;
+    // 新版容器可能没有 .node，但有这些内部结构特征之一：
+    return typeof scope.getSet === "function"
+      || scope.children instanceof Map
+      || scope.children instanceof Set
+      || (scope.values && typeof scope.values === "object");
+  }
+
+  function codexPlusScopeFromFiber(rootFiber) {
+    for (let fiber = rootFiber, depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
+      let hook = fiber.memoizedState;
+      for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+        // 旧形状：useRef/useMutableSource 容器挂 .current
+        const viaCurrent = hook.memoizedState?.current;
+        if (codexPlusScopeLooksReal(viaCurrent)) return viaCurrent;
+        // 新形状：容器直接是 hook 状态本体
+        if (codexPlusScopeLooksReal(hook.memoizedState)) return hook.memoizedState;
+        // 新形状：useRef 的 .current 包在 queue.lastRenderedState 里
+        const viaQueue = hook.queue?.lastRenderedState;
+        if (codexPlusScopeLooksReal(viaQueue)) return viaQueue;
+      }
+    }
+    return null;
+  }
+
   function codexPlusFindAppScope() {
-    const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
+    const seen = new Set();
+    // 第一轮：优先旧锚点（命中快、语义准）。
+    const anchors = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
+    // 第二轮兜底：全文档采样 fiber 宿主节点，新版 DOM 锚点改名后仍能找到 provider 树。
+    const sampled = Array.from(document.querySelectorAll("body *")).filter((node) =>
+      Object.getOwnPropertyNames(node).some((name) => name.startsWith("__reactFiber$")));
+    const candidates = [...anchors, ...sampled.slice(0, 200)];
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
-      let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-        let hook = fiber.memoizedState;
-        for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
-          if (scope && typeof scope.get === "function" && scope.node) return scope;
-        }
-      }
+      const fiber = key ? node[key] : null;
+      if (!fiber || seen.has(fiber)) continue;
+      seen.add(fiber);
+      const scope = codexPlusScopeFromFiber(fiber);
+      if (scope) return scope;
     }
     return null;
   }
