@@ -4,7 +4,7 @@
       "slug": "k3",
       "display_name": "K3",
       "description": "K3, 1M context; also accepts video input",
-      "default_reasoning_level": "high",
+      "default_reasoning_level": "max",
       "supported_reasoning_levels": [
         { "effort": "low", "description": "Light reasoning" },
         { "effort": "high", "description": "Enhanced reasoning" },
@@ -33,7 +33,7 @@
       "slug": "k3-256k",
       "display_name": "K3 256K",
       "description": "K3 256K context",
-      "default_reasoning_level": "high",
+      "default_reasoning_level": "max",
       "supported_reasoning_levels": [
         { "effort": "low", "description": "Light reasoning" },
         { "effort": "high", "description": "Enhanced reasoning" },
@@ -61,7 +61,7 @@
       "slug": "kimi-k",
       "display_name": "Kimi K",
       "description": "Third-party Kimi K deployment",
-      "default_reasoning_level": "high",
+      "default_reasoning_level": "max",
       "supported_reasoning_levels": [
         { "effort": "low", "description": "Light reasoning" },
         { "effort": "high", "description": "Enhanced reasoning" },
@@ -89,7 +89,7 @@
       "slug": "kimi-k3",
       "display_name": "Kimi K3",
       "description": "Kimi K3 via the official Responses API; also accepts video input",
-      "default_reasoning_level": "high",
+      "default_reasoning_level": "max",
       "supported_reasoning_levels": [
         { "effort": "low", "description": "Light reasoning" },
         { "effort": "high", "description": "Enhanced reasoning" },

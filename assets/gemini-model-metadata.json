@@ -32,10 +32,11 @@
       "slug": "gemini-3.5-flash-lite",
       "display_name": "Gemini 3.5 Flash-Lite",
       "description": "Google low-latency, cost-effective model for high-throughput tasks (1M context, 64K output; accepts text, image, video, audio and PDF)",
-      "default_reasoning_level": "medium",
+      "default_reasoning_level": "minimal",
       "supported_reasoning_levels": [
+        { "effort": "minimal", "description": "Near-off thinking for lowest latency (default)" },
         { "effort": "low", "description": "Light thinking for fast responses" },
-        { "effort": "medium", "description": "Balanced thinking (default)" },
+        { "effort": "medium", "description": "Balanced thinking" },
         { "effort": "high", "description": "Deep thinking for multi-step reasoning and coding" }
       ],
       "shell_type": "shell_command",
@@ -91,6 +92,7 @@
       "default_reasoning_level": "high",
       "supported_reasoning_levels": [
         { "effort": "low", "description": "Light thinking for fast responses" },
+        { "effort": "medium", "description": "Balanced thinking" },
         { "effort": "high", "description": "Deep thinking (default)" }
       ],
       "shell_type": "shell_command",

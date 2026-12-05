@@ -862,7 +862,8 @@ fn builtin_model_metadata_index_covers_all_embedded_entries() {
         .map(|level| level["effort"].as_str().unwrap())
         .collect();
     assert_eq!(kimi_efforts, vec!["low", "high", "max"]);
-    assert_eq!(kimi["default_reasoning_level"], "high");
+    // 官方：low/high/max，默认 max。
+    assert_eq!(kimi["default_reasoning_level"], "max");
 }
 
 #[test]
