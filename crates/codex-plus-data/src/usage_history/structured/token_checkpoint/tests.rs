@@ -238,8 +238,22 @@ fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> an
         snapshot.events.sort_by(|a, b| a.session.cmp(&b.session));
         snapshot
     };
+    let query = Query::parse(&json!({"period":"all"}), Local::now().date_naive()).unwrap();
+    let metering = |snapshot: &Snapshot| {
+        let days = snapshot.usage_days(&query, None, None);
+        assert_eq!(days.len(), 1);
+        (
+            days[0]["recordCount"].clone(),
+            days[0]["usage"].clone(),
+            days[0]["accountingFingerprint"].clone(),
+        )
+    };
     let mut index = make_index();
-    let original = update(&mut index).events;
+    let initial = update(&mut index);
+    let totals = metering(&initial);
+    assert_eq!(totals.0, 2);
+    assert_eq!(totals.1["totalTokens"], 220);
+    let original = initial.events;
     assert_eq!(original[0].provider, "supplier-a");
     assert_eq!(original[1].provider, "supplier-b");
     let unrelated = sessions.join("rollout-unidentified.jsonl.zst");
@@ -247,12 +261,25 @@ fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> an
     let partial = update(&mut index);
     assert_eq!(partial.errors, 1);
     assert!(partial.events == original);
+    assert_eq!(metering(&partial), totals);
     fs::rename(&unrelated, home.join("unidentified.jsonl.zst"))?;
 
+    // 历史补证也不能绕过已知缺口；正常读取的供应商不受影响。
+    let event = &original[0];
+    let event_id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
+    fs::write(
+        home.join("usage-provider-evidence.json"),
+        serde_json::to_vec(&json!({"version":1,"records":[{
+            "eventId":event_id,"session":event.session,"timestamp":event.timestamp,
+            "model":event.model,"role":event.role,"input":100,"output":10,"cached":20,
+            "provider":"supplier-a","providerName":"Supplier A","source":"upstream-exact-bidirectional"
+        }]}))?,
+    )?;
     fs::write(&source, b"corrupt previously indexed source")?;
     let check_gap = |index: &mut Index| {
         let partial = update(index);
         assert_eq!(partial.errors, 1);
+        assert_eq!(metering(&partial), totals);
         let affected = &partial.events[0];
         assert!(
             unknown_provider(&affected.provider),
@@ -276,6 +303,7 @@ fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> an
     let restored = update(&mut index);
     assert_eq!(restored.errors, 0);
     assert!(restored.events == original);
+    assert_eq!(metering(&restored), totals);
     drop(index);
     assert!(update(&mut make_index()).events == original);
     Ok(())

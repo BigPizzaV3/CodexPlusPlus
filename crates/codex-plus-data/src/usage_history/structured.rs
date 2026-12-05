@@ -448,6 +448,7 @@ fn is_legacy_request_proof(version: &u8) -> bool {
 #[derive(Default)]
 struct RequestEvidenceCache {
     collision_families: HashSet<[u8; 32]>,
+    deferred_rollout_events: HashSet<[u8; 32]>,
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     records: Vec<RequestEvidence>,
@@ -1117,6 +1118,9 @@ impl RequestEvidenceCache {
                     continue;
                 }
             }
+            if self.deferred_rollout_events.contains(&event.id) {
+                continue;
+            }
             let mut delayed_pair = None;
             if self.captured_id_check_error.is_none()
                 && unknown_provider(&event.provider)
@@ -1150,7 +1154,10 @@ impl RequestEvidenceCache {
                             RequestSessionAliases::identity(&row.thread_id) == event.session
                                 && (since..=until).contains(&row.timestamp_ms)
                         });
-                    let mut claims = captured.rows.iter().chain(live)
+                    let mut claims = captured
+                        .rows
+                        .iter()
+                        .chain(live)
                         .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
                     let Some(request) = claims.next() else {
                         return Ok(None);
@@ -1670,6 +1677,7 @@ impl RequestEvidenceCache {
                 || event.count_uncertain
                 || event.count_incomplete
                 || event.count_pending
+                || self.deferred_rollout_events.contains(&event.id)
                 || self.collision_families.contains(&event.original_id)
                 || self
                     .verified
@@ -2818,6 +2826,13 @@ impl Index {
                 (0usize, 0usize, 0usize, 0usize);
             let mut sources = BTreeMap::<String, usize>::new();
             for event in &mut snapshot.events {
+                if self
+                    .request_evidence
+                    .deferred_rollout_events
+                    .contains(&event.id)
+                {
+                    continue;
+                }
                 let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
                 let direct = records.get(&id).and_then(Option::as_ref);
                 // 只兼容明确复制头形成的旧身份，两端唯一且完整签名一致；不借父供应商推断。
@@ -3236,16 +3251,6 @@ impl Index {
         snapshot
             .collect_scope_parents(self.files.values().filter(|state| !state.identity_conflict));
         snapshot.tools = tools.into_values().collect();
-        let aliases = RequestSessionAliases::new(&snapshot.aliases);
-        // SQLite 中可读的副本不代表其关联来源已读完整。暂停补证，不写拒绝。
-        let sqlite_gaps: HashSet<_> = if snapshot.token_reader {
-            incomplete_rollout_sessions
-                .iter()
-                .filter_map(|session| aliases.resolve(session))
-                .collect()
-        } else {
-            HashSet::new()
-        };
         // 无法读取累计输入或输出时，整个会话的增量边界暂时不可核验。
         let incomplete_sessions: HashSet<_> = self
             .files
@@ -3264,11 +3269,7 @@ impl Index {
             .cloned()
             .collect();
         for event in &mut snapshot.events {
-            event.count_incomplete = incomplete_sessions.contains(&event.session)
-                || !sqlite_gaps.is_empty()
-                    && aliases
-                        .resolve(&event.session)
-                        .is_some_and(|session| sqlite_gaps.contains(&session));
+            event.count_incomplete = incomplete_sessions.contains(&event.session);
         }
         let prefixes = segments::referenced_prefixes(&self.files);
         let (components, mut predecessors, contradictory_order) =
@@ -3556,6 +3557,23 @@ impl Index {
                 || event.context_conflicts.any()
         });
         self.request_evidence.refresh(request_log);
+        let aliases = RequestSessionAliases::new(&snapshot.aliases);
+        self.request_evidence.deferred_rollout_events.clear();
+        if snapshot.token_reader && !incomplete_rollout_sessions.is_empty() {
+            // 关联源有缺口时暂停补证，不改变可读副本的计量，也不写拒绝。
+            let gaps: HashSet<_> = incomplete_rollout_sessions
+                .iter()
+                .filter_map(|session| aliases.resolve(session))
+                .collect();
+            self.request_evidence
+                .deferred_rollout_events
+                .extend(snapshot.events.iter().filter_map(|event| {
+                    aliases
+                        .resolve(&event.session)
+                        .is_some_and(|session| gaps.contains(&session))
+                        .then_some(event.id)
+                }));
+        }
         let captured = self.request_evidence.supplement_captured(
             &snapshot.events,
             &snapshot.aliases,
@@ -3668,7 +3686,11 @@ impl Index {
             },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
-        self.supplier_evidence.supplement(&settings, &mut snapshot);
+        self.supplier_evidence.supplement(
+            &settings,
+            &mut snapshot,
+            &self.request_evidence.deferred_rollout_events,
+        );
         let writes = self
             .provider_cache
             .save(&self.request_evidence.verified, &current_aliases);
