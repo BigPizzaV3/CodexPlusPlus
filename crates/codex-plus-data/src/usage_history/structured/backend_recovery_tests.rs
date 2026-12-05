@@ -65,6 +65,7 @@ fn legacy_placeholder_keys_restore_without_unrejecting_real_conflicts() {
                 at,
                 request: request.clone(),
                 rejected: conflict == "rejected",
+                ambiguity_rejected: false,
                 version: 0,
             };
             match conflict {

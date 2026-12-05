@@ -153,6 +153,19 @@ impl Budget {
         self.used.readers = self.used.readers.saturating_sub(before.readers) + after.readers;
     }
 
+    pub(super) fn token_only(mut self) -> Self {
+        self.activity_limit = 0;
+        self
+    }
+
+    pub(super) fn remaining_events(&self) -> usize {
+        self.event_limit.saturating_sub(self.used.events)
+    }
+
+    pub(super) fn can_restore(&self, state: &FileState) -> bool {
+        state.events.len() <= self.remaining_events() && self.memory_left(state) > 0
+    }
+
     fn memory_left(&self, state: &FileState) -> usize {
         self.memory_limit
             .saturating_sub(self.used.bytes.saturating_add(state.retained_charge))

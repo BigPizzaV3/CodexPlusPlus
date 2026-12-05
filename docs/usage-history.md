@@ -13,6 +13,15 @@
 `includeSessionCursors` 和 `includeActivity` 必须显式开启；
 `activityPage` 每页至多 512 条，`activityRevision` 可避免重复传输未变活动。
 
+默认继续使用原内存读取器。`tokenSnapshot: true` 可显式选择试用独立的
+SQLite Token 断点快照，`tokenReader` 表示实际使用的 `sqlite` 或 `legacy`。
+省略此参数或设为 `false` 即可回退；活动查询仍使用原读取器。
+两种读取器各自保留增量工作状态，SQLite 读写失败或格式不受支持时
+回退原读取器，并返回 `tokenSnapshotError`，不会重置原数据库。
+这一阶段沿用原归并器、展示保留期及内存预算。原始观察随断点持久保存，
+超出当前归并覆盖时 `complete` 为 false，尚不支持独立的历史日汇总、
+归档回读和工具持久化。
+
 响应为 `accountingVersion:2` 的结构化 `days`，包含模型、供应商和
 `main/subagent/unknown` 分类、会话别名及父子关系、完整性和累计水位。
 本层替换基础读取器响应，不提供旧版的费用、价格和挂件展示字段；

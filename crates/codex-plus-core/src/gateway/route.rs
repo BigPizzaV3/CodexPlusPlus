@@ -861,16 +861,34 @@ pub(super) fn retired_codex_model(gateway: &GatewaySettings, binding: &AgentBind
         && !codex_model_available(gateway, binding, model)
 }
 
+/// #3445：登记的选择失效（供应商被编辑 / 重建、与上游自带的同名条目冲突等）不代表模型死了——
+/// 只要池里仍有供应商把它当模型名声明（或组还能展开），它照常能路由，就不能从模型列表里剔除；
+/// 只有真的没人服务了才判不可用（写 patch 与 `GET /gw/<agent>/v1/models` 共用本判断）。
+fn listed_unavailable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if !unavailable_registered_model(gateway, binding, model) {
+        return false;
+    }
+    if let Some(group) = group_by_model(gateway, model) {
+        return expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty();
+    }
+    !declared_by_any(&binding_pool_relays(gateway, binding), model)
+}
+
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models = Vec::new();
     let default = binding_default_model(gateway, binding);
-    if !default.is_empty() && !unavailable_registered_model(gateway, binding, &default) {
+    if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
     let unlisted = unlisted_members(gateway);
     for model in pool_models(gateway, binding) {
-        if unavailable_registered_model(gateway, binding, &model) {
+        // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
+        // 限定名一并列出——客户端历史上选过的那份不应消失（见
+        // `generic_agent_catalog_retains_available_historical_selection`）。
+        let stale_but_served = unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model);
+        if listed_unavailable(gateway, binding, &model) {
             for relay in binding_pool_relays(gateway, binding) {
                 if serves(relay, &model)
                     && let Some(pinned) = qualified_catalog_model(gateway, binding, relay, &model)
@@ -881,12 +899,23 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
                 }
             }
         } else if !is_disabled_group_model(gateway, &model) && !models.contains(&model) {
+            let qualifieds: Vec<String> = if stale_but_served {
+                binding_pool_relays(gateway, binding)
+                    .into_iter()
+                    .filter(|relay| serves(relay, &model))
+                    .filter_map(|relay| qualified_catalog_model(gateway, binding, relay, &model))
+                    .filter(|pinned| !unlisted.contains(&pinned.to_ascii_lowercase()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             models.push(model);
+            models.extend(qualifieds);
         }
     }
     for model in binding.declared_models() {
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.contains(&model)
         {
             models.push(model);
@@ -895,7 +924,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     for selection in &binding.model_selections {
         let model = selection.model_name();
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.iter().any(|known| known.eq_ignore_ascii_case(&model))
         {
             models.push(model);
@@ -924,7 +953,10 @@ fn drop_bare_duplicates_of_pinned(
                 .find(|known| known.eq_ignore_ascii_case(&upstream))?;
             (serving_count(&relays, &bare) == 1
                 && !bare.eq_ignore_ascii_case(&default)
-                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare)))
+                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare))
+                // #3445：裸名上的登记选择已失效但模型仍被服务时，历史选择不该被当成
+                // 冗余重复剔除——裸名与限定名都保留。
+                && !unavailable_registered_model(gateway, binding, &bare))
             .then(|| bare.to_ascii_lowercase())
         })
         .collect();
@@ -4291,7 +4323,8 @@ mod tests {
         gateway.providers.push(provider("native", "ds/deepseek-v4-pro"));
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let models = binding_exposed_models(&gateway, binding);
-        assert!(!models.iter().any(|model| model == "ds/deepseek-v4-pro"), "{models:?}");
+        // #3445：登记名失效但 native 仍声明该模型，照常列出（连同 native 的限定名）。
+        assert!(models.iter().any(|model| model == "ds/deepseek-v4-pro"), "{models:?}");
         assert!(models.iter().any(|model| model == "native/ds/deepseek-v4-pro"), "{models:?}");
         assert_eq!(
             routed(&gateway, "native/ds/deepseek-v4-pro"),

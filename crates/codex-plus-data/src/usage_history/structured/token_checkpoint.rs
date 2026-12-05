@@ -278,5 +278,8 @@ impl Checkpoint {
     }
 }
 
+mod runtime;
 mod store;
+pub(super) use runtime::Runtime;
+#[cfg(test)]
 mod tests;

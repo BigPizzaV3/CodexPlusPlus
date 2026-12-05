@@ -894,19 +894,63 @@ fn runtime_models_catalog() -> Option<Vec<Value>> {
     with_runtime_models(|models| models.to_vec())
 }
 
-/// 按 slug 查找 catalog 条目：先精确匹配，未命中再按大小写不敏感匹配。
-fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> {
-    models
+/// 已知供应商 slug 前缀白名单：仅对这些前缀做「剥 vendor/ 重试」，避免跨厂商
+/// 重名 slug 被无条件截断后命中错误条目（#3469）。
+const KNOWN_VENDOR_SLUG_PREFIXES: &[&str] = &[
+    "z-ai", "zhipu", "bigmodel", "moonshotai", "moonshot", "x-ai", "google", "anthropic",
+    "openai", "meta-llama", "mistralai", "qwen", "alibaba", "volcengine", "minimax", "deepseek",
+    "nvidia", "stepfun-ai", "stepfun", "baichuan", "microsoft", "cohere", "perplexity",
+];
+
+/// `z-ai/glm-5.3` -> `glm-5.3`：仅当 vendor 段命中已知前缀白名单时才剥离。
+fn strip_known_vendor_prefix(slug: &str) -> Option<&str> {
+    let (vendor, bare) = slug.split_once('/')?;
+    let vendor = vendor.trim();
+    let bare = bare.trim();
+    if bare.is_empty() {
+        return None;
+    }
+    KNOWN_VENDOR_SLUG_PREFIXES
         .iter()
-        .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(slug))
-        .or_else(|| {
-            models.iter().find(|entry| {
+        .any(|prefix| prefix.eq_ignore_ascii_case(vendor))
+        .then_some(bare)
+}
+
+/// 按 slug 查找 catalog 条目：先精确匹配，未命中再按大小写不敏感匹配；
+/// 仍失败且 slug 带 `vendor/` 前缀时，按白名单剥前缀后重试一次。
+fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> {
+    let exact = |needle: &str| {
+        models
+            .iter()
+            .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(needle))
+    };
+    if exact(slug).is_some() {
+        return exact(slug);
+    }
+    if models.iter().any(|entry| {
+        entry
+            .get("slug")
+            .and_then(Value::as_str)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(slug))
+    }) {
+        return models
+            .iter()
+            .find(|entry| {
                 entry
                     .get("slug")
                     .and_then(Value::as_str)
                     .is_some_and(|candidate| candidate.eq_ignore_ascii_case(slug))
-            })
+            });
+    }
+    let bare = strip_known_vendor_prefix(slug)?;
+    exact(bare).or_else(|| {
+        models.iter().find(|entry| {
+            entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(bare))
         })
+    })
 }
 
 #[doc(hidden)]
