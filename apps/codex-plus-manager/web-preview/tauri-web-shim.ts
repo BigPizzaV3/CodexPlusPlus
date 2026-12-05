@@ -638,6 +638,7 @@ const demoComputerUseTarget = (id: string, label: string, configPath: string, re
   ({ id, label, configPath, registered, state: registered ? "registered" : "missing", message: "" });
 const demoComputerUseTargets = () => ({
   claudeCode: demoComputerUseTarget("claudeCode", "Claude Code", "~/.claude.json", true),
+  baocode: demoComputerUseTarget("baocode", "BaoCode", "~/.claude.json", false),
   claudeDesktop: demoComputerUseTarget("claudeDesktop", "Claude Desktop", "~/Library/Application Support/Claude/claude_desktop_config.json", false),
   dsh: demoComputerUseTarget("dsh", "DeepSeek Harness", "~/.dsh/config.toml", true),
   zcode: demoComputerUseTarget("zcode", "ZCode", "~/.zcode/mcp.json", false),

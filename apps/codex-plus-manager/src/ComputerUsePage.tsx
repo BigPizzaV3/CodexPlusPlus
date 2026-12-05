@@ -1,4 +1,4 @@
-/** Computer Use：复用 Codex app 的 Computer Use 与 Chrome 控制，通过 MCP 提供给 Claude Code、DeepSeek Harness、ZCode 等客户端。 */
+/** Computer Use：复用 Codex app 的 Computer Use 与 Chrome 控制，通过 MCP 提供给 Claude Code、BaoCode、DeepSeek Harness、ZCode 等客户端。 */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -17,7 +17,7 @@ import { announceBackendSettingsChanged } from "./settings-events";
 import { errorText } from "./lib/utils";
 import "./ComputerUsePage.css";
 
-type CuTargetId = "claudeCode" | "claudeDesktop" | "codex" | "dsh" | "zcode" | "workBuddy" | "devin";
+type CuTargetId = "claudeCode" | "claudeDesktop" | "codex" | "dsh" | "zcode" | "workBuddy" | "devin" | "baocode";
 type CuTargetState = "registered" | "missing" | "needs_update" | "foreign" | "unsupported";
 type CuTarget = { id: string; label: string; configPath: string; registered: boolean; state: CuTargetState; message: string };
 type CuTargets = Record<CuTargetId, CuTarget>;
@@ -82,9 +82,10 @@ type CuApprovalState = {
 
 // Codex 自带 Computer Use，不提供接入；status 里的 codex 只用来发现旧版本留下的条目，
 // 那会让 Codex 同时出现两套电脑控制工具，见下方的残留提示。
-const targetIds: CuTargetId[] = ["claudeCode", "claudeDesktop", "dsh", "zcode", "workBuddy", "devin"];
+const targetIds: CuTargetId[] = ["claudeCode", "baocode", "claudeDesktop", "dsh", "zcode", "workBuddy", "devin"];
 const targetFallback: Record<CuTargetId, { label: string; configPath: string }> = {
   claudeCode: { label: "Claude Code", configPath: "~/.claude.json" },
+  baocode: { label: "BaoCode", configPath: "~/.claude.json" },
   claudeDesktop: { label: "Claude Desktop", configPath: "claude_desktop_config.json" },
   codex: { label: "Codex", configPath: "config.toml" },
   dsh: { label: "DeepSeek Harness", configPath: "~/.dsh/profiles/desktop/cordis.patch.yml" },
@@ -103,6 +104,7 @@ const elidePath = (value: string, limit = 52) => {
 /** 列表行的图标：借用「本地服务」里同一个客户端的图标，没有打包图标的显示首字母。 */
 const cuAgentIcon: Record<CuTargetId, string> = {
   claudeCode: "claude",
+  baocode: "baocode",
   claudeDesktop: "claude-desktop",
   codex: "codex",
   dsh: "dsh",
@@ -115,6 +117,7 @@ const customKinds: CuTargetId[] = targetIds.filter((id) => id !== "devin");
 // 输入框占位说明：告诉用户该填哪一层目录。渲染时再过 t()。
 const customDirHint: Record<CuTargetId, string> = {
   claudeCode: "CLAUDE_CONFIG_DIR 指向的目录（里面有 .claude.json）",
+  baocode: "BaoCode 的 Claude 数据目录（里面有 .claude.json）",
   claudeDesktop: "包含 claude_desktop_config.json 的目录",
   codex: "包含 config.toml 的目录",
   dsh: "包含 cordis.patch.yml 的目录",
@@ -837,7 +840,7 @@ function ComputerUseMacPage() {
               <CxRow title={t("耗时")}><span className="cx-set-value">{typeof check.durationMs === "number" ? `${check.durationMs} ms` : "—"}</span></CxRow>
             </> : null}
           </CxCard>
-          <p className="cx-set-note">{tfNodes("接入后需要重启对应客户端（Claude Code 会话、DeepSeek Harness、ZCode、WorkBuddy、Devin）才会加载工具，工具名以 {0} 与 {1} 前缀出现在工具列表中。", [<code>mcp__codex-plus-cu__</code>, <code>mcp__codex-plus-browser__</code>])}</p>
+          <p className="cx-set-note">{tfNodes("接入后需要重启对应客户端（Claude Code 会话、BaoCode、DeepSeek Harness、ZCode、WorkBuddy、Devin）才会加载工具，工具名以 {0} 与 {1} 前缀出现在工具列表中。", [<code>mcp__codex-plus-cu__</code>, <code>mcp__codex-plus-browser__</code>])}</p>
         </CxSection>
       </>}
     </div>

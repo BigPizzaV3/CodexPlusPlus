@@ -289,7 +289,7 @@ Codex 的「连接与供应商」、Claude Code 的「供应商」都是同一�
 
 ### Computer Use：把 Codex 的桌面控制借给其他 Agent
 
-在「设置 → Computer Use」给客户端点「接入」，重启后就能在 Claude Code、Claude Desktop、DeepSeek Harness 等里操作桌面和浏览器。目前仅支持 macOS。
+在「设置 → Computer Use」给客户端点「接入」，重启后就能在 Claude Code、BaoCode、Claude Desktop、DeepSeek Harness 等里操作桌面和浏览器。目前仅支持 macOS。
 
 <p align="center">
   <img src="docs/images/readme-preview/computer-use.webp" alt="Computer Use 工作原理：Claude Code 与 DeepSeek Harness 已接入，经 Codex++ MCP 服务调用 ChatGPT.app 的原生 Computer Use 与 Chrome 扩展" width="100%">
