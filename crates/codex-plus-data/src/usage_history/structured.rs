@@ -2108,7 +2108,6 @@ struct FileState {
     reader: Option<index_budget::ReadCursor>,
     retained_charge: usize,
     pending: index_budget::PendingLine,
-    waiting_for_first_line: bool,
     skipping: bool,
     skip_activity: bool,
     activity_truncated: bool,
@@ -2977,7 +2976,7 @@ impl Index {
         snapshot.provider_names = self.provider_names.clone();
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
-        let mut pending_first_lines = 0;
+        let mut incomplete_native_sessions = HashSet::new();
         if self.use_token_snapshot && self.token_runtime.is_none() {
             match token_checkpoint::Runtime::open(self.storage_dir.as_deref().unwrap_or(home)) {
                 Ok(runtime) => {
@@ -2990,9 +2989,9 @@ impl Index {
         if let Some(runtime) = &mut self.token_runtime {
             let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
             match runtime.refresh(paths, cutoff, &mut self.files, &mut snapshot) {
-                Ok(pending) => {
+                Ok(incomplete) => {
                     snapshot.token_reader = true;
-                    pending_first_lines = pending;
+                    incomplete_native_sessions = incomplete;
                 }
                 Err(error) => {
                     // SQLite 失败时明确回到原始文件，不混合两种来源的半成品。
@@ -3022,17 +3021,18 @@ impl Index {
                 state.bytes_read = 0;
                 let previous_usage = index_budget::Usage::of(state);
                 budget.replace(previous_usage, index_budget::Usage::default());
-                match state.read_with_budget(&path, cutoff, &mut budget) {
+                let read = state.read_with_budget(&path, cutoff, &mut budget);
+                if !matches!(&read, Ok(true)) || state.issues != 0 {
+                    state.mark_incomplete_scope(&path, &mut incomplete_native_sessions);
+                }
+                match read {
                     Err(_) => {
                         snapshot.errors += 1;
                         // 下次从有效文件头重试，不能让失败的解压流留下错误累计基线。
                         *state = FileState::default();
                     }
                     Ok(true) => snapshot.indexed += 1,
-                    Ok(false) => {
-                        snapshot.errors += 1;
-                        pending_first_lines += usize::from(state.waiting_for_first_line);
-                    }
+                    Ok(false) => snapshot.errors += 1,
                 }
                 budget.replace(
                     index_budget::Usage::default(),
@@ -3607,15 +3607,12 @@ impl Index {
             self.provider_endpoint_since,
             &snapshot.aliases,
             &self.provider_cache,
-            if scan_complete && snapshot.count_cache_available {
+            if !snapshot.count_cache_available {
+                native_endpoints::ScanCoverage::Unavailable
+            } else if scan_complete {
                 native_endpoints::ScanCoverage::Complete
-            } else if snapshot.count_cache_available
-                && snapshot.issues == 0
-                && snapshot.errors == pending_first_lines
-            {
-                native_endpoints::ScanCoverage::FirstLinePending
             } else {
-                native_endpoints::ScanCoverage::Incomplete
+                native_endpoints::ScanCoverage::Partial(&incomplete_native_sessions)
             },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
@@ -3731,6 +3728,23 @@ impl Index {
 }
 
 impl FileState {
+    fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
+        // 只记录缺口关联到的会话或原始来源；无标识的文件不能撤下其他会话的旧证明。
+        sessions.extend(segments::rollout_id(path).map(|rollout| rollout.to_string()));
+        sessions.extend(self.history_base.iter().map(|base| base.rollout.to_string()));
+        sessions.extend(
+            std::iter::once(&self.session)
+                .chain(self.scope_parent_candidates.keys())
+                .chain(self.history_boundary.parent.iter())
+                .chain(self.inherited_contexts.iter().map(|context| &context.session))
+                .chain(self.inherited_contexts.iter().filter_map(|context| {
+                    context.prefix.as_ref().map(|(parent, _)| parent)
+                }))
+                .filter(|session| !session.is_empty())
+                .cloned(),
+        );
+    }
+
     fn inherited_context(&mut self, ordinal: u64) -> &mut InheritedUsageContext {
         if self.inherited_contexts.is_empty() {
             self.inherited_contexts.push(InheritedUsageContext {
@@ -3873,7 +3887,6 @@ impl FileState {
         if self.stamp == Some(stamp) && self.reader.is_none() && !self.resume_pending {
             return Ok(self.pending.is_empty() && !self.skipping);
         }
-        self.waiting_for_first_line = false;
         if self.stamp.is_some_and(|old| {
             old != stamp
                 && (compressed
@@ -3948,10 +3961,6 @@ impl FileState {
                         }
                     }
                     waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
-                    // 首行尚未提交，文件里还没有可以竞争同一回执的用量记录。
-                    self.waiting_for_first_line = waiting_for_append
-                        && !self.skipping
-                        && self.offset == self.pending.len() as u64;
                     return Ok(self.pending.is_empty() && !self.skipping);
                 }
                 let length = bytes
@@ -4293,13 +4302,6 @@ impl FileState {
                 return;
             }
             if let Some(id) = id {
-                if !self.session.is_empty() && self.session != id {
-                    self.identity_conflict = true;
-                    self.invalid_counts = true;
-                    self.issues += 1;
-                    return;
-                }
-                self.session = id;
                 let parent = (role == "subagent")
                     .then(|| {
                         payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
@@ -4309,9 +4311,16 @@ impl FileState {
                     .flatten()
                     .and_then(super::normalize_session_id);
                 self.scope_parent_candidates
-                    .entry(self.session.clone())
+                    .entry(id.clone())
                     .or_default()
                     .insert(parent);
+                if !self.session.is_empty() && self.session != id {
+                    self.identity_conflict = true;
+                    self.invalid_counts = true;
+                    self.issues += 1;
+                    return;
+                }
+                self.session = id;
                 self.role = role.into();
             }
             self.history_boundary = super::UsageHistoryBoundary::from_meta(&payload, &self.session);
