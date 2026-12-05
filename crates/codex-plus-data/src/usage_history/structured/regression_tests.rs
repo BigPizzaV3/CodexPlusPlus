@@ -3577,7 +3577,7 @@ fn native_conflict_rejection_persists_across_partial_scan_and_index_restart() {
 #[test]
 fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
     const OTHER: &str = "00000000-0000-4000-8000-000000000011";
-    for kind in [
+    let cases = [
         "complete",
         "unrelated",
         "same",
@@ -3586,8 +3586,10 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         "pending-after-record",
         "identity-conflict",
         "inherited",
-    ] {
+    ];
+    for (kind, persistent) in cases.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
         let mut fixture = Fixture::new();
+        fixture.index.use_token_snapshot = persistent;
         let mut context = fixture.context(500, "model-a");
         context["payload"]["turn_id"] = json!("turn-a");
         fixture.write_segment("rollout-a.jsonl", vec![context, fixture.usage(1_000, 1)]);
@@ -3633,10 +3635,12 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         for restart in [false, true] {
             if restart {
                 reopen_index(&mut fixture);
+                fixture.index.use_token_snapshot = persistent;
             }
             let snapshot = fixture
                 .index
                 .update_with_request_log(&fixture.home, &fixture.log);
+            assert_eq!(snapshot.token_reader, persistent, "{kind}");
             assert_eq!(
                 snapshot_response(&snapshot)["complete"],
                 kind == "complete",

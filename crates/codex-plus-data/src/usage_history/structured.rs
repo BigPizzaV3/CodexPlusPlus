@@ -2312,15 +2312,23 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
     let use_token_snapshot = request["tokenSnapshot"] == true && !options.include_activity;
     // 对账及工具活动查询不能反复销毁另一读取器的工作状态。
     let key = (home.to_owned(), use_token_snapshot);
-    if !homes.contains_key(&key) && homes.len() >= 2 {
-        // 只回收空闲索引；运行中的扫描不能因另一个 home 查询而被反复创建。
-        let idle = homes
-            .iter()
-            .find(|(_, cache)| cache.lock().is_ok_and(|c| !c.active))
-            .map(|(path, _)| path.clone());
+    let cached_homes: HashSet<_> = homes.keys().map(|(path, _)| path.as_path()).collect();
+    if !cached_homes.contains(home) && cached_homes.len() >= 2 {
+        // 以 Home 为单位管理槽位；同一 Home 的两个读取器必须均空闲才可回收。
+        let idle = cached_homes
+            .into_iter()
+            .find(|path| {
+                homes
+                    .iter()
+                    .filter(|((cached_home, _), _)| cached_home.as_path() == *path)
+                    .all(|(_, cache)| cache.lock().is_ok_and(|c| !c.active))
+            })
+            .map(Path::to_path_buf);
         if let Some(idle) = idle {
-            if let Some(removed) = homes.remove(&idle) {
-                stop_cache(removed);
+            for mode in [false, true] {
+                if let Some(removed) = homes.remove(&(idle.clone(), mode)) {
+                    stop_cache(removed);
+                }
             }
         } else {
             return json!({"status":"unavailable","complete":false});
