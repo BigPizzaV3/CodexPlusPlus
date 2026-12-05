@@ -96,9 +96,13 @@ impl SegmentFixture {
         let file = fs::canonicalize(file).unwrap();
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         let mut state = FileState::default();
-        let mut budget = index_budget::Budget::new(std::iter::empty());
-        assert!(state.read_with_budget(&file, cutoff, &mut budget).unwrap());
-        (file, state)
+        for _ in 0..8 {
+            let mut budget = index_budget::Budget::new(std::iter::empty());
+            if state.read_with_budget(&file, cutoff, &mut budget).unwrap() {
+                return (file, state);
+            }
+        }
+        panic!("large rollout did not finish scanning");
     }
 }
 

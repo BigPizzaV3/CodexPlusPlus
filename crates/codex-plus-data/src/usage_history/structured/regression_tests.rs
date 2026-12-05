@@ -405,6 +405,8 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
     let mut state = FileState::default();
     let mut budget = index_budget::Budget::new(std::iter::empty());
+    budget.read_left = (MAX_LINE + 4096) as u64;
+    budget.source_left = budget.read_left;
     assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
     assert!(state.skipping);
     assert!(state.reader.is_none());

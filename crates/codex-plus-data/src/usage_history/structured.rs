@@ -28,7 +28,7 @@ const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
 const MAX_FILES: usize = 4096;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
-const MAX_LINE: usize = 1024 * 1024;
+const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_MATCH_WINDOW_MS: i64 = 30_000;
@@ -1852,6 +1852,27 @@ fn context_fields(raw: &str) -> serde_json::Result<[(&'static str, Option<&RawVa
         ("type", fields.kind),
         ("info", fields.info),
     ])
+}
+
+#[derive(Deserialize)]
+struct MeterPayload<'a> {
+    // 仅显式 info:null 的速率通知不消耗上一条终态回执。
+    #[serde(borrow, default, deserialize_with = "present_raw")]
+    info: Option<&'a RawValue>,
+    #[serde(borrow)]
+    rate_limits: Option<&'a RawValue>,
+}
+
+fn present_raw<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(de).map(Some)
+}
+
+#[derive(Deserialize)]
+struct MeterCounts<'a> {
+    #[serde(borrow)]
+    total_token_usage: Option<&'a RawValue>,
+    #[serde(borrow)]
+    last_token_usage: Option<&'a RawValue>,
 }
 
 fn merge_context_value(
@@ -3942,10 +3963,13 @@ impl FileState {
                 }
                 let bytes = input.fill_buf()?;
                 if bytes.is_empty() {
-                    if compressed && !self.pending.is_empty() {
-                        if !self.accept_pending_line(cutoff, budget, &mut meter) {
+                    if compressed {
+                        if !self.pending.is_empty()
+                            && !self.accept_pending_line(cutoff, budget, &mut meter)
+                        {
                             return Ok(false);
                         }
+                        self.skipping = false;
                     }
                     waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
                     // 首行尚未提交，文件里还没有可以竞争同一回执的用量记录。
@@ -3964,7 +3988,6 @@ impl FileState {
                 }
                 let part = &bytes[..length];
                 let complete = part.last() == Some(&b'\n');
-                let pending_capacity = self.pending.capacity();
                 if !self.skipping {
                     if self.pending.len() + part.len() <= MAX_LINE {
                         if !self.pending.try_extend(part) {
@@ -3982,8 +4005,6 @@ impl FileState {
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
                 budget.charge_read(length);
-                self.retained_charge =
-                    self.retained_charge.saturating_sub(pending_capacity) + self.pending.capacity();
                 if complete && self.skipping {
                     self.skipping = false;
                 }
@@ -4048,10 +4069,6 @@ impl FileState {
             self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
             self.skip_executions = !budget.can_accept_execution(self);
             self.accept(&line, cutoff);
-            if line.capacity() < 256 * 1024 {
-                self.pending = line;
-                self.pending.clear();
-            }
         }
         self.skipping = false;
         meter.refresh(self, index_budget::CURSOR_BYTES);
@@ -4144,6 +4161,7 @@ impl FileState {
             return;
         }
         // 忽略消息/推理正文，而不是把多 MB 的文本分配成 Value。
+        let mut token_count = false;
         if envelope.kind == "response_item" {
             let Ok(item) = serde_json::from_str::<executions::Item>(envelope.payload.get()) else {
                 #[derive(Deserialize)]
@@ -4221,6 +4239,7 @@ impl FileState {
             {
                 return;
             }
+            token_count = event.kind == "token_count";
         }
         let parsed = if matches!(envelope.kind, "session_meta" | "turn_context") {
             context_fields(envelope.payload.get()).and_then(|fields| {
@@ -4233,6 +4252,28 @@ impl FileState {
                     .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
                     .map(Value::Object)
             })
+        } else if token_count {
+            (|| {
+                let fields: MeterPayload<'_> = serde_json::from_str(envelope.payload.get())?;
+                if let Some(info) = fields.info.filter(|info| info.get().starts_with('{')) {
+                    let counts: MeterCounts<'_> = serde_json::from_str(info.get())?;
+                    let total: Value =
+                        serde_json::from_str(counts.total_token_usage.unwrap_or(RawValue::NULL).get())?;
+                    let last: Value =
+                        serde_json::from_str(counts.last_token_usage.unwrap_or(RawValue::NULL).get())?;
+                    return Ok(json!({"type":"token_count","info":{
+                        "total_token_usage":total,"last_token_usage":last
+                    }}));
+                }
+                if fields.info.is_some_and(|info| info.get() == "null")
+                    && fields
+                        .rate_limits
+                        .is_some_and(|rates| rates.get().starts_with('{'))
+                {
+                    return Ok(json!({"type":"token_count","info":null,"rate_limits":{}}));
+                }
+                Ok(json!({"type":"token_count"}))
+            })()
         } else {
             serde_json::from_str::<Value>(envelope.payload.get())
         };
