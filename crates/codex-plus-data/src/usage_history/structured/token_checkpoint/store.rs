@@ -1,5 +1,6 @@
 use super::{Checkpoint, FileState, Observation, UsageEvent};
 use anyhow::{Result, ensure};
+use chrono::NaiveDate;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -11,7 +12,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 fn checked_version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        matches!(version, 0 | 1),
+        matches!(version, 0 | 1 | 2),
         "unsupported Token snapshot version {version}"
     );
     if version == 0 {
@@ -40,7 +41,8 @@ impl Store {
         db.busy_timeout(BUSY_TIMEOUT)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if checked_version(&tx)? == 0 {
+        let version = checked_version(&tx)?;
+        if version == 0 {
             tx.execute_batch(
                 "CREATE TABLE token_revision (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -78,6 +80,45 @@ impl Store {
                         );
                  END;
                  PRAGMA user_version = 1;",
+            )?;
+        }
+        if version < 2 {
+            // 原始身份、物理位置和可选回执载荷保持 v1 格式；
+            // 独立列用于选择范围，不把原始观察误当作已归并的消费。
+            tx.execute_batch(
+                "ALTER TABLE token_observations ADD COLUMN day TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE token_observations ADD COLUMN model TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE token_observations ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE token_observations ADD COLUMN provider_source TEXT;
+                 ALTER TABLE token_observations ADD COLUMN role TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE token_observations ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN reasoning_output_tokens INTEGER;
+                 ALTER TABLE token_observations ADD COLUMN cached_known INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN count_uncertain INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN count_incomplete INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN count_pending INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE token_observations ADD COLUMN rollout_ordinal INTEGER;
+                 UPDATE token_observations SET
+                    day = json_extract(CAST(payload AS TEXT), '$.date'),
+                    model = json_extract(CAST(payload AS TEXT), '$.model'),
+                    provider = json_extract(CAST(payload AS TEXT), '$.provider'),
+                    provider_source = json_extract(CAST(payload AS TEXT), '$.provider_source'),
+                    role = json_extract(CAST(payload AS TEXT), '$.role'),
+                    input_tokens = json_extract(CAST(payload AS TEXT), '$.delta.i'),
+                    cached_input_tokens = json_extract(CAST(payload AS TEXT), '$.delta.c'),
+                    output_tokens = json_extract(CAST(payload AS TEXT), '$.delta.o'),
+                    total_tokens = json_extract(CAST(payload AS TEXT), '$.delta.t'),
+                    reasoning_output_tokens = json_extract(CAST(payload AS TEXT), '$.delta.r'),
+                    cached_known = json_extract(CAST(payload AS TEXT), '$.delta.k'),
+                    count_uncertain = json_extract(CAST(payload AS TEXT), '$.count_uncertain'),
+                    count_incomplete = json_extract(CAST(payload AS TEXT), '$.count_incomplete'),
+                    count_pending = json_extract(CAST(payload AS TEXT), '$.count_pending'),
+                    rollout_ordinal = json_extract(CAST(payload AS TEXT), '$.rollout_position[0]');
+                 CREATE INDEX token_observation_days ON token_observations (day, session_id);
+                 PRAGMA user_version = 2;",
             )?;
         }
         tx.commit()?;
@@ -155,8 +196,15 @@ impl Store {
             let mut add_session =
                 tx.prepare("INSERT OR IGNORE INTO token_sessions (session) VALUES (?1)")?;
             let mut insert = tx.prepare(
-                "INSERT INTO token_observations
-                 SELECT ?1, ?2, ?3, id, ?5, ?6, ?7 FROM token_sessions WHERE session = ?4",
+                "INSERT INTO token_observations (
+                    source_id, revision, position, session_id, event_id, original_id, payload,
+                    day, model, provider, provider_source, role, input_tokens, cached_input_tokens,
+                    output_tokens, total_tokens, reasoning_output_tokens, cached_known,
+                    count_uncertain, count_incomplete, count_pending, rollout_ordinal
+                 )
+                 SELECT ?1, ?2, ?3, id, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+                 FROM token_sessions WHERE session = ?4",
             )?;
             // 观察按原文件位置追加，旧日志即使没有 ordinal 也能区分两条同 ID 的记录。
             let first = state
@@ -172,6 +220,21 @@ impl Store {
                     event.id.as_slice(),
                     event.original_id.as_slice(),
                     serde_json::to_vec(&Observation::capture(event))?,
+                    event.date.to_string(),
+                    event.model,
+                    event.provider,
+                    event.provider_source,
+                    event.role,
+                    event.delta.input_tokens,
+                    event.delta.cached_input_tokens,
+                    event.delta.output_tokens,
+                    event.delta.total_tokens,
+                    event.delta.reasoning_output_tokens,
+                    event.delta.cached_known,
+                    event.count_uncertain,
+                    event.count_incomplete,
+                    event.count_pending,
+                    event.rollout_position.map(|position| position.0),
                 ])?;
             }
         }
@@ -196,14 +259,19 @@ impl Store {
         .transpose()
     }
 
+    #[cfg(test)]
     pub(super) fn observations(&self, source: &[u8]) -> Result<Vec<UsageEvent>> {
+        self.read_observations(source, None)
+    }
+
+    fn read_observations(&self, source: &[u8], from: Option<&str>) -> Result<Vec<UsageEvent>> {
         let mut stmt = self.db.prepare(
             "SELECT o.event_id, s.session, o.payload, o.original_id, o.position FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
              JOIN token_sessions s ON s.id = o.session_id
-             WHERE t.source = ?1 ORDER BY o.position",
+             WHERE t.source = ?1 AND (?2 IS NULL OR o.day >= ?2) ORDER BY o.position",
         )?;
-        let mut rows = stmt.query([source])?;
+        let mut rows = stmt.query(params![source, from])?;
         let mut observations = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_blob()?.try_into()?;
@@ -212,5 +280,53 @@ impl Store {
             observations.push(observation.into_event(id, original_id, row.get(1)?, row.get(4)?)?);
         }
         Ok(observations)
+    }
+
+    pub(super) fn projection_source(
+        &self,
+        source: &[u8],
+        cutoff: NaiveDate,
+        remaining_events: usize,
+    ) -> Result<Option<(i64, FileState)>> {
+        let read = self.db.unchecked_transaction()?;
+        let Some((revision, mut state)) = self.checkpoint(source)? else {
+            return Ok(None);
+        };
+        let day = cutoff.to_string();
+        let count: usize = self.db.query_row(
+            "SELECT COUNT(*) FROM token_observations o
+             JOIN token_sources t ON t.id = o.source_id
+             WHERE t.source = ?1 AND o.day >= ?2",
+            params![source, day],
+            |row| row.get(0),
+        )?;
+        if count > remaining_events {
+            return Ok(None);
+        }
+        state.events = self.read_observations(source, Some(&day))?;
+        // 逐日跨越保留边界时，持久观察的旧累计水位仍参与分段前缀解析。
+        let expired: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT o.payload FROM token_observations o
+                 JOIN token_sources t ON t.id = o.source_id
+                 WHERE t.source = ?1 AND o.day < ?2 AND o.rollout_ordinal IS NOT NULL
+                 ORDER BY o.rollout_ordinal DESC, o.position DESC LIMIT 1",
+                params![source, day],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = expired {
+            let observation: Observation = serde_json::from_slice(&payload)?;
+            if let Some(position) = observation.rollout_position
+                && state
+                    .expired_count
+                    .is_none_or(|(previous, _)| position > previous)
+            {
+                state.expired_count = Some((position, observation.total.0));
+            }
+        }
+        read.commit()?;
+        Ok(Some((revision, state)))
     }
 }

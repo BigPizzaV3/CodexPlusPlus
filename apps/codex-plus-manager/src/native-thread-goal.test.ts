@@ -794,6 +794,15 @@ describe("native thread goal discovery and execution", () => {
     assert.equal(f.state.nativeCalls.length, 0);
   });
 
+  it("finds the AppScope when useScope stores it in a useMemo hook tuple", async () => {
+    const f = fixture();
+    const scope = f.fiber.memoizedState.memoizedState.current;
+    f.fiber.memoizedState = { memoizedState: [scope, [scope.scope]], next: null };
+    assert.equal(await f.install(), true);
+    assert.equal((await f.api.probe({ threadId, hostId })).status, "owner");
+    assert.equal(f.state.nativeCalls.length, 0);
+  });
+
   it("does not patch accessor or read-only native methods", async () => {
     for (const accessor of [false, true]) {
       const f = fixture();

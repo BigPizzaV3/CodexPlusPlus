@@ -124,7 +124,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       modelEditor: codexPlusProviderModelEditor, windowLabel: codexPlusProviderWindowLabel,
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
-      unifiedList: renderCodexPlusProviderUnifiedList, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
+      unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
       login: renderCodexPlusLoginIdentity, loginChoose: codexPlusLoginIdentityChoose, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
@@ -692,6 +692,41 @@ describe("供应商页的网关页签（44 分片）", () => {
     const sent = page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
     assert.deepEqual(sent, [{ kind: "local", accountRef: null }, { kind: "account", accountRef: "chatgpt-1" }]);
     assert.match(page.login(), /data-codex-gateway-action="edit-local-profile"/);
+  });
+
+  it("Key 冷却 / 熔断时，直连关联行与纯共享行的三点菜单都提供「重置 Key 状态」并走网关重置", async () => {
+    const linked = poolEntry("gw-linked", { name: "A", linkedCodexRelay: "a" });
+    const shared = poolEntry("gw-shared", { name: "Shared" });
+    const healthy = poolEntry("gw-ok", { name: "Healthy" });
+    const cleared = gatewayResult([linked, shared, healthy]);
+    const withIssues = {
+      ...cleared,
+      health: {
+        keys: [
+          { relayId: "gw-linked", keyId: "k1", state: "cooling", remainingMs: 120_000, lastFailure: "quota_exhausted" },
+        ],
+        providers: [
+          { relayId: "gw-shared", breakerOpen: true },
+        ],
+      },
+    };
+    const page = loadPage({
+      postJson: (_path, payload) => (payload?.command === "reset_gateway_key_health" ? cleared : listResult()),
+    });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    page.gwApply(withIssues);
+    const html = page.unifiedList("aggregate").replaceAll("&quot;", '"');
+    assert.match(html, /data-row="relay:a"[^>]*\["reset-health","重置 Key 状态"\]/);
+    assert.match(html, /data-row="pool:gw-shared"[^>]*\["reset-health","重置 Key 状态"\]/);
+    assert.doesNotMatch(html, /data-row="pool:gw-ok"[^>]*reset-health/);
+
+    await page.rowAction("relay:a", "reset-health");
+    await page.rowAction("pool:gw-shared", "reset-health");
+    const sent = page.calls
+      .filter((call: { path: string; payload: any }) => call.path === "/providers/gateway" && call.payload?.command === "reset_gateway_key_health")
+      .map((call: any) => call.payload.args);
+    assert.deepEqual(sent, [{ relayId: "gw-linked" }, { relayId: "gw-shared" }]);
+    assert.doesNotMatch(page.unifiedList("aggregate"), /reset-health/);
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {

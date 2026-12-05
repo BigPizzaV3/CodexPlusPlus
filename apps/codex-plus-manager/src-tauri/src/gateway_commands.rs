@@ -4065,6 +4065,9 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
             }
+            "reset_gateway_key_health" => {
+                to_value(reset_gateway_key_health(arg(&args, "relayId")?))
+            }
             "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),
             "replace_gateway_provider_key" => to_value(replace_gateway_provider_key(

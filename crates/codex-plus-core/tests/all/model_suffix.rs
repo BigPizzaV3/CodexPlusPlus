@@ -159,6 +159,51 @@ fn catalog_lookup_prefers_exact_case_before_case_insensitive_fallback() {
 }
 
 #[test]
+fn catalog_lookup_strips_known_vendor_prefix_as_fallback() {
+    let models = vec![
+        serde_json::json!({ "slug": "glm-5.3", "display_name": "GLM 5.3" }),
+        serde_json::json!({ "slug": "MiniMax-M3", "display_name": "MiniMax M3" }),
+    ];
+    // 精确匹配仍优先。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "glm-5.3").unwrap()["display_name"],
+        "GLM 5.3"
+    );
+    // 已知 vendor 前缀未命中后剥前缀重试（含大小写不敏感）。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "z-ai/glm-5.3").unwrap()["display_name"],
+        "GLM 5.3"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "minimax/minimax-m3").unwrap()["display_name"],
+        "MiniMax M3"
+    );
+    // 未知 vendor 前缀不剥离，避免误命中。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "unknown-vendor/glm-5.3"),
+        None
+    );
+    // 已知 vendor 前缀但裸名不存在，返回 None。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "z-ai/nonexistent"),
+        None
+    );
+    // 完整 slug 与裸名同时存在时优先匹配完整 slug，不被剥前缀重试带偏。
+    let both = vec![
+        serde_json::json!({ "slug": "kimi-k3", "display_name": "prefixed" }),
+        serde_json::json!({ "slug": "k3", "display_name": "bare" }),
+    ];
+    assert_eq!(
+        find_catalog_entry_for_test(&both, "moonshotai/kimi-k3").unwrap()["display_name"],
+        "prefixed"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&both, "moonshotai/k3").unwrap()["display_name"],
+        "bare"
+    );
+}
+
+#[test]
 fn parse_suffix_extracts_k_and_m_units() {
     assert_eq!(
         parse_model_suffix("deepseek-v4-pro[1M]"),
