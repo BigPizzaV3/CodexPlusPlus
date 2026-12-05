@@ -104,6 +104,18 @@ pub fn query_executions(codex_home: &Path, query: &Value) -> Value {
     structured::query_executions(&home, query)
 }
 
+/// 只回读当前工具列表快照中已定位的调用，不枚举原会话正文。
+pub fn query_execution_detail(codex_home: &Path, query: &Value) -> Value {
+    let Ok(home) = fs::canonicalize(codex_home) else {
+        return json!({"status":"unavailable","message":"本机会话目录尚不可用"});
+    };
+    structured::execution_detail::query(
+        &home,
+        &codex_plus_core::paths::default_settings_path(),
+        query,
+    )
+}
+
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
 pub fn clear_history(codex_home: &Path) {
     if let Ok(home) = fs::canonicalize(codex_home) {

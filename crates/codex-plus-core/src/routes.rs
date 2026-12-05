@@ -312,6 +312,10 @@ pub trait BridgeDataService: Send + Sync {
     async fn usage_executions(&self, _query: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","complete":false}))
     }
+    /// 按调用读取已索引的本机工具原文，不接受路径或 URL。
+    async fn usage_execution_detail(&self, _query: Value) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable"}))
+    }
     /// 独立消费者封存，不是原生账单或归属验证，不参与 usage_history。
     async fn usage_archive(&self, _request: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","code":"archive-unavailable"}))
@@ -809,6 +813,22 @@ pub async fn handle_bridge_request(
                     "message":"本机用量历史未开启或设置不可用"}),
                 )
             }
+        },
+        "/usage/execution-detail" => match ctx.settings.get_settings().await {
+            Ok(settings)
+                if settings.usage_history_enabled && settings.usage_execution_detail_enabled =>
+            {
+                ctx.data.usage_execution_detail(payload.clone()).await
+            }
+            Ok(settings) if settings.usage_history_enabled => Ok(json!({
+                "status":"unavailable","enabled":false,"permission":"execution-detail",
+                "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
+            })),
+            Ok(_) => Ok(json!({
+                "status":"unavailable","enabled":false,"permission":"history",
+                "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
+            })),
+            Err(error) => Ok(json!({"status":"unavailable","message":error.to_string()})),
         },
         // 大肥鱼（Agent 桌宠拓展）的数据路由：拓展白名单里开放，但只有启用中的拓展在清单里声明了它才干活。
         // 本机用量统计与余额查询都在 Codex++ 里做，供应商的 Key 不交给页面。

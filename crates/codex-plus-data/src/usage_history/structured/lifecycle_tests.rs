@@ -97,6 +97,46 @@ fn execution_query_uses_the_same_permission_and_background_index() {
 }
 
 #[test]
+fn execution_detail_reuses_list_version_but_not_its_permission() {
+    let _serial = SERIAL.lock().unwrap();
+    let (_root, home, settings, options) = fixture();
+    let now = Local::now();
+    let session = "00000000-0000-4000-8000-000000000001";
+    let row = |kind, payload| json!({"type":kind,"timestamp":now.to_rfc3339(),"payload":payload});
+    let rows = [
+        row("session_meta", json!({"id":session})),
+        row("response_item", json!({"type":"function_call","call_id":"one","name":"query","arguments":"content-example"})),
+        row("response_item", json!({"type":"function_call_output","call_id":"one","output":"result-example"})),
+    ];
+    fs::write(
+        home.join("sessions/rollout-detail-fixture.jsonl"),
+        rows.iter().map(|row| format!("{row}\n")).collect::<String>(),
+    ).unwrap();
+    let list_request = json!({"startAt":now.timestamp_millis()-1000,"endAt":now.timestamp_millis()+1000});
+    assert_eq!(settled(&home, &settings, &options)["complete"], true);
+    let page = query_executions_with_settings(&home, &list_request, settings.clone());
+    assert_eq!(page["items"][0]["id"], "one");
+    assert!(!page.to_string().contains("content-example"));
+    let request = json!({"sessionId":session,"id":"one","revision":page["revision"]});
+    assert_eq!(execution_detail::query(&home, &settings, &request)["permission"], "execution-detail");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
+    let response = execution_detail::query(&home, &settings, &request);
+    assert_eq!(response["status"], "ok", "{response}");
+    assert_eq!(response["detail"]["input"], "content-example");
+    assert_eq!(response["detail"]["output"], json!(["result-example"]));
+    let mut forged = request.clone();
+    forged["path"] = json!("outside.jsonl");
+    assert_eq!(execution_detail::query(&home, &settings, &forged)["status"], "unavailable");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
+    let response = execution_detail::query(&home, &settings, &request);
+    assert_eq!(response["permission"], "execution-detail");
+    assert!(response.get("detail").is_none());
+    fs::write(&settings, r#"{"usageHistoryEnabled":false,"usageExecutionDetailEnabled":true}"#).unwrap();
+    assert_eq!(execution_detail::query(&home, &settings, &request)["permission"], "history");
+    clear(&home);
+}
+
+#[test]
 fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
