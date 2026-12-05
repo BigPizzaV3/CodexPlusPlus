@@ -927,11 +927,18 @@ fn align_profile_model_with_active_goal_thread(home: &Path, profile: &RelayProfi
     if !declared.is_empty() && declared != model_list_head(profile) && declared != goal_model {
         return profile.clone();
     }
-    // issue #3441：这次 apply 带着用户明确选择的模型（declared 与 live 根 model
-    // 不同）时，即使它恰好等于 model_list 第一条，也不得被目标任务对齐拉回旧
-    // 模型——否则切到列表第一条后请求仍走旧模型。declared == live 才可能是
-    // 旧版固化进 config 的隐式默认（model_list 第一条存量污染），维持 #2264 对齐。
-    if !declared.is_empty() && declared != goal_model && declared != live_root_model(home) {
+    // issue #3441：这次 apply 带着用户明确选择的模型（写进 profile.model 字段、
+    // 与 live 根 model 不同）时，即使它恰好等于 model_list 第一条，也不得被目标
+    // 任务对齐拉回旧模型——否则切到列表第一条后请求仍走旧模型。显式意图只认
+    // profile.model 字段；config_contents 里的根 model = 是工具写入区（#1097/
+    // #2264 的固化污染都在那里），不作为显式切换的依据。live 根 model 为空
+    // （尚无 config.toml）时同样没有「切换前的旧状态」，维持 #2264 对齐。
+    let explicit = profile.model.trim();
+    if !explicit.is_empty()
+        && !live_root_model(home).trim().is_empty()
+        && explicit != goal_model
+        && explicit != live_root_model(home)
+    {
         return profile.clone();
     }
     let mut next = profile.clone();
