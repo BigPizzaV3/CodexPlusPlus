@@ -1,5 +1,22 @@
 # 更新日志
 
+## 2.9.7 - 2026-12-06
+
+本次更新重点扩展了 Computer Use 能力：支持将目标运行时包切换为 **Claude Desktop 原生 Computer Use**（完整提供与官方一致的 41 个 MCP 工具面、系统说明、`app_*` 后台不抢焦点控制与「后台 / 全屏」双向模式切换），并新增 **Antigravity (T3 Code)** 一键接入；同时修复聚合网关 Multi-Agent 协议与重复模型显示、内置模型推理档位元数据、长会话用量历史证据保留及后台恢复慢 CDP 容错等问题。
+
+### 新增与优化
+
+- **Computer Use 支持切换 Claude Desktop 运行时包与完整后台 `app_*` 控制**：在「Computer Use → codex-plus-cu 设置」中新增目标包选择（`Codex (ChatGPT.app)` / `Claude Desktop`，支持自动探测 `Claude.app` 或手动选择提取目录）与运行模式切换（`后台控制` / `全屏控制`）；完整对齐官方 Claude Desktop 的 41 个工具面（14 个不抢焦点后台 `app_*` 工具 + 24 个全屏工具 + `request_full_control` / `release_full_control` / `list_granted_applications`）及系统指引；通过 AX + `app-cu-helper` 两级分发、短命 `--capture-worker` 跨进程锁防多会话 ScreenCaptureKit 死锁、WKWebView 首帧 AX 重试、`keyWindowSpoof` 护航后台输入与 `mode: "replace"` 菜单全选替换、锁屏明确提示以及子进程自动回收保障稳定性。
+- **Computer Use 新增 Antigravity (T3 Code) 接入目标**：自动识别并读写 T3 Code 托管的 Antigravity MCP 配置（`~/.t3/userdata/providers/antigravity/*/config/mcp_config.json`）。
+- **本地开发重启脚本支持固定开发证书签名**：`scripts/relaunch-local.mjs` 支持自动选用本机固定本地开发证书，避免本地重编后反复弹出 macOS TCC 权限提示。
+
+### 修复
+
+- **修复聚合网关丢失 Multi-Agent 协议及展示同供应商重复模型**：保留聚合网关 Multi-Agent 协议配置，并隐藏同供应商下重复出现的模型条目。
+- **修复内置元数据中 5 处与官方文档不符的推理档位**（#3484）：同步修正内置模型元数据与 kimi-k3 默认档位断言。
+- **修复用量历史长会话 Token 证据截断与已验证原生供应商误清理**（#3492、#3493）：跨长 rollout 行保留完整 Token 证据，并保留无关的已验证原生供应商记录。
+- **修复后台恢复期间慢 CDP 响应触发误判**（#3481）：提高后台恢复探测对慢 CDP 回复的容忍度。
+
 ## 2.9.6 - 2026-12-05
 
 本次为 Codex Desktop 26.1201+ 紧急适配与功能增强版：修复 Codex 26.1201+ 下 `useScope` 结构变化导致发消息/打开会话报「Codex 界面还没准备好」的问题；新增供应商可选大图压缩（避免截图撑爆上游 413）、Computer Use 接入 BaoCode 与 Google Antigravity、用量历史工具执行元数据与 Skill/MCP 时间轴、可选 SQLite Token 快照读取器，以及 Arch Linux pacman 发布构建；同时修复默认模型切换被目标线程回退覆盖、已登记旧选择导致在用模型从列表消失、供应商前缀模型元数据识别、不可关闭思考的模型误发 `thinking.type=disabled` 报错等一系列问题。
