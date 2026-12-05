@@ -22987,7 +22987,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
           if (!scope || typeof scope.get !== "function" || !values.includes(scope.scope)) continue;
           for (const getter of getters) {
             try {
@@ -31199,7 +31199,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         const scopes = [fiber.memoizedProps?.value];
-        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) scopes.push(hook.memoizedState?.current);
+        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+          scopes.push(Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current);
+        }
         for (const scope of scopes) {
           if (scope?.scope !== signal.scope || typeof scope.get !== "function"
               || !(scope.node?.familyBindings instanceof Map)
@@ -32303,7 +32305,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         if (fiber.tag === 22 && fiber.memoizedState !== null) continue;
         if (fiber.child) stack.push(fiber.child);
         for (let hook = fiber.memoizedState, count = 0; hook && count++ < 2000; hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
           if (typeof scope?.get !== "function" || !scope.scope) continue;
           for (const Registry of registries) {
             try {
@@ -34618,17 +34620,55 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   let codexPlusManagerAtom = null;
 
   function codexPlusFindAppScope() {
+    const scopeFromFiber = (fiber) => {
+      let hook = fiber?.memoizedState;
+      for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+        const state = hook.memoizedState;
+        const scope = Array.isArray(state) ? state[0] : (state?.current ?? state);
+        if (scope && typeof scope === "object" && typeof scope.get === "function" && scope.node) return scope;
+      }
+      return null;
+    };
+    const seen = new Set();
+    const roots = [];
     const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
       let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-        let hook = fiber.memoizedState;
-        for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
-          if (scope && typeof scope.get === "function" && scope.node) return scope;
-        }
+      let top = null;
+      for (let depth = 0; fiber && depth < 128; depth += 1, fiber = fiber.return) {
+        top = fiber;
+        if (seen.has(fiber)) continue;
+        seen.add(fiber);
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
       }
+      if (top) {
+        while (top.return) top = top.return;
+        roots.push(top);
+      }
+    }
+    if (typeof window !== "undefined" && window.__codexRoot?._internalRoot?.current) {
+      roots.push(window.__codexRoot._internalRoot.current);
+    }
+    for (const node of [document.getElementById?.("root"), document.body, document.documentElement]) {
+      if (!node) continue;
+      const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactContainer$") || name.startsWith("__reactFiber$"));
+      const fiber = key ? node[key] : null;
+      if (fiber) roots.push(fiber.stateNode?.current || fiber);
+    }
+    const visited = new Set();
+    const stack = roots.filter(Boolean);
+    for (let count = 0; stack.length && count < 4096; count += 1) {
+      const fiber = stack.pop();
+      if (!fiber || typeof fiber !== "object" || visited.has(fiber)) continue;
+      visited.add(fiber);
+      if (!seen.has(fiber)) {
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
+      }
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
     }
     return null;
   }

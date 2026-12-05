@@ -125,7 +125,7 @@
       if (!fiber || typeof fiber !== "object" || seen.has(fiber)) continue;
       seen.add(fiber);
       for (let hook = fiber.memoizedState, index = 0; hook && index < 64; hook = hook.next, index++) {
-        const scope = hook.memoizedState?.current;
+        const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
         if (scope && typeof scope.get === "function" && scopes.has(scope.scope)) found.add(scope);
       }
       if (fiber.child) stack.push(fiber.child);

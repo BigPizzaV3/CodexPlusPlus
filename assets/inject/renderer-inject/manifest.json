@@ -143,7 +143,7 @@
     {
       "name": "85-history-turn-recovery.js",
       "description": "会话索引检查完成后的单次限量原生补载",
-      "lines": 301
+      "lines": 303
     },
     {
       "name": "85-turn-rewind-controller.js",
@@ -178,7 +178,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1616
+      "lines": 1654
     },
     {
       "name": "91-extension-rpc.js",
