@@ -69,3 +69,20 @@ test("folding rare paths preserves totals and does not hide or conflate explicit
     assert.equal(column.reduce((sum, node) => sum + node.value, 0), 9);
   }
 });
+
+test("credit visuals preserve reported zero and scope debits to each provider", () => {
+  const days = ["2026-11-21", "2026-11-22", "2026-11-23"];
+  const rows = [
+    route({ credits: 0 }),
+    route({ date: days[1], credits: 0.25 }),
+    route({ date: days[2] }),
+    route({ date: days[1], providerId: "relay-b", credits: 8 }),
+  ];
+  const calendar = usageCalendar(days, rows, {});
+  assert.deepEqual(calendar.map(day => calendarValue(day.usage, "credits:relay-a")), [0, 0.25, undefined]);
+  assert.deepEqual(calendar.map(day => calendarValue(day.usage, "credits:relay-b")), [undefined, 8, undefined]);
+  const flow = usageFlow(rows, "credits:relay-a");
+  assert.equal(flow.total, 0.25);
+  assert.deepEqual(flow.columns[1].map(node => node.key), ["relay-a"]);
+  assert.equal(usageFlow(rows, "credits:relay-b").total, 8);
+});

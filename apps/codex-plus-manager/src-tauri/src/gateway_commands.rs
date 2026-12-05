@@ -276,6 +276,8 @@ fn pool_entry(
     >,
     upstream: (Vec<String>, Vec<String>),
 ) -> GatewayPoolEntry {
+    let credit_billing = price.iter().chain(model_prices.values())
+        .any(|price| price.currency.trim().eq_ignore_ascii_case("credits"));
     GatewayPoolEntry {
         id: relay.id.clone(),
         name: relay.name.clone(),
@@ -312,7 +314,8 @@ fn pool_entry(
         quota_api: codex_plus_core::gateway::quota::supports(relay),
         subscription_policy: None,
         subscription_block_reason: None,
-        balance_api: codex_plus_core::gateway::balance::has_balance_api(relay),
+        balance_api: codex_plus_core::gateway::balance::has_balance_api(relay)
+            || credit_billing,
         newapi_access: None,
         custom_headers: codex_plus_core::gateway::provider_headers::view(relay),
         owner: None,

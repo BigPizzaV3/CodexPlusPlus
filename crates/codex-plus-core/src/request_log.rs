@@ -46,6 +46,8 @@ pub struct RequestUsage {
     pub cached_tokens_known: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<f64>,
 }
 
 impl RequestUsage {
@@ -831,7 +833,11 @@ pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
     usage_from_responses_usage(usage)
 }
 
-/// Responses / Anthropic 形状的 usage 对象（input_tokens / output_tokens）。
+/// 只记录上游实际回传的数值，明确扣费 0 仍然有效。
+pub(crate) fn reported_credits(usage: &Value) -> Option<f64> {
+    usage.get("credits")?.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+}
+
 fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64)?;
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64)?;
@@ -859,6 +865,7 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        credits: reported_credits(usage),
     })
 }
 
@@ -899,6 +906,7 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        credits: reported_credits(usage),
     })
 }
 
@@ -958,6 +966,7 @@ mod tests {
                 output_tokens: 200,
                 cached_tokens: 900,
                 cached_tokens_known: true,
+                credits: None,
                 reasoning_tokens: 50,
             }),
             cache_hit_ratio: None,
@@ -985,6 +994,21 @@ mod tests {
             assert_eq!(parsed.final_response_id.as_deref(), Some("resp_delivered"));
             assert_eq!(parsed.final_response_evidence.as_deref(), Some(marker));
         }
+    }
+
+    #[test]
+    fn reported_credits_distinguish_valid_zero_and_missing_values() {
+        for value in [json!(0), json!(1.25), json!(null), json!(-1), json!("2")] {
+            let usage = json!({
+                "input_tokens": 4, "output_tokens": 2, "credits": value
+            });
+            let expected = value.as_f64().filter(|amount| *amount >= 0.0);
+            assert_eq!(usage_from_response_json(&json!({"usage": usage})).unwrap().credits, expected);
+            let chat_usage = json!({"prompt_tokens": 4, "completion_tokens": 2, "credits": value});
+            assert_eq!(usage_from_usage_value(&chat_usage).unwrap().credits, expected);
+        }
+        let missing = json!({"input_tokens": 4, "output_tokens": 2});
+        assert_eq!(usage_from_usage_value(&missing).unwrap().credits, None);
     }
 
     #[test]

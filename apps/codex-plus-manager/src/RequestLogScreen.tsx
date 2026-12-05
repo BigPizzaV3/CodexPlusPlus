@@ -11,6 +11,7 @@ import {
   groupDisplayName,
   formatQueueWait,
   formatRequestCost,
+  formatCredits,
   maskAccountName,
   queueWaitMs,
   QUEUE_REASON_PREFIX,
@@ -274,7 +275,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
                 </>
               ) : "-"}
             </span>
-            <span className="request-log-muted" role="cell">{entry.cost ? formatRequestCost(entry.cost) : "-"}</span>
+            <span className="request-log-muted" role="cell">{entry.usage?.credits != null ? formatCredits(entry.usage.credits) : entry.cost ? formatRequestCost(entry.cost) : "-"}</span>
           </>
         )}
         <span className="request-log-duration" role="cell">

@@ -680,6 +680,7 @@ impl ResponsesSseToAnthropicSse {
                 .and_then(Value::as_u64)
                 .is_some(),
             reasoning_tokens: usage.reasoning_tokens,
+            credits: response.get("usage").and_then(crate::request_log::reported_credits),
         });
         let stop_reason = stop_reason(response, self.emitted_tool_use);
         push_event(

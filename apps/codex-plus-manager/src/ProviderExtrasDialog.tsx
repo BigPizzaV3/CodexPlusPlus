@@ -93,6 +93,9 @@ export function serializePriceRows(rows: Record<string, PriceRow>, currency: str
   price: ProviderPrice | null;
   modelPrices: Record<string, ProviderPrice>;
 } {
+  if (currency === "CREDITS") {
+    return { price: { currency, input: 0, cachedInput: 0, output: 0 }, modelPrices: {} };
+  }
   const perModel: Record<string, PriceRow> = { ...rows };
   delete perModel[FALLBACK];
   return {
@@ -150,7 +153,7 @@ export function ProviderPriceFields({
   return (
     <section className="pf-section">
       <h4>
-        {t("价格")}<small>{t("每百万 token，按模型计")}</small>
+        {t("价格")}<small>{currency === "CREDITS" ? t("按上游实际扣分") : t("每百万 token，按模型计")}</small>
         <AppSelect
           className="pf-currency"
           label={t("币种")}
@@ -159,14 +162,16 @@ export function ProviderPriceFields({
           options={[
             { value: "USD", label: "$ USD" },
             { value: "CNY", label: "¥ CNY" },
+            { value: "CREDITS", label: t("积分") },
           ]}
           size="sm"
-          value={currency === "CNY" ? "CNY" : "USD"}
+          value={currency === "CNY" || currency === "CREDITS" ? currency : "USD"}
         />
-        <button className="pf-action" disabled={!models.length || price.state === "loading"} onClick={() => void fillPublicPrices()} type="button">
+        <button className="pf-action" disabled={currency === "CREDITS" || !models.length || price.state === "loading"} onClick={() => void fillPublicPrices()} type="button">
           <RefreshCw className={price.state === "loading" ? "animate-spin" : ""} />{t("按公开价格填写")}
         </button>
       </h4>
+      {currency === "CREDITS" ? <p className="pf-note">{t("通过供应商用量接口读取积分余额和模型倍率。")}</p> : <>
       {price.state === "done" ? (
         <p className="pf-note" data-tone={price.found ? "ok" : undefined}>
           {price.found ? <Check /> : null}
@@ -192,6 +197,7 @@ export function ProviderPriceFields({
           {row(FALLBACK, <span className="pf-price-fallback">{t("其它模型")}</span>)}
         </div>
       </div>
+      </>}
     </section>
   );
 }
@@ -282,6 +288,7 @@ export function ProviderLimitsFields({
 export function priceSummary(entry: GatewayPoolEntry): string {
   const perModel = Object.keys(entry.modelPrices ?? {}).length;
   const price = entry.price;
+  if (initialPriceCurrency(entry) === "CREDITS") return t("按上游实际扣分");
   if (perModel) {
     const priced = entry.models.filter((model) => entry.modelPrices?.[model] || price).length;
     return tf("{0} / {1} 个模型", [priced, entry.models.length]);

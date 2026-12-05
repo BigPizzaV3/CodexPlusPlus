@@ -1375,6 +1375,7 @@ fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
     let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let cached = number("cache_read_input_tokens");
     Some(crate::request_log::RequestUsage {
+        credits: crate::request_log::reported_credits(usage),
         input_tokens: number("input_tokens") + cached + number("cache_creation_input_tokens"),
         output_tokens: number("output_tokens"),
         cached_tokens: cached,
@@ -1396,6 +1397,7 @@ struct AnthropicSseObserver {
     cached_tokens: u64,
     cached_tokens_known: bool,
     output_tokens: u64,
+    credits: Option<f64>,
 }
 
 impl AnthropicSseObserver {
@@ -1437,13 +1439,17 @@ impl AnthropicSseObserver {
                 if let Some(output) = number("output_tokens") {
                     self.output_tokens = output;
                 }
+                if let Some(credits) = crate::request_log::reported_credits(usage) {
+                    self.credits = Some(credits);
+                }
             }
         }
     }
 
     fn usage(&self) -> Option<crate::request_log::RequestUsage> {
-        (self.input_tokens > 0 || self.output_tokens > 0).then(|| {
+        (self.input_tokens > 0 || self.output_tokens > 0 || self.credits.is_some()).then(|| {
             crate::request_log::RequestUsage {
+                credits: self.credits,
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
                 cached_tokens: self.cached_tokens,

@@ -3,13 +3,13 @@ import type { UsageRouteDay } from "./gateway-model.ts";
 export const USAGE_DIMENSIONS = ["agent", "providerId", "model"] as const;
 export type UsageDimension = (typeof USAGE_DIMENSIONS)[number];
 export type UsageVisualFilters = Partial<Record<UsageDimension, string>>;
-export type UsageVisualMetric = "tokens" | "calls";
+export type UsageVisualMetric = "tokens" | "calls" | `credits:${string}`;
 
 const MAX_DAYS = 53 * 7;
 const MAX_NAMED_NODES = 6;
 const DAY_MS = 86_400_000;
 
-type ObservedUsage = { calls: number; tokens: number; meteredCalls: number };
+type ObservedUsage = { calls: number; tokens: number; meteredCalls: number; credits: Map<string, number> };
 export type UsageCalendarDay = { date: string; usage?: ObservedUsage };
 
 const dateAsUtc = (date: string) => new Date(`${date}T00:00:00Z`);
@@ -33,13 +33,16 @@ export function usageCalendar(days: readonly string[], rows: readonly UsageRoute
   for (const row of rows) {
     let usage = observed.get(row.date);
     if (!usage) {
-      usage = { calls: 0, tokens: 0, meteredCalls: 0 };
+      usage = { calls: 0, tokens: 0, meteredCalls: 0, credits: new Map() };
       observed.set(row.date, usage);
     }
     if (!matchUsageFilters(row, filters)) continue;
     usage.calls += row.calls;
     usage.tokens += row.inputTokens + row.outputTokens;
     usage.meteredCalls += row.tokenMeteredCalls ?? 0;
+    if (row.providerId && row.credits !== undefined) {
+      usage.credits.set(row.providerId, (usage.credits.get(row.providerId) ?? 0) + row.credits);
+    }
   }
   return days.map(date => ({ date, usage: observed.get(date) }));
 }
@@ -47,6 +50,7 @@ export function usageCalendar(days: readonly string[], rows: readonly UsageRoute
 export function calendarValue(usage: ObservedUsage | undefined, metric: UsageVisualMetric): number | undefined {
   if (!usage) return undefined;
   if (metric === "calls") return usage.calls;
+  if (metric.startsWith("credits:")) return usage.credits.get(metric.slice("credits:".length));
   return usage.tokens > 0 || usage.meteredCalls >= usage.calls ? usage.tokens : undefined;
 }
 
@@ -81,7 +85,11 @@ type UsageLink = {
 export const FLOW_HEIGHT = 248;
 
 export function usageFlow(rows: readonly UsageRouteDay[], metric: UsageVisualMetric) {
-  const weight = (row: UsageRouteDay) => metric === "calls" ? row.calls : row.inputTokens + row.outputTokens;
+  const weight = (row: UsageRouteDay) => {
+    if (metric === "calls") return row.calls;
+    if (metric === "tokens") return row.inputTokens + row.outputTokens;
+    return row.providerId && metric === `credits:${row.providerId}` ? row.credits ?? 0 : 0;
+  };
   const weighted = rows.filter(row => weight(row) > 0);
   const identity = (row: UsageRouteDay, stage: number) => stage === 2 && row.model
     ? JSON.stringify([row.providerId, row.model])

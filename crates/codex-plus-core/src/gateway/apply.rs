@@ -3863,9 +3863,14 @@ pub fn create_provider_owned(
     )
 }
 
-/// 全是 0 的价格等于没填。
+/// 货币费率全是 0 时视为未填。积分模式使用独立的供应商回传值。
 fn clean_price(price: Option<ProviderPrice>) -> Option<ProviderPrice> {
-    price.filter(|price| price.input > 0.0 || price.cached_input > 0.0 || price.output > 0.0)
+    price.filter(|price| {
+        price.currency.trim().eq_ignore_ascii_case("credits")
+            || price.input > 0.0
+            || price.cached_input > 0.0
+            || price.output > 0.0
+    })
 }
 
 /// 按模型的价格：去掉空模型名和没填的项。

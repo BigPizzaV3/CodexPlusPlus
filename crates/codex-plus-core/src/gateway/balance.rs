@@ -2,7 +2,7 @@
 //! 用该供应商的第一个 Key 查；识别为中转站（sub2api / new-api）的，和共享供应商卡片走同一条识别链路。
 //! 其它供应商不列出。
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -22,6 +22,8 @@ pub struct ProviderBalance {
     /// 没有金额时的说明（如 new-api 的 Key 不限额度、没配访问令牌），界面放在悬停提示里。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_credit_rates: BTreeMap<String, f64>,
 }
 
 /// 余额接口：地址和解析方式。
@@ -114,6 +116,94 @@ pub fn has_balance_api(relay: &RelayProfile) -> bool {
     balance_api(relay).is_some()
 }
 
+pub fn uses_credit_billing(provider: &super::store::GatewayProvider) -> bool {
+    provider
+        .price
+        .iter()
+        .chain(provider.model_prices.values())
+        .any(|price| price.currency.trim().eq_ignore_ascii_case("credits"))
+}
+
+fn parse_credit_balance(value: &Value) -> Option<(Option<f64>, BTreeMap<String, f64>)> {
+    let nonnegative =
+        |value: &Value| number(value).filter(|amount| amount.is_finite() && *amount >= 0.0);
+    let credits = value.get("credits")?.as_object()?;
+    let rates = value
+        .get("model_credit_rates")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, rate)| nonnegative(rate).map(|rate| (model.clone(), rate)))
+        .collect();
+    Some((credits.get("remaining").and_then(nonnegative), rates))
+}
+
+async fn credit_balance(relay: &RelayProfile) -> ProviderBalance {
+    let base = if relay.upstream_base_url.trim().is_empty() {
+        &relay.base_url
+    } else {
+        &relay.upstream_base_url
+    };
+    let result = async {
+        let mut url = reqwest::Url::parse(base.trim()).map_err(|_| "供应商地址无效".to_string())?;
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("供应商地址无效".to_string());
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = if path.is_empty() {
+            "/v1/usage".to_string()
+        } else {
+            format!("{path}/usage")
+        };
+        url.set_path(&path);
+        let key = relay.api_key.trim();
+        if key.is_empty() {
+            return Err("没有 Key".to_string());
+        }
+        let client = crate::http_client::relay_client_with_redirect(
+            "CodexPlusPlus",
+            relay,
+            reqwest::redirect::Policy::none(),
+        )
+        .map_err(|_| "查询余额失败：连不上".to_string())?;
+        let response = client
+            .get(url)
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| "查询余额失败：连不上".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("查询余额失败：HTTP {}", response.status().as_u16()));
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| "余额响应不是 JSON".to_string())?;
+        parse_credit_balance(&value).ok_or_else(|| "余额响应里没有积分".to_string())
+    }
+    .await;
+    let (amount, model_credit_rates, error) = match result {
+        Ok((amount, rates)) => (amount, rates, None),
+        Err(error) => (None, BTreeMap::new(), Some(error)),
+    };
+    ProviderBalance {
+        provider_id: relay.id.clone(),
+        provider: relay.name.clone(),
+        base_url: base.clone(),
+        amount,
+        currency: "CREDITS".to_string(),
+        error,
+        note: None,
+        model_credit_rates,
+    }
+}
+
 /// 查池里所有打开的供应商的余额：有余额接口的厂商和识别出的中转站（托盘、「用量」页、卡片共用）。
 /// 并发请求，每个最多等 10 秒；不是中转站、也没有余额接口的不列出。
 pub async fn fetch_balances(gateway: &GatewaySettings) -> Vec<ProviderBalance> {
@@ -124,7 +214,11 @@ pub async fn fetch_balances(gateway: &GatewaySettings) -> Vec<ProviderBalance> {
         .map(|provider| {
             let relay = provider.relay.clone();
             let access = provider.newapi_access.clone();
+            let credits = uses_credit_billing(provider);
             tokio::spawn(async move {
+                if credits {
+                    return Some(credit_balance(&relay).await);
+                }
                 match balance_api(&relay) {
                     Some(api) => Some(vendor_balance(&relay, api).await),
                     None => {
@@ -161,6 +255,7 @@ async fn vendor_balance(relay: &RelayProfile, api: BalanceApi) -> ProviderBalanc
             .unwrap_or_default(),
         error: result.err(),
         note: None,
+        model_credit_rates: BTreeMap::new(),
     }
 }
 
@@ -175,7 +270,12 @@ fn relay_balance(
     // 访问令牌查账户余额失败时给出原因；Key 不限额度又没配令牌时只是查不到，不算失败。
     let error = amount
         .is_none()
-        .then(|| probe.newapi_access.as_ref().and_then(|status| status.error.clone()))
+        .then(|| {
+            probe
+                .newapi_access
+                .as_ref()
+                .and_then(|status| status.error.clone())
+        })
         .flatten();
     let note = (amount.is_none() && error.is_none() && usage.kind == "unlimited")
         .then(|| "Key 不限额度，在供应商详情里配置访问令牌后可显示账户余额".to_string());
@@ -187,6 +287,7 @@ fn relay_balance(
         currency: usage.unit.clone(),
         error,
         note,
+        model_credit_rates: BTreeMap::new(),
     })
 }
 
@@ -236,6 +337,66 @@ mod tests {
             base_url: base_url.to_string(),
             ..RelayProfile::default()
         }
+    }
+
+    #[test]
+    fn credit_balance_preserves_zero_and_ignores_invalid_rates() {
+        let (remaining, rates) = parse_credit_balance(&json!({
+            "credits": {"remaining": 0},
+            "model_credit_rates": {"free": 0, "paid": 1.25, "invalid": -1}
+        }))
+        .unwrap();
+        assert_eq!(remaining, Some(0.0));
+        assert_eq!(
+            rates,
+            BTreeMap::from([("free".into(), 0.0), ("paid".into(), 1.25)])
+        );
+        assert_eq!(
+            parse_credit_balance(&json!({"credits": {"remaining": null}}))
+                .unwrap()
+                .0,
+            None
+        );
+        assert!(parse_credit_balance(&json!({"balance": 5})).is_none());
+    }
+
+    #[tokio::test]
+    async fn credit_balance_queries_configured_base_and_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0 && request.len() < 8 * 1024);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let headers = String::from_utf8(request).unwrap();
+            assert!(headers.starts_with("GET /custom/v1/usage HTTP/1.1\r\n"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("\r\nauthorization: bearer test-key\r\n")
+            );
+            let body = r#"{"credits":{"remaining":12.5},"model_credit_rates":{"free":0}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let mut provider = relay(&format!("http://{address}/custom/v1/"));
+        provider.api_key = "test-key".to_string();
+        let balance = credit_balance(&provider).await;
+        assert_eq!(balance.error, None);
+        assert_eq!(balance.amount, Some(12.5));
+        assert_eq!(balance.model_credit_rates.get("free"), Some(&0.0));
+        server.await.unwrap();
     }
 
     #[test]

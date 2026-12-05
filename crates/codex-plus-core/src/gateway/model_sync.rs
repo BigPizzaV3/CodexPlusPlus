@@ -570,12 +570,15 @@ fn price_from_match(found: crate::model_pricing::PriceMatch) -> ProviderPrice {
 /// 一键同步：按公开价格表更新一个供应商所有模型的价格。查得到的覆盖（包括手动填过的），
 /// 查不到的保留原值。返回（查到几个，一共几个模型）。
 pub async fn sync_public_prices(store: &GatewayStore, id: &str) -> anyhow::Result<(usize, usize)> {
-    let relay = store
-        .load()?
+    let gateway = store.load()?;
+    let provider = gateway
         .provider(id)
-        .map(|provider| provider.relay.clone())
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
-    let models = crate::gateway::route::relay_models(&relay);
+    let relay = &provider.relay;
+    let models = crate::gateway::route::relay_models(relay);
+    if super::balance::uses_credit_billing(provider) {
+        return Ok((0, models.len()));
+    }
     let (catalog, _) = crate::model_pricing::load_catalog(false).await?;
     let found: Vec<(String, ProviderPrice)> = models
         .iter()
@@ -594,6 +597,9 @@ pub async fn sync_public_prices(store: &GatewayStore, id: &str) -> anyhow::Resul
             else {
                 bail!("供应商不存在：{id}");
             };
+            if super::balance::uses_credit_billing(provider) {
+                return Ok(());
+            }
             for (model, price) in &found {
                 // 大小写不同的旧记录一并替换，免得同一个模型存两份。
                 provider

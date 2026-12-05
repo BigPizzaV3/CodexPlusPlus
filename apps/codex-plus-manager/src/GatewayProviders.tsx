@@ -1072,6 +1072,15 @@ function PoolRow({
             </div>
           ) : null}
           {/* 价格、窗口、思考等级、代理、限速不常改：收进「更多设置」，展开详情先看到模型、Key、额度。 */}
+          {vendorBalance.balance?.modelCreditRates && Object.entries(vendorBalance.balance.modelCreditRates).length > 0 ? (
+            <div className="gw-detail-row">
+              <span className="gw-detail-label">{t("积分倍率")}</span>
+              <div className="gw-detail-value gw-chip-row">
+                {Object.entries(vendorBalance.balance.modelCreditRates).map(([model, rate]) =>
+                  <span className="gw-chip" key={model}>{model} ×{rate}</span>)}
+              </div>
+            </div>
+          ) : null}
           <details className="gw-detail-advanced gw-pool-more">
             <summary>
               <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
@@ -1085,8 +1094,7 @@ function PoolRow({
             </div>
             <span className="gw-detail-actions">
               <EditIcon disabled={busy !== null} label={t("编辑价格")} onClick={() => setExtrasOpen("price")} />
-              {/* 一键按公开价格表更新所有模型的价格，不用打开弹窗。 */}
-              <button
+              {entry.price?.currency?.toUpperCase() !== "CREDITS" && <button
                 className="gw-text-button gw-sync-button"
                 disabled={busy !== null || entry.models.length === 0}
                 onClick={() => void run(`prices:${entry.id}`, "sync_gateway_provider_prices", { id: entry.id }, t("同步价格"))}
@@ -1095,7 +1103,7 @@ function PoolRow({
               >
                 <RefreshCw className={busy === `prices:${entry.id}` ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
                 {t("同步")}
-              </button>
+              </button>}
             </span>
           </div>
           <div className="gw-detail-row">

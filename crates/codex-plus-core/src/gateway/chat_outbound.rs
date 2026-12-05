@@ -901,6 +901,7 @@ pub(crate) struct ResponsesUsage {
     pub(crate) output_tokens: u64,
     pub(crate) reasoning_tokens: u64,
     pub(crate) total_tokens: u64,
+    pub(crate) credits: Option<f64>,
 }
 
 pub(crate) fn responses_usage(usage: Option<&Value>) -> ResponsesUsage {
@@ -918,6 +919,7 @@ pub(crate) fn responses_usage(usage: Option<&Value>) -> ResponsesUsage {
         output_tokens,
         reasoning_tokens: number("/output_tokens_details/reasoning_tokens").unwrap_or(0),
         total_tokens: number("/total_tokens").unwrap_or(input_tokens + output_tokens),
+        credits: usage.and_then(crate::request_log::reported_credits),
     }
 }
 
@@ -930,6 +932,7 @@ impl ResponsesUsage {
             cached_tokens: self.cached_tokens,
             cached_tokens_known: self.cached_tokens_known,
             reasoning_tokens: self.reasoning_tokens,
+            credits: self.credits,
         }
     }
 

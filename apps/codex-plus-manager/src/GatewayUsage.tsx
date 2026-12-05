@@ -12,6 +12,7 @@ import {
   costText,
   formatElapsed,
   formatMoney,
+  formatCredits,
   formatTokens,
   groupDisplayName,
   niceCeiling,
@@ -118,7 +119,9 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   const cost = costText(summary?.costs);
   const groups: UsageGroup[] = split === "provider" ? summary?.byProvider ?? [] : split === "model" ? summary?.byModel ?? [] : summary?.byAgent ?? [];
   const tokenTotal = Math.max(1, groups.reduce((sum, group) => sum + group.inputTokens + group.outputTokens, 0));
-  const usageCost = (group: UsageGroup) => costText(group.costs);
+  const usageCost = (group: UsageGroup) => [
+    costText(group.costs), group.credits !== undefined ? formatCredits(group.credits) : "",
+  ].filter(Boolean).join(" · ");
   const anyCost = groups.some(group => usageCost(group));
   const quotas = quotaEntries(payload?.pool);
 
@@ -227,7 +230,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
               <span>{t("Tokens")}</span>
               <span>{t("缓存命中")}</span>
               <span>{t("出错")}</span>
-              <span>{t("费用")}</span>
+              <span>{t(groups.some(group => group.credits !== undefined) ? "费用与积分" : "费用")}</span>
             </div>
           ) : null}
           {groups.map((group) => {

@@ -3,6 +3,7 @@
  * 网关模式与直连模式完全独立：共享供应商、模型组只属于网关；所有接入的 Agent 共用整个池。
  * 模型名三种写法：裸模型名（池里提供它的供应商依次尝试）、`<供应商 id>/<模型>`、`group/<组 id>`。
  */
+import { tf } from "./i18n.ts";
 import { PRESETS, type ProviderPreset } from "./presets.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
 import { normalizeSubscriptionPolicy, type SubscriptionPolicy, type SubscriptionPolicyInput } from "./subscription-policy.ts";
@@ -1621,7 +1622,7 @@ function priceNumber(text: string): number {
 /** 三个价格都没填（或都是 0）时不带价格。 */
 export function priceFromDraft(draft: ProviderDraft): ProviderPrice | null {
   const price = { currency: draft.priceCurrency || "CNY", input: priceNumber(draft.priceInput), cachedInput: priceNumber(draft.priceCached), output: priceNumber(draft.priceOutput) };
-  return price.input || price.cachedInput || price.output ? price : null;
+  return price.currency === "CREDITS" || price.input || price.cachedInput || price.output ? price : null;
 }
 
 /** 供应商代理设成这个值：不走任何代理，直接连上游（与后端 `relay_proxy::DIRECT_PROXY` 一致，#2760）。 */
@@ -1650,6 +1651,7 @@ export function validateProviderDraft(draft: ProviderDraft, editing = false): st
 /* —————————————— 用量 —————————————— */
 
 export type UsageCounts = {
+  credits?: number;
   tokenMeteredCalls?: number;
   calls: number;
   errors: number;
@@ -1680,7 +1682,7 @@ export type UsageSummary = {
   byModel: UsageGroup[];
   costs: UsageCost[];
 };
-export type ProviderBalance = { providerId: string; provider: string; baseUrl: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
+export type ProviderBalance = { modelCreditRates?: Record<string, number>; providerId: string; provider: string; baseUrl: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
 export type UsageRange = "today" | "7d" | "30d" | "all";
 
 /** 统计范围从哪一刻开始（本地时间当天零点往前推）；「全部」没有起点。 */
@@ -1738,7 +1740,12 @@ export function currencySymbol(currency: string): string {
   }
 }
 
+export function formatCredits(amount: number): string {
+  return tf("{0} 积分", [Number(amount.toPrecision(8))]);
+}
+
 export function formatMoney(amount: number, currency: string): string {
+  if (currency.toUpperCase() === "CREDITS") return formatCredits(amount);
   return `${currencySymbol(currency)}${amount.toFixed(2)}`;
 }
 

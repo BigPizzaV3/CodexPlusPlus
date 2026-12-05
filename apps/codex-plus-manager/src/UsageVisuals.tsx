@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "
 import { ArrowRight, X } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { CxEmpty } from "./cx-layout";
-import { agentName, groupDisplayName, maskAccountName, prettyModelName, type GatewayPayload, type UsageRange, type UsageRouteDay, type UsageSummary } from "./gateway-model";
+import { agentName, formatCredits, groupDisplayName, maskAccountName, prettyModelName, type GatewayPayload, type UsageRange, type UsageRouteDay, type UsageSummary } from "./gateway-model";
 import { getLanguage, t, tf } from "./i18n";
 import { openRequestLog, requestLogAgent, type RequestLogFocus } from "./UsageTabs";
 import {
@@ -23,7 +23,9 @@ const numberFormats = (locale: string) => [
 ] as const;
 const numbers = { zh: numberFormats("zh-CN"), en: numberFormats("en-US") };
 const numberText = (value: number, compact = false) => numbers[getLanguage()][compact ? 1 : 0].format(value);
-const metricLabel = (metric: UsageVisualMetric) => metric === "calls" ? t("请求") : "Token";
+const metricValue = (value: number, metric: UsageVisualMetric, compact = false) =>
+  metric.startsWith("credits:") ? formatCredits(value) : compact ? numberText(value, true) : [numberText(value), metricLabel(metric)].join(" ");
+const metricLabel = (metric: UsageVisualMetric) => metric === "calls" ? t("请求") : metric === "tokens" ? "Token" : t("积分");
 const dateText = (date: string, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(
   getLanguage() === "zh" ? "zh-CN" : "en-US", { ...options, timeZone: "UTC" },
 ).format(new Date(`${date}T00:00:00Z`));
@@ -38,17 +40,21 @@ export function UsageVisuals({ summary, range, failed, payload }: {
 }) {
   const joined = summary?.dailyRoutes;
   const language = getLanguage();
-  const [metric, setMetric] = useState<UsageVisualMetric>("calls");
+  const [requestedMetric, setMetric] = useState<UsageVisualMetric>("calls");
   const [userFilters, setFilters] = useState<UsageVisualFilters>({});
   const [selection, setSelection] = useState<{ date: string; range: UsageRange } | null>(null);
   const rows = useMemo(() => joined ?? NO_ROUTES, [joined]);
+  const metrics: UsageVisualMetric[] = ["calls", "tokens"];
+  const creditProviders = new Map(rows.filter(row => row.providerId && row.credits !== undefined)
+    .map(row => [row.providerId, maskAccountName(row.provider || row.providerId)]));
+  for (const providerId of creditProviders.keys()) metrics.push(`credits:${providerId}`);
+  const metric = metrics.includes(requestedMetric) ? requestedMetric : "calls";
   const filters = userFilters;
   const days = useMemo(() => visualDays(summary?.days.map(day => day.date) ?? []), [summary]);
   const calendar = useMemo(() => usageCalendar(days, rows, filters), [days, rows, filters]);
   const date = selection?.range === range && days.includes(selection.date) ? selection.date : undefined;
   const selectedRows = useMemo(() => rows.filter(row => (!date || row.date === date) && matchUsageFilters(row, filters)), [date, filters, rows]);
   const flow = useMemo(() => usageFlow(selectedRows, metric), [selectedRows, metric]);
-  const metrics: UsageVisualMetric[] = ["calls", "tokens"];
   const names = useMemo(() => {
     const maps: Record<UsageDimension, Map<string, string>> = { agent: new Map(), providerId: new Map(), model: new Map() };
     for (const row of rows) {
@@ -81,7 +87,7 @@ export function UsageVisuals({ summary, range, failed, payload }: {
         <div className="usage-visual-controls">
           <div className="mg-segmented usage-visual-metric" role="group" aria-label={t("计量单位")}>
             {metrics.map(option => <button type="button" key={option} data-active={metric === option}
-              aria-pressed={metric === option} onClick={() => setMetric(option)}>{metricLabel(option)}</button>)}
+              aria-pressed={metric === option} onClick={() => setMetric(option)}>{option.startsWith("credits:") ? `${metricLabel(option)} · ${creditProviders.get(option.slice("credits:".length))}` : metricLabel(option)}</button>)}
           </div>
           {USAGE_DIMENSIONS.map(dimension => {
             const key = filters[dimension];
@@ -119,7 +125,7 @@ export function UsageVisuals({ summary, range, failed, payload }: {
             const active = filters[dimension] === node.key && (node.providerId === undefined || filters.providerId === node.providerId);
             if (node.providerId === undefined) updateFilter(dimension, active ? undefined : node.key);
             else setFilters(previous => ({ ...previous, providerId: active ? previous.providerId : node.providerId, model: active ? undefined : node.key }));
-          }} /> : <CxEmpty title={!selectedRows.length || metric === "calls" ? t("没有匹配的请求记录") : t("没有可绘制的 Token 用量")} />}
+          }} /> : <CxEmpty title={!selectedRows.length || metric === "calls" ? t("没有匹配的请求记录") : t(metric === "tokens" ? "没有可绘制的 Token 用量" : "没有可绘制的积分用量")} />}
           {metric === "tokens" && selectedRows.some(row => (row.tokenMeteredCalls ?? 0) < row.calls)
             ? <p className="usage-visual-note">{t("部分请求的 Token 用量未观测")}</p> : null}
         </div>
@@ -174,7 +180,7 @@ function UsageHeatCalendar({ calendar, metric, selected, onSelect }: {
     const day = calendar[index];
     const value = values[index];
     if (value === undefined) return `${day.date} · ${t("未观测")}`;
-    return `${day.date} · ${numberText(value)} ${metricLabel(metric)}${metric === "tokens" && day.usage && day.usage.meteredCalls < day.usage.calls
+    return `${day.date} · ${metricValue(value, metric)}${metric === "tokens" && day.usage && day.usage.meteredCalls < day.usage.calls
       ? ` · ${t("部分计量")}` : ""}`;
   };
   const handleKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -246,7 +252,7 @@ function UsageFlowDiagram({ flow, metric, names, filters, toggle }: {
               data-tone={Math.max(0, flow.columns[1].indexOf(provider)) % 5}
               data-muted={!!active && active !== link.source.id && active !== link.target.id}
               d={`M${x},${y} C${middle},${y} ${middle},${y2} ${x2},${y2} L${x2},${y2 + lower} C${middle},${y2 + lower} ${middle},${y + lower} ${x},${y + lower} Z`}>
-              <title>{name(USAGE_DIMENSIONS[link.stage], link.source)} → {name(USAGE_DIMENSIONS[link.stage + 1], link.target)} · {numberText(link.value)} {metricLabel(metric)}</title>
+              <title>{name(USAGE_DIMENSIONS[link.stage], link.source)} → {name(USAGE_DIMENSIONS[link.stage + 1], link.target)} · {metricValue(link.value, metric)}</title>
             </path>;
           })}
           {flow.columns.flatMap((column, index) => column.map((node, slot) => <rect key={node.id} className="usage-flow-node-mark"
@@ -256,10 +262,10 @@ function UsageFlowDiagram({ flow, metric, names, filters, toggle }: {
           const dimension = USAGE_DIMENSIONS[index];
           const label = name(dimension, node);
           const provider = node.providerId === undefined ? "" : ` · ${names.providerId.get(node.providerId) ?? t("未知")}`;
-          const title = `${label}${provider} · ${numberText(node.value)} ${metricLabel(metric)}`;
+          const title = `${label}${provider} · ${metricValue(node.value, metric)}`;
           const props = { "data-stage": index, title, className: "usage-flow-node",
             style: { top: Math.min(FLOW_HEIGHT - 10, Math.max(10, node.y + node.height / 2)) } };
-          const contents = <><span>{label}</span><small>{numberText(node.value, true)}</small></>;
+          const contents = <><span>{label}</span><small>{metricValue(node.value, metric, true)}</small></>;
           return node.key === undefined ? <div key={node.id} {...props} aria-label={title}>{contents}</div>
             : <button key={node.id} {...props} type="button" aria-label={title} aria-pressed={filters[dimension] === node.key
               && (node.providerId === undefined || filters.providerId === node.providerId)}

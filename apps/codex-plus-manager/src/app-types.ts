@@ -424,6 +424,7 @@ export type UserScriptInventory = {
 };
 
 type RequestLogUsage = {
+  credits?: number;
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;

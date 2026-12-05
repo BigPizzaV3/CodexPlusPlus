@@ -19,7 +19,7 @@ const UNDATED_USAGE_DAY: &str = "1970-01-01";
 const MAX_CHART_DAYS: i64 = 3700;
 
 /// 一组请求的累计数字。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageCounts {
     #[serde(default)]
@@ -46,6 +46,8 @@ pub struct UsageCounts {
     pub images: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_metered_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<f64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -63,6 +65,9 @@ impl UsageCounts {
         self.duration_ms += other.duration_ms;
         self.timed_calls += other.timed_calls;
         self.images += other.images;
+        if let Some(credits) = other.credits {
+            self.credits = Some(self.credits.unwrap_or(0.0) + credits);
+        }
         if let Some(metered) = other.token_metered_calls {
             self.token_metered_calls = Some(self.token_metered_calls.unwrap_or(0) + metered);
         }
@@ -70,7 +75,7 @@ impl UsageCounts {
 }
 
 /// 某一天里某个 Agent 经某个供应商用某个模型的累计。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageRow {
     pub agent: String,
@@ -84,7 +89,7 @@ pub struct UsageRow {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageFile {
     #[serde(default)]
@@ -223,17 +228,22 @@ impl UsageStore {
             }
             let mut counts = UsageCounts::default();
             for row in rows {
-                counts.add(&row.counts);
-                summary.totals.add(&row.counts);
+                // There is no shared exchange rate between providers' credits.
+                let comparable_counts = UsageCounts { credits: None, ..row.counts };
+                counts.add(&comparable_counts);
+                summary.totals.add(&comparable_counts);
                 let price = match gateway.provider(&row.provider_id) {
-                    Some(provider) => provider.price_for(&row.model),
+                    Some(provider) if !super::balance::uses_credit_billing(provider) => {
+                        provider.price_for(&row.model)
+                    }
+                    Some(_) => None,
                     None => gateway.forgotten_price_for(&row.provider_id, &row.model),
                 };
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
                     &row.agent,
-                    &row.counts,
+                    &comparable_counts,
                     price,
                 );
                 add_group(
@@ -247,7 +257,7 @@ impl UsageStore {
                     &mut summary.by_model,
                     &row.model,
                     &row.model,
-                    &row.counts,
+                    &comparable_counts,
                     price,
                 );
                 if let Some(price) = price {
@@ -344,11 +354,17 @@ fn add_group(
 /// 一条请求按供应商里填的价格估算的费用；没填价格或没有 token 时为空。
 pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<UsageCost> {
     let usage = entry.usage.as_ref()?;
+    if usage.credits.is_some() {
+        return None;
+    }
     if usage.input_tokens == 0 && usage.output_tokens == 0 {
         return None;
     }
     let price = match gateway.provider(&entry.relay_id) {
-        Some(provider) => provider.price_for(entry.usage_model()),
+        Some(provider) if !super::balance::uses_credit_billing(provider) => {
+            provider.price_for(entry.usage_model())
+        }
+        Some(_) => None,
         None => gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()),
     }?;
     let counts = UsageCounts {
@@ -369,6 +385,9 @@ fn add_cost(costs: &mut Vec<UsageCost>, price: &ProviderPrice, counts: &UsageCou
         + counts.cached_tokens as f64 * price.cached_input
         + counts.output_tokens as f64 * price.output)
         / 1_000_000.0;
+    if price.currency.trim().eq_ignore_ascii_case("credits") {
+        return;
+    }
     let currency = if price.currency.trim().is_empty() {
         "USD".to_string()
     } else {
@@ -508,6 +527,7 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
             timed_calls: u64::from(entry.duration_ms > 0),
             images: u64::from(entry.success && entry.is_image()),
             token_metered_calls: Some(u64::from(entry.usage.is_some())),
+            credits: usage.credits.filter(|amount| amount.is_finite() && *amount >= 0.0),
         },
         extra: Default::default(),
     };
@@ -709,6 +729,7 @@ mod tests {
             error: None,
             stream_outcome: None,
             usage: Some(RequestUsage {
+                credits: None,
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
@@ -727,6 +748,34 @@ mod tests {
         assert_eq!(shift_day("2026-10-01", -1), "2026-09-30");
         assert_eq!(shift_day("2026-12-31", 1), "2027-01-01");
         assert_eq!(local_day(0).len(), 10);
+    }
+
+    #[test]
+    fn actual_credits_are_aggregated_per_provider_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        for (provider, credits) in [
+            ("relay-a", Some(0.0)),
+            ("relay-a", Some(1.25)),
+            ("relay-a", None),
+            ("relay-b", Some(5.0)),
+            ("relay-free", Some(0.0)),
+        ] {
+            let mut request = entry(Some("codex"), provider, 4, 2, 0);
+            request.usage.as_mut().unwrap().credits = credits;
+            record_entry_in(&store, &request).unwrap();
+        }
+        let day = local_day(1_790_000_000_000);
+        let summary = store.summary(&day, Some(7), &GatewaySettings::default()).unwrap();
+        assert_eq!(summary.totals.credits, None);
+        assert!(summary.by_agent.iter().all(|row| row.counts.credits.is_none()));
+        assert!(summary.by_model.iter().all(|row| row.counts.credits.is_none()));
+        for (provider, credits) in [("relay-a", 1.25), ("relay-b", 5.0), ("relay-free", 0.0)] {
+            let row = summary.by_provider.iter().find(|row| row.key == provider).unwrap();
+            assert_eq!(row.counts.credits, Some(credits));
+            let route = summary.daily_routes.iter().find(|row| row.provider_id == provider).unwrap();
+            assert_eq!(route.counts.credits, Some(credits));
+        }
     }
 
     #[test]
