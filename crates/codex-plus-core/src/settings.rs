@@ -3878,7 +3878,12 @@ fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>
                 crate::relay_config::normalize_relay_profile_for_storage(&mut without_legacy_auth)?;
                 continue;
             }
-            return Err(error).with_context(|| format!("供应商 {} 配置无效，原存档未修改", profile.id));
+            // issue #3375：外层 {error} 只会打印这一条上下文，内层「具体哪个字段不通过」的
+            // 原因链会被吞掉，用户完全无从修起。这里把整条原因链（{:#}）直接拼进消息。
+            return Err(anyhow::anyhow!(
+                "供应商 {} 配置无效（原因：{error:#}），原存档未修改",
+                profile.id
+            ));
         }
     }
     Ok(())
