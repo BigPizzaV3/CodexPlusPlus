@@ -74,7 +74,9 @@
       for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         const scopes = [fiber.memoizedProps?.value];
-        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) scopes.push(hook.memoizedState?.current);
+        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+          scopes.push(Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current);
+        }
         for (const scope of scopes) {
           if (scope?.scope !== signal.scope || typeof scope.get !== "function"
               || !(scope.node?.familyBindings instanceof Map)
