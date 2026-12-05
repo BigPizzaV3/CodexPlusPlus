@@ -3114,6 +3114,40 @@ fn disabled_group_refreshes_live_agent_configs_and_goal_catalog() {
     assert_eq!(opencode_config["small_model"], "codexplus/group/daily");
 }
 
+/// #3467：池里混有非 Anthropic 协议的上游时，auto mode 的服务端分类器检查不可达，
+/// 托管供应商按官方文档注入 CLAUDE_CODE_AUTO_MODE_SERVER=0；纯 Anthropic 池不注入。
+#[test]
+fn claude_gateway_provider_disables_auto_mode_server_for_mixed_protocol_pool() {
+    let fixture = fixture(57411);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+
+    // fixture 预置的 DeepSeek 是 ChatCompletions：默认池就是混合协议。
+    let selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert_eq!(
+        read_settings_json(ctx)["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"],
+        "0"
+    );
+
+    // 池里只剩 AnthropicMessages 上游时不再注入。
+    let provider_id = ctx.gateway.load().unwrap().providers[0].relay.id.clone();
+    let mut anthropic_input = deepseek_input();
+    anthropic_input.name = "Anthropic 直连".into();
+    anthropic_input.base_url = "https://api.anthropic.test".into();
+    anthropic_input.protocol = RelayProtocol::AnthropicMessages;
+    anthropic_input.model = "claude-up".into();
+    anthropic_input.model_list = "claude-up".into();
+    update_provider(&ctx.gateway, &provider_id, &anthropic_input).unwrap();
+    let gateway = ctx.gateway.load().unwrap();
+    let claude = codex_plus_core::gateway::apply::claude_gateway_provider(&gateway, &selected, 57411);
+    assert!(
+        claude.settings_config["env"]
+            .get("CLAUDE_CODE_AUTO_MODE_SERVER")
+            .is_none()
+    );
+}
+
 #[test]
 fn empty_binding_keeps_qualified_provider_model_when_its_namesake_group_is_disabled() {
     let fixture = fixture(57392);
