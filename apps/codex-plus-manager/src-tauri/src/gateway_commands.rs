@@ -3157,13 +3157,17 @@ mod tests {
 pub async fn load_gateway_usage(
     range: String,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
-    tauri::async_runtime::spawn_blocking(move || load_gateway_usage_blocking(&range))
+    // 公开价格表（models.dev）兜底：供应商现价、存档价都拿不到的旧记录也能估算费用（#3464）。
+    // 表有本地缓存（一天）时基本不耗时；下载失败不阻塞用量展示，只是费用退回旧行为。
+    let catalog = codex_plus_core::model_pricing::load_catalog(false).await.ok();
+    tauri::async_runtime::spawn_blocking(move || load_gateway_usage_blocking(&range, catalog.as_ref()))
         .await
         .unwrap_or_else(|error| failed(&format!("读取用量失败：{error}"), None))
 }
 
 fn load_gateway_usage_blocking(
     range: &str,
+    catalog: Option<&codex_plus_core::model_pricing::PriceCatalog>,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
     use codex_plus_core::gateway::usage::{UsageStore, local_day};
     let days = match range {
