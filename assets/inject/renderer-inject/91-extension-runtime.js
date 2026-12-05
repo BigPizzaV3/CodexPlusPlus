@@ -305,16 +305,26 @@
 
   async function codexPlusAppServerClient(hostId = "local") {
     let scope = codexPlusFindAppScope();
-    if (!scope && codexPlusLastAppScope) scope = codexPlusLastAppScope; // 界面重建瞬间先回退到旧 scope
+    if (!scope && codexPlusLastAppScope) {
+      // 界面重建后旧 scope 可能已失效：先用缓存的 manager atom 快速校验（不做全量 ESM 扫描），
+      // 校验失败立即清零缓存并走短退避重试现取新 scope，避免拿着坏缓存永久卡死（#3483 复审）。
+      try {
+        const manager = codexPlusManagerAtom ? codexPlusLastAppScope.get(codexPlusManagerAtom) : null;
+        if (manager && typeof manager.forHost === "function") scope = codexPlusLastAppScope;
+      } catch {
+        // 旧 scope 已失效，走重试。
+      }
+      if (!scope) codexPlusLastAppScope = null;
+    }
     if (!scope) {
       // issue #3480：切回旧会话时 fiber 链可能还在重建，短退避重试再报错。
       for (let attempt = 0; attempt < 8 && !scope; attempt += 1) {
+        if (!codexPlusInjectionStillCurrent()) break; // 页面已重注入，旧实例不再空转
         await new Promise((resolve) => setTimeout(resolve, 250));
         scope = codexPlusFindAppScope();
       }
     }
     if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
-    codexPlusLastAppScope = scope;
     const managerFrom = (atom) => {
       try {
         const manager = scope.get(atom);
@@ -374,6 +384,8 @@
       }
     }
     if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
+    codexPlusLastAppScope = scope;
     return manager.forHost(hostId);
   }
 
