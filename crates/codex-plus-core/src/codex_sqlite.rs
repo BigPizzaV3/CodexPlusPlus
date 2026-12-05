@@ -411,6 +411,17 @@ pub fn record_pending_thread_model_migration(
     Ok(())
 }
 
+/// 只读待迁移记录的目标模型，不消费文件。启动链路在消费记录之前用它判断
+/// 「live 默认模型是不是用户刚明确切换过去的」（issue #3441）：是的话不得
+/// 再用目标任务模型把 live 根 model 拉回去。
+pub fn peek_pending_thread_model_migration_to(home: &Path) -> Option<String> {
+    let path = pending_thread_model_migration_path(home);
+    let bytes = fs::read(&path).ok()?;
+    let pending = serde_json::from_slice::<PendingThreadModelMigration>(&bytes).ok()?;
+    let to = pending.to.trim().to_string();
+    (!to.is_empty()).then_some(to)
+}
+
 /// 启动 Codex 之前消费待迁移记录。`enabled` 为 false 时只丢弃记录，
 /// 避免用户之后打开开关时把很早以前的切换翻出来执行。返回回填的会话数。
 pub fn apply_pending_thread_model_migration(home: &Path, enabled: bool) -> anyhow::Result<usize> {
