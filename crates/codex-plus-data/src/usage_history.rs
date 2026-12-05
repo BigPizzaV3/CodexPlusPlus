@@ -96,6 +96,14 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
     structured::query(&home, &options, query)
 }
 
+/// 复用本机用量历史的元数据快照，不读取工具输入输出正文。
+pub fn query_executions(codex_home: &Path, query: &Value) -> Value {
+    let Ok(home) = fs::canonicalize(codex_home) else {
+        return json!({"status":"unavailable","complete":false,"message":"本机会话目录尚不可用"});
+    };
+    structured::query_executions(&home, query)
+}
+
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
 pub fn clear_history(codex_home: &Path) {
     if let Ok(home) = fs::canonicalize(codex_home) {

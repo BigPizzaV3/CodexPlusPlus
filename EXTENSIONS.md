@@ -1482,6 +1482,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | `/diagnostics/log` | 写一条诊断日志 |
 | `/thread-usage-history` | 读会话用量历史 |
 | `/usage/history` | 读本机用量历史（要先在设置里开启用量历史，没开时返回 `{ status: "unavailable" }`） |
+| `/usage/executions` | 分页、搜索已采集的工具、Skill/MCP 元数据及时间轴，不返回输入输出正文；需要开启本机用量历史。 |
 | `/usage/archive` | 用量历史的封存接口，给按日固定 schema 的消费者用；写入只影响它自己的独立数据库（同样要求开启用量历史） |
 | `/archived-thread` | 读归档会话 |
 | `/export-markdown` | 导出 Markdown |
@@ -1503,6 +1504,10 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 **写能力没有开放**：`/settings/set`、`/delete`、`/undo` 等都不在名单内。如果你确实需要某个路由，去 Codex++ 仓库提 issue 说明用途，不要在脚本里绕过白名单直接调底层桥接（见下方「限制」第 1 条）。
 
 `/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
+
+`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+
+`items[].status` 区分 `pending`、`running`、`completed`、`success`、`failed` 与 `unknown`；`completed` 只表示收到完成回执，不能当作成功。`items[].durationMs` 只在匹配到完成回执时返回，从调用时间起算，缺失为 `null`。
 
 `/provider-prices/public` 返回的是 Codex++ 配置价，不是上游实时报价或实际账单，也不会请求上游。`price` 是供应商默认价，未设置时为 `null`；`modelPrices` 按原始上游模型名保存逐模型价，缺项时为空对象。价格包含 `currency`、`input`、`cachedInput`、`output`，单位是每百万 Token。宿主现有配置不能区分价格字段中的未填写和明确免费，两者都可能为 `0`；通过管理器保存的全零价格会被视为未填写，不能据此断言免费或价格完整。
 

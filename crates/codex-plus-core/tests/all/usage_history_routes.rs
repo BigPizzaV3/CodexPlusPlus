@@ -71,6 +71,7 @@ impl BridgeRuntimeService for UnusedRuntime {
 #[derive(Default)]
 struct MockData {
     queries: Mutex<Vec<Value>>,
+    execution_queries: Mutex<Vec<Value>>,
     archive_queries: Mutex<Vec<Value>>,
     clears: AtomicUsize,
 }
@@ -80,6 +81,10 @@ impl BridgeDataService for MockData {
     async fn usage_history(&self, payload: Value) -> anyhow::Result<Value> {
         self.queries.lock().unwrap().push(payload.clone());
         Ok(json!({"status":"ok","complete":true,"echo":payload}))
+    }
+    async fn usage_executions(&self, payload: Value) -> anyhow::Result<Value> {
+        self.execution_queries.lock().unwrap().push(payload.clone());
+        Ok(json!({"status":"partial","complete":false,"echo":payload}))
     }
     async fn usage_archive(&self, payload: Value) -> anyhow::Result<Value> {
         self.archive_queries.lock().unwrap().push(payload.clone());
@@ -166,6 +171,29 @@ async fn enabled_usage_history_forwards_original_payload_without_clearing() {
         json!({"status":"ok","complete":true,"echo":payload})
     );
     assert_eq!(*data.queries.lock().unwrap(), vec![payload]);
+    assert_eq!(data.clears.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn execution_metadata_requires_the_history_permission() {
+    let _state = crate::common::IsolatedTestState::new();
+    let payload = json!({"startAt":0,"endAt":100,"search":"skill","limit":20});
+    for enabled in [Some(false), None] {
+        let (ctx, data) = context(enabled);
+        let result = handle_bridge_request(ctx, "/usage/executions", payload.clone()).await;
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(result["enabled"], false);
+        assert!(data.execution_queries.lock().unwrap().is_empty());
+        assert_eq!(data.clears.load(Ordering::SeqCst), 1);
+    }
+    let (ctx, data) = context(Some(true));
+    let result = handle_bridge_request(ctx, "/usage/executions", payload.clone()).await;
+    assert_eq!(
+        result,
+        json!({"status":"partial","complete":false,"echo":payload})
+    );
+    assert_eq!(*data.execution_queries.lock().unwrap(), vec![payload]);
+    assert!(data.queries.lock().unwrap().is_empty());
     assert_eq!(data.clears.load(Ordering::SeqCst), 0);
 }
 

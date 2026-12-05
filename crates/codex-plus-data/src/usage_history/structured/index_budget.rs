@@ -9,6 +9,8 @@ use std::sync::{
 };
 
 const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+// 普通工具元数据的容量独立于 Token 和旧的 Skill/MCP 证据索引。
+const MAX_EXECUTION_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ROUND_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 static PENDING_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -103,6 +105,7 @@ pub(super) struct Usage {
     events: usize,
     activity: usize,
     bytes: usize,
+    execution_bytes: usize,
     readers: usize,
 }
 
@@ -115,6 +118,7 @@ impl Usage {
                 + state.exec_skills.len()
                 + state.exec_polls.len(),
             bytes: state.retained_charge,
+            execution_bytes: state.execution_charge,
             readers: usize::from(state.reader.is_some()),
         }
     }
@@ -126,6 +130,7 @@ pub(super) struct Budget {
     pub(super) read_left: u64,
     pub(super) source_left: u64,
     memory_limit: usize,
+    execution_limit: usize,
     event_limit: usize,
     activity_limit: usize,
 }
@@ -137,6 +142,7 @@ impl Budget {
             read_left: MAX_ROUND_BYTES,
             source_left: MAX_ROUND_BYTES,
             memory_limit: MAX_RETAINED_BYTES,
+            execution_limit: MAX_EXECUTION_BYTES,
             event_limit: MAX_EVENTS,
             activity_limit: MAX_ACTIVITY,
         };
@@ -150,11 +156,17 @@ impl Budget {
         self.used.events = self.used.events.saturating_sub(before.events) + after.events;
         self.used.activity = self.used.activity.saturating_sub(before.activity) + after.activity;
         self.used.bytes = self.used.bytes.saturating_sub(before.bytes) + after.bytes;
+        self.used.execution_bytes = self
+            .used
+            .execution_bytes
+            .saturating_sub(before.execution_bytes)
+            + after.execution_bytes;
         self.used.readers = self.used.readers.saturating_sub(before.readers) + after.readers;
     }
 
     pub(super) fn token_only(mut self) -> Self {
         self.activity_limit = 0;
+        self.execution_limit = 0;
         self
     }
 
@@ -182,6 +194,33 @@ impl Budget {
 
     pub(super) fn can_accept_activity(&self, state: &FileState) -> bool {
         self.used.activity + Usage::of(state).activity + 4 <= self.activity_limit
+    }
+
+    pub(super) fn can_accept_execution(&self, state: &FileState) -> bool {
+        let growth = |len: usize, capacity: usize, element: usize| {
+            if len == capacity {
+                capacity.max(4) * element
+            } else {
+                0
+            }
+        };
+        let reserve = 64 * 1024
+            + growth(
+                state.execution_calls.len(),
+                state.execution_calls.capacity(),
+                std::mem::size_of::<super::executions::Observation>(),
+            )
+            + growth(
+                state.execution_by_id.len(),
+                state.execution_by_id.capacity(),
+                std::mem::size_of::<(String, usize)>() + 32,
+            )
+            + growth(
+                state.execution_polls.len(),
+                state.execution_polls.capacity(),
+                std::mem::size_of::<(String, (String, i64, u64))>() + 32,
+            );
+        self.used.execution_bytes + state.execution_charge + reserve <= self.execution_limit
     }
 
     pub(super) fn can_skip_activity_line(&self, state: &FileState) -> bool {
@@ -279,7 +318,11 @@ impl Budget {
     }
 
     fn line_reserve(&self, state: &FileState) -> usize {
-        parse_reserve(&state.pending, !self.can_accept_activity(state))
+        parse_reserve(
+            &state.pending,
+            !self.can_accept_activity(state),
+            Some(state),
+        )
     }
 }
 
@@ -297,28 +340,14 @@ struct AcceptEnvelope<'a> {
 }
 
 fn skips_tool_before_parsing(line: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct ToolItem<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-        #[serde(rename = "call_id")]
-        _call_id: Option<&'a str>,
-    }
     let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) else {
         return false;
     };
     if envelope.kind != "response_item" {
         return false;
     }
-    serde_json::from_str::<ToolItem<'_>>(envelope.payload.get()).is_ok_and(|item| {
-        matches!(
-            item.kind,
-            "function_call"
-                | "custom_tool_call"
-                | "function_call_output"
-                | "custom_tool_call_output"
-        )
-    })
+    serde_json::from_str::<super::executions::Item<'_>>(envelope.payload.get())
+        .is_ok_and(|item| item.is_call() || item.is_output())
 }
 
 // 不复制 token 字段的解析规则；有歧义时保守等待事件配额。
@@ -353,7 +382,7 @@ fn may_record_event(line: &[u8]) -> bool {
 }
 
 // 正文由 accept 的借用 RawValue 路径丢弃，不为它申请 Value 解析空间。
-fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
+fn parse_reserve(line: &[u8], skip_activity: bool, state: Option<&FileState>) -> usize {
     #[derive(serde::Deserialize)]
     struct Item<'a> {
         #[serde(rename = "type")]
@@ -401,15 +430,21 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
                     item.kind,
                     "function_call"
                         | "custom_tool_call"
+                        | "local_shell_call"
                         | "function_call_output"
                         | "custom_tool_call_output"
+                        | "local_shell_call_output"
                 ) {
                     return LINE_OVERHEAD;
                 }
-                if skip_activity && skips_tool_before_parsing(line) {
-                    return LINE_OVERHEAD;
-                }
-                if skips_tool_before_parsing(line) {
+                if let Ok(item) =
+                    serde_json::from_str::<super::executions::Item<'_>>(envelope.payload.get())
+                {
+                    if skip_activity
+                        || state.is_some_and(|state| !item.needs_activity_payload(state))
+                    {
+                        return LINE_OVERHEAD;
+                    }
                     nested_reserve = line
                         .len()
                         .min(super::tool_receipts::MAX_JSON_TEXT_BYTES)
@@ -492,13 +527,19 @@ fn tool_heap(tool: &super::ToolRecord) -> usize {
     tool.id.capacity() + call_heap(&tool.call) + value_heap(&tool.output)
 }
 
+fn execution_heap(call: &super::executions::Observation) -> usize {
+    call.heap_bytes() + call.indexed_id_bytes()
+}
+
 // 向量的已有记录只在每个文件/每轮入口遍历一次；每行仅计量新增尾部。
 // 其余有界映射与元数据直接重估，正文清空后立即释放其预算。
 pub(super) struct Meter {
     events: usize,
     tools: usize,
+    executions: usize,
     event_heap: usize,
     tool_heap: usize,
+    execution_heap: usize,
 }
 
 impl Meter {
@@ -506,13 +547,18 @@ impl Meter {
         Self {
             events: state.events.len(),
             tools: state.tools.len(),
+            executions: state.execution_calls.len(),
             event_heap: state.events.iter().map(event_heap).sum(),
             tool_heap: state.tools.iter().map(tool_heap).sum(),
+            execution_heap: state.execution_calls.iter().map(execution_heap).sum(),
         }
     }
 
     pub(super) fn refresh(&mut self, state: &mut FileState, cursor_bytes: usize) {
-        if state.events.len() < self.events || state.tools.len() < self.tools {
+        if state.events.len() < self.events
+            || state.tools.len() < self.tools
+            || state.execution_calls.len() < self.executions
+        {
             *self = Self::new(state);
         } else {
             self.event_heap += state.events[self.events..]
@@ -523,8 +569,13 @@ impl Meter {
                 .iter()
                 .map(tool_heap)
                 .sum::<usize>();
+            self.execution_heap += state.execution_calls[self.executions..]
+                .iter()
+                .map(execution_heap)
+                .sum::<usize>();
             self.events = state.events.len();
             self.tools = state.tools.len();
+            self.executions = state.execution_calls.len();
         }
         let strings = [
             &state.session,
@@ -533,6 +584,14 @@ impl Meter {
             &state.provider,
             &state.role,
         ];
+        state.execution_charge = state.execution_calls.capacity()
+            * std::mem::size_of::<super::executions::Observation>()
+            + self.execution_heap
+            + state.execution_by_id.capacity() * (std::mem::size_of::<(String, usize)>() + 32)
+            + state.execution_running.len() * (std::mem::size_of::<(u64, usize)>() + 32)
+            + state.execution_polls.capacity()
+                * (std::mem::size_of::<(String, (String, i64, u64))>() + 32)
+            + state.execution_poll_bytes;
         state.retained_charge = std::mem::size_of::<FileState>()
             + cursor_bytes
             + state.pending.capacity()
@@ -781,6 +840,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tracked_dense_tool_output_uses_metadata_and_does_not_block_token() {
+        for compressed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let timestamp = Local::now().to_rfc3339();
+            let call = json!({"type":"response_item", "timestamp":timestamp,"payload":{
+                "type":"function_call","call_id":"tracked","name":"apply_patch"
+            }});
+            let output = json!({"type":"response_item", "timestamp":timestamp,"payload":{
+                "type":"function_call_output","call_id":"tracked",
+                "output":{"exit_code":2,"diff":vec![Value::Null;100_000]}
+            }});
+            let text = format!(
+                "{}{call}\n{output}\n{}\n",
+                rollout(SESSION, 1..=1, false),
+                token_row(2, &timestamp)
+            );
+            let path = fixture(temp.path(), "tracked-large", compressed, &text);
+            let mut state = FileState::default();
+            let mut budget = Budget::new(std::iter::empty());
+            budget.used.bytes = 48 * 1024 * 1024;
+            assert!(
+                state
+                    .read_with_budget(&path, cutoff(), &mut budget)
+                    .unwrap()
+            );
+            assert_events(&state, 1..=2);
+            assert_eq!(state.execution_calls.len(), 1);
+            assert!(!state.execution_truncated);
+            assert!(!state.activity_truncated);
+        }
+    }
+
+    #[test]
+    fn full_execution_budget_does_not_spend_token_or_skill_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let timestamp = Local::now().to_rfc3339();
+        let ordinary = json!({"type":"response_item","timestamp":timestamp,"payload":{
+            "type":"function_call","call_id":"ordinary","name":"apply_patch"
+        }});
+        let text = format!(
+            "{}{ordinary}\n{}\n",
+            rollout(SESSION, 1..=1, true),
+            token_row(2, &timestamp)
+        );
+        let path = fixture(temp.path(), "separate-execution", false, &text);
+        let mut state = FileState::default();
+        let mut budget = Budget::new(std::iter::empty());
+        budget.used.execution_bytes = budget.execution_limit;
+        assert!(
+            state
+                .read_with_budget(&path, cutoff(), &mut budget)
+                .unwrap()
+        );
+        assert_eq!(state.calls.len(), 1, "Skill capture remains available");
+        assert!(state.execution_calls.is_empty());
+        assert!(state.execution_truncated);
+        assert!(!state.activity_truncated);
+        assert_events(&state, 1..=2);
+    }
+
+    #[test]
+    fn token_only_scan_does_not_index_tool_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(
+            temp.path(),
+            "token-only-tools",
+            false,
+            &rollout(SESSION, 1..=2, true),
+        );
+        let mut state = FileState::default();
+        let mut budget = Budget::new(std::iter::empty()).token_only();
+        assert!(
+            state
+                .read_with_budget(&path, cutoff(), &mut budget)
+                .unwrap()
+        );
+        assert_events(&state, 1..=2);
+        assert!(state.tools.is_empty());
+        assert!(state.calls.is_empty());
+        assert!(state.execution_calls.is_empty());
+        assert!(state.execution_polls.is_empty());
+        assert_eq!(state.execution_charge, 0);
+    }
+
     fn pressured_budget(activity_limit: usize) -> Budget {
         let mut budget = Budget::new(std::iter::empty());
         budget.used.bytes = 60 * 1024 * 1024;
@@ -791,13 +935,13 @@ mod tests {
     #[test]
     fn native_receipt_reserves_parse_memory_for_long_ids() {
         let row = br#"{"type":"token_usage_record","payload":{"usage":{}}}"#;
-        assert!(parse_reserve(row, true) > LINE_OVERHEAD);
+        assert!(parse_reserve(row, true, None) > LINE_OVERHEAD);
         let long = json!({
             "type": "token_usage_record",
             "payload": {"usage": {}, "response_id": "x".repeat(10_000)}
         })
         .to_string();
-        assert!(parse_reserve(long.as_bytes(), true) > LINE_OVERHEAD);
+        assert!(parse_reserve(long.as_bytes(), true, None) > LINE_OVERHEAD);
     }
 
     #[test]
@@ -809,23 +953,32 @@ mod tests {
             "custom_tool_call_output",
         ] {
             let row = json!({"type":"response_item", "payload":{"type":kind,"call_id":"id","data":"x".repeat(1024)}}).to_string();
-            assert_eq!(parse_reserve(row.as_bytes(), true), LINE_OVERHEAD);
-            assert!(parse_reserve(row.as_bytes(), false) > LINE_OVERHEAD);
+            assert_eq!(parse_reserve(row.as_bytes(), true, None), LINE_OVERHEAD);
+            assert!(parse_reserve(row.as_bytes(), false, None) > LINE_OVERHEAD);
         }
         for row in [
             json!({"type":"response_item","timestamp":42,"payload":{"type":"function_call","data":"x".repeat(1024)}}),
             json!({"type":"response_item","ordinal":"bad","payload":{"type":"function_call","data":"x".repeat(1024)}}),
         ] {
             let row = row.to_string();
-            assert_eq!(parse_reserve(row.as_bytes(), true), LINE_OVERHEAD);
+            assert_eq!(parse_reserve(row.as_bytes(), true, None), LINE_OVERHEAD);
             assert!(!skips_tool_before_parsing(row.as_bytes()));
         }
         for row in [
             json!({"type":"response_item","payload":{"type":"function_call","call_id":42,"data":"x".repeat(1024)}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","id":42,"data":"x".repeat(1024)}}),
             json!({"type":"event_msg","payload":{"type":"token_count","info":null,"data":"x".repeat(1024)}}),
         ] {
             let row = row.to_string();
-            assert!(parse_reserve(row.as_bytes(), true) > LINE_OVERHEAD);
+            assert!(parse_reserve(row.as_bytes(), true, None) > LINE_OVERHEAD);
+        }
+        for row in [
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"escaped\\id","data":"x".repeat(1024)}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","id":"escaped\\id","data":"x".repeat(1024)}}),
+        ] {
+            let row = row.to_string();
+            assert_eq!(parse_reserve(row.as_bytes(), true, None), LINE_OVERHEAD);
+            assert!(skips_tool_before_parsing(row.as_bytes()));
         }
     }
 
@@ -976,7 +1129,7 @@ mod tests {
                 let target = match case {
                     "activity_allowed" => {
                         json!({"type":"response_item", "timestamp":timestamp, "payload":{
-                            "type":"function_call", "call_id":"test-call", "name":"test",
+                            "type":"function_call", "call_id":"test-call", "name":"read_file",
                             "arguments":"x".repeat(200 * 1024)
                         }})
                     }
