@@ -434,6 +434,9 @@ pub(super) struct VerifiedAttribution {
     at: i64,
     request: RequestEvidence,
     rejected: bool,
+    // 旧缓存只保存 rejected，缺少原因时不能推断为计数歧义。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ambiguity_rejected: bool,
     #[serde(default, skip_serializing_if = "is_legacy_request_proof")]
     version: u8,
 }
@@ -470,6 +473,10 @@ impl RequestEvidenceCache {
             if let Some(previous) = self.verified.get_mut(&id) {
                 if *previous != saved {
                     previous.rejected = true;
+                    previous.ambiguity_rejected &= (!saved.rejected || saved.ambiguity_rejected)
+                        && previous.key == saved.key
+                        && previous.at == saved.at
+                        && previous.request.merge_observation(&saved.request).is_some();
                 }
             } else {
                 self.verified.insert(id, saved);
@@ -480,6 +487,7 @@ impl RequestEvidenceCache {
     fn reject_conflicting_event(&mut self, event: &UsageEvent) {
         if let Some(saved) = self.verified.get_mut(&event.id) {
             saved.rejected = true;
+            saved.ambiguity_rejected = false;
         } else if let Ok(at) = DateTime::parse_from_rfc3339(&event.timestamp) {
             self.verified.insert(
                 event.id,
@@ -494,6 +502,7 @@ impl RequestEvidenceCache {
                     at: at.timestamp_millis(),
                     request: RequestEvidence::default(),
                     rejected: true,
+                    ambiguity_rejected: false,
                     version: 1,
                 },
             );
@@ -856,6 +865,9 @@ impl RequestEvidenceCache {
         aliases: &BTreeMap<String, String>,
         cache: Option<&provider_cache::ProviderCache>,
     ) -> Value {
+        use codex_plus_core::request_log::{
+            FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
+        };
         let aliases = RequestSessionAliases::new(aliases);
         let cutoff = provider_cache::ProviderCache::since(
             Local::now().date_naive() - Days::days(RETENTION_DAYS - 1),
@@ -874,7 +886,9 @@ impl RequestEvidenceCache {
                 blocked.insert(record.id.clone());
             }
         }
-        let current: HashSet<_> = requests.keys().cloned().collect();
+        let current: HashMap<_, _> = self.records.iter().enumerate()
+            .map(|(i, record)| (record.id.clone(), i))
+            .collect();
         let mut legacy_zero_proofs = HashMap::new();
         for (event_id, saved) in &self.verified {
             // 旧版已验过的零只用于原事件；未知零不能为其他事件建立证明。
@@ -1041,9 +1055,10 @@ impl RequestEvidenceCache {
                 }
             }
             for request in &requests {
-                if request.final_response_evidence.as_deref()
-                    == Some(codex_plus_core::request_log::FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
-                    && request.known_cached().is_none()
+                if matches!(
+                    request.final_response_evidence.as_deref(),
+                    Some(FINAL_RESPONSE_EVIDENCE_V1 | FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                )
                     && let Some(id) = request.final_response_id.as_deref()
                     && seen.contains(id)
                     && !repeated_response_ids.contains(id)
@@ -1082,7 +1097,8 @@ impl RequestEvidenceCache {
         let mut supplier_only = 0usize;
         let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
-        for (event, evidence) in events.iter_mut().zip(&event_keys) {
+        let mut supplier_fallbacks = Vec::new();
+        for (index, (event, evidence)) in events.iter_mut().zip(&event_keys).enumerate() {
             // 请求日志没有轮次身份，不能把旧证明复用于拆分后的碰撞事件。
             if self.collision_families.contains(&event.original_id) {
                 continue;
@@ -1094,8 +1110,14 @@ impl RequestEvidenceCache {
             if let Some(saved) = self.verified.get_mut(&event.id) {
                 if !unknown_provider(&event.provider) && event.provider != saved.request.relay_id {
                     saved.rejected = true;
+                    saved.ambiguity_rejected = false;
+                    event.provider.clear();
+                    event.context_conflicts.provider = true;
+                    direct_conflicts += 1;
+                    continue;
                 }
             }
+            let mut delayed_pair = None;
             if self.captured_id_check_error.is_none()
                 && unknown_provider(&event.provider)
                 && !event.inherited
@@ -1104,15 +1126,12 @@ impl RequestEvidenceCache {
                 && !self
                     .verified
                     .get(&event.id)
-                    .is_some_and(|saved| saved.rejected)
+                    .is_some_and(|saved| saved.rejected && !saved.ambiguity_rejected)
                 && let Some(cache) = cache
                 && let Some(native) = event.native_response_id.as_ref()
                 && let Some(at) = native.delayed_at
                 && !repeated_response_ids.contains(&*native.id)
             {
-                use codex_plus_core::request_log::{
-                    FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
-                };
                 // 回执已按同一文件和轮次配对，只在终态时间附近查这个响应 ID。
                 // 不把较早的请求加入常规计数匹配，也不重新记账。
                 let since = at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
@@ -1160,7 +1179,22 @@ impl RequestEvidenceCache {
                     Ok(Some(request))
                 })();
                 match proof {
+                    // 只有此前保存的同一请求可以按完整回执重新核对原计量。
+                    Ok(Some(request)) if self.verified.get(&event.id)
+                        .is_some_and(|saved| saved.request.id == request.id)
+                        && native.full_counts
+                        && request.valid_request_counts()
+                        && request.final_response_evidence.as_deref() == Some(FINAL_RESPONSE_EVIDENCE_V1)
+                        && request.timestamp_ms.abs_diff(at) <= REQUEST_MATCH_WINDOW_MS as u64
+                        && evidence.as_ref().is_some_and(|(_, event_at)| {
+                            request.timestamp_ms.abs_diff(*event_at) <= DELAYED_REQUEST_MATCH_WINDOW_MS as u64
+                        }) => {
+                        delayed_pair = Some(request.id);
+                    }
                     Ok(Some(request)) => {
+                        if self.verified.get(&event.id).is_some_and(|saved| saved.rejected) {
+                            continue;
+                        }
                         let name = names.entry(request.relay_id.clone()).or_default();
                         if name.trim().is_empty() {
                             *name = request.provider_name().to_owned();
@@ -1174,6 +1208,7 @@ impl RequestEvidenceCache {
                     Err(_) => delayed_supplier_lookup_failed = true,
                 }
             }
+            let mut terminal_request = None;
             if self.captured_id_check_error.is_none()
                 && !event.count_uncertain
                 && !event.count_incomplete
@@ -1194,9 +1229,22 @@ impl RequestEvidenceCache {
                 && request.usage.is_some_and(|usage| {
                     usage.input_tokens == Some(event.delta.input_tokens)
                         && usage.output_tokens == Some(event.delta.output_tokens)
+                        && (!event.delta.cached_known
+                            || request
+                                .known_cached()
+                                .is_none_or(|cached| cached == event.delta.cached_input_tokens))
                 })
-                && DateTime::parse_from_rfc3339(&event.timestamp)
-                    .is_ok_and(|at| request.started_at_ms <= at.timestamp_millis())
+                && DateTime::parse_from_rfc3339(&event.timestamp).is_ok_and(|at| {
+                    let at = at.timestamp_millis();
+                    let supplier_only = request.final_response_evidence.as_deref()
+                        == Some(FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                        && request.known_cached().is_none();
+                    request.started_at_ms <= at
+                        && (supplier_only
+                            || !native.full_counts
+                                && request.valid_request_counts()
+                                && request.timestamp_ms.abs_diff(at) <= REQUEST_MATCH_WINDOW_MS as u64)
+                })
             {
                 // 双端终态身份只确认实际供应商，不补造缓存计数或改写原生模型。
                 if !unknown_provider(&event.provider) && event.provider != request.relay_id {
@@ -1204,16 +1252,16 @@ impl RequestEvidenceCache {
                     event.context_conflicts.provider = true;
                     self.reject_conflicting_event(event);
                     direct_conflicts += 1;
-                } else {
-                    event.provider.clone_from(&request.relay_id);
-                    event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
-                    let name = names.entry(event.provider.clone()).or_default();
-                    if name.trim().is_empty() {
-                        *name = request.provider_name().to_owned();
-                    }
-                    supplier_only += 1;
+                    continue;
                 }
-                continue;
+                let no_cached = request.known_cached().is_none();
+                if no_cached || unknown_provider(&event.provider) {
+                    supplier_fallbacks.push((index, *request));
+                }
+                if no_cached {
+                    continue;
+                }
+                terminal_request = Some(request.id.as_str());
             }
             if self.captured_id_check_error.is_some()
                 || event.count_uncertain
@@ -1227,6 +1275,11 @@ impl RequestEvidenceCache {
             }
             let mut uncertain_competition = false;
             let mut paired_receipt = false;
+            let mut count_ambiguity = false;
+            let saved_request = self
+                .verified
+                .get(&event.id)
+                .map(|saved| saved.request.id.as_str());
             let candidate = evidence.as_ref().and_then(|(key, at)| {
                 let entries = request_index.get(&key.counts_key())?;
                 let start = entries.partition_point(|(time, _)| {
@@ -1238,7 +1291,7 @@ impl RequestEvidenceCache {
                 let paired_index = event
                     .native_response_id
                     .as_ref()
-                    .filter(|native| native.full_counts && native.delayed_at.is_none())
+                    .filter(|native| native.full_counts && (native.delayed_at.is_none() || delayed_pair.is_some()))
                     .and_then(|native| {
                         if event.inherited
                             || repeated_response_ids.contains(&*native.id)
@@ -1251,26 +1304,30 @@ impl RequestEvidenceCache {
                         entries[start..end].iter().find_map(|&(_, i)| {
                             let request = &requests[i];
                             (request.thread_id == event.session
+                                && delayed_pair.as_ref().is_none_or(|id| id == &request.id)
                                 && request.final_response_id.as_deref() == Some(&*native.id)
                                 && request.final_response_evidence.as_deref()
                                     == Some("final-response-v1")
                                 && request.valid_request_counts()
                                 && request.started_at_ms <= *at
-                                && request.timestamp_ms.abs_diff(*at)
-                                    <= REQUEST_MATCH_WINDOW_MS as u64)
+                                && request.timestamp_ms <= at.saturating_add(REQUEST_MATCH_WINDOW_MS))
                                 .then_some(i)
                         })
                     });
                 let i = match paired_index {
                     Some(i) => i,
                     None if end - start == 1 => entries[start].1,
-                    None => return None,
+                    None => {
+                        count_ambiguity = entries[start..end]
+                            .iter()
+                            .any(|&(_, i)| saved_request == Some(requests[i].id.as_str()));
+                        return None;
+                    }
                 };
                 let request = &requests[i];
                 let native_id = event
                     .native_response_id
                     .as_ref()
-                    .filter(|proof| proof.full_counts)
                     .map(|proof| &*proof.id);
                 let final_id = request.final_response_id.as_deref();
                 let terminal =
@@ -1282,21 +1339,7 @@ impl RequestEvidenceCache {
                 {
                     return None;
                 }
-                let paired = !event.inherited
-                    && request.thread_id == event.session
-                    && terminal
-                    && event
-                        .native_response_id
-                        .as_ref()
-                        .is_some_and(|proof| proof.delayed_at.is_none())
-                    && native_id.is_some()
-                    && native_id == final_id
-                    && request.valid_request_counts()
-                    && request.started_at_ms <= *at
-                    && request.timestamp_ms.abs_diff(*at) <= REQUEST_MATCH_WINDOW_MS as u64
-                    && event
-                        .last
-                        .is_some_and(|last| last.cached_known && last.same_counts(event.delta));
+                let paired = paired_index.is_some();
                 if let Some(records) = uncertain_requests.get(&key.session) {
                     let start = records.partition_point(|record| {
                         record.timestamp_ms < at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
@@ -1340,9 +1383,11 @@ impl RequestEvidenceCache {
                     }
                 }
                 if delayed_reverse[i] != 1 && !paired {
+                    count_ambiguity = delayed_reverse[i] > 1
+                        && saved_request == Some(request.id.as_str());
                     return None;
                 }
-                if request.timestamp_ms.abs_diff(*at) <= REQUEST_MATCH_WINDOW_MS as u64 {
+                if paired || request.timestamp_ms.abs_diff(*at) <= REQUEST_MATCH_WINDOW_MS as u64 {
                     paired_receipt = paired;
                     return Some((i, false));
                 }
@@ -1351,7 +1396,7 @@ impl RequestEvidenceCache {
                     && request.attempts == Some(1)
                     && request.auto_retries == Some(0))
                 .then_some((i, true))
-            });
+            }).filter(|&(i, _)| terminal_request.is_none_or(|id| requests[i].id == id));
             if let Some(saved) = self.verified.get_mut(&event.id) {
                 let mut saved_key = saved.key.clone();
                 if unknown_model(&saved_key.model) {
@@ -1363,22 +1408,41 @@ impl RequestEvidenceCache {
                 if let Some(session) = &saved_session {
                     saved_key.session.clone_from(session);
                 }
-                if saved_session.is_none()
+                let contradicted = saved_session.is_none()
                     || evidence
                         .as_ref()
                         .is_none_or(|(key, at)| *key != saved_key || *at != saved.at)
                     || blocked.contains(&saved.request.id)
-                    || !uncertain_competition
+                    || saved.request.final_response_id.as_deref().is_some_and(|id| {
+                        repeated_response_ids.contains(id)
+                            || event
+                                .native_response_id
+                                .as_ref()
+                                .is_some_and(|native| native.id.as_ref() != id)
+                    });
+                if contradicted || !uncertain_competition
+                        && terminal_request != Some(saved.request.id.as_str())
                         && candidate.is_none_or(|(i, _)| {
                             requests[i].merge_observation(&saved.request).is_none()
                         })
                 {
+                    saved.ambiguity_rejected = !contradicted && candidate.is_none()
+                        && (saved.ambiguity_rejected || !saved.rejected && count_ambiguity);
                     saved.rejected = true;
-                } else if let Some((i, _)) = candidate
-                    && let Some(std::borrow::Cow::Owned(merged)) =
-                        saved.request.merge_observation(&requests[i])
-                {
-                    saved.request = merged;
+                } else if let Some((i, _)) = candidate {
+                    let request = &requests[i];
+                    if saved.rejected && saved.ambiguity_rejected && paired_receipt
+                        && current.get(&request.id).is_some_and(|&n| {
+                            let observed = &self.records[n];
+                            observed.valid_request_counts() && observed.final_response_id == request.final_response_id
+                        })
+                    {
+                        saved.rejected = false;
+                        saved.ambiguity_rejected = false;
+                    }
+                    if let Some(std::borrow::Cow::Owned(merged)) = saved.request.merge_observation(request) {
+                        saved.request = merged;
+                    }
                 }
             }
             if uncertain_competition {
@@ -1408,6 +1472,7 @@ impl RequestEvidenceCache {
             {
                 if let Some(saved) = self.verified.get_mut(&event.id) {
                     saved.rejected = true;
+                    saved.ambiguity_rejected = false;
                 }
                 continue;
             }
@@ -1475,6 +1540,7 @@ impl RequestEvidenceCache {
                         at: *at,
                         request: request.clone(),
                         rejected: false,
+                        ambiguity_rejected: false,
                         version: 1,
                     },
                 );
@@ -1499,7 +1565,24 @@ impl RequestEvidenceCache {
                 delayed_events += 1;
                 delayed_tokens = delayed_tokens.saturating_add(event.delta.total_tokens);
             }
-            retained += usize::from(!current.contains(&request.id));
+            retained += usize::from(!current.contains_key(&request.id));
+        }
+        // 先保留能够独立复核的精确计量，剩余回执仅补供应商。
+        for (i, request) in supplier_fallbacks {
+            let event = &mut events[i];
+            if event.context_conflicts.any()
+                || event.provider_source.as_deref() == Some("request-log-exact")
+                || self.verified.get(&event.id).is_some_and(|saved| saved.rejected)
+            {
+                continue;
+            }
+            event.provider.clone_from(&request.relay_id);
+            event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
+            let name = names.entry(event.provider.clone()).or_default();
+            if name.trim().is_empty() {
+                *name = request.provider_name().to_owned();
+            }
+            supplier_only += 1;
         }
         for id in missing_names {
             let name = names.entry(id.clone()).or_default();
