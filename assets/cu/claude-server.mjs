@@ -1498,8 +1498,11 @@ async function dispatchAppAction(bundleId, args, intent) {
       );
     }
     aimedElement = el;
-    winPt = { x: (el.x ?? 0) + (el.w ?? 0) / 2, y: (el.y ?? 0) + (el.h ?? 0) / 2 };
-    intent = { ...intent, aimedAtListedElement: { role: el.role, title: el.title ?? null } };
+    // 用元素在窗口逻辑坐标系中的中心点定位（captureWindow 在短命 worker 中运行，主进程不传跨进程失效的 elementListId）
+    winPt = {
+      x: (Number(el.x) || 0) + (Number(el.w) || 0) / 2,
+      y: (Number(el.y) || 0) + (Number(el.h) || 0) / 2,
+    };
   } else if (Array.isArray(args.coordinate)) {
     if (!snap) {
       // 没有缓存截图时直接按窗口逻辑点处理
