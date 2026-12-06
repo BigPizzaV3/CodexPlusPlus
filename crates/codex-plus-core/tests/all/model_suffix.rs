@@ -683,7 +683,7 @@ fn vendor_metadata_chain_matches_all_providers() {
     // 未配置窗口时，供应商元数据直接提供默认窗口与展示字段。
     assert!(requires_bundled_metadata_catalog("kimi-k3"));
     let entries = collect_catalog_entries(
-        "kimi-k3\nglm-5.3\nqwen3.8-max\ngrok-4.7\nMiniMax-M3",
+        "kimi-k3\nglm-5.3\nqwen3.8-max\ngrok-4.7\nMiniMax-M3\nMiniMax-M3.1-Flash",
         &HashMap::new(),
         &HashMap::new(),
         "",
@@ -726,6 +726,15 @@ fn vendor_metadata_chain_matches_all_providers() {
     assert_eq!(minimax["display_name"], "MiniMax-M3");
     assert_eq!(minimax["context_window"], 1_048_576);
     assert_eq!(effort_list(&minimax), vec!["none", "high"]);
+
+    let flash = find("MiniMax-M3.1-Flash");
+    assert_eq!(flash["display_name"], "MiniMax-M3.1-Flash");
+    assert_eq!(flash["context_window"], 1_048_576);
+    assert_eq!(flash["default_reasoning_level"], "max");
+    assert_eq!(
+        effort_list(&flash),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
 }
 
 fn effort_list(model: &serde_json::Value) -> Vec<&str> {
