@@ -420,6 +420,7 @@ export const EN_PLAIN: Record<string, string> = {
   "对话造拓展已接入": "Build-by-chat connected",
   "Codex++ 自带的功能，开关与参数在 Codex 里的「Codex++」设置页管理": "Features shipped with Codex++; toggles and options live on the Codex++ settings page inside Codex",
   "资源超限": "Assets too large",
+  "兼容性提示": "Compatibility notice",
   "已安装的拓展被下架": "Installed extensions were delisted",
   "GitHub 星数": "GitHub stars",
   "安装前会列出它要的全部权限": "All requested permissions are listed before installing",

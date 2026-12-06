@@ -878,6 +878,10 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
     pkg?.skippedAssets?.length
       ? { text: tf("资源超出大小上限未加载：{0}", [pkg.skippedAssets.join("、")]), tone: "warn" as const, title: pkg.skippedAssets.join("\n"), badge: t("资源超限") }
       : null,
+    // 非阻塞兼容性提示：脚本照常加载，只在这里说明它可能改写页面原生文本节点。
+    script.compatWarning
+      ? { text: t("兼容性提示"), tone: "warn" as const, title: script.compatWarning, badge: t("兼容性提示") }
+      : null,
     // 两个拓展顶替同一页时先声明的生效：这里说清哪一页没顶替上、被谁抢先。
     ...overrideConflicts.map((conflict) => ({
       text: tf("顶替「{0}」未生效：已被「{1}」顶替", [conflict.routes.map(managerRouteLabel).join("、"), conflict.by]),

@@ -415,6 +415,8 @@ export type UserScriptInventory = {
     error: string;
     /** 只含清单本身的问题，空串表示清单没问题；管理器页面能不能用只看这一项。旧版后端没有。 */
     manifestError?: string;
+    /** 非阻塞兼容性提示（如改写页面原生文本节点可能触发错误页）；空串表示没有。脚本照常加载。 */
+    compatWarning?: string;
     market_id?: string;
     version?: string;
     installed?: boolean;

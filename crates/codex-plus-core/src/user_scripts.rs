@@ -1750,17 +1750,16 @@ impl UserScriptManager {
                     .package
                     .as_ref()
                     .and_then(|package| package.error.as_deref());
-                let compat_error = script.compat_error.as_deref();
-                let blocked_error = package_error.or(compat_error);
+                let compat_warning = script.compat_warning.as_deref();
                 let fallback_status = if !config.enabled || !script.enabled {
                     "disabled"
-                } else if blocked_error.is_some() {
+                } else if package_error.is_some() {
                     "failed"
                 } else {
                     "not_loaded"
                 };
                 let live = runtime_scripts.and_then(|items| items.get(&script.key));
-                let status = if fallback_status == "disabled" || blocked_error.is_some() {
+                let status = if fallback_status == "disabled" || package_error.is_some() {
                     fallback_status
                 } else {
                     live.and_then(|item| item.get("status").and_then(Value::as_str))
@@ -1768,7 +1767,7 @@ impl UserScriptManager {
                 };
                 let error = if fallback_status == "disabled" {
                     ""
-                } else if let Some(error) = blocked_error {
+                } else if let Some(error) = package_error {
                     error
                 } else {
                     live.and_then(|item| item.get("error").and_then(Value::as_str))
@@ -1787,6 +1786,8 @@ impl UserScriptManager {
                     "replacedBy": script.replaced_by,
                     "status": status,
                     "error": error,
+                    // 非阻塞兼容性提示（#3495/#3496）：脚本照常注入，在管理页提示给用户。
+                    "compatWarning": compat_warning.unwrap_or(""),
                     // 只是清单本身的问题（坏 JSON、版本不兼容……）。`error` 还混着页面里运行时报的错，
                     // 管理器判断「这个拓展的清单能不能用」（它的管理器页面、侧栏入口）要看这一项。
                     "manifestError": package_error.unwrap_or(""),
@@ -1882,11 +1883,11 @@ impl UserScriptManager {
                 package
             });
             let enabled = config.scripts.get(&key).copied().unwrap_or(true);
-            // 单文件脚本注入前做兼容性检查：改写 React 文本节点的旧汉化脚本会让主窗口进错误页。
-            let compat_error = if package.is_none() && enabled {
+            // 单文件脚本的 React 文本覆写兼容性检查（issue #3495）：非阻塞，只在管理页给出提示。
+            let compat_warning = if package.is_none() {
                 fs::read_to_string(&path)
                     .ok()
-                    .and_then(|script_source| react_text_override_error(&script_source))
+                    .and_then(|script_source| react_text_override_warning(&script_source))
             } else {
                 None
             };
@@ -1901,7 +1902,7 @@ impl UserScriptManager {
                 path,
                 package,
                 replaced_by: None,
-                compat_error,
+                compat_warning,
             });
         }
         Ok(())
@@ -1918,8 +1919,9 @@ struct UserScriptFile {
     package: Option<ExtensionPackage>,
     /// 官方拓展包被哪个启用中的拓展包顶替（那个包的 `replaces` 写了它接替的原内置拓展 id）；顶替时 `enabled` 为 false。
     replaced_by: Option<String>,
-    /// 兼容性拦截原因（见 `react_text_override_error`）：非空的单文件脚本不注入，原因在管理页显示。
-    compat_error: Option<String>,
+    /// 兼容性警告（见 [`react_text_override_warning`]）：非阻塞，管理页展示给用户看的提示；
+    /// 有警告也照常注入（维护者复审 #3496 要求不要因泛化启发式禁掉合法脚本）。
+    compat_warning: Option<String>,
 }
 
 /// 一个拓展包：目录 + `codexpp.json`。
@@ -3367,40 +3369,102 @@ fn resolve_package_entry(root: &std::path::Path, entry: &str) -> anyhow::Result<
 type BrokenScripts = BTreeMap<String, String>;
 
 /// 旧式汉化脚本兼容性检查（issue #3495）：脚本一边用 `MutationObserver` 盯着 DOM 变化、
-/// 一边直接给元素写 `innerText`/`textContent`/`innerHTML`/`outerHTML`，就会把 React 管理的
-/// 子节点整个换掉。React 后续更新时 `removeChild` 撞上被换掉的节点，主窗口直接进
-/// 「ChatGPT hit a snag」错误页。这类单文件脚本注入前拦下，让它在管理页显示原因；
-/// 想要中文界面请使用 Codex 内置中文语言设置，翻译类脚本应避免改写 React 管理的节点。
-/// 这是启发式检查：只要求两处特征同时出现，不追踪赋值是否真的发生在 observer 回调里。
-fn react_text_override_error(source: &str) -> Option<String> {
-    let observes_dom = source.contains("new MutationObserver");
-    let overrides_text = [
-        ".innerText =",
-        ".textContent =",
-        ".innerHTML =",
-        ".outerHTML =",
-    ]
-    .iter()
-    .any(|needle| source.contains(needle));
-    if observes_dom && overrides_text {
-        Some(
-            "兼容性：脚本在监听 DOM 变化的同时直接改写 React 管理的文本节点（innerText/textContent/innerHTML），\
-             会让 Codex 页面反复进入错误页（issue #3495）。这个脚本没有被注入；\
-             请改用 Codex 内置中文语言设置（codexAppForceChineseLocale），\
-             或改写脚本避免替换 React 管理的节点。"
-                .to_string(),
-        )
-    } else {
-        None
-    }
-}
-
-/// 一个脚本进注入包的源码；停用的、兼容性拦截的、清单不合法或版本不兼容的包不注入（原因在管理页显示），返回 None。
-fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
-    if !script.enabled {
+/// 一边直接给**页面原生元素**写 `innerText`/`textContent`/`innerHTML`/`outerHTML`，就会把
+/// React 管理的子节点整个换掉。React 后续更新时 `removeChild` 撞上被换掉的节点，主窗口直接进
+/// 「ChatGPT hit a snag」错误页。
+///
+/// 这是**非阻塞**兼容性警告，不是注入拦截（维护者复审 #3496）：绝大多数正常的 DOM 增强脚本
+/// 也会用 `MutationObserver` 监听路由、然后给 `document.createElement(...)` 建的自己的节点写
+/// `textContent`，它们完全不碰 React 文本节点，误杀面太大。所以这里只报告、不禁用，由用户在
+/// 管理页看到原因后自行决定。
+///
+/// 判定尽量收窄，只认「遍历/查询页面原生元素并覆写文本」的组合：
+/// - 必须同时出现 `MutationObserver` 与文本覆写；
+/// - 覆写必须不是写给自己用 `createElement` 建出来的节点（按变量名识别，跨行也认）；
+/// - 允许压缩代码的无空格写法（`el.innerText=to`）；
+/// - `==`/`===`/`=>` 这类比较或箭头不算赋值。
+fn react_text_override_warning(source: &str) -> Option<String> {
+    let observes_dom = source.contains("MutationObserver");
+    if !observes_dom {
         return None;
     }
-    if script.compat_error.is_some() {
+    let self_created = self_created_element_vars(source);
+    let overrides_page_text = source.lines().any(|line| {
+        text_override_target(line).is_some_and(|target| !self_created.iter().any(|var| var == &target))
+    });
+    overrides_page_text.then(|| {
+        "兼容性提示：脚本在监听 DOM 变化的同时直接改写了页面原生元素的文本（\
+         innerText/textContent/innerHTML），可能让 Codex 页面反复进入错误页（issue #3495）。\
+         脚本仍会正常加载；如果页面出现异常，可以先停用它。\
+         需要中文界面请使用 Codex 内置的中文语言设置（设置 → 强制中文界面），\
+         或让翻译脚本只改自己创建的节点。"
+            .to_string()
+    })
+}
+
+/// 该行是否给某元素的文本属性赋值；是的话返回被赋值的接收者表达式（去掉尾部成员访问），
+/// 例如 `btn.textContent = "x"` → `Some("btn")`。
+/// 同时接受 `el.innerText = x` 与压缩后的 `el.innerText=x`；`===`、`==`、`=>` 不算赋值。
+fn text_override_target(line: &str) -> Option<String> {
+    const PROPS: [&str; 4] = [".innerText", ".textContent", ".innerHTML", ".outerHTML"];
+    PROPS.iter().find_map(|prop| {
+        let (at, _) = line.match_indices(prop).find(|(at, _)| {
+            let rest = line[at + prop.len()..].trim_start();
+            rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>")
+        })?;
+        // 往前取接收者：从属性名往前收集标识符字符与成员访问的点。
+        let head = &line[..at];
+        let start = head
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$' || *ch == '.'))
+            .map(|(index, ch)| index + ch.len_utf8())
+            .unwrap_or(0);
+        Some(head[start..].trim().to_string())
+    })
+}
+
+/// 源码里 `const btn = document.createElement(...)` 这类自建节点的变量名。
+fn self_created_element_vars(source: &str) -> Vec<String> {
+    source
+        .match_indices("createElement")
+        .filter_map(|(at, _)| {
+            let head = &source[..at];
+            let equal = head.rfind('=')?;
+            // 排除 `==`、`===`、`=>`、`<=`、`>=`、`+=` 等非普通赋值。
+            let before = head[..equal].trim_end();
+            if before.ends_with('=')
+                || before.ends_with('>')
+                || before.ends_with('<')
+                || before.ends_with('!')
+                || before.ends_with('+')
+                || before.ends_with('-')
+                || before.ends_with('*')
+                || before.ends_with('/')
+            {
+                return None;
+            }
+            // `=` 与 `createElement` 之间只能是 `document.`（或 `window.document.`）。
+            let between = head[equal + 1..].trim();
+            if between != "document." && between != "window.document." {
+                return None;
+            }
+            let start = before
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$'))
+                .map(|(index, ch)| index + ch.len_utf8())
+                .unwrap_or(0);
+            let name = before[start..].trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// 一个脚本进注入包的源码；停用的、清单不合法或版本不兼容的包不注入（原因在管理页显示），返回 None。
+/// `compat_warning` 是非阻塞提示，不影响注入。
+fn enabled_script_source(script: &UserScriptFile) -> Option<String> {
+    if !script.enabled {
         return None;
     }
     match &script.package {
@@ -3579,8 +3643,8 @@ mod compat_tests {
     use super::*;
 
     #[test]
-    fn flags_scripts_that_override_react_text_nodes() {
-        // issue #3495 的旧汉化脚本模式。
+    fn warns_on_scripts_that_override_page_text_nodes() {
+        // issue #3495 的旧汉化脚本模式：听 DOM + 改页面原生元素文本。
         let harmful = r#"
             const observer = new MutationObserver(translate);
             observer.observe(document.body, { childList: true, subtree: true });
@@ -3590,21 +3654,54 @@ mod compat_tests {
               }
             }
         "#;
-        assert!(react_text_override_error(harmful).is_some());
+        assert!(react_text_override_warning(harmful).is_some());
 
-        // 只有 observer、没有直接改写文本节点的脚本不拦。
+        // 压缩写法也要命中。
+        assert!(react_text_override_warning(
+            "new MutationObserver(f).observe(document.body,{});el.innerText=to;"
+        )
+        .is_some());
+
+        // 只监听 DOM、不写文本的脚本不提示。
         assert!(
-            react_text_override_error(
+            react_text_override_warning(
                 "new MutationObserver(() => console.log('change')).observe(document.body, {});"
             )
             .is_none()
         );
-        // 只写文本、不监听 DOM 的脚本不拦。
-        assert!(react_text_override_error("el.textContent = 'hi';").is_none());
+        // 只写文本、不监听 DOM 的脚本不提示。
+        assert!(react_text_override_warning("el.textContent = 'hi';").is_none());
+
+        // 写自己 createElement 出来的节点是常见且合法的做法，不应提示（维护者复审）。
+        let self_owned = r#"
+            new MutationObserver(function () {
+              const btn = document.createElement("button");
+              btn.textContent = "快捷";
+              document.body.append(btn);
+            }).observe(document.body, { childList: true, subtree: true });
+        "#;
+        assert!(react_text_override_warning(self_owned).is_none());
+
+        // 只做比较（`===`）不改写文本的脚本不提示。
+        assert!(
+            react_text_override_warning(
+                "new MutationObserver(f).observe(document.body,{});if (el.textContent === 'a') { g(); }"
+            )
+            .is_none()
+        );
+
+        // 跨行识别自建节点：`const added = document.createElement(...)` 后换行赋值也不提示。
+        let self_owned_multiline = r#"
+            new MutationObserver(function () {
+              const added = document.createElement("span");
+              added.textContent = "hi";
+            }).observe(document.body, { childList: true, subtree: true });
+        "#;
+        assert!(react_text_override_warning(self_owned_multiline).is_none());
     }
 
     #[test]
-    fn blocked_scripts_are_not_injected_into_the_bundle() {
+    fn flagged_scripts_are_still_injected_and_surface_a_warning() {
         let temp = tempfile::tempdir().unwrap();
         let user_dir = temp.path().join("user");
         fs::create_dir_all(&user_dir).unwrap();
@@ -3622,14 +3719,73 @@ mod compat_tests {
 
         let blocks = manager.enabled_script_blocks().unwrap();
         let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        // 警告不阻塞注入（维护者复审 #3496：泛化启发式只作为提示）。
         assert!(
-            !keys.iter().any(|key| key.contains("zh-translate.user.js")),
-            "改写 React 文本节点的脚本不应进注入包：{keys:?}"
+            keys.iter().any(|key| key.contains("zh-translate.user.js")),
+            "有兼容性提示的脚本也应照常注入：{keys:?}"
         );
         assert!(
             keys.iter().any(|key| key.contains("harmless.user.js")),
             "无害脚本应照常注入：{keys:?}"
         );
+
+        // 管理页数据里能拿到提示，且 status 不是 failed。
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        let script_list = listed["scripts"].as_array().expect("scripts array");
+        let flagged = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("zh-translate"))
+            .expect("flagged script listed");
+        assert_eq!(flagged["status"], "not_loaded");
+        assert!(!flagged["compatWarning"].as_str().unwrap_or("").is_empty());
+        let quiet = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("harmless"))
+            .expect("harmless script listed");
+        assert_eq!(quiet["compatWarning"], "");
+    }
+
+    #[test]
+    fn extension_packages_are_exempt_from_the_compat_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("user");
+        let root = user_dir.join("zh-demo");
+        fs::create_dir_all(&root).unwrap();
+        // 拓展包的双处特征同样命中启发式，但包是维护者显式打包的，不做这条单文件提示。
+        fs::write(
+            root.join("codexpp.json"),
+            json!({
+                "id": "zh-demo",
+                "name": "Demo",
+                "renderer": ["renderer.js"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("renderer.js"),
+            "new MutationObserver(translate).observe(document.body, { childList: true, subtree: true });\nif (el.innerText === from) el.innerText = to;\n",
+        )
+        .unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user_dir,
+            temp.path().join("config.json"),
+        );
+
+        let blocks = manager.enabled_script_blocks().unwrap();
+        let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(keys.iter().any(|key| key.contains("zh-demo")), "拓展包应正常注入：{keys:?}");
+
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        let script_list = listed["scripts"].as_array().expect("scripts array");
+        let package = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("zh-demo"))
+            .expect("package listed");
+        assert_eq!(package["kind"], "package");
+        assert_eq!(package["compatWarning"], "");
+        assert_eq!(package["status"], "not_loaded");
     }
 }
 
