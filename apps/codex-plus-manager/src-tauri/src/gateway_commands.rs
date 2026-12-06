@@ -1909,6 +1909,83 @@ pub fn cancel_gateway_provider_test() -> CommandResult<()> {
     )
 }
 
+/// 进行中的推理档位验证：(序号, 中止函数)。同一时间只留一个，开始新的验证时中止上一个。
+static REASONING_PROBE_TASK: std::sync::Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>> =
+    std::sync::Mutex::new(None);
+static REASONING_PROBE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// 验证被用户取消时的提示；界面按 status `cancelled` 识别。
+const REASONING_PROBE_CANCELLED: &str = "验证已取消。";
+
+fn reasoning_probe_slot() -> std::sync::MutexGuard<'static, Option<(u64, Box<dyn FnOnce() + Send>)>>
+{
+    REASONING_PROBE_TASK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 验证一个模型的推理档位：逐档发一条最小请求（见 `gateway::probe`），
+/// 报出每档是「生效 / 接受但没思考 / 拒收」以及耗时和原因。
+///
+/// 只由用户在模型配置里手动触发；串行发送，遇到 401/403、连不上或超时会熔断剩余档位；
+/// 不写任何配置——要用验证结果收敛档位，由界面在用户二次确认后走既有的模型覆盖字段。
+/// 在后台任务里跑，可用 [`cancel_gateway_model_reasoning_probe`] 取消。
+#[tauri::command]
+pub async fn probe_gateway_model_reasoning_levels(
+    id: String,
+    model: String,
+    levels: Vec<String>,
+) -> CommandResult<Option<codex_plus_core::gateway::probe::ReasoningProbeReport>> {
+    let handle = tauri::async_runtime::spawn(async move {
+        let settings = SettingsStore::default().load().unwrap_or_default();
+        let gateway = GatewayStore::default().load()?;
+        codex_plus_core::gateway::probe::probe_reasoning_levels(
+            &settings, &gateway, &id, &model, &levels, None,
+        )
+        .await
+    });
+    let seq = REASONING_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let abort = handle.inner().abort_handle();
+    if let Some((_, previous)) = reasoning_probe_slot().replace((seq, Box::new(move || abort.abort())))
+    {
+        previous();
+    }
+    let joined = handle.await;
+    {
+        let mut slot = reasoning_probe_slot();
+        if slot.as_ref().is_some_and(|(current, _)| *current == seq) {
+            *slot = None;
+        }
+    }
+    match joined {
+        Ok(Ok(report)) => ok("验证完成。", Some(report)),
+        Ok(Err(error)) => failed(&format!("验证失败：{error:#}"), None),
+        Err(tauri::Error::JoinError(error)) if error.is_cancelled() => CommandResult {
+            status: "cancelled".to_string(),
+            message: REASONING_PROBE_CANCELLED.to_string(),
+            payload: None,
+        },
+        Err(error) => failed(&format!("验证失败：验证任务异常退出：{error}"), None),
+    }
+}
+
+/// 取消进行中的推理档位验证（关掉面板、点「取消」时调用）。没有进行中的验证时什么也不做。
+#[tauri::command]
+pub fn cancel_gateway_model_reasoning_probe() -> CommandResult<()> {
+    let cancelled = reasoning_probe_slot()
+        .take()
+        .map(|(_, abort)| abort())
+        .is_some();
+    ok(
+        if cancelled {
+            REASONING_PROBE_CANCELLED
+        } else {
+            "没有进行中的验证。"
+        },
+        (),
+    )
+}
+
 /// 只改供应商的价格与独立代理（在共享供应商的详情里编辑）。
 #[tauri::command]
 pub fn save_gateway_provider_extras(
