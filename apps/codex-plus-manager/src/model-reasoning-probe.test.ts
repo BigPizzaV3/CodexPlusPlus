@@ -19,6 +19,7 @@ function level(overrides: Partial<ReasoningLevelProbe>): ReasoningLevelProbe {
     totalMs: 1200,
     reasoningTokens: 96,
     sawReasoning: true,
+    reasoningChars: 120,
     error: "",
     ...overrides,
   };
@@ -65,11 +66,15 @@ test("推理档位验证：拒收给原因，能读到 token 就给数字", () =
     text: "上游没有报思考 token",
     args: [],
   });
-  // Anthropic 没有 reasoning token 字段，靠思考增量判断。
-  assert.deepEqual(reasoningLevelDetail(level({ reasoningTokens: null, sawReasoning: true })), {
-    text: "观察到思考",
-    args: [],
-  });
+  // Anthropic 没有 reasoning token 字段，靠思考增量 + 文本长度判断。
+  assert.deepEqual(
+    reasoningLevelDetail(level({ reasoningTokens: null, sawReasoning: true, reasoningChars: 88 })),
+    { text: "观察到思考（{0} 字符）", args: ["88"] },
+  );
+  assert.deepEqual(
+    reasoningLevelDetail(level({ reasoningTokens: null, sawReasoning: true, reasoningChars: 0 })),
+    { text: "观察到思考", args: [] },
+  );
   assert.deepEqual(reasoningLevelDetail(level({ reasoningTokens: null, sawReasoning: false })), {
     text: "没有观察到思考",
     args: [],
@@ -114,7 +119,21 @@ test("推理档位验证：接在思考等级弹窗里，且保留「会花 toke
   // 手动触发 + 事先说明会产生 token 消耗。
   assert.match(panel, /probe_gateway_model_reasoning_levels/);
   assert.match(panel, /可能产生少量 Token 消耗/);
-  // 收敛档位必须二次确认，且中止用独立的取消命令。
+  // 收敛档位必须二次确认，中止用独立的取消命令，运行中要给「取消验证」。
   assert.match(panel, /appConfirm/);
   assert.match(panel, /cancel_gateway_model_reasoning_probe/);
+  assert.match(panel, /取消验证/);
+  // 新文案都得进英文词典，否则英文模式下整块是中文。
+  const dictionary = read("./i18n-en.ts");
+  for (const key of [
+    "验证档位",
+    "取消验证",
+    "按结果收敛档位",
+    "观察到思考（{0} 字符）",
+    "将向上游依次发送 {0} 条最小测试请求（每个档位一条），可能产生少量 Token 消耗；不计入路由、限速与统计。",
+    "验证已取消。",
+    "没有可验证的档位。",
+  ]) {
+    assert.ok(dictionary.includes(JSON.stringify(key)), `英文词典缺少：${key}`);
+  }
 });

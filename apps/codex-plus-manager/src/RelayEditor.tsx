@@ -947,6 +947,7 @@ export function RelayProfileDetail({
                   modelWindowRows={modelWindowRows}
                   setModelWindowRows={setModelWindowRows}
                   gatewayProviderId={poolEntry?.id}
+                  gatewayProviderBaseUrl={poolEntry?.baseUrl}
                 />
               )}
             </div>
@@ -1140,6 +1141,7 @@ function RelayProfileEditor({
   modelWindowRows,
   setModelWindowRows,
   gatewayProviderId,
+  gatewayProviderBaseUrl,
 }: {
   activeTab: "basic" | "models" | "requests" | "advanced";
   /** 聚合模式下本地服务转发给这家供应商的代理。 */
@@ -1163,6 +1165,8 @@ function RelayProfileEditor({
   setModelWindowRows: (value: SortableModelWindowRow[]) => void;
   /** 这家供应商在共享池里的标识：模型「验证档位」用它读已保存的配置；未保存时为空。 */
   gatewayProviderId?: string;
+  /** 共享池里的地址：纯直连（官方登录）没有可探测的共享地址，不露验证入口。 */
+  gatewayProviderBaseUrl?: string;
 }) {
   const [vlmTestOpen, setVlmTestOpen] = useState(false);
   // 同一时间只展开一个模型的「验证档位」面板（同时跑两个验证会互相中止）。
@@ -2415,22 +2419,24 @@ function RelayProfileEditor({
                                 </Button>
                               </div>
                             </div>
-                            <ModelReasoningVerify
-                              levels={reasoning.levels}
-                              mode={reasoningMode}
-                              model={slug}
-                              open={verifyModel === slug}
-                              onToggle={() => setVerifyModel(verifyModel === slug ? null : slug)}
-                              onApply={(next) => commitModelMetadata(
-                                setModelReasoningLevelsForSlug(
-                                  profile.modelMetadata,
-                                  rowMetadataKey ?? slug,
-                                  next,
-                                  reasoning.defaultLevel && next.includes(reasoning.defaultLevel) ? reasoning.defaultLevel : null,
-                                ),
-                              )}
-                              providerId={gatewayProviderId ?? ""}
-                            />
+                            {gatewayProviderBaseUrl?.trim() ? (
+                              <ModelReasoningVerify
+                                levels={reasoning.levels}
+                                mode={reasoningMode}
+                                model={slug}
+                                open={verifyModel === slug}
+                                onToggle={() => setVerifyModel(verifyModel === slug ? null : slug)}
+                                onApply={(next) => commitModelMetadata(
+                                  setModelReasoningLevelsForSlug(
+                                    profile.modelMetadata,
+                                    rowMetadataKey ?? slug,
+                                    next,
+                                    reasoning.defaultLevel && next.includes(reasoning.defaultLevel) ? reasoning.defaultLevel : null,
+                                  ),
+                                )}
+                                providerId={gatewayProviderId ?? ""}
+                              />
+                            ) : null}
                           </section>
                         ) : null}
                           </>

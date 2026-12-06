@@ -700,6 +700,7 @@ async fn reasoning_levels_are_probed_serially_with_each_levels_effort() {
         .collect();
     assert_eq!(statuses, ["effective", "effective", "accepted"]);
     assert_eq!(report.levels[1].reasoning_tokens, Some(90));
+    assert!(report.levels[0].reasoning_chars > 0, "思考文本长度要记账");
     assert_eq!(report.levels[0].http_status, Some(200));
     assert!(report.stopped.is_empty());
     assert_eq!(report.verdict, "differentiated");
@@ -755,6 +756,146 @@ async fn reasoning_probe_stops_after_auth_failure() {
         report.stopped.contains("invalid api key"),
         "熔断原因应带上上游原文：{}",
         report.stopped
+    );
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_stops_after_forbidden() {
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think"), "OK", 40),
+            ),
+            reply(
+                403,
+                "application/json",
+                "{\"error\":{\"message\":\"forbidden by policy\"}}",
+            ),
+        ],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Forbidden",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    let levels: Vec<String> = ["low", "high", "max"]
+        .iter()
+        .map(|level| level.to_string())
+        .collect();
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 2, "403 之后不该再发剩余档位");
+    assert_eq!(report.levels.len(), 2);
+    assert_eq!(report.levels[1].http_status, Some(403));
+    assert!(report.stopped.contains("forbidden by policy"));
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_stops_when_the_upstream_becomes_unreachable() {
+    // 只回第一档，随后监听关闭：第二档连不上，直接熔断剩余档位。
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![reply(
+            200,
+            "text/event-stream",
+            chat_reasoning_stream(Some("think"), "OK", 40),
+        )],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Down",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    let levels: Vec<String> = ["low", "high", "max"]
+        .iter()
+        .map(|level| level.to_string())
+        .collect();
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let _seen = server.await.unwrap();
+    assert_eq!(report.levels.len(), 2, "连不上之后不该再试剩余档位");
+    assert_eq!(report.levels[1].status, "rejected");
+    assert!(report.levels[1].http_status.is_none());
+    assert!(!report.stopped.is_empty());
+    assert_pool_untouched(&id);
+}
+
+#[tokio::test]
+async fn reasoning_probe_dedupes_levels_before_probing() {
+    let (listener, base) = listen().await;
+    let server = tokio::spawn(serve(
+        listener,
+        vec![
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(Some("think"), "OK", 40),
+            ),
+            reply(
+                200,
+                "text/event-stream",
+                chat_reasoning_stream(None, "OK", 0),
+            ),
+        ],
+    ));
+    let (_temp, store, id) = setup(input(
+        "Probe Reasoning Dedupe",
+        base,
+        RelayProtocol::ChatCompletions,
+        &[KEY_A],
+    ));
+    // 空白、大小写重复都要收敛成一次。
+    let levels: Vec<String> = vec![
+        " low ".to_string(),
+        "".to_string(),
+        "LOW".to_string(),
+        "high".to_string(),
+    ];
+    let report = probe_reasoning_levels(
+        &BackendSettings::default(),
+        &gateway(&store),
+        &id,
+        "deepseek-v4-flash",
+        &levels,
+        None,
+    )
+    .await
+    .unwrap();
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 2, "重复档位只发一次");
+    assert_eq!(
+        report
+            .levels
+            .iter()
+            .map(|level| level.level.as_str())
+            .collect::<Vec<_>>(),
+        ["low", "high"]
     );
     assert_pool_untouched(&id);
 }
