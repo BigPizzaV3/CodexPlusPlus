@@ -22,6 +22,7 @@ import {
 } from "./model-reasoning";
 import { Avatar } from "./gateway-ui";
 import { Input } from "@/components/ui/input";
+import { ModelReasoningVerify } from "./ModelReasoningVerify";
 import { ProviderMetaSyncPanel } from "./ProviderMetaSyncPanel";
 import { filterModels } from "./provider-sync-model";
 import { reasoningPicks } from "./provider-meta-sync-model";
@@ -76,6 +77,8 @@ export function ProviderReasoningDialog({
   const [syncOpen, setSyncOpen] = useState(upstreamSync && syncOnOpen);
   const [filled, setFilled] = useState<ReasoningSyncPick[]>([]);
   const [query, setQuery] = useState("");
+  // 同一时间只展开一个模型的「验证档位」面板：同时跑两个验证会互相中止。
+  const [verifyModel, setVerifyModel] = useState<string | null>(null);
   const shownModels = useMemo(() => filterModels(entry.models, query, (model) => model), [entry.models, query]);
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({
     onClose: onCancel,
@@ -172,6 +175,20 @@ export function ProviderReasoningDialog({
             </button>
           ))}
         </div>
+        <ModelReasoningVerify
+          levels={state.levels}
+          mode={mode}
+          model={model}
+          providerId={entry.id}
+          open={verifyModel === model}
+          onToggle={() => setVerifyModel(verifyModel === model ? null : model)}
+          onApply={(next) =>
+            setLevels(
+              next,
+              state.defaultLevel && next.includes(state.defaultLevel) ? state.defaultLevel : null,
+            )
+          }
+        />
       </div>
     );
   };
