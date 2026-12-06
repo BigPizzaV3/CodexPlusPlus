@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -257,6 +257,50 @@ impl Store {
             ))
         })
         .transpose()
+    }
+
+    pub(super) fn source_paths(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.db.prepare("SELECT source FROM token_sources")?;
+        let mut rows = stmt.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            // 非 UTF-8 路径仍按普通扫描读取，不改变已经存储的键格式。
+            if let Ok(path) = std::str::from_utf8(row.get_ref(0)?.as_blob()?) {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        Ok(paths)
+    }
+
+    pub(super) fn relocate_source(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        expected_revision: i64,
+    ) -> Result<i64> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revision = tx.query_row(
+            "UPDATE token_revision SET revision = revision + 1 RETURNING revision",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        ensure!(
+            tx.execute(
+                "UPDATE token_sources SET source = ?1, revision = ?2
+                 WHERE source = ?3 AND revision = ?4",
+                params![
+                    new.as_os_str().as_encoded_bytes(),
+                    revision,
+                    old.as_os_str().as_encoded_bytes(),
+                    expected_revision
+                ],
+            )? == 1,
+            "Token source changed before relocation"
+        );
+        tx.commit()?;
+        Ok(revision)
     }
 
     #[cfg(test)]
