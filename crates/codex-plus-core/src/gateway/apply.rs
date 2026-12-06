@@ -102,6 +102,17 @@ fn ensure_routable(gateway: &GatewaySettings, binding: &AgentBinding) -> anyhow:
     Ok(())
 }
 
+/// Claude Code 的 auto mode 服务端分类器检查要求网关把 `anthropic-beta` 头与 `safeguards`
+/// 请求字段原样透传、响应里保留 `safeguard_results`（官方网关兼容约定）。原生 Anthropic
+/// 直通路径本来就原样转发；但池里混有非 Anthropic 协议的上游时，请求要经协议转换，服务端
+/// 检查必然不可达，Claude Code 只能自己发分类器请求并反复弹兼容提示（#3467）。这种池子
+/// 按官方文档注入 `CLAUDE_CODE_AUTO_MODE_SERVER=0`，让 Claude Code 不再请求服务端检查。
+fn pool_has_non_anthropic_upstream(gateway: &GatewaySettings, binding: &AgentBinding) -> bool {
+    route::binding_pool_relays(gateway, binding)
+        .iter()
+        .any(|relay| relay.protocol != RelayProtocol::AnthropicMessages)
+}
+
 /// 写给 Claude Code 的托管供应商。
 pub fn claude_gateway_provider(
     gateway: &GatewaySettings,
@@ -156,6 +167,14 @@ pub fn claude_gateway_provider(
     }
     if binding.claude_enable_effort {
         env.insert("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT".to_string(), json!("1"));
+    }
+    // 池里混有非 Anthropic 协议的上游时，auto mode 的服务端分类器检查不可达（#3467），
+    // 按官方文档让 Claude Code 不再请求服务端检查，免得反复弹兼容提示。
+    if pool_has_non_anthropic_upstream(gateway, binding) {
+        env.insert(
+            "CLAUDE_CODE_AUTO_MODE_SERVER".to_string(),
+            json!("0"),
+        );
     }
     ClaudeProvider {
         id: GATEWAY_PROVIDER_ID.to_string(),
