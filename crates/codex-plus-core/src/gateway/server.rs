@@ -465,7 +465,11 @@ async fn handle_images(
         if upstream.is_success() {
             log.record_usage_json(&answer);
         } else {
-            log.entry.error = Some(String::from_utf8_lossy(&answer).chars().take(500).collect());
+            let preview: String = String::from_utf8_lossy(&answer).chars().take(460).collect();
+            log.entry.error = Some(format!(
+                "上游「{}」返回 HTTP {}：{}",
+                target.relay.name, upstream.status_code, preview
+            ));
         }
         write_http_response(stream, &status, &content_type, &answer).await?;
         log_helper_response(

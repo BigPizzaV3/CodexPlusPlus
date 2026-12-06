@@ -5503,7 +5503,29 @@ async fn open_responses_proxy_request_once(
             );
         }
         if !(200..300).contains(&status_code) {
-            if has_more_candidates {
+            let mut owner_conflict = false;
+            if status_code == 409 {
+                let (body, rebuilt) =
+                    buffer_upstream_error_response(upstream, PROXY_AUTO_RETRY_ERROR_BODY_LIMIT)
+                        .await;
+                upstream = rebuilt;
+                owner_conflict =
+                    crate::gateway::key_pool::is_encrypted_agent_owner_conflict(status_code, &body);
+                if owner_conflict {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.upstream_conflict_no_failover",
+                        json!({
+                            "relayId": relay.id,
+                            "relayName": relay.name,
+                            "endpoint": endpoint,
+                            "wireApi": wire_api,
+                            "statusCode": status_code,
+                            "reason": "encrypted_agent_recovery_owner_conflict",
+                        }),
+                    );
+                }
+            }
+            if has_more_candidates && !owner_conflict {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "protocol_proxy.upstream_failover",
                     json!({
@@ -5522,14 +5544,16 @@ async fn open_responses_proxy_request_once(
             }
             // 已经没有可切换的成员：命中用户在「请求避震」里选的状态码就退避后对这同一个候选重发。
             // 此时还没向 Agent 写出任何字节，可以整次重发。网关模式下 429 交给网关冷却这个模型；
-            // 网关后面还有候选时也不在这里等，交回去立即换。
-            if let Some(retry) = auto_retry.as_ref().filter(|retry| {
-                retry.retries_status(status_code)
-                    && !(gateway_forced && status_code == 429)
-                    // 400 / 413 / 422 网关不换候选（请求本身的问题），这几种照常在本地退避。
-                    && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
-                    && retry.remaining > 0
-            }) {
+            // 网关后面还有候选时也不在这里等，交回去立即换；409 owner conflict 严禁重发（#3509）。
+            if !owner_conflict
+                && let Some(retry) = auto_retry.as_ref().filter(|retry| {
+                    retry.retries_status(status_code)
+                        && !(gateway_forced && status_code == 429)
+                        // 400 / 413 / 422 网关不换候选（请求本身的问题），这几种照常在本地退避。
+                        && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
+                        && retry.remaining > 0
+                })
+            {
                 // 先把错误体读进来：额度耗尽 / 登录失效重试也不会好，按网关同一套分类认出来就不重试。
                 // 不重试时把重建的响应（原状态码、响应头、响应体）原样交回。
                 let headers = upstream.headers().clone();

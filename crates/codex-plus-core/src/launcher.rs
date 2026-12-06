@@ -1662,21 +1662,27 @@ impl LaunchHooks for DefaultLaunchHooks {
                 #[cfg(windows)]
                 if !launch_extra_env.is_empty() {
                     let executable = crate::app_paths::build_codex_executable(app_dir);
-                    launch_packaged_main_in_package_context(
+                    let discovered_pid = launch_packaged_main_in_package_context(
                         app_dir,
                         app_user_model_id,
                         debug_port,
                         &launch_extra_args,
                         &launch_extra_env,
+                        true,
                     )
                     .await?;
+                    let process = discovered_pid.and_then(|pid| {
+                        crate::windows_integration::TrackedWindowsProcess::capture(pid, &executable)
+                            .ok()
+                            .flatten()
+                    });
                     *self.packaged_executable.lock().await = Some(executable);
-                    *self.packaged_activation_process.lock().await = None;
+                    *self.packaged_activation_process.lock().await = process;
                     *self.packaged_launch_identity.lock().await = None;
                     return Ok(CodexLaunch::PackagedActivation {
                         app_user_model_id: app_user_model_id.clone(),
                         arguments: arguments.clone(),
-                        process_id: None,
+                        process_id: discovered_pid,
                     });
                 }
                 // 激活前留一条记录：日志停在这里就说明卡在激活调用本身（#2795）。
@@ -1729,23 +1735,32 @@ impl LaunchHooks for DefaultLaunchHooks {
                                         "debug_port": debug_port,
                                     }),
                                 );
-                                launch_packaged_main_in_package_context(
+                                let discovered_pid = launch_packaged_main_in_package_context(
                                     app_dir,
                                     app_user_model_id,
                                     debug_port,
                                     &launch_extra_args,
                                     &launch_extra_env,
+                                    false,
                                 )
                                 .await?;
+                                let process = discovered_pid.and_then(|pid| {
+                                    crate::windows_integration::TrackedWindowsProcess::capture(
+                                        pid,
+                                        &executable,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                });
                                 *self.packaged_executable.lock().await = Some(executable);
-                                *self.packaged_activation_process.lock().await = None;
+                                *self.packaged_activation_process.lock().await = process;
                                 *self.packaged_launch_identity.lock().await = None;
-                                // 包上下文里拉起的是 cmd.exe，拿不到应用进程 PID；
-                                // 退出等待按调试端口归属去发现实际进程。
+                                // 若能从调试端口监听表反查到实际主进程 PID（#3504），直接回填；
+                                // 否则退出等待仍按调试端口归属去发现实际进程。
                                 return Ok(CodexLaunch::PackagedActivation {
                                     app_user_model_id: app_user_model_id.clone(),
                                     arguments: arguments.clone(),
-                                    process_id: None,
+                                    process_id: discovered_pid,
                                 });
                             }
                             *self.packaged_executable.lock().await = Some(executable);
@@ -7274,7 +7289,8 @@ async fn launch_packaged_main_in_package_context(
     debug_port: u16,
     extra_args: &[String],
     extra_env: &[(&str, String)],
-) -> anyhow::Result<()> {
+    direct_for_env: bool,
+) -> anyhow::Result<Option<u32>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
     let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper_with_env(
@@ -7322,18 +7338,34 @@ async fn launch_packaged_main_in_package_context(
                 }),
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
+            if direct_for_env {
+                anyhow::bail!("通过包上下文启动 Codex（以注入虚拟账号/启动环境变量）失败：{error:#}");
+            }
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    // 宿主已经等过端口时只补一段短等待，总时长与原先的 30 秒上限保持一致。
+    // 宿主等完后仍保底至少 15 秒给 Electron 渲染出 app://-/ 主页面目标（#3504），
+    // 避免宿主耗时较长导致剩余 5 秒不足、误判失败而跳过整个注入流程。
     let ready_timeout = PACKAGED_CONTEXT_READY_TIMEOUT
         .saturating_sub(std::time::Duration::from_millis(activation.elapsed_ms))
-        .max(PACKAGED_CONTEXT_READY_MIN_WAIT);
+        .max(PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15)));
     let ready = tokio::task::spawn_blocking(move || {
         crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
     })
     .await
     .unwrap_or(false);
+    let discovered_pid = if ready {
+        tokio::task::spawn_blocking(move || {
+            crate::windows_integration::loopback_listener_process_ids(debug_port)
+                .ok()
+                .and_then(|pids| pids.into_iter().next())
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let codex_pids_after = codex_process_ids_for_diagnostics(&executable);
     // 宿主观察期间新出现过的进程（不在回退前的快照里）。
     let codex_pids_new_in_host = activation.seen_process_ids.as_ref().map(|seen| {
@@ -7351,6 +7383,8 @@ async fn launch_packaged_main_in_package_context(
             "wrapper_path": wrapper_path,
             "debug_port": debug_port,
             "ready": ready,
+            "discovered_pid": discovered_pid,
+            "direct_for_env": direct_for_env,
             "cmd_pid": (activation.process_id != crate::packaged_launch::UNKNOWN_PROCESS_ID)
                 .then_some(activation.process_id),
             "port_ready_in_host": activation.port_ready_in_host,
@@ -7369,8 +7403,13 @@ async fn launch_packaged_main_in_package_context(
         }),
     );
     if !ready {
+        let prefix = if direct_for_env {
+            "通过包上下文启动 Codex 后"
+        } else {
+            "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后"
+        };
         anyhow::bail!(
-            "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后 {} 秒内调试端口 {debug_port} 仍未就绪\
+            "{prefix} {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
             PACKAGED_CONTEXT_READY_TIMEOUT.as_secs(),
             match activation.port_ready_in_host {
@@ -7385,7 +7424,7 @@ async fn launch_packaged_main_in_package_context(
             codex_pids_after.len()
         );
     }
-    Ok(())
+    Ok(discovered_pid)
 }
 
 /// 从启动参数里取出实例自己的 `--user-data-dir`（多开由管理器注入）。
