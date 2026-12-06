@@ -4168,3 +4168,6 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 .gw-portal .pcd-settings {
   padding-left: 56px;
 }
+
+.gw-chart-plot[data-pannable] { touch-action: pan-y; cursor: grab; }
+.gw-chart-plot[data-pannable]:active { cursor: grabbing; }
