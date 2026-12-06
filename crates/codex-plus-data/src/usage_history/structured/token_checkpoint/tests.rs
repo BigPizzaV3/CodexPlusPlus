@@ -99,6 +99,11 @@ fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
     let reopened = read(scope.clone());
     assert_eq!(reopened["days"], expected["days"]);
     assert_eq!(reopened["scan"]["bytesRead"], 0);
+    let different_day = read(json!({"tokenSnapshot":true,
+        "startAt":timestamp(4) - 3 * 86_400_000,"endAt":timestamp(7) - 3 * 86_400_000}));
+    assert_eq!(different_day["tokenReader"], "sqlite");
+    assert_eq!(different_day["days"], json!([]));
+    assert_eq!(different_day["scan"]["discoveredFiles"], 0, "{different_day}");
     let narrower = read(json!({"tokenSnapshot":true,
         "startAt":timestamp(7),"endAt":timestamp(8)}));
     assert_eq!(narrower["days"][0]["recordCount"], 1);
@@ -631,7 +636,12 @@ fn archive_move_resumes_partial_checkpoint_and_advances_its_revision() {
     let mut refresh = |runtime: &mut Runtime, bytes_read| {
         let mut snapshot = Snapshot::default();
         runtime
-            .refresh(vec![archive.clone()], cutoff, &mut files, &mut snapshot)
+            .refresh(
+                vec![archive.clone()],
+                (cutoff, None),
+                &mut files,
+                &mut snapshot,
+            )
             .unwrap();
         assert_eq!(snapshot.errors, 0);
         assert_eq!(snapshot.bytes_read, bytes_read);
