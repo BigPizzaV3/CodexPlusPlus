@@ -139,6 +139,66 @@
       "supports_parallel_tool_calls": true,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "doubao-seed-2.0-pro",
+      "display_name": "Doubao-Seed-2.0-Pro",
+      "description": "Volcano Ark Doubao Seed 2.0 Pro; accepts none~high, xhigh/max fold to high (256K context)",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "none", "description": "Thinking disabled" },
+        { "effort": "minimal", "description": "Minimal reasoning, fastest responses" },
+        { "effort": "low", "description": "Fast reasoning for simple tasks" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" },
+        { "effort": "high", "description": "Deep reasoning for complex coding and agent workloads" }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 5,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": { "mode": "bytes", "limit": 10000 },
+      "context_window": 262144,
+      "max_context_window": 262144,
+      "max_output_tokens": 131072,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "doubao-seed-character",
+      "display_name": "Doubao-Seed-Character",
+      "description": "Volcano Ark Doubao Seed Character role-play model; accepts none~high, xhigh/max fold to high (256K context)",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "none", "description": "Thinking disabled" },
+        { "effort": "minimal", "description": "Minimal reasoning, fastest responses" },
+        { "effort": "low", "description": "Fast reasoning for simple tasks" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" },
+        { "effort": "high", "description": "Deep reasoning for complex coding and agent workloads" }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 6,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": { "mode": "bytes", "limit": 10000 },
+      "context_window": 262144,
+      "max_context_window": 262144,
+      "max_output_tokens": 131072,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text", "image"]
     }
   ]
 }
