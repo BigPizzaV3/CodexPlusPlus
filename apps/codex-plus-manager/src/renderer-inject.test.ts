@@ -5579,3 +5579,80 @@ return { call: codexPlusExtensionCall, routes: codexPlusExtensionRoutes };`,
     assert.equal(h.calls.length, 0);
   });
 });
+
+/**
+ * app-server 连接的 scope 缓存回退（91-extension-runtime.js）。
+ *
+ * 界面重建后旧 scope 会失效：缓存命中失败必须清零并走重试现取，
+ * 否则会拿着坏 scope 永久卡死（#3483 复审）。
+ */
+describe("app-server 连接 scope 缓存回退", () => {
+  async function buildClient(options: {
+    cachedScope?: unknown;
+    cachedAtom?: unknown;
+    scopes: Array<unknown | null>;
+    manager: { forHost: (hostId: string) => unknown };
+    atom: object;
+  }) {
+    const source = await readFile(
+      new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
+    );
+    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+      source.indexOf("  function installCodexThreadContextObserver"))
+      .replaceAll("await import(url)", "await importModule(url)");
+    let findCalls = 0;
+    const findAppScope = () => { const scope = options.scopes[findCalls] ?? null; findCalls += 1; return scope; };
+    const waits: number[] = [];
+    const api = new Function(
+      "codexPlusFindAppScope", "codexPlusInjectionStillCurrent", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "setTimeout", "cachedScope", "cachedAtom",
+      `let codexPlusLastAppScope = cachedScope;
+       let codexPlusManagerAtom = cachedAtom;
+       ${body}
+       return { client: codexPlusAppServerClient, state: () => ({ last: codexPlusLastAppScope, atom: codexPlusManagerAtom }) };`,
+    )(
+      findAppScope,
+      () => true,
+      { scripts: [] },
+      async () => { throw new Error("valid scopes must resolve via the cached atom, not ESM scan"); },
+      () => { throw new Error("legacy app-initial fallback must not run"); },
+      () => [],
+      () => {},
+      (fn: () => void, ms: number) => { waits.push(ms); fn(); return 0; },
+      options.cachedScope ?? null,
+      options.cachedAtom ?? null,
+    ) as { client: (hostId?: string) => Promise<unknown>; state: () => { last: unknown; atom: unknown } };
+    return { ...api, waits, findCalls: () => findCalls };
+  }
+
+  it("现取失败时回退仍有效的缓存 scope，不做 ESM 扫描", async () => {
+    const atom = {};
+    const manager = { forHost: (hostId: string) => ({ hostId }) };
+    const cachedScope = { get: (candidate: unknown) => candidate === atom ? manager : null };
+    const env = await buildClient({
+      cachedScope, cachedAtom: atom, manager, atom,
+      scopes: [null],
+    });
+    assert.deepEqual(await env.client("local"), { hostId: "local" });
+    assert.equal(env.findCalls(), 1); // 缓存命中后不再退避重试
+    assert.equal(env.waits.length, 0);
+    assert.equal(env.state().last, cachedScope);
+  });
+
+  it("缓存失效时自动清零并走重试，成功后只缓存有效 scope", async () => {
+    const atom = {};
+    const manager = { forHost: (hostId: string) => ({ hostId }) };
+    const staleScope = { get: () => { throw new Error("stale scope after rebuild"); } };
+    const freshScope = { get: (candidate: unknown) => candidate === atom ? manager : null };
+    const env = await buildClient({
+      cachedScope: staleScope, cachedAtom: atom, manager, atom,
+      scopes: [null, freshScope],
+    });
+    assert.deepEqual(await env.client("local"), { hostId: "local" });
+    assert.equal(env.findCalls(), 2); // 现取失败 → 清缓存 → 退避重试成功
+    assert.equal(env.waits.length, 1);
+    assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
+    assert.notEqual(env.state().last, staleScope);
+  });
+});
