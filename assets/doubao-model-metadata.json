@@ -139,6 +139,32 @@
       "supports_parallel_tool_calls": true,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "doubao-seed-2.0-pro",
+      "display_name": "Doubao Seed 2.0 Pro",
+      "description": "Doubao Seed 2.0 Pro; accepts none~high, xhigh/max fold to high",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "none", "description": "Thinking disabled" },
+        { "effort": "minimal", "description": "Minimal reasoning, fastest responses" },
+        { "effort": "low", "description": "Fast reasoning for simple tasks" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" },
+        { "effort": "high", "description": "Deep reasoning for complex coding and agent workloads" }
+      ]
+    },
+    {
+      "slug": "doubao-seed-character",
+      "display_name": "Doubao Seed Character",
+      "description": "Doubao Seed Character; accepts none~high, xhigh/max fold to high",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "none", "description": "Thinking disabled" },
+        { "effort": "minimal", "description": "Minimal reasoning, fastest responses" },
+        { "effort": "low", "description": "Fast reasoning for simple tasks" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" },
+        { "effort": "high", "description": "Deep reasoning for complex coding and agent workloads" }
+      ]
     }
   ]
 }

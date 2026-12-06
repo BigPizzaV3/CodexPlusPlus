@@ -214,6 +214,17 @@
       "supports_parallel_tool_calls": true,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "glm-5.4",
+      "display_name": "GLM-5.4",
+      "description": "Z.ai GLM-5.4; thinking cannot be disabled, only max/high/low are accepted",
+      "default_reasoning_level": "max",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Light reasoning" },
+        { "effort": "high", "description": "Enhanced reasoning" },
+        { "effort": "max", "description": "Deep reasoning" }
+      ]
     }
   ]
 }
