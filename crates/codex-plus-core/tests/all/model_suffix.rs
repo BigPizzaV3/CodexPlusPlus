@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use codex_plus_core::model_suffix::{
     build_model_catalog_json, build_model_catalog_json_with_template, builtin_model_metadata,
     builtin_model_metadata_index, collect_catalog_entries, find_catalog_entry_for_test,
-    model_ui_metadata, model_ui_metadata_with_override, parse_model_suffix,
+    model_ui_metadata, model_ui_metadata_with_override, native_cache_context_window,
+    parse_model_suffix,
 };
 
 /// CODEX_HOME 环境变量是进程级全局，运行时缓存测试必须串行执行。
@@ -253,6 +254,82 @@ fn catalog_lookup_strips_snapshot_suffix_after_exact_misses() {
         find_catalog_entry_for_test(&models, "gemini-3.1-pro-ghost"),
         None
     );
+    // 4 位 / 8 位数字必须落在真实日期范围里：按年份区分版本、窗口或变体编号都不截。
+    for invalid in [
+        "gemini-3.1-pro-2025",
+        "gemini-3.1-pro-2026",
+        "gemini-3.1-pro-4096",
+        "gemini-3.1-pro-8192",
+        "gemini-3.1-pro-1301",
+        "gemini-3.1-pro-0000",
+        "gemini-3.1-pro-20261301",
+    ] {
+        assert_eq!(
+            find_catalog_entry_for_test(&models, invalid),
+            None,
+            "{invalid} 不该被当成快照剥掉"
+        );
+    }
+    // Anthropic 原生 ID 的破折号写法兜底到点号条目。
+    let anthropic = vec![serde_json::json!({ "slug": "claude-opus-5.5", "display_name": "opus" })];
+    assert_eq!(
+        find_catalog_entry_for_test(&anthropic, "claude-opus-5-5").unwrap()["display_name"],
+        "opus"
+    );
+    // 非 claude 的 slug 不做破折号→点号改写，避免误命中。
+    let others = vec![serde_json::json!({ "slug": "vendor-5.5", "display_name": "other" })];
+    assert_eq!(find_catalog_entry_for_test(&others, "vendor-5-5"), None);
+}
+
+#[test]
+fn snapshot_fallback_never_preempts_an_exact_entry_in_a_later_layer() {
+    // 靠前的 compat 资产里只有 `gemini-3.1-pro`，靠后的运行时官方缓存里有精确的
+    // `gemini-3.1-pro-preview`。兜底必须在所有层的精确查找都落空之后才允许，
+    // 否则资产的模糊命中会截胡官方缓存里的精确条目。
+    let _lock = runtime_cache_env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("models_cache.json"),
+        serde_json::json!({
+            "models": [{
+                "slug": "gemini-3.1-pro-preview",
+                "display_name": "Concrete preview",
+                "context_window": 1_000_000u64
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
+
+    let exact = builtin_model_metadata("gemini-3.1-pro-preview").expect("应命中");
+    assert_eq!(exact.source, "官方内置", "精确的官方条目优先于资产的快照兜底");
+    assert_eq!(exact.entry["slug"], "gemini-3.1-pro-preview");
+    assert_eq!(exact.entry["display_name"], "Concrete preview");
+
+    // 没有任何层的精确条目时，快照兜底照旧生效。
+    let fallback = builtin_model_metadata("gemini-3.1-pro-preview-20260401").expect("应兜底");
+    assert_eq!(fallback.source, "Gemini");
+    assert_eq!(fallback.entry["slug"], "gemini-3.1-pro");
+}
+
+#[test]
+fn native_cache_window_stays_exact_only() {
+    // 官方账号的窗口只认缓存里的同名条目：快照兜底会把「另一个模型」的窗口套上来。
+    let _lock = runtime_cache_env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("models_cache.json"),
+        serde_json::json!({
+            "models": [{ "slug": "gemini-3.1-pro", "context_window": 777u64 }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
+
+    assert_eq!(native_cache_context_window("gemini-3.1-pro"), Some(777));
+    assert_eq!(native_cache_context_window("gemini-3.1-pro-preview"), None);
 }
 
 #[test]
