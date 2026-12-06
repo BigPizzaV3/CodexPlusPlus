@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { quotaCalendarRange, quotaCalendarSlots, quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaRange, quotaSegments, quotaTimeScale, quotaTrend } from "./quota-timeline.ts";
+import { quotaCalendarRange, quotaCalendarSlots, quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaRange, quotaSegments, quotaShortWindowBand, quotaTimeScale, quotaTrend } from "./quota-timeline.ts";
 
 test("只绘制官方窗口和后续推算，不编造过去窗口；边界裁剪", () => {
   const window = { windowMinutes: 300, usedPercent: 25, resetsAtMs: 30_000_000 };
@@ -191,4 +191,18 @@ test("两周和日视图可前后导航并回到今天", () => {
   assert.equal(day.ticks.length, 9);
   assert.equal(new Date(day.start).getHours(), 0);
   assert.equal(quotaRange(now, "fiveHour", -1).end, day.start);
+});
+
+test("the five-hour band uses real bounds for a fixed or rolling window", () => {
+  const now = 100_000_000;
+  const end = now + 60_000;
+  const first = now - 10 * 60_000;
+  const reading = { windowMinutes: 300, usedPercent: 40, observedAtMs: first, resetsAtMs: end };
+  const cycle = quotaCycle([], reading, first, now);
+  assert.deepEqual(quotaShortWindowBand(cycle, 300, now), { start: end - 300 * 60_000, end });
+  const rolling = { ...cycle, current: { points: [reading] } };
+  assert.deepEqual(quotaShortWindowBand(rolling, 300, now), { start: first, end });
+  assert.equal(quotaShortWindowBand(rolling, 10_080, now), undefined);
+  assert.equal(quotaShortWindowBand(rolling, 300, end), undefined);
+  assert.equal(quotaShortWindowBand({ ...cycle, current: undefined }, 300, now), undefined);
 });

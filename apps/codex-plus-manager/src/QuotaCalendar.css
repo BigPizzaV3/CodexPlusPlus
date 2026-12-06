@@ -49,3 +49,6 @@
 :root .shell .gw-quota-calendar-key i[data-kind="expiry"] { width: 6px; height: 6px; margin-inline: 2px; transform: rotate(45deg); border: 0; border-radius: 0; background: hsl(var(--status-warning)); }
 :root .shell .gw-quota-calendar-detail { margin-top: 7px; padding-top: 6px; border-top: 1px solid hsl(var(--border)); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 :root .shell .gw-quota-calendar-detail b { color: hsl(var(--foreground)); }
+
+:root .shell .gw-quota-calendar-range { touch-action: pan-y; cursor: grab; user-select: none; }
+:root .shell .gw-quota-calendar-range:active { cursor: grabbing; }

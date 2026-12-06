@@ -5233,6 +5233,8 @@ export const EN_BACKEND: Record<string, string> = {
   "计量单位": "Metric",
   "清除用量筛选": "Clear usage filters",
   "清除日期筛选": "Clear date filter",
+  "显示完整范围": "Show full range",
+  "拖动日期翻页": "Drag the date to switch periods",
   "没有可绘制的 Token 用量": "No measured token volume to plot",
   "部分请求的 Token 用量未观测": "Token usage is missing for some requests",
   "部分计量": "Partially measured",
@@ -5352,6 +5354,9 @@ export const EN_BACKEND: Record<string, string> = {
 export const EN_APPENDED: Record<string, string> = {
   "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。":
     "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\".",
+  "图表时间范围": "Chart date range",
+  "起始日期": "Start date",
+  "结束日期": "End date",
 };
 
 // Pattern-based backend translations: [regex, replacement template].
