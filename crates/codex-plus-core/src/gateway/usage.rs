@@ -788,11 +788,13 @@ mod tests {
         assert_eq!(calls, 0, "没有兜底需求就不该碰价格表");
 
         // 窗口内有兜底行时：多行同模型只调用一次 fallback，且结果被缓存复用。
+        // 两条记录用不同 agent：record 会合并相同 (agent, provider, model) 的行，
+        // 同 agent 的两条会折叠成一行，凑不出「多行同模型」的场景。
         let catalog = crate::model_pricing::PriceCatalog::parse(
             r#"{"ds": {"id": "ds", "name": "DS", "models": {"deepseek-v4-pro": {"id": "deepseek-v4-pro", "cost": {"input": 1.0, "output": 4.0, "cache_read": 0.2}, "limit": {"context": 128000}}}}}"#,
         )
         .unwrap();
-        record_entry_in(&store, &entry(Some("claude"), "ds", 500_000, 0, 0)).unwrap();
+        record_entry_in(&store, &entry(Some("codex"), "ds", 500_000, 0, 0)).unwrap();
         let summary = store
             .summary_with_fallback(&day, Some(7), &gateway, || {
                 calls += 1;
@@ -800,8 +802,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(calls, 1, "fallback 整个汇总过程最多调用一次");
-        assert_eq!(summary.costs.len(), 2);
-        assert!(summary.costs.iter().all(|cost| cost.currency == "USD"));
+        // add_cost 按币种合并：两行同模型的美元估算汇总成一条 USD 费用。
+        assert_eq!(summary.costs.len(), 1);
+        assert_eq!(summary.costs[0].currency, "USD");
+        // 1M + 500k 输入 × 公开价 input 1.0/M（输出与缓存均为 0）= 1.5 USD。
+        assert!((summary.costs[0].amount - 1.5).abs() < 1e-9);
     }
 
     #[test]
