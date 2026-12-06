@@ -150,6 +150,7 @@ export function TrayPanel() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [flash, setFlash] = useState<Flash | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [confirmingQuit, setConfirmingQuit] = useState(false);
   const pendingRef = useRef<Pending | null>(null);
   const tabRef = useRef(tab);
   const rangeRef = useRef(range);
@@ -212,7 +213,7 @@ export function TrayPanel() {
   /** 只读当前页签用得到的数据；Codex 状态在页头也要用，每次都读。 */
   const loadTab = async (which: TrayTabId) => {
     const jobs: Array<Promise<void>> = [loadOverview()];
-    if (which === "home") jobs.push(loadSettings(), loadUsage("today"));
+    if (which === "home") jobs.push(loadSettings(), loadUsage("today"), loadGateway());
     if (which === "usage") jobs.push(loadUsage(rangeRef.current), loadGateway());
     if (which === "gateway") jobs.push(loadGateway(), loadLogs());
     if (which === "flow") jobs.push(loadUsage("today"), loadGateway());
@@ -278,6 +279,18 @@ export function TrayPanel() {
     const timer = window.setTimeout(() => setFlash(null), 4000);
     return () => window.clearTimeout(timer);
   }, [flash]);
+
+  const needsQuitConfirm = Boolean(payload?.helperRunning || logs.some((entry) => entry.state === "running"));
+
+  useEffect(() => {
+    if (!confirmingQuit) return;
+    if (!needsQuitConfirm) {
+      setConfirmingQuit(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setConfirmingQuit(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingQuit, needsQuitConfirm]);
 
   const finishPending = (current: Pending, ok: boolean, message?: string) => {
     pendingRef.current = null;
@@ -353,13 +366,13 @@ export function TrayPanel() {
           </span>
         </div>
         <button aria-label={t("刷新")} className="gw-icon-button" onClick={() => void refreshNow()} title={t("刷新")} type="button">
-          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+          <RefreshCw aria-hidden="true" className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
         </button>
         <button aria-label={t("打开 Codex++")} className="gw-icon-button" onClick={() => action("open")} title={t("打开 Codex++")} type="button">
-          <ExternalLink className="h-4 w-4" />
+          <ExternalLink aria-hidden="true" className="h-4 w-4" />
         </button>
         <button aria-label={t("收起面板")} className="gw-icon-button" onClick={() => action("hide")} title={t("收起面板")} type="button">
-          <X className="h-4 w-4" />
+          <X aria-hidden="true" className="h-4 w-4" />
         </button>
       </header>
 
@@ -423,7 +436,32 @@ export function TrayPanel() {
           {t("设置")}
         </button>
         <span />
-        <button className="tp-foot-button" onClick={() => action("quit")} type="button">{t("退出")}</button>
+        {confirmingQuit ? (
+          <div className="tp-quit-confirm" role="group" aria-label={t("确认退出")}>
+            <button className="tp-foot-button" onClick={() => setConfirmingQuit(false)} type="button">{t("取消")}</button>
+            <button
+              className="tp-foot-button tp-foot-danger"
+              onClick={() => {
+                setConfirmingQuit(false);
+                action("quit");
+              }}
+              type="button"
+            >
+              {t("确认退出？")}
+            </button>
+          </div>
+        ) : (
+          <button
+            className="tp-foot-button"
+            onClick={() => {
+              if (needsQuitConfirm) setConfirmingQuit(true);
+              else action("quit");
+            }}
+            type="button"
+          >
+            {t("退出")}
+          </button>
+        )}
       </footer>
     </div>
   );
@@ -489,6 +527,7 @@ function HomeTab({
   onShowUsage: () => void;
 }) {
   const state = codexState(overview);
+  const enhanced = codexEnhanced(overview);
   const active = activeRelayItem(settings);
   const glance = usageGlance(today);
   const busy = pending !== null;
@@ -520,9 +559,9 @@ function HomeTab({
             {connection}
           </span>
           {state === "running" ? (
-            <span>
-              <Check aria-hidden="true" />
-              {codexEnhanced(overview) ? t("增强功能已生效") : t("增强功能未连接")}
+            <span data-tone={enhanced ? "ok" : "warn"}>
+              {enhanced ? <Check aria-hidden="true" /> : <AlertTriangle aria-hidden="true" />}
+              {enhanced ? t("增强功能已生效") : t("增强功能未连接")}
             </span>
           ) : null}
         </div>
@@ -531,15 +570,20 @@ function HomeTab({
             <>
               <button className="tp-button" data-variant="primary" disabled={busy} onClick={() => void onRequest({ kind: "restart" })} type="button">
                 <RotateCw aria-hidden="true" className={busyKind === "restart" ? "animate-spin" : ""} />
-                {busyKind === "restart" ? t("正在重启…") : t("重启 Codex")}
+                {busyKind === "restart" ? t("正在重启…") : enhanced ? t("重启 Codex") : t("重启并挂载")}
               </button>
               <button className="tp-button" disabled={busy} onClick={() => void onRequest({ kind: "stop" })} type="button">
                 <Square aria-hidden="true" />
                 {busyKind === "stop" ? t("正在停止…") : t("停止")}
               </button>
             </>
+          ) : state === "missing" ? (
+            <button className="tp-button" data-variant="primary" onClick={() => void onOpenRoute("settings")} type="button">
+              <Settings aria-hidden="true" />
+              {t("选择 Codex 路径")}
+            </button>
           ) : (
-            <button className="tp-button" data-variant="primary" disabled={busy || state === "missing"} onClick={() => void onRequest({ kind: "launch" })} type="button">
+            <button className="tp-button" data-variant="primary" disabled={busy} onClick={() => void onRequest({ kind: "launch" })} type="button">
               <Play aria-hidden="true" />
               {busyKind === "launch" ? t("正在启动…") : t("启动 Codex")}
             </button>
@@ -609,12 +653,14 @@ function UsageTab({
   const hasPool = Boolean(payload?.pool.length);
   return (
     <>
-      <div className="tp-range" role="tablist">
-        {(["today", "7d"] as const).map((id) => (
-          <button aria-selected={range === id} data-active={range === id} key={id} onClick={() => onRange(id)} role="tab" type="button">
-            {id === "today" ? t("今天") : t("7 天")}
-          </button>
-        ))}
+      <div className="tp-range">
+        <div aria-label={t("统计范围")} className="tp-range-tabs" role="tablist">
+          {(["today", "7d"] as const).map((id) => (
+            <button aria-selected={range === id} data-active={range === id} key={id} onClick={() => onRange(id)} role="tab" type="button">
+              {id === "today" ? t("今天") : t("7 天")}
+            </button>
+          ))}
+        </div>
         <span />
         <LinkButton label={t("完整统计")} onClick={() => void onOpenRoute("gatewayUsage")} />
       </div>
@@ -881,7 +927,16 @@ function PanelAgentRow({
 }) {
   const [open, setOpen] = useState(false);
   const [disconnectTarget, setDisconnectTarget] = useState<PickerItem | "disconnect" | null>(null);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const runDisconnect = async (command: string, args: Record<string, unknown>) => {
+    setDisconnectBusy(true);
+    try {
+      return await onRun(command, args);
+    } finally {
+      setDisconnectBusy(false);
+    }
+  };
   const binding = payload?.gateway.bindings[agent.agent];
   const draft = draftFromBinding(binding);
   const inactive = disabledGroup(payload, draft.model, binding?.defaultModelSelection);
@@ -963,11 +1018,11 @@ function PanelAgentRow({
         <AgentDisconnectDialog
           onAddDirectProvider={onAddDirectProvider}
           agent={agent}
-          busy={false}
+          busy={disconnectBusy}
           onApply={(previewToken) => disconnectTarget === "disconnect"
-            ? onRun("disable_gateway_binding", { agent: agent.agent, previewToken })
-            : onRun("use_gateway_own_model", { agent: agent.agent, model: disconnectTarget.model, previewToken })}
-          onFullSwitch={(previewToken) => onRun("disable_gateway_binding_full_switch", { agent: agent.agent, previewToken })}
+            ? runDisconnect("disable_gateway_binding", { agent: agent.agent, previewToken })
+            : runDisconnect("use_gateway_own_model", { agent: agent.agent, model: disconnectTarget.model, previewToken })}
+          onFullSwitch={(previewToken) => runDisconnect("disable_gateway_binding_full_switch", { agent: agent.agent, previewToken })}
           onClose={() => setDisconnectTarget(null)}
           ownModel={disconnectTarget === "disconnect" ? null : disconnectTarget}
         />

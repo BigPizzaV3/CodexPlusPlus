@@ -560,16 +560,17 @@ export function RelayScreen({
   };
   const createNewAggregateProfile = (mode: AggregateMode) => {
     const draft = aggregateProfileForMode(createAggregateRelayProfile(normalized), normalized, mode);
-    setDetailProfileId(null);
-    setNewProfileDraft(draft);
-    setNewAggregateMode(mode);
     if (!normalizeAggregateConfig(draft.aggregate, aggregateMemberCandidates(normalized.relayProfiles, draft.id)).members.length) {
       void actions.showMessage(
         t("创建聚合供应商"),
-        t("已打开聚合供应商详情；请先添加或完善至少 1 个 API 供应商，或登录一个官方账号，再勾选为成员。"),
+        t("请先添加或完善至少 1 个 API 供应商，或登录一个官方账号，再创建聚合供应商。"),
         "failed",
       );
+      return;
     }
+    setDetailProfileId(null);
+    setNewProfileDraft(draft);
+    setNewAggregateMode(mode);
   };
   // 直连模式的列表：全部直连供应商一份（不再分「无需转换 / 需协议转换 / 聚合」分页）；托管的「Codex++ 本地服务」条目不单列。
   const visibleProfiles = normalized.relayProfiles.filter((profile) => profile.id !== CODEX_GATEWAY_RELAY_ID);
@@ -648,6 +649,7 @@ export function RelayScreen({
         stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
         imageCompress: draft.imageCompress,
         disableToolSearch: draft.disableToolSearch,
+        multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       },
       { allowGenerateFiles: true },
     );
@@ -779,6 +781,7 @@ export function RelayScreen({
               {/* 孤立状态由顶部的 connection 卡给「切回直连」，这里不放切换。 */}
               {!orphan ? (
                 <CodexModeControls
+                  actualMode={actualMode}
                   busy={poolBusy}
                   canSwitch={normalized.relayProfilesEnabled}
                   connecting={sharedConnecting || actions.relaySwitching}
@@ -833,6 +836,7 @@ export function RelayScreen({
             onAdd={openCatalog}
             onEditLinked={editLinkedProfile}
             onFormChange={saveRelaySettings}
+            onShowOtherAgents={() => setShowOtherAgents(true)}
             onSwitchChatgptDirect={onSwitchChatgptDirect}
             onSwitchProfile={switchRelayProfileFromList}
             payload={gatewayPayload}

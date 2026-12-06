@@ -294,11 +294,11 @@
 
 :root .shell .gw-agent .gw-detail-value .app-select {
   flex: none;
-  width: 240px;
+  width: min(240px, 100%);
 }
 
 :root .shell .gw-agent .gw-detail-value .app-select.gw-image-select {
-  width: 320px;
+  width: min(320px, 100%);
 }
 
 /* ── 用量 · 统计（gatewayUsage） ─────────────────────────────── */
@@ -388,11 +388,11 @@
 }
 
 :root .shell .request-log-page .cx-filters-trailing .app-select.request-log-select {
-  width: 128px;
+  width: min(128px, 100%);
 }
 
 :root .shell .request-log-page .cx-filters-trailing .app-select.request-log-session-select {
-  width: 200px;
+  width: min(200px, 100%);
 }
 
 :root .shell .request-log-page .request-log-card {
@@ -507,14 +507,51 @@
   color: hsl(var(--foreground));
 }
 
-/* 默认窗口（1180 宽）内容区约 856px：各列收紧、模型列弹性，耗时把「首字」放到第二行，整表不再被右边截掉。 */
+/* 默认窗口（1180 宽）内容区约 856px：时间列 100px 完整容纳隔日时间戳（12/5 22:06:10），状态列 64px，模型列弹性；中/窄屏依次隐藏重试、缓存、费用列防止横向溢出。 */
 :root .shell .request-log-page .request-log-row {
-  grid-template-columns: 62px 56px 104px minmax(120px, 1.6fr) 58px 52px 52px 84px 56px 66px;
+  grid-template-columns: 100px 64px 96px minmax(110px, 1.6fr) 54px 48px 48px 66px 56px 68px;
   min-width: 0;
 }
 
+:root .shell .request-log-page .request-log-toggle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root .shell .request-log-page .request-log-status,
 :root .shell .request-log-page .request-log-status.running {
   white-space: nowrap;
+}
+
+@media (max-width: 1120px) {
+  :root .shell .request-log-page .request-log-row {
+    grid-template-columns: 100px 64px 92px minmax(110px, 1.6fr) 48px 48px 54px 66px;
+  }
+
+  :root .shell .request-log-page .request-log-row > :nth-child(5),
+  :root .shell .request-log-page .request-log-row > :nth-child(8) {
+    display: none;
+  }
+
+  :root .shell .request-log-page .request-log-error-cell {
+    grid-column: span 3;
+  }
+}
+
+@media (max-width: 900px) {
+  :root .shell .request-log-page .request-log-row {
+    grid-template-columns: 96px 64px 86px minmax(96px, 1.6fr) 46px 46px 64px;
+  }
+
+  :root .shell .request-log-page .request-log-row > :nth-child(9) {
+    display: none;
+  }
+
+  :root .shell .request-log-page .request-log-error-cell {
+    grid-column: span 2;
+  }
 }
 
 /* ── 供应商池：展开后的明细 ───────────────────────────────────────
@@ -763,12 +800,12 @@
   gap: 8px;
 }
 
-/* 下拉、模型选择、输入框统一 240 宽，右对齐成一列。 */
+/* 下拉、模型选择、输入框统一上限 240 宽，窄屏自动收缩不溢出。 */
 :root .shell .gw-agent .gw-set-line-control > .app-select,
 :root .shell .gw-agent .gw-set-line-control > .gw-tier-button,
 :root .shell .gw-agent .gw-set-line-control > .gw-inline-input {
   box-sizing: border-box;
-  width: 240px;
+  width: min(240px, 100%);
   height: 32px;
 }
 

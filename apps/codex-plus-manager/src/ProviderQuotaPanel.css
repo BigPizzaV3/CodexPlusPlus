@@ -35,7 +35,7 @@
 :root .shell .gw-quota-view-picker svg { flex: none; width: 14px; height: 14px; }
 :root .shell .gw-quota-view-panel { display: grid; align-content: start; min-width: 0; gap: 9px; }
 :root .shell .gw-quota-curve { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 7px; }
-:root .shell .gw-quota-curve-plot { position: relative; min-width: 0; }
+:root .shell .gw-quota-curve-plot { position: relative; min-width: 0; overflow: visible; }
 :root .shell .gw-quota-curve-values { display: flex; flex-direction: column; justify-content: space-between; align-items: end; padding-block: 1px; }
 :root .shell .gw-quota-trend-axis, :root .shell .gw-quota-trend small, :root .shell .gw-quota-curve-values { color: hsl(var(--muted-foreground)); font-size: 11px; font-variant-numeric: tabular-nums; }
 :root .shell .gw-quota-trend-axis { grid-column: 2; margin-block-start: 4px; }
@@ -66,7 +66,7 @@
 :root .shell .gw-quota-curve-reading b { min-width: 50px; }
 :root .shell .gw-quota-inspect-point { stroke: hsl(var(--quota-series)); stroke-width: 7px; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 :root .shell .gw-quota-inspect-point:not([data-kind="sample"]) { opacity: .6; }
-:root .shell .gw-quota-inspect { position: absolute; top: 6px; z-index: 2; display: grid; gap: 7px; box-sizing: border-box; width: min(216px, 100%); padding: 8px 10px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: 0 3px 12px rgb(0 0 0 / .12); pointer-events: none; font-size: 11px; font-variant-numeric: tabular-nums; }
+:root .shell .gw-quota-inspect { position: absolute; bottom: calc(100% + 6px); z-index: 10; display: grid; gap: 7px; box-sizing: border-box; width: min(216px, 100%); max-height: 220px; overflow-y: auto; padding: 8px 10px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: 0 3px 12px rgb(0 0 0 / .12); pointer-events: none; font-size: 11px; font-variant-numeric: tabular-nums; }
 :root .shell .gw-quota-inspect > time { font-weight: 600; }
 :root .shell .gw-quota-inspect-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 1px 8px; }
 :root .shell .gw-quota-inspect-row small { grid-column: 1 / -1; padding-inline-start: 11px; overflow-wrap: anywhere; }

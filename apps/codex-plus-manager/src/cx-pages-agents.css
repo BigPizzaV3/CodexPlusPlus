@@ -194,9 +194,10 @@
   border-color: hsl(var(--status-error) / 0.6);
 }
 
-/* 扫码：二维码在左，链接与两个按钮在右。 */
+/* 扫码：二维码在左，链接与两个按钮在右；窄屏下自动折行。 */
 :root .shell .weixin-qr-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 18px;
   padding: 16px;
@@ -210,8 +211,8 @@
 
 :root .shell .weixin-qr-side {
   display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
+  min-width: min(240px, 100%);
+  flex: 1 1 240px;
   flex-direction: column;
   gap: 10px;
 }
@@ -272,6 +273,21 @@
 /* 开关也是 button：上面的 width: auto 会把它压成只剩圆点（18px），这里还原开关自己的宽度。 */
 :root .shell .weixin-settings-card .setting-row-control > .gw-switch {
   width: 32px;
+}
+
+@media (max-width: 760px) {
+  :root .shell .weixin-settings-card .setting-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  :root .shell .weixin-connect-page .weixin-model-row {
+    flex-wrap: wrap;
+  }
+
+  :root .shell .weixin-connect-page .weixin-model-row > .weixin-select {
+    flex: 1 1 180px;
+  }
 }
 
 /* ── 多开（CodexMultiLaunchScreen） ────────────────────────── */
@@ -364,11 +380,6 @@
   background: hsl(var(--status-warning));
 }
 
-:root .shell .claude-local-settings select {
-  width: min(100%, 320px);
-  min-width: 0;
-}
-
 :root .shell .claude-local-advanced {
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
@@ -444,7 +455,8 @@
   padding: 0 14px;
 }
 
-:root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row {
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row,
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-local-feature-item > .switch-row {
   height: auto;
   align-items: center;
   margin: 0;
@@ -454,21 +466,24 @@
   background: transparent;
 }
 
-:root .shell .claude-localization-page .claude-l10n-feature-grid > * + .switch-row {
+:root .shell .claude-localization-page .claude-l10n-feature-grid > * + .switch-row,
+:root .shell .claude-localization-page .claude-l10n-feature-grid > * + .claude-local-feature-item {
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
-:root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row strong {
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row strong,
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-local-feature-item > .switch-row strong {
   font-size: 13.5px;
   font-weight: 500;
 }
 
-:root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row small {
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .switch-row small,
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-local-feature-item > .switch-row small {
   display: -webkit-box;
   max-width: 720px;
   overflow: hidden;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 3;
   margin-top: 2px;
   color: hsl(var(--muted-foreground));
   font-size: 12.5px;
@@ -476,7 +491,8 @@
 }
 
 /* Computer Use 下面那句「二选一」：缩进跟在开关下面，不再单独一块。 */
-:root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-l10n-hint {
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-l10n-hint,
+:root .shell .claude-localization-page .claude-l10n-feature-grid > .claude-local-feature-item > .claude-l10n-hint {
   margin: -6px 0 0;
   padding: 0 0 12px;
   border: 0;

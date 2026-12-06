@@ -11,11 +11,15 @@
     row.querySelectorAll(`.${actionGroupClass}`).forEach((group) => group.remove());
   }
 
-  function closeSessionMoreMenu(menu) {
+  function closeSessionMoreMenu(menu, { refocus = false } = {}) {
     menu.hidden = true;
+    menu.__codexSessionMoreKeyCleanup?.();
+    menu.__codexSessionMoreKeyCleanup = null;
     const row = menu.__codexSessionMoreRow || menu.closest?.("[data-codex-delete-row]");
     row?.classList?.remove("codex-session-more-open");
-    menu.__codexSessionMoreGroup?.querySelector?.(`.${moreButtonClass}`)?.setAttribute("aria-expanded", "false");
+    const button = menu.__codexSessionMoreGroup?.querySelector?.(`.${moreButtonClass}`);
+    button?.setAttribute("aria-expanded", "false");
+    if (refocus && button?.isConnected) button.focus({ preventScroll: true });
   }
 
   function disposeSessionMoreMenu(menu) {
@@ -99,13 +103,28 @@
   }
 
   function installMoreButtonEvents(row, button, onActivate) {
+    let pointerActivatedAt = 0;
     ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
       button.addEventListener(eventName, (event) => stopActionButtonEvent(row, button, event), true);
     });
-    button.addEventListener("pointerup", onActivate, true);
+    button.addEventListener("pointerup", (event) => {
+      pointerActivatedAt = Date.now();
+      onActivate(event, { keyboard: false });
+    }, true);
+    button.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " " && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      onActivate(event, { keyboard: true });
+    }, true);
     button.addEventListener("click", (event) => {
       hideActionButtonTooltip();
-      stopActionButtonEvent(row, button, event);
+      if (Date.now() - pointerActivatedAt < 350) {
+        stopActionButtonEvent(row, button, event);
+        return;
+      }
+      onActivate(event, { keyboard: event.detail === 0 });
     }, true);
   }
 
@@ -121,12 +140,62 @@
     });
   }
 
-  function toggleSessionMoreMenu(row, button, menu) {
+  function installSessionMoreMenuKeydown(menu) {
+    menu.__codexSessionMoreKeyCleanup?.();
+    const onKeyDown = (event) => {
+      if (menu.hidden || !menu.isConnected) {
+        closeSessionMoreMenu(menu);
+        return;
+      }
+      const items = Array.from(menu.querySelectorAll('button:not(:disabled), [role="menuitem"]:not([aria-disabled="true"])'));
+      const index = items.indexOf(document.activeElement);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSessionMoreMenu(menu, { refocus: true });
+        return;
+      }
+      if (event.key === "Tab") {
+        closeSessionMoreMenu(menu);
+        return;
+      }
+      if (!items.length) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        event.stopPropagation();
+        let next = items[0];
+        if (event.key === "ArrowDown") next = items[(index + 1) % items.length];
+        else if (event.key === "ArrowUp") next = items[(index - 1 + items.length) % items.length];
+        else if (event.key === "End") next = items[items.length - 1];
+        next?.focus({ preventScroll: true });
+        return;
+      }
+      if ((event.key === "Enter" || event.key === " ") && index >= 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        items[index].click();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    menu.__codexSessionMoreKeyCleanup = () => window.removeEventListener("keydown", onKeyDown, true);
+  }
+
+  function toggleSessionMoreMenu(row, button, menu, { keyboard = false } = {}) {
     const nextHidden = !menu.hidden;
     closeSessionMoreMenus(menu);
     menu.hidden = nextHidden;
     row.classList.toggle("codex-session-more-open", !menu.hidden);
     button.setAttribute("aria-expanded", String(!menu.hidden));
+    if (!menu.hidden) {
+      installSessionMoreMenuKeydown(menu);
+      if (keyboard) {
+        const first = menu.querySelector('button:not(:disabled), [role="menuitem"]:not([aria-disabled="true"])');
+        first?.focus({ preventScroll: true });
+      }
+    } else {
+      menu.__codexSessionMoreKeyCleanup?.();
+      menu.__codexSessionMoreKeyCleanup = null;
+    }
   }
 
   function installSessionMoreMenuAutoClose(row, menu) {
@@ -174,8 +243,9 @@
   function createSessionMoreMenuItem(label, icon, onActivate) {
     const item = document.createElement("button");
     item.type = "button";
+    item.setAttribute("role", "menuitem");
     item.className = "codex-session-more-menu-item";
-    item.innerHTML = `<span class="codex-session-more-menu-icon">${icon}</span><span>${label}</span>`;
+    item.innerHTML = `<span class="codex-session-more-menu-icon">${sessionRowActionIconMarkup(icon)}</span><span>${escapeHtml(String(label ?? ""))}</span>`;
     item.addEventListener("click", onActivate, true);
     return item;
   }
@@ -186,6 +256,7 @@
     hideActionButtonTooltip();
     const tooltip = document.createElement("div");
     tooltip.className = actionTooltipClass;
+    tooltip.setAttribute("data-codex-plus-ext", "builtin-action-tooltip");
     tooltip.textContent = label;
     document.body.appendChild(tooltip);
     const buttonRect = button.getBoundingClientRect();
@@ -342,10 +413,21 @@
       .filter((item) => (Array.isArray(item.surfaces) && item.surfaces.length ? item.surfaces : ["sidebar"]).includes(surface));
   }
 
-  /** 行内按钮的图标：SVG 原样用，其余当文字字形。 */
+  /** 校验拓展传入的 SVG 图标：只允许完整单一 <svg>…</svg>，拒绝脚本、事件属性、危险协议及尾部拼接杂物。 */
+  function isSafeCodexPlusSvgMarkup(raw) {
+    const text = String(raw ?? "").trim();
+    if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
+    if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
+    if (/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)) return false;
+    if (/\bon[a-z]+\s*=/i.test(text)) return false;
+    if (/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text)) return false;
+    return true;
+  }
+
+  /** 行内按钮的图标：校验通过的 SVG 原样用，其余当文字字形转义。 */
   function sessionRowActionIconMarkup(icon) {
     const text = String(icon ?? "").trim();
-    if (/^<svg[\s>]/i.test(text)) return text;
+    if (isSafeCodexPlusSvgMarkup(text)) return text;
     const glyph = (text || "◇").replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]);
     return `<span class="codex-session-action-glyph">${glyph}</span>`;
   }
@@ -416,10 +498,13 @@
       // 会话行操作按注册顺序（order）追加。注册 / 注销会改变 moreMenuKey，
       // 触发整组重建并重新走一遍这里，所以拓展项不会因为重建而丢失。
       appendCodexPlusExtensionRowActions(moreMenu, row, moreButton);
-      const openMoreMenu = (event) => {
-        stopActionButtonEvent(row, moreButton, event);
+      const openMoreMenu = (event, { keyboard = false } = {}) => {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        if (!keyboard) releaseDeleteFocus(row, moreButton);
         hideActionButtonTooltip();
-        toggleSessionMoreMenu(row, moreButton, moreMenu);
+        toggleSessionMoreMenu(row, moreButton, moreMenu, { keyboard });
         if (!moreMenu.hidden) {
           positionSessionMoreMenu(moreButton, moreMenu);
           updateSessionMoreMenuDirection(moreButton, moreMenu);
@@ -529,7 +614,7 @@
     row.querySelectorAll("[data-codex-archive-row-action]").forEach((button) => button.remove());
     row.dataset.codexArchiveDeleteRow = "false";
     if (!items.length) return;
-    const unarchiveButton = Array.from(row.querySelectorAll("button")).find((button) => (button.textContent || "").trim() === "取消归档");
+    const unarchiveButton = Array.from(row.querySelectorAll("button")).find((button) => /^(?:取消归档|Unarchive)$/i.test((button.textContent || "").trim()));
     if (!unarchiveButton) return;
     row.dataset.codexArchiveDeleteRow = "true";
     row.dataset.codexArchiveRowActionsVersion = codexArchiveRowActionsVersion;
@@ -538,6 +623,7 @@
       const button = document.createElement("button");
       button.type = "button";
       button.className = ["codex-archive-delete-all", "codex-archive-row-button", ...String(item.className || "").split(/\s+/).filter(Boolean)].join(" ");
+      button.setAttribute("data-codex-plus-ext", item.scriptKey || "builtin-archive-action");
       button.dataset.codexArchiveRowAction = item.id;
       button.textContent = String(item.label || item.id);
       ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {

@@ -456,6 +456,16 @@
   background: hsl(var(--status-error));
 }
 
+@keyframes hub-node-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 1px hsl(var(--brand-accent) / 0.35), 0 0 0 4px hsl(var(--brand-accent) / 0.08);
+  }
+
+  50% {
+    box-shadow: 0 0 0 1px hsl(var(--brand-accent) / 0.6), 0 0 0 6px hsl(var(--brand-accent) / 0.16);
+  }
+}
+
 @media (max-width: 1080px) {
   .hub-topology {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -472,6 +482,23 @@
     display: none;
   }
 
+  /* 窄屏隐藏连线后，用节点自身的高亮边框与柔和脉冲标示正在进行请求的 Agent / 供应商。 */
+  .hub-node[data-busy="true"] {
+    border-color: hsl(var(--brand-accent) / 0.65);
+    background: hsl(var(--brand-accent) / 0.08);
+    animation: hub-node-pulse 1.8s ease-in-out infinite;
+  }
+
+  .hub-core[data-busy="true"] {
+    border-color: hsl(var(--brand-accent) / 0.6);
+  }
+}
+
+@media (max-width: 1080px) and (prefers-reduced-motion: reduce) {
+  .hub-node[data-busy="true"] {
+    animation: none;
+    box-shadow: 0 0 0 2px hsl(var(--brand-accent) / 0.25);
+  }
 }
 
 /* 供应商池空着、直连模式里有供应商时的导入入口：比「添加供应商」醒目一点。 */

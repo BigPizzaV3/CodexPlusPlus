@@ -131,7 +131,7 @@ export function AppSelect<T extends string>({
         type="button"
       >
         <span className={selected ? undefined : "app-select-placeholder"}>{selected ? selected.label : placeholder}</span>
-        <ChevronDown className="h-3.5 w-3.5" />
+        <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
       </button>
       {open && !disabled ? createPortal(
         <div

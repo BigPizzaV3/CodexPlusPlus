@@ -433,13 +433,14 @@
         held.clear();
         reset();
       };
-      document.addEventListener("keydown", keydown);
-      document.addEventListener("keyup", keyup, true);
+      const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
+      keyTarget.addEventListener("keydown", keydown, true);
+      keyTarget.addEventListener("keyup", keyup, true);
       for (const type of ["compositionstart", "compositionend", "focusin", "pointerdown"]) document.addEventListener(type, reset, true);
       globalThis.addEventListener?.("blur", blur);
       keyboard = () => {
-        document.removeEventListener?.("keydown", keydown);
-        document.removeEventListener?.("keyup", keyup, true);
+        keyTarget.removeEventListener?.("keydown", keydown, true);
+        keyTarget.removeEventListener?.("keyup", keyup, true);
         for (const type of ["compositionstart", "compositionend", "focusin", "pointerdown"]) document.removeEventListener?.(type, reset, true);
         globalThis.removeEventListener?.("blur", blur);
         keyboard = null;

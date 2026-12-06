@@ -59,9 +59,10 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
     || providerSyncProgress.result?.status === "failed"
     || providerSyncProgress.result?.syncStatus === "partial_failure"
     || providerSyncProgress.result?.recoveryErrors?.length
-    || sessionIndexRepairReport?.abortedReason
-    || sessionIndexRepairReport?.warnings?.length,
+    || sessionIndexRepairReport?.abortedReason,
   );
+  // 历史警告仅作为状态提示，不再每次强制展开整块维护面板。
+  const maintenanceHasWarning = Boolean(sessionIndexRepairReport?.warnings?.length);
   const maintenanceNeedsAttention = maintenanceBusy || maintenanceHasError;
   const [maintenanceExpanded, setMaintenanceExpanded] = useState(maintenanceNeedsAttention);
 
@@ -80,12 +81,12 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
       <span className="session-maintenance-auto-state" data-enabled={form.sessionIndexRepairEnabled ?? true}>
         {(form.sessionIndexRepairEnabled ?? true) ? t("自动修复已开启") : t("自动修复已关闭")}
       </span>
-      <span className="session-maintenance-status" data-error={maintenanceHasError} role="status" aria-live="polite">
+      <span className="session-maintenance-status" data-error={maintenanceHasError || maintenanceHasWarning} role="status" aria-live="polite">
         {providerSyncProgress.active
           ? <>{t("正在修复历史会话")} {formatProgressPercent(providerSyncProgress.percent)}%</>
           : sessionIndexRepairActive
             ? t("正在检查索引…")
-            : maintenanceHasError ? t("需要处理") : null}
+            : maintenanceHasError ? t("需要处理") : maintenanceHasWarning ? t("有警告") : null}
       </span>
       <ChevronDown aria-hidden="true" className="session-maintenance-chevron h-4 w-4" />
     </summary>
@@ -138,6 +139,7 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
             </SettingRow>
             <SettingRow title={t("同步目标")}>
               <AppSelect
+                ariaLabel={t("同步目标")}
                 disabled={providerSyncProgress.active || !providerTargets.length}
                 value={selectedProviderSyncTarget}
                 onChange={(value) => actions.setProviderSyncTarget(value)}
@@ -186,6 +188,7 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
                 <span>{formatProgressPercent(providerSyncProgress.percent)}%</span>
               </div>
               <div
+                aria-label={t("历史会话修复进度")}
                 aria-valuemax={100}
                 aria-valuemin={0}
                 aria-valuenow={providerSyncProgress.percent}
@@ -206,7 +209,12 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
           ) : null}
           {sessionIndexRepairReport ? (
             <div className="provider-sync-progress session-repair-progress" aria-live="polite">
-              <strong title={`${t("自动检查需要从此界面启动 Codex，并保持 Codex++ 运行，且自动修复开关已开启并保存；每次检查完成后间隔 30 分钟复查。此页面每 15 秒刷新报告，不会单独启动修复；再次检查不保证恢复。")}\n${t("短暂等待最长 30 分钟；原文和记录文件都已超过 24 小时未更新的项目直接转入需核查。缺少对应轮次或结束状态，当前证据不足以安全补回；后续检查仍会核验。")}`}>{t("最近一次会话索引修复报告")}</strong>
+              <strong>{t("最近一次会话索引修复报告")}</strong>
+              <details>
+                <summary>{t("自动检查与恢复说明")}</summary>
+                <p>{t("自动检查需要从此界面启动 Codex，并保持 Codex++ 运行，且自动修复开关已开启并保存；每次检查完成后间隔 30 分钟复查。此页面每 15 秒刷新报告，不会单独启动修复；再次检查不保证恢复。")}</p>
+                <p>{t("短暂等待最长 30 分钟；原文和记录文件都已超过 24 小时未更新的项目直接转入需核查。缺少对应轮次或结束状态，当前证据不足以安全补回；后续检查仍会核验。")}</p>
+              </details>
               <p>{t("最后检查：")}{sessionIndexRepairReport.checkedAtMs ? formatTime(sessionIndexRepairReport.checkedAtMs) : t("旧版报告未记录时间")}</p>
               <p>
                 {t("读取文件")} {sessionIndexRepairReport.scannedFiles} · {t("复用缓存")} {sessionIndexRepairReport.cachedFiles} · {t("耗时")} {(sessionIndexRepairReport.elapsedMs / 1000).toFixed(1)} s
@@ -269,8 +277,7 @@ export function SessionRepairPanel({ dirty, form, providerSyncProgress, sessionI
     </div> : null}
     {providerSyncProgress.result?.recoveryErrors?.map((error, index) => <p role="alert" key={index}>{error}</p>)}
     {providerSyncProgress.result?.syncStatus === "partial_failure" && Boolean(providerSyncProgress.result.databaseOutcomes?.length || (providerSyncProgress.result.changedSessionFiles ?? 0) > 0 || (providerSyncProgress.result.sqliteRowsUpdated ?? 0) > 0) ? <p role="status">
-      {t("仍有改动：")}{providerSyncProgress.result.changedSessionFiles ?? 0} {t("个会话文件，")}
-      {providerSyncProgress.result.sqliteRowsUpdated ?? 0} {t("行索引。请查看恢复记录处理剩余冲突。")}
+      {tf("仍有改动：{0} 个会话文件，{1} 行索引。请查看恢复记录处理剩余冲突。", [providerSyncProgress.result.changedSessionFiles ?? 0, providerSyncProgress.result.sqliteRowsUpdated ?? 0])}
     </p> : null}
     </div>
   </details>;

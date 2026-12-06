@@ -7,7 +7,7 @@ import { quotaCalendarRange, quotaCalendarSlots, quotaPercentLeft, type quotaCyc
 import "./QuotaCalendar.css";
 
 type Range = ReturnType<typeof quotaCalendarRange>;
-type Detail = { dates: string; status: string };
+type Detail = { id: string; dates: string; status: string };
 const slotLabel = { current: "当前窗口", history: "已记录窗口", projected: "后续窗口（推算）" } as const;
 
 function percentAt(at: number, range: Range) {
@@ -22,14 +22,17 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
   entry: GatewayPoolEntry; minutes: number | null; cycle: ReturnType<typeof quotaCycle>; now: number; formatDate: (at: number) => string;
 }) {
   const [offset, setOffset] = useState(0);
-  const [inspected, setInspected] = useState<Detail>();
+  const [hovered, setHovered] = useState<Detail>();
+  const [locked, setLocked] = useState<Detail>();
+  const inspected = locked ?? hovered;
   const drag = useRef<{ id: number; x: number; y: number } | null>(null);
   const range = quotaCalendarRange(now, minutes, offset);
   const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
   const date = (at: number) => new Date(at).toLocaleDateString(locale, { month: "2-digit", day: "2-digit" });
   const hour = (at: number) => new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   const inRange = now >= range.start && now < range.end;
-  const move = (page: number) => { setOffset(page); setInspected(undefined); };
+  const move = (page: number) => { setOffset(page); setHovered(undefined); setLocked(undefined); };
+  const toggleLock = (detail: Detail) => setLocked(current => current?.id === detail.id ? undefined : detail);
   const slots = quotaCalendarSlots(cycle, minutes, now, range);
   const quota = entry.quota;
   const window = quota?.windows.find(window => window.windowMinutes === minutes);
@@ -49,9 +52,19 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
         onPointerUp={event => {
           const origin = drag.current;
           if (origin?.id !== event.pointerId) return;
+          drag.current = null;
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
           const distance = event.clientX - origin.x;
           if (Math.abs(distance) >= 40 && Math.abs(distance) > Math.abs(event.clientY - origin.y)) {
             move(offset + (distance < 0 ? 1 : -1));
+          }
+        }}
+        onPointerCancel={event => {
+          if (drag.current?.id === event.pointerId) drag.current = null;
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
           }
         }}
         onLostPointerCapture={event => {
@@ -88,12 +101,17 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
             const reading = remaining !== null ? tf("剩余 {0}%", [remaining]) : slot.kind === "current" ? t("待刷新") : "";
             const status = [label, slot.kind === "history" && slot.sample && remaining !== null
               ? tf("{0} 实测剩余 {1}%", [quotaDate(slot.sample.observedAtMs), remaining]) : reading].filter(Boolean).join(" · ");
-            const inspect = () => setInspected({ dates, status });
-            return <button type="button" className="gw-quota-calendar-slot" key={`${slot.kind}:${slot.resetAt}:${index}`}
+            const itemKey = `${slot.kind}:${slot.resetAt}:${index}`;
+            const detail: Detail = { id: itemKey, dates, status };
+            const isLocked = locked?.id === itemKey;
+            return <button type="button" className="gw-quota-calendar-slot" key={itemKey}
               data-kind={slot.kind} data-marker={marker || undefined} data-stale={slot.kind === "current" && left === null || undefined}
+              data-locked={isLocked || undefined} aria-pressed={isLocked}
               style={{ left: percentAt(from, range), width: marker ? undefined : `${100 * (to - from) / (range.end - range.start)}%` }}
               title={`${status} · ${dates}`} aria-label={`${status} · ${dates}`}
-              onPointerEnter={inspect} onFocus={inspect} onClick={inspect}>
+              onPointerEnter={() => setHovered(detail)} onPointerLeave={() => setHovered(current => current?.id === itemKey ? undefined : current)}
+              onFocus={() => setHovered(detail)} onBlur={() => setHovered(current => current?.id === itemKey ? undefined : current)}
+              onClick={() => toggleLock(detail)}>
               {!marker && <span>{reading || (slot.kind === "projected" ? t("预计") : label)}</span>}
             </button>;
           })}
@@ -103,10 +121,15 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
             const at = card.expiresAtMs!;
             const dates = quotaDate(at);
             const status = t("主动重置到期");
-            const inspect = () => setInspected({ dates, status });
+            const itemKey = `expiry:${card.id}`;
+            const detail: Detail = { id: itemKey, dates, status };
+            const isLocked = locked?.id === itemKey;
             return <button key={card.id} type="button" className="gw-quota-calendar-expiry" style={{ left: percentAt(at, range) }}
+              data-locked={isLocked || undefined} aria-pressed={isLocked}
               aria-label={`${status} · ${dates}`} title={`${status} · ${dates}`}
-              onPointerEnter={inspect} onFocus={inspect} onClick={inspect} />;
+              onPointerEnter={() => setHovered(detail)} onPointerLeave={() => setHovered(current => current?.id === itemKey ? undefined : current)}
+              onFocus={() => setHovered(detail)} onBlur={() => setHovered(current => current?.id === itemKey ? undefined : current)}
+              onClick={() => toggleLock(detail)} />;
           })}
         </div>
       </div>

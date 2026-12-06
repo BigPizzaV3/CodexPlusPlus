@@ -172,6 +172,8 @@ export function PoolProviderEditHost({
     }
   };
 
+  const hasWindowsTab = Boolean(renderTabs && onOpen && tabs.some((tab) => tab.kind === "windows"));
+
   return (
     <>
       {dialog.kind === "edit" ? (
@@ -184,7 +186,14 @@ export function PoolProviderEditHost({
           ) : undefined}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
-          onEditWindows={(models) => setFormWindows(models)}
+          onEditWindows={hasWindowsTab
+            ? () => {
+              setFormWindows(null);
+              setInlineTestKey(null);
+              setTabSwitched(true);
+              onOpen!({ kind: "windows", id: entry.id, scope: tabScope });
+            }
+            : (models) => setFormWindows(models)}
           onSubmit={(draft) => void saveEdit(draft)}
           renderTabs={renderTabs}
           windowsEntry={entry}

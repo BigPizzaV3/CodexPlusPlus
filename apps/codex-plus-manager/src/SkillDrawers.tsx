@@ -2,6 +2,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, CloudDownload, Edit3, ExternalLink, FolderOpen, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { t, tf } from "./i18n";
+import { appConfirm } from "./app-dialog";
 import { matchesManagementQuery, skillRepoKey } from "./management-model";
 import { Field, ManagementDrawer, PageButton as Button, SearchBox } from "./ManagementPages";
 import "./ManagementPages.css";
@@ -148,15 +149,31 @@ export function SkillRepoDrawer({ repos, catalog, counts, initialKey, busy, upda
   const deferredQuery = useDeferredValue(query);
   const filtered = useMemo(() => skills.filter((s) => matchesManagementQuery([s.id, s.name, s.description, s.repoPath || ""], deferredQuery)), [skills, deferredQuery]);
   const locked = busy || scanning;
-  return <ManagementDrawer modal="workspace" dismissOnBackdrop={false} title={t("管理 Skills 仓库")} onClose={onClose}>
+  const openAddForm = () => {
+    cancelScan();
+    setEditing(null);
+    setFormOpen(true);
+    setInput("");
+    setParseError("");
+    setDraft({ owner: "", name: "", branch: "main", subdir: "", enabled: true });
+  };
+  return <ManagementDrawer modal="workspace" closeDisabled={busy} dismissOnBackdrop={false} title={t("管理 Skills 仓库")} onClose={onClose}>
     <div className="mg-repo-workspace" data-editing={formOpen}><aside className="mg-repo-sidebar">
-    <div className="mg-repo-manager"><div className="mg-repo-manager-head"><strong>{t("已添加仓库")} <span className="mg-repo-total">{repos.length}</span></strong><button className="mg-icon-button" title={t("添加仓库")} aria-label={t("添加仓库")} onClick={() => { cancelScan(); setEditing(null); setFormOpen(true); setInput(""); setParseError(""); setDraft({ owner: "", name: "", branch: "main", subdir: "", enabled: true }); }}><Plus size={16}/></button></div>
+    <div className="mg-repo-manager"><div className="mg-repo-manager-head"><strong>{t("已添加仓库")} <span className="mg-repo-total">{repos.length}</span></strong><button className="mg-icon-button" title={t("添加仓库")} aria-label={t("添加仓库")} onClick={openAddForm}><Plus size={16}/></button></div>
       {!repos.length && <p className="mg-muted">{t("还没有添加仓库。")}</p>}
       {repos.map((repo) => <div className="mg-repo-row" data-selected={active && skillRepoKey(active) === skillRepoKey(repo)} key={skillRepoKey(repo)}>
         <button type="button" className="mg-repo-select" onClick={() => view(repo)}><strong title={`${repo.owner}/${repo.name}`}>{repo.owner}/{repo.name}</strong><small title={`${repo.branch}${repo.subdir ? ` · ${repo.subdir}` : ""}`}>{repo.branch}{repo.subdir ? ` · ${repo.subdir}` : ""}<span>{counts[skillRepoKey(repo)] === undefined ? t("待扫描") : `${counts[skillRepoKey(repo)]} Skills`}{!repo.enabled ? ` · ${t("已停用")}` : ""}</span></small></button>
         <div className="mg-repo-row-actions"><button className={"mg-switch " + (repo.enabled ? "is-on" : "")} type="button" role="switch" aria-checked={repo.enabled} disabled={busy} aria-label={`${repo.owner}/${repo.name} ${t("启用仓库")}`} onClick={() => void onSave({ ...repo, enabled: !repo.enabled })}><span /></button>
         <button type="button" className="mg-icon-button" title={t("编辑仓库")} aria-label={`${t("编辑仓库")} ${repo.owner}/${repo.name}`} onClick={() => edit(repo)}><Edit3 size={14}/></button>
-        <button className="mg-icon-button" title={t("删除仓库")} aria-label={`${t("删除仓库")} ${repo.owner}/${repo.name}`} disabled={busy} onClick={() => { cancelScan(); onDelete(repo); if (active && skillRepoKey(active) === skillRepoKey(repo)) { setSelected(repos.find((r) => skillRepoKey(r) !== skillRepoKey(repo)) || null); setPreview(null); } }}><Trash2 size={14}/></button></div></div>)}
+        <button className="mg-icon-button" title={t("删除仓库")} aria-label={`${t("删除仓库")} ${repo.owner}/${repo.name}`} disabled={busy} onClick={() => void (async () => {
+          if (!(await appConfirm(tf("删除仓库「{0}/{1}」？已安装的 Skill 不会被删除。", [repo.owner, repo.name]), { title: t("删除仓库"), confirmText: t("删除"), danger: true }))) return;
+          cancelScan();
+          onDelete(repo);
+          if (active && skillRepoKey(active) === skillRepoKey(repo)) {
+            setSelected(repos.find((r) => skillRepoKey(r) !== skillRepoKey(repo)) || null);
+            setPreview(null);
+          }
+        })()}><Trash2 size={14}/></button></div></div>)}
     </div>
 
     </aside><section className="mg-repo-browser">
@@ -173,7 +190,7 @@ export function SkillRepoDrawer({ repos, catalog, counts, initialKey, busy, upda
             const state = pending && pending.repoKey !== s.repoKey ? t("同 ID 操作中") : pending ? t(pending.state === "running" ? "安装中" : "排队中") : t("安装");
             return <div className="mg-repo-skill" key={skillIdentityKey(s)}><button type="button" className="mg-skill-name" onClick={() => onOpenSkill(s)}><strong>{s.name || s.id}</strong><small title={s.description}>{s.description || s.repoPath}</small></button><div className="mg-repo-skill-actions"><Button onClick={() => onOpenSkill(s)}>{t("详情")}</Button><div className="mg-repo-install-slot">{repos.some((r) => skillRepoKey(r) === s.repoKey) && (s.installed ? <span className="mg-repo-install-state">{t("已安装")}</span> : <span title={conflictIds.has(s.id) ? t("同名内容存在冲突") : pending ? state : undefined}><Button primary disabled={Boolean(pending) || conflictIds.has(s.id)} onClick={() => onRun("install_skill", { repoKey: s.repoKey, id: s.id })}>{state}</Button></span>)}</div></div></div>;
           }} />
-      </> : <p className="mg-muted">{t("还没有添加仓库。")}</p>}
+      </> : <div className="mg-repo-empty"><p className="mg-muted">{t("还没有添加仓库。")}</p><Button primary onClick={openAddForm}><Plus size={14}/>{t("添加仓库")}</Button></div>}
     </section>
     {formOpen && <div className="mg-repo-form" ref={editorRef} role="region" aria-label={editing ? t("编辑仓库") : t("添加仓库")}
       onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); cancelScan(); setFormOpen(false); } }}>
@@ -221,7 +238,7 @@ export function SkillBackupList({ backups, busy, onRestore, onDelete, onExport }
 export function SkillBackupsDrawer({ backups, busy, onClose, onRestore, onDelete, onExport }: {
   backups: SkillBackup[]; busy: boolean; onClose: () => void; onRestore: (backup: SkillBackup) => void; onDelete: (backup: SkillBackup) => void; onExport: (backup: SkillBackup) => void;
 }) {
-  return <ManagementDrawer title={t("Skill 备份")} dismissOnBackdrop={false} onClose={onClose}>
+  return <ManagementDrawer title={t("Skill 备份")} closeDisabled={busy} dismissOnBackdrop={false} onClose={onClose}>
     <SkillBackupUsage backupRevision={JSON.stringify(backups.map((backup) => [backup.id, !!backup.missing]))}/>
     {backups.length ? <SkillBackupList backups={backups} busy={busy} onRestore={onRestore} onDelete={onDelete} onExport={onExport}/> : <p className="mg-muted">{t("暂无 Skill 备份。")}</p>}
   </ManagementDrawer>;
@@ -254,7 +271,7 @@ export function SkillDetailDrawer({ skill, count, backups, busy, onClose, onOpen
   const previewUpdate = skill.installed && !skill.bundled && (!skill.conflict || selectableOriginal || associatedOriginal)
     && !!url && !!skill.originalDir && skill.updateOwner !== "manager";
   const rootLabel: Record<string, string> = { shared: t("共享"), codex: "Codex", claude: "Claude Code", grok: "Grok" };
-  return <ManagementDrawer dismissOnBackdrop={false} title={skill.name || skill.id} onClose={onClose}>
+  return <ManagementDrawer closeDisabled={busy} dismissOnBackdrop={false} title={skill.name || skill.id} onClose={onClose}>
     <div className="mg-skill-detail">
     {skill.conflict && <p className="mg-notice mg-warning" role="alert">{skill.displayInstances ? t("各 Agent 的安装内容或来源可能不同，请分别查看。") : skill.conflict}</p>}
     {skill.managedSourceStatus === "needs-sync" && <p className="mg-notice">{t("本地安装内容一致。请先同步工作副本，再更新或启用到其他 Agent。")}</p>}

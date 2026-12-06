@@ -20,10 +20,11 @@ export function SkillBundleExportDrawer({ groups, busy, onClose, onExport }: {
     if (!next.delete(key)) next.add(key);
     return next;
   });
-  return <ManagementDrawer title={t("导出 Skill 迁移包")} onClose={busy ? () => {} : onClose}
+  return <ManagementDrawer title={t("导出 Skill 迁移包")} closeDisabled={busy} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
     footer={<>
       <button type="button" className="cx-secondary" disabled={busy || !groups.length}
         onClick={() => setSelected(allSelected ? new Set() : new Set(groups.map((group) => group.key)))}>{allSelected ? t("全不选") : t("全选")}</button>
+      <button type="button" className="cx-secondary" disabled={busy} onClick={onClose}>{t("取消")}</button>
       <button type="button" className="cx-primary" disabled={busy || !count} onClick={() => onExport(selected)}><Upload size={14}/>{tf("导出 {0} 个 Skill…", [count])}</button>
     </>}>
     <p className="mg-muted">{t("选中分组里已安装的 Skill 会连同文件、分组和各 Agent 的启用状态打成一个 zip；在另一台电脑的 Skills 页用「导入迁移包」恢复。内置 Skill 不导出。")}</p>

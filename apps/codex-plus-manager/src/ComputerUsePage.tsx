@@ -12,6 +12,7 @@ import { AgentGlyph } from "./hub-shared";
 import { Switch } from "./gateway-ui";
 import { CxAddRow, CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
 import { t, tf } from "./i18n";
+import { onTabListKeyDown } from "./tablist-keys";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { announceBackendSettingsChanged } from "./settings-events";
 import { errorText } from "./lib/utils";
@@ -114,6 +115,22 @@ const targetFallback: Record<CuTargetId, { label: string; configPath: string }> 
   devin: { label: "Devin", configPath: "~/.config/devin/mcp_config.json" },
 };
 const hasValue = (value?: string) => Boolean(value && value.trim());
+function onRadioGroupKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+  const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"];
+  if (!keys.includes(event.key)) return;
+  const radios = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]:not(:disabled)')];
+  if (!radios.length) return;
+  const current = radios.indexOf(event.target as HTMLButtonElement);
+  if (current < 0) return;
+  event.preventDefault();
+  const next = event.key === "Home"
+    ? 0
+    : event.key === "End"
+      ? radios.length - 1
+      : (current + (event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1) + radios.length) % radios.length;
+  radios[next]?.focus();
+  radios[next]?.click();
+}
 // 配置路径通常很长，保留首尾两段比整体省略更能看清是哪个客户端。
 const elidePath = (value: string, limit = 52) => {
   if (value.length <= limit) return value;
@@ -399,6 +416,14 @@ function ComputerUseMacPage() {
     else setActionError(result.message || t("打开目标应用失败。"));
   });
 
+  const openExtensionStore = () => runExclusive("extensionStore", async (alive) => {
+    const result = await invoke<CuResult | null>("computer_use_open_extension_store");
+    if (!alive()) return;
+    if (result && result.status && result.status !== "ok") {
+      setActionError(result.message || t("打开 Chrome 扩展商店失败。"));
+    }
+  });
+
   /** `target` 是内置目标 id 或自定义目标的 `custom-…` id。 */
   const mutateTarget = (target: string, action: "install" | "uninstall") => {
     const custom = status?.customTargets?.find((item) => item.id === target);
@@ -567,13 +592,15 @@ function ComputerUseMacPage() {
           title={t("目标 Computer Use 包")}
           tooltip={packageHint}
         >
-          <div className="mg-segmented" role="radiogroup" aria-label={t("目标 Computer Use 包")}>
+          <div className="mg-segmented" onKeyDown={onRadioGroupKeyDown} role="radiogroup" aria-label={t("目标 Computer Use 包")}>
             <button type="button" role="radio" aria-checked={cuPackage === "codex"} data-active={cuPackage === "codex"} disabled={locked}
+              tabIndex={cuPackage === "codex" ? 0 : -1}
               title={codexFound ? t("已检测到 ChatGPT.app / Codex 运行时") : t("未检测到 ChatGPT.app / Codex 运行时")}
               onClick={() => { if (cuPackage !== "codex") void changeCuPackage("codex"); }}>
               Codex (ChatGPT.app)
             </button>
             <button type="button" role="radio" aria-checked={cuPackage === "claude"} data-active={cuPackage === "claude"} disabled={locked}
+              tabIndex={cuPackage === "claude" ? 0 : -1}
               title={claudeFound ? t("已检测到 Claude Desktop Computer Use 运行时") : t("未检测到 Claude.app 或兼容 Node，可手动选择包路径")}
               onClick={() => { if (cuPackage !== "claude") void changeCuPackage("claude"); }}>
               Claude Desktop
@@ -593,13 +620,15 @@ function ComputerUseMacPage() {
             title={t("运行模式")}
             tooltip={t("与官方 Claude Desktop 一致：后台控制优先用 app_* 后台工具（app_screenshot、app_click、app_type、app_menu、app_batch 等）不抢焦点、不占鼠标键盘；全屏控制直接开放全屏截屏与键鼠工具。两种模式均可在会话内通过 request_full_control / release_full_control 随时切换。")}
           >
-            <div className="mg-segmented" role="radiogroup" aria-label={t("运行模式")}>
+            <div className="mg-segmented" onKeyDown={onRadioGroupKeyDown} role="radiogroup" aria-label={t("运行模式")}>
               <button type="button" role="radio" aria-checked={claudeMode === "background"} data-active={claudeMode === "background"} disabled={locked}
+                tabIndex={claudeMode === "background" ? 0 : -1}
                 title={t("默认后台操作指定应用窗口（不抢焦点、不动鼠标）；遇到无法后台处理的场景可由模型调 request_full_control 切换全屏")}
                 onClick={() => { if (claudeMode !== "background") void changeClaudeMode("background"); }}>
                 {t("后台控制")}<span className="cu-flow-recommend">{t("推荐")}</span>
               </button>
               <button type="button" role="radio" aria-checked={claudeMode === "full_control"} data-active={claudeMode === "full_control"} disabled={locked}
+                tabIndex={claudeMode === "full_control" ? 0 : -1}
                 title={t("默认直接开放全屏截屏与键鼠控制，同时保留全部 app_* 后台工具")}
                 onClick={() => { if (claudeMode !== "full_control") void changeClaudeMode("full_control"); }}>
                 {t("全屏控制")}
@@ -630,10 +659,12 @@ function ComputerUseMacPage() {
             title={t("操作方式")}
             tooltip={jsHint}
           >
-            <div className="mg-segmented" role="radiogroup" aria-label={t("操作方式")}>
+            <div className="mg-segmented" onKeyDown={onRadioGroupKeyDown} role="radiogroup" aria-label={t("操作方式")}>
               <button type="button" role="radio" aria-checked={cuMode === "js"} data-active={cuMode === "js"} disabled={locked}
+                tabIndex={cuMode === "js" ? 0 : -1}
                 title={t("和 Codex 一样，用 cua_repl 的 js 工具操作桌面与 Chrome；首次使用会自动下发完整说明与确认规则，支持 paste 输入中文。")} onClick={() => void changeCuMode("js")}>{t("JS（同 Codex）")}<span className="cu-flow-recommend">{t("推荐")}</span></button>
               <button type="button" role="radio" aria-checked={cuMode === "tools"} data-active={cuMode === "tools"} disabled={locked}
+                tabIndex={cuMode === "tools" ? 0 : -1}
                 title={t("原生 Computer Use 的 10 个离散工具：get_app_state、click、type_text 等。")} onClick={() => void changeCuMode("tools")}>{t("离散工具")}</button>
             </div>
           </CxRow>
@@ -643,10 +674,12 @@ function ComputerUseMacPage() {
             title={t("首次接管某个应用时")}
             tooltip={approvalHint}
           >
-            <div className="mg-segmented" role="radiogroup" aria-label={t("审批策略")}>
+            <div className="mg-segmented" onKeyDown={onRadioGroupKeyDown} role="radiogroup" aria-label={t("审批策略")}>
               <button type="button" role="radio" aria-checked={approvalMode === "auto"} data-active={approvalMode === "auto"} disabled={locked}
+                tabIndex={approvalMode === "auto" ? 0 : -1}
                 title={t("自动放行所有应用，只记审计日志。")} onClick={() => void changeApprovalMode("auto")}>{t("自动放行")}</button>
               <button type="button" role="radio" aria-checked={approvalMode === "claude"} data-active={approvalMode === "claude"} disabled={locked}
+                tabIndex={approvalMode === "claude" ? 0 : -1}
                 title={t("和 Codex 一样，把许可请求转给当前连接的客户端弹卡确认；拒绝即不放行。")} onClick={() => void changeApprovalMode("claude")}>{t("弹卡确认")}</button>
             </div>
           </CxRow>
@@ -806,43 +839,45 @@ function ComputerUseMacPage() {
       </button>
     </TopbarActions>
     <div className="cu-content" aria-busy={loading}>
-      {/* 页面顶部最多一条提示：出错 > 运行时缺失 > 刚完成的操作。 */}
-      {readError || actionError
-        ? <div role="alert"><CxBanner icon={<AlertTriangle />} title={readError ? tf("读取状态失败：{0}", [readError]) : tf("操作失败：{0}", [actionError])} tone="warn" /></div>
-        : status && !found
-          // 运行时缺失会让所有分页都不可用，放在分页之外，在哪一页都看得到。
-          ? <div role="status"><CxBanner
-              icon={<AlertTriangle />}
-              title={cuPackage === "claude" ? t("没找到 Claude Desktop Computer Use 运行时") : t("没找到 ChatGPT.app")}
-              detail={status.configHint || (cuPackage === "claude"
-                ? t("请安装 Claude Desktop，或在下方选择 Claude.app / 提取目录。")
-                : t("请先安装 Codex 桌面版，安装后点「重新检测」。"))}
-              tone="warn"
-            >
-              {cuPackage === "codex" && claudeFound ? (
-                <button className="cx-secondary" type="button" onClick={() => void changeCuPackage("claude")} disabled={locked}>
-                  {t("切换到 Claude Desktop")}
-                </button>
-              ) : cuPackage === "claude" && codexFound ? (
-                <button className="cx-secondary" type="button" onClick={() => void changeCuPackage("codex")} disabled={locked}>
-                  {t("切换到 Codex (ChatGPT.app)")}
-                </button>
-              ) : cuPackage === "claude" ? (
-                <button className="cx-secondary" type="button" onClick={() => void pickClaudePackage()} disabled={locked}>
-                  <FolderOpen size={14} />{t("选择包 / 目录")}
-                </button>
-              ) : (
-                <button className="cx-secondary" type="button" onClick={() => void openChatGpt()} disabled={locked}>
-                  {busy === "open" ? <Loader2 size={14} className="cu-spin" /> : <Play size={14} />}{busy === "open" ? t("正在打开…") : t("打开 ChatGPT")}
-                </button>
-              )}
-            </CxBanner></div>
-          : notice ? <p className="cx-set-notice" role="status"><CheckCircle2 size={14} />{notice}</p> : null}
+      {/* 运行时缺失警告、操作错误与成功反馈各自独立展示，互不遮盖。 */}
+      {readError || actionError ? (
+        <div role="alert"><CxBanner icon={<AlertTriangle />} title={readError ? tf("读取状态失败：{0}", [readError]) : tf("操作失败：{0}", [actionError])} tone="warn" /></div>
+      ) : null}
+      {status && !found ? (
+        // 运行时缺失会让所有分页都不可用，放在分页之外，在哪一页都看得到。
+        <div role="status"><CxBanner
+          icon={<AlertTriangle />}
+          title={cuPackage === "claude" ? t("没找到 Claude Desktop Computer Use 运行时") : t("没找到 ChatGPT.app")}
+          detail={status.configHint || (cuPackage === "claude"
+            ? t("请安装 Claude Desktop，或在下方选择 Claude.app / 提取目录。")
+            : t("请先安装 Codex 桌面版，安装后点「重新检测」。"))}
+          tone="warn"
+        >
+          {cuPackage === "codex" && claudeFound ? (
+            <button className="cx-secondary" type="button" onClick={() => void changeCuPackage("claude")} disabled={locked}>
+              {t("切换到 Claude Desktop")}
+            </button>
+          ) : cuPackage === "claude" && codexFound ? (
+            <button className="cx-secondary" type="button" onClick={() => void changeCuPackage("codex")} disabled={locked}>
+              {t("切换到 Codex (ChatGPT.app)")}
+            </button>
+          ) : cuPackage === "claude" ? (
+            <button className="cx-secondary" type="button" onClick={() => void pickClaudePackage()} disabled={locked}>
+              <FolderOpen size={14} />{t("选择包 / 目录")}
+            </button>
+          ) : (
+            <button className="cx-secondary" type="button" onClick={() => void openChatGpt()} disabled={locked}>
+              {busy === "open" ? <Loader2 size={14} className="cu-spin" /> : <Play size={14} />}{busy === "open" ? t("正在打开…") : t("打开 ChatGPT")}
+            </button>
+          )}
+        </CxBanner></div>
+      ) : null}
+      {notice ? <p className="cx-set-notice" role="status"><CheckCircle2 size={14} />{notice}</p> : null}
       {loading && <p className="cu-loading" role="status"><Loader2 size={15} className="cu-spin" />{t("正在检测本机运行时…")}</p>}
 
       {/* 与会话页等其他页面同一种下划线页签（tp-tabs）。 */}
-      <div className="tp-tabs cu-tabs" role="tablist" aria-label={t("Computer Use 分页")}>
-        {cuTabs.map((item) => <button key={item.id} type="button" role="tab" aria-selected={activeTab === item.id} data-active={activeTab === item.id} onClick={() => setTab(item.id)}>{item.label}</button>)}
+      <div className="tp-tabs cu-tabs" role="tablist" onKeyDown={onTabListKeyDown} aria-label={t("Computer Use 分页")}>
+        {cuTabs.map((item) => <button key={item.id} type="button" role="tab" aria-selected={activeTab === item.id} data-active={activeTab === item.id} tabIndex={activeTab === item.id ? 0 : -1} onClick={() => setTab(item.id)}>{item.label}</button>)}
       </div>
 
       {activeTab === "overview" && <>
@@ -859,21 +894,23 @@ function ComputerUseMacPage() {
         {/* 同「本地服务」的 Agent 列表：「已接入」「未接入」两节，每个客户端一行，开关接入 / 移除；接入后重启客户端加载工具。 */}
         {connectedClients.length ? (
           <CxSection aside={<span>{t("接入后重启对应客户端")}</span>} count={connectedClients.length} title={t("已接入")}>
-            <CxCard>{connectedClients.map(renderClient)}</CxCard>
+            <CxCard>{connectedClients.map(renderClient)}{otherClients.length === 0 ? renderCustomAdd() : null}</CxCard>
           </CxSection>
         ) : null}
-        <CxSection
-          className="cu-clients-others"
-          title={(
-            <button aria-expanded={othersShown} className="cx-section-toggle" onClick={() => setOthersOpen(!othersShown)} type="button">
-              <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
-              {t("未接入")}
-              {otherClients.length ? <span className="cx-section-count">{otherClients.length}</span> : null}
-            </button>
-          )}
-        >
-          {othersShown ? <CxCard>{otherClients.map(renderClient)}{renderCustomAdd()}</CxCard> : null}
-        </CxSection>
+        {otherClients.length > 0 ? (
+          <CxSection
+            className="cu-clients-others"
+            title={(
+              <button aria-expanded={othersShown} className="cx-section-toggle" onClick={() => setOthersOpen(!othersShown)} type="button">
+                <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
+                {t("未接入")}
+                <span className="cx-section-count">{otherClients.length}</span>
+              </button>
+            )}
+          >
+            {othersShown ? <CxCard>{otherClients.map(renderClient)}{renderCustomAdd()}</CxCard> : null}
+          </CxSection>
+        ) : null}
 
         {/* 工具最终操作的是什么：本机桌面应用经当前所选 Computer Use 包，Chrome 经官方扩展。 */}
         <CxSection title={<span title={t("Codex++ 把所选 Computer Use 运行时（ChatGPT.app 或 Claude Desktop）与 Chrome 扩展，通过 MCP（codex-plus-cu、codex-plus-browser）转给其它 AI 客户端。")}>{t("能操作的对象")}</span>}>
@@ -895,7 +932,7 @@ function ComputerUseMacPage() {
               title={t("Chrome 标签页")}
             >
               {extStatus && !extStatus.installed
-                ? <button className="cx-secondary" type="button" disabled={locked} onClick={() => void invoke("computer_use_open_extension_store")}>{t("安装扩展")}</button>
+                ? <button className="cx-secondary" type="button" disabled={locked} onClick={() => void openExtensionStore()}>{t("安装扩展")}</button>
                 : null}
             </CxRow>
           </CxCard>
@@ -1005,7 +1042,7 @@ function ComputerUseMacPage() {
               tooltip={t("浏览器控制依赖 OpenAI 官方的 ChatGPT for Chrome 扩展。装好后无需额外配置，刷新页面即生效。")}
             >
               {extStatus && !extStatus.installed
-                ? <button className="cx-primary" type="button" disabled={locked} onClick={() => void invoke("computer_use_open_extension_store")}>{t("安装 Chrome 扩展 →")}</button>
+                ? <button className="cx-primary" type="button" disabled={locked} onClick={() => void openExtensionStore()}>{t("安装 Chrome 扩展 →")}</button>
                 : null}
             </CxRow>
           </CxCard>
@@ -1035,7 +1072,13 @@ function ComputerUseMacPage() {
               <CxRow title={t("耗时")}><span className="cx-set-value">{typeof check.durationMs === "number" ? `${check.durationMs} ms` : "—"}</span></CxRow>
             </> : null}
           </CxCard>
-          <p className="cx-set-note">{tfNodes("接入后需要重启对应客户端（Claude Code 会话、BaoCode、Antigravity、DeepSeek Harness、ZCode、WorkBuddy、Devin）才会加载工具，工具名以 {0} 与 {1} 前缀出现在工具列表中。", [<code>mcp__codex-plus-cu__</code>, <code>mcp__codex-plus-browser__</code>])}</p>
+          <p className="cx-set-note">
+            {cuPackage === "claude"
+              ? tfNodes("接入后需要重启对应客户端（Claude Code 会话、BaoCode、Antigravity、DeepSeek Harness、ZCode、WorkBuddy、Devin）才会加载工具；当前使用 Claude Desktop 包，工具名以 {0} 前缀出现在工具列表中。", [<code>mcp__codex-plus-cu__</code>])
+              : cuMode === "js"
+                ? tfNodes("接入后需要重启对应客户端（Claude Code 会话、BaoCode、Antigravity、DeepSeek Harness、ZCode、WorkBuddy、Devin）才会加载工具；JS 方式下桌面与浏览器都通过 {0} 提供，{1} 不提供工具。", [<code>mcp__codex-plus-cu__js</code>, <code>codex-plus-browser</code>])
+                : tfNodes("接入后需要重启对应客户端（Claude Code 会话、BaoCode、Antigravity、DeepSeek Harness、ZCode、WorkBuddy、Devin）才会加载工具，工具名以 {0} 与 {1} 前缀出现在工具列表中。", [<code>mcp__codex-plus-cu__</code>, <code>mcp__codex-plus-browser__</code>])}
+          </p>
         </CxSection>
       </>}
     </div>

@@ -13,7 +13,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3946
+      "lines": 3987
     },
     {
       "name": "20-menu.js",
@@ -58,12 +58,12 @@
     {
       "name": "41-extension-detail.js",
       "description": "拓展详情页的页签（细节 README / 设置 / 功能）、右侧栏、通用设置表单与 README 的 Markdown 渲染",
-      "lines": 557
+      "lines": 680
     },
     {
       "name": "41-extension-sources.js",
       "description": "拓展页的「社区 / 我发布的 / dsh 插件」分栏与精选 / 社区排序，经宿主路由交给管理器",
-      "lines": 917
+      "lines": 1126
     },
     {
       "name": "42-provider-editing.generated.js",
@@ -73,32 +73,32 @@
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1819
+      "lines": 1843
     },
     {
       "name": "44-provider-gateway.js",
       "description": "「供应商」页的网关页签：在 Codex 里管理网关供应商池、接入 / 断开网关（经 /providers/gateway 走管理器的网关命令）",
-      "lines": 760
+      "lines": 781
     },
     {
       "name": "45-remote-control-page.js",
       "description": "左侧图标栏「远程控制」页：在 Codex 里开关远程控制与局域网访问、给手机配对、管理设备（经 /remote-control 走管理器托管的服务）",
-      "lines": 535
+      "lines": 543
     },
     {
       "name": "45-weixin-connect-page.js",
       "description": "左侧图标栏「微信连接」页：在 Codex 里扫码登录、启停微信连接、改常用设置（经 /weixin-connect 走管理器登记的宿主路由，与管理器微信页共用命令）",
-      "lines": 692
+      "lines": 705
     },
     {
       "name": "46-service-settings.js",
       "description": "Codex++ 设置页的语音输入与下一步建议服务配置（地址、模型、Key、本地模型下载、全局热键、测试连接）与原生浏览器状态",
-      "lines": 769
+      "lines": 895
     },
     {
       "name": "47-task-board-page.js",
       "description": "左侧图标栏「任务面板」页：记下要做什么、拖卡片改状态、详情编辑（经 /task-board 读写 core task_board 的任务文件）",
-      "lines": 874
+      "lines": 877
     },
     {
       "name": "50-navigation.js",
@@ -108,7 +108,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2046
+      "lines": 2051
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -128,7 +128,7 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 710
+      "lines": 733
     },
     {
       "name": "81-capacity-auto-retry.js",
@@ -168,7 +168,7 @@
     {
       "name": "90-action-groups.js",
       "description": "会话行操作按钮布局、更多菜单、工具提示",
-      "lines": 1115
+      "lines": 1201
     },
     {
       "name": "91-extension-api.js",
@@ -188,17 +188,17 @@
     {
       "name": "92-extension-host.js",
       "description": "拓展宿主：把注册中心里的第三方项渲染成 DOM",
-      "lines": 590
+      "lines": 622
     },
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 729
+      "lines": 745
     },
     {
       "name": "92-extension-extras.js",
       "description": "拓展输入触发、快捷键、主题、向用户提问与拓展变更事件",
-      "lines": 408
+      "lines": 413
     },
     {
       "name": "92-extension-views.js",
@@ -218,12 +218,12 @@
     {
       "name": "96-feature-lab.js",
       "description": "内置拓展 Feature Lab：原生实验开关列表与启停",
-      "lines": 1002
+      "lines": 1009
     },
     {
       "name": "96-hooks-editor.js",
       "description": "内置拓展 Hooks 编辑器：hooks.json 的模板新建、编辑、启停、信任与试运行",
-      "lines": 1318
+      "lines": 1387
     },
     {
       "name": "96-shell-command.js",
@@ -238,12 +238,12 @@
     {
       "name": "96-daily-ui.js",
       "description": "新任务偏好、侧栏显示项目与消息书签",
-      "lines": 308
+      "lines": 327
     },
     {
       "name": "96-dream-skin-page.js",
       "description": "Codex++ 设置页的「皮肤」分区：主题库、社区、市场、编辑与恢复",
-      "lines": 626
+      "lines": 634
     },
     {
       "name": "96-builtin-extensions.js",
@@ -263,7 +263,7 @@
     {
       "name": "96-dsh-client.js",
       "description": "dsh 前端插件运行时：用 Codex 的 React 渲染 dsh 插槽组件，映射到 Codex++ 的界面插槽",
-      "lines": 1065
+      "lines": 1066
     },
     {
       "name": "98-scan-schedule.js",

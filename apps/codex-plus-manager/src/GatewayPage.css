@@ -79,6 +79,7 @@
 
 .gw-alert {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin: 0;
@@ -92,6 +93,15 @@
 .gw-alert svg {
   flex-shrink: 0;
   color: var(--gw-warn);
+}
+
+.gw-alert-action {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.gw-inline-error {
+  color: var(--gw-err);
 }
 
 /* 卡片：整块圆角，行与行之间细线分隔。 */
@@ -175,11 +185,16 @@
 
 .gw-empty {
   display: grid;
+  justify-items: center;
   gap: 4px;
   padding: 22px 18px;
   color: var(--gw-mute);
   font-size: 12.5px;
   text-align: center;
+}
+
+.gw-empty > button {
+  margin-top: 8px;
 }
 
 .gw-empty strong {
@@ -2055,7 +2070,7 @@ span.gw-avatar[data-size] {
 }
 
 .gw-portal .gw-mp-star[data-on="true"] {
-  color: #e0a100;
+  color: var(--gw-warn);
 }
 
 .gw-portal .gw-mp-star[data-on="true"] svg {

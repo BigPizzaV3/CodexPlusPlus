@@ -1,6 +1,6 @@
 // 微信连接页。
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, Copy, ExternalLink, Play, MessageCircle, FolderOpen, PowerOff, RefreshCw, ScanLine, Search } from "lucide-react";
+import { ChevronDown, Copy, ExternalLink, Loader2, Play, MessageCircle, FolderOpen, PowerOff, RefreshCw, ScanLine, Search, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Input } from "@/components/ui/input";
@@ -44,6 +44,7 @@ function SearchablePathPicker({
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
   const filteredOptions = useMemo(() => {
     const query = value.trim().toLowerCase();
     return options.filter((option) => !query || option.toLowerCase().includes(query)).slice(0, 30);
@@ -51,11 +52,16 @@ function SearchablePathPicker({
   // 外点关闭/滚动跟随/多开约束统一交给 usePopoverLayer；菜单 portal 出去，不被滚动区裁掉。
   const { rootRef, menuRef, menuStyle } = usePopoverLayer({ open, onOpenChange: setOpen, maxHeight: 280 });
 
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [value, open]);
+
   return (
     <div className="weixin-search-picker" ref={rootRef}>
       <div className="weixin-search-input-wrap">
         <Search className="weixin-search-input-icon h-4 w-4" />
         <Input
+          aria-autocomplete="list"
           aria-expanded={open}
           aria-label={placeholder}
           className="h-10"
@@ -65,23 +71,42 @@ function SearchablePathPicker({
           }}
           onFocus={() => setOpen(true)}
           onKeyDown={(event) => {
-            if (event.key === "Escape") setOpen(false);
+            if (event.key === "Escape") {
+              setOpen(false);
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              if (!open) { setOpen(true); setActiveIndex(filteredOptions.length ? 0 : -1); }
+              else if (filteredOptions.length) setActiveIndex((current) => (current + 1) % filteredOptions.length);
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              if (!open) { setOpen(true); setActiveIndex(filteredOptions.length - 1); }
+              else if (filteredOptions.length) setActiveIndex((current) => (current <= 0 ? filteredOptions.length - 1 : current - 1));
+            } else if (event.key === "Enter" && open && activeIndex >= 0 && filteredOptions[activeIndex]) {
+              event.preventDefault();
+              onChange(filteredOptions[activeIndex]);
+              setOpen(false);
+            }
           }}
           placeholder={placeholder}
+          role="combobox"
           value={value}
         />
         <ChevronDown className={`weixin-search-input-chevron h-4 w-4${open ? " is-open" : ""}`} />
       </div>
       {open ? createPortal(
         <div className="weixin-search-menu weixin-search-menu-portal" ref={menuRef} role="listbox" style={menuStyle}>
-          {filteredOptions.length ? filteredOptions.map((option) => (
+          {filteredOptions.length ? filteredOptions.map((option, index) => (
             <button
+              aria-selected={option === value}
               className="weixin-search-option"
+              data-active={index === activeIndex || undefined}
               key={option}
               onClick={() => {
                 onChange(option);
                 setOpen(false);
               }}
+              onMouseEnter={() => setActiveIndex(index)}
+              role="option"
               type="button"
             >
               <span>{option}</span>
@@ -108,6 +133,7 @@ function SearchableSessionPicker({
   const selected = sessions.find((session) => session.id === selectedId) ?? null;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(-1);
   const filteredSessions = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return sessions
@@ -120,11 +146,16 @@ function SearchableSessionPicker({
     if (selected) setQuery(selected.title || selected.id);
   }, [selected]);
 
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [query, open]);
+
   return (
     <div className="weixin-search-picker" ref={rootRef}>
       <div className="weixin-search-input-wrap">
         <Search className="weixin-search-input-icon h-4 w-4" />
         <Input
+          aria-autocomplete="list"
           aria-expanded={open}
           aria-label={t("已有会话")}
           className="h-10"
@@ -135,25 +166,45 @@ function SearchableSessionPicker({
           }}
           onFocus={() => setOpen(true)}
           onKeyDown={(event) => {
-            if (event.key === "Escape") setOpen(false);
+            if (event.key === "Escape") {
+              setOpen(false);
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              if (!open) { setOpen(true); setActiveIndex(filteredSessions.length ? 0 : -1); }
+              else if (filteredSessions.length) setActiveIndex((current) => (current + 1) % filteredSessions.length);
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              if (!open) { setOpen(true); setActiveIndex(filteredSessions.length - 1); }
+              else if (filteredSessions.length) setActiveIndex((current) => (current <= 0 ? filteredSessions.length - 1 : current - 1));
+            } else if (event.key === "Enter" && open && activeIndex >= 0 && filteredSessions[activeIndex]) {
+              event.preventDefault();
+              const chosen = filteredSessions[activeIndex];
+              onSelect(chosen);
+              setQuery(chosen.title || chosen.id);
+              setOpen(false);
+            }
           }}
           placeholder={sessions.length ? t("搜索已有会话") : t("暂无可用的本地会话")}
+          role="combobox"
           value={query}
         />
         <ChevronDown className={`weixin-search-input-chevron h-4 w-4${open ? " is-open" : ""}`} />
       </div>
       {open ? createPortal(
         <div className="weixin-search-menu weixin-search-menu-portal weixin-session-menu" ref={menuRef} role="listbox" style={menuStyle}>
-          {filteredSessions.length ? filteredSessions.map((session) => (
+          {filteredSessions.length ? filteredSessions.map((session, index) => (
             <button
               aria-selected={session.id === selectedId}
               className="weixin-search-option weixin-session-option"
+              data-active={index === activeIndex || undefined}
               key={session.id}
               onClick={() => {
                 onSelect(session);
                 setQuery(session.title || session.id);
                 setOpen(false);
               }}
+              onMouseEnter={() => setActiveIndex(index)}
+              role="option"
               type="button"
             >
               <strong>{session.title || t("未命名会话")}</strong>
@@ -219,6 +270,20 @@ export function WeixinConnectScreen({
   const remoteControlRunning = remoteControlStatus?.running ?? null;
   const [focusPending, setFocusPending] = useState(false);
   const [focusError, setFocusError] = useState("");
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrDismissed, setQrDismissed] = useState(false);
+  useEffect(() => {
+    setQrDismissed(false);
+    setQrLoading(false);
+  }, [qr?.qrContent, qr?.qrStatus]);
+  const triggerQrLogin = () => {
+    if (qrLoading) return;
+    setQrLoading(true);
+    setQrDismissed(false);
+    void Promise.resolve(onQrLogin()).finally(() => {
+      window.setTimeout(() => setQrLoading(false), 600);
+    });
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -370,7 +435,7 @@ export function WeixinConnectScreen({
       <CxCard className={`weixin-status-panel is-${runtimeState}`}>
         <div id="weixin-section-status">
           <CxRow
-            badges={<CxBadge tone={statusTone === "ok" ? "ok" : statusTone === "danger" ? "danger" : "neutral"}>{runtimeLabel}</CxBadge>}
+            badges={<CxBadge tone={statusTone === "ok" ? "ok" : statusTone === "danger" ? "danger" : statusTone === "warn" ? "warn" : "neutral"}>{runtimeLabel}</CxBadge>}
             detail={(
               <span className="weixin-status-detail">
                 <span title={status?.message ?? t("微信连接未启动。")}>{status?.message ?? t("微信连接未启动。")}</span>
@@ -387,9 +452,9 @@ export function WeixinConnectScreen({
           >
             <span className="weixin-autosave">{autoSave}</span>
             {!loggedIn ? (
-              <button className="cx-primary" onClick={onQrLogin} type="button">
-                <ScanLine />
-                {t("扫码登录")}
+              <button className="cx-primary" disabled={qrLoading} onClick={triggerQrLogin} type="button">
+                {qrLoading ? <Loader2 className="animate-spin" /> : <ScanLine />}
+                {qrLoading ? t("正在获取二维码…") : t("扫码登录")}
               </button>
             ) : running || stopping ? (
               <button className="cx-secondary" disabled={stopping} onClick={onStop} type="button">
@@ -404,7 +469,7 @@ export function WeixinConnectScreen({
             )}
             {loggedIn ? (
               <Menu>
-                <MenuItem onClick={onQrLogin}>{t("重新登录")}</MenuItem>
+                <MenuItem disabled={qrLoading} onClick={triggerQrLogin}>{t("重新登录")}</MenuItem>
               </Menu>
             ) : null}
           </CxRow>
@@ -419,6 +484,7 @@ export function WeixinConnectScreen({
                   detail={item.reason}
                   key={`${item.failedAtMs}-${item.peerId}-${index}`}
                   title={item.peerId || t("未知联系人")}
+                  tooltip={item.reason}
                 >
                   <small>{new Date(item.failedAtMs).toLocaleTimeString()}</small>
                 </CxRow>
@@ -428,29 +494,108 @@ export function WeixinConnectScreen({
         </div>
       </CxCard>
 
-      {qr?.qrContent ? (
-        <CxSection title={qr.qrStatus === "scaned" ? t("已扫码，请在手机上确认") : t("微信扫码登录")}>
-          <CxCard className="weixin-qr-card">
-            {qr.qrSvg ? (
-              <div className="weixin-qr-image" dangerouslySetInnerHTML={{ __html: qr.qrSvg }} />
-            ) : null}
-            <div className="weixin-qr-side">
-              <p>{t("在手机微信中打开登录链接，或复制到可生成二维码的设备完成确认。")}</p>
-              <div className="weixin-qr-content">{qr.qrContent}</div>
-              <div className="weixin-qr-actions">
-                <button className="cx-primary" onClick={() => onOpenQr(qr.qrContent)} type="button">
-                  <ExternalLink />
-                  {t("打开登录链接")}
-                </button>
-                <button className="cx-secondary" onClick={() => onCopyQr(qr.qrContent)} type="button">
-                  <Copy />
-                  {t("复制链接")}
-                </button>
+      {qr && !qrDismissed && (qr.qrContent || qr.qrStatus === "expired" || qr.qrStatus === "error") ? (() => {
+        const qrState = qr.qrStatus === "scaned" || qr.qrStatus === "expired" || qr.qrStatus === "error" ? qr.qrStatus : "wait";
+        const qrTitle = qrState === "scaned"
+          ? t("已扫码，请在手机上确认")
+          : qrState === "expired"
+            ? t("二维码已过期")
+            : qrState === "error"
+              ? t("扫码登录异常")
+              : t("微信扫码登录");
+        return (
+          <CxSection
+            aside={(
+              <button
+                aria-label={t("关闭扫码卡片")}
+                className="mg-icon-button"
+                onClick={() => setQrDismissed(true)}
+                title={t("关闭")}
+                type="button"
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            )}
+            title={qrTitle}
+          >
+            <CxCard className="weixin-qr-card">
+              {qr.qrSvg ? (
+                <div style={{ position: "relative", display: "inline-block" }}>
+                  <div
+                    aria-label={t("微信登录二维码")}
+                    className="weixin-qr-image"
+                    dangerouslySetInnerHTML={{ __html: qr.qrSvg }}
+                    role="img"
+                    style={qrState === "expired" || qrState === "error" ? { opacity: 0.25 } : undefined}
+                  />
+                  {qrState === "expired" || qrState === "error" ? (
+                    <div
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 8,
+                        padding: 12,
+                        textAlign: "center",
+                        background: "hsl(var(--card) / 0.72)",
+                        borderRadius: 8,
+                      }}
+                    >
+                      <strong style={{ fontSize: 13 }}>{qrState === "expired" ? t("二维码已过期") : t("登录状态异常")}</strong>
+                      <button className="cx-primary" disabled={qrLoading} onClick={triggerQrLogin} type="button">
+                        <RefreshCw className={qrLoading ? "animate-spin" : undefined} />
+                        {t("刷新二维码")}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="weixin-qr-side">
+                {qrState === "error" ? (
+                  <p role="alert">{qr.message || t("获取或检查登录状态失败，请刷新二维码重试。")}</p>
+                ) : qrState === "expired" ? (
+                  <p role="status">{t("当前登录二维码已过期，请刷新二维码后重新扫描。")}</p>
+                ) : qrState === "scaned" ? (
+                  <p role="status">{t("已在手机微信扫码，请在手机端点击确认登录。")}</p>
+                ) : (
+                  <p>{qr.qrSvg ? t("使用手机微信扫描左侧二维码完成登录，或打开下方登录链接。") : t("在手机微信中打开登录链接，或复制到可生成二维码的设备完成确认。")}</p>
+                )}
+                {qr.qrContent ? <div className="weixin-qr-content">{qr.qrContent}</div> : null}
+                <div className="weixin-qr-actions">
+                  {qrState === "expired" || qrState === "error" ? (
+                    <button className="cx-primary" disabled={qrLoading} onClick={triggerQrLogin} type="button">
+                      <RefreshCw className={qrLoading ? "animate-spin" : undefined} />
+                      {t("刷新二维码")}
+                    </button>
+                  ) : (
+                    <>
+                      {qr.qrContent ? (
+                        <>
+                          <button className="cx-primary" onClick={() => onOpenQr(qr.qrContent)} type="button">
+                            <ExternalLink />
+                            {t("打开登录链接")}
+                          </button>
+                          <button className="cx-secondary" onClick={() => onCopyQr(qr.qrContent)} type="button">
+                            <Copy />
+                            {t("复制链接")}
+                          </button>
+                        </>
+                      ) : null}
+                      <button className="cx-secondary" disabled={qrLoading} onClick={triggerQrLogin} type="button">
+                        <RefreshCw className={qrLoading ? "animate-spin" : undefined} />
+                        {t("刷新二维码")}
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-          </CxCard>
-        </CxSection>
-      ) : null}
+            </CxCard>
+          </CxSection>
+        );
+      })() : null}
 
       {/* 设置只留每天会碰的两节：对话（谁能用、在哪个目录、用哪个模型）和权限；改动即自动保存。
           扫码后自动填好的凭据、偶尔才用的项目归属与重置会话、连接参数都收进「高级」。 */}

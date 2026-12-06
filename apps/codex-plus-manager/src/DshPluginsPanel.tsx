@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, Copy, FolderOpen, Info, Loader2, Plug, RefreshCw, Upload } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { appConfirm } from "./app-dialog";
 import { ExtensionConfigForm, schemasteryFields, type SchemasteryJson } from "./extension-config-form";
@@ -249,8 +248,8 @@ export function DshPluginsPanel({ search = "" }: { search?: string } = {}) {
                 {market.map((entry) => (
                   <li key={`${entry.name}@${entry.version}`}>
                     <code>{entry.title}{entry.version ? ` ${entry.version}` : ""}</code>
-                    <span>{entry.description}{entry.note ? `（${entry.note}）` : ""}</span>
-                    <Button disabled={busy !== null} onClick={() => void importSource(entry.source)} size="sm" variant="ghost">{t("导入")}</Button>
+                    <span title={entry.description || undefined}>{entry.description}{entry.note ? `（${entry.note}）` : ""}</span>
+                    <button className="cx-secondary" disabled={busy !== null} onClick={() => void importSource(entry.source)} type="button">{t("导入")}</button>
                   </li>
                 ))}
               </ul>
@@ -336,7 +335,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
             {problems ? <CxBadge tone="warn">{tf("{0} 项不兼容", [problems])}</CxBadge> : null}
           </>
         }
-        detail={<span title={sourceText(plugin.source)}>{report.description || sourceText(plugin.source)}</span>}
+        detail={<span title={[report.description, sourceText(plugin.source)].filter(Boolean).join("\n")}>{report.description || sourceText(plugin.source)}</span>}
         icon={<CxStatusIcon tone={plugin.enabled ? "ok" : "off"}><Plug /></CxStatusIcon>}
         muted={!plugin.enabled}
         onClick={() => setOpen((value) => !value)}
@@ -380,8 +379,9 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                     <span className="dsh-plugin-row-actions">
                       {(row.kind === "plugin" && row.status !== "incompatible") || row.status === "disabled" ? (
                         <>
-                          <button disabled={busy !== null} onClick={() => startEdit(row)} type="button">{t("配置")}</button>
+                          <button className="cx-secondary" disabled={busy !== null} onClick={() => startEdit(row)} type="button">{t("配置")}</button>
                           <button
+                            className="cx-secondary"
                             disabled={busy !== null}
                             onClick={() => void onRun(key(`row:${row.id}`), "set_row_enabled", { id: plugin.id, rowId: row.id, enabled: plugin.disabledRows.includes(row.id) })}
                             type="button"
@@ -404,7 +404,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                   {row.tools.length ? (
                     <ul className="dsh-plugin-tools">
                       {row.tools.map((tool) => (
-                        <li key={tool.name}><code>{tool.name}</code><span>{tool.description}</span></li>
+                        <li key={tool.name}><code>{tool.name}</code><span title={tool.description || undefined}>{tool.description}</span></li>
                       ))}
                     </ul>
                   ) : null}
@@ -422,7 +422,7 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                         saveLabel={t("保存并重新分析")}
                         values={(plugin.configs[row.id] as Record<string, unknown> | undefined) ?? {}}
                       />
-                      <Button onClick={() => setRawJson(true)} size="sm" variant="ghost">{t("改用 JSON 编辑")}</Button>
+                      <button className="cx-secondary" onClick={() => setRawJson(true)} type="button">{t("改用 JSON 编辑")}</button>
                     </div>
                   ) : null}
                   {editing === row.id && rawJson ? (
@@ -437,8 +437,8 @@ function DshPluginCard({ plugin, busy, onRun }: { plugin: DshPlugin; busy: strin
                       <small>{t("浅合并到组合包里的配置之上；留空表示清除。")}</small>
                       {draftError ? <div className="dsh-plugins-warning">{draftError}</div> : null}
                       <div className="dsh-plugin-config-actions">
-                        <Button disabled={busy !== null} onClick={() => void saveConfig(row.id)} size="sm">{t("保存并重新分析")}</Button>
-                        <Button onClick={() => setEditing(null)} size="sm" variant="ghost">{t("取消")}</Button>
+                        <button className="cx-primary" disabled={busy !== null} onClick={() => void saveConfig(row.id)} type="button">{t("保存并重新分析")}</button>
+                        <button className="cx-secondary" onClick={() => setEditing(null)} type="button">{t("取消")}</button>
                       </div>
                     </div>
                   ) : null}

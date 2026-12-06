@@ -74,6 +74,13 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
     return reading ? [{ group, newest, reading: requestContext(reading) }] : [];
   }).slice(0, 6).sort((a, b) => a.group.key.localeCompare(b.group.key)) : [];
   const filtered = needle || status !== "all" || period !== "recent" || purpose !== "all";
+  const clearFilters = () => {
+    setQuery("");
+    setStatus("all");
+    setPeriod("recent");
+    setPurpose("all");
+    resetList();
+  };
 
   return <CxSection className="route-observatory" title={t("实时路由")} aside={
     <button type="button" className="hub-routing-more" onClick={() => openRequestLog({ range: "all" })}>
@@ -87,7 +94,7 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
           <small title={tf("最近记录中有 {0} 条请求", [timeline.length])}>{agentName(flowAgent(entry))} · {tf("本会话 {0} 条请求", [timeline.length])}</small>
         </div>
         <div className="route-observatory-controls">
-          <button type="button" aria-pressed={!pinned} title={t(pinned ? "跟随最新请求" : "锁定此请求")} onClick={() => pinned ? setChosen(undefined) : pick(entry)}>
+          <button type="button" aria-pressed={pinned} title={t(pinned ? "跟随最新请求" : "锁定此请求")} onClick={() => pinned ? setChosen(undefined) : pick(entry)}>
             {pinned ? <Pin /> : <Radio />}{t(pinned ? "已锁定" : "跟随最新")}
           </button>
           <div className="mg-segmented" role="group" aria-label={t("会话内请求")}>
@@ -151,7 +158,13 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
         value={purpose}
       />
     </div>
-    {!loaded || !entry || !active ? <CxEmpty title={t(failed ? "读取失败" : !loaded ? "读取中…" : filtered ? "没有匹配的路由请求" : "暂无网关路由记录")} /> : (
+    {!loaded || !entry || !active ? (
+      <CxEmpty title={t(failed ? "读取失败" : !loaded ? "读取中…" : filtered ? "没有匹配的路由请求" : "暂无网关路由记录")}>
+        {loaded && !failed && filtered ? (
+          <button className="cx-secondary" onClick={clearFilters} type="button">{t("清空筛选")}</button>
+        ) : null}
+      </CxEmpty>
+    ) : (
         <div className="route-observatory-sidebar">
           <div className="route-observatory-list" role="group" aria-label={t(view === "sessions" ? "会话" : "请求")}>
             {view === "sessions" ? matching.slice(0, visible).map(({ group, shows }) => {

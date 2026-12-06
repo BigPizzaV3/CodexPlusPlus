@@ -99,10 +99,7 @@
   border-radius: 16px;
 }
 .shell .plugin-market-row:hover {
-  background: rgba(0, 0, 0, 0.04);
-}
-.shell.dark .plugin-market-row:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: hsl(var(--accent));
 }
 .shell .plugin-market-row-main {
   display: flex;
@@ -344,4 +341,10 @@
 .shell .plugin-config-bundled-toggle svg {
   width: 14px;
   height: 14px;
+}
+
+@media (max-width: 820px) {
+  .shell .plugin-market-rows {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

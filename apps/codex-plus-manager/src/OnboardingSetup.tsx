@@ -158,7 +158,7 @@ export function OnboardingSetup({
 
   /** 稍后再说：向导收起，进度卡留在侧栏。启动 Codex 的过程中不让关。 */
   const later = () => {
-    if (pending.current) return;
+    if (pending.current || launchPending) return;
     onOpenChange(false);
   };
   useEscapeLayer(open, later);
@@ -225,7 +225,7 @@ export function OnboardingSetup({
         </span>
         <span className="onboarding-card-count" title={tf("已完成 {0} / {1} 步", [doneSteps, STEPS.length])}>{`${doneSteps}/${STEPS.length}`}</span>
       </button>
-      <button aria-label={t("不再显示启动引导")} className="onboarding-card-close" disabled={launchPending} onClick={() => onDismiss(false)} title={t("不再显示启动引导")} type="button"><X size={13} /></button>
+      <button aria-label={t("不再显示启动引导")} className="onboarding-card-close" disabled={launchPending} onClick={() => onDismiss(false)} title={t("不再显示启动引导")} type="button"><X aria-hidden="true" size={13} /></button>
     </section>
   );
 
@@ -318,22 +318,22 @@ export function OnboardingSetup({
                   <div className="ob-status-text"><strong>Codex</strong><p>{codexLine}</p></div>
                   {codexInstalled === null || codexReady ? null : (
                     <div className="ob-status-actions">
-                      <button className="ob-btn" onClick={() => leaveFor(() => onNavigate(codexInstalled === false ? "agentSettings" : "enhance", "codex"))} type="button">{codexInstalled === false ? t("安装设置") : t("增强设置")}<ArrowRight aria-hidden="true" size={13} /></button>
+                      <button className="ob-btn" disabled={launchPending} onClick={() => leaveFor(() => onNavigate(codexInstalled === false ? "agentSettings" : "enhance", "codex"))} type="button">{codexInstalled === false ? t("安装设置") : t("增强设置")}<ArrowRight aria-hidden="true" size={13} /></button>
                     </div>
                   )}
                 </div>
                 <div className="ob-next">
                   <span>{t("接下来可以看看")}</span>
-                  <button className="ob-chip" onClick={onTour} type="button"><Compass aria-hidden="true" size={13} />{t("界面导览")}</button>
-                  <button className="ob-chip" onClick={() => leaveFor(() => onNavigate("userScripts"))} type="button"><Puzzle aria-hidden="true" size={13} />{t("万物皆拓展")}</button>
-                  <button className="ob-chip" onClick={() => leaveFor(() => onNavigate("claude", "claude"))} type="button"><AgentGlyph agent="claude" />{t("Claude 增强")}</button>
+                  <button className="ob-chip" disabled={launchPending} onClick={onTour} type="button"><Compass aria-hidden="true" size={13} />{t("界面导览")}</button>
+                  <button className="ob-chip" disabled={launchPending} onClick={() => leaveFor(() => onNavigate("userScripts"))} type="button"><Puzzle aria-hidden="true" size={13} />{t("万物皆拓展")}</button>
+                  <button className="ob-chip" disabled={launchPending} onClick={() => leaveFor(() => onNavigate("claude", "claude"))} type="button"><AgentGlyph agent="claude" />{t("Claude 增强")}</button>
                 </div>
               </div>
             )}
 
             <footer className="ob-foot">
               {step === "connect" ? (
-                <button className="ob-btn ob-btn-quiet" onClick={later} type="button">{t("稍后设置")}</button>
+                <button className="ob-btn ob-btn-quiet" disabled={launchPending} onClick={later} type="button">{t("稍后设置")}</button>
               ) : (
                 <button className="ob-btn ob-btn-quiet" disabled={launchPending} onClick={() => setStep("connect")} type="button"><ArrowLeft aria-hidden="true" size={13} />{t("上一步")}</button>
               )}

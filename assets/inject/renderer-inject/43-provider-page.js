@@ -589,6 +589,7 @@
     window.addEventListener("keydown", codexPlusProviderMenuKeydown, true);
     window.addEventListener("pointerdown", codexPlusProviderMenuPointerdown, true);
     const menu = trigger.nextElementSibling;
+    if (typeof codexPlusPositionMenuPopover === "function") codexPlusPositionMenuPopover(trigger, menu);
     (menu?.querySelector('[aria-checked="true"]:not(:disabled)') || menu?.querySelector(".codex-plus-menu-item:not(:disabled)"))?.focus({ preventScroll: true });
   }
 
@@ -1222,7 +1223,7 @@
       : entry
         ? [["edit", "编辑"], ...(hasHealthIssue ? [["reset-health", "重置 Key 状态"]] : []), ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
         : [];
-    return `<div class="codex-plus-provider-item" role="listitem" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
+    return `<div class="codex-plus-provider-item" role="button" tabindex="0" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
         <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
         <div class="codex-plus-provider-item-main">
           <div class="codex-plus-provider-item-name">${escapeHtml(name)}</div>
@@ -1765,6 +1766,25 @@
     });
   }
 
+  /**
+   * 供应商页盖在 Codex 上面时在 window 捕获阶段隔离按键，防止普通输入漏进底层 Codex 输入框；
+   * 列表行获得焦点时支持 Enter / Space 进入详情。
+   */
+  function codexPlusProviderCaptureKeydown(event) {
+    const overlay = document.querySelector(".codex-plus-provider-page");
+    if (!overlay) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const inside = Boolean(target && overlay.contains(target));
+    const idle = event.target === document.body || event.target === document.documentElement;
+    if (!inside && !idle) return;
+    const typing = Boolean(target?.matches("input, textarea"));
+    if (typing || !(event.metaKey || event.ctrlKey || event.altKey)) event.stopPropagation();
+    if (!typing && (event.key === "Enter" || event.key === " ") && target?.matches?.("[data-codex-provider-open]")) {
+      event.preventDefault();
+      void codexPlusProviderOpenDetail(target.dataset.codexProviderOpen);
+    }
+  }
+
   function openCodexPlusProviderPage() {
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
@@ -1798,9 +1818,13 @@
     const state = codexPlusProviderPageState;
     clearInterval(state.pollTimer);
     state.pollTimer = setInterval(codexPlusProviderPoll, 5000);
+    window.removeEventListener("keydown", codexPlusProviderCaptureKeydown, true);
+    window.addEventListener("keydown", codexPlusProviderCaptureKeydown, true);
     // 关页时由 closeCodexPlusPage 调用（92-extension-host.js）。
     window.__codexPlusExtensionPageCleanup = () => {
       codexPlusProviderCloseMenu();
+      if (typeof codexPlusGatewayCloseDisconnect === "function") codexPlusGatewayCloseDisconnect({ silent: true });
+      window.removeEventListener("keydown", codexPlusProviderCaptureKeydown, true);
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     };

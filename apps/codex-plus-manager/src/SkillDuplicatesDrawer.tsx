@@ -40,14 +40,14 @@ export function SkillDuplicatesDrawer({ onClose, onArchive }: {
   const archive = async (item: Duplicate) => {
     if (!preview || (item.status !== "identical-managed" && item.status !== "identical-source")) return;
     const source = item.kind === "source";
-    const message = source ? `${t("将闲置受控源移入备份，并保留此安装位置作为原件？")}\n${item.codexPath}\n${t("保留的安装位置")}：${item.sharedPath}`
+    const message = source ? `${t("将闲置受控源移入备份，并保留此安装位置作为原件？")}\n${item.codexPath}\n${t("保留的安装位置")}${t("：")}${item.sharedPath}`
       : `${t("将受控副本移入备份？")}\n${item.codexPath}`;
     if (!(await appConfirm(message, { title: t("归档重复副本"), confirmText: t("归档") }))) return;
     setBusy(true);
     try { if (await onArchive(preview.previewId, item.id, item.kind || "shared")) setRevision((old) => old + 1); }
     finally { setBusy(false); }
   };
-  return <ManagementDrawer title={t("重复副本预览")} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
+  return <ManagementDrawer title={t("重复副本预览")} closeDisabled={busy} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
     footer={<><button type="button" className="cx-secondary" disabled={busy || loading} onClick={() => setRevision((old) => old + 1)}><RefreshCw size={14}/>{t("重新检查")}</button><button type="button" className="cx-secondary" disabled={busy} onClick={onClose}>{t("关闭预览")}</button></>}>
     {loading && <p className="mg-muted" role="status">{t("正在检查…")}</p>}
     {error && <p className="mg-warning" role="alert">{error}</p>}

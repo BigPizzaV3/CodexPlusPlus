@@ -30,7 +30,7 @@ function harness({ settings = {}, windows = false, respond } = {}) {
     showToast: (message) => toasts.push(message),
     loadBackendSettings: async () => { reloads += 1; },
     emitCodexPlusSettingsChanged: () => {},
-    codexPlusAsk: async () => "clear",
+    codexPlusAsk: async () => ({ value: "clear", text: null }),
     openCodexPlusPage: () => {},
   });
   vm.runInContext(source, context);
@@ -60,7 +60,8 @@ async function runServiceSettingsTests() {
     const dictation = context.renderCodexPlusDictationServiceSection();
     assert.ok(!dictation.includes("sk-private-fixture"), "语音 Key 不能出现在页面里");
     assert.match(dictation, /data-codex-plus-dictation-secret="apiKey" type="password" value="" placeholder="已配置（留空不改）"/);
-    assert.match(dictation, /<option value="groq" selected>Groq<\/option>/);
+    assert.match(dictation, /class="codex-plus-menu-trigger"[^>]*data-codex-plus-dictation-preset="true"[^>]*data-value="groq"[^>]*><span class="codex-plus-select-menu-label">Groq<\/span>/);
+    assert.doesNotMatch(dictation, /<select\b/);
     assert.match(dictation, /data-codex-plus-dictation-secret-clear="apiKey"/);
     assert.doesNotMatch(dictation, /配置不完整/);
     const stepwise = context.renderCodexPlusStepwiseServiceSection();
@@ -128,7 +129,7 @@ async function runServiceSettingsTests() {
     assert.equal(h.reloads(), 1);
   }
 
-  // 6. 选预设只改端点、模型与 provider；「自定义」不动现有值。
+  // 6. 选预设只改端点、模型与 provider；从 SenseVoice 切「自定义」会切回 api 并清掉本地占位地址。
   {
     const h = harness({ settings: { dictation: { provider: "api", baseUrl: "https://example.test/v1", model: "x" } } });
     const select = { value: "custom", closest: (selector) => (selector.includes("[data-codex-plus-dictation-preset]") ? select : null) };
@@ -137,6 +138,20 @@ async function runServiceSettingsTests() {
     h.context.handleCodexPlusServiceSettingsChange(select);
     await flush();
     assert.deepEqual(h.posts, [["/settings/set", { dictation: { provider: "sensevoice", baseUrl: "local://sensevoice", model: "SenseVoiceSmall (INT8)" } }]]);
+
+    select.value = "custom";
+    h.context.handleCodexPlusServiceSettingsChange(select);
+    await flush();
+    assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { provider: "api", baseUrl: "", model: "" } }]);
+
+    // 清除 API Key：codexPlusAsk 返回 { value: "clear", text: null } 时确实发出清空请求。
+    const clearButton = {
+      closest: (selector) => (selector.includes("data-codex-plus-dictation-secret-clear") ? clearButton : null),
+      hasAttribute: (name) => name === "data-codex-plus-dictation-secret-clear",
+    };
+    assert.equal(h.context.handleCodexPlusServiceSettingsClick(clearButton), true);
+    await flush();
+    assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { apiKey: "" } }]);
   }
 
   // 7. 原生浏览器状态：只读，文案与管理器一致；读失败显示检测失败。

@@ -14,7 +14,9 @@ import {
   glanceAgents,
   appendGroupMembers,
   batchMemberRows,
+  bindingFromDraft,
   canReorderGroupMembers,
+  draftFromBinding,
   orderGroupMembers,
   type BatchMemberRow,
   formatElapsed,
@@ -148,16 +150,32 @@ export function GatewayPage({
     </div>
   ) : null;
 
+  const startLocalService = () => {
+    const target = payload?.agents.find((agent) => agent.enabled);
+    if (!target) return;
+    const binding = payload?.gateway.bindings[target.agent] ?? bindingFromDraft(draftFromBinding(undefined), undefined);
+    void run("start-helper", "save_gateway_binding", { agent: target.agent, binding, reconnect: true }, t("启动本地服务"));
+  };
+
   return (
     <div className="mg-page gateway-page">
       <TopbarActions>{tab === "usage" ? null : <>{routingModeSwitch}{refreshButton}</>}</TopbarActions>
       <GatewayNavContext.Provider value={nav}>
       <div className="mg-content gw-content">
         {payload && !payload.helperRunning && payload.agents.some((agent) => agent.enabled) ? (
-          <p className="gw-alert" role="alert">
+          <div className="gw-alert" role="alert">
             <AlertTriangle className="h-4 w-4" />
-            <span>{t("Codex++ 本地服务当前没有运行，走本地服务的 Agent 会连不上。请重新保存一次绑定或重启 Codex++。")}</span>
-          </p>
+            <span>{t("Codex++ 本地服务当前没有运行，走本地服务的 Agent 会连不上。")}</span>
+            <button
+              className="cx-secondary gw-alert-action"
+              disabled={busy !== null}
+              onClick={startLocalService}
+              type="button"
+            >
+              <RefreshCw className={busy === "start-helper" ? "animate-spin" : ""} />
+              {busy === "start-helper" ? t("正在启动…") : t("启动本地服务")}
+            </button>
+          </div>
         ) : null}
         {loadFailed && error ? <GatewayLoadError error={error} /> : null}
         {tab === "agents" && !loadFailed ? (
@@ -167,7 +185,7 @@ export function GatewayPage({
             {payload ? extraSections : null}
           </>
         ) : null}
-        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} payload={payload} run={run} view={routingView} /> : null}
+        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
@@ -189,11 +207,11 @@ const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 
 /** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
-function RoutingView({ payload, busy, run, view }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests" }) {
-  return view === "settings" ? <RoutingSettings payload={payload} busy={busy} run={run} /> : <RecentRouteFeed payload={payload} />;
+function RoutingView({ payload, busy, run, view, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests"; onManageProviders?: () => void }) {
+  return view === "settings" ? <RoutingSettings busy={busy} onManageProviders={onManageProviders} payload={payload} run={run} /> : <RecentRouteFeed payload={payload} />;
 }
 
-function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | null; busy: string | null; run: Run }) {
+function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; onManageProviders?: () => void }) {
   const [editing, setEditing] = useState<GatewayGroupEntry | "new" | null>(null);
   // 搜索词和自动组的展开状态在切换页签后保留。
   const [query, setQuery] = useGatewayViewState("routing.query", "");
@@ -263,7 +281,15 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
       {payload && mine.length === 0 ? (
         <div className="gw-card gw-empty">
           <strong>{needle ? t("没有匹配的组") : t("还没有自己建的组")}</strong>
-          {needle ? null : <span>{t("比如把两家的同一个模型编成「依次」组：第一家出错自动换第二家；或者把几个便宜模型编成「轮换」组分摊用量。")}</span>}
+          {needle ? null : (
+            <>
+              <span>{t("比如把两家的同一个模型编成「依次」组：第一家出错自动换第二家；或者把几个便宜模型编成「轮换」组分摊用量。")}</span>
+              <button className="cx-secondary" disabled={busy !== null} onClick={() => setEditing("new")} type="button">
+                <Plus />
+                {t("新建组")}
+              </button>
+            </>
+          )}
         </div>
       ) : null}
       {mine.map((group) => (
@@ -336,6 +362,7 @@ function RoutingSettings({ payload, busy, run }: { payload: GatewayPayload | nul
           busy={busy}
           group={editing === "new" ? null : editing}
           onCancel={() => setEditing(null)}
+          onManageProviders={onManageProviders}
           onSave={async (input) => {
             // 编辑器不管「隐藏成员」和手动选中的成员：沿用卡片上已有的。
             const previous = editing === "new" ? null : editing;
@@ -622,7 +649,7 @@ function imageInputOptions(payload: GatewayPayload | null, members: GroupMember[
  * 「按模型批量添加」浮层（#2823）：先选模型，再勾选提供它的供应商，一次加进组里。
  * 加完回到模型列表接着选下一个模型，浮层不关；已经在组里的那几家不能重复勾选。
  */
-function BatchMemberPicker({ payload, members, onAdd }: { payload: GatewayPayload | null; members: GroupMember[]; onAdd: (models: string[]) => void }) {
+function BatchMemberPicker({ payload, members, onAdd, onManageProviders }: { payload: GatewayPayload | null; members: GroupMember[]; onAdd: (models: string[]) => void; onManageProviders?: () => void }) {
   const [query, setQuery] = useState("");
   const [model, setModel] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
@@ -724,7 +751,16 @@ function BatchMemberPicker({ payload, members, onAdd }: { payload: GatewayPayloa
         role="listbox"
       >
         {visible.length === 0 ? (
-          <div className="gw-empty">{rows.length ? t("没有匹配的模型") : t("共享供应商是空的，先在「共享供应商」里添加供应商。")}</div>
+          <div className="gw-empty">
+            {rows.length ? t("没有匹配的模型") : (
+              <>
+                <span>{t("还没有可用的供应商，请先到对应 Agent 的「供应商」页添加。")}</span>
+                {onManageProviders ? (
+                  <button className="cx-secondary" onClick={onManageProviders} type="button">{t("前往添加供应商")}</button>
+                ) : null}
+              </>
+            )}
+          </div>
         ) : null}
         {visible.map((row) => {
           const added = row.candidates.filter((candidate) => candidate.added).length;
@@ -733,7 +769,12 @@ function BatchMemberPicker({ payload, members, onAdd }: { payload: GatewayPayloa
               className="gw-mp-item"
               key={row.model}
               onClick={() => pick(row)}
-              onKeyDown={(event) => { if (event.key === "Enter") pick(row); }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  pick(row);
+                }
+              }}
               role="option"
               aria-selected={false}
               tabIndex={0}
@@ -759,12 +800,14 @@ function GroupEditor({
   busy,
   onSave,
   onCancel,
+  onManageProviders,
 }: {
   payload: GatewayPayload | null;
   group: GatewayGroupEntry | null;
   busy: string | null;
   onSave: (input: { id: string; name: string; mode: GroupMode; sticky: GroupSticky; members: GroupMember[]; imageInputModel: string }) => void;
   onCancel: () => void;
+  onManageProviders?: () => void;
 }) {
   const [name, setName] = useState(group?.name ?? "");
   const [mode, setMode] = useState<GroupMode>(group?.mode ?? "inOrder");
@@ -837,7 +880,7 @@ function GroupEditor({
           </label>
           <div className="gw-field">
             <span>{t("模式")}</span>
-            <div className="gw-tabs gw-mode-tabs" role="radiogroup">
+            <div aria-label={t("模式")} className="gw-tabs gw-mode-tabs" role="radiogroup">
               {modes.map((item) => (
                 <button aria-checked={mode === item.value} data-active={mode === item.value} key={item.value} onClick={() => setMode(item.value)} role="radio" type="button">
                   {item.label}
@@ -848,7 +891,7 @@ function GroupEditor({
           </div>
           <div className="gw-field">
             <span>{t("会话固定")}</span>
-            <div className="gw-tabs gw-mode-tabs" role="radiogroup">
+            <div aria-label={t("会话固定")} className="gw-tabs gw-mode-tabs" role="radiogroup">
               {stickies.map((item) => (
                 <button aria-checked={sticky === item} data-active={sticky === item} key={item} onClick={() => setSticky(item)} role="radio" type="button">
                   {t(groupStickyLabel(item))}
@@ -950,6 +993,7 @@ function GroupEditor({
               <Floating anchorRef={addRef} className="gw-model-popover" onClose={() => setPicking(false)} open={picking} width={520}>
                 <ModelList
                   exclude={NO_EXCLUDE}
+                  onManageProviders={onManageProviders ? () => { setPicking(false); onCancel(); onManageProviders(); } : undefined}
                   onPick={(item) => {
                     setPicking(false);
                     if (!members.some((member) => member.model === item.model)) setMembers([...members, { model: item.model, weight: 1 }]);
@@ -960,7 +1004,12 @@ function GroupEditor({
                 />
               </Floating>
               <Floating anchorRef={batchRef} className="gw-model-popover" onClose={() => setBatching(false)} open={batching} width={420}>
-                <BatchMemberPicker members={members} onAdd={(models) => setMembers(appendGroupMembers(members, models))} payload={payload} />
+                <BatchMemberPicker
+                  members={members}
+                  onAdd={(models) => setMembers(appendGroupMembers(members, models))}
+                  onManageProviders={onManageProviders ? () => { setBatching(false); onCancel(); onManageProviders(); } : undefined}
+                  payload={payload}
+                />
               </Floating>
             </div>
           </div>
@@ -987,6 +1036,7 @@ function GroupEditor({
             <Floating anchorRef={imageRef} className="gw-model-popover" onClose={() => setPickingImage(false)} open={pickingImage} width={520}>
               <ModelList
                 exclude={NO_EXCLUDE}
+                onManageProviders={onManageProviders ? () => { setPickingImage(false); onCancel(); onManageProviders(); } : undefined}
                 onPick={(item) => {
                   setPickingImage(false);
                   setImageInputModel(item.model);
@@ -1132,7 +1182,7 @@ function GatewayView({
     void navigator.clipboard?.writeText(value).then(() => {
       setCopied(key);
       window.setTimeout(() => setCopied((current) => (current === key ? null : current)), 1500);
-    });
+    }).catch(() => void notify(t("复制失败"), t("无法访问剪贴板，请手动复制。"), "warning"));
   };
   const copyButton = (key: string, value: string) => (
     <button aria-label={t("复制")} className="cx-set-icon-button" onClick={() => copy(key, value)} title={t("复制")} type="button">
@@ -1260,7 +1310,7 @@ function GatewayView({
                 ) : null}
                 {copyButton(agent.agent, agent.baseUrl)}
                 {binding?.token ? (
-                  <Menu>
+                  <Menu label={tf("{0} 接入操作", [agent.name])}>
                     <MenuItem disabled={busy !== null} onClick={() => void rotate(agent.agent, agent.name)}>
                       {t("更换 token")}
                     </MenuItem>

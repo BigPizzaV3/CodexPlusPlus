@@ -2,10 +2,11 @@
  * 应用内的确认 / 提示 / 输入框，替代系统原生的对话框（window.confirm / alert / prompt 与
  * 插件的 confirm）。任何页面直接 `await appConfirm(...)`；`<AppDialogHost />` 在主窗口里挂一次。
  */
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { t } from "./i18n";
 import { useEscapeLayer } from "./use-escape-layer";
+import { useModalFocus } from "./use-modal-focus";
 
 type DialogKind = "confirm" | "alert" | "prompt";
 
@@ -117,8 +118,12 @@ export function AppDialogHost() {
 
 function AppDialog({ request }: { request: DialogRequest }) {
   const [value, setValue] = useState(request.defaultValue);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const titleId = useId();
+  const focusCancel = request.danger && request.kind !== "alert";
   const close = (result: boolean | string | null) => {
     request.resolve(result);
     finish(request.id);
@@ -128,29 +133,38 @@ function AppDialog({ request }: { request: DialogRequest }) {
 
   // Esc 走全局的 Esc 栈：确认框总是后打开的，只关它自己，不连带关掉下面的弹窗。
   useEscapeLayer(true, cancel);
+  useModalFocus(dialogRef);
 
   useEffect(() => {
     if (request.kind === "prompt") {
       inputRef.current?.focus();
       inputRef.current?.select();
+    } else if (focusCancel) {
+      cancelRef.current?.focus();
     } else {
       confirmRef.current?.focus();
     }
-  }, [request.kind]);
+  }, [request.kind, focusCancel]);
 
   return (
     <div
-      aria-modal="true"
       className="modal-backdrop app-dialog-backdrop"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) cancel();
       }}
-      role="dialog"
     >
-      <div className="modal-card confirm-modal app-dialog" data-danger={request.danger || undefined}>
+      <div
+        aria-labelledby={titleId}
+        aria-modal="true"
+        className="modal-card confirm-modal app-dialog"
+        data-danger={request.danger || undefined}
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
+      >
         <div className="modal-head">
           <div>
-            <h2>{request.title}</h2>
+            <h2 id={titleId}>{request.title}</h2>
           </div>
           <button aria-label={t("关闭")} className="toast-close" onClick={cancel} type="button">×</button>
         </div>
@@ -159,6 +173,7 @@ function AppDialog({ request }: { request: DialogRequest }) {
           {request.kind === "prompt" ? (
             <input
               className="app-dialog-input"
+              data-autofocus=""
               onChange={(event) => setValue(event.currentTarget.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
@@ -174,9 +189,14 @@ function AppDialog({ request }: { request: DialogRequest }) {
         </div>
         <div className="app-dialog-actions">
           {request.kind === "alert" ? null : (
-            <Button onClick={cancel} variant="secondary">{request.cancelText}</Button>
+            <Button data-autofocus={focusCancel ? "" : undefined} onClick={cancel} ref={cancelRef} variant="secondary">{request.cancelText}</Button>
           )}
-          <Button className={request.danger ? "app-dialog-danger" : undefined} onClick={confirm} ref={confirmRef}>
+          <Button
+            className={request.danger ? "app-dialog-danger" : undefined}
+            data-autofocus={request.kind !== "prompt" && !focusCancel ? "" : undefined}
+            onClick={confirm}
+            ref={confirmRef}
+          >
             {request.confirmText}
           </Button>
         </div>

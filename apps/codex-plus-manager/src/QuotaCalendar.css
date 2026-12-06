@@ -27,7 +27,7 @@
 :root .shell .gw-quota-calendar-now { z-index: 2; background: hsl(var(--primary) / .75); }
 :root .shell .gw-quota-calendar-slot, :root .shell .gw-quota-calendar-expiry { position: absolute; cursor: pointer; }
 :root .shell .gw-quota-calendar-slot {
-  inset-block-start: 11px; height: 28px; padding: 0 5px; overflow: hidden; border-radius: 4px; border: 1px solid hsl(var(--status-success) / .52);
+  inset-block-start: 11px; min-width: 10px; height: 28px; padding: 0 5px; overflow: hidden; border-radius: 4px; border: 1px solid hsl(var(--status-success) / .52);
   background: hsl(var(--status-success) / .14); color: hsl(var(--foreground)); text-align: start; font-size: 10px;
 }
 :root .shell .gw-quota-calendar-slot span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -38,7 +38,8 @@
   z-index: 2; width: 16px; height: 17px; inset-block-start: 1px; padding: 0; transform: translateX(-50%); background: none; border: 0;
 }
 :root .shell .gw-quota-calendar-expiry::before { content: ""; display: block; margin: auto; width: 7px; height: 7px; transform: rotate(45deg); background: hsl(var(--status-warning)); }
-:root .shell :is(.gw-quota-calendar-slot, .gw-quota-calendar-expiry):is(:hover, :focus-visible) { z-index: 2; outline: 1px solid hsl(var(--ring)); outline-offset: -1px; }
+:root .shell :is(.gw-quota-calendar-slot, .gw-quota-calendar-expiry):is(:hover, :focus-visible, [data-locked="true"]) { z-index: 2; outline: 1px solid hsl(var(--ring)); outline-offset: -1px; }
+:root .shell :is(.gw-quota-calendar-slot, .gw-quota-calendar-expiry)[data-locked="true"] { z-index: 3; box-shadow: 0 0 0 1px hsl(var(--ring)); }
 :root .shell .gw-quota-calendar-empty { display: inline-flex; align-items: center; height: 100%; padding-inline: 9px; color: hsl(var(--muted-foreground)); font-size: 11px; }
 :root .shell .gw-quota-calendar-footer { min-height: 42px; font-size: 11px; color: hsl(var(--muted-foreground)); }
 :root .shell .gw-quota-calendar-key span { display: inline-flex; gap: 5px; align-items: center; }

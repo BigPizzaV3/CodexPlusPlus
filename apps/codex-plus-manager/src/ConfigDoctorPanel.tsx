@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Loader2, Play, RefreshCw, Save, ShieldCheck, Sparkles, Stethoscope, X } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import {
@@ -119,6 +118,7 @@ export function ConfigDoctorPanel() {
   /** AI 体检用的是后端已保存的配置，能不能点按已保存的那份算。 */
   const aiAllowed = settings ? aiReady(settings) : false;
   const blocked = settings ? aiBlockedHint(settings) : null;
+  const blockedText = blocked ? tf(blocked.text, blocked.args) : undefined;
   const summary = report ? summarize(report.findings ?? []) : null;
   const line = summary ? summaryLine(summary) : null;
   const aiView = report?.ai ? aiStatusView(report.ai) : null;
@@ -258,36 +258,42 @@ export function ConfigDoctorPanel() {
                   />
                 </label>
               </div>
+              <CxRow
+                detail={t("Key 只写入本机设置，界面只回显末几位；留空保存表示沿用已存的 Key。")}
+                title={t("保存接入配置")}
+              >
+                <button className="cx-secondary" disabled={busy !== null} onClick={save} type="button">
+                  {busy === "save" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Save aria-hidden="true" />}
+                  {t("保存")}
+                </button>
+              </CxRow>
             </>
           ) : null}
-          <CxRow
-            detail={isCustom
-              ? t("Key 只写入本机设置，界面只回显末几位；留空保存表示沿用已存的 Key。")
-              : t("换来源和开关会立即保存，这一路不用填地址、模型或 Key。")}
-            title={t("保存接入配置")}
-          >
-            <button className="cx-secondary" disabled={busy !== null} onClick={save} type="button">
-              {busy === "save" ? <Loader2 className="animate-spin" /> : <Save />}
-              {t("保存")}
-            </button>
-          </CxRow>
         </CxCard>
       </CxSection>
 
-      {notice ? <div className={`config-doctor-notice is-${notice.tone}`}>{notice.text}</div> : null}
+      {notice ? (
+        <div
+          aria-live={notice.tone === "error" ? "assertive" : "polite"}
+          className={`config-doctor-notice is-${notice.tone}`}
+          role="status"
+        >
+          {notice.text}
+        </div>
+      ) : null}
 
       <CxSection
         aside={
           <>
             {report ? <span className="config-doctor-time">{tf("体检于 {0}", [formatCheckedAt(report.checkedAt) || "—"])}</span> : null}
-            <Button disabled={busy !== null} onClick={() => void run(false)} size="sm" variant="secondary">
-              {busy === "run" ? <Loader2 className="animate-spin" /> : report ? <RefreshCw /> : <Play />}
+            <button className="cx-secondary" disabled={busy !== null} onClick={() => void run(false)} type="button">
+              {busy === "run" ? <Loader2 aria-hidden="true" className="animate-spin" /> : report ? <RefreshCw aria-hidden="true" /> : <Play aria-hidden="true" />}
               {report ? t("重新体检") : t("开始体检")}
-            </Button>
-            <Button disabled={busy !== null || !aiAllowed} onClick={() => void run(true)} size="sm">
-              {busy === "run-ai" ? <Loader2 className="animate-spin" /> : <Sparkles />}
+            </button>
+            <button className="cx-primary" disabled={busy !== null || !aiAllowed} onClick={() => void run(true)} title={blockedText} type="button">
+              {busy === "run-ai" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Sparkles aria-hidden="true" />}
               {t("AI 深度体检")}
-            </Button>
+            </button>
           </>
         }
         title={t("体检结果")}
@@ -305,7 +311,7 @@ export function ConfigDoctorPanel() {
                   </>
                 }
                 detail={line ? tf(line.text, line.args) : t("没有发现问题：接入地址、模型和 Key 都能对上。")}
-                icon={<CxStatusIcon tone={summary && summary.error ? "danger" : summary && summary.warn ? "warn" : "ok"}><Stethoscope /></CxStatusIcon>}
+                icon={<CxStatusIcon tone={summary && summary.error ? "danger" : summary && summary.warn ? "warn" : "ok"}><Stethoscope aria-hidden="true" /></CxStatusIcon>}
                 title={t("本地规则体检")}
               />
               {groups.map((group) => (
@@ -330,26 +336,33 @@ export function ConfigDoctorPanel() {
           ) : (
             <CxEmpty
               detail={t("体检只读本机配置，离线可用；AI 深度体检会额外调用你选的模型来源。")}
-              title={busy === "status" ? t("正在读取配置…") : t("还没有体检结果，点右上「开始体检」。")}
-            />
+              title={busy === "status" ? t("正在读取配置…") : t("还没有体检结果")}
+            >
+              {busy !== "status" ? (
+                <button className="cx-primary" disabled={busy !== null} onClick={() => void run(false)} type="button">
+                  {busy === "run" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Play aria-hidden="true" />}
+                  {t("开始体检")}
+                </button>
+              ) : null}
+            </CxEmpty>
           )}
         </CxCard>
 
-        {blocked ? <div className="config-doctor-hint">{tf(blocked.text, blocked.args)}</div> : null}
+        {blockedText ? <div className="config-doctor-hint">{blockedText}</div> : null}
 
         {report && aiView ? (
           <CxCard className="config-doctor-ai" key={report.ai.status}>
             <CxRow
               badges={<CxBadge tone={aiView.tone === "danger" ? "danger" : aiView.tone === "ok" ? "ok" : "neutral"}>{t("AI 解释")}</CxBadge>}
               detail={aiView.facts.length ? `${t(aiView.detail)}${aiView.detail ? " · " : ""}${aiView.facts.join(" · ")}` : t(aiView.detail) || undefined}
-              icon={<CxStatusIcon tone={aiView.tone === "ok" ? "ok" : aiView.tone === "danger" ? "danger" : "off"}><Sparkles /></CxStatusIcon>}
+              icon={<CxStatusIcon tone={aiView.tone === "ok" ? "ok" : aiView.tone === "danger" ? "danger" : "off"}><Sparkles aria-hidden="true" /></CxStatusIcon>}
               title={t(aiView.label)}
             >
               {report.ai.status === "failed" ? (
-                <Button disabled={busy !== null} onClick={() => void run(true)} size="sm" variant="secondary">
-                  {busy === "run-ai" ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                <button className="cx-secondary" disabled={busy !== null} onClick={() => void run(true)} type="button">
+                  {busy === "run-ai" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <RefreshCw aria-hidden="true" />}
                   {t("重试 AI")}
-                </Button>
+                </button>
               ) : null}
             </CxRow>
             {aiItems.map((item) => (
@@ -367,10 +380,10 @@ export function ConfigDoctorPanel() {
 
       {privacyOpen ? (
         <div className="config-doctor-privacy">
-          <ShieldCheck aria-hidden />
+          <ShieldCheck aria-hidden="true" />
           <span>{t("AI 深度体检只发送脱敏后的配置摘要（不含 API Key），可随时停用。「复用当前供应商」会用你自己的供应商额度跑一次（约几千 token）；本机模型与自定义不占 Codex++ 的额度。")}</span>
           <button aria-label={t("关闭隐私说明")} className="config-doctor-privacy-close" onClick={() => setPrivacyOpen(false)} type="button">
-            <X aria-hidden />
+            <X aria-hidden="true" />
           </button>
         </div>
       ) : null}

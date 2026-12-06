@@ -28,14 +28,15 @@ export function DisplaySettings() {
   };
   return <>
     <CxRow title={t("管理器缩放")} detail={t("调整主窗口的文字和控件大小。")}>
-      <AppSelect size="sm" ariaLabel={t("管理器缩放")} disabled={busy} value={String(value.zoom)}
+      <AppSelect className="cx-set-select" size="sm" ariaLabel={t("管理器缩放")} disabled={busy} value={String(value.zoom)}
         options={zoomOptions.map((zoom) => ({ value: String(zoom), label: `${zoom}%` }))}
         onChange={(zoom) => void change({ ...value, zoom: Number(zoom) })} />
     </CxRow>
-    <CxRow title={t("列表密度")} detail={error || t("调整管理器列表和导航行的间距。")}>
-      <AppSelect size="sm" ariaLabel={t("列表密度")} disabled={busy} value={value.density}
+    <CxRow title={t("列表密度")} detail={t("调整管理器列表和导航行的间距。")}>
+      <AppSelect className="cx-set-select" size="sm" ariaLabel={t("列表密度")} disabled={busy} value={value.density}
         options={[{ value: "compact", label: t("紧凑") }, { value: "standard", label: t("标准") }, { value: "comfortable", label: t("宽松") }]}
         onChange={(density) => void change({ ...value, density })} />
     </CxRow>
+    {error ? <div className="cx-set-error-row" role="alert">{error}</div> : null}
   </>;
 }

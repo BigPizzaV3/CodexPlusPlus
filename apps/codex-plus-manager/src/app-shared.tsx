@@ -10,6 +10,8 @@ import { defaultDictationSettings, normalizeDictationSettings } from "./dictatio
 import { providerAvatarText } from "./provider-name";
 import { defaultDreamSkinTheme, normalizeDreamSkinTheme } from "./dream-skin";
 import { t, tf } from "@/i18n";
+import { globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
+import { getGatewayState } from "./gateway-store";
 import {
   syncLegacyRelayFields,
   removeRelayProfile,
@@ -228,9 +230,82 @@ export function multiLaunchSupported(profile: RelayProfile): boolean {
     && !(profile.modelRoutes ?? []).some((route) => route.model.trim() || route.targetRelayId.trim());
 }
 
+/** 计算删除共享池供应商时受影响的 Agent 绑定与自定义模型组（无影响时返回空串）。 */
+export function gatewayProviderDeleteImpact(
+  payload: GatewayPayload | null | undefined,
+  entry: GatewayPoolEntry | null | undefined,
+): string {
+  if (!payload || !entry) return "";
+  const idLower = entry.id.toLowerCase();
+  const prefix = `${idLower}/`;
+  const entryModelsLower = new Set(entry.models.map((model) => model.toLowerCase()));
+  const otherEnabled = (payload.pool ?? []).filter((item) => item.id !== entry.id && item.enabled !== false);
+  const refsModel = (model: string | null | undefined, exclude: string[] = []): boolean => {
+    const trimmed = (model ?? "").trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith(prefix)) return true;
+    if (!entryModelsLower.has(lower)) return false;
+    return !otherEnabled.some((item) => !exclude.includes(item.id) && item.models.some((m) => m.toLowerCase() === lower));
+  };
+
+  const affectedAgents: string[] = [];
+  for (const agent of payload.agents ?? []) {
+    const binding = payload.gateway.bindings[agent.agent];
+    const exclude = binding?.poolExclude ?? [];
+    const imageModel = payload.gateway.imageModels?.[agent.agent] ?? "";
+    const directHit = agent.directPoolProvider === entry.id;
+    const bindingHit = Boolean(binding && (
+      binding.defaultModelSelection?.providerId === entry.id
+      || refsModel(binding.model, exclude)
+      || refsModel(binding.titleModel, exclude)
+      || refsModel(binding.compactionModel, exclude)
+      || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.claudeRoles?.opus, exclude)
+      || refsModel(binding.claudeRoles?.sonnet, exclude)
+      || refsModel(binding.claudeRoles?.haiku, exclude)
+      || refsModel(binding.claudeRoles?.subagent, exclude)
+    ));
+    const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
+    if (directHit || bindingHit || imageHit) {
+      affectedAgents.push(agent.name);
+    }
+  }
+
+  const affectedGroups: string[] = [];
+  for (const group of payload.groups ?? []) {
+    const memberHit = group.members.some((member) => {
+      const text = member.model.trim();
+      if (!text) return false;
+      const lower = text.toLowerCase();
+      if (lower.startsWith(prefix)) return true;
+      if (isPattern(text)) {
+        return entry.models.some((model) => globMatches(text, `${entry.id}/${model}`) || globMatches(text, model));
+      }
+      return entryModelsLower.has(lower) && !otherEnabled.some((item) => item.models.some((m) => m.toLowerCase() === lower));
+    });
+    const imageHit = (group.imageInputModel ?? "").trim().toLowerCase().startsWith(prefix);
+    if (memberHit || imageHit) {
+      affectedGroups.push(group.name);
+    }
+  }
+
+  const parts: string[] = [];
+  if (affectedAgents.length) parts.push(tf("受影响的 Agent：{0}", [affectedAgents.join("、")]));
+  if (affectedGroups.length) parts.push(tf("受影响的模型组：{0}", [affectedGroups.join("、")]));
+  return parts.join("；");
+}
+
+/** 构造删除共享池供应商的确认文案（附受影响的 Agent 与自定义模型组）。 */
+export function confirmRemovePoolProviderMessage(payload: GatewayPayload | null, entry: GatewayPoolEntry): string {
+  const base = tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]);
+  const impact = gatewayProviderDeleteImpact(payload, entry);
+  return impact ? `${base}\n\n${impact}` : base;
+}
+
 /**
- * 删除直连供应商的统一确认（旧版供应商列表、多开页共用）：
- * 先查占用（当前正在使用、聚合配置的默认 / 最后成员直接说明原因），再提醒运行中的多开实例，最后危险确认。
+ * 删除直连供应商的统一确认（供应商列表、多开页共用）：
+ * 先查占用（当前正在使用、聚合配置的默认 / 最后成员直接说明原因），再提醒运行中的多开实例与共享影响，最后危险确认。
  * 确认后返回删掉它的新设置，取消或不能删时返回 null。
  */
 export async function confirmRemoveRelayProfile(
@@ -238,6 +313,7 @@ export async function confirmRemoveRelayProfile(
   profile: RelayProfile,
   actions: Actions,
   from: "relay" | "multiLaunch",
+  options?: { sharedWithGateway?: boolean; affectedSummary?: string },
 ): Promise<BackendSettings | null> {
   const name = profile.name || t("未命名供应商");
   const deleteIssue = relayProfileDeleteIssue(settings, profile.id);
@@ -246,11 +322,21 @@ export async function confirmRemoveRelayProfile(
     return null;
   }
   const running = runningInstancesForProfile(actions.multiLaunchInstances, profile.id);
-  const message = running.length
+  const gatewayPayload = getGatewayState().payload;
+  const linkedPoolEntry = (gatewayPayload?.pool ?? []).find(
+    (entry) => entry.linkedCodexRelay === profile.id || entry.source === `codex:${profile.id}`,
+  ) ?? null;
+  const sharedWithGateway = options?.sharedWithGateway ?? Boolean(linkedPoolEntry);
+  const affectedSummary = options?.affectedSummary ?? gatewayProviderDeleteImpact(gatewayPayload, linkedPoolEntry);
+  const baseMessage = running.length
     ? tf("删除供应商「{0}」？它还有 {1} 个多开实例在运行，删除后实例不会被结束，但之后不能再用它启动。", [name, running.length])
     : from === "multiLaunch"
-      ? tf("删除供应商「{0}」？删除后不能再用它启动多开实例，旧版供应商列表里也会一并移除。", [name])
+      ? tf("删除供应商「{0}」？删除后不能再用它启动多开实例，直连供应商列表里也会一并移除。", [name])
       : tf("删除供应商「{0}」？它的 API Key、模型列表和配置文件会一并删除，不能撤销。", [name]);
+  const extraParts: string[] = [];
+  if (sharedWithGateway) extraParts.push(t("该供应商已共享给本地服务与其他 Agent，删除后也会一并移除。"));
+  if (affectedSummary) extraParts.push(affectedSummary);
+  const message = extraParts.length ? `${baseMessage}\n\n${extraParts.join("\n")}` : baseMessage;
   if (!(await appConfirm(message, { title: t("删除供应商"), confirmText: t("删除"), danger: true }))) return null;
   return removeRelayProfile(settings, profile.id);
 }

@@ -98,7 +98,8 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const tooltipId = useId();
   const quota = entry.quota;
   const age = entry.subscriptionPolicy?.maxAgeSeconds;
-  const percent = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
+  const percent = (value: number) => value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const series = [...windows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity)).map((window, index) => {
     const minutes = window.windowMinutes;
     const cycle = quotaCycle(history, window, quota?.updatedAtMs ?? 0, now);
@@ -154,7 +155,6 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const hasProjection = visible.some(item => item.trend.forecast);
   const chooseWindow = (key: number | "all") => { setSelected(key); setShowRecent(false); setHover(null); };
   const choosePage = (next: typeof page) => {
-    if (next === "calendar" && !focused) chooseWindow(calendarWindow.key);
     setHover(null);
     setPage(next);
   };

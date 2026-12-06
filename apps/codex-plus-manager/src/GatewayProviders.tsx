@@ -35,7 +35,9 @@ import {
   gatewayPresets,
   groupModeLabel,
   groupStickyLabel,
+  globMatches,
   importCandidates,
+  isPattern,
   memberStatus,
   pendingImportCount,
   pendingImports,
@@ -83,6 +85,69 @@ import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
 import { MAGPIE_UPSTREAM_ID, togglePoolPick } from "./third-party-import-model";
 import { useSponsorPresets } from "./sponsor-store";
+
+/** 计算删除共享池供应商时受影响的 Agent 绑定与自定义模型组（无影响时返回空串）。 */
+export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefined, entry: GatewayPoolEntry | null | undefined): string {
+  if (!payload || !entry) return "";
+  const idLower = entry.id.toLowerCase();
+  const prefix = `${idLower}/`;
+  const entryModelsLower = new Set(entry.models.map((model) => model.toLowerCase()));
+  const otherEnabled = (payload.pool ?? []).filter((item) => item.id !== entry.id && item.enabled !== false);
+  const refsModel = (model: string | null | undefined, exclude: string[] = []): boolean => {
+    const trimmed = (model ?? "").trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith(prefix)) return true;
+    if (!entryModelsLower.has(lower)) return false;
+    return !otherEnabled.some((item) => !exclude.includes(item.id) && item.models.some((m) => m.toLowerCase() === lower));
+  };
+  const affectedAgents: string[] = [];
+  for (const agent of payload.agents ?? []) {
+    const binding = payload.gateway.bindings[agent.agent];
+    const exclude = binding?.poolExclude ?? [];
+    const imageModel = payload.gateway.imageModels?.[agent.agent] ?? "";
+    const directHit = agent.directPoolProvider === entry.id;
+    const bindingHit = Boolean(binding && (
+      binding.defaultModelSelection?.providerId === entry.id
+      || refsModel(binding.model, exclude)
+      || refsModel(binding.titleModel, exclude)
+      || refsModel(binding.compactionModel, exclude)
+      || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.claudeRoles?.opus, exclude)
+      || refsModel(binding.claudeRoles?.sonnet, exclude)
+      || refsModel(binding.claudeRoles?.haiku, exclude)
+      || refsModel(binding.claudeRoles?.subagent, exclude)
+    ));
+    const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
+    if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
+  }
+  const affectedGroups: string[] = [];
+  for (const group of payload.groups ?? []) {
+    const memberHit = group.members.some((member) => {
+      const text = member.model.trim();
+      if (!text) return false;
+      const lower = text.toLowerCase();
+      if (lower.startsWith(prefix)) return true;
+      if (isPattern(text)) {
+        return entry.models.some((model) => globMatches(text, `${entry.id}/${model}`) || globMatches(text, model));
+      }
+      return entryModelsLower.has(lower) && !otherEnabled.some((item) => item.models.some((m) => m.toLowerCase() === lower));
+    });
+    const imageHit = (group.imageInputModel ?? "").trim().toLowerCase().startsWith(prefix);
+    if (memberHit || imageHit) affectedGroups.push(group.name);
+  }
+  const parts: string[] = [];
+  if (affectedAgents.length) parts.push(tf("受影响的 Agent：{0}", [affectedAgents.join("、")]));
+  if (affectedGroups.length) parts.push(tf("受影响的模型组：{0}", [affectedGroups.join("、")]));
+  return parts.join("；");
+}
+
+/** 构造删除共享池供应商的确认文案（附受影响的 Agent 与自定义模型组）。 */
+export function poolProviderDeleteConfirmMessage(payload: GatewayPayload | null, entry: GatewayPoolEntry): string {
+  const base = tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]);
+  const impact = poolProviderDeleteImpact(payload, entry);
+  return impact ? `${base}\n\n${impact}` : base;
+}
 
 /** 能在网关里直接登录的订阅。 */
 export type AccountKind = "chatgpt" | "chatgpt-api" | "copilot" | "grok" | `sub:${string}`;
@@ -880,7 +945,7 @@ function PoolRow({
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) setLimitsOpen(false);
   };
   const remove = async () => {
-    const ok = await appConfirm(tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
+    const ok = await appConfirm(poolProviderDeleteConfirmMessage(payload, entry), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
     if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
   };
   return (

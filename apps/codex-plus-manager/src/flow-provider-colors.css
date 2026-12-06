@@ -1,11 +1,11 @@
 /* 三个全配对可区分色；更多供应商用中性色+名称，不循环复用前三色。 */
 [data-flow-provider="0"] { --flow-provider-color: #3987e5; }
-[data-flow-provider="1"] { --flow-provider-color: #d95926; }
-[data-flow-provider="2"] { --flow-provider-color: #199e70; }
+[data-flow-provider="1"] { --flow-provider-color: #eb6834; }
+[data-flow-provider="2"] { --flow-provider-color: #1baf7a; }
 [data-flow-provider="3"], [data-flow-provider="-1"] { --flow-provider-color: #969aa5; }
 .light [data-flow-provider="0"] { --flow-provider-color: #2a78d6; }
-.light [data-flow-provider="1"] { --flow-provider-color: #eb6834; }
-.light [data-flow-provider="2"] { --flow-provider-color: #1baf7a; }
+.light [data-flow-provider="1"] { --flow-provider-color: #d95926; }
+.light [data-flow-provider="2"] { --flow-provider-color: #199e70; }
 .light [data-flow-provider="3"], .light [data-flow-provider="-1"] { --flow-provider-color: #626773; }
 .flow-provider-mark {
   display: inline-block;

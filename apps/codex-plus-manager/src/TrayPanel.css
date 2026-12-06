@@ -241,7 +241,7 @@ body:has(.tray-panel) {
   height: 32px;
   padding: 0 14px;
   border: 1px solid var(--gw-line);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--gw-card);
   color: var(--gw-ink);
   font: inherit;
@@ -351,6 +351,10 @@ body:has(.tray-panel) {
 .tray-panel .tp-codex-facts svg {
   width: 13px;
   height: 13px;
+}
+
+.tray-panel .tp-codex-facts span[data-tone="warn"] {
+  color: var(--gw-warn);
 }
 
 .tray-panel .tp-codex-actions {
@@ -509,6 +513,12 @@ body:has(.tray-panel) {
 .tray-panel .tp-range {
   display: flex;
   flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.tray-panel .tp-range-tabs {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
 }
@@ -779,6 +789,27 @@ body:has(.tray-panel) {
 .tray-panel .tp-foot-button:hover {
   background: hsl(var(--accent));
   color: var(--gw-ink);
+}
+
+.tray-panel .tp-quit-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tray-panel .tp-foot-danger {
+  color: var(--gw-err);
+  font-weight: 500;
+}
+
+.tray-panel .tp-foot-danger:hover {
+  background: hsl(var(--status-error) / 0.14);
+  color: var(--gw-err);
+}
+
+.tray-panel :is(.tp-button, .tp-quick-item, .tp-today, .tp-link, .tp-foot-button, .tp-range button[role="tab"]):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 /* ———— 实时：请求流 ———— */

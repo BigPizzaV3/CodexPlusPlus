@@ -335,7 +335,7 @@
   }
 
   // 改下面任何 CSS 都要把它 +1：已注入过的页面靠它判断旧 <style> 是否过期。
-  const codexPlusFeatureLabStyleVersion = "2";
+  const codexPlusFeatureLabStyleVersion = "3";
 
   // 配色、圆角、开关全部复用 Codex++ 设置页（10-style.js :root）的变量，
   // 而它们又落到 Codex 原生 token 上——这样分区和左栏其它分组看起来是同一套。
@@ -363,29 +363,27 @@
       .codex-plus-feature-lab .cpl-hint { color: var(--codex-plus-text-tertiary); font-size: 12px; line-height: 16px; }
       .codex-plus-feature-lab .cpl-warn { color: var(--codex-plus-warning); font-size: 12px; line-height: 16px; }
       .codex-plus-feature-lab .cpl-push-note { color: var(--codex-plus-warning); }
-      .codex-plus-feature-lab .cpl-row select { flex: 0 0 auto; appearance: auto !important; }
+      .codex-plus-feature-lab .cpl-row .codex-plus-select-menu { flex: 0 0 auto; }
       .codex-plus-feature-lab p { margin: 0; }
       .codex-plus-feature-lab .cpl-sub { color: var(--codex-plus-text-secondary); }
       .codex-plus-feature-lab code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
       .codex-plus-feature-lab .cpl-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-      .codex-plus-feature-lab input[type="search"],
-      .codex-plus-feature-lab select {
+      .codex-plus-feature-lab input[type="search"] {
         height: 28px; padding: 0 10px; border-radius: var(--codex-plus-control-radius);
         border: 1px solid var(--codex-plus-control-border);
         background: var(--codex-plus-control-bg);
         color: inherit; font: inherit; outline: none;
       }
-      .codex-plus-feature-lab input[type="search"]:focus,
-      .codex-plus-feature-lab select:focus { border-color: var(--codex-plus-focus); }
+      .codex-plus-feature-lab input[type="search"]:focus { border-color: var(--codex-plus-focus); }
       .codex-plus-feature-lab input[type="search"] { flex: 1 1 240px; min-width: 160px; }
-      .codex-plus-feature-lab button {
+      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item) {
         height: 28px; padding: 0 12px; border-radius: var(--codex-plus-control-radius); cursor: pointer;
         border: 0;
         background: var(--codex-plus-button-bg);
         color: inherit; font: inherit;
       }
-      .codex-plus-feature-lab button:hover:not(:disabled) { background: var(--codex-plus-button-hover-bg); }
-      .codex-plus-feature-lab button:disabled { cursor: default; opacity: .55; }
+      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):hover:not(:disabled) { background: var(--codex-plus-button-hover-bg); }
+      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):disabled { cursor: default; opacity: .55; }
       .codex-plus-feature-lab .cpl-status { min-height: 16px; color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 16px; }
       .codex-plus-feature-lab .cpl-status:empty { display: none; }
       .codex-plus-feature-lab .cpl-status[data-tone="error"] { color: var(--codex-plus-danger); }
@@ -469,14 +467,7 @@
       <p class="cpl-sub">Codex app-server 暴露的全部实验开关。改动写入 config.toml 的 <code>features.&lt;name&gt;</code>，重启 Codex 后生效。</p>
       <div class="cpl-toolbar">
         <input type="search" placeholder="搜索名称或说明" aria-label="搜索 feature" />
-        <select aria-label="按阶段过滤">
-          <option value="all">全部阶段</option>
-          <option value="stable">稳定</option>
-          <option value="beta">Beta</option>
-          <option value="underDevelopment">开发中</option>
-          <option value="deprecated">已弃用</option>
-          <option value="removed">已移除</option>
-        </select>
+        <span class="cpl-stage-menu-slot"></span>
         <label class="cpl-known">
           <input type="checkbox" class="cpl-known-input" />
           只看常用
@@ -491,13 +482,30 @@
     container.replaceChildren(root);
 
     const search = root.querySelector("input[type=search]");
-    const stageSelect = root.querySelector("select");
+    const stageMenuSlot = root.querySelector(".cpl-stage-menu-slot");
     const reload = root.querySelector(".cpl-reload");
     const status = root.querySelector(".cpl-status");
     const count = root.querySelector(".cpl-count");
     const list = root.querySelector(".cpl-list");
     const knownOnly = root.querySelector(".cpl-known-input");
     const state = { features: [], query: "", stage: "all", knownOnly: false, loading: false };
+    const stageMenu = codexPlusCreateSelectMenu({
+      value: state.stage,
+      ariaLabel: "按阶段过滤",
+      options: [
+        ["all", "全部阶段"],
+        ["stable", "稳定"],
+        ["beta", "Beta"],
+        ["underDevelopment", "开发中"],
+        ["deprecated", "已弃用"],
+        ["removed", "已移除"],
+      ],
+      onChange: (value) => {
+        state.stage = value;
+        draw();
+      },
+    });
+    stageMenuSlot.replaceWith(stageMenu.element);
 
     const setStatus = (message, tone = "") => {
       if (!status.isConnected) return;
@@ -651,13 +659,14 @@
       }
     };
 
+    let searchTimer = null;
     search.addEventListener("input", () => {
       state.query = search.value;
-      draw();
-    });
-    stageSelect.addEventListener("change", () => {
-      state.stage = stageSelect.value;
-      draw();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        draw();
+      }, 120);
     });
     knownOnly.addEventListener("change", () => {
       state.knownOnly = knownOnly.checked;
@@ -830,17 +839,16 @@
       meta.textContent = `原值：${onOff(native)} · 现在：${onOff(now)} · 默认：${defaultLabel}${extra ? ` · ${extra}` : ""}`;
       main.appendChild(meta);
 
-      const select = document.createElement("select");
-      select.setAttribute("aria-label", `${title} 覆盖方式`);
-      for (const value of ["default", "on", "off", "native"]) {
-        const option = document.createElement("option");
-        option.value = value;
-        option.textContent = value === "default" ? `跟随默认（${defaultLabel}）` : codexPlusStatsigLabChoiceLabels[value];
-        option.selected = value === choice;
-        select.appendChild(option);
-      }
-      select.addEventListener("change", () => void changeChoice({ id, title, risk, note, unknown: !risk }, select));
-      row.append(main, select);
+      const choiceMenu = codexPlusCreateSelectMenu({
+        value: choice,
+        ariaLabel: `${title} 覆盖方式`,
+        options: ["default", "on", "off", "native"].map((value) => [
+          value,
+          value === "default" ? `跟随默认（${defaultLabel}）` : codexPlusStatsigLabChoiceLabels[value],
+        ]),
+        onChange: (nextChoice) => void changeChoice({ id, title, risk, note, unknown: !risk }, choiceMenu, nextChoice),
+      });
+      row.append(main, choiceMenu.element);
       return row;
     };
 
@@ -891,8 +899,7 @@
       drawUnknown();
     };
 
-    const changeChoice = async (gate, select) => {
-      const choice = select.value;
+    const changeChoice = async (gate, menu, choice) => {
       const previous = codexPlusStatsigLabChoice(userOverrides(), gate.id);
       if (choice === "on" && (gate.risk === "high" || gate.unknown)) {
         const answer = await ctx.ask({
@@ -903,11 +910,11 @@
           options: [{ value: "on", label: "仍然打开" }],
         });
         if (!answer || answer.value !== "on") {
-          select.value = previous;
+          menu.setValue(previous);
           return;
         }
       }
-      select.disabled = true;
+      menu.setDisabled(true);
       setStatus("正在保存…");
       try {
         await codexPlusStatsigLabSave("codexAppStatsigGateOverrides", codexPlusStatsigLabNextOverrides(userOverrides(), gate.id, choice));
@@ -915,10 +922,10 @@
           ? `已保存「${gate.title}」：${codexPlusStatsigLabChoiceLabels[choice]}。点「重新加载 Codex 页面」后生效。`
           : `已保存「${gate.title}」。总开关还关着，打开后才生效。`, "ok");
       } catch (error) {
-        select.value = previous;
+        menu.setValue(previous);
         setStatus(`保存失败：${error?.message || error}`, "error");
       } finally {
-        select.disabled = false;
+        menu.setDisabled(false);
         drawAll();
       }
     };

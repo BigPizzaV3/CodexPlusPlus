@@ -104,9 +104,15 @@
     let previous;
     const settingKey = "defaultProjectParent";
     let busy = true;
-    const update = () => { input.disabled = busy; save.disabled = busy || input.value.trim() === (previous || ""); };
+    let loaded = false;
+    const update = () => {
+      input.disabled = busy || !loaded;
+      save.disabled = busy || !loaded || input.value.trim() === (previous || "");
+      retry.disabled = busy;
+      retry.hidden = loaded;
+    };
     const save = dailyUiButton("保存目录", async () => {
-      if (busy) return;
+      if (busy || !loaded) return;
       busy = true;
       update();
       try {
@@ -120,16 +126,29 @@
       } catch (error) { status.textContent = error?.message || "保存目录失败"; }
       finally { busy = false; update(); }
     });
-    input.addEventListener("input", update);
-    dailyUiRow(container, "新建项目默认目录", "用于从头创建本地项目。清空并保存可恢复桌面默认目录。", input, save);
-    container.appendChild(status);
-    update();
-    try {
-      previous = await readCodexAppSetting(settingKey) ?? null;
-      input.value = previous || "";
-      busy = false;
+    const load = async () => {
+      busy = true;
+      status.textContent = "";
       update();
-    } catch { status.textContent = "读取本地桌面设置失败，请重新打开此页。"; }
+      try {
+        previous = await readCodexAppSetting(settingKey) ?? null;
+        input.value = previous || "";
+        loaded = true;
+        status.textContent = "";
+      } catch {
+        loaded = false;
+        status.textContent = "读取本地桌面设置失败，请重试。";
+      } finally {
+        busy = false;
+        update();
+      }
+    };
+    const retry = dailyUiButton("重试", () => void load());
+    retry.hidden = true;
+    input.addEventListener("input", update);
+    dailyUiRow(container, "新建项目默认目录", "用于从头创建本地项目。清空并保存可恢复桌面默认目录。", input, save, retry);
+    container.appendChild(status);
+    await load();
   }
 
   function dailyUiBookmark(message) {

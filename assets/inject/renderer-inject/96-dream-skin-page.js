@@ -85,10 +85,11 @@
       if (!theme.hasPreview || theme.key in state.previews) continue;
       state.previews[theme.key] = "";
       const result = await codexPlusSkinRequest("preview", { key: theme.key });
-      state.previews[theme.key] = result?.url || "";
-      if (!state.previews[theme.key]) continue;
+      const safeUrl = codexPlusSkinSafePreviewUrl(result?.url);
+      state.previews[theme.key] = safeUrl;
+      if (!safeUrl) continue;
       state.root?.querySelectorAll(`[data-skin-preview="${CSS.escape(theme.key)}"]`).forEach((node) => {
-        node.style.backgroundImage = `url("${state.previews[theme.key]}")`;
+        node.style.backgroundImage = `url("${safeUrl}")`;
         node.dataset.loaded = "true";
       });
     }
@@ -299,10 +300,17 @@
     codexPlusSkinRender();
   }
 
+  function codexPlusSkinSafePreviewUrl(raw) {
+    const value = String(raw || "").trim();
+    if (!value || /[\r\n"'()\\<>]/.test(value)) return "";
+    if (/^(?:https?:\/\/|blob:|data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$)/i.test(value)) return value;
+    return "";
+  }
+
   function codexPlusSkinThemeSwatch(theme, label) {
-    const url = codexPlusSkinState.previews[theme.key];
+    const url = codexPlusSkinSafePreviewUrl(codexPlusSkinState.previews[theme.key]);
     const initial = escapeHtml(String(label || "?").trim().slice(0, 1) || "?");
-    return `<div class="codex-plus-skin-thumb" data-skin-preview="${escapeHtml(theme.key)}" data-loaded="${String(Boolean(url))}"${url ? ` style="background-image:url(&quot;${url}&quot;)"` : ""}><span>${initial}</span></div>`;
+    return `<div class="codex-plus-skin-thumb" data-skin-preview="${escapeHtml(theme.key)}" data-loaded="${String(Boolean(url))}"${url ? ` style="background-image:url(&quot;${escapeHtml(url)}&quot;)"` : ""}><span>${initial}</span></div>`;
   }
 
   function codexPlusSkinRemoteThumb(url, label) {

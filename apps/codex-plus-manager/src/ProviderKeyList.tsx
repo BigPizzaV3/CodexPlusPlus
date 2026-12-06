@@ -2,12 +2,13 @@
  *
  * Key 原文从不发到界面：后端只给标识和打码后的样子，替换 / 删除 / 测试按标识操作；新填的 Key 只在提交时发给后端。
  */
-import { useState } from "react";
-import { Pencil, Plus, Trash2, Zap } from "lucide-react";
+import { useCallback, useState } from "react";
+import { Eye, EyeOff, Pencil, Plus, Trash2, Zap } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { t, tf } from "./i18n";
 import type { GatewayPoolEntry } from "./gateway-model";
 import type { Run } from "./gateway-ui";
+import { useEscapeLayer } from "./use-escape-layer";
 
 /** 正在填写的 Key：替换某个已保存的 Key，或新加一个。 */
 type Editing = { mode: "replace"; keyId: string; masked: string } | { mode: "add" };
@@ -16,14 +17,19 @@ export function ProviderKeyList({ entry, busy, run, onTest }: { entry: GatewayPo
   const keys = entry.keys ?? [];
   const [editing, setEditing] = useState<Editing | null>(null);
   const [value, setValue] = useState("");
+  const [showKey, setShowKey] = useState(false);
   const open = (next: Editing) => {
     setValue("");
+    setShowKey(false);
     setEditing(next);
   };
-  const close = () => {
+  const close = useCallback(() => {
     setValue("");
+    setShowKey(false);
     setEditing(null);
-  };
+  }, []);
+  // 内联编辑框挂入全局 Esc 栈，按 Esc 仅关闭此处编辑而不穿透关闭外层供应商弹窗。
+  useEscapeLayer(Boolean(editing), close);
   const submit = async () => {
     const key = value.trim();
     if (!editing || !key) return;
@@ -75,33 +81,42 @@ export function ProviderKeyList({ entry, busy, run, onTest }: { entry: GatewayPo
           </button>
         </span>
       ))}
-      {editing ? (
+      {editing ? (() => {
+        const keyInputProps = {
+          "aria-label": editing.mode === "add" ? t("新的 API Key") : tf("替换 Key {0}", [editing.masked]),
+          autoComplete: "off",
+          autoFocus: true,
+          className: "gw-inline-input gw-key-input",
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => setValue(event.currentTarget.value),
+          onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              void submit();
+            }
+          },
+          placeholder: editing.mode === "add" ? "sk-..." : tf("替换 {0} 的新 Key", [editing.masked]),
+          spellCheck: false,
+          value,
+        };
+        return (
         <div className="gw-key-editor">
-          <input
-            aria-label={editing.mode === "add" ? t("新的 API Key") : tf("替换 Key {0}", [editing.masked])}
-            autoComplete="off"
-            autoFocus
-            className="gw-inline-input gw-key-input"
-            onChange={(event) => setValue(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.stopPropagation();
-                void submit();
-              } else if (event.key === "Escape") {
-                event.stopPropagation();
-                close();
-              }
-            }}
-            placeholder={editing.mode === "add" ? "sk-..." : tf("替换 {0} 的新 Key", [editing.masked])}
-            spellCheck={false}
-            type="password"
-            value={value}
-          />
+          {showKey ? <input {...keyInputProps} type="text" /> : <input {...keyInputProps} type="password" />}
+          <button
+            aria-label={showKey ? t("隐藏 API Key") : t("显示 API Key")}
+            aria-pressed={showKey}
+            className="gw-icon-button gw-inline-icon"
+            onClick={() => setShowKey((shown) => !shown)}
+            title={showKey ? t("隐藏 API Key") : t("显示 API Key")}
+            type="button"
+          >
+            {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+          </button>
           <button className="gw-text-button strong" disabled={busy !== null || !value.trim()} onClick={() => void submit()} type="button">{t("保存")}</button>
           <button className="gw-text-button" onClick={close} type="button">{t("取消")}</button>
         </div>
-      ) : (
+        );
+      })() : (
         <button className="gw-text-button" disabled={busy !== null} onClick={() => open({ mode: "add" })} type="button">
           <Plus className="h-3.5 w-3.5" />
           {t("添加 Key")}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Grid2X2, LayoutPanelTop } from "lucide-react";
 import { contextCurve, contextGrid, contextMap, type ContextMapKind } from "./context-map-model";
 import { agentName, formatTokens } from "./gateway-model";
@@ -36,7 +36,8 @@ function ContextTiles({ parts, kind, onPick }: { parts: ContextPart[]; kind?: Co
 }
 
 export function RoutingContext({ entry, requests, onPick }: { entry: FlowEntry; requests: FlowEntry[]; onPick: (entry: FlowEntry) => void }) {
-  const [open, setOpen] = useState(true);
+  const capacityId = useId();
+  const [open, setOpen] = useState(false);
   const [look, setLook] = useState<"blocks" | "grid">("blocks");
   const [filter, setFilter] = useState<ContextPartKind>();
   const [allTurns, setAllTurns] = useState(false);
@@ -104,10 +105,10 @@ export function RoutingContext({ entry, requests, onPick }: { entry: FlowEntry; 
             <span>{t("剩余空间")}</span><strong>{tokens(room)}</strong><small>{freeDetail}</small>
           </div>}
         </div> : <div className="route-context-grid" role="img" aria-label={t(map.usedShare === null ? "内容构成" : "上下文窗口")}
-          aria-describedby="routing-context-capacity">
+          aria-describedby={capacityId}>
           {contextGrid(map.slices, cellCount).map((cell, index) => <i key={index} aria-hidden="true" data-kind={cell} data-muted={tones(cell)} />)}
         </div>}
-        <div id="routing-context-capacity" className="route-context-map-key">
+        <div id={capacityId} className="route-context-map-key">
           {ratio === null ? <small>{t("未记录窗口占比 · 仅显示已用内容")}</small> : <>
             <small>{tf("已用 {0}", [contextPercent(ratio)])}</small>
             {look === "blocks" && map.mapShare !== map.usedShare && <small>{t("已用区域已放大")}</small>}

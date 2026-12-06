@@ -49,7 +49,7 @@ export function RoutingExchange({ entry, onUsage }: { entry: FlowEntry; onUsage:
         <dl><dt>{t("响应状态")}</dt><dd>{entry.statusCode ? `HTTP ${entry.statusCode}` : t("未报告")}</dd>
           <dt>{t("输入 / 输出 token")}</dt><dd>{input !== null ? formatTokens(input) : "—"} / {entry.usage ? formatTokens(entry.usage.outputTokens) : "—"}</dd>
           <dt>{t("缓存读取")}</dt><dd>{cached !== null ? formatTokens(cached) : "—"}</dd>
-          <dt>{t("首段 / 总耗时")}</dt><dd>{first ?? "—"} / {total ?? "—"} ms</dd></dl>
+          <dt>{t("首段 / 总耗时")}</dt><dd>{first === null && total === null ? "— / —" : `${first ?? "—"} / ${total ?? "—"} ms`}</dd></dl>
       </div>
       <small>{t("不记录请求和响应正文")}</small>
     </details>

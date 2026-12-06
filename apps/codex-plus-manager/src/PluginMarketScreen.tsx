@@ -413,7 +413,15 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
       ) : null}
 
       {detailPlugin ? (
-        <dialog aria-labelledby="plugin-market-detail-title" className="plugin-market-detail-dialog" onClose={closeDetails} ref={detailDialog}>
+        <dialog
+          aria-labelledby="plugin-market-detail-title"
+          className="plugin-market-detail-dialog"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) detailDialog.current?.close();
+          }}
+          onClose={closeDetails}
+          ref={detailDialog}
+        >
           <div className="plugin-market-detail-heading">
             <PluginIcon plugin={detailPlugin} />
             <div className="plugin-market-detail-title">

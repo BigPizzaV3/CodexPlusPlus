@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Loader2, MonitorPlay, RefreshCw, ShieldAlert, Square } from "lucide-react";
-import { t } from "./i18n";
+import { t, tf } from "./i18n";
 import { AppSelect } from "./AppSelect";
 import { errorText } from "./lib/utils";
 
@@ -55,6 +55,7 @@ export function ComputerUsePreview() {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const mounted = useRef(false);
+  const stoppingRef = useRef(false);
 
   const loadWindows = useCallback(async () => {
     setBusy("list");
@@ -100,9 +101,12 @@ export function ComputerUsePreview() {
   };
 
   const stop = useCallback(async () => {
+    stoppingRef.current = true;
     setRunning(false);
+    setError("");
     try {
       await invoke("computer_use_preview_stop");
+      if (mounted.current) setNotice(t("预览已停止。"));
     } catch (reason) {
       if (mounted.current) setError(errorText(reason));
     }
@@ -110,8 +114,10 @@ export function ComputerUsePreview() {
 
   const start = async () => {
     if (selected == null) return;
+    stoppingRef.current = false;
     setBusy("start");
     setError("");
+    setNotice("");
     setFrames(0);
     setFrame("");
     try {
@@ -160,7 +166,15 @@ export function ComputerUsePreview() {
     void listen<EndEvent>("cu-preview-end", (event) => {
       if (disposed) return;
       setRunning(false);
-      setError(event.payload.reason || t("预览已结束。"));
+      const reason = (event.payload?.reason || "").trim();
+      const normalStop = stoppingRef.current || !reason || /^(stopped|user_stopped|normal|cancelled)$/i.test(reason);
+      stoppingRef.current = false;
+      if (normalStop) {
+        setError("");
+        setNotice(reason && !/^(stopped|user_stopped|normal|cancelled)$/i.test(reason) ? reason : t("预览已停止。"));
+      } else {
+        setError(reason);
+      }
     }).then((unlisten) => {
       if (disposed) unlisten();
       else stopEnd = unlisten;
@@ -182,70 +196,87 @@ export function ComputerUsePreview() {
           <p>{t("实时看 Codex 正在操作的目标窗口。画面由 Codex++ 自己抓取，和官方窗口镜像同源，只是不经官方通道。")}</p>
         </div>
         {permitted ? (
-          <button className="mg-button" type="button" disabled={locked} onClick={() => void loadWindows()}>
+          <button className="cx-secondary" type="button" disabled={locked} onClick={() => void loadWindows()}>
             {busy === "list" ? <Loader2 size={15} className="cu-spin" /> : <RefreshCw size={15} />}
             {t("刷新窗口")}
           </button>
-        ) : (
-          <button className="mg-button mg-primary" type="button" disabled={locked} onClick={() => void requestPermission()}>
-            {busy === "permission" ? <Loader2 size={15} className="cu-spin" /> : <ShieldAlert size={15} />}
-            {t("申请权限")}
-          </button>
-        )}
+        ) : null}
       </div>
 
-      <div className="cu-preview-picker">
-        <div className="cu-preview-select">
-          <span>{t("目标窗口")}</span>
-          <AppSelect
-            ariaLabel={t("目标窗口")}
-            disabled={locked || running || windows.length === 0}
-            onChange={(next) => setSelected(next ? Number(next) : null)}
-            options={windows.map((win) => ({ value: String(win.window_id), label: describe(win) }))}
-            placeholder={t("没有可预览的窗口")}
-            value={selected == null ? "" : String(selected)}
-          />
+      {!permitted ? (
+        <div className="cu-permission-card" role="status">
+          <div className="cu-permission-card-head">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <span>{t("需要屏幕录制权限才能预览窗口")}</span>
+          </div>
+          <p>{t("请先申请并在「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 Codex++，授权后重启 Codex++ 即可生效。")}</p>
+          <div className="cu-permission-card-actions">
+            <button className="cx-primary" type="button" disabled={locked} onClick={() => void requestPermission()}>
+              {busy === "permission" ? <Loader2 size={15} className="cu-spin" /> : <ShieldAlert size={15} />}
+              {t("申请权限")}
+            </button>
+            <button className="cx-secondary" type="button" disabled={locked} onClick={() => void loadWindows()}>
+              {busy === "list" ? <Loader2 size={15} className="cu-spin" /> : <RefreshCw size={15} />}
+              {t("重新检查权限")}
+            </button>
+          </div>
         </div>
-        <div className="cu-preview-select">
-          <span>{t("抓取方式")}</span>
-          <AppSelect
-            ariaLabel={t("抓取方式")}
-            disabled={locked || running}
-            onChange={(next) => setCaptureMode(next)}
-            options={[
-              { value: "screenshot", label: t("截图模式（无共享标志）") },
-              { value: "stream", label: t("流模式（低延迟，显示共享标志）") },
-            ]}
-            value={captureMode}
-          />
-        </div>
-        {running ? (
-          <button className="mg-button" type="button" onClick={() => void stop()}>
-            <Square size={14} />{t("停止预览")}
-          </button>
-        ) : (
-          <button className="mg-button mg-primary" type="button" disabled={locked || selected == null} onClick={() => void start()}>
-            {busy === "start" ? <Loader2 size={14} className="cu-spin" /> : <MonitorPlay size={14} />}
-            {busy === "start" ? t("启动中…") : t("开始预览")}
-          </button>
-        )}
-      </div>
+      ) : (
+        <>
+          <div className="cu-preview-picker">
+            <div className="cu-preview-select">
+              <span>{t("目标窗口")}</span>
+              <AppSelect
+                ariaLabel={t("目标窗口")}
+                disabled={locked || running || windows.length === 0}
+                onChange={(next) => setSelected(next ? Number(next) : null)}
+                options={windows.map((win) => ({ value: String(win.window_id), label: describe(win) }))}
+                placeholder={t("没有可预览的窗口")}
+                value={selected == null ? "" : String(selected)}
+              />
+            </div>
+            <div className="cu-preview-select">
+              <span>{t("抓取方式")}</span>
+              <AppSelect
+                ariaLabel={t("抓取方式")}
+                disabled={locked || running}
+                onChange={(next) => setCaptureMode(next)}
+                options={[
+                  { value: "screenshot", label: t("截图模式（无共享标志）") },
+                  { value: "stream", label: t("流模式（低延迟，显示共享标志）") },
+                ]}
+                value={captureMode}
+              />
+            </div>
+            {running ? (
+              <button className="cx-secondary" type="button" onClick={() => void stop()}>
+                <Square size={14} />{t("停止预览")}
+              </button>
+            ) : (
+              <button className="cx-primary" type="button" disabled={locked || selected == null} onClick={() => void start()}>
+                {busy === "start" ? <Loader2 size={14} className="cu-spin" /> : <MonitorPlay size={14} />}
+                {busy === "start" ? t("启动中…") : t("开始预览")}
+              </button>
+            )}
+          </div>
 
-      <div className="cu-preview-stage" data-live={running && frame !== ""}>
-        {frame ? (
-          <img src={frame} alt={t("目标窗口实时画面")} />
-        ) : (
-          <p className="cu-preview-empty">
-            {running ? t("正在等待第一帧…") : t("选一个窗口后点「开始预览」。")}
-          </p>
-        )}
-      </div>
+          <div className="cu-preview-stage" data-live={running && frame !== ""}>
+            {frame ? (
+              <img src={frame} alt={t("目标窗口实时画面")} />
+            ) : (
+              <p className="cu-preview-empty">
+                {running ? t("正在等待第一帧…") : t("选一个窗口后点「开始预览」。")}
+              </p>
+            )}
+          </div>
 
-      {running && (
-        <p className="cu-hint">
-          {t("已接收")}<code>{frames}</code>{t("帧")} · {PREVIEW_SCALE}× · {PREVIEW_FPS} fps
-          {" · "}{captureMode === "stream" ? t("流模式") : t("截图模式")}
-        </p>
+          {running && (
+            <p className="cu-hint">
+              {tf("已接收 {0} 帧", [frames])} · {PREVIEW_SCALE}× · {PREVIEW_FPS} fps
+              {" · "}{captureMode === "stream" ? t("流模式") : t("截图模式")}
+            </p>
+          )}
+        </>
       )}
       {error && <p className="cu-failure" role="alert">{error}</p>}
       {!error && notice && <p className="cu-hint">{notice}</p>}

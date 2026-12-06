@@ -101,11 +101,17 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
   };
   // 提示一次只显示一条，放进卡片里，不再在卡片外面散成几行：未应用的选择 > 错误 > 配置不一致 > 不能重启的原因 > 本地账号要从 Codex++ 启动 > 需要重启。
   const notice: { text: string; tone: "error" | "muted"; role?: "alert" | "status" } | null = pending
-    ? { text: t("选择还没生效，点「应用」后才会写入 Codex 的登录凭证。"), tone: "muted", role: "status" }
+    ? {
+      text: value === "local"
+        ? t("选择还没生效；下方虚拟账号资料会先保存，点击「应用」后写入 Codex 登录凭证并生效。")
+        : t("选择还没生效，点「应用」后才会写入 Codex 的登录凭证。"),
+      tone: "muted",
+      role: "status",
+    }
     : error
       ? { text: error, tone: "error", role: "alert" }
       : state?.drift
-        ? { text: state.drift, tone: "error", role: "status" }
+        ? { text: t(state.drift), tone: "error", role: "status" }
         : state?.restartBlockedReason
           ? { text: t(state.restartBlockedReason), tone: "muted", role: "status" }
           : state?.localLoginLaunchHint && value === "local"
@@ -113,11 +119,12 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
           : state?.managed
             ? { text: t("更改登录选择后，请关闭所有 Codex 实例并重新启动。"), tone: "muted", role: "status" }
             : null;
+  const noSavedAccounts = Boolean(state && state.accounts.length === 0);
   return (
     <CxCard className="native-auth-control">
       <CxRow
         className="native-auth-current"
-        detail={state ? `${t("已写入凭证：")}${state.actualLabel || t("未登录")}` : undefined}
+        detail={state ? `${t("已写入凭证：")}${state.actualLabel ? t(state.actualLabel) : t("未登录")}` : undefined}
         icon={<AgentIcon agent="codex" />}
         // 「Codex 登录身份」：Codex 自己用哪个身份登录；和各供应商绑定的「供应商登录账号」区分开。
         title={t("Codex 登录身份")}
@@ -129,7 +136,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
           onChange={setChosen}
           size="sm"
           options={[
-            ...(!current ? [{ value: "", label: state?.actualLabel || t("尚未指定") }] : []),
+            ...(!current ? [{ value: "", label: state?.actualLabel ? t(state.actualLabel) : t("尚未指定") }] : []),
             {
               value: "local",
               label: t("虚拟账号"),
@@ -163,6 +170,11 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
       </CxRow>
       {value === "local" && form && onSave ? <LocalAccountProfile form={form} onSave={onSave} /> : null}
       {notice ? <p className={notice.tone === "error" ? "native-auth-error native-auth-notice" : "native-auth-pending native-auth-notice"} role={notice.role}>{notice.text}</p> : null}
+      {noSavedAccounts ? (
+        <p className="native-auth-pending native-auth-notice">
+          {t("尚未保存 ChatGPT 订阅账号；点击页面右上角「添加供应商」登录 ChatGPT 账号后，即可在这里切换使用。")}
+        </p>
+      ) : null}
     </CxCard>
   );
 }

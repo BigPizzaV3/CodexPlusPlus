@@ -51,18 +51,25 @@ function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill,
     const successful = new Set(operation.successfulSkillIds || []);
     for (const id of operation.skillIds) if (!settled.has(id) || successful.has(id)) pendingById.set(id, operation.enabled);
   }
-  const state = skillBatchState(group.items.map((item) => {
+  const prepared = group.items.map((item) => {
     const skill = prepareSkill(item, agent);
     const pending = pendingById.get(skill.id);
     if (pending === undefined) return skill;
     const agents = skillAgents(skill).filter((value) => value !== agent);
     if (pending) agents.push(agent);
     return { ...skill, agents };
-  }), agent);
+  });
+  const state = skillBatchState(prepared, agent);
+  const checkedCount = prepared.filter((skill) =>
+    skill.installed && !skill.bundled && !skill.conflict
+    && (agent !== "codex" || !skillCodexStatusError(skill))
+    && skillAgents(skill).includes(agent),
+  ).length;
+  const shownCount = count ?? checkedCount;
   const name = agent === "codex" ? "Codex" : agent === "claude" ? "Claude Code" : "Grok";
   const label = tf("{0} · {1} · 全选", [group.label, name]);
   return <button type="button" className="cx-agent-toggle cx-skill-batch" aria-label={label}
-    title={count === undefined ? label : tf("{0}（已启用 {1} 个 Skill）", [label, count])}
+    title={tf("{0}（已启用 {1} 个 Skill）", [label, shownCount])}
     aria-pressed={state.mixed ? "mixed" : state.checked} disabled={busy || !state.total}
     onClick={() => onChange(!state.checked)}>
     <AgentGlyph agent={agent} /><span>{name}</span>
@@ -346,7 +353,8 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
     () => filterVisibleMcpAgents(MCP_AGENTS, hiddenAgents),
     [hiddenAgents],
   );
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  // 显式折叠/展开记录：分组数 <= 3 时默认展开，更多分组默认折叠。
+  const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());
   // 每组展开了多少行（默认 SKILL_GROUP_PAGE）。
   const [rowLimits, setRowLimits] = useState<Record<string, number>>({});
   const [storedGroups] = useState(() => readSkillGroupStorage(localStorage.getItem(SKILL_GROUP_STORAGE_KEY)));
@@ -430,7 +438,7 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
       }
       skillBatchRegistry.recordUpdateOutcome(args.id, outcome, (summary) => {
         const message = tf("已完成 {0} 个 Skill 操作", [summary.completed]);
-        void notify("Skills", summary.failed ? `${message}；${tf("{0} 个 Skill 失败", [summary.failed])}：${summary.details.join("；")}` : message, summary.failed ? "failed" : "ok");
+        void notify("Skills", summary.failed ? tf("{0}；{1}：{2}", [message, tf("{0} 个 Skill 失败", [summary.failed]), summary.details.join(t("；"))]) : message, summary.failed ? "failed" : "ok");
       }, args.repoKey);
     }, args.repoKey);
   };
@@ -456,7 +464,7 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
     const recordFailure = (skill: Skill, reason: string) => {
       failed++;
       if (errors.length >= 3) return;
-      const detail = `${skill.name || skill.id}：${reason}`;
+      const detail = `${skill.name || skill.id}${t("：")}${reason}`;
       errors.push(detail.length > 240 ? `${detail.slice(0, 239).replace(/[\uD800-\uDBFF]$/, "")}…` : detail);
     };
     try {
@@ -507,7 +515,7 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
       }
     }
     const message = tf("已批量{0} {1} 个 Skill", [enabled ? t("启用") : t("停用"), completed]);
-    await notify("Skills", failed ? `${message}；${tf("{0} 个 Skill 失败", [failed])}：${errors.join("；")}` : message, failed ? "failed" : "ok");
+    await notify("Skills", failed ? tf("{0}；{1}：{2}", [message, tf("{0} 个 Skill 失败", [failed]), errors.join(t("；"))]) : message, failed ? "failed" : "ok");
   };
   const saveRepo = async (repo: Repo, previousKey?: string) => {
     setBusy(true);
@@ -752,9 +760,13 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
     setAssignmentsByIdentity((old) => Object.fromEntries(Object.entries(old).map(([key, group]) => [key,
       group === customSkillGroupKey(oldName) ? customSkillGroupKey(normalized) : group])));
     setGroupOrder((old) => old.map((key) => key === customSkillGroupKey(oldName) ? customSkillGroupKey(normalized) : key));
-    setExpandedGroups((old) => {
-      const next = new Set(old);
-      if (next.delete(customSkillGroupKey(oldName))) next.add(customSkillGroupKey(normalized));
+    setGroupExpanded((old) => {
+      const next = new Map(old);
+      const key = customSkillGroupKey(oldName);
+      if (next.has(key)) {
+        next.set(customSkillGroupKey(normalized), next.get(key)!);
+        next.delete(key);
+      }
       return next;
     });
   };
@@ -766,7 +778,7 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
     setAssignmentsByIdentity((old) => Object.fromEntries(Object.entries(old).map(([key, group]) => [key,
       group === customSkillGroupKey(name) ? "" : group])));
     setGroupOrder((old) => old.filter((key) => key !== customSkillGroupKey(name)));
-    setExpandedGroups((old) => { const next = new Set(old); next.delete(customSkillGroupKey(name)); return next; });
+    setGroupExpanded((old) => { const next = new Map(old); next.delete(customSkillGroupKey(name)); return next; });
   };
   const assignSkillGroup = (skill: Skill, group: string) => {
     setAssignmentsByIdentity((old) => {
@@ -782,13 +794,6 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
     setGroupOrder(moveSkillGroup(allGroups, String(active.id), String(over.id)));
     setGroupSortDirection(null);
   };
-  // 每个 Agent 已启用的 Skill 数只在数据变化时数一次（分组批量开关的悬停说明用），不再每组每次渲染都扫全部 Skill。
-  const agentCounts = useMemo(() => {
-    const counts = {} as Record<McpAgentId, number>;
-    for (const agent of MCP_AGENTS) counts[agent] = new Set((data?.skills || []).filter((s) =>
-      s.installed && (agent !== "codex" || !skillCodexStatusError(s)) && skillAgents(s).includes(agent)).map((s) => s.id)).size;
-    return counts;
-  }, [data]);
   // 行里的操作都经由这个引用调用最新的实现：传给 SkillRow 的 actions 对象本身不变，memo 才能生效。
   const rowActionImpl = useRef<SkillRowActions | null>(null);
   rowActionImpl.current = {
@@ -849,7 +854,7 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
       : <CxEmpty title={t("还没有可安装的 Skill")} detail={t("添加 Skill 仓库后，仓库里的 Skill 会出现在这里。")}><Button primary onClick={openRepoWorkspace}>{t("管理仓库")}</Button></CxEmpty>;
   return <div className="mg-page cx-page mg-skills-page">
     <PageHeader icon={<BookOpen size={20}/>} title="Skills" actions={<>
-      <Button onClick={() => void load(refreshCommand)} disabled={busy || pageLoading}><RefreshCw size={14}/>{tab === "installed" ? t(pageLoading ? "刷新中…" : "刷新已安装") : t(pageLoading ? "刷新目录中" : "刷新目录")}</Button>
+      <Button onClick={() => void load(refreshCommand)} disabled={busy || pageLoading}><RefreshCw size={14} className={pageLoading ? "animate-spin" : undefined}/>{tab === "installed" ? t(pageLoading ? "刷新中…" : "刷新已安装") : t(pageLoading ? "刷新目录中" : "刷新目录")}</Button>
       <Menu>
         <MenuItem onClick={() => void importLocalSkills()} disabled={busy}>{t("从本地目录导入")}</MenuItem>
         <MenuItem onClick={() => void run("import_ccs_skills", {})} disabled={busy}>{t("从 cc-switch 导入")}</MenuItem>
@@ -878,13 +883,13 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
           }}>{groupSortDirection === "asc" ? <ArrowDownAZ size={16}/> : groupSortDirection === "desc" ? <ArrowDownZA size={16}/> : <ArrowDownUp size={16}/>}</button>
         {groups.length > 1 ? <>
           <button type="button" className="mg-icon-button" title={t("全部折叠")} aria-label={t("全部折叠")}
-            onClick={() => setExpandedGroups((old) => { const next = new Set(old); groups.forEach((group) => next.delete(group.key)); return next; })}><ChevronsUp size={16}/></button>
+            onClick={() => setGroupExpanded((old) => { const next = new Map(old); groups.forEach((group) => next.set(group.key, false)); return next; })}><ChevronsUp size={16}/></button>
           <button type="button" className="mg-icon-button" title={t("全部展开")} aria-label={t("全部展开")}
-            onClick={() => setExpandedGroups(new Set(allGroups.map((group) => group.key)))}><ChevronsDown size={16}/></button>
+            onClick={() => setGroupExpanded(new Map(allGroups.map((group) => [group.key, true])))}><ChevronsDown size={16}/></button>
         </> : null}
       </>} />
     {updateFailures && <CxBanner tone="warn" icon={<X />} title={<span role="status" aria-live="polite">{tf("{0} 次 Skill 操作失败", [updateFailures.count])}</span>}
-      detail={<ul className="cx-skill-failures" tabIndex={0} aria-label={t("失败的 Skill 列表")}>{updateFailures.details.map((detail) => <li key={JSON.stringify([detail.repoKey, detail.id])}><span>{detail.repoKey}</span> · <strong>{detail.id}</strong>：{detail.message}</li>)}</ul>}>
+      detail={<span className="cx-skill-failures" role="list" tabIndex={0} aria-label={t("失败的 Skill 列表")}>{updateFailures.details.map((detail) => <span role="listitem" key={JSON.stringify([detail.repoKey, detail.id])}><span>{detail.repoKey}</span> · <strong>{detail.id}</strong>{t("：")}{detail.message}</span>)}</span>}>
       <button type="button" className="mg-icon-button" aria-label={t("关闭 Skill 失败摘要")} title={t("关闭 Skill 失败摘要")} onClick={skillBatchRegistry.clearFailures}><X size={16}/></button>
     </CxBanner>}
     {data?.repoErrors?.length ? <CxBanner tone="warn" icon={<Link />} title={t(data.inventoryOk && data.backupsOk ? "部分仓库读取失败" : "Skill 数据读取失败")} detail={<span className="cx-skill-repo-errors">{data.repoErrors.map((e) => <span key={e}>{e}</span>)}</span>} /> : null}
@@ -893,7 +898,8 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
       {groups.length ?
         <DndContext sensors={groupSensors} collisionDetection={closestCenter} onDragEnd={handleGroupDragEnd}>
           <SortableContext items={groups.map((group) => group.key)} strategy={verticalListSortingStrategy}>{groups.map((group) => {
-        const collapsed = !expandedGroups.has(group.key) && !deferredQuery.trim();
+        const defaultExpanded = groups.length <= 3;
+        const collapsed = !(groupExpanded.get(group.key) ?? defaultExpanded) && !deferredQuery.trim();
         const shownItems = group.items.slice(0, rowLimits[group.key] ?? SKILL_GROUP_PAGE);
         const hiddenRows = group.items.length - shownItems.length;
         const allGroupItems = allGroups.find((item) => item.key === group.key)?.items || group.items;
@@ -907,7 +913,7 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
         return <SortableSkillGroup group={group} key={group.key} disabled={!movable || !!query.trim() || busy}>{(handle) => <>
           <header className="cx-skill-group-head">
             {handle}
-            <button type="button" className="cx-skill-group-toggle" aria-expanded={!collapsed} onClick={() => setExpandedGroups((old) => { const next = new Set(old); next.has(group.key) ? next.delete(group.key) : next.add(group.key); return next; })}>
+            <button type="button" className="cx-skill-group-toggle" aria-expanded={!collapsed} onClick={() => setGroupExpanded((old) => { const next = new Map(old); next.set(group.key, collapsed); return next; })}>
               <ChevronDown size={14} className={collapsed ? "mg-chevron-collapsed" : ""}/><strong title={group.label}>{group.label}</strong><span className="cx-section-count">{group.items.length}</span>
             </button>
             <div className="cx-skill-group-aside">
@@ -918,7 +924,6 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
                 {agentColumns.map((agent) => <GroupAgentSelect group={group} agent={agent} key={agent}
                   busy={busy || skillBatchHasPending(batchOperations, allGroupItems, agent)} operations={batchOperations}
                   prepareSkill={batchSkill}
-                  count={agentCounts[agent]}
                   onChange={(enabled) => { void runBatch(group, agent, enabled).catch((error) => notify("Skills", String(error), "failed")); }}/>)}
               </div>
               {group.kind === "custom" ? <Menu label={tf("{0} 的更多操作", [group.label])}>
