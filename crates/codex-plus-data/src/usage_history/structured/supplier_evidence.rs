@@ -290,8 +290,13 @@ fn claim(owners: &mut HashMap<String, Option<String>>, id: &str, owner: &str) ->
 }
 
 impl Cache {
-    pub(super) fn supplement(&mut self, settings: &Path, snapshot: &mut Snapshot) {
-        let result = self.load(settings, snapshot);
+    pub(super) fn supplement(
+        &mut self,
+        settings: &Path,
+        snapshot: &mut Snapshot,
+        deferred_rollout_events: &HashSet<[u8; 32]>,
+    ) {
+        let result = self.load(settings, snapshot, deferred_rollout_events);
         let mut report = result.unwrap_or_else(|_| json!({"status":"rejected"}));
         report["source"] = json!(SOURCE);
         report["trustBoundary"] = json!("external-offline-record-bound");
@@ -300,7 +305,12 @@ impl Cache {
         snapshot.supplier_evidence = report;
     }
 
-    fn load(&mut self, settings: &Path, snapshot: &mut Snapshot) -> anyhow::Result<Value> {
+    fn load(
+        &mut self,
+        settings: &Path,
+        snapshot: &mut Snapshot,
+        deferred_rollout_events: &HashSet<[u8; 32]>,
+    ) -> anyhow::Result<Value> {
         let Some(document) = read_document(settings)? else {
             return Ok(json!({"status":"absent"}));
         };
@@ -357,6 +367,9 @@ impl Cache {
         let mut model_details = Vec::new();
         let mut matched = HashSet::new();
         for event in &mut snapshot.events {
+            if deferred_rollout_events.contains(&event.id) {
+                continue;
+            }
             let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
             let Some(Some(record)) = records.get(&id) else {
                 continue;
