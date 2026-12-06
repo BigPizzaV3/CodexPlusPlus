@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(super) mod execution_detail;
 mod executions;
 mod index_budget;
 mod live_receipts;
@@ -2155,6 +2156,8 @@ struct FileState {
     execution_running: BTreeSet<(u64, usize)>,
     execution_polls: HashMap<String, (String, i64, u64)>,
     execution_poll_bytes: usize,
+    execution_detail_bytes: usize,
+    execution_header: Option<execution_detail::Position>,
     execution_charge: usize,
     skip_executions: bool,
     execution_truncated: bool,
@@ -2199,6 +2202,7 @@ struct Snapshot {
     events: Vec<UsageEvent>,
     tools: Vec<ToolRecord>,
     execution_calls: Vec<executions::Observation>,
+    execution_sources: Vec<execution_detail::Source>,
     execution_truncated: bool,
     sessions: HashSet<String>,
     aliases: BTreeMap<String, String>,
@@ -2314,22 +2318,30 @@ pub(super) fn clear(home: &Path) {
     drop(homes);
 }
 
-fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(rename = "usageHistoryEnabled", default)]
-        enabled: bool,
-    }
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct UsagePermissions {
+    usage_history_enabled: bool,
+    usage_execution_detail_enabled: bool,
+}
+
+fn read_usage_permissions(settings: &Path) -> anyhow::Result<UsagePermissions> {
     let file = match File::open(settings) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(UsagePermissions::default());
+        }
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "usage settings path is not a file"
     );
-    Ok(serde_json::from_reader::<_, Settings>(BufReader::new(file))?.enabled)
+    Ok(serde_json::from_reader(BufReader::new(file))?)
+}
+
+fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
+    Ok(read_usage_permissions(settings)?.usage_history_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
@@ -3200,9 +3212,20 @@ impl Index {
                     tools.insert((tool.call.session.clone(), tool.id.clone()), tool.clone());
                 }
             }
-            snapshot
-                .execution_calls
-                .extend(state.execution_calls.iter().cloned());
+            let start = snapshot.execution_calls.len();
+            snapshot.execution_calls.extend_from_slice(&state.execution_calls);
+            if state.execution_detail_bytes != 0
+                && let Some(stamp) = state.stamp
+                && let Some(header) = state.execution_header
+            {
+                snapshot.execution_sources.push(execution_detail::Source {
+                    calls: start..snapshot.execution_calls.len(),
+                    path: path.clone(),
+                    stamp,
+                    header,
+                    committed_end: state.offset,
+                });
+            }
         }
         // 真正有独立头部的会话不是另一个会话的别名。
         for state in self
@@ -4190,19 +4213,21 @@ impl FileState {
                 .timestamp
                 .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
             {
+                let position = execution_detail::Position::at_end(self.offset, line.len());
+                let recent = at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
+                let at = at.timestamp_millis();
                 if item.is_output() || item.is_poll() {
-                    executions::accept_receipt(self, &item, at.timestamp_millis(), now);
-                } else if at.with_timezone(&Local).date_naive() >= executions::retention_start(now)
-                {
+                    executions::accept_receipt(self, &item, at, now, position);
+                } else if recent {
                     if !self.skip_executions
                         && let Some(call) = executions::Observation::capture(
                             &item,
                             &self.session,
-                            at.timestamp_millis(),
+                            at,
                             now,
                         )
                     {
-                        executions::push(self, call);
+                        executions::push(self, call.with_position(position, now));
                     } else {
                         self.execution_truncated = true;
                     }
@@ -4360,6 +4385,10 @@ impl FileState {
                     self.invalid_counts = true;
                     self.issues += 1;
                     return;
+                }
+                if self.execution_header.is_none() {
+                    self.execution_header =
+                        execution_detail::Position::at_end(self.offset, line.len());
                 }
                 self.session = id;
                 self.role = role.into();

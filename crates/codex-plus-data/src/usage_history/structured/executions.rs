@@ -1,4 +1,5 @@
 //! 分页读取已采集的工具、技能与 MCP 元数据，不读取原会话正文。
+use super::execution_detail::{Position, Positions, Receipt};
 use super::*;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -6,9 +7,9 @@ use serde::Serialize;
 use std::borrow::Cow;
 
 const DETAIL_MS: i64 = 86_400_000;
-const LIST_MS: i64 = 7 * DETAIL_MS;
+pub(super) const LIST_MS: i64 = 7 * DETAIL_MS;
 const RETENTION_DAYS: u64 = 60;
-const MAX_CALL_ID_BYTES: usize = 8 * 1024;
+pub(super) const MAX_CALL_ID_BYTES: usize = 8 * 1024;
 const MAX_LABEL_BYTES: usize = 4 * 1024;
 const MAX_PENDING_POLLS: usize = 4_096;
 const MAX_SEARCH_BYTES: usize = 8 * 1024;
@@ -315,8 +316,9 @@ impl Completion {
 #[derive(Clone)]
 pub(super) struct Observation {
     pub(super) at: i64,
-    session: String,
-    id: String,
+    pub(super) session: String,
+    pub(super) id: String,
+    pub(super) positions: Option<Box<Positions>>,
     name: String,
     namespace: String,
     skills: Vec<String>,
@@ -343,17 +345,43 @@ impl Observation {
             namespace: item.namespace().to_owned(),
             skills: Vec::new(),
             completion: Completion::default(),
+            positions: None,
         };
         row.compact(now);
         Some(row)
     }
 
     fn compact(&mut self, now: i64) {
+        if self.at <= now - LIST_MS {
+            self.positions = None;
+        }
         if self.at <= now - LIST_MS && !self.is_mcp() {
             self.name = String::new();
             self.namespace = String::new();
             self.completion = Completion::default();
         }
+    }
+
+    pub(super) fn with_position(mut self, position: Option<Position>, now: i64) -> Self {
+        if self.at > now - LIST_MS {
+            self.positions = position.map(|call| Box::new(Positions::new(call)));
+        }
+        self
+    }
+
+    pub(super) fn matches_call(&self, item: &Item<'_>) -> bool {
+        item.is_call()
+            && item.call_id() == Some(&self.id)
+            && item.name() == self.name
+            && item.namespace() == self.namespace
+    }
+
+    pub(super) fn confirmed_duration(&self) -> Option<u64> {
+        self.completion.duration
+    }
+
+    pub(super) fn completed(&self) -> bool {
+        self.completion.status.terminal()
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -406,13 +434,20 @@ impl Observation {
 }
 
 pub(super) fn push(state: &mut FileState, call: Observation) {
+    state.execution_detail_bytes += call.positions.as_deref().map_or(0, Positions::heap_bytes);
     state
         .execution_by_id
         .insert(call.id.clone(), state.execution_calls.len());
     state.execution_calls.push(call);
 }
 
-pub(super) fn accept_receipt(state: &mut FileState, item: &Item<'_>, at: i64, now: i64) {
+pub(super) fn accept_receipt(
+    state: &mut FileState,
+    item: &Item<'_>,
+    at: i64,
+    now: i64,
+    position: Option<Position>,
+) {
     let Some(id) = item.call_id() else {
         return;
     };
@@ -484,16 +519,35 @@ pub(super) fn accept_receipt(state: &mut FileState, item: &Item<'_>, at: i64, no
         call.at,
         at,
     );
-    if poll.is_some()
-        && (!completion.status.terminal()
-            || !(output
-                .as_str()
-                .and_then(exec_receipt)
-                .is_some_and(|(running, _)| !running)
-                || output["exit_code"].is_number()
-                || output["exitCode"].is_number()))
+    let terminal_poll = completion.status.terminal()
+        && (output
+            .as_str()
+            .and_then(exec_receipt)
+            .is_some_and(|(running, _)| !running)
+            || output["exit_code"].is_number()
+            || output["exitCode"].is_number());
+    let progress_poll = poll
+        .as_ref()
+        .is_some_and(|(_, _, process)| completion.status == Status::Running(Some(*process)));
+    if let Some(positions) = &mut call.positions
+        && (poll.is_none() || terminal_poll || progress_poll)
     {
-        // 轮询失败不等于命令退出，只有进程退出回执才能结束原调用。
+        if let Some(position) = position
+            && !state.skip_executions
+        {
+            let before = positions.heap_bytes();
+            positions.push(Receipt {
+                at,
+                position,
+                poll_id: poll.as_ref().map(|_| id.into()),
+            });
+            state.execution_detail_bytes += positions.heap_bytes() - before;
+        } else {
+            positions.truncated = true;
+        }
+    }
+    if poll.is_some() && !terminal_poll {
+        // 轮询的进度回执可供展示，但只有退出回执才能结束原调用。
         return;
     }
     if let Status::Running(Some(process)) = call.completion.status {
@@ -509,6 +563,7 @@ pub(super) fn compact(state: &mut FileState, now: i64) {
     let cutoff = retention_start(now);
     let before = state.execution_calls.len();
     let mut compacted = false;
+    state.execution_detail_bytes = 0;
     state.execution_calls.retain_mut(|call| {
         if DateTime::from_timestamp_millis(call.at)
             .unwrap()
@@ -522,6 +577,7 @@ pub(super) fn compact(state: &mut FileState, now: i64) {
             && call.at <= now - LIST_MS
             && !call.is_mcp();
         call.compact(now);
+        state.execution_detail_bytes += call.positions.as_deref().map_or(0, Positions::heap_bytes);
         true
     });
     if state.execution_calls.len() < before {
@@ -1000,6 +1056,7 @@ mod tests {
             namespace: namespace.to_owned(),
             skills: Vec::new(),
             completion: Completion::default(),
+            positions: None,
         }
     }
 
@@ -1257,6 +1314,7 @@ mod tests {
                 &serde_json::from_str(&raw(&i.to_string())).unwrap(),
                 now,
                 now,
+                None,
             );
         }
         let before = state.execution_poll_bytes;
@@ -1265,12 +1323,19 @@ mod tests {
             &serde_json::from_str(&raw("overflow")).unwrap(),
             now,
             now,
+            None,
         );
         assert_eq!(state.execution_polls.len(), MAX_PENDING_POLLS);
         assert_eq!(state.execution_poll_bytes, before);
         assert!(state.execution_truncated);
         let last = r#"{"type":"function_call_output","call_id":"0","output":{"exit_code":0}}"#;
-        accept_receipt(&mut state, &serde_json::from_str(last).unwrap(), now, now);
+        accept_receipt(
+            &mut state,
+            &serde_json::from_str(last).unwrap(),
+            now,
+            now,
+            None,
+        );
         assert_eq!(state.execution_calls[0].completion.status, Status::Success);
         assert_eq!(state.execution_calls[0].completion.duration, Some(10));
         compact(&mut state, now);
@@ -1290,6 +1355,7 @@ mod tests {
             &serde_json::from_str(&raw("ambiguous")).unwrap(),
             now,
             now,
+            None,
         );
         assert!(state.execution_polls.is_empty());
     }
