@@ -325,9 +325,61 @@ fn probe_linux_desktop_app(app_dir: &Path) -> AppProbe {
     }
 }
 
+#[cfg(any(windows, test))]
+/// 从 WindowsApps 路径提取 Package Family（`<Name>__<PublisherId>`），忽略中间版本号与架构段（#3504）。
+/// 例如 `C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.0_x64__abc\app\Codex.exe`
+/// -> `openai.codex__abc`。
+fn windows_store_package_family(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let segments: Vec<&str> = raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    let windows_apps_idx = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("WindowsApps"))?;
+    let package_dir = segments.get(windows_apps_idx + 1)?;
+    let (before_pub, publisher_id) = package_dir.rsplit_once("__")?;
+    let (package_name, _) = before_pub.split_once('_')?;
+    if package_name.is_empty() || publisher_id.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}__{}",
+        package_name.to_ascii_lowercase(),
+        publisher_id.to_ascii_lowercase()
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn windows_executable_path_matches(path: &Path, expected: &Path) -> bool {
+    if path == expected {
+        return true;
+    }
+    let path_str = path.to_string_lossy();
+    let expected_str = expected.to_string_lossy();
+    fn file_name(text: &str) -> &str {
+        text.rsplit(['\\', '/']).next().unwrap_or("")
+    }
+    fn parent_dir(text: &str) -> &str {
+        text.rfind(['\\', '/'])
+            .map(|idx| &text[..idx])
+            .unwrap_or("")
+    }
+    let same_name = !file_name(&path_str).is_empty()
+        && file_name(&path_str).eq_ignore_ascii_case(file_name(&expected_str));
+    if !same_name {
+        return false;
+    }
+    if parent_dir(&path_str).eq_ignore_ascii_case(parent_dir(&expected_str)) {
+        return true;
+    }
+    // Windows Store 升级版本号后会换 WindowsApps 子目录，同 Package Family + 同文件名仍视为同一应用（#3504）。
+    windows_store_package_family(path)
+        .zip(windows_store_package_family(expected))
+        .is_some_and(|(left, right)| left == right)
+}
+
 #[cfg(windows)]
-/// 进程是否「与官方 App 主进程同名同路径」。Windows 上 renderer / gpu / utility /
-/// crashpad 全都叫 `ChatGPT.exe` 且在同一目录，只能靠命令行区分。
+/// 进程是否「与官方 App 主进程同名同路径（或同 Windows Store Package Family）」。Windows 上
+/// renderer / gpu / utility / crashpad 全都叫 `ChatGPT.exe` 且在同一目录，只能靠命令行区分。
 fn windows_executable_matches(
     process: &crate::windows_integration::WindowsProcessInfo,
     expected: &Path,
@@ -335,21 +387,7 @@ fn windows_executable_matches(
     let Some(path) = process.executable_path.as_deref() else {
         return false;
     };
-    if path == expected {
-        return true;
-    }
-    let same_name = path
-        .file_name()
-        .zip(expected.file_name())
-        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
-    let same_dir = path
-        .parent()
-        .zip(expected.parent())
-        .is_some_and(|(left, right)| {
-            left.to_string_lossy()
-                .eq_ignore_ascii_case(&right.to_string_lossy())
-        });
-    same_name && same_dir
+    windows_executable_path_matches(path, expected)
 }
 
 /// 是否是 Electron 的**子进程**（renderer / gpu-process / utility / crashpad-handler …）。
@@ -1172,5 +1210,30 @@ mod tests {
         assert_eq!(ActivePolicy::parse("defer"), ActivePolicy::Defer);
         assert_eq!(ActivePolicy::parse("immediate"), ActivePolicy::Immediate);
         assert_eq!(ActivePolicy::Immediate.as_str(), "immediate");
+    }
+
+    #[test]
+    fn windows_executable_path_matches_store_package_family_across_versions() {
+        // #3504：Windows Store 升级版本号换目录后，同 Package Family + 同文件名仍应识别为同一应用。
+        let old = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1101.0.0_x64__2p2nqsd0c76g0\app\Codex.exe",
+        );
+        let newer = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.41126.0_x64__2p2nqsd0c76g0\app\Codex.exe",
+        );
+        let different_pub = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.41126.0_x64__otherpub1234\app\Codex.exe",
+        );
+        let different_exe = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1205.41126.0_x64__2p2nqsd0c76g0\app\Other.exe",
+        );
+        assert!(windows_executable_path_matches(old, old));
+        assert!(windows_executable_path_matches(newer, old));
+        assert!(!windows_executable_path_matches(different_pub, old));
+        assert!(!windows_executable_path_matches(different_exe, old));
+        assert_eq!(
+            windows_store_package_family(newer).as_deref(),
+            Some("openai.codex__2p2nqsd0c76g0")
+        );
     }
 }

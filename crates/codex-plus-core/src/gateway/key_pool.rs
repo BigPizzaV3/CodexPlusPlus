@@ -89,6 +89,17 @@ impl FailureClass {
     }
 }
 
+/// 识别 Multi-Agent 加密载荷归属冲突（#3509）：上游明确要求不得切换账号或重放，
+/// 网关与协议代理均应立即原样返回 409，禁止切换候选或自动重试。
+pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> bool {
+    if status != 409 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
+    text.contains("encrypted_agent_recovery_owner_conflict")
+        || text.contains("encrypted agent items have conflicting compatible owners")
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
@@ -131,6 +142,11 @@ pub fn classify_failure(
             reset_after: reset_after_from_body(&text),
         },
         400 | 413 | 422 => FailureClass::ClientError,
+        409 if text.contains("encrypted_agent_recovery_owner_conflict")
+            || text.contains("encrypted agent items have conflicting compatible owners") =>
+        {
+            FailureClass::ClientError
+        }
         408 | 500..=599 => FailureClass::ServerError,
         _ => FailureClass::Failover,
     }
@@ -1791,5 +1807,22 @@ mod tests {
         let (after_clear, _) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
         assert_eq!(after_clear.len(), 1);
         reset("kp-auth-policy-3386");
+    }
+
+    #[test]
+    fn encrypted_agent_owner_conflict_409_does_not_failover() {
+        let headers = reqwest::header::HeaderMap::new();
+        let by_code = br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict","message":"conflict"}}"#;
+        let by_message = br#"The encrypted agent items have conflicting compatible owners."#;
+        assert!(is_encrypted_agent_owner_conflict(409, by_code));
+        assert!(is_encrypted_agent_owner_conflict(409, by_message));
+        assert_eq!(classify_failure(409, &headers, by_code), FailureClass::ClientError);
+        assert!(!classify_failure(409, &headers, by_code).should_failover());
+        assert_eq!(classify_failure(409, &headers, by_message), FailureClass::ClientError);
+
+        // 普通 409 冲突不误拦，仍允许切换。
+        let generic_409 = br#"{"error":{"message":"resource busy"}}"#;
+        assert!(!is_encrypted_agent_owner_conflict(409, generic_409));
+        assert_eq!(classify_failure(409, &headers, generic_409), FailureClass::Failover);
     }
 }
