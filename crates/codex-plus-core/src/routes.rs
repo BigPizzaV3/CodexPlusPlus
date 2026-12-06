@@ -818,17 +818,26 @@ pub async fn handle_bridge_request(
             Ok(settings)
                 if settings.usage_history_enabled && settings.usage_execution_detail_enabled =>
             {
+                if !ctx.settings.extension_route_declared(path) {
+                    return json!({"status":"unavailable","reason":"extension-route-not-declared"});
+                }
                 ctx.data.usage_execution_detail(payload.clone()).await
             }
             Ok(settings) if settings.usage_history_enabled => Ok(json!({
                 "status":"unavailable","enabled":false,"permission":"execution-detail",
                 "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
             })),
-            Ok(_) => Ok(json!({
-                "status":"unavailable","enabled":false,"permission":"history",
-                "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
-            })),
-            Err(error) => Ok(json!({"status":"unavailable","message":error.to_string()})),
+            Ok(_) => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({
+                    "status":"unavailable","enabled":false,"permission":"history",
+                    "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
+                }))
+            }
+            Err(error) => {
+                ctx.data.clear_usage_history().await;
+                Ok(json!({"status":"unavailable","message":error.to_string()}))
+            }
         },
         // 大肥鱼（Agent 桌宠拓展）的数据路由：拓展白名单里开放，但只有启用中的拓展在清单里声明了它才干活。
         // 本机用量统计与余额查询都在 Codex++ 里做，供应商的 Key 不交给页面。

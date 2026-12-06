@@ -1805,8 +1805,13 @@ impl BridgeDataService for LauncherDataService {
     }
 
     async fn usage_execution_detail(&self, query: Value) -> anyhow::Result<Value> {
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let Ok(permit) = READS.try_acquire() else {
+            return Ok(json!({"status":"unavailable","reason":"busy","message":"工具详情正在读取，请稍后重试"}));
+        };
         let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             codex_plus_data::usage_history::query_execution_detail(&home, &query)
         })
         .await

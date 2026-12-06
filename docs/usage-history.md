@@ -63,11 +63,14 @@ Skill/MCP 名称与时间轴仍可读到最近 60 个本地日期的明细边界
 因此 `dailySummaries` 为空；更长范围的持续保留由持久索引完成。
 
 列表接口不开放正文或图片。另设 `/usage/execution-detail`：需同时启用
-`usageHistoryEnabled` 和默认关闭的 `usageExecutionDetailEnabled`，仅接受列表中的
-`sessionId`、`id` 和 `revision`。沿用普通工具列表的 7 天范围，保留输入与已匹配输出的
+`usageHistoryEnabled` 和默认关闭的 `usageExecutionDetailEnabled`，且有已启用拓展在
+清单中声明该路由（同页脚本不是隔离的安全主体）。仅接受列表中的
+`sessionId`、`id` 和 `revision`。原文只回读最近 24 小时，保留输入与已匹配输出的
 日志位置，不创建原文副本。单次读取核对会话、文件身份、记录位置和调用身份，
 读取后复核许可。支持活动/归档日志及日志原有的内嵌图片数据，不访问其他路径或网络。
-输出与输入合计受现有 CDP 消息容量约束，无法返回的部分会明确标为 `partial`。
+同时最多两次原文回读；单次归档解压最多推进 256 MiB，序列化输入与输出合计预算
+16 MiB。预算不足时保留连续输出前缀并标为 `partial`，调用本身不可读时返回
+`unavailable`。这些限制不改变工具列表或 Token 统计。
 
 ## 资源与生命周期
 

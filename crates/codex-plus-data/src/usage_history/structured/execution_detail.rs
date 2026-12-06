@@ -1,9 +1,9 @@
 //! 从工具列表快照定位单个调用，按需回读正文，不在索引内保留正文或图片。
-use super::executions::{Item, LIST_MS, MAX_CALL_ID_BYTES, Observation};
+use super::executions::{Item, MAX_CALL_ID_BYTES, Observation};
 use super::{MAX_LINE, Snapshot, homes, log_file, read_usage_permissions};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
-use codex_plus_core::{bridge::CDP_MAX_MESSAGE_BYTES, codex_sqlite::opened_file_identity};
+use codex_plus_core::codex_sqlite::opened_file_identity;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::fs::{self, File};
@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 // 留出回调表达式和 CDP 命令包装；正文按实际双层 JSON 转义长度计量。
-const RESPONSE_BYTES: usize = CDP_MAX_MESSAGE_BYTES - 4096;
+const RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const ARCHIVE_READ_BYTES: u64 = 256 * 1024 * 1024;
+const DETAIL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy)]
 pub(super) struct Position {
@@ -183,7 +185,7 @@ fn from_snapshot(
 }
 
 fn recent(at: i64, now: i64) -> bool {
-    at <= now && at > now - LIST_MS
+    at <= now && at > now - DETAIL_MS
 }
 
 impl Source {
@@ -238,6 +240,7 @@ impl Reader {
                 file.read_exact(&mut bytes)?;
             }
             Reader::Archive { stream, offset } => {
+                ensure!(position.end <= ARCHIVE_READ_BYTES, "工具详情超过单次归档解压范围");
                 let skip = position
                     .start
                     .checked_sub(*offset)
@@ -347,9 +350,9 @@ fn read(
     let mut partial = positions.truncated || !call.completed();
     let mut min_start = positions.call.end;
     for receipt in &positions.outputs {
-        if !recent(receipt.at, now) {
+        if !recent(receipt.at, now) || compressed && receipt.position.end > ARCHIVE_READ_BYTES {
             partial = true;
-            continue;
+            break;
         }
         ensure!(receipt.position.start >= min_start, "工具回执位置已改变");
         let output_bytes = reader.row(receipt.position, source.committed_end)?;
@@ -370,7 +373,7 @@ fn read(
         serde_json::to_writer(&mut bytes, &value)?;
         if used.0 + bytes.0 > RESPONSE_BYTES {
             partial = true;
-            continue;
+            break;
         }
         used.0 += bytes.0;
         output.push(value);
@@ -387,6 +390,8 @@ fn read(
 
 #[cfg(test)]
 mod tests {
+    use super::super::executions::LIST_MS;
+    use codex_plus_core::bridge::CDP_MAX_MESSAGE_BYTES;
     use super::super::{FileState, Index, executions, index_budget};
     use super::*;
 
@@ -687,8 +692,8 @@ mod tests {
     #[test]
     fn detail_budget_accounts_for_cdp_escaping_at_full_line_size() -> Result<()> {
         let at = Local::now().timestamp_millis() - 1000;
-        let input = "\"\\".repeat(4_000_000);
-        let output = "\\\"".repeat(4_000_000);
+        let input = "\"\\".repeat(1_500_000);
+        let output = "\\\"".repeat(1_500_000);
         let (_root, home, path) = fixture(
             false,
             at,
@@ -735,6 +740,24 @@ mod tests {
         let expression = codex_plus_core::bridge::resolve_bridge_expression("123", &detail)?;
         let wire = codex_plus_core::bridge::runtime_evaluate_params(&expression).to_string();
         assert!(wire.len() < CDP_MAX_MESSAGE_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn detail_retention_and_archive_work_are_bounded() -> Result<()> {
+        let now = DETAIL_MS * 2;
+        assert!(!recent(now - DETAIL_MS, now));
+        assert!(recent(now - DETAIL_MS + 1, now));
+        let empty = tempfile::tempfile()?;
+        let mut reader = Reader::Archive {
+            stream: zstd::stream::read::Decoder::new(empty)?,
+            offset: 0,
+        };
+        let error = reader.row(
+            Position { start: ARCHIVE_READ_BYTES, end: ARCHIVE_READ_BYTES + 1 },
+            ARCHIVE_READ_BYTES + 1,
+        ).unwrap_err();
+        assert!(error.to_string().contains("归档解压范围"));
         Ok(())
     }
 }
