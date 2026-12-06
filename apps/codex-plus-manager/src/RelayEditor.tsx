@@ -64,6 +64,7 @@ import {
   type GatewayProxyMode,
 } from "./ProviderExtrasDialog";
 import { ProviderTestDialog } from "./ProviderTestDialog";
+import { ModelReasoningVerify } from "./ModelReasoningVerify";
 import { ModelPicker, type PickerState } from "./ProviderFormDialog";
 import { pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
@@ -945,6 +946,7 @@ export function RelayProfileDetail({
                   actions={actions}
                   modelWindowRows={modelWindowRows}
                   setModelWindowRows={setModelWindowRows}
+                  gatewayProviderId={poolEntry?.id}
                 />
               )}
             </div>
@@ -1137,6 +1139,7 @@ function RelayProfileEditor({
   actions,
   modelWindowRows,
   setModelWindowRows,
+  gatewayProviderId,
 }: {
   activeTab: "basic" | "models" | "requests" | "advanced";
   /** 聚合模式下本地服务转发给这家供应商的代理。 */
@@ -1158,8 +1161,12 @@ function RelayProfileEditor({
   actions: Actions;
   modelWindowRows: SortableModelWindowRow[];
   setModelWindowRows: (value: SortableModelWindowRow[]) => void;
+  /** 这家供应商在共享池里的标识：模型「验证档位」用它读已保存的配置；未保存时为空。 */
+  gatewayProviderId?: string;
 }) {
   const [vlmTestOpen, setVlmTestOpen] = useState(false);
+  // 同一时间只展开一个模型的「验证档位」面板（同时跑两个验证会互相中止）。
+  const [verifyModel, setVerifyModel] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState("");
   // 「高级兼容选项」分组：null = 用户没手动开合过，按是否有开启项决定。
   const [compatOpen, setCompatOpen] = useState<boolean | null>(null);
@@ -2082,6 +2089,10 @@ function RelayProfileEditor({
                           rowMetadataKey ? importedModelMetadata[rowMetadataKey] : undefined,
                           builtinIndex.get(modelMetadataKey(slug))?.supported_reasoning_levels,
                         );
+                        // 「思考参数」写法：档位单元格与「验证档位」面板共用一份。
+                        const reasoningMode = reasoningParameterMode(
+                          rowMetadataKey ? importedModelMetadata[rowMetadataKey] : undefined,
+                        );
                         // 按钮可用性与状态行都从这一个纯函数出（见 model-metadata.ts）。
                         // 面板关闭时不创建导入控件，避免用一个面板级状态为所有行派生按钮状态。
                         const importControls = importing
@@ -2205,7 +2216,7 @@ function RelayProfileEditor({
                             <span className="relay-model-cell-label">{t("思考等级")}</span>
                             <ModelReasoningLevelsCell
                               levels={reasoning.levels}
-                              parameterMode={reasoningParameterMode(rowMetadataKey ? importedModelMetadata[rowMetadataKey] : undefined)}
+                              parameterMode={reasoningMode}
                               onParameterModeChange={(mode) => commitModelMetadata(setModelReasoningParameterMode(profile.modelMetadata, rowMetadataKey ?? slug, mode))}
                               inherited={!reasoning.overridden}
                               defaultLevel={reasoning.defaultLevel}
@@ -2404,6 +2415,22 @@ function RelayProfileEditor({
                                 </Button>
                               </div>
                             </div>
+                            <ModelReasoningVerify
+                              levels={reasoning.levels}
+                              mode={reasoningMode}
+                              model={slug}
+                              open={verifyModel === slug}
+                              onToggle={() => setVerifyModel(verifyModel === slug ? null : slug)}
+                              onApply={(next) => commitModelMetadata(
+                                setModelReasoningLevelsForSlug(
+                                  profile.modelMetadata,
+                                  rowMetadataKey ?? slug,
+                                  next,
+                                  reasoning.defaultLevel && next.includes(reasoning.defaultLevel) ? reasoning.defaultLevel : null,
+                                ),
+                              )}
+                              providerId={gatewayProviderId ?? ""}
+                            />
                           </section>
                         ) : null}
                           </>
