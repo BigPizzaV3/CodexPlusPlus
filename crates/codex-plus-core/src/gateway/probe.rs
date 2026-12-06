@@ -1239,7 +1239,7 @@ mod tests {
         assert_eq!(anthropic.reasoning_tokens, None, "缺失不能当 0");
         assert_eq!(anthropic.reasoning_chars, 5);
         // Gemini 原生：思考块在 parts[].thought，用量在 usageMetadata.thoughtsTokenCount。
-        let gemini = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]}},\"usageMetadata\":{\"thoughtsTokenCount\":12}}\n\n";
+        let gemini = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]}}],\"usageMetadata\":{\"thoughtsTokenCount\":12}}\n\n";
         let gemini = parse(gemini);
         assert!(gemini.saw_reasoning);
         assert_eq!(gemini.reply, "OK");
