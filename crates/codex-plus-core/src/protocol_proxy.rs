@@ -13171,6 +13171,36 @@ mod response_compatibility_tests {
     }
 
     #[test]
+    fn glm_dialect_maps_effort_to_low_high_max() {
+        // GLM 走 Thinking 方言：官方只接受 low/high/max，medium 折到 high、xhigh 折到 max。
+        assert_eq!(
+            infer_chat_reasoning_style("glm-5.4"),
+            ChatReasoningStyle::Thinking
+        );
+        assert_eq!(
+            infer_chat_reasoning_style("z-ai/glm-5.3"),
+            ChatReasoningStyle::Thinking
+        );
+        for (requested, expected) in [
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("high")),
+            ("high", Some("high")),
+            ("xhigh", Some("max")),
+            ("max", Some("max")),
+            ("none", None),
+        ] {
+            assert_eq!(
+                map_chat_reasoning_effort(requested, ChatReasoningStyle::Thinking),
+                expected,
+                "Thinking 方言对 {requested} 的映射"
+            );
+        }
+        // GLM-5.4 属于「不能关思考」：不发 disabled，避免上游 400。
+        assert!(thinking_cannot_be_disabled("glm-5.4"));
+    }
+
+    #[test]
     fn empty_web_search_call_is_failed_in_non_stream_response() {
         let request = json!({
             "model": "gemini-3.8-flash",
