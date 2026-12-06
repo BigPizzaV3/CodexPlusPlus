@@ -12,6 +12,9 @@
 .mg-version-list .mg-version-unavailable [role="alert"] { color:hsl(var(--foreground)); }
 .mg-version-list small { grid-column:1/-1; overflow-wrap:anywhere; }
 .mg-version-list small,.mg-version-list time { color:hsl(var(--muted-foreground)); font-size:12px; font-variant-numeric:tabular-nums; }
+.mg-version-meta { display:inline-flex; align-items:center; gap:6px; justify-self:end; }
+.mg-path-list { margin:6px 0 0; padding-left:18px; max-height:180px; overflow-y:auto; overflow-wrap:anywhere; font-size:12px; }
+.mg-repo-empty { display:flex; flex-direction:column; align-items:flex-start; gap:10px; }
 .mg-source-warnings { font-size:12px; overflow-wrap:anywhere; }
 .mg-source-list { display:flex; flex-direction:column; border-top:1px solid hsl(var(--border)); }
 .mg-source-row { display:grid; grid-template-columns:minmax(125px, .7fr) minmax(0, 1fr); gap:12px; padding:12px 0; border-bottom:1px solid hsl(var(--border)); }

@@ -20,10 +20,17 @@
     return `${local.key}@${local.package?.version || ""}`;
   }
 
-  async function loadCodexPlusExtensionReadme(local) {
+  async function loadCodexPlusExtensionReadme(local, { force = false } = {}) {
     const cacheKey = codexPlusExtensionReadmeCacheKey(local);
-    if (codexPlusExtensionReadmes.has(cacheKey)) return;
+    if (!force && codexPlusExtensionReadmes.has(cacheKey)) return;
     codexPlusExtensionReadmes.set(cacheKey, { state: "loading" });
+    if (force) {
+      document.querySelectorAll("[data-codex-extensions-readme]").forEach((node) => {
+        if (node.getAttribute("data-codex-extensions-readme") === local.key) {
+          node.innerHTML = renderCodexPlusExtensionReadmeBody(local, { state: "loading" });
+        }
+      });
+    }
     let entry;
     try {
       const result = await postJson("/user-scripts/readme", { key: local.key });
@@ -43,7 +50,9 @@
   /** 「细节」页签：有 README 显示 README；没有就显示市场清单里的使用要求、已知限制。 */
   function renderCodexPlusExtensionReadmeBody(local, entry) {
     if (!entry || entry.state === "loading") return '<div class="codex-plus-extensions-readme-hint" role="status">正在读取 README…</div>';
-    if (entry.state === "failed") return `<div class="codex-plus-extensions-detail-error">${escapeHtml(entry.message)}</div>`;
+    if (entry.state === "failed") {
+      return `<div class="codex-plus-extensions-detail-error">${escapeHtml(entry.message)} <button type="button" class="codex-plus-action-button" data-codex-extensions-readme-retry="${escapeHtml(local.key)}">重试</button></div>`;
+    }
     if (!entry.markdown.trim()) return "";
     const truncated = entry.truncated ? '<div class="codex-plus-extensions-readme-hint">README 太长，只显示了前 512 KB。</div>' : "";
     return `<div class="codex-plus-markdown">${renderCodexPlusMarkdown(entry.markdown, { assets: entry.assets })}</div>${truncated}`;
@@ -107,12 +116,15 @@
       if (field.type === "boolean") {
         control = `<button type="button" class="codex-plus-toggle" ${attrs} data-enabled="${String(value === true)}" role="switch" aria-checked="${String(value === true)}"><span></span></button>`;
       } else if (field.type === "select") {
-        const options = (field.options || []).map((option) => {
-          const raw = JSON.stringify(option?.value ?? null);
-          const selected = raw === JSON.stringify(value ?? null) ? " selected" : "";
-          return `<option value="${escapeHtml(raw)}"${selected}>${escapeHtml(codexPlusExtensionText(option?.label) || String(option?.value ?? ""))}</option>`;
-        }).join("");
-        control = `<select class="codex-plus-ext-config-input" ${attrs}>${options}</select>`;
+        const optionPairs = (field.options || []).map((option) => [
+          JSON.stringify(option?.value ?? null),
+          codexPlusExtensionText(option?.label) || String(option?.value ?? ""),
+        ]);
+        const currentRaw = JSON.stringify(value ?? null);
+        const current = optionPairs.find(([raw]) => raw === currentRaw) || optionPairs[0] || [currentRaw, String(value ?? "")];
+        const fieldTitle = codexPlusExtensionText(field.title) || field.key;
+        const icons = typeof codexPlusMenuIcons === "object" && codexPlusMenuIcons ? codexPlusMenuIcons : { chevron: "" };
+        control = `<div class="codex-plus-select-menu codex-plus-ext-config-select"><button type="button" class="codex-plus-menu-trigger" ${attrs} data-codex-ext-config-menu="true" data-value="${escapeHtml(current[0])}" data-options="${escapeHtml(JSON.stringify(optionPairs))}" data-menu-label="${escapeHtml(fieldTitle)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(fieldTitle)}：${escapeHtml(current[1])}"><span class="codex-plus-select-menu-label">${escapeHtml(current[1])}</span>${icons.chevron}</button></div>`;
       } else if (field.type === "number") {
         const min = field.min == null ? "" : ` min="${escapeHtml(field.min)}"`;
         const max = field.max == null ? "" : ` max="${escapeHtml(field.max)}"`;
@@ -144,10 +156,17 @@
   function codexPlusExtensionConfigValue(control) {
     const type = control.getAttribute("data-codex-ext-config-type");
     if (type === "boolean") return control.getAttribute("data-enabled") !== "true";
-    if (type === "select") return JSON.parse(control.value);
+    if (type === "select") return JSON.parse(control.dataset?.value ?? control.value);
     if (type === "number") {
       if (control.value.trim() === "" || !Number.isFinite(Number(control.value))) throw new Error("请填一个数字");
-      return Number(control.value);
+      const num = Number(control.value);
+      const minAttr = control.getAttribute("min");
+      const maxAttr = control.getAttribute("max");
+      const min = minAttr !== null && minAttr !== "" ? Number(minAttr) : null;
+      const max = maxAttr !== null && maxAttr !== "" ? Number(maxAttr) : null;
+      if (min !== null && Number.isFinite(min) && num < min) throw new Error(`不能小于 ${min}`);
+      if (max !== null && Number.isFinite(max) && num > max) throw new Error(`不能大于 ${max}`);
+      return num;
     }
     if (type === "array" || type === "object") {
       let value;
@@ -162,6 +181,86 @@
       return value;
     }
     return control.value;
+  }
+
+  function closeCodexPlusExtConfigMenu(refocus = false) {
+    window.removeEventListener("keydown", codexPlusExtConfigMenuKeydown, true);
+    window.removeEventListener("pointerdown", codexPlusExtConfigMenuPointerdown, true);
+    const menu = document.querySelector(".codex-plus-ext-config-menu-popover");
+    if (!menu) return;
+    const trigger = menu.previousElementSibling;
+    menu.remove();
+    trigger?.setAttribute("aria-expanded", "false");
+    if (refocus) trigger?.focus({ preventScroll: true });
+  }
+
+  function codexPlusExtConfigMenuPointerdown(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest(".codex-plus-ext-config-select")) return;
+    closeCodexPlusExtConfigMenu();
+  }
+
+  function codexPlusExtConfigMenuKeydown(event) {
+    const menu = document.querySelector(".codex-plus-ext-config-menu-popover");
+    if (!menu) return closeCodexPlusExtConfigMenu();
+    const items = Array.from(menu.querySelectorAll(".codex-plus-menu-item:not(:disabled)"));
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement);
+    let next = null;
+    if (event.key === "ArrowDown") next = items[(index + 1) % items.length];
+    else if (event.key === "ArrowUp") next = items[(index - 1 + items.length) % items.length];
+    else if (event.key === "Home") next = items[0];
+    else if (event.key === "End") next = items[items.length - 1];
+    else if (event.key === "Enter" || event.key === " ") {
+      if (index < 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      chooseCodexPlusExtConfigMenuItem(items[index]);
+      return;
+    } else if (event.key === "Escape" || event.key === "Tab") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCodexPlusExtConfigMenu(event.key === "Escape");
+      return;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    next?.focus({ preventScroll: true });
+  }
+
+  function openCodexPlusExtConfigMenu(trigger) {
+    closeCodexPlusExtConfigMenu();
+    let options = [];
+    try {
+      options = JSON.parse(trigger.dataset.options || "[]");
+    } catch {}
+    const value = trigger.dataset.value ?? "";
+    const icons = typeof codexPlusMenuIcons === "object" && codexPlusMenuIcons ? codexPlusMenuIcons : { check: "" };
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.insertAdjacentHTML("afterend", `<div class="codex-plus-menu-popover codex-plus-select-menu-popover codex-plus-ext-config-menu-popover" data-codex-plus-ext="builtin-ext-config" role="menu" aria-label="${escapeHtml(trigger.dataset.menuLabel || "")}">${options
+      .map(([raw, text]) => `<button type="button" class="codex-plus-menu-item" role="menuitemradio" aria-checked="${String(raw === value)}" data-codex-ext-config-menu-value="${escapeHtml(raw)}" title="${escapeHtml(text)}"><span class="codex-plus-menu-item-label">${escapeHtml(text)}</span>${raw === value ? icons.check : ""}</button>`)
+      .join("")}</div>`);
+    const menu = trigger.nextElementSibling;
+    if (typeof codexPlusPositionMenuPopover === "function") codexPlusPositionMenuPopover(trigger, menu);
+    window.addEventListener("keydown", codexPlusExtConfigMenuKeydown, true);
+    window.addEventListener("pointerdown", codexPlusExtConfigMenuPointerdown, true);
+    (menu?.querySelector('[aria-checked="true"]') || menu?.querySelector(".codex-plus-menu-item"))?.focus({ preventScroll: true });
+  }
+
+  function chooseCodexPlusExtConfigMenuItem(item) {
+    const trigger = item.closest(".codex-plus-ext-config-menu-popover")?.previousElementSibling;
+    if (!trigger) return;
+    const raw = item.getAttribute("data-codex-ext-config-menu-value") ?? "";
+    const text = item.textContent.trim();
+    const changed = raw !== (trigger.dataset.value ?? "");
+    trigger.dataset.value = raw;
+    const label = trigger.querySelector(".codex-plus-select-menu-label");
+    if (label) label.textContent = text;
+    trigger.setAttribute("aria-label", `${trigger.dataset.menuLabel || ""}：${text}`);
+    closeCodexPlusExtConfigMenu(true);
+    if (changed) void saveCodexPlusExtensionConfigField(trigger);
   }
 
   async function saveCodexPlusExtensionConfigField(control) {
@@ -183,7 +282,9 @@
     }
     const field = control.getAttribute("data-codex-ext-config-field");
     const next = { ...(local.package?.config || {}), [field]: value };
-    if (control.getAttribute("data-codex-ext-config-type") === "boolean") {
+    const isBoolean = control.getAttribute("data-codex-ext-config-type") === "boolean";
+    const previousEnabled = isBoolean ? control.getAttribute("data-enabled") : null;
+    if (isBoolean) {
       control.setAttribute("data-enabled", String(value));
       control.setAttribute("aria-checked", String(value));
     }
@@ -192,6 +293,10 @@
       await saveCodexPlusExtensionConfig(key, next);
       setStatus("已保存", "ok");
     } catch (error) {
+      if (isBoolean && previousEnabled !== null) {
+        control.setAttribute("data-enabled", previousEnabled);
+        control.setAttribute("aria-checked", previousEnabled);
+      }
       setStatus(String(error?.message || error), "error");
     }
   }
@@ -321,8 +426,26 @@
     return true;
   }
 
-  /** 详情里的点击：页签、头部的「设置」、配置开关、README 里的页内锚点。处理了返回 true。 */
+  /** 详情里的点击：页签、头部的「设置」、配置开关、下拉菜单、README 重试与页内锚点。处理了返回 true。 */
   function handleCodexPlusExtensionDetailClick(target, event) {
+    const menuItem = target?.closest?.(".codex-plus-ext-config-menu-popover .codex-plus-menu-item");
+    if (menuItem) {
+      chooseCodexPlusExtConfigMenuItem(menuItem);
+      return true;
+    }
+    const menuTrigger = target?.closest?.("[data-codex-ext-config-menu]");
+    if (menuTrigger) {
+      if (menuTrigger.getAttribute("aria-expanded") === "true") closeCodexPlusExtConfigMenu();
+      else openCodexPlusExtConfigMenu(menuTrigger);
+      return true;
+    }
+    const readmeRetry = target?.closest?.("[data-codex-extensions-readme-retry]");
+    if (readmeRetry) {
+      const key = readmeRetry.getAttribute("data-codex-extensions-readme-retry") || "";
+      const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
+      if (local) void loadCodexPlusExtensionReadme(local, { force: true });
+      return true;
+    }
     const tabButton = target?.closest?.("[data-codex-extensions-tab]");
     if (tabButton) {
       const root = tabButton.closest("[data-codex-plus-extensions-detail]");

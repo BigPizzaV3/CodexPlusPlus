@@ -60,7 +60,7 @@ button.usage-flow-node:hover { background: hsl(var(--accent)); color: hsl(var(--
 .usage-heat-readout { min-height: 18px; margin-block: 2px 4px; font-variant-numeric: tabular-nums; }
 .usage-visual-note { margin: 6px 0 0; }
 
-.usage-heat-scroll, .usage-flow-scroll { overflow-x: auto; min-width: 0; }
+.usage-heat-scroll, .usage-flow-scroll { overflow-x: auto; overscroll-behavior-inline: contain; min-width: 0; }
 .usage-heat-grid {
   display: grid;
   gap: 3px;
@@ -82,7 +82,7 @@ button.usage-flow-node:hover { background: hsl(var(--accent)); color: hsl(var(--
   display: flex;
   align-items: center;
   height: var(--usage-heat-cell);
-  background: hsl(var(--background));
+  background: hsl(var(--card));
 }
 .usage-heat-grid button, .usage-heat-legend i {
   width: var(--usage-heat-cell);

@@ -21,9 +21,9 @@ import {
 import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { OwnerBadge } from "./ProviderOwner";
 import { credentialMenuLabel, hasCredentialSettings } from "./ProviderCredentials";
-import { CxBadge, CxCard, CxEmpty, CxLoading, CxRow, CxSection } from "./cx-layout";
+import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection } from "./cx-layout";
 import { appConfirm } from "./app-dialog";
-import { confirmRemoveRelayProfile, multiLaunchSupported, relayProfileConfigBrief, relayProfileModeLabel } from "./app-shared";
+import { confirmRemovePoolProviderMessage, confirmRemoveRelayProfile, gatewayProviderDeleteImpact, multiLaunchSupported, relayProfileConfigBrief, relayProfileModeLabel } from "./app-shared";
 import { duplicateRelayProfile, isAggregateRelayProfile, relayProviderView } from "./relay-profile-editing";
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
@@ -48,6 +48,7 @@ export { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSuppor
 export function ConnectionModeSwitch({
   label,
   mode,
+  actualMode = mode,
   connecting,
   canAggregate = true,
   aggregateTitle,
@@ -57,6 +58,8 @@ export function ConnectionModeSwitch({
 }: {
   label: string;
   mode: CodexConnectionMode;
+  /** 实际是否已接入聚合态（不传时等同 mode）；切「聚合」失败时仅视图停在聚合但未真正接入，此时保持按钮可点以允许重试。 */
+  actualMode?: CodexConnectionMode;
   connecting: boolean;
   canAggregate?: boolean;
   aggregateTitle: string;
@@ -65,12 +68,13 @@ export function ConnectionModeSwitch({
   onDirect: () => void;
 }) {
   const aggregate = mode === "aggregate";
+  const reallyAggregate = actualMode === "aggregate";
   return (
     <div aria-label={label} className="mg-segmented cx-connection-switch" role="radiogroup">
       <button
         aria-checked={aggregate}
         data-active={aggregate}
-        disabled={connecting || aggregate || !canAggregate}
+        disabled={connecting || (aggregate && reallyAggregate) || !canAggregate}
         onClick={onAggregate}
         role="radio"
         title={aggregateTitle}
@@ -100,6 +104,7 @@ export function ConnectionModeSwitch({
  */
 export function CodexModeControls({
   mode,
+  actualMode = mode,
   connecting,
   canSwitch,
   onAggregate,
@@ -111,6 +116,7 @@ export function CodexModeControls({
   notify,
 }: {
   mode: CodexConnectionMode;
+  actualMode?: CodexConnectionMode;
   connecting: boolean;
   /** 配置切换总开关关着时不能切。 */
   canSwitch: boolean;
@@ -126,6 +132,7 @@ export function CodexModeControls({
   return (
     <>
       <ConnectionModeSwitch
+        actualMode={actualMode}
         aggregateTitle={canSwitch
           ? t("聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行")
           : t("先在页面底部「更多设置」里打开供应商配置切换")}
@@ -172,6 +179,7 @@ export function CodexProviderList({
   onSwitchProfile,
   onSwitchChatgptDirect,
   onAdd,
+  onShowOtherAgents,
 }: {
   mode: CodexConnectionMode;
   /** Codex 当前实际是否处于聚合接入状态（直连视图预览时为 true，不把直连项标成「使用中」）。 */
@@ -201,6 +209,8 @@ export function CodexProviderList({
   /** 直连模式下选择使用某个 ChatGPT 账号（写入登录态 + 切到官方直连）。 */
   onSwitchChatgptDirect?: (accountRef: string, accountName: string) => void;
   onAdd: () => void;
+  /** 空态里一键恢复显示其他 Agent 的供应商。 */
+  onShowOtherAgents?: () => void;
 }) {
   // 「账号与分配」：打开的是哪一家；打开过就一直挂着，关掉后登录提示照样在。
   const [credentialsId, setCredentialsId] = useState<string | null>(null);
@@ -238,7 +248,12 @@ export function CodexProviderList({
     if (mode === "aggregate" && (payload?.pool.length ?? 0) > 0) {
       return (
         <CxCard>
-          <CxEmpty detail={t("其他 Agent 的供应商已隐藏；勾上「显示其他 Agent 的供应商」就能看到。")} title={t("这里没有 Codex 自己的供应商")} />
+          <CxEmpty detail={t("其他 Agent 的供应商已隐藏；可以一键显示，或直接添加新的供应商。")} title={t("这里没有 Codex 自己的供应商")}>
+            {onShowOtherAgents ? (
+              <button className="cx-secondary" onClick={onShowOtherAgents} type="button">{t("显示其他 Agent 的供应商")}</button>
+            ) : null}
+            <button className="cx-primary" onClick={onAdd} type="button">{t("添加供应商")}</button>
+          </CxEmpty>
         </CxCard>
       );
     }
@@ -275,7 +290,7 @@ export function CodexProviderList({
     setPoolDialog(next);
   };
   const removePoolProvider = async (entry: GatewayPoolEntry) => {
-    const ok = await appConfirm(tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), {
+    const ok = await appConfirm(confirmRemovePoolProviderMessage(payload, entry), {
       title: t("删除供应商"),
       confirmText: t("删除"),
       danger: true,
@@ -333,7 +348,7 @@ export function CodexProviderList({
               <CxBadge title={t("这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连")}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
-            {status && (status.state !== "idle" || status.text.includes("冷却中") || status.text.includes("已停用")) ? <CxBadge tone={status.state === "busy" ? "ok" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
+            {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
         detail={<>{detail}<ProviderRowReadings entry={entry} profile={profile} /></>}
@@ -429,7 +444,11 @@ export function CodexProviderList({
                 danger
                 disabled={form.relayProfiles.length <= 1}
                 onClick={() => {
-                  void confirmRemoveRelayProfile(form, profile, actions, "relay").then((next) => {
+                  const affectedSummary = entry ? gatewayProviderDeleteImpact(payload, entry) : "";
+                  void confirmRemoveRelayProfile(form, profile, actions, "relay", {
+                    sharedWithGateway: Boolean(entry),
+                    affectedSummary: affectedSummary || undefined,
+                  }).then((next) => {
                     if (next) void onFormChange(next);
                   });
                 }}
@@ -489,6 +508,9 @@ export function CodexProviderList({
             run={run}
           />
         </Suspense>
+      ) : null}
+      {takenOverByGateway && mode === "direct" ? (
+        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
       ) : null}
       <CxCard>
         {primaryItems.length ? (

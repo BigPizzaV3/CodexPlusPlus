@@ -82,6 +82,7 @@
 
 .pf-section h4 {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin: 0;
@@ -306,6 +307,8 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-width: 100%;
+  min-width: 0;
   height: 22px;
   padding: 0 2px 0 3px;
   border: 1px solid hsl(var(--border));
@@ -321,12 +324,17 @@
 }
 
 .pf-chip > span {
+  min-width: 0;
+  overflow: hidden;
   padding: 0 2px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-star,
 .pf-chip-remove {
   display: grid;
+  flex: none;
   place-items: center;
   width: 16px;
   height: 16px;
@@ -526,7 +534,8 @@
 }
 
 .gw-portal .pf-section h4 {
-  white-space: nowrap;
+  flex-wrap: wrap;
+  white-space: normal;
 }
 
 .gw-portal .pf-section h4 .pf-currency {
@@ -572,6 +581,16 @@
   grid-template-columns: minmax(0, 1fr) auto 130px 150px;
   align-items: center;
   gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .gw-portal .pf-reasoning-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .gw-portal .pf-reasoning-head > code {
+    grid-column: 1 / -1;
+  }
 }
 
 .gw-portal .pf-reasoning-head code {

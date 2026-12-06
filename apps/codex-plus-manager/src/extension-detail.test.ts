@@ -187,7 +187,8 @@ test("设置页签：按清单 config 生成表单，值与类型都对；运行
   assert.match(html, /type="password"[^>]*data-codex-ext-config-field="token"/);
   assert.match(html, /type="number"[^>]*data-codex-ext-config-field="count" data-codex-ext-config-type="number" min="1" max="9" value="5"/);
   assert.match(html, /class="codex-plus-toggle"[^>]*data-codex-ext-config-field="dark"[^>]*data-enabled="true"/);
-  assert.match(html, /<option value="&quot;a&quot;">甲<\/option><option value="2" selected>乙<\/option>/);
+  assert.match(html, /class="codex-plus-menu-trigger"[^>]*data-codex-ext-config-field="mode"[^>]*data-codex-ext-config-menu="true"[^>]*data-value="2"[^>]*><span class="codex-plus-select-menu-label">乙<\/span>/);
+  assert.doesNotMatch(html, /<select\b/);
   assert.match(html, /<textarea[^>]*data-codex-ext-config-field="tags"[^>]*>\[\n  &quot;x&quot;\n\]<\/textarea>/);
   assert.match(html, /这个拓展没有提供 README/);
   assert.ok(!html.includes("data-codex-plus-settings-panel"));

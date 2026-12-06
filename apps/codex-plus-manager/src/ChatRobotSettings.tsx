@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
 import { CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
 import { Switch } from "./gateway-ui";
@@ -51,18 +52,18 @@ function RobotForm({ provider, status, busy, run }: {
 
   return <CxCard>
     <CxRow title={name} detail={status.lastResult || (status.hasWebhook ? t("已保存机器人") : t("尚未配置机器人"))}>
-      <button className="mg-button" disabled={busy} type="button" onClick={toggleEditing}>{editing ? t("取消") : t("配置机器人")}</button>
-      {status.hasWebhook && <button className="mg-button" disabled={busy || editing} type="button" onClick={() => void run("test", provider)}>{t("测试通知")}</button>}
+      <button className="cx-secondary" disabled={busy} type="button" onClick={toggleEditing}>{editing ? t("取消") : t("配置机器人")}</button>
+      {status.hasWebhook && <button className="cx-secondary" disabled={busy || editing} type="button" onClick={() => void run("test", provider)}>{t("测试通知")}</button>}
       <Switch label={name} on={status.enabled} pending={busy} disabled={busy || !status.hasWebhook || editing}
         onToggle={() => void run("save", provider, { enabled: !status.enabled })} />
     </CxRow>
     {editing && <>
       <CxRow title={t("机器人 Webhook")} detail={t("在群里添加自定义机器人，复制它的 Webhook 地址。如果启用关键词校验，请添加 Codex++。") }>
-        <input aria-label={`${name} Webhook`} type="password" autoComplete="off" spellCheck={false} disabled={busy}
+        <Input aria-label={`${name} Webhook`} type="password" autoComplete="off" spellCheck={false} disabled={busy}
           placeholder={status.hasWebhook ? t("已保存，留空保留") : "https://…"} value={webhook} onChange={event => setWebhook(event.target.value)} />
       </CxRow>
       <CxRow title={t("机器人签名密钥")} detail={t("使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。") }>
-        <input aria-label={tf("{0} 机器人签名密钥", [name])} type="password" autoComplete="off" spellCheck={false} disabled={busy || clearSecret}
+        <Input aria-label={tf("{0} 机器人签名密钥", [name])} type="password" autoComplete="off" spellCheck={false} disabled={busy || clearSecret}
           placeholder={status.hasSecret ? t("已保存，留空保留") : t("可选")} value={secret} onChange={event => setSecret(event.target.value)} />
         {status.hasSecret && <label><input type="checkbox" checked={clearSecret} disabled={busy} onChange={event => { setClearSecret(event.target.checked); setSecret(""); }} /> {t("清除签名")}</label>}
       </CxRow>
@@ -71,8 +72,8 @@ function RobotForm({ provider, status, busy, run }: {
           options={[{ value: "lan", label: t("局域网") }, { value: "tailscale", label: "Tailscale" }, { value: "none", label: t("仅通知") }]} />
       </CxRow>
       <CxRow title={t("机器人配置")}>
-        {status.hasWebhook && <button className="mg-button" type="button" disabled={busy} onClick={() => void clear()}>{t("清除")}</button>}
-        <button className="mg-button" type="button" disabled={busy || (!status.hasWebhook && !webhook.trim())} onClick={() => void save()}>{t("保存")}</button>
+        {status.hasWebhook && <button className="cx-secondary" type="button" disabled={busy} onClick={() => void clear()}>{t("清除")}</button>}
+        <button className="cx-primary" type="button" disabled={busy || (!status.hasWebhook && !webhook.trim())} onClick={() => void save()}>{t("保存")}</button>
       </CxRow>
     </>}
   </CxCard>;
@@ -95,7 +96,7 @@ export function ChatRobotSettings({ running, lanRunning }: { running: boolean; l
     finally { setBusy(false); }
   };
   return <CxSection title={t("钉钉与飞书通知")}>
-    <p>{t("任务完成、出错或等待审批时，向选定的群发送状态和会话短编号。启用局域网访问后，可从通知打开会话处理审批。")}</p>
+    <p className="cx-set-note">{t("任务完成、出错或等待审批时，向选定的群发送状态和会话短编号。启用局域网访问后，可从通知打开会话处理审批。")}</p>
     {!running && <CxBanner tone="warn" title={t("打开远程控制后开始监听任务通知。")}/>}
     {running && !lanRunning && <CxBanner tone="info" title={t("要在手机上打开会话，请启用局域网访问并配对设备。")}/>}
     {error && <div role="alert"><CxBanner tone="warn" title={error} /></div>}

@@ -597,6 +597,9 @@
         state[key] = true;
         renderCodexPlusTaskDetail();
         const menu = document.querySelector(".codex-plus-task-menu");
+        if (typeof codexPlusPositionMenuPopover === "function") {
+          codexPlusPositionMenuPopover(document.querySelector(`[data-codex-task-action="${key}"]`), menu);
+        }
         (menu?.querySelector('[aria-checked="true"]') || menu?.querySelector("button"))?.focus({ preventScroll: true });
         return;
       }

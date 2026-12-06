@@ -473,6 +473,7 @@ export function App() {
     });
   }, []);
   const [legacyDisconnectOpen, setLegacyDisconnectOpen] = useState(false);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
   /** 断开本地服务成功后要切到的直连供应商：经本地服务时在列表里点了某个直连供应商的「使用」。 */
   const legacyDisconnectThen = useRef<string | null>(null);
   const [addDirectProviderRequested, setAddDirectProviderRequested] = useState(false);
@@ -1497,7 +1498,7 @@ export function App() {
   const restartMultiLaunchInstance = async (instance: MultiLaunchInstance) => {
     // #3025: the main process is not a multi-instance. The backend rejects instanceId "main".
     if (multiLaunchInstanceIsMain(instance)) {
-      showNotice(t("重启 Codex 实例"), "主 Codex 请使用顶部的「重启 Codex」。", "failed");
+      showNotice(t("重启 Codex 实例"), t("主 Codex 请使用顶部的「重启 Codex」。"), "failed");
       return;
     }
     if (multiLaunchActionPending) return;
@@ -1515,7 +1516,7 @@ export function App() {
 
   const stopMultiLaunchInstance = async (instance: MultiLaunchInstance) => {
     if (multiLaunchInstanceIsMain(instance)) {
-      showNotice(t("结束 Codex 实例"), "主 Codex 请使用侧栏的「停止 Codex」。", "failed");
+      showNotice(t("结束 Codex 实例"), t("主 Codex 请使用侧栏的「停止 Codex」。"), "failed");
       return;
     }
     if (multiLaunchActionPending) return;
@@ -3640,8 +3641,9 @@ export function App() {
       {legacyDisconnectOpen ? (
         <AgentDisconnectDialog
           agent={{ agent: "codex", name: "Codex" }}
-          busy={false}
+          busy={disconnectBusy}
           onApply={async (previewToken) => {
+            setDisconnectBusy(true);
             try {
               const result = await invoke<GatewayResult>("disable_gateway_binding", { agent: "codex", previewToken });
               await showNotice(result.status === "ok" ? t("已断开本地服务") : t("断开失败"), result.message, result.status === "ok" ? "ok" : "failed");
@@ -3651,10 +3653,13 @@ export function App() {
             } catch (error) {
               await showNotice(t("断开失败"), String(error), "failed");
               return false;
+            } finally {
+              setDisconnectBusy(false);
             }
           }}
           // 没法逐项预览时（接入前没留下实时存档）：确认后完整切换到预览里写明的直连供应商。
           onFullSwitch={async (previewToken) => {
+            setDisconnectBusy(true);
             try {
               const result = await invoke<GatewayResult>("disable_gateway_binding_full_switch", { agent: "codex", previewToken });
               publishGatewayPayload(result);
@@ -3665,6 +3670,8 @@ export function App() {
             } catch (error) {
               await showNotice(t("断开失败"), String(error), "failed");
               return false;
+            } finally {
+              setDisconnectBusy(false);
             }
           }}
           onClose={() => {
@@ -4003,11 +4010,11 @@ export function App() {
                     setSetupRun((run) => run + 1);
                     setSetupOpen(true);
                     setWizardOpen(true);
-                    void navigate(lastMainRoute.current);
+                    void navigate(safeReturnRoute(lastMainRoute.current, hiddenSidebarAgents));
                   }}
                   onOpenTour={() => {
                     // 导览高亮的是主侧栏里的入口，设置模式的侧栏里没有：先回到进设置前的页面再开始，点了马上能看到。
-                    void navigate(lastMainRoute.current);
+                    void navigate(safeReturnRoute(lastMainRoute.current, hiddenSidebarAgents));
                     setTourOpen(true);
                   }}
                   dirty={settingsDirty}

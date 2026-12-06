@@ -25,7 +25,7 @@ html.cu-pip-root #app {
   flex: none;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: 32px;
   padding: 0 6px 0 10px;
   border-bottom: 1px solid hsl(var(--border));
   font-size: 12px;
@@ -74,8 +74,8 @@ html.cu-pip-root #app {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -83,9 +83,25 @@ html.cu-pip-root #app {
   cursor: pointer;
 }
 
-.cu-pip-head button:hover {
+.cu-pip-head button:hover:not(:disabled) {
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
+}
+
+.cu-pip-head button:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.cu-pip-head button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cu-pip-dot {
+    animation: none;
+  }
 }
 
 .cu-pip-body {

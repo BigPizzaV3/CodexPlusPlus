@@ -1,6 +1,6 @@
 // 请求日志页。
 import { invoke } from "@tauri-apps/api/core";
-import { RefreshCw, X } from "lucide-react";
+import { Check, Copy, RefreshCw, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -138,7 +138,7 @@ function requestLogRetryReasons(entry: RequestLogEntry): string {
       const queued = queueWaitMs([reason]);
       return queued === null ? reason : tf("限速排队 {0}", [formatQueueWait(queued)]);
     })
-    .join("、");
+    .join(t("、"));
 }
 
 /** 生图请求（网关记成 imageGenerations / imageEdits）：列表里标「生图」，运行中显示「生成中」而不是「流式中」。 */
@@ -177,12 +177,28 @@ type RequestLogRowProps = {
 const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expanded, nowMs, onToggle }: RequestLogRowProps) {
   const running = entry.state === "running";
   const detailId = `request-log-detail-${entry.id}`;
+  const [copiedField, setCopiedField] = useState<"id" | "error" | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+  const copyText = (field: "id" | "error", text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedField(field);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedField(null), 1600);
+    }, () => {});
+  };
   return (
     <>
       <div
         className={`request-log-row request-log-entry ${running ? "running" : entry.success ? "ok" : "bad"}`}
         data-expanded={expanded || undefined}
-        onClick={() => onToggle(entry.id)}
+        onClick={() => {
+          // 用户正在选中文本时不触发折叠，避免复制中断。
+          if (window.getSelection()?.toString()) return;
+          onToggle(entry.id);
+        }}
         role="row"
       >
         <span role="cell">
@@ -238,7 +254,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
         </span>
         {!running && !entry.success && entry.error ? (
           // 失败的请求没有 token 和费用：这几列直接显示错误原因。
-          <span className="request-log-error-cell" role="cell" title={entry.error}>{requestLogErrorSummary(entry.error)}</span>
+          <span aria-colspan={4} className="request-log-error-cell" role="cell" title={entry.error}>{requestLogErrorSummary(entry.error)}</span>
         ) : (
           <>
             <span className="request-log-muted" role="cell" title={running ? t("token 用量由上游在请求完成时返回，流式过程中无法准确统计") : ""}>
@@ -292,9 +308,23 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
       </div>
       {expanded ? (
         <div role="row">
-          <div className="request-log-detail" id={detailId} role="cell">
+          <div aria-colspan={10} className="request-log-detail" id={detailId} role="cell">
             <dl>
-              <div><dt>{t("请求 ID")}</dt><dd><code>{entry.id}</code></dd></div>
+              <div>
+                <dt>{t("请求 ID")}</dt>
+                <dd>
+                  <code>{entry.id}</code>
+                  <button
+                    className="cx-secondary"
+                    onClick={(event) => { event.stopPropagation(); copyText("id", entry.id); }}
+                    style={{ marginInlineStart: 8, padding: "2px 8px", fontSize: 11, minHeight: 22 }}
+                    type="button"
+                  >
+                    {copiedField === "id" ? <Check aria-hidden="true" className="h-3 w-3" /> : <Copy aria-hidden="true" className="h-3 w-3" />}
+                    {copiedField === "id" ? t("已复制") : t("复制请求 ID")}
+                  </button>
+                </dd>
+              </div>
               <div>
                 <dt>{t("会话 ID")}</dt>
                 <dd>
@@ -311,7 +341,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
                   <dt>{t("转发前耗时")}</dt>
                   <dd>
                     {formatRequestLogDuration(Math.max(0, entry.upstreamStartedAtMs - entry.startedAtMs))}
-                    {entry.firstTokenMs != null ? `（${tf("上游首字 {0}", [formatRequestLogDuration(Math.max(0, entry.firstTokenMs - Math.max(0, entry.upstreamStartedAtMs - entry.startedAtMs)))])}）` : ""}
+                    {entry.firstTokenMs != null ? tf("（上游首字 {0}）", [formatRequestLogDuration(Math.max(0, entry.firstTokenMs - Math.max(0, entry.upstreamStartedAtMs - entry.startedAtMs)))]) : ""}
                   </dd>
                 </div>
               ) : null}
@@ -340,7 +370,23 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
               <div><dt>{t("流式")}</dt><dd>{entry.stream ? "SSE" : "JSON"}</dd></div>
               <div><dt>{t("流结果")}</dt><dd>{entry.streamOutcome || "-"}</dd></div>
               <div><dt>{t("推理 tokens")}</dt><dd>{formatRequestLogTokens(entry.usage?.reasoningTokens)}</dd></div>
-              <div><dt>{t("错误")}</dt><dd>{entry.error || "-"}</dd></div>
+              <div>
+                <dt>{t("错误")}</dt>
+                <dd>
+                  {entry.error || "-"}
+                  {entry.error ? (
+                    <button
+                      className="cx-secondary"
+                      onClick={(event) => { event.stopPropagation(); copyText("error", entry.error ?? ""); }}
+                      style={{ marginInlineStart: 8, padding: "2px 8px", fontSize: 11, minHeight: 22 }}
+                      type="button"
+                    >
+                      {copiedField === "error" ? <Check aria-hidden="true" className="h-3 w-3" /> : <Copy aria-hidden="true" className="h-3 w-3" />}
+                      {copiedField === "error" ? t("已复制") : t("复制错误详情")}
+                    </button>
+                  ) : null}
+                </dd>
+              </div>
             </dl>
           </div>
         </div>
@@ -349,7 +395,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
   );
 });
 
-export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeInitialAgent }: { initialAgent?: "all" | "codex" | "claude" | "grok"; initialFocus?: RequestLogFocus; onConsumeInitialAgent?: () => void }) {
+export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onConsumeInitialAgent }: { initialAgent?: string; initialFocus?: RequestLogFocus; onConsumeInitialAgent?: () => void }) {
   const payload = useGatewayPayload(10_000);
   const [entries, setEntries] = useState<RequestLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -363,7 +409,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   const [oldestMs, setOldestMs] = useState<number | null>(null);
   const [filter, setFilter] = useState<"all" | "running" | "success" | "failed" | "retried">("all");
   const [sessionFilter, setSessionFilter] = useState("all");
-  const [agentFilter, setAgentFilter] = useState<"all" | "codex" | "claude" | "grok">(initialAgent);
+  const [agentFilter, setAgentFilter] = useState<string>(() => initialFocus.agent?.trim() || initialAgent || "all");
   const agentScope = agentFilter;
   // 初始过滤只用一次：之后从侧栏进来仍是「全部」。
   useEffect(() => { if (initialAgent !== "all" || Object.keys(initialFocus).length) onConsumeInitialAgent?.(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -497,6 +543,41 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   }, [entries, payload]);
   const toggleExpanded = useCallback((id: string) => setExpanded((current) => (current === id ? null : id)), []);
 
+  const agentOptions = useMemo<AppSelectOption<string>[]>(() => {
+    const builtin = ["codex", "claude", "grok"];
+    const seen = new Set<string>(builtin);
+    const extras: string[] = [];
+    for (const entry of entries) {
+      const id = requestLogAgent(entry);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        extras.push(id);
+      }
+    }
+    if (agentFilter !== "all" && !seen.has(agentFilter)) {
+      seen.add(agentFilter);
+      extras.push(agentFilter);
+    }
+    extras.sort((a, b) => agentName(a).localeCompare(agentName(b)));
+    return [
+      { value: "all", label: t("全部 Agent") },
+      { value: "codex", label: "Codex" },
+      { value: "claude", label: "Claude Code" },
+      { value: "grok", label: "Grok" },
+      ...extras.map((id) => ({ value: id, label: agentName(id) })),
+    ];
+  }, [entries, agentFilter]);
+
+  const resetAllFilters = () => {
+    setQuery("");
+    setFilter("all");
+    setAgentFilter("all");
+    setRange("all");
+    setSessionFilter("all");
+    setRelayFilter(null);
+    setModelFilter("");
+  };
+
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return entries.filter((entry) => {
@@ -521,6 +602,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         entry.relayName,
         entry.path,
         entry.threadId ?? "",
+        entry.threadTitle ?? "",
         entry.error ?? "",
         entry.wireApi,
         entry.statusCode || "",
@@ -568,12 +650,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
               className="request-log-select"
               menuWidth={160}
               onChange={(next) => setAgentFilter(next)}
-              options={[
-                { value: "all", label: t("全部 Agent") },
-                { value: "codex", label: "Codex" },
-                { value: "claude", label: "Claude Code" },
-                { value: "grok", label: "Grok" },
-              ] as AppSelectOption<typeof agentFilter>[]}
+              options={agentOptions}
               size="sm"
               value={agentFilter}
             />
@@ -598,6 +675,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
               onChange={(next) => setSessionFilter(next)}
               options={[
                 { value: "all", label: t("全部会话") },
+                ...(hasUnknownSession || sessionFilter === "__none__" ? [{ value: "__none__", label: t("无会话") }] : []),
                 ...sessions.map((session) => ({
                   value: session.id,
                   label: tf("{0}（{1} 条）", [
@@ -669,7 +747,14 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
               })}
             </div>
         ) : entries.length ? (
-          <CxEmpty title={t("没有匹配当前筛选条件的请求。")} />
+          <CxEmpty
+            detail={more ? tf("仅检索最近 {0} 条", [REQUEST_LOG_LIMIT]) : undefined}
+            title={t("没有匹配当前筛选条件的请求。")}
+          >
+            <button className="cx-secondary" onClick={resetAllFilters} type="button">
+              {t("清除筛选")}
+            </button>
+          </CxEmpty>
         ) : (
           <CxEmpty title={t("还没有请求日志")} detail={t("在 Codex 或已接入本地服务的 Agent 里发起一次对话后即可看到。")} />
         )}

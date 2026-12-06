@@ -56,7 +56,7 @@ function fixture(overrides: Record<string, any> = {}) {
     RefreshCw: "RefreshCw", Search: "Search", Trash2: "Trash2", Check: "Check", ManagementDrawer: "ManagementDrawer",
     FolderInput: "FolderInput", FolderSymlink: "FolderSymlink", SessionRelocateDrawer: "SessionRelocateDrawer",
     // 骨架组件（cx-layout）与顶栏挂载点在这里只当普通节点；搜索框是 CxToolbar 的 onQuery。
-    TopbarActions: "TopbarActions", CxToolbar: "CxToolbar", CxCard: "CxCard", CxEmpty: "CxEmpty", CxRow: "CxRow", CxBadge: "CxBadge", CxBanner: "CxBanner",
+    TopbarActions: "TopbarActions", CxToolbar: "CxToolbar", CxCard: "CxCard", CxEmpty: "CxEmpty", CxLoading: "CxLoading", CxRow: "CxRow", CxBadge: "CxBadge", CxBanner: "CxBanner",
     ArchiveRestore: "ArchiveRestore", Loader2: "Loader2", SEARCH_DEBOUNCE_MS: 300,
     // 共用的 PageButton（从 ManagementPages 以 Button 导入）：渲染成普通 button。
     Button: ({ children, primary: _primary, danger: _danger, ...props }: Record<string, any>) => jsx("button", props, children),
@@ -289,7 +289,8 @@ test("project headings show the whole project's count when the page holds only p
 
 test("loading, empty and no-match states are distinct; deleting the open session closes its details", async () => {
   const emptyTitle = (tree: Tree) => nodes(tree).find((node) => node.type === "CxEmpty")?.props.title;
-  assert.equal(emptyTitle(fixture({ sessions: null }).render()), "正在读取会话…");
+  const loadingLabel = (tree: Tree) => nodes(tree).find((node) => node.type === "CxLoading")?.props.label;
+  assert.equal(loadingLabel(fixture({ sessions: null }).render()), "正在读取会话…");
   const empty = fixture({ sessions: { sessions: [], totalCount: 0, hasMore: false, offset: 0, limit: 2 } });
   assert.equal(emptyTitle(empty.render()), "还没有会话");
   const toolbar = nodes(empty.render()).find((node) => node.type === "CxToolbar")!;

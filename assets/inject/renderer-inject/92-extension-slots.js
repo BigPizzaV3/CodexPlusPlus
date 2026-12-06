@@ -291,7 +291,21 @@
     document.documentElement.style.setProperty("--codex-plus-side-panel-top", `${top}px`);
   }
 
+  function codexPlusSidePanelKeydown(event) {
+    if (event.key !== "Escape" || !codexPlusOpenSidePanelState) return;
+    if (document.querySelector(".codex-plus-ask-overlay, .codex-delete-confirm-overlay, .codex-plus-menu-popover")) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const insidePanel = Boolean(target && codexPlusOpenSidePanelState.panel.contains(target));
+    const onToggle = Boolean(target?.closest?.(".codex-plus-side-panel-toggle"));
+    const idle = event.target === document.body || event.target === document.documentElement;
+    if (!insidePanel && !onToggle && !idle) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeCodexPlusSidePanel();
+  }
+
   function closeCodexPlusSidePanel() {
+    window.removeEventListener("keydown", codexPlusSidePanelKeydown, true);
     const state = codexPlusOpenSidePanelState;
     if (!state) return false;
     codexPlusOpenSidePanelState = null;
@@ -326,6 +340,8 @@
     document.body.appendChild(panel);
     const state = { id, scriptKey: definition.scriptKey, panel, cleanup: null };
     codexPlusOpenSidePanelState = state;
+    window.removeEventListener("keydown", codexPlusSidePanelKeydown, true);
+    window.addEventListener("keydown", codexPlusSidePanelKeydown, true);
     const container = panel.querySelector(".codex-plus-side-panel-body");
     const result = runCodexPlusExtensionCallback(definition.scriptKey, "sidePanel.render", () => definition.render({
       container,

@@ -108,9 +108,124 @@
   }
 
   function renderCodexPlusServiceSelect(attr, value, options, label) {
-    return `<select class="codex-plus-provider-input codex-plus-service-input" ${attr} aria-label="${escapeHtml(label)}">${options
-      .map(([optionValue, optionLabel]) => `<option value="${escapeHtml(optionValue)}"${optionValue === value ? " selected" : ""}>${escapeHtml(optionLabel)}</option>`)
-      .join("")}</select>`;
+    const current = options.find(([optionValue]) => optionValue === value) || options[0] || ["", ""];
+    const icons = typeof codexPlusMenuIcons === "object" && codexPlusMenuIcons ? codexPlusMenuIcons : { chevron: "" };
+    return `<div class="codex-plus-select-menu codex-plus-service-menu"><button type="button" class="codex-plus-menu-trigger" ${attr} data-codex-plus-service-menu="true" data-value="${escapeHtml(current[0])}" data-options="${escapeHtml(JSON.stringify(options))}" data-menu-label="${escapeHtml(label)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(label)}：${escapeHtml(current[1])}"><span class="codex-plus-select-menu-label">${escapeHtml(current[1])}</span>${icons.chevron}</button></div>`;
+  }
+
+  function closeCodexPlusServiceMenu(refocus = false) {
+    if (typeof window?.removeEventListener === "function") {
+      window.removeEventListener("keydown", codexPlusServiceMenuKeydown, true);
+      window.removeEventListener("pointerdown", codexPlusServiceMenuPointerdown, true);
+    }
+    const menu = document.querySelector(".codex-plus-service-menu-popover");
+    if (!menu) return;
+    const trigger = menu.previousElementSibling;
+    menu.remove();
+    trigger?.setAttribute("aria-expanded", "false");
+    if (refocus) trigger?.focus({ preventScroll: true });
+  }
+
+  function codexPlusServiceMenuPointerdown(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest(".codex-plus-service-menu")) return;
+    closeCodexPlusServiceMenu();
+  }
+
+  function codexPlusServiceMenuKeydown(event) {
+    const menu = document.querySelector(".codex-plus-service-menu-popover");
+    if (!menu) return closeCodexPlusServiceMenu();
+    const items = Array.from(menu.querySelectorAll(".codex-plus-menu-item:not(:disabled)"));
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement);
+    let next = null;
+    if (event.key === "ArrowDown") next = items[(index + 1) % items.length];
+    else if (event.key === "ArrowUp") next = items[(index - 1 + items.length) % items.length];
+    else if (event.key === "Home") next = items[0];
+    else if (event.key === "End") next = items[items.length - 1];
+    else if (event.key === "Enter" || event.key === " ") {
+      if (index < 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      chooseCodexPlusServiceMenuItem(items[index]);
+      return;
+    } else if (event.key === "Escape" || event.key === "Tab") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCodexPlusServiceMenu(event.key === "Escape");
+      return;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    next?.focus({ preventScroll: true });
+  }
+
+  function openCodexPlusServiceMenu(trigger) {
+    closeCodexPlusServiceMenu();
+    let options = [];
+    try {
+      options = JSON.parse(trigger.dataset.options || "[]");
+    } catch {}
+    const value = trigger.dataset.value ?? "";
+    const icons = typeof codexPlusMenuIcons === "object" && codexPlusMenuIcons ? codexPlusMenuIcons : { check: "" };
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.insertAdjacentHTML("afterend", `<div class="codex-plus-menu-popover codex-plus-select-menu-popover codex-plus-service-menu-popover" data-codex-plus-ext="builtin-service-settings" role="menu" aria-label="${escapeHtml(trigger.dataset.menuLabel || "")}">${options
+      .map(([optionValue, optionLabel]) => `<button type="button" class="codex-plus-menu-item" role="menuitemradio" aria-checked="${String(optionValue === value)}" data-codex-plus-service-menu-value="${escapeHtml(optionValue)}" title="${escapeHtml(optionLabel)}"><span class="codex-plus-menu-item-label">${escapeHtml(optionLabel)}</span>${optionValue === value ? icons.check : ""}</button>`)
+      .join("")}</div>`);
+    const menu = trigger.nextElementSibling;
+    if (typeof codexPlusPositionMenuPopover === "function") codexPlusPositionMenuPopover(trigger, menu);
+    if (typeof window !== "undefined") {
+      window.addEventListener("keydown", codexPlusServiceMenuKeydown, true);
+      window.addEventListener("pointerdown", codexPlusServiceMenuPointerdown, true);
+    }
+    (menu?.querySelector('[aria-checked="true"]') || menu?.querySelector(".codex-plus-menu-item"))?.focus({ preventScroll: true });
+  }
+
+  function applyCodexPlusDictationPreset(presetKey) {
+    const preset = codexPlusDictationPresets[presetKey];
+    if (preset) {
+      void setCodexPlusDictationFields({ ...preset }, true);
+      return;
+    }
+    if (presetKey === "custom") {
+      const current = codexPlusDictationSettings();
+      const baseUrl = String(current.baseUrl || "").trim();
+      const isSensevoice = current.provider === "sensevoice" || baseUrl === "local://sensevoice";
+      const matchesApiPreset = Object.values(codexPlusDictationPresets)
+        .some((item) => item.provider === "api" && item.baseUrl === baseUrl.replace(/\/+$/, ""));
+      const patch = { provider: "api" };
+      if (isSensevoice) {
+        patch.baseUrl = "";
+        if (current.model === codexPlusDictationPresets.sensevoice.model) patch.model = "";
+      } else if (matchesApiPreset) {
+        patch.baseUrl = "";
+      }
+      void setCodexPlusDictationFields(patch, true);
+    }
+  }
+
+  function chooseCodexPlusServiceMenuItem(item) {
+    const trigger = item.closest(".codex-plus-service-menu-popover")?.previousElementSibling;
+    if (!trigger) return;
+    const value = item.getAttribute("data-codex-plus-service-menu-value") ?? "";
+    const text = item.textContent.trim();
+    const changed = value !== (trigger.dataset.value ?? "");
+    trigger.dataset.value = value;
+    const label = trigger.querySelector(".codex-plus-select-menu-label");
+    if (label) label.textContent = text;
+    trigger.setAttribute("aria-label", `${trigger.dataset.menuLabel || ""}：${text}`);
+    closeCodexPlusServiceMenu(true);
+    if (!changed) return;
+    if (trigger.hasAttribute("data-codex-plus-dictation-preset")) {
+      applyCodexPlusDictationPreset(value);
+      return;
+    }
+    const stepwiseKey = trigger.getAttribute("data-codex-plus-stepwise-select");
+    if (stepwiseKey) {
+      void writeCodexPlusServiceSettings({ [stepwiseKey]: value }, { [stepwiseKey]: value }, "");
+    }
   }
 
   /** Key 输入框：不回显，只显示「已配置」；已配置时给「清除」。 */
@@ -448,6 +563,7 @@
 
   /** 重建一节；焦点在节内的输入框上时，重建后放回同一个字段。 */
   function refreshCodexPlusServiceSection(section) {
+    closeCodexPlusServiceMenu();
     const render = section === "dictation" ? renderCodexPlusDictationServiceSection
       : section === "native-browser" ? renderCodexPlusNativeBrowserStatusSection
         : section === "session-maintenance" ? renderCodexPlusSessionMaintenanceSection
@@ -663,9 +779,7 @@
     }
     const presetSelect = target?.closest?.("[data-codex-plus-dictation-preset]");
     if (presetSelect) {
-      const preset = codexPlusDictationPresets[presetSelect.value];
-      // 自定义保留当前输入，只是让用户自己改地址。
-      if (preset) void setCodexPlusDictationFields({ ...preset }, true);
+      applyCodexPlusDictationPreset(presetSelect.dataset?.value ?? presetSelect.value);
       return true;
     }
     const secret = target?.closest?.("[data-codex-plus-dictation-secret], [data-codex-plus-stepwise-secret]");
@@ -693,7 +807,8 @@
     const stepwiseSelect = target?.closest?.("[data-codex-plus-stepwise-select]");
     if (stepwiseSelect) {
       const key = stepwiseSelect.getAttribute("data-codex-plus-stepwise-select");
-      void writeCodexPlusServiceSettings({ [key]: stepwiseSelect.value }, { [key]: stepwiseSelect.value }, "");
+      const value = stepwiseSelect.dataset?.value ?? stepwiseSelect.value;
+      void writeCodexPlusServiceSettings({ [key]: value }, { [key]: value }, "");
       return true;
     }
     return !!target?.closest?.("[data-codex-plus-dictation-hotkey]");
@@ -701,6 +816,17 @@
 
   /** 设置页 click 事件里本节的按钮。处理了返回 true。 */
   function handleCodexPlusServiceSettingsClick(target) {
+    const serviceMenuItem = target?.closest?.(".codex-plus-service-menu-popover .codex-plus-menu-item");
+    if (serviceMenuItem) {
+      chooseCodexPlusServiceMenuItem(serviceMenuItem);
+      return true;
+    }
+    const serviceMenuTrigger = target?.closest?.("[data-codex-plus-service-menu]");
+    if (serviceMenuTrigger) {
+      if (serviceMenuTrigger.getAttribute("aria-expanded") === "true") closeCodexPlusServiceMenu();
+      else openCodexPlusServiceMenu(serviceMenuTrigger);
+      return true;
+    }
     if (target?.closest?.("[data-codex-plus-dictation-hotkey-save]")) {
       if (!codexPlusServiceSettingsState.hotkeyBusy) void saveCodexPlusGlobalHotkey(codexPlusServiceSettingsState.hotkey?.enabled === true);
       return true;
@@ -737,7 +863,7 @@
         message: dictation ? "清除后语音输入改用环境变量里的 Key（如果设置了）。" : "清除后下一步建议改用环境变量里的 Key（如果设置了）。",
         options: [{ value: "clear", label: "清除" }],
       })).then((answer) => {
-        if (answer !== "clear") return;
+        if (answer?.value !== "clear") return;
         if (dictation) void setCodexPlusDictationFields({ apiKey: "" }, true);
         else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: false }, { codexAppStepwiseApiKey: "" }, "stepwise");
       });

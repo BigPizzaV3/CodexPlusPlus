@@ -85,7 +85,7 @@ test("new-api 访问令牌：详情里可设置，弹窗用密码框、只显示
   assert.match(providers, /billing\.probe\?\.platform === "newapi" \|\| Boolean\(entry\.newapiAccess\)/);
   assert.match(providers, /"save_gateway_provider_newapi_access", \{ id: entry\.id, token, userId, clear \}/);
   assert.match(providers, /<code className="gw-chip">\{entry\.newapiAccess\.masked\}<\/code>/);
-  assert.match(extras, /export function ProviderNewApiAccessDialog[\s\S]*?className="gw-modal-backdrop gw-portal"[\s\S]*?type="password"/);
+  assert.match(extras, /export function ProviderNewApiAccessDialog[\s\S]*?className="gw-modal-backdrop gw-portal"[\s\S]*?type=\{showToken \? "text" : "password"\}/);
   assert.match(lib, /gateway_commands::save_gateway_provider_newapi_access,/);
   // 没配置时悬停提示说明配置后可显示余额。
   assert.match(billingLine, /配置访问令牌后可显示余额/);

@@ -1,10 +1,12 @@
 // 主界面的全局对话框：更新、通知、配置冲突、会话索引清理、待导入供应商、梦幻皮肤社区链接。
 import { CheckCircle2, Copy, Download, Info, Loader2, Trash2, TriangleAlert, CircleX, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { noticeDuration, noticeTone } from "./notice-model";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { t, tf } from "@/i18n";
+import { useEscapeLayer } from "./use-escape-layer";
+import { useModalFocus } from "./use-modal-focus";
 import type { LiveConflictResolution, NoticeState, ProviderImportRequest, SessionIndexCleanupCandidate, TaskProgress, UpdateResult } from "./app-types";
 import { Metric, TaskProgressBox, Toolbar } from "./app-shared";
 
@@ -126,14 +128,20 @@ export function LiveConflictDialog({
   profileName: string;
   onChoose: (choice: LiveConflictResolution | null) => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const close = () => onChoose(null);
+  useEscapeLayer(true, close);
+  useModalFocus(dialogRef);
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal-card confirm-modal">
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
+      <div aria-labelledby={titleId} aria-modal="true" className="modal-card confirm-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
         <div className="modal-head">
           <div>
-            <h2>{t("实时配置已被修改")}</h2>
+            <h2 id={titleId}>{t("实时配置已被修改")}</h2>
           </div>
-          <button className="toast-close" onClick={() => onChoose(null)} type="button">×</button>
+          <button aria-label={t("关闭")} className="toast-close" onClick={close} type="button">×</button>
         </div>
         <div className="confirm-modal-body">
           <p className="modal-message">
@@ -150,7 +158,7 @@ export function LiveConflictDialog({
           <Button onClick={() => onChoose("discardLiveChanges")} variant="secondary">
             {t("放弃实时改动、继续切换")}
           </Button>
-          <Button onClick={() => onChoose(null)} variant="ghost">{t("取消")}</Button>
+          <Button onClick={close} variant="ghost">{t("取消")}</Button>
         </Toolbar>
       </div>
     </div>
@@ -166,6 +174,11 @@ export function SessionIndexCleanupDialog({
   onConfirm: (selectedIds: string[]) => void;
   onCancel: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useEscapeLayer(true, onCancel);
+  useModalFocus(dialogRef);
+
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const allSelected = request.candidates.length > 0 && selectedIds.size === request.candidates.length;
   const toggleCandidate = (id: string, selected: boolean) => {
@@ -178,16 +191,16 @@ export function SessionIndexCleanupDialog({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal-card session-index-cleanup-modal">
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
+      <div aria-labelledby={titleId} aria-modal="true" className="modal-card session-index-cleanup-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
         <div className="modal-head">
           <div>
-            <h2>{t("清理幽灵任务索引")}</h2>
+            <h2 id={titleId}>{t("清理幽灵任务索引")}</h2>
             <p className="modal-message">
               {tf("发现 {0} 条仅存在于 session_index.jsonl、未在本地数据库或 rollout 中找到来源的候选记录。它们也可能是云端或尚未落盘的任务，请逐项核对。任务标题仅用于预览，实际按 thread ID 与数据来源判断。清理前请先完全退出 Codex App / ChatGPT。", [request.candidates.length])}
             </p>
           </div>
-          <button className="toast-close" onClick={onCancel} type="button">×</button>
+          <button aria-label={t("关闭")} className="toast-close" onClick={onCancel} type="button">×</button>
         </div>
         <label className="session-index-cleanup-select-all">
           <input
@@ -236,16 +249,21 @@ export function PendingProviderImportDialog({
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useEscapeLayer(true, onDismiss);
+  useModalFocus(dialogRef);
+
   const toPool = request.target === "pool";
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal-card provider-import-modal">
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onDismiss(); }}>
+      <div aria-labelledby={titleId} aria-modal="true" className="modal-card provider-import-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
         <div className="modal-head">
           <div>
-            <h2>{t("导入 Codex++ 供应商")}</h2>
+            <h2 id={titleId}>{t("导入 Codex++ 供应商")}</h2>
             <p>{toPool ? t("检测到来自网页的供应商导入请求，确认后会加进共享供应商，并自动从上游获取模型。") : t("检测到来自网页的供应商配置导入请求，确认后会写入本机 Codex++。")}</p>
           </div>
-          <button className="toast-close" onClick={onDismiss} type="button">×</button>
+          <button aria-label={t("关闭")} className="toast-close" onClick={onDismiss} type="button">×</button>
         </div>
         <div className="metric-list">
           <Metric label={t("名称")} value={request.name || t("未命名供应商")} />
@@ -286,15 +304,21 @@ export function DreamSkinCommunityLinkDialog({
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const close = () => { if (!installPending) onDismiss(); };
+  useEscapeLayer(true, close);
+  useModalFocus(dialogRef);
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal-card provider-import-modal">
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
+      <div aria-labelledby={titleId} aria-modal="true" className="modal-card provider-import-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
         <div className="modal-head">
           <div>
-            <h2>{t("从 DreamSkin.cc 安装主题")}</h2>
+            <h2 id={titleId}>{t("从 DreamSkin.cc 安装主题")}</h2>
             <p>{t("检测到网页一键换肤请求。确认后会从固定社区 API 下载，并在本机重新校验大小、SHA-256、ZIP 清单与 Safe CSS。")}</p>
           </div>
-          <button aria-label={t("关闭")} className="toast-close" disabled={installPending} onClick={onDismiss} type="button">×</button>
+          <button aria-label={t("关闭")} className="toast-close" disabled={installPending} onClick={close} type="button">×</button>
         </div>
         <div className="metric-list">
           <Metric label={t("主题版本 ID")} value={versionId} />
@@ -310,7 +334,7 @@ export function DreamSkinCommunityLinkDialog({
               : <Download className="h-4 w-4" />}
             {installPending ? t("安装中…") : t("下载并安装")}
           </Button>
-          <Button disabled={installPending} onClick={onDismiss} variant="secondary">{t("取消")}</Button>
+          <Button disabled={installPending} onClick={close} variant="secondary">{t("取消")}</Button>
         </Toolbar>
         {installPending ? <DreamSkinInstallProgress /> : null}
       </div>

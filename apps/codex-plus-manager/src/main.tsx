@@ -67,17 +67,53 @@ class StartupErrorBoundary extends Component<{ children: ReactNode }, { error: E
     const { error } = this.state;
     if (!error) return this.props.children;
     return (
-      <div role="alert" style={{ boxSizing: "border-box", minHeight: "100vh", padding: "32px", background: "#111318", color: "#e8e9ed", font: "14px/1.6 -apple-system, BlinkMacSystemFont, sans-serif" }}>
-        <h1 style={{ margin: "0 0 8px", fontSize: "18px" }}>Codex++ 界面加载失败 / Codex++ failed to load</h1>
-        <p style={{ margin: "0 0 12px", color: "#a9adb8" }}>
-          可以先重新加载；如果仍然失败，请把 macOS 更新到最新版本，并把下面的错误信息附到 GitHub issue 里。
+      <div className="startup-error-fallback" role="alert">
+        <style>{`
+          .startup-error-fallback {
+            box-sizing: border-box;
+            min-height: 100vh;
+            padding: 32px;
+            background: #111318;
+            color: #e8e9ed;
+            font: 14px/1.6 -apple-system, BlinkMacSystemFont, sans-serif;
+          }
+          .startup-error-fallback h1 { margin: 0 0 8px; font-size: 18px; }
+          .startup-error-fallback p { margin: 0 0 12px; color: #a9adb8; }
+          .startup-error-fallback pre {
+            margin: 0 0 16px;
+            padding: 12px;
+            max-height: 40vh;
+            overflow: auto;
+            white-space: pre-wrap;
+            word-break: break-all;
+            border-radius: 8px;
+            background: #1b1e25;
+            color: #f2b8b5;
+            font: 12px/1.5 monospace;
+          }
+          .startup-error-fallback button {
+            padding: 6px 14px;
+            border: 1px solid #3a3f4b;
+            border-radius: 6px;
+            background: #2a2f3a;
+            color: #e8e9ed;
+            cursor: pointer;
+          }
+          @media (prefers-color-scheme: light) {
+            .startup-error-fallback { background: #ffffff; color: #18181b; }
+            .startup-error-fallback p { color: #52525b; }
+            .startup-error-fallback pre { background: #f4f4f5; color: #b91c1c; border: 1px solid #e4e4e7; }
+            .startup-error-fallback button { border-color: #d4d4d8; background: #f4f4f5; color: #18181b; }
+          }
+        `}</style>
+        <h1>Codex++ 界面加载失败 / Codex++ failed to load</h1>
+        <p>
+          可以先重新加载；如果仍然失败，请将系统（如 macOS）更新到最新版本，并把下面的错误信息附到 GitHub issue 里。
           <br />
-          Try reloading. If it keeps failing, update macOS and attach the error below to a GitHub issue.
+          Try reloading. If it keeps failing, update your OS (e.g. macOS) to the latest version and attach the error below to a GitHub issue.
         </p>
-        <pre style={{ margin: "0 0 16px", padding: "12px", maxHeight: "40vh", overflow: "auto", whiteSpace: "pre-wrap", wordBreak: "break-all", borderRadius: "8px", background: "#1b1e25", color: "#f2b8b5", font: "12px/1.5 monospace" }}>
-          {error.stack || error.message || String(error)}
-        </pre>
-        <button onClick={() => window.location.reload()} style={{ padding: "6px 14px", border: "1px solid #3a3f4b", borderRadius: "6px", background: "#2a2f3a", color: "#e8e9ed", cursor: "pointer" }} type="button">
+        <pre>{error.stack || error.message || String(error)}</pre>
+        <button onClick={() => window.location.reload()} type="button">
           重新加载 / Reload
         </button>
       </div>

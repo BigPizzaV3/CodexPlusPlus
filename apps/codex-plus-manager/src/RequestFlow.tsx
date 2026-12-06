@@ -83,7 +83,7 @@ export function FlowRequestRow({ entry, payload, now = Date.now() }: { entry: Fl
         <span className="rf-sub">
           <AgentIcon agent={agent} className="rf-agent-icon" />
           <span>{agentName(agent)}</span>
-          {relay ? <><i>/</i><i className="flow-provider-mark" data-flow-provider={flowProviderSlot(entry.relayId ?? "")} aria-hidden="true" /><span>{relay}</span></> : null}
+          {relay ? <><i>/</i><i className="flow-provider-mark" data-flow-provider={flowProviderSlot(entry.relayId ?? "")} aria-hidden="true" /><span title={relay}>{relay}</span></> : null}
           {tokens ? <><i>/</i><span className="rf-tokens">{tokens}</span></> : null}
         </span>
         {failure ? <span className="rf-error" title={failure}>{failure}</span> : null}

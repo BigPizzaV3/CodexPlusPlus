@@ -122,18 +122,13 @@
 
 .tray-panel .tp-body .tp-button[data-variant="primary"] {
   border-color: transparent;
-  border-radius: 999px;
-  background: hsl(0 0% 94%);
-  color: hsl(240 3% 9%);
-}
-
-:root.light .tray-panel .tp-body .tp-button[data-variant="primary"] {
-  background: hsl(0 0% 9%);
-  color: hsl(0 0% 100%);
+  border-radius: 8px;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
 }
 
 .tray-panel .tp-body .tp-button[data-variant="primary"]:hover:not(:disabled) {
-  opacity: 0.88;
+  background: hsl(var(--primary) / 0.88);
 }
 
 /* 快捷入口：一格一块，和行一样的浅底，无描边。 */
@@ -198,4 +193,18 @@
 .tray-panel .tp-foot .tp-foot-button:hover {
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
+}
+
+.tray-panel .tp-foot .tp-foot-danger {
+  color: hsl(var(--status-error));
+}
+
+.tray-panel .tp-foot .tp-foot-danger:hover {
+  background: hsl(var(--status-error) / 0.14);
+  color: hsl(var(--status-error));
+}
+
+.tray-panel :is(.tp-button, .tp-quick-item, .tp-today, .tp-link, .tp-foot-button, .tp-range button[role="tab"]):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }

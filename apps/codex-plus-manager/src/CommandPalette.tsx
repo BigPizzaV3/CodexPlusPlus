@@ -5,17 +5,20 @@ import { CornerDownLeft, Search } from "lucide-react";
 import { t } from "./i18n";
 import { filterCommands, type PaletteCommand } from "./command-palette-model";
 import { useEscapeLayer } from "./use-escape-layer";
+import { useModalFocus } from "./use-modal-focus";
 
 export type { PaletteCommand };
 
 export function CommandPalette({ open, commands, onClose }: { open: boolean; commands: PaletteCommand[]; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
+  const dialog = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const results = useMemo(() => filterCommands(commands, query), [commands, query]);
   // 登记进 Esc 栈：面板盖在弹窗上时，Esc 只关面板，不关下面的弹窗。
   useEscapeLayer(open, onClose);
+  useModalFocus(dialog, open);
 
   useEffect(() => {
     if (!open) return;
@@ -39,14 +42,19 @@ export function CommandPalette({ open, commands, onClose }: { open: boolean; com
   let lastGroup = "";
   return createPortal(
     <div className="palette-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div aria-label={t("快速跳转")} aria-modal="true" className="palette" role="dialog">
+      <div aria-label={t("快速跳转")} aria-modal="true" className="palette" ref={dialog} role="dialog" tabIndex={-1}>
         <div className="palette-input">
           <Search aria-hidden="true" className="h-4 w-4" />
           <input
             aria-label={t("跳到页面、Agent 或执行操作…")}
+            data-autofocus=""
             onChange={(event) => { setQuery(event.currentTarget.value); setHighlight(0); }}
             onKeyDown={(event) => {
-              if (event.key === "ArrowDown") { event.preventDefault(); setHighlight((value) => Math.min(results.length - 1, value + 1)); }
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                if (!results.length) return;
+                setHighlight((value) => Math.min(results.length - 1, value + 1));
+              }
               if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((value) => Math.max(0, value - 1)); }
               if (event.key === "Enter") { event.preventDefault(); choose(results[highlight]); }
             }}

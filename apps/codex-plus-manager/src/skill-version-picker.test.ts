@@ -42,6 +42,7 @@ async function picker(mode: string, versions = [healthy, broken]) {
       if (name === "./i18n") return { t: (text: string) => text, tf: (text: string, args: unknown[]) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])) };
       if (name === "lucide-react") return { FolderOpen: "folder", Trash2: "trash" };
       if (name === "@tauri-apps/plugin-dialog") return { open: async () => null };
+      if (name.endsWith(".css")) return {};
       throw new Error(`Unexpected import: ${name}`);
     },
   };

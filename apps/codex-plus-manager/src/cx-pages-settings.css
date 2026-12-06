@@ -160,6 +160,22 @@
   padding-left: 34px;
 }
 
+:root .shell .cx-set-switches .cx-row.cx-set-sub .cx-row-main {
+  padding-left: 34px;
+}
+
+:root .shell .cx-set-error {
+  color: hsl(var(--status-error));
+}
+
+:root .shell .cx-set-error-row {
+  padding: 10px 14px;
+  border-top: 1px solid hsl(var(--cx-row-divider));
+  color: hsl(var(--status-error));
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 :root .shell .cx-set-disclosure.cx-set-disclosure-first {
   border-top: 0;
 }
@@ -275,6 +291,7 @@
 /* 一排数字 + 右侧主按钮，同在一张卡里。 */
 :root .shell .cx-cache-summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 16px;
   padding-right: 16px;
@@ -488,7 +505,11 @@
 :root .shell .home-agent-link:focus-visible {
   border-color: hsl(var(--input));
   background: hsl(var(--accent) / 0.6);
-  outline: none;
+}
+
+:root .shell .home-agent-link:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 :root .shell .home-agent-link-k {
@@ -551,12 +572,20 @@
   width: 15px;
   height: 15px;
   flex: none;
+  padding: 0;
   border: 1px solid hsl(var(--border));
   border-radius: 999px;
+  background: transparent;
   color: hsl(var(--muted-foreground));
+  font: inherit;
   font-size: 10px;
   line-height: 1;
   cursor: help;
+}
+
+:root .shell .home-help-tip:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 :root .shell .home-takeover-controls {
@@ -619,7 +648,11 @@
 :root .shell .home-metric:focus-visible {
   border-color: hsl(var(--input));
   background: hsl(var(--accent) / 0.45);
-  outline: none;
+}
+
+:root .shell .home-metric:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 :root .shell .home-metric-head {
@@ -684,12 +717,21 @@
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-:root .shell .home-refresh-btn:hover,
+:root .shell .home-refresh-btn:hover:not(:disabled),
 :root .shell .home-refresh-btn:focus-visible {
   border-color: hsl(var(--border));
   background: hsl(var(--accent));
   color: hsl(var(--foreground));
-  outline: none;
+}
+
+:root .shell .home-refresh-btn:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+:root .shell .home-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 :root .shell .home-refresh-btn svg {
@@ -703,6 +745,7 @@
    把第二张挤出屏幕、整页变宽；图片也用固定高度，不依赖 aspect-ratio。 */
 :root .shell .home-heroes {
   display: grid;
+  grid-template-columns: repeat(var(--hero-cols, 1), minmax(0, 1fr));
   gap: 12px;
   min-width: 0;
 }
@@ -730,8 +773,12 @@
 :root .shell .home-hero:focus-visible {
   border-color: hsl(var(--input));
   box-shadow: 0 10px 28px hsl(0 0% 0% / 0.18);
-  outline: none;
   transform: translateY(-2px);
+}
+
+:root .shell .home-hero:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 :root .shell .home-hero-image {
@@ -895,7 +942,11 @@
 :root .shell .home-sponsor:focus-visible {
   border-color: hsl(var(--input));
   background: hsl(var(--accent) / 0.5);
-  outline: none;
+}
+
+:root .shell .home-sponsor:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 :root .shell .home-sponsor-thumb {
@@ -976,6 +1027,10 @@
 
   :root .shell .home-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :root .shell .home-heroes {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   :root .shell .home-heroes[data-single] .home-hero {
@@ -1283,6 +1338,7 @@
    日志：一行一条（状态点 · 时间 · 事件名 · 摘要），点开是格式化的明细；不再把原始 JSON 折行铺满。 */
 :root .shell .cx-log-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -1402,7 +1458,7 @@
 
 :root .shell .cx-diagnostic-value {
   overflow: hidden;
-  max-width: 460px;
+  max-width: min(460px, 55%);
   color: hsl(var(--foreground) / 0.85);
   font-family: var(--font-mono);
   font-size: 12px;

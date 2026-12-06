@@ -522,7 +522,7 @@
   }
 
   // 改下面任何 CSS 都要把它 +1：已注入过的页面靠它判断旧 <style> 是否过期。
-  const codexPlusHooksEditorStyleVersion = "2";
+  const codexPlusHooksEditorStyleVersion = "3";
 
   // 配色、圆角、开关复用 Codex++ 设置页（10-style.js :root）的变量，与左栏其它分组一致。
   function codexPlusHooksEditorStyles() {
@@ -544,30 +544,44 @@
       .codex-plus-hooks-editor .che-sub { color: var(--codex-plus-text-secondary); }
       .codex-plus-hooks-editor .che-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
       .codex-plus-hooks-editor input[type="text"], .codex-plus-hooks-editor input[type="number"],
-      .codex-plus-hooks-editor select, .codex-plus-hooks-editor textarea {
+      .codex-plus-hooks-editor textarea {
         min-height: 28px; padding: 4px 10px; border-radius: var(--codex-plus-control-radius);
         border: 1px solid var(--codex-plus-control-border);
         background: var(--codex-plus-control-bg); color: inherit; font: inherit; outline: none;
       }
-      .codex-plus-hooks-editor input:focus, .codex-plus-hooks-editor select:focus,
+      .codex-plus-hooks-editor input:focus,
       .codex-plus-hooks-editor textarea:focus { border-color: var(--codex-plus-focus); }
-      .codex-plus-hooks-editor select { appearance: auto !important; }
       .codex-plus-hooks-editor input[type="checkbox"] { appearance: auto !important; margin: 0; }
       .codex-plus-hooks-editor textarea { width: 100%; resize: vertical; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
-      .codex-plus-hooks-editor button {
+      .codex-plus-hooks-editor button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item) {
         height: 28px; padding: 0 12px; border-radius: var(--codex-plus-control-radius); cursor: pointer;
         border: 0;
         background: var(--codex-plus-button-bg); color: inherit; font: inherit;
       }
-      .codex-plus-hooks-editor button:hover:not(:disabled) { background: var(--codex-plus-button-hover-bg); }
-      .codex-plus-hooks-editor button:disabled { cursor: default; opacity: .55; }
+      .codex-plus-hooks-editor button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):hover:not(:disabled) { background: var(--codex-plus-button-hover-bg); }
+      .codex-plus-hooks-editor button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):disabled { cursor: default; opacity: .55; }
       /* 主按钮跟 Codex 原生一样用前景色反白。 */
       .codex-plus-hooks-editor button.che-primary,
       .codex-plus-hooks-editor button.che-primary:hover:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); }
       .codex-plus-hooks-editor button.che-primary:hover:not(:disabled) { opacity: .85; }
       .codex-plus-hooks-editor button.che-danger { color: var(--codex-plus-danger); }
       .codex-plus-hooks-editor .che-file { flex: 1 1 320px; min-width: 220px; }
+      .codex-plus-hooks-editor .che-file .codex-plus-menu-trigger { width: 100%; justify-content: space-between; }
       .codex-plus-hooks-editor .che-root-input { flex: 1 1 260px; }
+      .codex-plus-hooks-editor .che-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+      .codex-plus-hooks-editor .che-roots:empty { display: none; }
+      .codex-plus-hooks-editor .che-root-chip {
+        display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+        padding: 2px 6px 2px 10px; border-radius: 999px;
+        border: 1px solid var(--codex-plus-border); background: var(--codex-plus-bg-hover);
+        color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 18px;
+      }
+      .codex-plus-hooks-editor .che-root-chip-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .codex-plus-hooks-editor .che-root-chip button {
+        height: 18px; min-width: 18px; padding: 0 4px; border-radius: 999px; background: transparent;
+        color: var(--codex-plus-text-tertiary); font-size: 13px; line-height: 1;
+      }
+      .codex-plus-hooks-editor .che-root-chip button:hover:not(:disabled) { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
       .codex-plus-hooks-editor .che-status { min-height: 16px; color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 16px; white-space: pre-wrap; }
       .codex-plus-hooks-editor .che-status:empty { display: none; }
       .codex-plus-hooks-editor [data-tone="error"] { color: var(--codex-plus-danger); }
@@ -697,8 +711,25 @@
     };
 
     const status = el("div", { className: "che-status", role: "status" });
-    const fileSelect = el("select", { className: "che-file", "aria-label": "选择 hooks 文件" });
+    const fileMenu = codexPlusCreateSelectMenu({
+      value: "0",
+      options: [],
+      ariaLabel: "选择 hooks 文件",
+      className: "che-file",
+      align: "left",
+      onChange: async (nextValue) => {
+        const next = Number(nextValue);
+        if (next === state.fileIndex) return;
+        if (!(await confirmDiscard())) {
+          fileMenu.setValue(String(state.fileIndex));
+          return;
+        }
+        openFile(next);
+        draw();
+      },
+    });
     const rootInput = el("input", { type: "text", className: "che-root-input", placeholder: "添加项目目录（绝对路径）" });
+    const extraRootsBar = el("div", { className: "che-roots", "aria-label": "已添加的项目目录" });
     const body = el("div", { className: "che-body" });
     const root = el(
       "div",
@@ -710,7 +741,7 @@
       el(
         "div",
         { className: "che-toolbar" },
-        fileSelect,
+        fileMenu.element,
         el("button", { type: "button", text: "重新读取", onclick: () => void load() }),
       ),
       el(
@@ -719,6 +750,7 @@
         rootInput,
         el("button", { type: "button", text: "添加项目", onclick: () => void addRoot() }),
       ),
+      extraRootsBar,
       status,
       body,
       el("div", {
@@ -841,6 +873,14 @@
       }
     };
 
+    const removeRoot = async (target) => {
+      if (state.busy) return;
+      if (!(await confirmDiscard())) return;
+      state.extraRoots = state.extraRoots.filter((item) => item !== target);
+      codexPlusHooksEditorSaveRoots(state.extraRoots);
+      await load({ keepIndex: state.file?.root !== target });
+    };
+
     const save = async () => {
       if (!state.file || state.busy) return;
       state.busy = true;
@@ -961,8 +1001,17 @@
 
     const hookForm = ({ initial, onSubmit, onCancel, submitLabel }) => {
       const templates = codexPlusHooksEditorTemplates();
-      const eventSelect = el("select", { "aria-label": "事件" }, codexPlusHooksEditorEvents.map((event) =>
-        el("option", { value: event.name, text: `${event.label}（${event.name}）`, selected: event.name === initial.event })));
+      const hint = el("div", { className: "che-meta che-wide" });
+      const updateHint = (eventName) => {
+        hint.textContent = codexPlusHooksEditorEvents.find((event) => event.name === eventName)?.hint || "";
+      };
+      const eventMenu = codexPlusCreateSelectMenu({
+        value: initial.event,
+        ariaLabel: "事件",
+        align: "left",
+        options: codexPlusHooksEditorEvents.map((event) => [event.name, `${event.label}（${event.name}）`]),
+        onChange: (value) => updateHint(value),
+      });
       const matcher = el("input", { type: "text", value: initial.matcher || "", placeholder: "留空匹配全部；工具事件填工具名正则，如 ^Bash$" });
       const command = el("textarea", { rows: 3, "aria-label": "命令", placeholder: "shell 命令，事件 JSON 从 stdin 读" });
       command.value = initial.command || "";
@@ -970,29 +1019,28 @@
       const timeout = el("input", { type: "number", min: "1", value: initial.timeout ? String(initial.timeout) : "", placeholder: "默认 600" });
       const statusMessage = el("input", { type: "text", value: initial.statusMessage || "", placeholder: "可选：运行时界面上显示的文字" });
       const asyncBox = el("input", { type: "checkbox", checked: initial.async === true });
-      const hint = el("div", { className: "che-meta che-wide" });
-      const updateHint = () => {
-        hint.textContent = codexPlusHooksEditorEvents.find((event) => event.name === eventSelect.value)?.hint || "";
-      };
-      eventSelect.addEventListener("change", updateHint);
-      updateHint();
-      const templateSelect = el(
-        "select",
-        { "aria-label": "模板" },
-        el("option", { value: "", text: "从模板开始…" }),
-        templates.map((template) => el("option", { value: template.id, text: template.title })),
-      );
-      templateSelect.addEventListener("change", () => {
-        const template = templates.find((item) => item.id === templateSelect.value);
-        if (!template) return;
-        eventSelect.value = template.event;
-        matcher.value = template.matcher;
-        command.value = template.command;
-        timeout.value = template.timeout ? String(template.timeout) : "";
-        hint.textContent = template.note;
+      updateHint(eventMenu.getValue());
+      const templateMenu = codexPlusCreateSelectMenu({
+        value: "",
+        ariaLabel: "模板",
+        align: "left",
+        options: [
+          ["", "从模板开始…"],
+          ...templates.map((template) => [template.id, template.title]),
+        ],
+        onChange: (templateId) => {
+          const template = templates.find((item) => item.id === templateId);
+          if (!template) return;
+          eventMenu.setValue(template.event);
+          matcher.value = template.matcher;
+          command.value = template.command;
+          timeout.value = template.timeout ? String(template.timeout) : "";
+          hint.textContent = template.note;
+        },
       });
       const error = el("div", { className: "che-meta che-wide", dataset: { tone: "error" } });
       const submit = () => {
+        error.textContent = "";
         if (!command.value.trim()) {
           error.textContent = "命令不能为空";
           return;
@@ -1005,13 +1053,21 @@
             return;
           }
         }
+        const rawTimeout = timeout.value.trim();
+        if (rawTimeout) {
+          const parsedTimeout = Number(rawTimeout);
+          if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0 || !Number.isInteger(parsedTimeout)) {
+            error.textContent = "超时必须为正整数（秒）";
+            return;
+          }
+        }
         onSubmit({
-          event: eventSelect.value,
+          event: eventMenu.getValue(),
           matcher: matcher.value.trim(),
           fields: {
             command: command.value,
             commandWindows: commandWindows.value,
-            timeout: timeout.value,
+            timeout: rawTimeout,
             statusMessage: statusMessage.value,
             async: asyncBox.checked,
           },
@@ -1021,8 +1077,8 @@
         "div",
         { className: "che-form" },
         initial.isNew ? el("label", { text: "模板" }) : null,
-        initial.isNew ? templateSelect : null,
-        el("label", { text: "事件" }), eventSelect,
+        initial.isNew ? templateMenu.element : null,
+        el("label", { text: "事件" }), eventMenu.element,
         hint,
         el("label", { text: "matcher" }), matcher,
         el("label", { text: "命令" }), command,
@@ -1215,14 +1271,29 @@
 
     const draw = () => {
       if (!body.isConnected) return;
-      fileSelect.replaceChildren(...state.files.map((file, index) => el("option", {
-        value: String(index),
-        selected: index === state.fileIndex,
-        text: file.scope === "user"
-          ? `用户层 · ${file.path}${file.exists ? "" : "（未创建）"}`
-          : `项目 · ${file.root}${file.trusted ? "" : "（未受信任）"}${file.exists ? "" : "（未创建）"}`,
-      })));
-      fileSelect.disabled = state.busy;
+      fileMenu.setOptions(
+        state.files.map((file, index) => [
+          String(index),
+          file.scope === "user"
+            ? `用户层 · ${file.path}${file.exists ? "" : "（未创建）"}`
+            : `项目 · ${file.root}${file.trusted ? "" : "（未受信任）"}${file.exists ? "" : "（未创建）"}`,
+        ]),
+        String(state.fileIndex),
+      );
+      fileMenu.setDisabled(state.busy || !state.files.length);
+      extraRootsBar.replaceChildren(...state.extraRoots.map((rootPath) => el(
+        "span",
+        { className: "che-root-chip", title: rootPath },
+        el("span", { className: "che-root-chip-path che-mono", text: rootPath }),
+        el("button", {
+          type: "button",
+          text: "×",
+          "aria-label": `移除项目目录 ${rootPath}`,
+          title: "移除项目目录",
+          disabled: state.busy,
+          onclick: () => void removeRoot(rootPath),
+        }),
+      )));
       const parts = [];
       if (state.configDefinesHooks && state.file?.scope === "user") {
         parts.push(el("div", { className: "che-note", dataset: { tone: "warn" }, text: "config.toml 里也定义了 hooks。同一层两种写法并存时 Codex 会提示只用一种，建议把它们挪进 hooks.json。" }));
@@ -1284,7 +1355,16 @@
         "div",
         { className: "che-toolbar", hidden: !state.dirty },
         el("button", { type: "button", className: "che-primary", text: "保存", disabled: state.busy, onclick: () => void save() }),
-        el("button", { type: "button", text: "放弃修改", disabled: state.busy, onclick: () => { openFile(state.fileIndex); draw(); } }),
+        el("button", {
+          type: "button",
+          text: "放弃修改",
+          disabled: state.busy,
+          onclick: async () => {
+            if (!(await confirmDiscard())) return;
+            openFile(state.fileIndex);
+            draw();
+          },
+        }),
         state.doc ? el("label", { className: "che-check" }, trustBox, "保存后信任我新建或改过的 hook") : null,
       );
       parts.push(saveBar);
@@ -1292,17 +1372,6 @@
       if (others) parts.push(others);
       body.replaceChildren(...parts);
     };
-
-    fileSelect.addEventListener("change", async () => {
-      const next = Number(fileSelect.value);
-      if (next === state.fileIndex) return;
-      if (!(await confirmDiscard())) {
-        fileSelect.value = String(state.fileIndex);
-        return;
-      }
-      openFile(next);
-      draw();
-    });
 
     draw();
     void load({ keepIndex: false });

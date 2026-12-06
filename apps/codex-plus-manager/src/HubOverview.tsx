@@ -21,12 +21,12 @@ import { gatewayJump, publishGatewayPayload, useGatewayPayload, useGatewayState 
 // 今日用量与 Agent 图标在 hub-shared.tsx：常驻的页面也要用，不必为它们加载整个网关总览。
 import { AgentGlyph, useTodayUsage } from "./hub-shared";
 import { AgentConnectDialog } from "./GatewayAgents";
-import { busyLinks, liveFlowRoutes, flowRoutePosition, flowAgent, pulseHops, type FlowEntry, type LiveFlowRoute } from "./request-flow-model";
+import { agentLinkKey, busyLinks, liveFlowRoutes, flowRoutePosition, flowAgent, providerLinkKey, pulseHops, type FlowEntry, type LiveFlowRoute } from "./request-flow-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
 import { ProviderAdder } from "./GatewayProviders";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import "./HubOverview.css";
-import { CxCard, CxEmpty, CxSection, CxStats } from "./cx-layout";
+import { CxCard, CxEmpty, CxLoading, CxSection, CxStats } from "./cx-layout";
 
 const LIVE_REFRESH_MS = 3000;
 /** 拓扑图光点和「最近请求」跟着真实请求走，读得勤一些（只读日志末尾，开销很小）。 */
@@ -111,7 +111,7 @@ export function HubOverview({
           <div className="hub-col">
             <div className="hub-col-head"><span>{t("Agent")}</span><span>{t("请求")}</span></div>
             {agents.map((agent) => (
-              <AgentNode agent={agent} key={agent.id} onOpen={() => openAgent(agent.id)} />
+              <AgentNode agent={agent} busy={flow.busy.has(agentLinkKey(agent.id))} key={agent.id} onOpen={() => openAgent(agent.id)} />
             ))}
             <button className="hub-node hub-node-ghost" onClick={() => setAdding("agent")} type="button">
               <Plus aria-hidden="true" className="h-4 w-4" />
@@ -119,7 +119,7 @@ export function HubOverview({
             </button>
           </div>
 
-          <div className="hub-core" data-node="hub" data-running={payload?.helperRunning ?? false}>
+          <div className="hub-core" data-busy={flow.busy.size > 0 || undefined} data-node="hub" data-running={payload?.helperRunning ?? false}>
             <div className="hub-core-head">
               <img alt="" src={APP_LOGO_URL} />
               <span>
@@ -164,8 +164,9 @@ export function HubOverview({
             ) : null}
             {providers.map((provider) => {
               const entry = payload?.pool.find((item) => item.id === provider.id);
+              const providerBusy = flow.busy.has(providerLinkKey(provider.id)) || provider.status.state === "busy";
               return (
-              <button className="hub-node" data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => openProvider(provider.id)} title={provider.name} type="button">
+              <button className="hub-node" data-busy={providerBusy || undefined} data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => openProvider(provider.id)} title={provider.name} type="button">
                 <i className="flow-provider-mark" aria-hidden="true" />
                 <Avatar baseUrl={provider.baseUrl} name={provider.name} size="sm" />
                 <span className="hub-node-text">
@@ -201,7 +202,7 @@ export function HubOverview({
       >
         <CxCard>
           {!requestFlow.loaded ? (
-            <CxEmpty title={t("读取中…")} />
+            <CxLoading rows={3} />
           ) : feed.length === 0 ? (
             <CxEmpty title={t("还没有请求经过本地服务")} detail={t("在已接入的 Agent 里发一条消息试试。")} />
           ) : (
@@ -228,12 +229,12 @@ export function HubOverview({
 }
 
 /** 左列一个 Agent：名字和当前模型同排，一行一个，省出纵向空间多放几个。 */
-function AgentNode({ agent, onOpen }: { agent: ReturnType<typeof hubAgents>[number]; onOpen: () => void }) {
+function AgentNode({ agent, busy = false, onOpen }: { agent: ReturnType<typeof hubAgents>[number]; busy?: boolean; onOpen: () => void }) {
   const detail = agent.direct
     ? (agent.detail ? tf("直连 · {0}", [agent.detail]) : t("直连模式"))
     : agent.enabled ? agent.detail || t("已接入") : t("未接入本地服务");
   return (
-    <button className="hub-node" data-node={`agent:${agent.id}`} data-off={!agent.enabled && !agent.direct} onClick={onOpen} title={`${agent.name} · ${detail}`} type="button">
+    <button className="hub-node" data-busy={busy || undefined} data-node={`agent:${agent.id}`} data-off={!agent.enabled && !agent.direct} onClick={onOpen} title={`${agent.name} · ${detail}`} type="button">
       <span className="hub-node-icon"><AgentGlyph agent={agent.id} /></span>
       <span className="hub-node-text">
         <strong>

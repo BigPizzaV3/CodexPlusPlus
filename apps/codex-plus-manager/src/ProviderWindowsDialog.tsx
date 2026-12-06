@@ -175,7 +175,7 @@ export function ProviderWindowsDialog({
         data-tabbed={renderTabs ? "true" : undefined}
         onSubmit={(event) => {
           event.preventDefault();
-          if (invalid.length) return;
+          if (invalid.length || invalidPercent.length) return;
           const windows: Record<string, number> = {};
           for (const model of entry.models) {
             const value = parseContextWindow(rows[model] ?? "");

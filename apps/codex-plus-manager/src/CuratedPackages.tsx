@@ -7,6 +7,7 @@ import { errorText } from "./lib/utils";
 import { ExtensionCard, githubAvatar } from "./ExtensionCard";
 import { CurationReviewDialog, curationRequest, useCurationStatus, type CuratedUpdate } from "./ExtensionCuration";
 import { t, tf } from "./i18n";
+import { parseMarketTime, type ScriptMarketSort } from "./script-market-model";
 
 // 与 crates/codex-plus-core/src/script_market.rs 的 market_packages_payload 对应。
 export type CuratedPackage = {
@@ -43,6 +44,7 @@ export function CuratedPackagesSection({
   packages,
   blockedInstalled,
   search,
+  sort = "default",
   hasScripts,
   emptyText,
   installedScripts = [],
@@ -53,6 +55,7 @@ export function CuratedPackagesSection({
   packages: CuratedPackage[];
   blockedInstalled: BlockedInstall[];
   search: string;
+  sort?: ScriptMarketSort;
   /** 清单里有老脚本（只是被搜索过滤掉了），用来区分「没有匹配」和「清单为空」。 */
   hasScripts: boolean;
   emptyText: string;
@@ -84,6 +87,14 @@ export function CuratedPackagesSection({
   const visible = packages.filter((item) =>
     !query || [item.name, item.id, item.repo, item.description, item.author, ...item.tags].join(" ").toLocaleLowerCase().includes(query),
   );
+  const sortPackages = (items: CuratedPackage[]): CuratedPackage[] => {
+    if (sort === "default") return items;
+    const copy = [...items];
+    if (sort === "name") {
+      return copy.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return copy.sort((a, b) => (parseMarketTime(b.updatedAt) ?? -1) - (parseMarketTime(a.updatedAt) ?? -1));
+  };
 
   const prepare = async (item: CuratedPackage) => {
     setPreparing(item.id);
@@ -170,8 +181,8 @@ export function CuratedPackagesSection({
     );
   };
 
-  const installedPackages = visible.filter((item) => item.installed || item.localSource).sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable));
-  const availablePackages = visible.filter((item) => !item.installed && !item.localSource);
+  const installedPackages = sortPackages(visible.filter((item) => item.installed || item.localSource)).sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable));
+  const availablePackages = sortPackages(visible.filter((item) => !item.installed && !item.localSource));
   const scriptRows = Children.toArray(children);
   const installedCount = installedPackages.length + installedScripts.length;
   const availableCount = availablePackages.length + scriptRows.length;

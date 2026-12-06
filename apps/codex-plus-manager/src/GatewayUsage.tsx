@@ -479,7 +479,26 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
         {[1, 0.5].map((ratio) => (
           <span className="gw-chart-grid" key={ratio} style={{ top: `${(1 - ratio) * 100}%` }}><em>{formatTokens(top * ratio)}</em></span>
         ))}
-        <svg aria-label={t(hourly ? "每小时用量" : "每天用量")} preserveAspectRatio="none" role="img" viewBox={`0 0 ${width} ${height}`}>
+        <svg
+          aria-label={t(hourly ? "每小时用量" : "每天用量")}
+          onBlur={() => setHover(null)}
+          onKeyDown={(event) => {
+            if (!days.length) return;
+            if (event.key === "Escape") { setHover(null); return; }
+            if (event.key === "Home") { event.preventDefault(); setHover(0); return; }
+            if (event.key === "End") { event.preventDefault(); setHover(days.length - 1); return; }
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            setHover((current) => {
+              if (current === null) return event.key === "ArrowLeft" ? days.length - 1 : 0;
+              return Math.max(0, Math.min(days.length - 1, current + (event.key === "ArrowRight" ? 1 : -1)));
+            });
+          }}
+          preserveAspectRatio="none"
+          role="img"
+          tabIndex={days.length ? 0 : undefined}
+          viewBox={`0 0 ${width} ${height}`}
+        >
           {line.map((points, index) => <path className="gw-token-line" key={index}
             d={`M${points.join(" L")}${points.length === 1 ? " h0.01" : ""}`} />)}
           {style === "line" && hover !== null ? <line className="gw-token-cursor"

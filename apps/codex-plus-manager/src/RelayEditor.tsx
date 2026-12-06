@@ -21,6 +21,8 @@ import {
   CheckCircle2,
   ChevronDown,
   Download,
+  Eye,
+  EyeOff,
   GripVertical,
   Info,
   FileCode2,
@@ -1647,6 +1649,8 @@ function RelayProfileEditor({
   // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
   // 留下的行连同窗口、压缩、图片处理原样保留。
   const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  const [shownApiKeyIds, setShownApiKeyIds] = useState<Record<string, boolean>>({});
+  const [showVlmApiKey, setShowVlmApiKey] = useState(false);
   const applyPickedModels = (models: string[]) => {
     const keep = new Set(models);
     const kept = modelWindowRows
@@ -1802,9 +1806,19 @@ function RelayProfileEditor({
                             onChange={(event) => updateApiKeys(normalizedApiKeys.apiKeys.map((key) =>
                               key.id === entry.id ? { ...key, apiKey: event.currentTarget.value } : key))}
                             placeholder="sk-..."
-                            type="password"
+                            type={shownApiKeyIds[entry.id] ? "text" : "password"}
                             value={entry.apiKey}
                           />
+                          <button
+                            aria-label={shownApiKeyIds[entry.id] ? t("隐藏 API Key") : t("显示 API Key")}
+                            aria-pressed={Boolean(shownApiKeyIds[entry.id])}
+                            className="pf-icon"
+                            onClick={() => setShownApiKeyIds((previous) => ({ ...previous, [entry.id]: !previous[entry.id] }))}
+                            title={shownApiKeyIds[entry.id] ? t("隐藏 API Key") : t("显示 API Key")}
+                            type="button"
+                          >
+                            {shownApiKeyIds[entry.id] ? <EyeOff /> : <Eye />}
+                          </button>
                           {apiKeyPreview(entry.apiKey) ? (
                             <span className="relay-key-preview" title={t("Key 首尾预览")}>
                               {apiKeyPreview(entry.apiKey)}
@@ -1962,7 +1976,15 @@ function RelayProfileEditor({
                 <button
                   className="pf-action"
                   disabled={!modelWindowRows.some((row) => row.model.trim())}
-                  onClick={() => setModelWindowRows([])}
+                  onClick={() => {
+                    void appConfirm(t("清空后将移除所有已添加的模型及其窗口配置，保存后生效。确认清空吗？"), {
+                      title: t("清空模型列表"),
+                      confirmText: t("清空"),
+                      danger: true,
+                    }).then((ok) => {
+                      if (ok) setModelWindowRows([]);
+                    });
+                  }}
                   title={t("清空模型")}
                   type="button"
                 >
@@ -2431,6 +2453,7 @@ function RelayProfileEditor({
                           placeholder={t("例：gpt-5.6-luna")}
                         />
                         <AppSelect
+                          ariaLabel={t("目标供应商")}
                           value={route.targetRelayId}
                           onChange={(targetRelayId) => updateModelRoute(index, { targetRelayId })}
                           options={[
@@ -2467,16 +2490,29 @@ function RelayProfileEditor({
               <section className="pf-section relay-vlm-section">
                 <h4>{t("Vision Analysis Provider")}</h4>
                 <div className="relay-three-col">
-                  <label className="pf-field">
+                  <div className="pf-field">
                     <span>{t("VLM API Key")}</span>
-                    <Input
-                      className="pf-mono"
-                      onChange={(event) => updateDraft({ vlmApiKey: event.currentTarget.value })}
-                      placeholder="sk-..."
-                      type="password"
-                      value={profile.vlmApiKey}
-                    />
-                  </label>
+                    <div className="pf-key">
+                      <Input
+                        aria-label={t("VLM API Key")}
+                        className="pf-mono"
+                        onChange={(event) => updateDraft({ vlmApiKey: event.currentTarget.value })}
+                        placeholder="sk-..."
+                        type={showVlmApiKey ? "text" : "password"}
+                        value={profile.vlmApiKey}
+                      />
+                      <button
+                        aria-label={showVlmApiKey ? t("隐藏 VLM API Key") : t("显示 VLM API Key")}
+                        aria-pressed={showVlmApiKey}
+                        className="pf-icon"
+                        onClick={() => setShowVlmApiKey((value) => !value)}
+                        title={showVlmApiKey ? t("隐藏 VLM API Key") : t("显示 VLM API Key")}
+                        type="button"
+                      >
+                        {showVlmApiKey ? <EyeOff /> : <Eye />}
+                      </button>
+                    </div>
+                  </div>
                   <label className="pf-field">
                     <span>{t("VLM Model")}</span>
                     <Input
@@ -2525,6 +2561,7 @@ function RelayProfileEditor({
               <div className="pf-field relay-field-session-provider">
                 <span>{t("Codex 会话身份")}</span>
                 <AppSelect
+                  ariaLabel={t("Codex 会话身份")}
                   onChange={(value) => updateDraft({ sessionProvider: value })}
                   options={[
                     { value: "custom", label: t("Custom（默认）") },
@@ -2553,6 +2590,7 @@ function RelayProfileEditor({
               <div className="pf-field relay-field-multi-agent">
                 <span>{t("Multi Agent 协议")}</span>
                 <AppSelect
+                  ariaLabel={t("Multi Agent 协议")}
                   onChange={(value) => updateDraft({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
                   options={[
                     { value: "auto", label: t("自动（推荐）") },
@@ -2673,7 +2711,7 @@ function RelayProfileEditor({
                   />
                   <span>
                     <strong>{t("搜索历史压缩兼容（实验）")}</strong>
-                    <small>response protection is unavailable</small>
+                    <small>{t("当上游压缩包含联网搜索记录的对话时报错「response protection is unavailable」，开启此项由本地代理兼容改写历史记录（仅 Responses API）。")}</small>
                   </span>
                   <ToggleVisual />
                 </label>

@@ -1,6 +1,6 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload } from "lucide-react";
+import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -32,6 +32,7 @@ import type {
 import {
   APP_LOGO_URL,
   autoTakeoverView,
+  enhancementPlatform,
   healthItems,
   normalizeRetryStatusCodes,
   SettingsAutoSave,
@@ -39,7 +40,6 @@ import {
   statusLabel,
   stringifyError,
   TaskProgressBox,
-  ToggleVisual,
 } from "./app-shared";
 import { numberInputOnChange, numberInputOnCommit } from "./clamped-number-input";
 import {
@@ -50,6 +50,7 @@ import {
 
 /** 本地服务设置里的数字框：输入中允许空值和未完成数字，失焦后再按区间收口。 */
 function ClampedUnitNumberInput({
+  ariaLabel,
   value,
   min,
   max,
@@ -57,6 +58,7 @@ function ClampedUnitNumberInput({
   onCommit,
   step = 1,
 }: {
+  ariaLabel: string;
   value: number;
   min: number;
   max: number;
@@ -68,6 +70,7 @@ function ClampedUnitNumberInput({
   return (
     <label className="gw-unit-input">
       <input
+        aria-label={ariaLabel}
         max={max}
         min={min}
         onBlur={(event) => {
@@ -126,6 +129,7 @@ export function SharedServiceSettings({
         tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
       >
         <ClampedUnitNumberInput
+          ariaLabel={t("请求体上限")}
           max={512}
           min={32}
           onCommit={(next) => onFormChange({ ...form, helperMaxRequestBodyMib: next })}
@@ -140,6 +144,7 @@ export function SharedServiceSettings({
         tooltip={t("流式请求等上游返回响应头的上限，超时后网关报 502。下限 120 秒（兜底真正卡死的连接），上限 3600 秒。")}
       >
         <ClampedUnitNumberInput
+          ariaLabel={t("上游首字等待上限")}
           max={3600}
           min={120}
           onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
@@ -212,6 +217,7 @@ export function RequestRetrySettings({
             </summary>
             <CxRow detail={t("0–20 次；次数用尽后把错误交给 Agent。")} title={t("最多自动重试次数")}>
               <ClampedUnitNumberInput
+                ariaLabel={t("最多自动重试次数")}
                 max={20}
                 min={0}
                 onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryMaxAttempts: next })}
@@ -221,6 +227,7 @@ export function RequestRetrySettings({
             </CxRow>
             <CxRow detail={t("之后按 2 倍退避，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>
               <ClampedUnitNumberInput
+                ariaLabel={t("首次重试间隔")}
                 max={30}
                 min={0}
                 onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryIntervalSeconds: next })}
@@ -254,6 +261,7 @@ export function RequestRetrySettings({
             {form.protocolProxyAutoRetryMode === "streaming" ? (
               <CxRow detail={t("出现正文后再缓冲的时长，0 表示立即提交。")} title={t("首字提交延迟")}>
                 <ClampedUnitNumberInput
+                  ariaLabel={t("首字提交延迟")}
                   max={10000}
                   min={0}
                   onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryCommitDelayMs: next })}
@@ -360,7 +368,7 @@ export function MaintenanceScreen({
             <StatusBadge status={overview?.codex_app.status} />
             <Menu>
               <MenuItem onClick={() => void actions.chooseCodexAppPath("folder")}>{t("选择应用目录")}</MenuItem>
-              <MenuItem onClick={() => void actions.chooseCodexAppPath("file")}>{t("选择 Codex.exe")}</MenuItem>
+              <MenuItem onClick={() => void actions.chooseCodexAppPath("file")}>{enhancementPlatform === "windows" ? t("选择 Codex.exe") : t("选择 Codex.app")}</MenuItem>
               <MenuItem danger disabled={!savedCodexAppPath} onClick={() => void actions.clearCodexAppPath()}>{t("清除保存路径")}</MenuItem>
             </Menu>
           </CxRow>
@@ -375,81 +383,75 @@ export function MaintenanceScreen({
       <CxSection id="codex-settings-startup" title={t("开机启动")}>
         {/* 「登录时」的两个子选项只在开启登录打开后出现；「打开时启动 Codex」对手动打开也生效，单独一行。 */}
         <CxCard className="cx-set-switches">
-          <label className="switch-row" title={t("开启后注册系统登录项，关闭时移除；是否自动启动 Codex 由下面的独立开关决定。")}>
-            <input
-              checked={Boolean(watcher?.enabled)}
+          <CxRow
+            detail={t("登录系统后打开 Codex++")}
+            title={t("登录时自动打开")}
+            tooltip={t("开启后注册系统登录项，关闭时移除；是否自动启动 Codex 由下面的独立开关决定。")}
+          >
+            <Switch
               disabled={!watcher}
-              onChange={(event) => void actions.setWatcherEnabled(event.currentTarget.checked)}
-              type="checkbox"
+              label={t("登录时自动打开")}
+              on={Boolean(watcher?.enabled)}
+              onToggle={() => void actions.setWatcherEnabled(!watcher?.enabled)}
             />
-            <span>
-              <strong>{t("登录时自动打开")}</strong>
-              <small>{t("登录系统后打开 Codex++")}</small>
-            </span>
-            <ToggleVisual />
-          </label>
+          </CxRow>
           {watcher?.enabled ? (
             <>
-              <label className="switch-row cx-set-sub" title={t("仅登录启动 Codex++ 时自动启动 Codex；手动打开 Codex++ 仍不会自动启动。")}>
-                <input
-                  checked={Boolean(watcher?.start_codex)}
+              <CxRow
+                className="cx-set-sub"
+                detail={t("只在开机登录打开时生效")}
+                title={t("登录时自动启动 Codex")}
+                tooltip={t("仅登录启动 Codex++ 时自动启动 Codex；手动打开 Codex++ 仍不会自动启动。")}
+              >
+                <Switch
                   disabled={!watcher}
-                  onChange={(event) => void actions.setWatcherStartCodex(event.currentTarget.checked)}
-                  type="checkbox"
+                  label={t("登录时自动启动 Codex")}
+                  on={Boolean(watcher?.start_codex)}
+                  onToggle={() => void actions.setWatcherStartCodex(!watcher?.start_codex)}
                 />
-                <span>
-                  <strong>{t("登录时自动启动 Codex")}</strong>
-                  <small>{t("只在开机登录打开时生效")}</small>
-                </span>
-                <ToggleVisual />
-              </label>
-              <label className="switch-row cx-set-sub" title={t("仅登录启动时隐藏到托盘；手动打开 Codex++ 仍显示主窗口。")}>
-                <input
-                  checked={Boolean(watcher?.start_minimized)}
+              </CxRow>
+              <CxRow
+                className="cx-set-sub"
+                detail={t("开机登录时只留在托盘")}
+                title={t("启动时自动最小化")}
+                tooltip={t("仅登录启动时隐藏到托盘；手动打开 Codex++ 仍显示主窗口。")}
+              >
+                <Switch
                   disabled={!watcher}
-                  onChange={(event) => void actions.setWatcherStartMinimized(event.currentTarget.checked)}
-                  type="checkbox"
+                  label={t("启动时自动最小化")}
+                  on={Boolean(watcher?.start_minimized)}
+                  onToggle={() => void actions.setWatcherStartMinimized(!watcher?.start_minimized)}
                 />
-                <span>
-                  <strong>{t("启动时自动最小化")}</strong>
-                  <small>{t("开机登录时只留在托盘")}</small>
-                </span>
-                <ToggleVisual />
-              </label>
+              </CxRow>
             </>
           ) : null}
-          <label className="switch-row" title={t("仅手动打开 Codex++ 时生效；已有 Codex 会先恢复，不会重复启动。")}>
-            <input
-              checked={Boolean(watcher?.start_codex_on_open)}
+          <CxRow
+            detail={t("已有 Codex 会先恢复，不会重复启动")}
+            title={t("打开 Codex++ 时自动启动 Codex")}
+            tooltip={t("仅手动打开 Codex++ 时生效；已有 Codex 会先恢复，不会重复启动。")}
+          >
+            <Switch
               disabled={!watcher}
-              onChange={(event) => void actions.setWatcherStartCodexOnOpen(event.currentTarget.checked)}
-              type="checkbox"
+              label={t("打开 Codex++ 时自动启动 Codex")}
+              on={Boolean(watcher?.start_codex_on_open)}
+              onToggle={() => void actions.setWatcherStartCodexOnOpen(!watcher?.start_codex_on_open)}
             />
-            <span>
-              <strong>{t("打开 Codex++ 时自动启动 Codex")}</strong>
-              <small>{t("已有 Codex 会先恢复，不会重复启动")}</small>
-            </span>
-            <ToggleVisual />
-          </label>
+          </CxRow>
         </CxCard>
       </CxSection>
       <CxSection id="codex-settings-takeover" title={t("自动接管官方 App")}>
         <CxCard className="cx-set-switches">
-          <label
-            className="switch-row"
-            title={`${t("开启后，你自己启动官方 App 时 Codex++ 会自动接管。官方 App 已在运行且没有调试端口时，会先退出再带参数重开（可能中断正在进行的操作）。")}\n${t("仅在 Codex++ 正在运行时生效；建议同时开启上面的「开机打开 Codex++」。")}`}
+          <CxRow
+            detail={t("你自己双击启动官方 App 时，Codex++ 自动接管并注入增强")}
+            title={t("开启自动接管")}
+            tooltip={`${t("开启后，你自己启动官方 App 时 Codex++ 会自动接管。官方 App 已在运行且没有调试端口时，会先退出再带参数重开（可能中断正在进行的操作）。")}\n${t("仅在 Codex++ 正在运行时生效；建议同时开启上面的「开机打开 Codex++」。")}`}
           >
-            <input
-              checked={takeoverOn}
-              onChange={(event) => void actions.setAutoTakeover(event.currentTarget.checked)}
-              type="checkbox"
+            <Switch
+              label={t("开启自动接管")}
+              on={takeoverOn}
+              onToggle={() => void actions.setAutoTakeover(!takeoverOn)}
             />
-            <span>
-              <strong>{t("开启自动接管")}</strong>
-              <small>{t("你自己双击启动官方 App 时，Codex++ 自动接管并注入增强")}</small>
-            </span>
-            <ToggleVisual />
-          </label>
+          </CxRow>
           {takeoverOn ? (
             <CxRow
               badges={<StatusBadge status={takeover.status} label={takeover.label} />}
@@ -474,14 +476,18 @@ export function MaintenanceScreen({
             <summary>{t("手动启动")}<span className="cx-set-summary-hint">{t("应用路径留空时使用已保存路径；没有保存路径时使用自动探测")}</span></summary>
             <CxRow title={t("应用路径覆盖")}>
               <Input
+                aria-label={t("应用路径覆盖")}
                 className="cx-set-input-wide"
                 value={launchForm.appPath}
                 onChange={(event) => onLaunchFormChange({ ...launchForm, appPath: event.currentTarget.value })}
-                placeholder={savedCodexAppPath || t("例如 C:\\Program Files\\WindowsApps\\OpenAI.Codex...\\app")}
+                placeholder={savedCodexAppPath || (enhancementPlatform === "windows"
+                  ? t("例如 C:\\Program Files\\WindowsApps\\OpenAI.Codex...\\app")
+                  : t("例如 /Applications/Codex.app"))}
               />
             </CxRow>
             <CxRow title={t("Debug 端口")}>
               <Input
+                aria-label={t("Debug 端口")}
                 className="cx-set-input-port"
                 value={launchForm.debugPort}
                 onChange={(event) => onLaunchFormChange({ ...launchForm, debugPort: event.currentTarget.value })}
@@ -489,6 +495,7 @@ export function MaintenanceScreen({
             </CxRow>
             <CxRow title={t("Helper 端口")}>
               <Input
+                aria-label={t("Helper 端口")}
                 className="cx-set-input-port"
                 value={launchForm.helperPort}
                 onChange={(event) => onLaunchFormChange({ ...launchForm, helperPort: event.currentTarget.value })}
@@ -688,18 +695,23 @@ export function AgentSettingsScreen({
 
 /// 托盘快捷面板开关。值仍存在 gateway.json 的 `trayPanel`（老版本在网关设置里改过的选择照样有效），
 /// 由后端命令读写，后端同时更新托盘行为和内存缓存。
-/** 设置页里直接读写后端的一个开关（托盘快捷面板、轻量模式）：读不到时按开着显示。 */
-function useBackendToggle(readCommand: string, writeCommand: string) {
+/** 设置页里直接读写后端的一个开关（托盘快捷面板、轻量模式）：读不到时按默认值回退并报错。 */
+function useBackendToggle(readCommand: string, writeCommand: string, defaultValue: boolean) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     let cancelled = false;
     void invoke<boolean>(readCommand)
-      .then((value) => { if (!cancelled) setEnabled(value !== false); })
-      .catch(() => { if (!cancelled) setEnabled(true); });
+      .then((value) => { if (!cancelled) setEnabled(Boolean(value)); })
+      .catch((failure) => {
+        if (!cancelled) {
+          setEnabled(defaultValue);
+          setError(stringifyError(failure));
+        }
+      });
     return () => { cancelled = true; };
-  }, [readCommand]);
+  }, [readCommand, defaultValue]);
   const toggle = async () => {
     if (enabled === null || saving) return;
     setSaving(true);
@@ -749,8 +761,8 @@ export function GlobalSettingsScreen({
 }) {
   const settingsPath = settings?.settings_path ?? "";
   const shown = (id: string) => sections.includes(id);
-  const trayPanel = useBackendToggle("tray_panel_enabled", "set_tray_panel_enabled");
-  const lightweight = useBackendToggle("lightweight_mode_enabled", "set_lightweight_mode_enabled");
+  const trayPanel = useBackendToggle("tray_panel_enabled", "set_tray_panel_enabled", true);
+  const lightweight = useBackendToggle("lightweight_mode_enabled", "set_lightweight_mode_enabled", false);
   const hiddenAgentSet = useMemo(
     () => new Set(normalizeHiddenSidebarAgents(form.hiddenSidebarAgents)),
     [form.hiddenSidebarAgents],
@@ -777,8 +789,8 @@ export function GlobalSettingsScreen({
             <CxRow
               title={t("界面主题")}
               detail={themePreference === "system"
-                ? `${t("跟随系统外观，当前为")}${theme === "dark" ? t("深色") : t("浅色")}${t("模式。")}`
-                : `${t("当前为")}${theme === "dark" ? t("深色") : t("浅色")}${t("模式。")}`}
+                ? tf("跟随系统外观，当前为{0}模式。", [theme === "dark" ? t("深色") : t("浅色")])
+                : tf("当前为{0}模式。", [theme === "dark" ? t("深色") : t("浅色")])}
             >
               <AppSelect ariaLabel={t("界面主题")} className="cx-set-select" onChange={(value) => actions.setThemePreference(value)} options={themeOptions} size="sm" value={themePreference} />
             </CxRow>
@@ -816,14 +828,18 @@ export function GlobalSettingsScreen({
         <CxSection title={t("窗口与托盘")}>
           <CxCard>
             <CxRow
-              detail={trayPanel.error || t("单击托盘图标查看状态、启动 Codex、切换供应商")}
+              detail={trayPanel.error
+                ? <span className="cx-set-error" role="alert">{trayPanel.error}</span>
+                : t("单击托盘图标查看状态、启动 Codex、切换供应商")}
               title={t("点击托盘图标弹出快捷面板")}
               tooltip={t("面板里能看 Codex 状态、一键启动或重启、切换供应商、看用量，本地服务用户还能给各 Agent 换模型。右键仍是原来的菜单，双击打开主窗口；关掉恢复原来的点击行为。")}
             >
               <Switch disabled={trayPanel.enabled === null || trayPanel.saving} label={t("点击托盘图标弹出快捷面板")} on={trayPanel.enabled ?? true} onToggle={() => void trayPanel.toggle()} />
             </CxRow>
             <CxRow
-              detail={lightweight.error || t("后台服务照常运行，再次打开时重新加载界面")}
+              detail={lightweight.error
+                ? <span className="cx-set-error" role="alert">{lightweight.error}</span>
+                : t("后台服务照常运行，再次打开时重新加载界面")}
               title={t("关闭窗口后释放界面内存")}
               tooltip={t("关闭主窗口时连同界面一起释放，后台服务、本地服务和托盘照常运行，从托盘再打开时重新加载界面。未保存的编辑内容会丢失；关掉则关闭窗口时只隐藏。")}
             >
@@ -849,7 +865,7 @@ export function GlobalSettingsScreen({
             <CxRow detail={t("包含供应商 API Key 等敏感信息，请妥善保管")} title={t("导出完整配置")}>
               <button className="cx-secondary" onClick={() => void actions.exportSettings()} type="button"><Upload />{t("导出")}</button>
             </CxRow>
-            <CxRow detail={t("读入为草稿，检查无误后自动保存")} title={t("导入配置草稿")} tooltip={t("导出文件包含供应商 API Key 等敏感信息；导入只会读入草稿，检查后仍需点击保存设置。")}>
+            <CxRow detail={t("读入为草稿，检查无误后自动保存")} title={t("导入配置草稿")} tooltip={t("导出文件包含供应商 API Key 等敏感信息；导入会先读入当前草稿，随后自动保存。")}>
               <button className="cx-secondary" onClick={() => void actions.importSettings()} type="button"><Download />{t("导入")}</button>
             </CxRow>
           </CxCard>
@@ -914,6 +930,11 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
         <label className="cx-search cx-log-search">
           <Search aria-hidden="true" />
           <input aria-label={t("搜索日志")} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("搜索事件名或内容")} value={query} />
+          {query ? (
+            <button aria-label={t("清除搜索")} className="cx-search-clear" onClick={() => setQuery("")} type="button">
+              <X aria-hidden="true" />
+            </button>
+          ) : null}
         </label>
       </div>
       <CxCard className="cx-log-card">

@@ -284,11 +284,11 @@ body {
 }
 
 .bad {
-  color: #f87171;
+  color: hsl(var(--status-error));
 }
 
 .light .bad {
-  color: #b91c1c;
+  color: hsl(var(--status-error));
 }
 
 .metric-list {
@@ -2367,8 +2367,15 @@ input:disabled ~ .toggle-switch-visual,
 }
 
 .session-index-cleanup-modal {
+  display: flex;
+  flex-direction: column;
   max-height: min(760px, calc(100vh - 48px));
   overflow: hidden;
+}
+
+.session-index-cleanup-modal > .modal-head,
+.session-index-cleanup-modal > .toolbar {
+  flex-shrink: 0;
 }
 
 .session-index-cleanup-select-all,
@@ -2379,11 +2386,13 @@ input:disabled ~ .toggle-switch-visual,
 }
 
 .session-index-cleanup-select-all {
+  flex-shrink: 0;
   margin-bottom: 10px;
   font-weight: 600;
 }
 
 .session-index-cleanup-list {
+  flex: 1 1 auto;
   min-height: 0;
   max-height: 48vh;
   overflow-y: auto;

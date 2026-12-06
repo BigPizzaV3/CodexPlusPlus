@@ -459,7 +459,7 @@ test("首页：状态、精选推荐、其他赞助商、常用入口；广告�
   assert.match(home, /const heroes = topAds;/);
   assert.match(home, /const rest = adPool\.filter\(\(ad\) => ad\.type === "sponsor"\);/);
   assert.match(home, /data-single=\{heroes\.length === 1 \|\| undefined\}/);
-  assert.match(home, /gridTemplateColumns: `repeat\(\$\{heroes\.length\}, minmax\(0, 1fr\)\)`/);
+  assert.match(home, /"--hero-cols": heroes\.length/);
   assert.match(home, /\{rest\.map\(\(ad\) => \(/);
   assert.doesNotMatch(home, /showAllAds|rest\.slice\(0, 3\)/);
   assert.match(home, /!topIdentities\.has\(adIdentity\(ad\)\)/);
@@ -687,9 +687,9 @@ test("启动引导是挂在应用顶层的两步向导，进度卡投到侧栏�
   assert.match(settingsScreen, /onClick=\{onOpenSetup\}/);
   assert.match(settingsScreen, /onClick=\{onOpenTour\}/);
   // 设置页里点「重新打开引导」：换 key 让向导从第一步开始，并退出设置模式（进度卡在主侧栏里）。
-  assert.match(app, /onOpenSetup=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*setSetupRun\(\(run\) => run \+ 1\);\n\s*setSetupOpen\(true\);\n\s*setWizardOpen\(true\);\n\s*void navigate\(lastMainRoute\.current\);/);
+  assert.match(app, /onOpenSetup=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*setSetupRun\(\(run\) => run \+ 1\);\n\s*setSetupOpen\(true\);\n\s*setWizardOpen\(true\);\n\s*void navigate\(safeReturnRoute\(lastMainRoute\.current, hiddenSidebarAgents\)\);/);
   // 点「开始导览」：先回到进设置前的页面（导览高亮的入口在主侧栏里）。
-  assert.match(app, /onOpenTour=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*void navigate\(lastMainRoute\.current\);\n\s*setTourOpen\(true\);/);
+  assert.match(app, /onOpenTour=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*void navigate\(safeReturnRoute\(lastMainRoute\.current, hiddenSidebarAgents\)\);\n\s*setTourOpen\(true\);/);
   const model = readSource("./onboarding-model.ts");
   const sidebar = functionSource("AppSidebar");
   for (const match of model.matchAll(/target: "([^"]+)"/g)) {

@@ -68,11 +68,11 @@ test("maintenance no longer offers the removed entrypoint management panel", () 
 
 test("maintenance drives login startup and auto-takeover with switches", () => {
   const screen = functionSource("MaintenanceScreen");
-  assert.match(screen, /switch-row/);
-  assert.match(screen, /actions\.setWatcherEnabled\(event\.currentTarget\.checked\)/);
-  assert.match(screen, /actions\.setWatcherStartCodex\(event\.currentTarget\.checked\)/);
-  assert.match(screen, /actions\.setWatcherStartCodexOnOpen\(event\.currentTarget\.checked\)/);
-  assert.match(screen, /actions\.setAutoTakeover\(event\.currentTarget\.checked\)/);
+  assert.match(screen, /<Switch\b/);
+  assert.match(screen, /actions\.setWatcherEnabled\(!watcher\?\.enabled\)/);
+  assert.match(screen, /actions\.setWatcherStartCodex\(!watcher\?\.start_codex\)/);
+  assert.match(screen, /actions\.setWatcherStartCodexOnOpen\(!watcher\?\.start_codex_on_open\)/);
+  assert.match(screen, /actions\.setAutoTakeover\(!takeoverOn\)/);
   // 开关取代了这两组按钮，别再退回去。
   assert.doesNotMatch(
     screen,

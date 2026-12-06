@@ -52,12 +52,13 @@ export function SessionRelocateDrawer({ request, onClose, onDone }: {
     }
   };
   const count = preview?.items.length ?? 0;
+  const onlyProjectRoots = count === 0 && (preview?.projectRoots.length ?? 0) > 0;
   const blocked = !preview || preview.codexRunning || !preview.targetExists || (!count && !preview.projectRoots.length);
-  return <ManagementDrawer title={request.kind === "remap" ? t("重新定位项目目录") : t("移动会话")} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
+  return <ManagementDrawer title={request.kind === "remap" ? t("重新定位项目目录") : t("移动会话")} closeDisabled={busy} dismissOnBackdrop={false} onClose={busy ? () => {} : onClose}
     footer={<>
       <button type="button" className="cx-secondary" disabled={busy || loading} onClick={() => setRevision((old) => old + 1)}><RefreshCw size={14}/>{t("重新检查")}</button>
       <button type="button" className="cx-secondary" disabled={busy} onClick={onClose}>{t("取消")}</button>
-      <button type="button" className="cx-primary" disabled={busy || loading || blocked} onClick={() => void apply()}>{busy ? t("正在移动…") : tf("确认移动 {0} 个会话", [count])}</button>
+      <button type="button" className="cx-primary" disabled={busy || loading || blocked} onClick={() => void apply()}>{busy ? (onlyProjectRoots ? t("正在更新…") : t("正在移动…")) : onlyProjectRoots ? t("仅更新项目目录") : tf("确认移动 {0} 个会话", [count])}</button>
     </>}>
     <dl className="mg-detail">
       {request.kind === "remap" ? <><dt>{t("旧目录")}</dt><dd>{request.from}</dd></> : null}
@@ -78,7 +79,7 @@ export function SessionRelocateDrawer({ request, onClose, onDone }: {
     </div> : null}
     {preview?.skipped.length ? <details className="mg-version-section">
       <summary>{tf("{0} 个会话不处理", [preview.skipped.length])}</summary>
-      <ul className="mg-muted">{preview.skipped.map((reason) => <li key={reason}>{reason}</li>)}</ul>
+      <ul className="mg-muted">{preview.skipped.map((reason, index) => <li key={`${reason}-${index}`}>{reason}</li>)}</ul>
     </details> : null}
   </ManagementDrawer>;
 }

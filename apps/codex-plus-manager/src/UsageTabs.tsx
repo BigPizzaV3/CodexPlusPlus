@@ -5,14 +5,15 @@ import type { UsageRange } from "./gateway-model";
 import { onTabListKeyDown } from "./tablist-keys";
 
 export function requestLogAgent(agent: string | undefined): RequestLogFocus["agent"] {
-  return agent === "codex" || agent === "claude" || agent === "grok" ? agent : undefined;
+  const normalized = agent?.trim();
+  return normalized ? normalized : undefined;
 }
 
 export type UsageRoute = "gatewayUsage" | "requestLog";
 
 /** 统计表里点一行，切到「请求」页签并按它筛选：Agent、供应商（id 与显示名）或模型，时间段跟着统计页。 */
 export type RequestLogFocus = {
-  agent?: "codex" | "claude" | "grok";
+  agent?: string;
   relayId?: string;
   relayLabel?: string;
   /** 点的是「未知」供应商行（请求没有供应商归属）；relayId 为空时靠它区分于「全部供应商」。 */
@@ -27,8 +28,13 @@ export function openRequestLog(focus: RequestLogFocus) {
   window.dispatchEvent(new CustomEvent<RequestLogFocus>(OPEN_REQUESTS_EVENT, { detail: focus }));
 }
 
-export function onOpenRequestLog(handler: (focus: RequestLogFocus) => void): () => void {
-  const listener = (event: Event) => handler((event as CustomEvent<RequestLogFocus>).detail ?? {});
+export function onOpenRequestLog(
+  // 保持与 App.tsx 既有 state 签名的静态类型兼容，同时运行时透传任意非空 agent ID。
+  handler: (focus: Omit<RequestLogFocus, "agent"> & { agent?: "codex" | "claude" | "grok" }) => void,
+): () => void {
+  const listener = (event: Event) => handler(
+    ((event as CustomEvent<RequestLogFocus>).detail ?? {}) as Omit<RequestLogFocus, "agent"> & { agent?: "codex" | "claude" | "grok" },
+  );
   window.addEventListener(OPEN_REQUESTS_EVENT, listener);
   return () => window.removeEventListener(OPEN_REQUESTS_EVENT, listener);
 }

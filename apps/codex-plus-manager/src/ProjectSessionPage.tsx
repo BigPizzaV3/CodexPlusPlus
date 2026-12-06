@@ -5,7 +5,7 @@ import { matchesManagementQuery, sessionArchiveFilter, sessionGroups, type Local
 import { relativeTime } from "./gateway-model";
 import { ManagementDrawer, PageButton as Button } from "./ManagementPages";
 import { SessionRelocateDrawer, type SessionRelocationRequest } from "./SessionRelocateDrawer";
-import { CxBadge, CxBanner, CxCard, CxEmpty, CxRow, CxToolbar } from "./cx-layout";
+import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxToolbar } from "./cx-layout";
 import { TopbarActions } from "./TopbarActions";
 import "./ManagementPages.css";
 
@@ -102,8 +102,17 @@ export function ProjectSessionPage({
   const [selected, setSelected] = useState<Map<string, ManagedSession>>(new Map());
   const [detail, setDetail] = useState<ManagedSession | null>(null);
   const [projectLoading, setProjectLoading] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(searchTimer.current), []);
+  const refreshList = async (offset?: number, filter?: LocalSessionFilter) => {
+    setRefreshing(true);
+    try {
+      await onRefresh(offset, filter);
+    } finally {
+      setRefreshing(false);
+    }
+  };
   const all = sessions?.sessions || [];
   // 后端结果到来之前，先在当前页里按新输入的词筛一遍，输入时列表立即跟着变。
   const visible = all.filter((session) => matchesManagementQuery([session.title, session.cwd, session.id, session.modelProvider], query));
@@ -120,6 +129,7 @@ export function ProjectSessionPage({
   const showArchive = (view: SessionArchiveView) => {
     if (view === archiveView) return;
     setArchiveView(view);
+    setSelected(new Map());
     clearTimeout(searchTimer.current);
     void onRefresh(0, filterFor(query, view));
   };
@@ -196,16 +206,16 @@ export function ProjectSessionPage({
   const page = sessions ? Math.floor(sessions.offset / pageSize) + 1 : 0;
   const searching = Boolean(query.trim());
   const empty = !sessions
-    ? <CxEmpty title={t("正在读取会话…")}><Button className="cx-secondary" onClick={() => void onRefresh()}>{t("刷新")}</Button></CxEmpty>
+    ? <CxLoading label={t("正在读取会话…")} />
     : searching
       ? <CxEmpty title={t("没有匹配的会话")} detail={t("已在全部会话里搜索标题、目录和会话 ID。")}><Button className="cx-secondary" onClick={() => search("")}>{t("清除搜索")}</Button></CxEmpty>
       : archiveView === "archived"
         ? <CxEmpty title={t("没有已归档的会话")}><Button className="cx-secondary" onClick={() => showArchive("active")}>{t("查看未归档")}</Button></CxEmpty>
-        : <CxEmpty title={t("还没有会话")} detail={t("在 Codex 里开始对话后，会话会出现在这里。")}><Button className="cx-secondary" onClick={() => void onRefresh()}>{t("刷新")}</Button></CxEmpty>;
+        : <CxEmpty title={t("还没有会话")} detail={t("在 Codex 里开始对话后，会话会出现在这里。")}><Button className="cx-secondary" onClick={() => void refreshList()}>{t("刷新")}</Button></CxEmpty>;
   // 参照 Cursor 的列表：工具条（搜索 + 视图 + 选择）→ 按项目分节、每个会话一行 → 分页；修复与维护收成底部一条折叠区。
   return <div className="mg-page cx-page mg-session-page">
     <TopbarActions>
-      <Button className="cx-secondary" onClick={() => void onRefresh()} title={t("刷新列表")} aria-label={t("刷新列表")}><RefreshCw size={14} aria-hidden="true" />{t("刷新")}</Button>
+      <Button className="cx-secondary" disabled={refreshing} onClick={() => void refreshList()} title={t("刷新列表")} aria-label={t("刷新列表")}><RefreshCw size={14} aria-hidden="true" className={refreshing ? "animate-spin" : undefined} />{t("刷新")}</Button>
     </TopbarActions>
     <CxToolbar query={query} onQuery={search} placeholder={t("搜索标题、目录或会话 ID")}>
       <div className="cx-session-mode" role="group" aria-label={t("归档状态")}>
@@ -249,14 +259,14 @@ export function ProjectSessionPage({
         </header>
         <div id={groupId} hidden={!open}>
           {open ? <CxCard>{group.sessions.map((session) => <SessionRow key={session.id}
-            icon={selection ? <input type="checkbox" aria-label={tf("选择会话：{0}", [session.title || session.id])} checked={selected.has(session.id)} onChange={() => toggle(session)} /> : undefined}
+            icon={selection ? <input type="checkbox" aria-label={tf("选择会话：{0}", [session.title || session.id])} checked={selected.has(session.id)} onClick={(event) => event.stopPropagation()} onChange={() => toggle(session)} /> : undefined}
             title={session.title || t("未命名会话")}
             badges={session.archived ? <CxBadge>{t("已归档")}</CxBadge> : undefined}
             detail={<span title={mode === "time" ? session.cwd : `model_provider = ${session.modelProvider || "openai"}`}>{mode === "time" ? session.cwd || t("未记录项目路径") : sessionProviderLabel(session.modelProvider)}</span>}
             updatedAtMs={session.updatedAtMs}
             now={now}
             selected={selection && selected.has(session.id)}
-            onOpen={selection ? undefined : () => setDetail(session)}
+            onOpen={selection ? () => toggle(session) : () => setDetail(session)}
             copied={copied === session.id}
             copyFailed={copyFailed === session.id}
             onCopy={() => copyResume(session)}
@@ -264,16 +274,17 @@ export function ProjectSessionPage({
         </div>
       </section>;
     })}
-    <div className="cx-session-pagination">
-      <span>{sessions ? tf("第 {0} 页 · 共 {1} 个会话", [page, sessions.totalCount]) : t("正在读取…")}</span>
+    {sessions && visible.length ? <div className="cx-session-pagination">
+      <span>{tf("第 {0} 页 · 共 {1} 个会话", [page, sessions.totalCount])}</span>
       <Button className="cx-secondary" onClick={() => void onRefresh(Math.max(0, (sessions?.offset || 0) - pageSize))} disabled={!sessions || !sessions.offset}><ArrowLeft size={14} aria-hidden="true" />{t("上一页")}</Button>
       <Button className="cx-secondary" onClick={() => void onRefresh((sessions?.offset || 0) + pageSize)} disabled={!sessions?.hasMore}>{t("下一页")}<ArrowRight size={14} aria-hidden="true" /></Button>
-    </div>
+    </div> : null}
     {repairPanel}
     {relocation ? <SessionRelocateDrawer request={relocation} onClose={() => setRelocation(null)} onDone={(message, ok) => void relocated(message, ok)} /> : null}
     {detail ? <ManagementDrawer title={detail.title || t("未命名会话")} onClose={() => setDetail(null)} footer={<>
-      <Button className="mg-button" onClick={() => void copy(`id:${detail.id}`, detail.id)}>{copied === `id:${detail.id}` ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{copied === `id:${detail.id}` ? t("已复制") : copyFailed === `id:${detail.id}` ? t("复制失败") : t("复制会话 ID")}</Button>
-      <Button className="mg-button" danger onClick={() => void deleteOne(detail)}><Trash2 size={14} aria-hidden="true" />{t("删除会话")}</Button>
+      <Button className="cx-secondary" onClick={() => copyResume(detail)}>{copied === detail.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{copied === detail.id ? t("已复制") : copyFailed === detail.id ? t("复制失败") : t("复制恢复命令")}</Button>
+      <Button className="cx-secondary" onClick={() => void copy(`id:${detail.id}`, detail.id)}>{copied === `id:${detail.id}` ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{copied === `id:${detail.id}` ? t("已复制") : copyFailed === `id:${detail.id}` ? t("复制失败") : t("复制会话 ID")}</Button>
+      <Button className="cx-secondary" danger onClick={() => void deleteOne(detail)}><Trash2 size={14} aria-hidden="true" />{t("删除会话")}</Button>
     </>}><dl className="mg-detail"><dt>{t("会话 ID")}</dt><dd>{detail.id}</dd><dt>{t("项目目录")}</dt><dd>{detail.cwd || "—"}</dd><dt>{t("模型供应商")}</dt><dd title={`model_provider = ${detail.modelProvider || "openai"}`}>{sessionProviderLabel(detail.modelProvider)}</dd><dt>{t("状态")}</dt><dd>{detail.archived ? t("已归档") : t("未归档")}</dd><dt>{t("数据库")}</dt><dd>{detail.dbPath || "—"}</dd></dl></ManagementDrawer> : null}
   </div>;
 }

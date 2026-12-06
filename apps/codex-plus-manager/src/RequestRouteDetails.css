@@ -27,6 +27,26 @@
 .request-route-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-inline-end: 5px; }
 .request-route-context-bar { height: 4px; border-radius: 4px; overflow: hidden; background: hsl(var(--muted)); }
 .request-route-context-bar i { display: block; height: 100%; background: hsl(var(--primary)); }
+.request-route-story { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; counter-reset: story; }
+.request-route-story > li { counter-increment: story; display: grid; grid-template-columns: 19px minmax(0, 1fr); gap: 7px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.request-route-story > li::before { content: counter(story); border-radius: 50%; background: hsl(var(--muted)); font-size: 10px; font-weight: 700; text-align: center; height: 17px; line-height: 17px; }
+.request-route-story > li[data-success="true"]::before { color: hsl(var(--status-success)); background: hsl(var(--status-success) / .12); }
+.request-route-story > li[data-success="false"]::before { color: hsl(var(--destructive)); background: hsl(var(--destructive) / .12); }
+.request-route-story small { display: block; color: hsl(var(--muted-foreground)); }
+.request-route-waterfall { border-top: 1px solid hsl(var(--border)); padding-block: 6px; font-size: 11px; }
+.request-route-waterfall summary { cursor: pointer; }
+.request-route-waterfall summary h4 { display: inline; }
+.request-route-waterfall summary strong { float: inline-end; font-variant-numeric: tabular-nums; }
+.request-route-waterfall .request-route-duration-bar { margin-block: 6px; }
+.request-route-waterfall-rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 4px 10px; margin-top: 6px; }
+.request-route-waterfall-rows > div { display: flex; gap: 6px; justify-content: space-between; }
+.request-route-waterfall-rows > div i { display: inline-block; width: 6px; height: 6px; margin-inline-end: 4px; border-radius: 50%; background: var(--phase-color); }
+.request-route-waterfall-rows small { grid-column: 1 / -1; }
+.request-route-waterfall [data-stage] { --phase-color: hsl(var(--primary)); }
+.request-route-waterfall [data-stage="prepare"] { --phase-color: hsl(var(--status-warning)); }
+.request-route-waterfall [data-stage="body"] { --phase-color: hsl(202 72% 49%); }
+.request-route-waterfall [data-stage="transfer"], .request-route-waterfall [data-stage="finish"] { --phase-color: hsl(var(--status-success)); }
+.request-route-waterfall .request-route-duration-bar > i[data-stage] { background: var(--phase-color); }
 @media (max-width: 640px) {
   .request-route-steps li { grid-template-columns: auto minmax(0, 1fr); }
   .request-route-steps li > small, .request-route-steps li > time { grid-column: 2; }

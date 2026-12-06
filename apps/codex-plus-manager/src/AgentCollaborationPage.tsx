@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, ArrowRightLeft, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Loader2, Play, RefreshCw, Square } from "lucide-react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { AlertTriangle, ArrowRightLeft, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FolderOpen, Loader2, Play, RefreshCw, Square } from "lucide-react";
 import { TopbarActions } from "./TopbarActions";
 import { AppSelect } from "./AppSelect";
 import { Switch } from "./gateway-ui";
@@ -113,6 +114,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const [mcpLoading, setMcpLoading] = useState(false);
   const [mcpError, setMcpError] = useState("");
   const [copied, setCopied] = useState("");
+  const [debugOpen, setDebugOpen] = useState(false);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const mounted = useRef(false);
   const lifecycle = useRef(0);
@@ -174,11 +176,14 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   }, [refresh]);
 
   const hasUnfinishedTasks = snapshot?.tasks.some(unfinished) ?? false;
+  useEffect(() => {
+    if (hasUnfinishedTasks) setDebugOpen(true);
+  }, [hasUnfinishedTasks]);
   // 空闲时也接收其他 MCP 客户端提交的任务，发现活跃任务后缩短刷新间隔；窗口不可见时暂停，重新可见时补一轮。
   usePolling(refresh, hasUnfinishedTasks ? 2000 : 10000, { immediate: false });
 
-  const mutate = async (action: string, payload: unknown, onSuccess?: (next: Snapshot) => void) => {
-    if (!mounted.current || busyRef.current) return;
+  const mutate = async (action: string, payload: unknown, onSuccess?: (next: Snapshot) => void): Promise<boolean> => {
+    if (!mounted.current || busyRef.current) return false;
     busyRef.current = true;
     const epoch = lifecycle.current;
     // 写操作开始后，之前的只读响应即使较晚到达也不能覆盖新状态。
@@ -190,15 +195,17 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     if (refreshesCodex) setRuntime(null);
     try {
       const next = await invoke<Snapshot>("agent_collaboration_request", { action, payload });
-      if (!mounted.current || lifecycle.current !== epoch || sequence !== requestSequence.current) return;
+      if (!mounted.current || lifecycle.current !== epoch || sequence !== requestSequence.current) return false;
       applySnapshot(next, action === "save_config");
       setReadError("");
       onSuccess?.(next);
+      return true;
     } catch (error) {
       if (mounted.current && lifecycle.current === epoch) {
         setActionError(errorText(error));
         if (refreshesCodex) setRuntime({ status: "error", message: errorText(error), reloadSucceeded: false, toolsReady: false, toolCount: 0, threadVerified: false, cacheRefreshed: false });
       }
+      return false;
     } finally {
       if (mounted.current && lifecycle.current === epoch) {
         busyRef.current = false;
@@ -239,14 +246,14 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const saveRequested = useRef(false);
   const [saveTick, setSaveTick] = useState(0);
   const requestSave = () => { saveRequested.current = true; setSaveTick((tick) => tick + 1); };
-  const saveConfig = (silent = false) => {
+  const saveConfig = async (silent = false): Promise<boolean> => {
     const invalid = draft.agents.find((agent) => agent.executable.trim() && !absolutePath(agent.executable));
-    if (invalid) { setActionError(tf("请填写 {0} 可执行文件的绝对路径。", [invalid.name])); return; }
+    if (invalid) { setActionError(tf("请填写 {0} 可执行文件的绝对路径。", [invalid.name])); return false; }
     if (parsedRuntimeMinutes(runtimeText) === null) {
       setActionError(tf("单个任务运行上限需填写 1 到 {0} 之间的整数分钟。", [maxRuntimeMinutesLimit]));
-      return;
+      return false;
     }
-    void mutate("save_config", { ...draft, agents: draft.agents.map((agent) => ({ ...agent, executable: agent.executable.trim(), model: agent.model.trim() })) }, () => {
+    return mutate("save_config", { ...draft, agents: draft.agents.map((agent) => ({ ...agent, executable: agent.executable.trim(), model: agent.model.trim() })) }, () => {
       if (!silent) setNotice(t("子 Agent 设置已保存。"));
       setMcpConfig(null);
       setCopied("");
@@ -256,7 +263,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   useEffect(() => {
     if (!saveRequested.current || busyRef.current || !snapshot) return;
     saveRequested.current = false;
-    if (dirtyRef.current) saveConfig(true);
+    if (dirtyRef.current) void saveConfig(true);
     // saveConfig 每次渲染都是新的，只在请求保存或忙碌结束时触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saveTick, busy, snapshot]);
@@ -295,9 +302,9 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     .filter(({ state }) => state.active > 0);
   const runtimeRefreshing = busy === "connect_codex" || busy === "refresh_codex";
   const runtimeSucceeded = runtimeReady(runtime);
-  const connectCodex = () => {
-    if (dirtyRef.current) { setActionError(t("请先保存子 Agent 设置，再接入 Codex。")); return; }
-    void mutate("connect_codex", {}, (next) => {
+  const connectCodex = async () => {
+    if (dirtyRef.current && !(await saveConfig(true))) return;
+    await mutate("connect_codex", {}, (next) => {
       if (next.integration?.status === "connected") {
         setNotice(runtimeReady(next.runtime)
           ? t("已接入配置，Codex 工具已刷新。刷新后的工具从下一轮消息起可用。")
@@ -307,12 +314,21 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       }
     });
   };
-  const refreshCodex = () => {
-    if (dirtyRef.current) { setActionError(t("请先保存子 Agent 设置，再刷新 Codex 工具。")); return; }
-    void mutate("refresh_codex", {}, (next) => {
+  const refreshCodex = async () => {
+    if (dirtyRef.current && !(await saveConfig(true))) return;
+    await mutate("refresh_codex", {}, (next) => {
       if (runtimeReady(next.runtime)) setNotice(t("Codex 工具已刷新。刷新后的工具从下一轮消息起可用。"));
       else if (!next.runtime) setActionError(t("未取得 Codex 工具刷新结果，请重试或手动重新加载 MCP。"));
     });
+  };
+  const pickWorkDir = async () => {
+    try {
+      const picked = await openDialog({ directory: true, multiple: false, title: t("选择工作目录") });
+      const selectedPath = Array.isArray(picked) ? picked[0] : picked;
+      if (typeof selectedPath === "string" && mounted.current) setCwd(selectedPath);
+    } catch (error) {
+      if (mounted.current) setActionError(errorText(error));
+    }
   };
 
   const submitTask = (event: FormEvent) => {
@@ -442,7 +458,17 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               title={agent.name}
             >
               <Switch disabled={!snapshot || busy === "save_config"} label={tf("启用 {0}", [agent.name])} on={agent.enabled} onToggle={() => { if (!agent.enabled) setOpenAgentId(agent.id); editAgent(agent.id, { enabled: !agent.enabled }, true); }} />
-              {agent.enabled ? (expanded ? <ChevronDown aria-hidden="true" className="cx-set-chevron" /> : <ChevronRight aria-hidden="true" className="cx-set-chevron" />) : <span className="cx-collab-chevron-space" />}
+              {agent.enabled ? (
+                <button
+                  aria-expanded={expanded}
+                  aria-label={expanded ? tf("收起 {0} 设置", [agent.name]) : tf("展开 {0} 设置", [agent.name])}
+                  className="mg-icon-button"
+                  onClick={(event) => { event.stopPropagation(); setOpenAgentId(expanded ? "" : agent.id); }}
+                  type="button"
+                >
+                  {expanded ? <ChevronDown aria-hidden="true" className="cx-set-chevron" /> : <ChevronRight aria-hidden="true" className="cx-set-chevron" />}
+                </button>
+              ) : <span className="cx-collab-chevron-space" />}
             </CxRow>
             {/* 关着的子 Agent 只留标题行；打开并展开后再显示它的路径、模型和并发。 */}
             {expanded ? <div className="cx-collab-agent-body">
@@ -484,7 +510,16 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             title={t("接入 Codex")}
             tooltip={snapshot?.integration?.home ? tf("Codex 配置目录：{0}", [snapshot.integration.home]) : snapshot?.integration?.configPath ? tf("Codex 配置文件：{0}", [snapshot.integration.configPath]) : undefined}
           >
-            <button type="button" className="cx-primary" disabled={!snapshot || Boolean(busy) || dirty} onClick={connectCodex}>{busy === "connect_codex" ? <Loader2 size={15} className="agent-collaboration-spin" /> : <ArrowRightLeft size={15} />}{busy === "connect_codex" ? t("接入并刷新中…") : t("一键接入并刷新")}</button>
+            <button
+              type="button"
+              className="cx-primary"
+              disabled={!snapshot || Boolean(busy)}
+              onClick={() => void connectCodex()}
+              title={!snapshot ? t("正在读取协作配置。") : busy ? t("正在执行其他操作，请稍候") : dirty ? t("将先自动保存当前设置，再接入并刷新 Codex 工具") : undefined}
+            >
+              {busy === "connect_codex" || busy === "save_config" ? <Loader2 size={15} className="agent-collaboration-spin" /> : <ArrowRightLeft size={15} />}
+              {busy === "connect_codex" ? t("接入并刷新中…") : t("一键接入并刷新")}
+            </button>
           </CxRow>
           <CxRow
             badges={<CxBadge tone={runtimeTone}>{runtimeTitle}</CxBadge>}
@@ -500,7 +535,16 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               t("刷新后的工具从下一轮消息起可用，当前正在进行的回合不会中途增加工具。也可手动重新加载 MCP 或开启新对话。"),
             ].filter(Boolean).join("\n")}
           >
-            <button type="button" className="cx-secondary" disabled={!snapshot || Boolean(busy) || dirty} onClick={refreshCodex}>{busy === "refresh_codex" ? <Loader2 size={14} className="agent-collaboration-spin" /> : <RefreshCw size={14} />}{busy === "refresh_codex" ? t("刷新中…") : t("刷新工具")}</button>
+            <button
+              type="button"
+              className="cx-secondary"
+              disabled={!snapshot || Boolean(busy)}
+              onClick={() => void refreshCodex()}
+              title={!snapshot ? t("正在读取协作配置。") : busy ? t("正在执行其他操作，请稍候") : dirty ? t("将先自动保存当前设置，再刷新 Codex 工具") : undefined}
+            >
+              {busy === "refresh_codex" ? <Loader2 size={14} className="agent-collaboration-spin" /> : <RefreshCw size={14} />}
+              {busy === "refresh_codex" ? t("刷新中…") : t("刷新工具")}
+            </button>
           </CxRow>
           <details className="cx-set-disclosure agent-collaboration-manual"><summary>{t("手动接入与配置导出")}<span className="cx-set-summary-hint">{t("也可以复制配置，合并到对应客户端的 MCP 设置后重新连接。")}</span></summary><div className="cx-set-block agent-collaboration-manual-body">
             <button type="button" className="cx-secondary" disabled={mcpLoading || !snapshot || Boolean(busy)} onClick={() => void loadMcpConfig()}>{mcpLoading ? <Loader2 size={14} className="agent-collaboration-spin" /> : <Copy size={14} />}{mcpLoading ? t("读取中…") : mcpConfig ? t("重新生成配置") : t("生成手动配置")}</button>
@@ -508,17 +552,32 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             {copied && <p className="cx-set-notice" role="status"><CheckCircle2 size={14} />{tf("{0}已复制。", [copied])}</p>}
             {mcpConfig && <div className="agent-collaboration-mcp-configs">
               {[{ label: t("Codex 配置"), value: mcpConfig.codexToml }, { label: t("Claude 配置"), value: mcpConfig.claudeJson }].map((item) => <div className="agent-collaboration-mcp-code" key={item.label}><div><h3>{item.label}</h3><button type="button" className="cx-secondary" onClick={() => void copyText(item.value, item.label)}>{copied === item.label ? <Check size={14} /> : <Copy size={14} />}{t("复制")}</button></div><pre tabIndex={0} aria-label={item.label}>{item.value}</pre></div>)}
-              <details className="agent-collaboration-mcp-command"><summary>{t("其他 MCP 客户端的启动参数")}</summary><pre tabIndex={0}>{JSON.stringify({ command: mcpConfig.command, args: mcpConfig.args }, null, 2)}</pre></details>
+              <details className="agent-collaboration-mcp-command">
+                <summary>{t("其他 MCP 客户端的启动参数")}</summary>
+                <div className="agent-collaboration-mcp-code">
+                  <div>
+                    <span />
+                    <button type="button" className="cx-secondary" onClick={() => void copyText(JSON.stringify({ command: mcpConfig.command, args: mcpConfig.args }, null, 2), t("启动参数"))}>
+                      {copied === t("启动参数") ? <Check size={14} /> : <Copy size={14} />}{t("复制")}
+                    </button>
+                  </div>
+                  <pre tabIndex={0} aria-label={t("其他 MCP 客户端的启动参数")}>{JSON.stringify({ command: mcpConfig.command, args: mcpConfig.args }, null, 2)}</pre>
+                </div>
+              </details>
             </div>}
           </div></details>
         </CxCard>
       </CxSection>
 
       <CxSection count={tasks.length} title={<span title={t("日常任务直接在 Codex 对话中交给子 Agent。这里用于检查执行情况，或单独发送调试任务。")}>{t("调试与任务记录")}</span>}>
-      <details className="agent-collaboration-debug cx-collab-debug"><summary>{hasUnfinishedTasks ? <span className="agent-collaboration-status" data-status="running">{t("有任务执行中")}</span> : t("发送调试任务、查看任务结果")}</summary><div className="agent-collaboration-debug-body">
+      <details
+        className="agent-collaboration-debug cx-collab-debug"
+        open={debugOpen}
+        onToggle={(event) => setDebugOpen(event.currentTarget.open)}
+      ><summary>{hasUnfinishedTasks ? <span className="agent-collaboration-status" data-status="running">{t("有任务执行中")}</span> : t("发送调试任务、查看任务结果")}</summary><div className="agent-collaboration-debug-body">
       <section className="agent-collaboration-section" aria-labelledby="agent-collaboration-create-title">
         <div className="agent-collaboration-section-head"><div><h2 id="agent-collaboration-create-title">{continuation ? t("继续调试对话") : t("发送调试任务")}</h2><p>{t("任务可以访问所选工作目录，请先完成目标 CLI 的登录。")}</p></div></div>
-        {continuation && <div className="agent-collaboration-continuation"><div><strong>{tf("续聊 {0} 的任务", [agentName(continuation.agentId)])}</strong><span>{continuation.prompt}</span><small>{tf("任务 {0} · 沿用原会话与工作目录", [continuation.id])}</small></div><button type="button" className="mg-button" disabled={busy === "submit"} onClick={() => { setContinueTaskId(""); setPrompt(""); }}>{t("返回新任务")}</button></div>}
+        {continuation && <div className="agent-collaboration-continuation"><div><strong>{tf("续聊 {0} 的任务", [agentName(continuation.agentId)])}</strong><span>{continuation.prompt}</span><small>{tf("任务 {0} · 沿用原会话与工作目录", [continuation.id])}</small></div><button type="button" className="cx-secondary" disabled={busy === "submit"} onClick={() => { setContinueTaskId(""); setPrompt(""); }}>{t("返回新任务")}</button></div>}
         <form className="agent-collaboration-form" onSubmit={submitTask}>
           <div className="agent-collaboration-form-row">
             <div className="mg-field"><span>{t("执行 Agent")}</span><AppSelect
@@ -530,10 +589,18 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               placeholder={t("请先启用一个 CLI")}
               value={targetId}
             /></div>
-            <label className="mg-field" htmlFor="agent-collaboration-cwd"><span>{t("工作目录")}</span><input id="agent-collaboration-cwd" value={targetCwd} disabled={Boolean(continuation) || busy === "submit"} placeholder="/absolute/path/to/project" spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => setCwd(event.target.value)} /></label>
+            <label className="mg-field" htmlFor="agent-collaboration-cwd">
+              <span>{t("工作目录")}</span>
+              <div className="mg-input-action">
+                <input id="agent-collaboration-cwd" value={targetCwd} disabled={Boolean(continuation) || busy === "submit"} placeholder="/absolute/path/to/project" spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => setCwd(event.target.value)} />
+                <button type="button" className="cx-secondary" disabled={Boolean(continuation) || busy === "submit"} onClick={() => void pickWorkDir()} title={t("选择工作目录")} aria-label={t("选择工作目录")}>
+                  <FolderOpen size={14} aria-hidden="true" />{t("选择目录")}
+                </button>
+              </div>
+            </label>
           </div>
           <label className="mg-field" htmlFor="agent-collaboration-prompt"><span>{continuation ? t("追加任务或问题") : t("任务内容")}</span><textarea id="agent-collaboration-prompt" ref={promptRef} rows={4} value={prompt} disabled={busy === "submit"} placeholder={continuation ? t("基于刚才的结果，继续…") : t("描述目标、需要检查的文件，以及希望返回的结果…")} onChange={(event) => setPrompt(event.target.value)} /></label>
-          <div className="agent-collaboration-form-footer"><p className="agent-collaboration-hint" id="agent-collaboration-submit-hint">{formDisabledReason || (targetQueue.willQueue ? tf("此 Agent 还有 {0} 个任务未结束，新任务会排队，前面的结束后按提交顺序自动启动。", [targetQueue.active]) : targetQueue.running ? tf("此 Agent 正在执行 {0} 个任务（同时最多 {1} 个），新任务会直接并发启动。", [targetQueue.running, targetQueue.concurrency]) : t("新任务会创建 CLI 会话。已有任务可在结果区选择“继续该任务”。"))}{!formDisabledReason && sameCwdRunning > 0 ? ` ${tf("同一工作目录已有 {0} 个任务在运行，并发执行可能互相修改相同文件，建议使用不同的工作目录。", [sameCwdRunning])}` : null}</p><button type="submit" className="mg-button mg-primary" aria-describedby="agent-collaboration-submit-hint" disabled={Boolean(busy) || Boolean(formDisabledReason) || !prompt.trim() || !targetCwd.trim()}>{busy === "submit" ? <Loader2 size={15} className="agent-collaboration-spin" /> : <Play size={15} />}{busy === "submit" ? t("提交中…") : continuation ? t("发送并续聊") : t("提交任务")}</button></div>
+          <div className="agent-collaboration-form-footer"><p className="agent-collaboration-hint" id="agent-collaboration-submit-hint">{formDisabledReason || (targetQueue.willQueue ? tf("此 Agent 还有 {0} 个任务未结束，新任务会排队，前面的结束后按提交顺序自动启动。", [targetQueue.active]) : targetQueue.running ? tf("此 Agent 正在执行 {0} 个任务（同时最多 {1} 个），新任务会直接并发启动。", [targetQueue.running, targetQueue.concurrency]) : t("新任务会创建 CLI 会话。已有任务可在结果区选择“继续该任务”。"))}{!formDisabledReason && sameCwdRunning > 0 ? ` ${tf("同一工作目录已有 {0} 个任务在运行，并发执行可能互相修改相同文件，建议使用不同的工作目录。", [sameCwdRunning])}` : null}</p><button type="submit" className="cx-primary" aria-describedby="agent-collaboration-submit-hint" disabled={Boolean(busy) || Boolean(formDisabledReason) || !prompt.trim() || !targetCwd.trim()}>{busy === "submit" ? <Loader2 size={15} className="agent-collaboration-spin" /> : <Play size={15} />}{busy === "submit" ? t("提交中…") : continuation ? t("发送并续聊") : t("提交任务")}</button></div>
         </form>
       </section>
 
@@ -545,13 +612,45 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           </ul>
           {selected && <div className="agent-collaboration-task-detail" key={selected.id}>
             <div className="agent-collaboration-detail-head"><div><h3>{agentName(selected.agentId)}</h3><span className="agent-collaboration-status" data-status={selected.status} role="status">{selected.cancelRequested && unfinished(selected) ? t("正在取消…") : statusLabel(selected.status)}</span></div><div className="agent-collaboration-detail-actions">
-              {unfinished(selected) ? <button type="button" className="mg-button" disabled={Boolean(busy) || selected.cancelRequested} onClick={() => void mutate("cancel", { id: selected.id }, () => setNotice(t("已请求取消任务，状态将在任务停止后更新。")))}><Square size={13} />{busy === "cancel" || selected.cancelRequested ? t("正在取消…") : t("取消任务")}</button> : selected.status === "completed" && Boolean(selected.sessionId) && <button type="button" className="mg-button" disabled={Boolean(busy)} onClick={() => continueTask(selected)}>{t("继续该任务")}</button>}
+              {unfinished(selected) ? <button type="button" className="cx-secondary" disabled={Boolean(busy) || selected.cancelRequested} onClick={() => void mutate("cancel", { id: selected.id }, () => setNotice(t("已请求取消任务，状态将在任务停止后更新。")))}><Square size={13} />{busy === "cancel" || selected.cancelRequested ? t("正在取消…") : t("取消任务")}</button> : selected.status === "completed" && Boolean(selected.sessionId) && <button type="button" className="cx-secondary" disabled={Boolean(busy)} onClick={() => continueTask(selected)}>{t("继续该任务")}</button>}
             </div></div>
             <dl className="agent-collaboration-task-meta"><dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd><dt>{t("任务 ID")}</dt><dd>{selected.id}</dd><dt>{t("更新时间")}</dt><dd>{formatTime(selected.updatedAtMs)}</dd>{selected.sessionId && <><dt>{t("会话 ID")}</dt><dd>{selected.sessionId}</dd></>}{selected.parentTaskId && <><dt>{t("接续任务")}</dt><dd>{selected.parentTaskId}</dd></>}</dl>
-            <div className="agent-collaboration-output"><h4>{t("任务内容")}</h4><pre tabIndex={0}>{selected.prompt}</pre></div>
-            {selected.progress && <div className="agent-collaboration-output"><h4>{t("执行进度")}</h4><pre tabIndex={0} aria-label={t("执行进度")}>{selected.progress}</pre></div>}
-            {selected.answer && <div className="agent-collaboration-output"><h4>{t("结果")}</h4><pre tabIndex={0} aria-label={t("任务结果")}>{selected.answer}</pre></div>}
-            {selected.error && <div className="agent-collaboration-output agent-collaboration-output-error"><h4>{t("错误信息")}</h4><pre tabIndex={0} aria-label={t("任务错误")}>{selected.error}</pre></div>}
+            <div className="agent-collaboration-output">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <h4>{t("任务内容")}</h4>
+                <button type="button" className="cx-secondary" style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }} onClick={() => void copyText(selected.prompt, `prompt:${selected.id}`)}>
+                  {copied === `prompt:${selected.id}` ? <Check size={12} /> : <Copy size={12} />}{copied === `prompt:${selected.id}` ? t("已复制") : t("复制")}
+                </button>
+              </div>
+              <pre tabIndex={0} aria-label={t("任务内容")}>{selected.prompt}</pre>
+            </div>
+            {selected.progress && <div className="agent-collaboration-output">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <h4>{t("执行进度")}</h4>
+                <button type="button" className="cx-secondary" style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }} onClick={() => void copyText(selected.progress, `progress:${selected.id}`)}>
+                  {copied === `progress:${selected.id}` ? <Check size={12} /> : <Copy size={12} />}{copied === `progress:${selected.id}` ? t("已复制") : t("复制")}
+                </button>
+              </div>
+              <pre tabIndex={0} aria-label={t("执行进度")}>{selected.progress}</pre>
+            </div>}
+            {selected.answer && <div className="agent-collaboration-output">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <h4>{t("结果")}</h4>
+                <button type="button" className="cx-secondary" style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }} onClick={() => void copyText(selected.answer, `answer:${selected.id}`)}>
+                  {copied === `answer:${selected.id}` ? <Check size={12} /> : <Copy size={12} />}{copied === `answer:${selected.id}` ? t("已复制") : t("复制")}
+                </button>
+              </div>
+              <pre tabIndex={0} aria-label={t("任务结果")}>{selected.answer}</pre>
+            </div>}
+            {selected.error && <div className="agent-collaboration-output agent-collaboration-output-error">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <h4>{t("错误信息")}</h4>
+                <button type="button" className="cx-secondary" style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }} onClick={() => void copyText(selected.error, `error:${selected.id}`)}>
+                  {copied === `error:${selected.id}` ? <Check size={12} /> : <Copy size={12} />}{copied === `error:${selected.id}` ? t("已复制") : t("复制")}
+                </button>
+              </div>
+              <pre tabIndex={0} aria-label={t("任务错误")}>{selected.error}</pre>
+            </div>}
             {!selected.progress && !selected.answer && !selected.error && <p className="agent-collaboration-hint">{unfinished(selected) ? t("等待 CLI 返回输出…") : t("该任务没有返回文本输出。")}</p>}
             {!unfinished(selected) && (selected.status !== "completed" || !selected.sessionId) && <p className="agent-collaboration-hint">{t("只有已完成且有会话 ID 的任务可以续聊。可创建新任务继续处理。")}</p>}
           </div>}

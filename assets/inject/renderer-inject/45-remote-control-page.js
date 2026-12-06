@@ -413,11 +413,19 @@
         if (answer) await codexPlusRemoteRun("revokeDevice", { id: button.getAttribute("data-codex-remote-device") || "" });
         return;
       }
+      case "resetToken": {
+        const answer = await codexPlusAsk({
+          title: "更换本机访问令牌？",
+          message: "之前打开的本机访问页面会立刻失效，需要用新链接重新打开；已配对的手机不受影响。",
+          options: [{ value: "reset", label: "更换令牌" }],
+        });
+        if (answer?.value === "reset") await codexPlusRemoteRun("resetToken");
+        return;
+      }
       case "enable":
       case "disable":
       case "enableLan":
       case "disableLan":
-      case "resetToken":
       case "cancelPairing":
         await codexPlusRemoteRun(action);
         return;

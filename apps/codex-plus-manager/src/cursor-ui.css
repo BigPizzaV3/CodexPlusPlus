@@ -705,10 +705,22 @@
   background-color: hsl(var(--background) / 0.6);
 }
 
-:root .shell :is(input, textarea, select):focus-visible {
+:root .shell :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea, select):focus-visible {
   border-color: hsl(var(--ring) / 0.7);
   box-shadow: none;
   outline: 0;
+}
+
+/* ── 键盘焦点 ─────────────────────────────────────────────────── */
+
+.shell :is(button, a, summary, [role="button"], [role="switch"], [tabindex="0"]):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+:root :is(.shell, .modal-card, .gw-modal, .pf-modal) input:is([type="checkbox"], [type="radio"]):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 /* ── 页内目录：交给侧栏或直接去掉 ───────────────────────────── */
@@ -720,9 +732,15 @@
   gap: 16px;
 }
 
+:root .shell .settings-page {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
 :root .shell .sectioned-body {
   width: 100%;
   max-width: none;
+  min-width: 0;
 }
 
 /* 分段控件：与胶囊同一套灰阶。 */
@@ -917,6 +935,7 @@
 
 :root .shell .cx-section {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 8px;
 }
@@ -960,6 +979,7 @@
 
 :root .shell .cx-card {
   overflow: hidden;
+  min-width: 0;
   border-radius: var(--cx-radius);
   background: hsl(var(--card));
 }
@@ -2004,22 +2024,12 @@
 }
 
 :root :is(.pf-modal, .gw-modal, .modal-card) :is(
-  input[type="text"],
-  input[type="search"],
-  input[type="number"],
-  input[type="password"],
-  input[type="url"],
-  input:not([type]),
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
   textarea,
   select
 ):focus,
 :root :is(.pf-modal, .gw-modal, .modal-card) :is(
-  input[type="text"],
-  input[type="search"],
-  input[type="number"],
-  input[type="password"],
-  input[type="url"],
-  input:not([type]),
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
   textarea,
   select
 ):focus-visible {
@@ -2169,16 +2179,29 @@
   box-shadow: none;
 }
 
-/* 次要按钮（取消、关闭、重测等）：透明底 + 清晰描边。 */
-:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button:not(.bg-primary):not(.gw-primary-button):not(.gw-icon-button):not(.app-dialog-danger) {
+/* 次要按钮（取消、关闭、重测等）：透明底 + 清晰描边。保留 ghost（.text-muted-foreground）的无边框层级。 */
+:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button:not(.bg-primary):not(.gw-primary-button):not(.gw-icon-button):not(.app-dialog-danger):not(.text-muted-foreground) {
   border: 1px solid hsl(var(--input));
   background: transparent;
   color: hsl(var(--foreground));
 }
 
-:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button:not(.bg-primary):not(.gw-primary-button):not(.gw-icon-button):not(.app-dialog-danger):hover:not(:disabled) {
+:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button:not(.bg-primary):not(.gw-primary-button):not(.gw-icon-button):not(.app-dialog-danger):not(.text-muted-foreground):hover:not(:disabled) {
   border-color: hsl(var(--input));
   background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+/* 幽灵按钮（今日不再提示、跳过此版本、次级取消等）：无边框 + 次要文字色。 */
+:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button.text-muted-foreground:not(.bg-primary):not(.gw-primary-button):not(.gw-icon-button):not(.app-dialog-danger) {
+  border: 1px solid transparent;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+}
+
+:root :is(.pf-modal > .pf-foot, .gw-modal > footer, .modal-card .app-dialog-actions, .modal-card .confirm-modal-actions, .modal-card .modal-actions, .modal-card .update-dialog-actions, .modal-card > .toolbar) > button.text-muted-foreground:not(.bg-primary):not(.gw-primary-button):not(.gw-icon-button):not(.app-dialog-danger):hover:not(:disabled) {
+  border-color: transparent;
+  background: hsl(var(--accent) / 0.7);
   color: hsl(var(--foreground));
 }
 
@@ -2223,6 +2246,26 @@
   border-radius: 12px;
   background: hsl(var(--surface-raised));
   box-shadow: var(--shadow-xl);
+}
+
+@media (max-width: 900px) {
+  :root .shell {
+    grid-template-columns: 196px minmax(0, 1fr);
+  }
+
+  :root .shell .screen {
+    padding-inline: 20px;
+  }
+
+  :root.mac-titlebar .shell .screen > header.cx-page-head,
+  :root.mac-titlebar .shell .screen.management-screen > header.cx-page-head {
+    margin-inline: -20px;
+    padding-inline: calc(20px + (100% - min(100%, var(--cx-content))) / 2);
+  }
+
+  :root.mac-titlebar .shell .screen[data-settings-mode="true"] > header.cx-page-head {
+    padding-inline: calc(20px + (100% - min(100%, var(--cx-content-narrow))) / 2);
+  }
 }
 
 @media (max-width: 760px) {

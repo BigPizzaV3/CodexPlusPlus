@@ -12,14 +12,11 @@
 }
 
 :root .shell .ext-hero-lead {
-  overflow: hidden;
   min-width: 0;
   margin: 0;
   color: hsl(var(--muted-foreground));
   font-size: 12.5px;
   line-height: 1.5;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   cursor: default;
 }
 
@@ -297,9 +294,11 @@
 }
 
 :root .shell .cx-skill-failures {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   max-height: 120px;
   margin: 2px 0 0;
-  padding-left: 16px;
   overflow: auto;
 }
 

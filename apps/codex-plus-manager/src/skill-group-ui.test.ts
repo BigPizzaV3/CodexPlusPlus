@@ -870,10 +870,13 @@ test("background operation bursts coalesce local rescans and still perform a fin
   ui.unmount();
 });
 
-test("installed groups default closed and preserve interactions as new groups load", async () => {
+test("installed groups default open when few and preserve interactions as new groups load", async () => {
   const ui = createHarness(JSON.stringify({ names: ["Manual"] }));
   ui.render();
   assert.equal(ui.activeTab("已安装"), true);
+  // 分组数 <= 3 时默认展开，点击可收起再展开。
+  assert.equal(ui.groupHead("custom:Manual").props["aria-expanded"], true);
+  ui.groupHead("custom:Manual").props.onClick(); ui.render();
   assert.equal(ui.groupHead("custom:Manual").props["aria-expanded"], false);
   ui.groupHead("custom:Manual").props.onClick(); ui.render();
   await tick(); ui.render();
@@ -2222,7 +2225,10 @@ test("empty inventory, no-match search and long groups each get their own state"
   const ui = createHarness();
   ui.server.skills = Array.from({ length: 60 }, (_, index) => skill(`s${String(index).padStart(2, "0")}`, "big/repo@main"));
   ui.render(); await tick(); ui.render();
-  ui.groupHead("repo:big/repo").props.onClick(); ui.render();
+  // 只有 1 个分组（<= 3），默认已展开；若未展开则点击展开。
+  if (ui.groupHead("repo:big/repo").props["aria-expanded"] !== true) {
+    ui.groupHead("repo:big/repo").props.onClick(); ui.render();
+  }
   const rows = () => { const children: Element[] = []; const collect = (node: any) => {
     if (!node || typeof node !== "object") return; if (Array.isArray(node)) { node.forEach(collect); return; }
     children.push(node); node.children?.forEach(collect);

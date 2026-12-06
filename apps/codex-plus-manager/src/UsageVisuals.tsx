@@ -252,21 +252,37 @@ function UsageFlowDiagram({ flow, metric, names, filters, toggle }: {
           {flow.columns.flatMap((column, index) => column.map((node, slot) => <rect key={node.id} className="usage-flow-node-mark"
             data-tone={index === 1 ? slot % 5 : undefined} x={FLOW_X[index]} y={node.y} width={NODE_WIDTH} height={Math.max(1, node.height)} rx="2" />))}
         </svg>
-        {flow.columns.flatMap((column, index) => column.map(node => {
+        {flow.columns.flatMap((column, index) => {
           const dimension = USAGE_DIMENSIONS[index];
-          const label = name(dimension, node);
-          const provider = node.providerId === undefined ? "" : ` · ${names.providerId.get(node.providerId) ?? t("未知")}`;
-          const title = `${label}${provider} · ${numberText(node.value)} ${metricLabel(metric)}`;
-          const props = { "data-stage": index, title, className: "usage-flow-node",
-            style: { top: Math.min(FLOW_HEIGHT - 10, Math.max(10, node.y + node.height / 2)) } };
-          const contents = <><span>{label}</span><small>{numberText(node.value, true)}</small></>;
-          return node.key === undefined ? <div key={node.id} {...props} aria-label={title}>{contents}</div>
-            : <button key={node.id} {...props} type="button" aria-label={title} aria-pressed={filters[dimension] === node.key
-              && (node.providerId === undefined || filters.providerId === node.providerId)}
-              onClick={() => { setActive(undefined); toggle(dimension, node); }}
-              onFocus={() => setActive(node.id)} onBlur={() => setActive(undefined)}
-              onMouseEnter={() => setActive(node.id)} onMouseLeave={() => setActive(undefined)}>{contents}</button>;
-        }))}
+          // 纵向最小间距碰撞推开：避免小占比相邻节点标签重叠。
+          const minGap = 20;
+          const minTop = 10;
+          const maxTop = FLOW_HEIGHT - 10;
+          const tops = column.map(node => Math.min(maxTop, Math.max(minTop, node.y + node.height / 2)));
+          for (let i = 1; i < tops.length; i += 1) {
+            if (tops[i] < tops[i - 1] + minGap) tops[i] = tops[i - 1] + minGap;
+          }
+          if (tops.length && tops[tops.length - 1] > maxTop) {
+            tops[tops.length - 1] = maxTop;
+            for (let i = tops.length - 2; i >= 0; i -= 1) {
+              if (tops[i] > tops[i + 1] - minGap) tops[i] = Math.max(minTop, tops[i + 1] - minGap);
+            }
+          }
+          return column.map((node, slot) => {
+            const label = name(dimension, node);
+            const provider = node.providerId === undefined ? "" : ` · ${names.providerId.get(node.providerId) ?? t("未知")}`;
+            const title = `${label}${provider} · ${numberText(node.value)} ${metricLabel(metric)}`;
+            const props = { "data-stage": index, title, className: "usage-flow-node",
+              style: { top: tops[slot] } };
+            const contents = <><span>{label}</span><small>{numberText(node.value, true)}</small></>;
+            return node.key === undefined ? <div key={node.id} {...props} aria-label={title}>{contents}</div>
+              : <button key={node.id} {...props} type="button" aria-label={title} aria-pressed={filters[dimension] === node.key
+                && (node.providerId === undefined || filters.providerId === node.providerId)}
+                onClick={() => { setActive(undefined); toggle(dimension, node); }}
+                onFocus={() => setActive(node.id)} onBlur={() => setActive(undefined)}
+                onMouseEnter={() => setActive(node.id)} onMouseLeave={() => setActive(undefined)}>{contents}</button>;
+          });
+        })}
       </div>
     </div>
   </div>;

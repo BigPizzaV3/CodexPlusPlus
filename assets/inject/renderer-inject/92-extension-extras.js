@@ -168,15 +168,17 @@
         if (codexPlusTriggerState && !codexPlusTriggerState.editor.contains(document.activeElement)) hideCodexPlusTriggerHints();
       }, 150);
     };
+    const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
     const previous = window.__codexPlusInputTriggerHandlers;
     if (previous) {
       document.removeEventListener("input", previous.onInput, true);
+      window.removeEventListener?.("keydown", previous.onKeyDown, true);
       document.removeEventListener("keydown", previous.onKeyDown, true);
       document.removeEventListener("focusout", previous.onFocusOut, true);
     }
     window.__codexPlusInputTriggerHandlers = { onInput, onKeyDown, onFocusOut };
     document.addEventListener("input", onInput, true);
-    document.addEventListener("keydown", onKeyDown, true);
+    keyTarget.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("focusout", onFocusOut, true);
   }
 
@@ -215,6 +217,8 @@
     const dispose = codexPlusRegisterExtensionItem("shortcut", codexPlusRegistry.shortcuts, { ...definition, spec }, options);
     if (!codexPlusShortcutHandlerInstalled) {
       codexPlusShortcutHandlerInstalled = true;
+      const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
+      window.removeEventListener?.("keydown", window.__codexPlusShortcutHandler, true);
       document.removeEventListener("keydown", window.__codexPlusShortcutHandler, true);
       window.__codexPlusShortcutHandler = (event) => {
         if (event.isComposing || !codexPlusRegistry.shortcuts.size) return;
@@ -229,7 +233,7 @@
           result.value.catch((error) => codexPlusMarkExtensionFailure(item.scriptKey, `shortcut:${item.key}: ${String(error?.stack || error?.message || error)}`));
         }
       };
-      document.addEventListener("keydown", window.__codexPlusShortcutHandler, true);
+      keyTarget.addEventListener("keydown", window.__codexPlusShortcutHandler, true);
     }
     return dispose;
   }
@@ -323,7 +327,7 @@
   function codexPlusAsk(question = {}) {
     const run = () => new Promise((resolve) => {
       const options = (Array.isArray(question.options) && question.options.length ? question.options : [{ value: "ok", label: "确定" }])
-        .slice(0, 6)
+        .slice(0, 12)
         .map((option) => (typeof option === "object" && option ? { value: option.value ?? option.label, label: String(option.label ?? option.value) } : { value: option, label: String(option) }));
       const overlay = document.createElement("div");
       overlay.className = "codex-plus-ask-overlay";
@@ -344,11 +348,12 @@
         field.value = String(question.input.default ?? "");
         field.placeholder = String(question.input.placeholder ?? "");
       }
+      const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
       let timer = null;
       const finish = (answer) => {
         clearTimeout(timer);
         overlay.remove();
-        document.removeEventListener("keydown", onKey, true);
+        keyTarget.removeEventListener("keydown", onKey, true);
         resolve(answer);
       };
       const onKey = (event) => {
@@ -367,7 +372,7 @@
         const button = event.target.closest(".codex-plus-ask-option");
         if (button) finish({ value: options[Number(button.dataset.index)].value, text: field ? field.value : null });
       });
-      document.addEventListener("keydown", onKey, true);
+      keyTarget.addEventListener("keydown", onKey, true);
       installCodexPlusAskStyle();
       document.body.appendChild(overlay);
       (field || overlay.querySelector(".codex-plus-ask-option:last-child"))?.focus();
@@ -385,7 +390,7 @@
     style.id = "codex-plus-ask-style";
     markCodexPlusExtensionNode(style, "builtin-ask");
     style.textContent = `.codex-plus-ask-overlay{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35)}
-      .codex-plus-ask{width:min(440px,calc(100vw - 48px));display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:14px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 16px 48px rgba(0,0,0,.35);font-size:13px}
+      .codex-plus-ask{width:min(440px,calc(100vw - 48px));display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:14px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 16px 48px rgba(0,0,0,.28));font-size:13px}
       .codex-plus-ask-title{font-size:15px;font-weight:600}
       .codex-plus-ask-message{white-space:pre-wrap;opacity:.8;line-height:1.5}
       .codex-plus-ask-input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:transparent;color:inherit;font:inherit;resize:vertical}

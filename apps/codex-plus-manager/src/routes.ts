@@ -54,7 +54,7 @@ export const isKnownRoute = (target: string): target is Route => routes.some((it
  * 新增页面时**必须**想清楚归属：默认可见会让 Codex 专属功能在 Grok 下露出来。
  */
 export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: string; tools?: readonly string[] }> = [
-  // 首页：整个程序的落脚页，专门放赞助商推荐（原「推荐内容」页并进来）。
+  // 首页：整个程序的落脚页，呈现双 Agent 启动台、工作台状态概览与精选推荐。
   { id: "home", get label() { return t("首页"); }, icon: House },
   // 「Codex 连接」：连接方式（经网关 / 直连）+ 直连供应商 + 高级；原「旧版供应商配置」「旧版代理设置」合成这一页。
   { id: "relay", get label() { return t("连接与供应商"); }, icon: Cable, tool: "codex" },
@@ -209,7 +209,7 @@ export function routeTitle(route: Route) {
 /** 页面副标题。 */
 export function routeSubtitle(route: Route) {
   const subtitles: Record<Route, string> = {
-    home: t("赞助商推荐：支持 Codex++ 的服务"),
+    home: t("Codex 与 Claude 启动台、本地服务与今日状态概览"),
     relay: t("管理 API 供应商、协议、Key 与配置文件"),
     claudeProviders: t("Claude Code 的连接方式（聚合 / 直连）、供应商开关与默认模型"),
     claudeDesktopProviders: t("Claude Desktop 经本地服务使用的供应商、模型组与默认模型"),

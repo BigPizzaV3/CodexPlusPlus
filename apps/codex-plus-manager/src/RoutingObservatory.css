@@ -90,7 +90,8 @@
 .route-context-title-row { font-size: 12px; }
 .route-context-title-row > small { margin-inline-start: auto; }
 .route-context-title-row .mg-segmented button { display: grid; place-items: center; min-width: 25px; min-height: 22px; padding: 0; }
-.route-context :is([data-kind="instructions"], [data-kind="toolCalls"]) { --ctx-color: hsl(var(--status-warning)); }
+.route-context [data-kind="instructions"] { --ctx-color: hsl(var(--status-warning)); }
+.route-context [data-kind="toolCalls"] { --ctx-color: hsl(18 78% 54%); }
 .route-context [data-kind="tools"] { --ctx-color: hsl(var(--status-success)); }
 .route-context [data-kind="assistant"] { --ctx-color: hsl(202 72% 49%); }
 .route-context [data-kind="toolResults"] { --ctx-color: hsl(277 48% 56%); }

@@ -181,11 +181,11 @@ export function ClaudeAutoTakeoverRow({
           <div className="home-takeover-title">
             <span>{title ?? t("自动接管官方 App")}</span>
             {enabled ? <CxBadge tone={toneOf[summary.tone]}>{labelText(summary)}</CxBadge> : null}
-            <span className="home-help-tip" title={`${offDetail}\n${tooltip}`}>?</span>
+            <button aria-label={t("自动接管说明")} className="home-help-tip" title={`${offDetail}\n${tooltip}`} type="button">?</button>
           </div>
           <div className="home-takeover-controls">
             {enabled ? (
-              <Menu>
+              <Menu label={t("自动接管操作")}>
                 <MenuItem disabled={busy || !state?.appRunning || state.attached} onClick={() => void run(CLAUDE_AUTO_TAKEOVER_COMMANDS.pause)}>{t("本次不接管")}</MenuItem>
                 <MenuItem disabled={busy} onClick={() => void run(CLAUDE_AUTO_TAKEOVER_COMMANDS.load)}>{t("刷新状态")}</MenuItem>
               </Menu>
@@ -234,7 +234,7 @@ export function ClaudeAutoTakeoverRow({
         <button className="cx-secondary" disabled={busy} onClick={() => void run(CLAUDE_AUTO_TAKEOVER_COMMANDS.takeOverNow)} type="button">{t("立即接管")}</button>
       ) : null}
       {enabled ? (
-        <Menu>
+        <Menu label={t("自动接管操作")}>
           <MenuItem disabled={busy || !state?.appRunning || state.attached} onClick={() => void run(CLAUDE_AUTO_TAKEOVER_COMMANDS.pause)}>{t("本次不接管")}</MenuItem>
           <MenuItem disabled={busy} onClick={() => void run(CLAUDE_AUTO_TAKEOVER_COMMANDS.load)}>{t("刷新状态")}</MenuItem>
         </Menu>

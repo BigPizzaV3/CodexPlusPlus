@@ -46,7 +46,7 @@ import { AppSelect } from "./AppSelect";
 import { GatewayNavContext, publishGatewayPayload, takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
-import { CxBadge, CxCard, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
 import { AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, moveOptionFocus, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import { enabledProvidersFirst, keepListOrder, poolProviderOn } from "./codex-unified-providers";
@@ -142,6 +142,14 @@ export function AgentsView({
   return (
     <div className="gw-agents cx-page">
       {!payload ? <CxCard><CxLoading rows={4} /></CxCard> : null}
+      {payload && agents.length === 0 ? (
+        <CxCard>
+          <CxEmpty
+            detail={t("安装 Codex、Claude Code、Claude Desktop 或其他支持的 Agent 后，点击右上角刷新即可检测并接入。")}
+            title={t("未检测到已安装的 Agent")}
+          />
+        </CxCard>
+      ) : null}
       {connected.length ? <CxSection count={connected.length} title={t("已接入")}>{list(connected)}</CxSection> : null}
       {/* 未接入的默认折叠，点标题展开；一个都没接入时直接展开，新用户不用再点一下。 */}
       {others.length ? (
@@ -414,6 +422,7 @@ function AgentRow({
               setPickerOpen(false);
               if (connected || agent.requiresDisconnectPreview) void disconnect();
             }}
+            onManageProviders={() => onManage(agent.agent)}
             onOpenChange={setPickerOpen}
             onPick={pick}
             onPickOwn={(item) => void pickOwn(item)}
@@ -543,6 +552,7 @@ function AgentDetail({
   /** 「挑选」弹层打开时排好的顺序：勾选只改勾，不让这一行跳到别处。 */
   const [pickOrder, setPickOrder] = useState<string[] | null>(null);
   const [windowText, setWindowText] = useState(draft.contextWindow);
+  const [windowError, setWindowError] = useState("");
   // 通用 Agent 有的只能在自己界面里填 Key（如 Zed 存在钥匙串里）：给出地址和本 Agent 的网关 token 一键复制。
   const [copied, setCopied] = useState<"url" | "token" | null>(null);
   const token = payload?.gateway.bindings[agent.agent as GatewayAgentId]?.token ?? "";
@@ -553,7 +563,10 @@ function AgentDetail({
     }).catch(() => undefined);
   };
   const selectRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => setWindowText(draft.contextWindow), [draft.contextWindow]);
+  useEffect(() => {
+    setWindowText(draft.contextWindow);
+    setWindowError("");
+  }, [draft.contextWindow]);
   const sortedProviders = enabledProvidersFirst((payload?.pool ?? []).filter(providerEnabled), (entry) => poolProviderOn(entry, draft.poolExclude));
   const providers = keepListOrder(sortedProviders, (entry) => entry.id, selecting ? pickOrder : null).items;
   const used = agentPoolProviders(payload, draft.poolExclude);
@@ -637,7 +650,7 @@ function AgentDetail({
                 </label>
               );
             })}
-            {providers.length === 0 ? <div className="gw-empty">{t("共享供应商是空的")}</div> : null}
+            {providers.length === 0 ? <div className="gw-empty">{t("还没有可用的供应商")}</div> : null}
             <button className="gw-text-button gw-select-manage" onClick={() => { setSelecting(false); onManage(agent.agent); }} type="button">
               <List className="h-3.5 w-3.5" />
               {t("管理供应商")}
@@ -651,12 +664,13 @@ function AgentDetail({
           className="gw-set-line-tiers"
           hint={t("在 /model 里切换的几档")}
           title={t("档位")}
-          tooltip={`${t("在 Claude Code 的")} /model ${t("里切换 opus · sonnet · haiku 档，各档用的模型在下面设置。")}`}
+          tooltip={tf("在 Claude Code 的 {0} 里切换 opus · sonnet · haiku 档，各档用的模型在下面设置。", ["/model"])}
         >
           {tiers.map(([key, label]) => (
             <TierPicker
               key={key}
               label={label}
+              onManageProviders={() => onManage(agent.agent)}
               onPick={(model) => onSave({ ...draft, [key]: model })}
               payload={payload}
               exclude={draft.poolExclude}
@@ -746,15 +760,32 @@ function AgentDetail({
           />
         </SetLine>
         {/* 窗口按模型在共享供应商里填；这里只给池里没写窗口的模型兜底。 */}
-        <SetLine hint={t("共享供应商里没写窗口的模型用这个")} title={t("默认窗口")} tooltip={t("共享供应商里没写窗口的模型用这个；按模型的窗口在共享供应商的详情里填")}>
+        <SetLine
+          hint={windowError
+            ? <span className="gw-inline-error" role="alert">{windowError}</span>
+            : t("共享供应商里没写窗口的模型用这个")}
+          title={t("默认窗口")}
+          tooltip={t("共享供应商里没写窗口的模型用这个；按模型的窗口在共享供应商的详情里填")}
+        >
           <input
+            aria-invalid={Boolean(windowError) || undefined}
             aria-label={t("默认窗口")}
             className="gw-inline-input"
             onBlur={() => {
-              const parsed = parseContextWindow(windowText);
-              if (windowText !== draft.contextWindow && (parsed === null || (Number.isFinite(parsed) && parsed >= 1000))) onSave({ ...draft, contextWindow: windowText });
+              const trimmed = windowText.trim();
+              const parsed = parseContextWindow(trimmed);
+              if (trimmed && (parsed === null || !Number.isFinite(parsed) || parsed < 1000)) {
+                setWindowError(t("格式不对（例如 200000、200k 或 1M，至少 1000），已恢复原值"));
+                setWindowText(draft.contextWindow);
+                return;
+              }
+              setWindowError("");
+              if (trimmed !== draft.contextWindow) onSave({ ...draft, contextWindow: trimmed });
             }}
-            onChange={(event) => setWindowText(event.currentTarget.value)}
+            onChange={(event) => {
+              setWindowText(event.currentTarget.value);
+              if (windowError) setWindowError("");
+            }}
             placeholder={t("例如 200k")}
             value={windowText}
           />
@@ -946,6 +977,7 @@ export function ModelList({
   own,
   ownAgent,
   onPickOwn,
+  onManageProviders,
   pinProvider = false,
 }: {
   payload: GatewayPayload | null;
@@ -959,6 +991,8 @@ export function ModelList({
   /** Agent 的显示名，自带模型的说明里用。 */
   ownAgent?: string;
   onPickOwn?: (item: PickerItem) => void;
+  /** 供应商为空时的快捷跳转回调。 */
+  onManageProviders?: () => void;
   pinProvider?: boolean;
 }) {
   const nav = useContext(GatewayNavContext);
@@ -1010,9 +1044,9 @@ export function ModelList({
         !sections.some((section) => section.items.some((item) => !item.direct && item.model.toLowerCase() === current.toLowerCase()))) {
       return [{
         key: "current",
-        title: "当前选择",
+        title: t("当前选择"),
         avatar: "",
-        items: [{ model: current, label: modelDisplay(payload, current, exclude).title, sub: "按共享供应商顺序尝试", avatar: "" }],
+        items: [{ model: current, label: modelDisplay(payload, current, exclude).title, sub: t("按共享供应商顺序尝试"), avatar: "" }],
       }, ...sections];
     }
     return sections;
@@ -1131,7 +1165,14 @@ export function ModelList({
         <div className="gw-mp-list" onKeyDown={(event) => { if (moveOptionFocus(event.currentTarget, event.key)) event.preventDefault(); }} ref={listRef}>
           {displaySections.length === 0 ? (
             <div className="gw-empty">
-              {favoritesOnly ? t("还没有收藏的模型，点模型右侧的星标收藏。") : payload?.pool.length ? t("未找到模型") : t("共享供应商是空的，先在「共享供应商」里添加供应商。")}
+              {favoritesOnly ? t("还没有收藏的模型，点模型右侧的星标收藏。") : payload?.pool.length ? t("未找到模型") : (
+                <>
+                  <span>{t("还没有可用的供应商，请先到对应 Agent 的「供应商」页添加。")}</span>
+                  {onManageProviders ? (
+                    <button className="cx-secondary" onClick={onManageProviders} type="button">{t("前往添加供应商")}</button>
+                  ) : null}
+                </>
+              )}
             </div>
           ) : null}
           {displaySections.map((section) => {
@@ -1188,7 +1229,12 @@ export function ModelList({
                     data-selected={selected}
                     key={item.model}
                     onClick={() => { if (!ambiguous) choose(item); }}
-                    onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget && !ambiguous) choose(item); }}
+                    onKeyDown={(event) => {
+                      if ((event.key === "Enter" || event.key === " ") && event.target === event.currentTarget && !ambiguous) {
+                        event.preventDefault?.();
+                        choose(item);
+                      }
+                    }}
                     role="option"
                     tabIndex={0}
                   >
@@ -1380,6 +1426,7 @@ function ModelPicker({
   onPick,
   onPickOwn,
   onDisconnect,
+  onManageProviders,
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
@@ -1391,6 +1438,7 @@ function ModelPicker({
   onPick: (item: PickerItem) => void;
   onPickOwn?: (item: PickerItem) => void;
   onDisconnect?: () => void;
+  onManageProviders?: () => void;
 }) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   // 候选只列页面上看得见的供应商；判断已选模型能不能用仍按真实的排除名单。
@@ -1458,6 +1506,7 @@ function ModelPicker({
         <ModelList
           exclude={listExclude}
           head={head}
+          onManageProviders={onManageProviders ? () => { onOpenChange(false); onManageProviders(); } : undefined}
           onPick={onPick}
           onPickOwn={onPickOwn}
           own={onPickOwn ? visibleOwnModels(agent, payload) : null}
@@ -1487,6 +1536,7 @@ function TierPicker({
   payload,
   exclude,
   onPick,
+  onManageProviders,
   emptyLabel,
   inactiveBlocksRequest = false,
 }: {
@@ -1495,6 +1545,7 @@ function TierPicker({
   payload: GatewayPayload | null;
   exclude: string[];
   onPick: (model: string) => void;
+  onManageProviders?: () => void;
   /** 没选时显示的文字；默认「同默认模型」。 */
   emptyLabel?: string;
   inactiveBlocksRequest?: boolean;
@@ -1524,6 +1575,7 @@ function TierPicker({
         <ModelList
           exclude={exclude}
           head={head}
+          onManageProviders={onManageProviders ? () => { setOpen(false); onManageProviders(); } : undefined}
           onPick={(item) => {
             setOpen(false);
             onPick(item.model);

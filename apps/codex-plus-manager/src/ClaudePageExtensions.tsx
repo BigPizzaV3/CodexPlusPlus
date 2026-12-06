@@ -33,12 +33,15 @@ export type ClaudeExtensionPane = "installed" | "market";
  * 胶囊和 Codex 那边一样一排：「已安装」「扩展市场」。「已安装」里除了这里的列表，拓展页还会在下面接着列出
  * Codex++ 拓展目录里适配 Claude 的拓展包（`packageCount` 是它们的数量，算进「已安装」的计数里）。
  */
-export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, packageCount, onPageStatus, onOpenUrl, notify }: {
+export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, packageCount, visiblePackageCount, onClearSearch, onPageStatus, onOpenUrl, notify }: {
   search: string;
   delivery: ClaudeDelivery | null;
   pane: ClaudeExtensionPane;
   onPaneChange: (pane: ClaudeExtensionPane) => void;
   packageCount: number;
+  /** 搜索过滤后当前可见的 Codex++ 拓展包数量；用于判断是否整页无搜索结果。 */
+  visiblePackageCount?: number;
+  onClearSearch?: () => void;
   /** Claude 页面回报的各拓展加载结果（按脚本 key），拓展页拿去标自己那几行。 */
   onPageStatus: (status: Record<string, ClaudePageStatus>) => void;
   onOpenUrl: (url: string) => void;
@@ -169,7 +172,7 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
             </MenuItem>
           ) : null}
           {item.builtin ? null : (
-            <MenuItem disabled={busy !== null} onClick={() => void remove(item)}>
+            <MenuItem danger disabled={busy !== null} onClick={() => void remove(item)}>
               <span className="ext-row-menu-item"><Trash2 size={14} />{t("删除")}</span>
             </MenuItem>
           )}
@@ -301,10 +304,11 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
           <CxSection aside={<span className="claude-l10n-section-note">{applyHint}</span>} count={shownInstalled.length} title={t("页面扩展")}>
             <CxCard>{shownInstalled.map(installedRow)}</CxCard>
           </CxSection>
-        ) : packageCount ? null : (
+        ) : (visiblePackageCount ?? packageCount) ? null : (
           <CxCard>
             <CxEmpty title={search ? t("没有匹配的扩展。") : t("还没有页面扩展。")}>
-              {search ? null : <button className="cx-secondary" onClick={() => onPaneChange("market")} type="button">{t("浏览扩展市场")}</button>}
+              {search ? (onClearSearch ? <button className="cx-secondary" onClick={onClearSearch} type="button">{t("清除搜索")}</button> : null)
+                : <button className="cx-secondary" onClick={() => onPaneChange("market")} type="button">{t("浏览扩展市场")}</button>}
             </CxEmpty>
           </CxCard>
         )

@@ -26,8 +26,6 @@
   gap: 8px;
   min-width: 0;
 }
-.native-auth-row select,
-.subscription-policy select,
 .subscription-policy input[type="number"] {
   min-width: 0;
   max-width: 100%;
@@ -37,9 +35,6 @@
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   font: inherit;
-}
-.native-auth-row select {
-  width: min(320px, 100%);
 }
 :root .shell .native-auth-current > .cx-row-main {
   flex: 0 0 auto;
@@ -144,10 +139,16 @@
   height: 14px;
 }
 
-/* 选「本地账号」时的「编辑资料」：折在登录那一行下面，展开后三个输入框一排。 */
+/* 选「本地账号」时的「编辑资料」：折在登录那一行下面，展开后三个输入框一排，窄窗下自动折行。 */
 :root .shell .native-auth-control > .local-account-profile > .local-account-fields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   padding: 0 14px 14px;
+}
+
+@media (max-width: 640px) {
+  :root .shell .native-auth-control > .local-account-profile > .local-account-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

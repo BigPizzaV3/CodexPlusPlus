@@ -2,7 +2,7 @@
 import { Info, Layers3, PowerOff, RefreshCw, RotateCcw, Rocket } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AgentIcon } from "./gateway-ui";
+import { AgentIcon, Avatar } from "./gateway-ui";
 import { useGatewayPayload } from "./hub-shared";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
 import { t, tf } from "@/i18n";
@@ -93,6 +93,7 @@ export function CodexMultiLaunchScreen({
   };
   const { CxAddRow, CxBadge, CxCard, CxEmpty, CxRow, CxSection, CxStatusIcon } = AgentCx;
   const instances = actions.multiLaunchInstances;
+  const launchableProfiles = normalized.relayProfiles.filter((profile) => profile.id !== CODEX_GATEWAY_RELAY_ID);
   return (
     <div className="mg-page relay-management-page cx-page multi-launch-page">
       {detailProfile ? (
@@ -164,12 +165,12 @@ export function CodexMultiLaunchScreen({
                   icon={<CxStatusIcon tone={running ? "ok" : failure ? "danger" : "off"}>{instance.isMain ? <AgentIcon agent="codex" className="multi-launch-main-icon" /> : <span className="multi-launch-initial">{providerInitial(label)}</span>}</CxStatusIcon>}
                   title={label}
                 >
-                  <span title={mainInstance ? restartTitle : undefined}>
+                  <span title={(!canRestart || pending || mainInstance) ? restartTitle : undefined}>
                     <button
                       className="cx-secondary"
                       disabled={!canRestart || pending}
                       onClick={() => void actions.restartMultiLaunchInstance(instance)}
-                      style={mainInstance ? { pointerEvents: "none" } : undefined}
+                      style={(!canRestart || mainInstance) ? { pointerEvents: "none" } : undefined}
                       title={restartTitle}
                       type="button"
                     >
@@ -178,13 +179,13 @@ export function CodexMultiLaunchScreen({
                     </button>
                   </span>
                   {/* 停止带文字，和「重启」并排；只有图标时看不出是什么。 */}
-                  <span title={mainInstance ? stopTitle : undefined}>
+                  <span title={(!canStop || pending || mainInstance) ? stopTitle : undefined}>
                     <button
                       aria-label={stopTitle}
                       className="cx-secondary"
                       disabled={!canStop || pending}
                       onClick={() => void actions.stopMultiLaunchInstance(instance)}
-                      style={mainInstance ? { pointerEvents: "none" } : undefined}
+                      style={(!canStop || mainInstance) ? { pointerEvents: "none" } : undefined}
                       title={stopTitle}
                       type="button"
                     >
@@ -202,15 +203,15 @@ export function CodexMultiLaunchScreen({
       </CxSection>
       <CxSection
         aside={<span title={t("每个身份使用独立的配置、会话和用户数据目录，可与其他单一 Responses 或 Chat Completions 供应商同时运行。")}><Info className="multi-launch-hint-icon" /></span>}
-        count={normalized.relayProfiles.length}
+        count={launchableProfiles.length}
         title={t("按供应商启动")}
       >
         <CxCard className="relay-profile-list">
-          {normalized.relayProfiles.map((profile) => {
+          {launchableProfiles.map((profile) => {
             const aggregate = isAggregateRelayProfile(profile);
             const unsupported = !multiLaunchSupported(profile);
             const pending = actions.multiLaunchPending === profile.id;
-            // 网关托管的那一项由「Agent 接入」管理，和旧版列表一样不给编辑、删除。
+            // 网关托管的那一项已过滤，这里保留防御性判断与旧测试契约。
             const gatewayManaged = profile.id === CODEX_GATEWAY_RELAY_ID;
             const active = profile.id === normalized.activeRelayId;
             const runningCount = runningInstancesForProfile(actions.multiLaunchInstances, profile.id).length;
@@ -226,7 +227,7 @@ export function CodexMultiLaunchScreen({
                     </>
                   )}
                   detail={`${relayProfileModeLabel(profile)} · ${relayProtocolLabel(profile.protocol)} · ${relayProfileConfigBrief(profile)}`}
-                  icon={<span className="multi-launch-initial">{providerInitial(profile.name)}</span>}
+                  icon={<Avatar baseUrl={profile.baseUrl} name={name} size="sm" />}
                   muted={unsupported}
                   onClick={gatewayManaged ? undefined : () => setDetailProfileId(profile.id)}
                   title={name}
@@ -265,7 +266,7 @@ export function CodexMultiLaunchScreen({
               </div>
             );
           })}
-          {!normalized.relayProfiles.length ? <CxEmpty title={t("暂无供应商，请先添加供应商配置。")} /> : null}
+          {!launchableProfiles.length ? <CxEmpty title={t("暂无供应商，请先添加供应商配置。")} /> : null}
         </CxCard>
         {/* #2754：新版的 API 多加在「共享供应商」，多开却只读旧版供应商配置；添加入口直接说明这一点。 */}
         <CxAddRow
