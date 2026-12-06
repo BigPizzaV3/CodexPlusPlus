@@ -36,6 +36,7 @@ import { Menu, MenuItem } from "./ManagementPages";
 import { UsageVisuals } from "./UsageVisuals";
 import { QuotaCards } from "./ProviderQuotaPanel";
 import { onTabListKeyDown } from "./tablist-keys";
+import { clampUsageViewport, dragUsageViewport, type UsageViewport } from "./usage-chart-viewport";
 
 type LoadedUsage = { range: UsageRange; summary: UsageSummary };
 const memo: { range: UsageRange; loaded: LoadedUsage | null } = { range: "30d", loaded: null };
@@ -396,18 +397,32 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
   const hourly = range === "today";
   const english = getLanguage() === "en";
   const [hover, setHover] = useState<number | null>(null);
+  const [viewport, setViewport] = useState<(UsageViewport & { range: UsageRange }) | null>(null);
+  const drag = useRef<{ id: number; x: number; width: number; origin: UsageViewport; last: UsageViewport } | null>(null);
   const collected = new Map(summary?.hours?.map(bucket => [bucket.hour, bucket]));
   const trackedCalls = [...collected.values()].reduce((total, bucket) => total + bucket.calls, 0);
   const partial = hourly && trackedCalls < (summary?.totals.calls ?? 0);
   const hourText = (hour: number) => `${String(hour).padStart(2, "0")}:00`;
-  const days = hourly ? Array.from({ length: 24 }, (_, hour) => ({
+  const available = hourly ? Array.from({ length: 24 }, (_, hour) => ({
     calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0,
     ...collected.get(hour), date: hourText(hour),
   })) : summary?.days ?? [];
+  const full = { start: 0, end: available.length };
+  const { start, end } = clampUsageViewport(available.length, viewport?.range === range ? viewport : full);
+  const days = available.slice(start, end);
+  const canPan = !hourly && end - start < available.length;
+  const navigate = (next: UsageViewport) => {
+    setViewport(next.start === full.start && next.end === full.end ? null : { range, ...next });
+    setHover(null);
+  };
+  const selectWindow = (next: UsageViewport) => {
+    if (next.start !== start || next.end !== end) navigate(next);
+  };
+
   const label = (date: string) => hourly ? date : shortDate(date, english);
   const currentHour = new Date().getHours();
   const top = niceCeiling(Math.max(0, ...days.map((day) => day.inputTokens + day.outputTokens)));
-  const stats = usageDayStats(days);
+  const stats = usageDayStats(available);
   const labels = new Set(hourly ? [0, 4, 8, 12, 16, 20, 23] : axisLabelIndexes(days.length, 7));
   const width = 1000;
   const height = 180;
@@ -437,11 +452,30 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
             <span>{tf("峰值 {0} · {1}", [label(stats.peak.date), formatTokens(stats.peak.inputTokens + stats.peak.outputTokens)])}</span>
             {hourly
               ? <span>{tf("{0} 个小时有已记录请求", [stats.activeDays])}</span>
-              : days.length > 1 ? <span>{tf("{0} 天有请求 · 日均 {1}", [stats.activeDays, formatTokens(stats.dailyAverage)])}</span> : null}
+              : available.length > 1 ? <span>{tf("{0} 天有请求 · 日均 {1}", [stats.activeDays, formatTokens(stats.dailyAverage)])}</span> : null}
           </span>
         ) : null}
       </div>
-      <div className="gw-chart-plot">
+      <div className="gw-chart-plot" data-pannable={canPan || undefined}
+        onPointerDown={event => {
+          if (!canPan || !event.isPrimary || event.button !== 0) return;
+          const origin = { start, end };
+          const width = event.currentTarget.getBoundingClientRect().width;
+          if (!width) return;
+          drag.current = { id: event.pointerId, x: event.clientX, width, origin, last: origin };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={event => {
+          const gesture = drag.current;
+          if (gesture?.id !== event.pointerId) return;
+          const next = dragUsageViewport(available.length, gesture.origin, gesture.x - event.clientX, gesture.width);
+          if (next.start === gesture.last.start && next.end === gesture.last.end) return;
+          gesture.last = next;
+          navigate(next);
+        }}
+        onLostPointerCapture={event => {
+          if (drag.current?.id === event.pointerId) drag.current = null;
+        }}>
         {[1, 0.5].map((ratio) => (
           <span className="gw-chart-grid" key={ratio} style={{ top: `${(1 - ratio) * 100}%` }}><em>{formatTokens(top * ratio)}</em></span>
         ))}
@@ -458,7 +492,7 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
             return (
               <g className="gw-bar" data-active={hover === index ? "true" : undefined} data-empty={day.calls === 0 ? "true" : undefined}
                 data-future={hourly && day.calls === 0 && index > currentHour ? "true" : undefined} key={day.date}>
-                <rect className="gw-bar-hit" height={height} width={slot} x={index * slot} y={0} onMouseEnter={() => setHover(index)} />
+                <rect className="gw-bar-hit" height={height} width={slot} x={index * slot} y={0} onMouseEnter={() => { if (!drag.current) setHover(index); }} />
                 {style === "line" ? null : day.calls === 0 ? (
                   <rect className="gw-bar-empty" height={2} width={barWidth} x={x} y={height - 2} />
                 ) : (
@@ -490,8 +524,19 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
         ) : null}
       </div>
       <div className="gw-chart-axis">
-        {days.map((day, index) => (labels.has(index) || hover === index ? <span data-active={hover === index ? "true" : undefined} key={day.date} style={{ left: `${((index + 0.5) / days.length) * 100}%` }}>{label(day.date)}</span> : null))}
+        {days.map((day, index) => (hover === index || labels.has(index) && (hover === null || Math.abs(index - hover) > 1) ? <span data-active={hover === index ? "true" : undefined} key={day.date} style={{ left: `clamp(28px, ${((index + 0.5) / days.length) * 100}%, calc(100% - 28px))` }}>{label(day.date)}</span> : null))}
       </div>
+      {!hourly && available.length > 1 && <div className="gw-chart-time-range" role="group" aria-label={t("图表时间范围")}>
+        <label><span>{label(available[start].date)}</span>
+          <input type="range" aria-label={t("起始日期")} min={0} max={available.length - 1} value={start}
+            onChange={event => selectWindow({ start: Math.min(end - 1, Number(event.target.value)), end })} />
+        </label>
+        <label><span>{label(available[end - 1].date)}</span>
+          <input type="range" aria-label={t("结束日期")} min={0} max={available.length - 1} value={end - 1}
+            onChange={event => selectWindow({ start, end: Math.max(start + 1, Number(event.target.value) + 1) })} />
+        </label>
+        {canPan && <button type="button" className="gw-text-button" onClick={() => selectWindow(full)}>{t("显示完整范围")}</button>}
+      </div>}
       {partial ? <p className="gw-chart-coverage">{trackedCalls
         ? tf("小时图覆盖 {0}/{1} 次调用，其余只计入当天合计。", [trackedCalls, summary?.totals.calls ?? 0])
         : t("今天的用量只有按天汇总，尚无可展示的小时记录。")}</p> : null}

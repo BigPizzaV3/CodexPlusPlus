@@ -1379,6 +1379,10 @@
 .gw-chart {
   position: relative;
 }
+.gw-chart-time-range { display: flex; flex-wrap: wrap; gap: 8px 18px; padding-top: 12px; }
+.gw-chart-time-range label { display: flex; align-items: center; gap: 8px; flex: 1 1 220px; min-width: 0; color: var(--gw-mute); font-size: 12px; }
+.gw-chart-time-range label span { min-width: 58px; font-variant-numeric: tabular-nums; }
+.gw-chart-time-range input { flex: 1; min-width: 0; cursor: ew-resize; accent-color: var(--gw-accent); }
 
 .gw-chart-axis {
   position: relative;
@@ -4164,3 +4168,6 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 .gw-portal .pcd-settings {
   padding-left: 56px;
 }
+
+.gw-chart-plot[data-pannable] { touch-action: pan-y; cursor: grab; }
+.gw-chart-plot[data-pannable]:active { cursor: grabbing; }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { type ResetCredit, type GatewayPoolEntry } from "./gateway-model";
@@ -23,6 +23,7 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
 }) {
   const [offset, setOffset] = useState(0);
   const [inspected, setInspected] = useState<Detail>();
+  const drag = useRef<{ id: number; x: number; y: number } | null>(null);
   const range = quotaCalendarRange(now, minutes, offset);
   const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
   const date = (at: number) => new Date(at).toLocaleDateString(locale, { month: "2-digit", day: "2-digit" });
@@ -39,7 +40,23 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
 
   return <div className="gw-quota-calendar" data-range={range.mode}>
     <div className="gw-quota-calendar-toolbar">
-      <div className="gw-quota-calendar-range" aria-live="polite">
+      <div className="gw-quota-calendar-range" aria-live="polite" title={t("拖动日期翻页")}
+        onPointerDown={event => {
+          if (!event.isPrimary || event.button !== 0) return;
+          drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerUp={event => {
+          const origin = drag.current;
+          if (origin?.id !== event.pointerId) return;
+          const distance = event.clientX - origin.x;
+          if (Math.abs(distance) >= 40 && Math.abs(distance) > Math.abs(event.clientY - origin.y)) {
+            move(offset + (distance < 0 ? 1 : -1));
+          }
+        }}
+        onLostPointerCapture={event => {
+          if (drag.current?.id === event.pointerId) drag.current = null;
+        }}>
         <strong>{date(range.start)}{range.mode !== "day" && ` – ${date(range.end - 1)}`}</strong>
         <span>{Intl.DateTimeFormat().resolvedOptions().timeZone}</span>
       </div>
