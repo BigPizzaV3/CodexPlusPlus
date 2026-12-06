@@ -75,6 +75,27 @@ async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
             store.set_enabled(enabled)?;
             Ok(store.list_filtered(&endpoints, &manager, false, &curated_filter().await).await)
         }
+        "remix" => {
+            let repo = text(&payload, "repo")?;
+            if curated_filter().await.is_blocked(repo) {
+                anyhow::bail!("{repo} 已被 Codex++ 下架，不能二创");
+            }
+            let idea = payload.get("idea").and_then(Value::as_str);
+            store.remix_repo(&endpoints, &manager, repo, idea).await
+        }
+        "remixLocal" => {
+            let id = text(&payload, "id")?.to_string();
+            let idea = payload.get("idea").and_then(Value::as_str).map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                let manager = crate::commands::default_user_script_manager();
+                store.remix_local(&manager, &id, idea.as_deref())
+            })
+            .await?
+        }
+        "takePendingLink" => {
+            let pending = codex_plus_core::extension_install_link::take_pending_extension_install()?;
+            Ok(json!({ "pending": pending }))
+        }
         other => anyhow::bail!("未知操作 {other}"),
     }
 }

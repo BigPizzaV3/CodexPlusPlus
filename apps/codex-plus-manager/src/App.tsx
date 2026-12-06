@@ -11,6 +11,7 @@ import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase
 import { contextEntriesByKind, dedupeContextEntryList, type CodexContextEntries, type CodexContextEntry, type ContextKind } from "./context-config-text";
 import { MAIN_WINDOW_READY_EVENT, parseTrayRequest, TRAY_REQUEST_EVENT, TRAY_RESULT_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppDialogHost, appConfirm } from "./app-dialog";
+import { InstallDialog, request as extensionCommunityRequest, type Prepared as PreparedCommunityExtension } from "./CommunityExtensionsPanel";
 import { GatewayNavContext, publishGatewayPayload } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
@@ -501,6 +502,8 @@ export function App() {
   const [dreamSkinCommunityInstalling, setDreamSkinCommunityInstalling] = useState(false);
   const dreamSkinCommunityInstallingRef = useRef(false);
   const [dreamSkinRestartPending, setDreamSkinRestartPending] = useState(false);
+  const [pendingExtensionPrepared, setPendingExtensionPrepared] = useState<PreparedCommunityExtension | null>(null);
+  const pendingExtensionBusyRef = useRef(false);
   const [update, setUpdate] = useState<UpdateResult | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   /** 正在看的拓展页面（route === "extension" 时）。 */
@@ -1086,6 +1089,57 @@ export function App() {
     const result = await run(() => call<PendingDreamSkinCommunityResult>("load_pending_dream_skin_community"));
     if (result) setPendingDreamSkinCommunity(result.versionId);
     return result;
+  };
+
+  /// 网页拓展一键安装链接（codexplusplus://v1/extension/install?repo=...）：
+  /// 消费待确认链接后切到拓展页、执行 prepare 校验并弹出权限确认框，绝不静默安装。
+  const refreshPendingExtensionInstall = async () => {
+    if (pendingExtensionBusyRef.current) return;
+    pendingExtensionBusyRef.current = true;
+    try {
+      const response = await extensionCommunityRequest<{
+        pending?: { repo?: string; id?: string; channel?: string; source?: string } | null;
+      }>("takePendingLink");
+      const link = response?.pending;
+      if (!link || (!link.repo && !link.id)) return;
+      setRoute("userScripts");
+      showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
+      const prepared = (link.channel === "curated" || link.channel === "official") && link.id
+        ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
+        : await extensionCommunityRequest<PreparedCommunityExtension>("prepare", { repo: link.repo });
+      setPendingExtensionPrepared(prepared);
+    } catch (error) {
+      showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+    } finally {
+      pendingExtensionBusyRef.current = false;
+    }
+  };
+
+  const cancelPendingExtensionInstall = () => {
+    if (pendingExtensionPrepared) {
+      void extensionCommunityRequest("discard", { token: pendingExtensionPrepared.token }).catch(() => undefined);
+    }
+    setPendingExtensionPrepared(null);
+  };
+
+  const confirmPendingExtensionInstall = async (enable: boolean) => {
+    const target = pendingExtensionPrepared;
+    if (!target) return;
+    setPendingExtensionPrepared(null);
+    try {
+      const result = await extensionCommunityRequest<{ hooksAdded?: boolean; hooksError?: string | null }>("install", {
+        token: target.token,
+        enable,
+        replace: target.conflict !== null,
+      });
+      const parts = [enable ? t("拓展已安装并启用。") : t("拓展已安装，尚未启用，可在「本地拓展」里启用。")];
+      if (result.hooksError) parts.push(tf("Codex 钩子配置未能同步：{0}", [result.hooksError]));
+      else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
+      showNotice(tf("已安装 {0}", [target.name]), parts.join(""), "ok");
+      await refreshSettings(true);
+    } catch (error) {
+      showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+    }
   };
 
   /// 网页一键换肤（dreamskin:// 链接由系统交给管理器）：确认后下载安装，再按安装出的主题 id 应用。
@@ -2680,6 +2734,7 @@ export function App() {
       refreshProviderSyncTargets(true),
       refreshPendingProviderImport(true),
       refreshPendingDreamSkinCommunity(),
+      refreshPendingExtensionInstall(),
     ]);
     void (async () => {
       const startup = await run(() => call<StartupResult>("startup_options"));
@@ -2728,6 +2783,7 @@ export function App() {
       // 窗口被唤起或获得焦点：顺带读一次待确认的网页导入 / 一键换肤。
       void refreshPendingProviderImport(true);
       void refreshPendingDreamSkinCommunity();
+      void refreshPendingExtensionInstall();
     }).then((unlisten) => {
       if (disposed) {
         unlisten();
@@ -2827,6 +2883,7 @@ export function App() {
       if (disposed) return;
       void refreshPendingProviderImport(true);
       void refreshPendingDreamSkinCommunity();
+      void refreshPendingExtensionInstall();
     }).then((unlisten) => {
       if (disposed) unlisten();
       else stopListening = unlisten;
@@ -4110,6 +4167,13 @@ export function App() {
           versionId={pendingDreamSkinCommunity}
           onConfirm={() => void confirmPendingDreamSkinCommunity()}
           onDismiss={() => void dismissPendingDreamSkinCommunity()}
+        />
+      ) : null}
+      {pendingExtensionPrepared ? (
+        <InstallDialog
+          onCancel={cancelPendingExtensionInstall}
+          onInstall={(enable) => void confirmPendingExtensionInstall(enable)}
+          prepared={pendingExtensionPrepared}
         />
       ) : null}
     </div>

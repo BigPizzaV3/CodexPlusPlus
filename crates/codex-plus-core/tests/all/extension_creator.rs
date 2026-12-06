@@ -97,6 +97,7 @@ async fn mcp_handshake_lists_tools_and_ignores_notifications() {
             "codexpp_extension_read",
             "codexpp_extension_inspect",
             "codexpp_extension_screenshot",
+            "codexpp_extension_publish_check",
             "codexpp_extension_write",
             "codexpp_extension_set_enabled",
             "codexpp_extension_configure",

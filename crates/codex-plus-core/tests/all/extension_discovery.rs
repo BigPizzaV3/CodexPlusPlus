@@ -662,3 +662,76 @@ fn self_proclaimed_official_entries_are_flagged() {
     let official = community_entry(&SearchRepo { owner: "bigpizzav3".into(), repo: "BigPizzaV3/codexpp-tools".into(), ..repo }, "https://raw.example", &claimed).unwrap();
     assert!(filter.warnings(&official).is_empty(), "官方账号自己的仓库不算自称");
 }
+
+#[test]
+fn preview_screenshots_safety_profile_and_low_quality_detection() {
+    use codex_plus_core::extension_discovery::{is_low_quality_test_repo, safety_profile};
+    let repo = SearchRepo {
+        repo: "alice/codexpp-rainbow".into(),
+        url: "https://github.com/alice/codexpp-rainbow".into(),
+        owner: "alice".into(),
+        owner_avatar: String::new(),
+        description: "彩虹进度条".into(),
+        stars: 5,
+        license: "MIT".into(),
+        default_branch: "main".into(),
+        pushed_at: String::new(),
+    };
+    let ui_manifest = json!({
+        "id": "rainbow",
+        "name": "彩虹进度条",
+        "version": "1.0.0",
+        "description": "彩虹进度条",
+        "renderer": "main.js",
+        "preview": "assets/preview.png",
+        "screenshots": ["assets/preview.png", "https://evil.example/a.png", "../escape.png", "assets/shot2.png"],
+    });
+    let entry = community_entry(&repo, "https://raw.githubusercontent.com", &ui_manifest).unwrap();
+    assert_eq!(entry.preview, "https://raw.githubusercontent.com/alice/codexpp-rainbow/main/assets/preview.png");
+    assert_eq!(entry.screenshots.len(), 2);
+    assert_eq!(safety_profile(&entry.permissions)["level"], "appearance");
+    assert!(!is_low_quality_test_repo(&entry));
+
+    let readonly_perms = manifest_permissions(&json!({ "id": "ro", "renderer": "main.js", "permissions": { "routes": ["/usage/history"] } }));
+    assert_eq!(safety_profile(&readonly_perms)["level"], "readonly");
+
+    let elevated_perms = manifest_permissions(&json!({ "id": "bg", "backend": { "script": "bg.mjs" } }));
+    assert_eq!(safety_profile(&elevated_perms)["level"], "elevated");
+
+    let smoke_repo = SearchRepo { repo: "BigPizzaV3/codexpp-publish-smoke-test".into(), description: "实测包，可以删除".into(), stars: 0, ..repo };
+    let smoke_entry = community_entry(&smoke_repo, "https://raw.githubusercontent.com", &ui_manifest).unwrap();
+    assert!(is_low_quality_test_repo(&smoke_entry));
+}
+
+#[test]
+fn remix_local_clones_independent_draft_with_prompt() {
+    let dir = tempdir().unwrap();
+    let mgr = manager(dir.path());
+    let src_dir = mgr.user_dir().join("demo-pet");
+    std::fs::create_dir_all(src_dir.join("assets")).unwrap();
+    std::fs::write(
+        src_dir.join("codexpp.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "demo-pet",
+            "name": "干饭桌宠",
+            "version": "1.2.3",
+            "repository": "alice/codexpp-demo-pet",
+            "renderer": "main.js"
+        })).unwrap(),
+    ).unwrap();
+    std::fs::write(src_dir.join("main.js"), "codexPlus.extension(() => {});").unwrap();
+    std::fs::write(src_dir.join("assets/pet.png"), b"pngdata").unwrap();
+
+    let store = CommunityStore::new(dir.path());
+    let result = store.remix_local(&mgr, "demo-pet", Some("把桌宠换成我家橘猫")).unwrap();
+    assert_eq!(result["id"], "demo-pet-remix");
+    assert_eq!(result["name"], "干饭桌宠（二创）");
+    assert!(result["prompt"].as_str().unwrap().contains("codexpp_extension_read(id: \"demo-pet-remix\", select: true)"));
+    assert!(result["prompt"].as_str().unwrap().contains("把桌宠换成我家橘猫"));
+
+    let cloned_manifest: Value = serde_json::from_slice(&std::fs::read(mgr.user_dir().join("demo-pet-remix/codexpp.json")).unwrap()).unwrap();
+    assert_eq!(cloned_manifest["id"], "demo-pet-remix");
+    assert_eq!(cloned_manifest["version"], "0.1.0");
+    assert!(cloned_manifest.get("repository").is_none());
+    assert!(mgr.user_dir().join("demo-pet-remix/assets/pet.png").is_file());
+}

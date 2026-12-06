@@ -1,11 +1,12 @@
 // 拓展页（用户脚本、脚本市场、内置拓展）与启动急救页。
 import { invoke } from "@tauri-apps/api/core";
-import { Blocks, Check, Download, Loader2, Palette, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload } from "lucide-react";
+import { Blocks, Check, Download, Loader2, Palette, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isGitHubRepositoryHomepage } from "./github-repository";
 import { appConfirm } from "./app-dialog";
 import { DshPluginsPanel } from "./DshPluginsPanel";
-import { CommunityExtensionsPanel, type CommunitySort } from "./CommunityExtensionsPanel";
+import { CommunityExtensionsPanel, request as communityRequest, type CommunitySort } from "./CommunityExtensionsPanel";
+import { ExtensionRemixDialog, type RemixResult } from "./ExtensionEcosystem";
 import { ExtensionCard, githubAvatar } from "./ExtensionCard";
 import { CuratedPackagesSection } from "./CuratedPackages";
 import { ExtensionPublishDialog } from "./ExtensionPublishDialog";
@@ -889,6 +890,7 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
   // 用户自己的拓展包可以一键发布到 GitHub（单文件脚本、内置拓展没有这个入口）。
   const canPublish = codexHost && isPackage && script.source === "user" && !!script.package?.id;
   const [publishOpen, setPublishOpen] = useState(false);
+  const [remixOpen, setRemixOpen] = useState(false);
   const displayName = localizedPackageText(script.package?.locales, "title", script.name);
   const displayDescription = localizedPackageText(script.package?.locales, "description", script.package?.description ?? "");
   // 拓展声明的能力，排成一行小标签；警示类（资源超限、顶替管理器页面被别的拓展抢先）用警告色。
@@ -998,9 +1000,14 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
             </MenuItem>
           ) : null}
           {canPublish ? (
-            <MenuItem onClick={() => setPublishOpen(true)}>
-              <span className="user-script-menu-item"><Upload className="h-4 w-4" />{t("发布到 GitHub")}</span>
-            </MenuItem>
+            <>
+              <MenuItem onClick={() => setRemixOpen(true)}>
+                <span className="user-script-menu-item"><Wand2 className="h-4 w-4" />{t("用 AI 改造（Remix）")}</span>
+              </MenuItem>
+              <MenuItem onClick={() => setPublishOpen(true)}>
+                <span className="user-script-menu-item"><Upload className="h-4 w-4" />{t("发布到 GitHub")}</span>
+              </MenuItem>
+            </>
           ) : null}
           {canDelete ? (
             <MenuItem danger onClick={() => void actions.deleteUserScript(script.key)}>
@@ -1012,6 +1019,15 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
     </CxRow>
     {publishOpen && script.package?.id ? (
       <ExtensionPublishDialog id={script.package.id} onClose={() => setPublishOpen(false)} onOpenUrl={(url) => void actions.openExternalUrl(url)} />
+    ) : null}
+    {remixOpen && script.package?.id ? (
+      <ExtensionRemixDialog
+        onClose={() => setRemixOpen(false)}
+        onCreated={async () => { await actions.reloadUserScripts(); }}
+        onRun={(idea) => communityRequest<RemixResult>("remixLocal", { id: script.package!.id, idea })}
+        targetLabel={script.package.id}
+        targetName={displayName}
+      />
     ) : null}
     {panelOpen && managerPage ? (
       <div className="cx-row-expand"><ExtensionManagerPanel

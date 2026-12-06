@@ -804,7 +804,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        if handle_dream_skin_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
+                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
                             // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
                             let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
@@ -827,6 +827,37 @@ pub fn run() {
                     "error": error.to_string()
                 }),
             );
+        }
+    }
+}
+
+/// 网页拓展安装链接（codexplusplus://v1/extension/install?repo=owner/repo）：存为待确认安装，
+/// 界面读到后切到拓展页并弹出权限确认框，绝不静默安装。
+pub fn handle_extension_install_url(url: &str) -> bool {
+    if !codex_plus_core::extension_install_link::is_extension_install_url(url) {
+        return false;
+    }
+    match codex_plus_core::extension_install_link::save_pending_extension_install_from_url(url) {
+        Ok(link) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.extension_install_url.pending",
+                serde_json::json!({
+                    "repo": link.repo,
+                    "id": link.id,
+                    "channel": link.channel,
+                    "source": link.source,
+                }),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.extension_install_url.failed",
+                serde_json::json!({
+                    "error": error.to_string()
+                }),
+            );
+            false
         }
     }
 }

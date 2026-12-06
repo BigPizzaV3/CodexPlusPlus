@@ -12568,7 +12568,9 @@
   }
 
   function codexPlusCommunityEntries() {
+    const query = String(codexPlusExtensionSearchQuery || "").trim();
     const entries = (codexPlusExtensionSources.community.listing?.entries || [])
+      .filter((entry) => (query || !entry.lowQuality || entry.installed))
       .filter((entry) => codexPlusExtensionSourceMatches([entry.name, entry.id, entry.repo, entry.description, entry.author, ...(entry.keywords || [])]));
     const sort = codexPlusExtensionSources.communitySort;
     const sorted = entries.slice();
@@ -12577,6 +12579,13 @@
     else sorted.sort((a, b) => (b.stars || 0) - (a.stars || 0));
     // 需要更新 Codex++ 的排到最后。
     return sorted.sort((a, b) => Number(!!b.compatible) - Number(!!a.compatible));
+  }
+
+  function codexPlusSafetyBadge(entry) {
+    const profile = entry?.safetyProfile;
+    if (!profile || !profile.label) return "";
+    const tone = profile.level === "appearance" || profile.level === "readonly" ? "ok" : profile.level === "elevated" ? "warn" : "neutral";
+    return codexPlusExtensionBadge(profile.label, tone, profile.summary || "");
   }
 
   function renderCodexPlusCommunityCard(entry) {
@@ -12594,6 +12603,7 @@
       : "";
     const badges = [
       `<span class="codex-plus-extension-badge" data-tone="neutral" title="GitHub 星数">${codexPlusExtensionSourceIcons.star}${escapeHtml(String(entry.stars || 0))}</span>`,
+      codexPlusSafetyBadge(entry),
       ...codexPlusRiskBadges(entry.permissions).map((badge) => codexPlusExtensionBadge(badge, "neutral", "安装前会列出它要的全部权限")),
       entry.warnings?.length ? codexPlusExtensionBadge("可疑", "danger", entry.warnings.join("\n")) : "",
       !entry.compatible ? codexPlusExtensionBadge("需要更新 Codex++", "warn", facts) : "",

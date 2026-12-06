@@ -544,3 +544,12 @@ codexPlus.extension((ctx) => {
   );
 });
 ```
+
+
+## 封面预览图与发布前自检
+
+写完拓展并确认效果满意后，建议顺手补齐封面图与展示元信息，让它在拓展市场和 Web 拓展广场更显眼：
+
+1. 调用 `codexpp_extension_screenshot({ selector: "...", saveAs: "assets/preview.png", setPreview: true })`，自动把效果图存到拓展包内并写入 `codexpp.json` 的 `preview` 和 `screenshots`。
+2. 在 `codexpp_extension_write` 里可以补充 `description`、`keywords`、`author`、`license` 等展示字段。
+3. 当用户说「帮我检查能不能发布」或「准备发布到市场」时，调用 `codexpp_extension_publish_check()` 检查必填项、预览图与密钥扫描，补全后引导用户在 Codex++ 管理器「万物皆拓展 → 本地 → 更多操作 → 发布到 GitHub」完成一键发布。

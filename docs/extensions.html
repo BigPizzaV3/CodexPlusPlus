@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#15171c">
+    <meta
+      name="description"
+      content="Codex++ 拓展广场：探索精选与社区拓展、场景装机包与效果预览，一键唤起 Codex++ 安全安装。"
+    >
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Codex++ 拓展广场 · 万物皆拓展">
+    <meta
+      property="og:description"
+      content="在 Codex 对话里说一句就能造拓展。浏览场景装机包、安全分级徽章与效果截图，一键安装到 Codex++。"
+    >
+    <meta property="og:image" content="https://codexpp.cc/images/codex-plus-plus.png">
+    <meta property="og:url" content="https://codexpp.cc/extensions.html">
+    <title>Codex++ 拓展广场 · 万物皆拓展</title>
+    <link rel="icon" type="image/png" href="images/codex-plus-plus.png">
+    <script>
+      document.documentElement.classList.add("js");
+      try {
+        const savedLanguage = localStorage.getItem("codex-plus-language");
+        const initialLanguage = savedLanguage || (navigator.language.startsWith("zh") ? "zh" : "en");
+        document.documentElement.lang = initialLanguage === "zh" ? "zh-CN" : "en";
+        document.documentElement.dataset.language = initialLanguage;
+      } catch {
+        document.documentElement.dataset.language = "zh";
+      }
+    </script>
+    <link rel="stylesheet" href="site.css">
+    <link rel="stylesheet" href="extensions.css?v=2">
+    <script src="site.js" defer></script>
+    <script src="extensions.js?v=2" defer></script>
+  </head>
+  <body class="extensions-page">
+    <a class="skip-link" href="#main">
+      <span class="lang lang-zh">跳到主要内容</span>
+      <span class="lang lang-en">Skip to main content</span>
+    </a>
+
+    <header class="site-header" data-header>
+      <div class="nav-shell">
+        <a class="brand" href="index.html" aria-label="Codex++ 首页">
+          <img src="images/codex-plus-plus.png" alt="" width="34" height="34">
+          <span>Codex++</span>
+        </a>
+        <button class="menu-button" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="site-nav" data-menu-button>
+          <span></span><span></span><span></span>
+        </button>
+        <nav class="site-nav" id="site-nav" aria-label="主导航" data-nav>
+          <a href="index.html#capabilities"><span class="lang lang-zh">能力</span><span class="lang lang-en">Capabilities</span></a>
+          <a href="extensions.html" aria-current="page"><span class="lang lang-zh">拓展广场</span><span class="lang lang-en">Extensions</span></a>
+          <a href="index.html#downloads"><span class="lang lang-zh">下载</span><span class="lang lang-en">Downloads</span></a>
+          <a href="changelog.html"><span class="lang lang-zh">更新日志</span><span class="lang lang-en">Changelog</span></a>
+          <a href="https://github.com/BigPizzaV3/CodexPlusPlus" target="_blank" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a>
+          <div class="language-switch" role="group" aria-label="语言选择">
+            <button type="button" data-language="zh" aria-pressed="true">中</button>
+            <button type="button" data-language="en" aria-pressed="false">EN</button>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main" class="plaza-main">
+      <div class="section-shell">
+        <section class="plaza-hero" aria-labelledby="plaza-title">
+          <div class="plaza-hero-copy">
+            <p class="eyebrow">
+              <span class="lang lang-zh">万物皆拓展 · 拓展广场</span>
+              <span class="lang lang-en">Everything Is an Extension · Plaza</span>
+            </p>
+            <h1 id="plaza-title">
+              <span class="lang lang-zh">把你的 AI 编程桌面改造成想要的样子</span>
+              <span class="lang lang-en">Customize your AI coding desktop in one click</span>
+            </h1>
+            <p class="plaza-hero-desc">
+              <span class="lang lang-zh">浏览官方精选与社区创作的拓展包，所有拓展都会自动进行权限体检分级；点击「在 Codex++ 中安装」会唤起本地应用并列出完整权限确认，绝不静默安装。</span>
+              <span class="lang lang-en">Browse curated and community extensions with automatic permission safety badges. Clicking Install opens Codex++ and displays full permission review before installing.</span>
+            </p>
+          </div>
+          <div class="plaza-hero-actions">
+            <a class="button button-primary" href="index.html#downloads">
+              <span class="lang lang-zh">下载 Codex++</span>
+              <span class="lang lang-en">Download Codex++</span>
+            </a>
+            <a class="button button-ghost" href="https://github.com/BigPizzaV3/CodexPlusPlusScriptMarket" target="_blank" rel="noreferrer">
+              <span class="lang lang-zh">提交精选 / 查看市场仓库 ↗</span>
+              <span class="lang lang-en">Market Repository ↗</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="plaza-section" aria-labelledby="starter-packs-heading">
+          <div class="plaza-section-head">
+            <h2 id="starter-packs-heading">
+              <span class="lang lang-zh">场景装机包</span>
+              <span class="lang lang-en">Starter Packs</span>
+            </h2>
+            <p>
+              <span class="lang lang-zh">刚装好 Codex++？从这三套最受欢迎的组合开始体验。</span>
+              <span class="lang lang-en">New to extensions? Start with these three popular bundles.</span>
+            </p>
+          </div>
+          <div class="plaza-pack-grid" data-starter-packs></div>
+        </section>
+
+        <section class="plaza-section" aria-labelledby="catalog-heading">
+          <div class="plaza-toolbar">
+            <div class="plaza-search-wrap">
+              <input
+                type="search"
+                class="plaza-search"
+                data-search-input
+                placeholder="搜索拓展名称、作者、仓库或关键词…"
+                aria-label="搜索拓展"
+              >
+            </div>
+            <div class="plaza-pills" role="group" aria-label="筛选条件" data-filter-pills>
+              <button type="button" class="plaza-pill" data-filter="all" aria-pressed="true"><span class="lang lang-zh">全部</span><span class="lang lang-en">All</span></button>
+              <button type="button" class="plaza-pill" data-filter="curated" aria-pressed="false"><span class="lang lang-zh">精选</span><span class="lang lang-en">Curated</span></button>
+              <button type="button" class="plaza-pill" data-filter="appearance" aria-pressed="false"><span class="lang lang-zh">仅改外观</span><span class="lang lang-en">Appearance Only</span></button>
+              <button type="button" class="plaza-pill" data-filter="readonly" aria-pressed="false"><span class="lang lang-zh">只读本地</span><span class="lang lang-en">Read-Only Local</span></button>
+              <button type="button" class="plaza-pill" data-filter="withPreview" aria-pressed="false"><span class="lang lang-zh">带预览图</span><span class="lang lang-en">With Preview</span></button>
+            </div>
+            <select class="plaza-sort" data-sort-select aria-label="排序方式">
+              <option value="stars">按星数排序 / Most Stars</option>
+              <option value="updated">按最近更新 / Recently Updated</option>
+              <option value="name">按名称排序 / Name</option>
+            </select>
+          </div>
+
+          <div class="plaza-status-bar">
+            <h2 id="catalog-heading" class="plaza-count" data-catalog-count>正在加载拓展列表…</h2>
+            <div class="plaza-status-right" data-catalog-meta></div>
+          </div>
+
+          <div class="plaza-grid" data-extension-grid></div>
+          <div class="plaza-hidden-note" data-hidden-note hidden></div>
+        </section>
+      </div>
+    </main>
+
+    <div class="plaza-modal-backdrop" data-detail-modal hidden>
+      <div class="plaza-modal" role="dialog" aria-modal="true" aria-labelledby="plaza-modal-title">
+        <div class="plaza-modal-head">
+          <div class="plaza-modal-title-wrap">
+            <h3 id="plaza-modal-title" data-modal-title></h3>
+            <div class="plaza-modal-badges" data-modal-badges></div>
+          </div>
+          <button type="button" class="plaza-modal-close" data-modal-close aria-label="关闭">×</button>
+        </div>
+        <div class="plaza-modal-body" data-modal-body></div>
+        <div class="plaza-modal-foot" data-modal-foot></div>
+      </div>
+    </div>
+
+    <div class="plaza-toast" data-toast hidden role="status"></div>
+  </body>
+</html>

@@ -151,6 +151,10 @@ pub struct CommunityEntry {
     #[serde(default)]
     pub icon: String,
     #[serde(default)]
+    pub preview: String,
+    #[serde(default)]
+    pub screenshots: Vec<String>,
+    #[serde(default)]
     pub keywords: Vec<String>,
     /// 整数表示拓展 API 版本，字符串表示 Codex++ 的 semver 范围。
     pub engine: Value,
@@ -338,14 +342,23 @@ pub fn community_entry(repo: &SearchRepo, raw_base: &str, manifest: &Value) -> a
                 <= EXTENSION_API_VERSION
         }
     };
-    let icon = text("icon");
-    // 图标只认 GitHub 上的地址：任意外链会让每个打开市场的人都去访问作者指定的主机。
-    let icon = if is_github_asset_url(&icon) {
-        icon
-    } else if !icon.is_empty() && !icon.contains("..") && !icon.starts_with('/') && !icon.contains(':') {
-        format!("{raw_base}/{}/{}/{icon}", repo.repo, repo.default_branch)
+    let icon = resolve_github_asset_url(&text("icon"), raw_base, &repo.repo, &repo.default_branch);
+    let screenshots: Vec<String> = map
+        .get("screenshots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|item| resolve_github_asset_url(item.trim(), raw_base, &repo.repo, &repo.default_branch))
+        .filter(|item| !item.is_empty())
+        .take(6)
+        .collect();
+    let preview_raw = text("preview");
+    let preview = resolve_github_asset_url(&preview_raw, raw_base, &repo.repo, &repo.default_branch);
+    let preview = if !preview.is_empty() {
+        preview
     } else {
-        String::new()
+        screenshots.first().cloned().unwrap_or_default()
     };
     let name = text("name");
     let description = text("description");
@@ -365,6 +378,8 @@ pub fn community_entry(repo: &SearchRepo, raw_base: &str, manifest: &Value) -> a
         author: text("author"),
         homepage: text("homepage"),
         icon,
+        preview,
+        screenshots,
         keywords: map
             .get("keywords")
             .and_then(Value::as_array)
@@ -378,6 +393,106 @@ pub fn community_entry(repo: &SearchRepo, raw_base: &str, manifest: &Value) -> a
         permissions: manifest_permissions(manifest),
         id,
     })
+}
+
+/// 图标、封面与截图只认 GitHub 上的地址或仓库内相对路径：任意外链会让每个打开市场的人都去访问作者指定的主机。
+pub fn resolve_github_asset_url(value: &str, raw_base: &str, repo: &str, branch: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_github_asset_url(trimmed) {
+        return trimmed.to_string();
+    }
+    if !trimmed.contains("..") && !trimmed.starts_with('/') && !trimmed.contains(':') && !trimmed.contains('\\') {
+        return format!("{raw_base}/{repo}/{branch}/{trimmed}");
+    }
+    String::new()
+}
+
+/// 基于清单声明的权限，给普通用户一份一眼能懂的自动安全体检分级。
+/// 不替代权限确认与人工审核，但能让人直观区分「仅改外观」「只读本地」和「高权限」。
+pub fn safety_profile(permissions: &Value) -> Value {
+    let has_str = |key: &str| permissions.get(key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    let has_arr = |key: &str| permissions.get(key).and_then(Value::as_array).is_some_and(|items| !items.is_empty());
+    let has_num = |key: &str| permissions.get(key).and_then(Value::as_u64).unwrap_or(0) > 0;
+    let has_bool = |key: &str| permissions.get(key).and_then(Value::as_bool).unwrap_or(false);
+
+    let elevated = has_str("backend")
+        || has_str("dsh")
+        || has_str("launchBefore")
+        || has_str("launchAfter")
+        || has_arr("mcpServers")
+        || has_arr("hooks")
+        || has_num("toolPipeline")
+        || has_num("gatewayRequest")
+        || has_num("gatewayResponse")
+        || has_num("gatewayError")
+        || has_arr("gatewayReplaces")
+        || has_arr("providers");
+
+    if elevated {
+        return json!({
+            "level": "elevated",
+            "label": "高权限",
+            "summary": "含后台进程、钩子、MCP 或模型请求改写能力，请确认信任作者后再安装"
+        });
+    }
+
+    let standard = has_arr("tools")
+        || has_arr("launchArgs")
+        || has_bool("instructions")
+        || has_arr("skills")
+        || has_arr("agents")
+        || has_arr("prompts")
+        || has_arr("replaces")
+        || has_arr("managerReplaces")
+        || has_arr("preload");
+
+    if standard {
+        return json!({
+            "level": "standard",
+            "label": "工作流增强",
+            "summary": "扩展 Codex 技能、指令、工具或页面早早期脚本，不启动常驻后台或改写网关流量"
+        });
+    }
+
+    let readonly = has_arr("routes") || has_arr("managerData");
+    if readonly {
+        return json!({
+            "level": "readonly",
+            "label": "只读本地",
+            "summary": "仅在界面运行并读取 Codex++ 白名单本地只读数据，不改写请求或启动后台进程"
+        });
+    }
+
+    json!({
+        "level": "appearance",
+        "label": "仅改外观",
+        "summary": "仅在界面运行脚本或样式，不启动后台、不接管模型请求、不调用本地接口"
+    })
+}
+
+/// 识别明显的冒烟测试 / 占位仓库，供社区默认列表折叠隐藏（搜索仓库全名时仍可找到）。
+pub fn is_low_quality_test_repo(entry: &CommunityEntry) -> bool {
+    let repo_name = entry.repo.split('/').nth(1).unwrap_or("").to_lowercase();
+    let id_lower = entry.id.to_lowercase();
+    let desc_lower = entry.description.to_lowercase();
+    if repo_name.contains("smoke-test")
+        || id_lower.contains("smoke-test")
+        || desc_lower.contains("实测包，可以删除")
+        || desc_lower.contains("实测包,可以删除")
+    {
+        return true;
+    }
+    let only_digits_short = |text: &str| !text.is_empty() && text.len() <= 3 && text.chars().all(|ch| ch.is_ascii_digit());
+    if entry.stars == 0
+        && entry.description.trim().is_empty()
+        && (only_digits_short(&repo_name) || only_digits_short(&entry.name))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_github_asset_url(url: &str) -> bool {
@@ -708,6 +823,8 @@ impl CommunityStore {
                 let mut item = serde_json::to_value(entry).unwrap_or(Value::Null);
                 item["installed"] = installed_status(&state, manager, &entry.id, &entry.repo);
                 item["warnings"] = json!(filter.warnings(entry));
+                item["safetyProfile"] = safety_profile(&entry.permissions);
+                item["lowQuality"] = json!(is_low_quality_test_repo(entry));
                 item
             })
             .collect::<Vec<_>>();
@@ -803,6 +920,8 @@ impl CommunityStore {
                 "channel": channel,
             });
             std::fs::write(staging.join(STAGING_META), serde_json::to_vec_pretty(&meta)?)?;
+            let permissions = package_permissions(&manifest, &package_dir);
+            let safety = safety_profile(&permissions);
             Ok(json!({
                 "token": token,
                 "repo": repo,
@@ -814,7 +933,8 @@ impl CommunityStore {
                 "fromDefaultBranch": resolved.from_default_branch,
                 "fromAsset": resolved.asset.is_some(),
                 "channel": channel,
-                "permissions": package_permissions(&manifest, &package_dir),
+                "permissions": permissions,
+                "safetyProfile": safety,
                 // 本机已装着同 id 的包（更新、重新安装、替换）时带上它现在的能力：确认框据此标出这一版新增了哪些。
                 "previousPermissions": installed_permissions(manager, id),
                 "conflict": local_conflict(&self.load_state(), manager, id, repo),
@@ -936,6 +1056,72 @@ impl CommunityStore {
         if !token.is_empty() && token.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
             let _ = std::fs::remove_dir_all(self.staging_dir().join(token));
         }
+    }
+
+    /// 用 AI 二创（Remix）：从本机已有的用户拓展包克隆出一份独立草稿（不启用、不覆盖原拓展），
+    /// 并生成可直接发给 Codex 对话的改造提示词。
+    pub fn remix_local(
+        &self,
+        manager: &UserScriptManager,
+        source_id: &str,
+        idea: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        validate_extension_id(source_id)?;
+        let source_dir = manager.user_dir().join(source_id);
+        let manifest_path = source_dir.join(EXTENSION_MANIFEST_FILE);
+        if !manifest_path.is_file() {
+            bail!("本机没有找到拓展包 {source_id}");
+        }
+        let source_repo = self
+            .load_state()
+            .installs
+            .get(source_id)
+            .map(|record| record.repo.clone());
+        create_remix_from_dir(manager, &source_dir, source_id, source_repo.as_deref(), idea)
+    }
+
+    /// 用 AI 二创（Remix）：直接从 GitHub 社区/精选仓库拉取拓展包源码克隆成独立草稿。
+    /// 若本机已有同仓库源码则优先本地克隆，不重复下载。
+    pub async fn remix_repo(
+        &self,
+        endpoints: &Endpoints,
+        manager: &UserScriptManager,
+        repo: &str,
+        idea: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        validate_repo(repo)?;
+        // 若本机已安装同仓库拓展，直接本地克隆，速度更快。
+        let state = self.load_state();
+        if let Some((installed_id, _)) = state
+            .installs
+            .iter()
+            .find(|(_, record)| record.repo.eq_ignore_ascii_case(repo))
+        {
+            let source_dir = manager.user_dir().join(installed_id);
+            if source_dir.join(EXTENSION_MANIFEST_FILE).is_file() {
+                return create_remix_from_dir(manager, &source_dir, installed_id, Some(repo), idea);
+            }
+        }
+        let client = endpoints.client()?;
+        let entry = match self
+            .load_cache()
+            .and_then(|cache| cache.entries.into_iter().find(|entry| entry.repo.eq_ignore_ascii_case(repo)))
+        {
+            Some(entry) => entry,
+            None => fetch_entry(&client, endpoints, repo).await?,
+        };
+        let resolved = resolve_version(&client, endpoints, repo, &entry.id, &entry.default_branch).await?;
+        let bytes = download(&client, endpoints, repo, &resolved).await?;
+        let token = format!("remix-{}-{}", entry.id, now_millis());
+        let staging = self.staging_dir().join(&token);
+        let staged_dir = staging.join("user").join(&entry.id);
+        let result = (|| -> anyhow::Result<Value> {
+            extract_package(&bytes, &entry.id, &staged_dir)?;
+            let _ = validate_staged(&staging, &entry.id)?;
+            create_remix_from_dir(manager, &staged_dir, &entry.id, Some(repo), idea)
+        })();
+        let _ = std::fs::remove_dir_all(&staging);
+        result
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -1326,4 +1512,150 @@ fn now_millis() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+/// 生成不与本机已有拓展冲突的二创 id，遵守 64 字符上限。
+fn next_remix_id(user_dir: &Path, source_id: &str) -> anyhow::Result<String> {
+    let base_stem = source_id.trim_end_matches("-remix");
+    for index in 1..=999usize {
+        let suffix = if index == 1 {
+            "-remix".to_string()
+        } else {
+            format!("-remix-{index}")
+        };
+        let max_prefix = 64usize.saturating_sub(suffix.len());
+        let mut prefix: String = base_stem.chars().take(max_prefix).collect();
+        while prefix.ends_with('-') || prefix.ends_with('_') {
+            prefix.pop();
+        }
+        if prefix.is_empty() {
+            prefix = "ext".to_string();
+        }
+        let candidate = format!("{prefix}{suffix}");
+        validate_extension_id(&candidate)?;
+        if std::fs::symlink_metadata(user_dir.join(&candidate)).is_err() {
+            return Ok(candidate);
+        }
+    }
+    bail!("二创拓展数量过多，请先清理不需要的本地草稿");
+}
+
+/// 复制拓展目录（跳过 `.git` / `.DS_Store`，拒绝软链逃逸，受文件数与总大小上限约束）。
+fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        std::fs::create_dir_all(&to)?;
+        for entry in std::fs::read_dir(&from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".git" || name_str == ".DS_Store" {
+                continue;
+            }
+            let from_path = entry.path();
+            let to_path = to.join(&name);
+            let meta = std::fs::symlink_metadata(&from_path)?;
+            if meta.file_type().is_symlink() {
+                bail!("拓展包包含软链 {}，拒绝复制", from_path.display());
+            }
+            if meta.is_dir() {
+                stack.push((from_path, to_path));
+            } else if meta.is_file() {
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if file_count > PACKAGE_MAX_FILES {
+                    bail!("拓展包超过 {PACKAGE_MAX_FILES} 个文件上限");
+                }
+                if total_bytes > PACKAGE_MAX_BYTES {
+                    bail!("拓展包超过 {} MiB 上限", PACKAGE_MAX_BYTES / 1024 / 1024);
+                }
+                std::fs::copy(&from_path, &to_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 生成给 Codex 对话的现成二创提示词。
+pub fn build_remix_prompt(
+    new_id: &str,
+    new_name: &str,
+    source_name: &str,
+    source_repo: Option<&str>,
+    idea: Option<&str>,
+) -> String {
+    let origin = match source_repo {
+        Some(repo) if !repo.trim().is_empty() => format!("「{source_name}」（{repo}）"),
+        _ => format!("「{source_name}」"),
+    };
+    let goal = idea
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("请先总结它目前的功能与可定制点，再问我想改成什么样子");
+    format!(
+        "我基于 {origin} 克隆了一份 Codex++ 拓展草稿「{new_name}」（id: `{new_id}`）。\n\
+请使用 codex_plus_extensions 工具先调用 codexpp_extension_read(id: \"{new_id}\", select: true) 读取并绑定这个拓展的源码，然后按以下需求改造它：\n\
+{goal}\n\
+改完后用 codexpp_extension_screenshot 截图确认效果；如果我满意，可以顺便把截图保存成预览图（saveAs: \"assets/preview.png\", setPreview: true）。"
+    )
+}
+
+fn create_remix_from_dir(
+    manager: &UserScriptManager,
+    source_dir: &Path,
+    source_id: &str,
+    source_repo: Option<&str>,
+    idea: Option<&str>,
+) -> anyhow::Result<Value> {
+    std::fs::create_dir_all(manager.user_dir())?;
+    let new_id = next_remix_id(manager.user_dir(), source_id)?;
+    let target_dir = manager.user_dir().join(&new_id);
+    if let Err(error) = copy_dir_no_symlinks(source_dir, &target_dir) {
+        let _ = std::fs::remove_dir_all(&target_dir);
+        return Err(error);
+    }
+    let manifest_path = target_dir.join(EXTENSION_MANIFEST_FILE);
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)
+        .with_context(|| format!("{EXTENSION_MANIFEST_FILE} 不是合法 JSON"))?;
+    let Some(map) = manifest.as_object_mut() else {
+        let _ = std::fs::remove_dir_all(&target_dir);
+        bail!("{EXTENSION_MANIFEST_FILE} 顶层必须是对象");
+    };
+    let source_name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(source_id)
+        .to_string();
+    let new_name = format!("{source_name}（二创）");
+    map.insert("id".into(), json!(new_id));
+    map.insert("name".into(), json!(new_name));
+    map.insert("version".into(), json!("0.1.0"));
+    // 去掉原仓库指向，避免二创发布时误推原作者仓库。
+    map.remove("repository");
+    map.insert(
+        "remixedFrom".into(),
+        json!({
+            "id": source_id,
+            "repo": source_repo.unwrap_or(""),
+        }),
+    );
+    crate::settings::atomic_write(&manifest_path, serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+    // 二创草稿默认保持关闭，避免和原拓展同时注入冲突，等 AI 改造完后再启用。
+    let key = extension_package_key(&new_id);
+    let _ = manager.set_script_enabled(&key, false);
+    let prompt = build_remix_prompt(&new_id, &new_name, &source_name, source_repo, idea);
+    Ok(json!({
+        "id": new_id,
+        "key": key,
+        "name": new_name,
+        "sourceId": source_id,
+        "sourceName": source_name,
+        "sourceRepo": source_repo.unwrap_or(""),
+        "directory": target_dir.to_string_lossy().to_string(),
+        "prompt": prompt,
+    }))
 }

@@ -1,9 +1,10 @@
 import { useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { CheckCircle2, ExternalLink, Loader2, XCircle } from "lucide-react";
+import { Check, CheckCircle2, Copy, ExternalLink, Loader2, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { buildExtensionShareMarkdown, extensionDeepLinkUrl, extensionWebPlazaUrl } from "./ExtensionEcosystem";
 import { t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
 import { useModalShell } from "./use-modal-shell";
@@ -46,6 +47,17 @@ export function ExtensionPublishDialog({ id, onClose, onOpenUrl }: { id: string;
   const [license, setLicense] = useState<License>("mit");
   const [result, setResult] = useState<PublishResult | null>(null);
   const [liveSteps, setLiveSteps] = useState<LiveStep[]>([]);
+  const [copiedKey, setCopiedKey] = useState("");
+
+  const copyShare = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((current) => (current === key ? "" : current)), 2000);
+    } catch {
+      setError(t("无法写入剪贴板。"));
+    }
+  };
 
   const load = async (action: "check" | "bump", part?: "patch" | "minor") => {
     setBusy(action);
@@ -174,11 +186,38 @@ export function ExtensionPublishDialog({ id, onClose, onOpenUrl }: { id: string;
             </ol>
           ) : null}
           {result?.ok && result.url ? (
-            <p className="community-ext-dialog-trusted">
-              {tf("已发布 {0} v{1}。社区栏最长 10 分钟后可见；想进入精选，可以向市场仓库提 PR。", [result.repo ?? "", result.version ?? ""])}
-              {" "}
-              <button className="community-ext-repo" onClick={() => onOpenUrl(result.url!)} type="button"><ExternalLink className="h-3 w-3" />{result.repo}</button>
-            </p>
+            <div className="community-ext-dialog-trusted">
+              <div>
+                {tf("已发布 {0} v{1}。社区栏最长 10 分钟后可见；想进入精选，可以向市场仓库提 PR。", [result.repo ?? "", result.version ?? ""])}
+                {" "}
+                <button className="community-ext-repo" onClick={() => onOpenUrl(result.url!)} type="button"><ExternalLink className="h-3 w-3" />{result.repo}</button>
+              </div>
+              {result.repo ? (
+                <div className="ext-publish-share-bar">
+                  <Button onClick={() => void copyShare("plaza", extensionWebPlazaUrl(result.repo!))} size="sm" variant="secondary">
+                    {copiedKey === "plaza" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedKey === "plaza" ? t("已复制广场链接") : t("复制拓展广场链接")}
+                  </Button>
+                  <Button onClick={() => void copyShare("deep", extensionDeepLinkUrl(result.repo!, { source: "publish" }))} size="sm" variant="secondary">
+                    {copiedKey === "deep" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedKey === "deep" ? t("已复制安装链接") : t("复制一键安装链接")}
+                  </Button>
+                  <Button
+                    onClick={() => void copyShare("md", buildExtensionShareMarkdown({
+                      name: report?.name || id,
+                      repo: result.repo!,
+                      description: report?.description,
+                      version: result.version,
+                    }))}
+                    size="sm"
+                    variant="secondary"
+                  >
+                    {copiedKey === "md" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedKey === "md" ? t("已复制发帖文案") : t("复制发帖介绍")}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
           ) : null}
           {result && !result.ok ? <p className="community-ext-dialog-warning">{result.error}</p> : null}
           {report && error ? <p className="community-ext-dialog-warning">{error}</p> : null}
