@@ -210,6 +210,16 @@ impl Runtime {
                     continue;
                 }
             };
+            // A damaged replacement without a session ID must not erase the previous scope.
+            if cursor.state.source_generation != generation
+                && cursor.state.issues != 0
+                && cursor.state.session.is_empty()
+                && cursor.revision.is_some()
+            {
+                snapshot.errors += 1;
+                self.projected.remove(&path);
+                continue;
+            }
             cursor.commit(&mut self.store)?;
             let revision = cursor.revision.filter(|_| {
                 cursor.committed.is_some_and(|(_, generation, _, _)| {

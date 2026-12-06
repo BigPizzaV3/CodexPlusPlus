@@ -83,7 +83,7 @@ fn sqlite_rechecks_a_late_historical_receipt_before_and_after_capture() -> anyho
         - chrono::TimeDelta::minutes(1);
     let receipt_at = at.to_rfc3339();
     let count_at =
-        (at + chrono::TimeDelta::minutes(55)).to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        (at + chrono::TimeDelta::minutes(55)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,
         "reasoning_output_tokens":3,"total_tokens":110});
     let make_index = || Index {
@@ -185,11 +185,24 @@ fn sqlite_rechecks_a_late_historical_receipt_before_and_after_capture() -> anyho
 
 #[test]
 fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> anyhow::Result<()> {
+    check_supplier_recovery(true)
+}
+
+#[test]
+fn sqlite_damaged_plain_replacement_preserves_the_gap_across_reopen() -> anyhow::Result<()> {
+    check_supplier_recovery(false)
+}
+
+fn check_supplier_recovery(compressed: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = fs::canonicalize(dir.path())?;
     let sessions = home.join("sessions");
     fs::create_dir(&sessions)?;
-    let source = sessions.join("rollout-a.jsonl.zst");
+    let source = sessions.join(if compressed {
+        "rollout-a.jsonl.zst"
+    } else {
+        "rollout-a.jsonl"
+    });
     let log = home.join("requests.jsonl");
     let settings = home.join("settings.json");
     let at = Local::now() - chrono::TimeDelta::days(3);
@@ -214,7 +227,11 @@ fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> an
             &rows,
         )?;
         if supplier == "a" {
-            source_a = zstd::bulk::compress(rows.as_bytes(), 1)?;
+            source_a = if compressed {
+                zstd::bulk::compress(rows.as_bytes(), 1)?
+            } else {
+                rows.into_bytes()
+            };
             fs::write(&source, &source_a)?;
         }
         requests.push_str(&format!("{}\n", json!({
@@ -275,7 +292,7 @@ fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> an
             "provider":"supplier-a","providerName":"Supplier A","source":"upstream-exact-bidirectional"
         }]}))?,
     )?;
-    fs::write(&source, b"corrupt previously indexed source")?;
+    fs::write(&source, b"corrupt previously indexed source\n")?;
     let check_gap = |index: &mut Index| {
         let partial = update(index);
         assert_eq!(partial.errors, 1);
