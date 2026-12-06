@@ -59,6 +59,11 @@ pub struct ProbeResult {
     /// 回复的文字（截断）。
     pub reply: String,
     pub reply_truncated: bool,
+    /// 流里出现过思考增量（Responses 的 reasoning delta、Chat 的 `reasoning_content`、
+    /// Anthropic 的 thinking delta）。推理档位验证用它判断「这一档有没有真的思考」。
+    pub saw_reasoning: bool,
+    /// 上游报的思考 token 数；协议里没有这个字段（Anthropic）时为 `None`。
+    pub reasoning_tokens: Option<u64>,
     /// 失败时上游的错误原文或本地错误（截断）。
     pub error: String,
     /// 本次用的 Key 的标识（同供应商详情里 Key 列表的标识）；不用 Key 的供应商为空。
@@ -248,7 +253,18 @@ async fn run(
                 fail(result, category, &text);
                 return;
             }
-            read_reply(&mut response, started, result).await;
+            let read = read_reply(&mut response, started).await;
+            result.first_token_ms = read.first_token_ms;
+            result.saw_reasoning = read.saw_reasoning;
+            result.reasoning_tokens = read.reasoning_tokens;
+            if let Some(error) = read.error {
+                fail(result, stream_error_category(&error), &error);
+                return;
+            }
+            result.ok = true;
+            result.category.clear();
+            result.reply = read.reply;
+            result.reply_truncated = read.reply_truncated;
         }
     }
 }
@@ -267,12 +283,21 @@ fn probe_body(model: &str) -> Value {
     })
 }
 
+/// 读完一条回复得到的全部东西：文字、首字时间、思考信号的痕迹。
+#[derive(Default)]
+struct ReplyRead {
+    reply: String,
+    reply_truncated: bool,
+    first_token_ms: Option<u64>,
+    /// 读流时出错（错误原文）；有值时这条请求算失败。
+    error: Option<String>,
+    saw_reasoning: bool,
+    reasoning_tokens: Option<u64>,
+    reasoning_chars: usize,
+}
+
 /// 读完成功的回复：记首字时间、拼出回复文字；流里报错也算失败。
-async fn read_reply(
-    response: &mut UpstreamProxyResponse,
-    started: Instant,
-    result: &mut ProbeResult,
-) {
+async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> ReplyRead {
     let mut text = StreamText::default();
     let mut first: Option<u64> = None;
     let prefix = std::mem::take(&mut response.stream_prefix);
@@ -295,16 +320,17 @@ async fn read_reply(
                 Ok(None) => break,
                 Err(error) => {
                     let error = anyhow::Error::new(error);
-                    fail(
-                        result,
-                        "stream",
-                        &format!(
+                    return ReplyRead {
+                        first_token_ms: first,
+                        error: Some(format!(
                             "回复读到一半断开：{}",
                             crate::protocol_proxy::error_chain(&error)
-                        ),
-                    );
-                    result.first_token_ms = first;
-                    return;
+                        )),
+                        saw_reasoning: text.saw_reasoning,
+                        reasoning_tokens: text.reasoning_tokens,
+                        reasoning_chars: text.reasoning_chars,
+                        ..ReplyRead::default()
+                    };
                 }
             }
         }
@@ -320,6 +346,17 @@ async fn read_reply(
                 } else {
                     text.reply = output_text(&value);
                     text.saw_output = !text.reply.is_empty();
+                    // 非流式回答里的 reasoning item 同样是「真的思考了」的证据；
+                    // 用量里的思考 token 也保住（缺失即 None，不能当成 0）。
+                    if response_has_reasoning(&value) {
+                        text.saw_reasoning = true;
+                    }
+                    if let Some(tokens) = value
+                        .pointer("/usage")
+                        .and_then(usage_reasoning_tokens)
+                    {
+                        text.reasoning_tokens = Some(tokens);
+                    }
                 }
             }
             Err(_) => {
@@ -335,16 +372,404 @@ async fn read_reply(
             first = Some(elapsed_ms(started));
         }
     }
-    result.first_token_ms = first;
-    if let Some(error) = text.error {
-        fail(result, stream_error_category(&error), &error);
-        return;
-    }
-    result.ok = true;
-    result.category.clear();
     let (reply, truncated) = truncate(text.reply.trim(), REPLY_LIMIT);
-    result.reply = reply;
-    result.reply_truncated = truncated;
+    ReplyRead {
+        reply,
+        reply_truncated: truncated,
+        first_token_ms: first,
+        error: text.error,
+        saw_reasoning: text.saw_reasoning,
+        reasoning_tokens: text.reasoning_tokens,
+        reasoning_chars: text.reasoning_chars,
+    }
+}
+
+/// 验证档位用的提示：留一点思考余地，但不要写长回答。
+const REASONING_PROBE_PROMPT: &str = "Think briefly, then reply with the single word: OK";
+/// 思考也会吃掉输出额度，所以比普通测试给得宽一些。
+const REASONING_PROBE_MAX_OUTPUT_TOKENS: u64 = 512;
+/// 单个档位最多等多久。档位是串行探的，卡住一个不该拖死整轮。
+pub const REASONING_LEVEL_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
+/// 整轮最多等多久：8 档 × 45 秒最坏能挂 6 分钟，这里封顶。
+pub const REASONING_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+/// 换 token / OpenCode 换协议的等待上限（和供应商「测试」一致）。
+const REASONING_PROBE_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 一轮最多探几个档位（Codex 侧最多 8 档，重复的档位会先去重）。
+const REASONING_PROBE_MAX_LEVELS: usize = 8;
+/// 档位之间歇一下，降低瞬时 RPM 与限流概率。
+const REASONING_PROBE_LEVEL_GAP: Duration = Duration::from_millis(100);
+/// 没有 token 计数时，用思考文本长度判断「有没有区别」的最小差值（字符）。
+const REASONING_CHARS_DIFFERENCE: usize = 24;
+
+/// 单个档位的验证结果。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningLevelProbe {
+    pub level: String,
+    /// `effective`（接受且观察到思考）/ `accepted`（接受但没观察到思考）/ `rejected`（拒收）。
+    pub status: String,
+    /// 上游的 HTTP 状态码；请求没发出去时为空。
+    pub http_status: Option<u16>,
+    pub total_ms: u64,
+    /// 上游报的思考 token 数；协议里没有这个字段（如 Anthropic）时为空，
+    /// 显式为 0 才是 `Some(0)`——两者不能混。
+    pub reasoning_tokens: Option<u64>,
+    /// 流里出现过思考增量。
+    pub saw_reasoning: bool,
+    /// 观察到的思考文本长度（字符）。没有 token 计数时用它判断档位有没有差别。
+    pub reasoning_chars: usize,
+    /// 失败原因（上游错误原文或本地错误，截断）。
+    pub error: String,
+}
+
+/// 一轮推理档位验证的结果。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningProbeReport {
+    /// 实际发给上游的模型名。
+    pub model: String,
+    /// 实际和上游说的协议：`responses` / `chat` / `anthropic`。
+    pub wire_api: String,
+    pub levels: Vec<ReasoningLevelProbe>,
+    /// 熔断原因；空串表示所有档位都探完了。
+    pub stopped: String,
+    /// `differentiated` / `uniform` / `inconclusive`，见 [`reasoning_signal_verdict`]。
+    pub verdict: String,
+    /// 这一轮的总耗时。
+    pub total_ms: u64,
+}
+
+/// 逐个档位发最小请求，看上游接受不接受、思考有没有跟着变。
+///
+/// 走的是和真实请求同一条出站路径（[`pipeline::attempt_once`]，由网关按供应商协议
+/// 转换、带上供应商自己的代理与认证），所以这里看到的就是 Codex 选中该档位时上游
+/// 会收到的东西——包括「这台中转根本不认 reasoning_effort」这种静默忽略。
+///
+/// 和真实请求一样不占限速名额、不记 Key 冷却 / 熔断 / 测速；串行发送，遇到
+/// 401/403 或连不上立即熔断，剩余档位不再发。
+pub async fn probe_reasoning_levels(
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    relay_id: &str,
+    model: &str,
+    levels: &[String],
+    key_id: Option<&str>,
+) -> anyhow::Result<ReasoningProbeReport> {
+    let provider = gateway
+        .provider(relay_id)
+        .with_context(|| format!("供应商不存在：{relay_id}"))?;
+    let mut relay = provider.relay.clone();
+    let model = pick_model(&relay, model)?;
+    let used_key = select_key(&mut relay, key_id)?;
+    let started_all = Instant::now();
+    let mut report = ReasoningProbeReport {
+        model: model.clone(),
+        wire_api: protocol_label(&relay).to_string(),
+        ..ReasoningProbeReport::default()
+    };
+    if let Err(error) = super::quota::dispatch_decision(gateway, &relay) {
+        report.stopped = error.to_string();
+        report.total_ms = elapsed_ms(started_all);
+        return Ok(report);
+    }
+    // 账号类供应商换 token、OpenCode 换协议：只做一次，所有档位复用同一条通道。
+    // 换 token 本身可能卡住，单独给个上限，不要让它吃掉整轮验证的预算。
+    let mut prepared = match tokio::time::timeout(
+        REASONING_PROBE_PREPARE_TIMEOUT,
+        accounts::prepare_relay(&relay),
+    )
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => {
+            report.stopped = format!(
+                "准备认证失败：{}",
+                crate::protocol_proxy::error_chain(&error)
+            );
+            report.total_ms = elapsed_ms(started_all);
+            return Ok(report);
+        }
+        Err(_) => {
+            report.stopped = format!(
+                "准备认证超过 {} 秒，已放弃",
+                REASONING_PROBE_PREPARE_TIMEOUT.as_secs()
+            );
+            report.total_ms = elapsed_ms(started_all);
+            return Ok(report);
+        }
+    };
+    if let Err(reason) = opencode::prepare(&mut prepared, &model, None) {
+        report.stopped = reason;
+        report.total_ms = elapsed_ms(started_all);
+        return Ok(report);
+    }
+    report.wire_api = protocol_label(&prepared).to_string();
+    // 去重 + 上限：重复档位会撞 React key，档位过多也会放大请求数。
+    let levels = normalized_probe_levels(levels);
+    if levels.is_empty() {
+        report.stopped = "没有可验证的档位。".to_string();
+        report.total_ms = elapsed_ms(started_all);
+        return Ok(report);
+    }
+    let candidate = GatewayCandidate {
+        key: KeyRef {
+            relay_id: prepared.id.clone(),
+            key_id: used_key,
+            fingerprint: 0,
+        },
+        relay: prepared,
+        upstream_model: model.clone(),
+        window: None,
+        limits: KeyLimits::default(),
+    };
+    for (index, level) in levels.iter().enumerate() {
+        // 整轮总预算：单档超时之外再封一个顶，避免 8 档串行拖到几分钟。
+        if elapsed_ms(started_all) >= REASONING_PROBE_TOTAL_TIMEOUT.as_millis() as u64 {
+            report.stopped = format!(
+                "整轮超过 {} 秒，已中止剩余档位",
+                REASONING_PROBE_TOTAL_TIMEOUT.as_secs()
+            );
+            break;
+        }
+        if index > 0 {
+            tokio::time::sleep(REASONING_PROBE_LEVEL_GAP).await;
+        }
+        let level_started = Instant::now();
+        let attempt = match tokio::time::timeout(
+            REASONING_LEVEL_PROBE_TIMEOUT,
+            attempt_level(settings, &candidate, &model, level, level_started),
+        )
+        .await
+        {
+            Ok(attempt) => attempt,
+            Err(_) => LevelAttempt {
+                status: "rejected",
+                error: format!(
+                    "{} 秒内没有完成，已放弃这一档",
+                    REASONING_LEVEL_PROBE_TIMEOUT.as_secs()
+                ),
+                // 连不上 / 太慢时后面的档位多半也一样，直接收工。
+                breaker: true,
+                ..LevelAttempt::default()
+            },
+        };
+        if let Some(wire_api) = attempt.wire_api {
+            report.wire_api = wire_api.to_string();
+        }
+        report.levels.push(ReasoningLevelProbe {
+            level: level.clone(),
+            status: attempt.status.to_string(),
+            http_status: attempt.http_status,
+            total_ms: elapsed_ms(level_started),
+            reasoning_tokens: attempt.reasoning_tokens,
+            saw_reasoning: attempt.saw_reasoning,
+            reasoning_chars: attempt.reasoning_chars,
+            error: attempt.error.clone(),
+        });
+        if attempt.breaker {
+            report.stopped = attempt.error;
+            break;
+        }
+    }
+    report.verdict = reasoning_signal_verdict(&report.levels);
+    report.total_ms = elapsed_ms(started_all);
+    Ok(report)
+}
+
+/// 单独一档的探测结果（组装成 [`ReasoningLevelProbe`] 前的中转结构）。
+#[derive(Default)]
+struct LevelAttempt {
+    status: &'static str,
+    http_status: Option<u16>,
+    saw_reasoning: bool,
+    reasoning_tokens: Option<u64>,
+    reasoning_chars: usize,
+    /// 实际和上游说的协议（收到响应后才知道）。
+    wire_api: Option<&'static str>,
+    error: String,
+    /// 这一档之后是否要中止剩余档位（401/403、连不上、超时、订阅策略）。
+    breaker: bool,
+}
+
+async fn attempt_level(
+    settings: &BackendSettings,
+    candidate: &GatewayCandidate,
+    model: &str,
+    level: &str,
+    started: Instant,
+) -> LevelAttempt {
+    let request = GatewayRequest {
+        responses_body: reasoning_probe_body(model, level),
+        anthropic: None,
+        user_agent: None,
+        session_headers: ProxySessionHeaders::default(),
+        live_request_id: None,
+        // 验证要看上游第一次的真实答复，不做「请求避震」重试。
+        auto_retry: false,
+        is_stream: true,
+        upstream_path: "/responses",
+        client: None,
+        queue_timeout: Duration::ZERO,
+    };
+    let (mut response, class) = match pipeline::attempt_once(settings, candidate, &request).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            let category = transport_category(&error);
+            return LevelAttempt {
+                status: "rejected",
+                error: crate::protocol_proxy::error_chain(&error),
+                // 认证 / 连不上 / 超时 / 订阅策略挡住：后面的档位不用再试。
+                breaker: matches!(
+                    category,
+                    "auth" | "connect" | "timeout" | "subscription_policy"
+                ),
+                ..LevelAttempt::default()
+            };
+        }
+    };
+    let http_status = response.status_code;
+    let wire_api = wire_label(response.wire_api);
+    if class.is_some() || !response.is_success() {
+        let body = response.read_body().await.unwrap_or_default();
+        let category = failure_category(http_status, class.as_ref(), &body);
+        return LevelAttempt {
+            status: "rejected",
+            http_status: Some(http_status),
+            wire_api: Some(wire_api),
+            error: error_text(http_status, &body),
+            breaker: matches!(http_status, 401 | 403) || category == "auth",
+            ..LevelAttempt::default()
+        };
+    }
+    let read = read_reply(&mut response, started).await;
+    if let Some(error) = read.error {
+        return LevelAttempt {
+            status: "rejected",
+            http_status: Some(http_status),
+            saw_reasoning: read.saw_reasoning,
+            reasoning_tokens: read.reasoning_tokens,
+            reasoning_chars: read.reasoning_chars,
+            wire_api: Some(wire_api),
+            error,
+            breaker: false,
+        };
+    }
+    let effective = read.saw_reasoning || read.reasoning_tokens.unwrap_or(0) > 0;
+    LevelAttempt {
+        status: if effective { "effective" } else { "accepted" },
+        http_status: Some(http_status),
+        saw_reasoning: read.saw_reasoning,
+        reasoning_tokens: read.reasoning_tokens,
+        reasoning_chars: read.reasoning_chars,
+        wire_api: Some(wire_api),
+        error: String::new(),
+        breaker: false,
+    }
+}
+
+/// 档位去重 + 上限：保留用户勾选顺序，忽略空白与重复（大小写不敏感）。
+fn normalized_probe_levels(levels: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for level in levels {
+        let level = level.trim();
+        if level.is_empty() {
+            continue;
+        }
+        if normalized
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(level))
+        {
+            continue;
+        }
+        normalized.push(level.to_string());
+        if normalized.len() == REASONING_PROBE_MAX_LEVELS {
+            break;
+        }
+    }
+    normalized
+}
+
+/// 单档验证的请求体：比普通测试多带 `reasoning.effort`。
+fn reasoning_probe_body(model: &str, level: &str) -> Value {
+    let mut body = probe_body(model);
+    body["max_output_tokens"] = json!(REASONING_PROBE_MAX_OUTPUT_TOKENS);
+    body["input"][0]["content"][0]["text"] = json!(REASONING_PROBE_PROMPT);
+    body["reasoning"] = json!({ "effort": level });
+    body
+}
+
+/// 上游错误原文（没有内容时给一句兜底说明，和「测试」的措辞一致）。
+fn error_text(status: u16, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if text.trim().is_empty() {
+        format!("上游返回 HTTP {status}，没有错误内容")
+    } else {
+        truncate(text.trim(), ERROR_LIMIT).0
+    }
+}
+
+/// 各档位的思考信号有没有差别。
+///
+/// - `uniform`：所有成功档位的思考信号完全一样，上游可能没按档位调（或这一档本来就不思考）；
+/// - `differentiated`：至少两个档位不同，说明档位确实被上游区分了；
+/// - `inconclusive`：成功档位不足两个，看不出规律。
+///
+/// 这是启发式：最小请求下模型可能本来就不思考，所以界面按「提示」而不是「结论」展示。
+fn reasoning_signal_verdict(levels: &[ReasoningLevelProbe]) -> String {
+    let successful: Vec<&ReasoningLevelProbe> = levels
+        .iter()
+        .filter(|probe| probe.status != "rejected")
+        .collect();
+    if successful.len() < 2 {
+        return "inconclusive".to_string();
+    }
+    // 只有每个成功档位都真的报了 token 才按 token 数比较。Anthropic 这类上游不报
+    // reasoning_tokens，拿 `(true, 0)` 硬比会把所有档位判成 uniform。
+    if successful
+        .iter()
+        .all(|probe| probe.reasoning_tokens.is_some())
+    {
+        let signature = |probe: &ReasoningLevelProbe| {
+            (
+                probe.saw_reasoning,
+                probe.reasoning_tokens.unwrap_or(0),
+            )
+        };
+        let first = signature(successful[0]);
+        return if successful.iter().all(|probe| signature(probe) == first) {
+            "uniform".to_string()
+        } else {
+            "differentiated".to_string()
+        };
+    }
+    // 没有 token 计数时退一步看思考文本长度：差得明显才算区分，否则不下结论。
+    let chars: Vec<usize> = successful.iter().map(|probe| probe.reasoning_chars).collect();
+    let min = chars.iter().copied().min().unwrap_or(0);
+    let max = chars.iter().copied().max().unwrap_or(0);
+    if max.saturating_sub(min) >= REASONING_CHARS_DIFFERENCE {
+        "differentiated".to_string()
+    } else {
+        "inconclusive".to_string()
+    }
+}
+
+/// 上游真的报了的思考 token 数：缺失返回 `None`，显式 0 返回 `Some(0)`。
+/// Chat 与 Responses 两套字段都认（Responses 用 `output_tokens_details`）。
+fn usage_reasoning_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .or_else(|| usage.pointer("/completion_tokens_details/reasoning_tokens"))
+        .and_then(Value::as_u64)
+}
+
+/// Responses 结果里有没有 reasoning item（非流式回答的思考痕迹）。
+fn response_has_reasoning(response: &Value) -> bool {
+    response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
 }
 
 fn fail(result: &mut ProbeResult, category: &str, error: &str) {
@@ -480,6 +905,12 @@ struct StreamText {
     /// 认出过 SSE 的 `data:` 事件；一个都没有时按整段 JSON 读。
     saw_event: bool,
     error: Option<String>,
+    /// 出现过思考增量（三条协议的字段名不同，见 [`StreamText::event`]）。
+    saw_reasoning: bool,
+    /// 观察到的思考文本长度（字符）：没有 token 计数时用它比较档位。
+    reasoning_chars: usize,
+    /// 上游报的思考 token 数：只有协议里真有这个字段才是 `Some`（缺失 ≠ 显式 0）。
+    reasoning_tokens: Option<u64>,
 }
 
 impl StreamText {
@@ -575,16 +1006,24 @@ impl StreamText {
                     .and_then(Value::as_str)
                 {
                     self.push(text);
-                } else if delta
+                } else if let Some(thinking) = delta
                     .and_then(|delta| delta.get("thinking"))
                     .and_then(Value::as_str)
-                    .is_some_and(|text| !text.is_empty())
+                    .filter(|text| !text.is_empty())
                 {
                     self.saw_output = true;
+                    self.saw_reasoning = true;
+                    self.reasoning_chars += thinking.chars().count();
                 }
             }
             _ if kind.starts_with("response.reasoning") && kind.ends_with(".delta") => {
                 self.saw_output = true;
+                self.saw_reasoning = true;
+                self.reasoning_chars += value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .map(|delta| delta.chars().count())
+                    .unwrap_or_default();
             }
             _ => {}
         }
@@ -596,13 +1035,53 @@ impl StreamText {
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     self.push(text);
                 }
-                if ["reasoning_content", "reasoning"].iter().any(|field| {
-                    delta
-                        .get(*field)
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.is_empty())
-                }) {
+                if let Some(reasoning) = ["reasoning_content", "reasoning"]
+                    .iter()
+                    .find_map(|field| delta.get(*field).and_then(Value::as_str))
+                    .filter(|text| !text.is_empty())
+                {
                     self.saw_output = true;
+                    self.saw_reasoning = true;
+                    self.reasoning_chars += reasoning.chars().count();
+                }
+            }
+        }
+        // 用量：Chat 在最后一块的 `usage`，Responses 在 `response.completed` 的
+        // `response.usage`，Gemini 原生在 `usageMetadata.thoughtsTokenCount`。
+        if let Some(tokens) = value
+            .get("usage")
+            .or_else(|| value.pointer("/response/usage"))
+            .and_then(usage_reasoning_tokens)
+        {
+            self.reasoning_tokens = Some(tokens);
+        }
+        if let Some(tokens) = value
+            .pointer("/usageMetadata/thoughtsTokenCount")
+            .and_then(Value::as_u64)
+        {
+            self.reasoning_tokens = Some(tokens);
+        }
+        // Gemini 原生：思考块在 `candidates[].content.parts[]`，带 `thought: true`。
+        if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
+            for candidate in candidates {
+                let Some(parts) = candidate
+                    .pointer("/content/parts")
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for part in parts {
+                    let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        self.saw_output = true;
+                        self.saw_reasoning = true;
+                        self.reasoning_chars += text.chars().count();
+                    } else {
+                        self.push(text);
+                    }
                 }
             }
         }
@@ -734,6 +1213,79 @@ mod tests {
         let thinking = parse(thinking);
         assert!(thinking.saw_output, "只有思考也算收到首字");
         assert!(thinking.reply.is_empty());
+    }
+
+    #[test]
+    fn reasoning_signals_are_read_from_all_three_stream_formats() {
+        // Chat：思考增量 + 最后一块的 usage（reasoning_tokens 在 completion_tokens_details 里）。
+        let chat = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":21}}}\n\ndata: [DONE]\n\n";
+        let chat = parse(chat);
+        assert!(chat.saw_reasoning, "Chat 的 reasoning_content 算思考");
+        assert_eq!(chat.reasoning_tokens, Some(21));
+        assert_eq!(chat.reasoning_chars, 5);
+        // Responses：reasoning delta + response.completed 里的 usage。
+        let responses = "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"...\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":30,\"output_tokens_details\":{\"reasoning_tokens\":21}}}}\n\n";
+        let responses = parse(responses);
+        assert!(responses.saw_reasoning);
+        assert_eq!(responses.reasoning_tokens, Some(21));
+        // 显式 0 与「字段缺失」不能混。
+        let zero = parse("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}],\"usage\":{\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\n");
+        assert_eq!(zero.reasoning_tokens, Some(0));
+        assert!(!zero.saw_reasoning);
+        // Anthropic：thinking delta 算思考，但协议里没有 reasoning token 字段。
+        let anthropic = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n";
+        let anthropic = parse(anthropic);
+        assert!(anthropic.saw_reasoning);
+        assert_eq!(anthropic.reasoning_tokens, None, "缺失不能当 0");
+        assert_eq!(anthropic.reasoning_chars, 5);
+        // Gemini 原生：思考块在 parts[].thought，用量在 usageMetadata.thoughtsTokenCount。
+        let gemini = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]}}],\"usageMetadata\":{\"thoughtsTokenCount\":12}}\n\n";
+        let gemini = parse(gemini);
+        assert!(gemini.saw_reasoning);
+        assert_eq!(gemini.reply, "OK");
+        assert_eq!(gemini.reasoning_chars, 5);
+        assert_eq!(gemini.reasoning_tokens, Some(12));
+        // 只回文字、没有思考：不该被误判成「真的思考了」。
+        let plain = parse("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n");
+        assert!(!plain.saw_reasoning);
+    }
+
+    #[test]
+    fn verdict_does_not_claim_uniform_when_tokens_are_missing() {
+        let level = |status: &str, tokens: Option<u64>, chars: usize| ReasoningLevelProbe {
+            level: "x".to_string(),
+            status: status.to_string(),
+            saw_reasoning: chars > 0,
+            reasoning_tokens: tokens,
+            reasoning_chars: chars,
+            ..ReasoningLevelProbe::default()
+        };
+        // 每个成功档位都报了 token 且完全一致 → uniform。
+        assert_eq!(
+            reasoning_signal_verdict(&[level("effective", Some(9), 3), level("effective", Some(9), 3)]),
+            "uniform"
+        );
+        // 不报 token（Anthropic 之类）且思考长度差不多 → 不下结论，绝不能判 uniform。
+        assert_eq!(
+            reasoning_signal_verdict(&[
+                level("effective", None, 40),
+                level("effective", None, 42)
+            ]),
+            "inconclusive"
+        );
+        // 思考长度差得明显 → 上游确实区分了档位。
+        assert_eq!(
+            reasoning_signal_verdict(&[
+                level("effective", None, 10),
+                level("effective", None, 90)
+            ]),
+            "differentiated"
+        );
+        // 成功档位不足两个 → inconclusive。
+        assert_eq!(
+            reasoning_signal_verdict(&[level("effective", Some(9), 3), level("rejected", None, 0)]),
+            "inconclusive"
+        );
     }
 
     #[test]
