@@ -232,6 +232,13 @@ const GPT61_SOL_METADATA_JSON: &str = include_str!(concat!(
 const COMPATIBILITY_METADATA_SOURCES: &[(&'static str, &'static str)] = &[
     (GPT56_METADATA_JSON, "gpt-5.6 兼容"),
     (ASTRA_METADATA_JSON, "gpt-6-astra 兼容"),
+    (
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/anthropic-model-metadata.json"
+        )),
+        "Anthropic",
+    ),
     (DEEPSEEK_METADATA_JSON, "DeepSeek"),
     (
         include_str!(concat!(
