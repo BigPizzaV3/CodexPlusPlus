@@ -5177,6 +5177,8 @@ export const EN_BACKEND: Record<string, string> = {
   "计量单位": "Metric",
   "清除用量筛选": "Clear usage filters",
   "清除日期筛选": "Clear date filter",
+  "显示完整范围": "Show full range",
+  "拖动日期翻页": "Drag the date to switch periods",
   "没有可绘制的 Token 用量": "No measured token volume to plot",
   "部分请求的 Token 用量未观测": "Token usage is missing for some requests",
   "部分计量": "Partially measured",

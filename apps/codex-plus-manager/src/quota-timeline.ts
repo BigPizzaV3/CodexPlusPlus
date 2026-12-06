@@ -101,6 +101,14 @@ export function quotaCycle(history: QuotaObservation[], window: QuotaWindow, upd
   return { points, current, cycles, start: Math.min(start, end - 60_000), end };
 }
 
+/** Enlarge the observed part of an active five-hour window, including rolling windows. */
+export function quotaShortWindowBand(cycle: ReturnType<typeof quotaCycle>, minutes: number | null, now: number) {
+  if (minutes !== 300 || !cycle.current || cycle.end <= now) return undefined;
+  const observedStart = cycle.current.fullAt ?? cycle.points[0]?.observedAtMs;
+  if (observedStart === undefined || observedStart > now || observedStart >= cycle.end) return undefined;
+  return { start: Math.max(observedStart, cycle.end - minutes * 60_000), end: cycle.end };
+}
+
 function quotaCycleBreak(a: QuotaObservation, b: QuotaObservation): boolean {
   const refill = a.usedPercent - b.usedPercent > 5;
   if (a.resetsAtMs == null || b.resetsAtMs == null) return a.resetsAtMs !== b.resetsAtMs || refill;
