@@ -804,6 +804,65 @@ fn builtin_model_metadata_matches_with_source() {
 }
 
 #[test]
+fn anthropic_asset_covers_claude_effort_levels() {
+    let _lock = runtime_cache_env_lock();
+
+    fn efforts(entry: &serde_json::Value) -> Vec<String> {
+        entry["supported_reasoning_levels"]
+            .as_array()
+            .expect("带思考等级")
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    // 中转常见的 `anthropic/` 前缀写法：剥掉前缀后命中资产。
+    let opus = builtin_model_metadata("anthropic/claude-opus-5.5").expect("claude-opus-5.5 内置");
+    assert_eq!(opus.source, "Anthropic");
+    assert_eq!(opus.entry["slug"], "claude-opus-5.5");
+    // 官方 Effort 页：opus-5.5 默认 medium（其余多数默认 high）。
+    assert_eq!(opus.entry["default_reasoning_level"], "medium");
+    assert_eq!(
+        efforts(&opus.entry),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    // 官方 Models overview：当前在售模型 1M 上下文 / 128K 输出、文本 + 图片输入。
+    assert_eq!(opus.entry["context_window"], 1_000_000);
+    assert_eq!(opus.entry["max_output_tokens"], 128_000);
+    assert_eq!(
+        opus.entry["input_modalities"],
+        serde_json::json!(["text", "image"])
+    );
+
+    // 官方：sonnet-4.6 支持 max 但不支持 xhigh（"Not every model that supports max supports xhigh"）。
+    let sonnet = builtin_model_metadata("claude-sonnet-4.6").expect("claude-sonnet-4.6 内置");
+    assert_eq!(sonnet.entry["default_reasoning_level"], "high");
+    assert_eq!(
+        efforts(&sonnet.entry),
+        vec!["low", "medium", "high", "max"]
+    );
+
+    // 11 个 Claude 模型全部命中，不再落到通用四档。
+    for slug in [
+        "claude-fable-5",
+        "claude-fable-5.1",
+        "claude-fable-5.2",
+        "claude-opus-4.7",
+        "claude-opus-4.8",
+        "claude-opus-5",
+        "claude-opus-5.5",
+        "claude-sonnet-4.6",
+        "claude-sonnet-5",
+        "claude-sonnet-5.5",
+        "claude-haiku-5.5",
+    ] {
+        let metadata = builtin_model_metadata(slug).unwrap_or_else(|| panic!("{slug} 内置"));
+        assert_eq!(metadata.source, "Anthropic");
+        assert!(!efforts(&metadata.entry).is_empty(), "{slug} 缺思考等级");
+    }
+}
+
+#[test]
 fn builtin_resolution_and_catalog_requirement_share_suffix_and_case_rules() {
     use codex_plus_core::model_suffix::requires_bundled_metadata_catalog;
 
