@@ -1,6 +1,6 @@
 use super::*;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
     let root = tempfile::tempdir().unwrap();
@@ -21,7 +21,12 @@ fn settled(home: &Path, settings: &Path, options: &Query) -> Value {
     settled_request(home, settings, options, &json!({}))
 }
 
-fn settled_request(home: &Path, settings: &Path, options: &Query, request: &Value) -> Value {
+pub(super) fn settled_request(
+    home: &Path,
+    settings: &Path,
+    options: &Query,
+    request: &Value,
+) -> Value {
     let mode = request["tokenSnapshot"] == true && !options.include_activity;
     for _ in 0..1000 {
         let response = query_with_settings(home, options, request, settings.to_owned());
@@ -36,7 +41,10 @@ fn settled_request(home: &Path, settings: &Path, options: &Query, request: &Valu
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("isolated index did not settle");
+    panic!(
+        "isolated index did not settle: {}",
+        query_with_settings(home, options, request, settings.to_owned())
+    );
 }
 
 #[test]
