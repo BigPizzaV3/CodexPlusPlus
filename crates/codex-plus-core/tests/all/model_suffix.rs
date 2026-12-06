@@ -204,6 +204,58 @@ fn catalog_lookup_strips_known_vendor_prefix_as_fallback() {
 }
 
 #[test]
+fn catalog_lookup_strips_snapshot_suffix_after_exact_misses() {
+    let models = vec![
+        serde_json::json!({ "slug": "gemini-3.1-pro", "display_name": "release" }),
+        serde_json::json!({ "slug": "deepseek-v4-flash", "display_name": "flash" }),
+        serde_json::json!({ "slug": "kimi-k2.8-preview", "display_name": "exact preview" }),
+    ];
+    // `-preview` 兜底到正式条目。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "gemini-3.1-pro-preview").unwrap()["display_name"],
+        "release"
+    );
+    // 日期快照：YYYYMMDD 与 MMDD。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "deepseek-v4-flash-20260423").unwrap()["display_name"],
+        "flash"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "deepseek-v4-flash-0423").unwrap()["display_name"],
+        "flash"
+    );
+    // 带 vendor 前缀时先剥前缀再剥后缀。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "google/gemini-3.1-pro-preview").unwrap()["display_name"],
+        "release"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "deepseek/deepseek-v4-flash-0423").unwrap()["display_name"],
+        "flash"
+    );
+    // 后缀叠两层（快照 + 日期）也能落到正式条目。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "google/gemini-3.1-pro-preview-20260401").unwrap()
+            ["display_name"],
+        "release"
+    );
+    // 资产里精确登记过快照时精确匹配优先，不被剥成正式条目。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "kimi-k2.8-preview").unwrap()["display_name"],
+        "exact preview"
+    );
+    // 只认确定的三种形态：6 位日期、任意单词都不截。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "gemini-3.1-pro-260401"),
+        None
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "gemini-3.1-pro-ghost"),
+        None
+    );
+}
+
+#[test]
 fn parse_suffix_extracts_k_and_m_units() {
     assert_eq!(
         parse_model_suffix("deepseek-v4-pro[1M]"),
@@ -807,6 +859,10 @@ fn builtin_model_metadata_matches_with_source() {
     // 官方 bundled 层
     let official = builtin_model_metadata("gpt-5.5").expect("gpt-5.5 官方内置");
     assert_eq!(official.source, "官方内置");
+    // 快照名兜底：`-preview` 与日期后缀落到资产里的正式条目。
+    let snapshot = builtin_model_metadata("google/gemini-3.1-pro-preview").expect("快照名兜底");
+    assert_eq!(snapshot.entry["slug"], "gemini-3.1-pro");
+    assert_eq!(snapshot.source, "Gemini");
     // 未命中 → None（生成时回退 gpt-5.5 模板）
     assert!(builtin_model_metadata("unknown-model-xyz").is_none());
     assert!(builtin_model_metadata("").is_none());

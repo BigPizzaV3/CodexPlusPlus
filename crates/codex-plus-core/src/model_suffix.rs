@@ -923,41 +923,71 @@ fn strip_known_vendor_prefix(slug: &str) -> Option<&str> {
         .then_some(bare)
 }
 
+/// 快照名的兜底剥离：`-preview`、`-YYYYMMDD`、`-MMDD`。
+///
+/// 只认这三种确定形态，避免把 `doubao-seed-2-1-pro-260915` 这类 6 位日期
+/// 或 `qwen3.8-27b` 这类版本段当后缀截掉；资产里精确登记过快照（如
+/// `kimi-k2.8-preview`、`deepseek-v4-flash-0731`）时精确匹配先命中，这里不会被用到。
+fn strip_snapshot_suffix(slug: &str) -> Option<&str> {
+    let (bare, tail) = slug.rsplit_once('-')?;
+    if bare.is_empty() {
+        return None;
+    }
+    let all_digits = |width: usize| {
+        tail.len() == width && tail.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let is_snapshot = tail.eq_ignore_ascii_case("preview") || all_digits(8) || all_digits(4);
+    is_snapshot.then_some(bare)
+}
+
+/// 依次剥快照后缀，最多两层（`gemini-3.1-pro-preview-20260401` 这种叠了两层）。
+fn snapshot_variants(slug: &str) -> Vec<&str> {
+    let mut variants = Vec::new();
+    let mut current = slug;
+    while let Some(next) = strip_snapshot_suffix(current) {
+        variants.push(next);
+        if variants.len() == 2 {
+            break;
+        }
+        current = next;
+    }
+    variants
+}
+
 /// 按 slug 查找 catalog 条目：先精确匹配，未命中再按大小写不敏感匹配；
-/// 仍失败且 slug 带 `vendor/` 前缀时，按白名单剥前缀后重试一次。
+/// 仍失败且 slug 带 `vendor/` 前缀时，按白名单剥前缀后重试一次；
+/// 最后才做保守的快照后缀兜底（`-preview` / 日期快照）。
 fn find_catalog_entry<'a>(models: &'a [Value], slug: &str) -> Option<&'a Value> {
-    let exact = |needle: &str| {
-        models
+    let lookup = |needle: &str| -> Option<&'a Value> {
+        if let Some(entry) = models
             .iter()
             .find(|entry| entry.get("slug").and_then(Value::as_str) == Some(needle))
-    };
-    if exact(slug).is_some() {
-        return exact(slug);
-    }
-    if models.iter().any(|entry| {
-        entry
-            .get("slug")
-            .and_then(Value::as_str)
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(slug))
-    }) {
-        return models
-            .iter()
-            .find(|entry| {
-                entry
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(slug))
-            });
-    }
-    let bare = strip_known_vendor_prefix(slug)?;
-    exact(bare).or_else(|| {
+        {
+            return Some(entry);
+        }
         models.iter().find(|entry| {
             entry
                 .get("slug")
                 .and_then(Value::as_str)
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(bare))
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
         })
-    })
+    };
+    if let Some(entry) = lookup(slug) {
+        return Some(entry);
+    }
+    let bare = strip_known_vendor_prefix(slug);
+    if let Some(entry) = bare.and_then(lookup) {
+        return Some(entry);
+    }
+    // 快照兜底：原 slug 与剥过 vendor 前缀的写法各试一遍。
+    for candidate in std::iter::once(slug).chain(bare) {
+        for variant in snapshot_variants(candidate) {
+            if let Some(entry) = lookup(variant) {
+                return Some(entry);
+            }
+        }
+    }
+    None
 }
 
 #[doc(hidden)]
