@@ -112,6 +112,65 @@
       "supports_parallel_tool_calls": true,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gemini-3-flash-preview",
+      "display_name": "Gemini 3 Flash Preview",
+      "description": "Gemini 3 Flash preview snapshot with thinking levels",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        { "effort": "minimal", "description": "Near-off thinking for lowest latency" },
+        { "effort": "low", "description": "Light thinking for fast responses" },
+        { "effort": "medium", "description": "Balanced thinking" },
+        { "effort": "high", "description": "Deep thinking for multi-step reasoning and coding" }
+      ]
+    },
+    {
+      "slug": "gemini-3.1-flash-lite",
+      "display_name": "Gemini 3.1 Flash Lite",
+      "description": "Lightweight Gemini 3.1 Flash; thinking defaults to minimal",
+      "default_reasoning_level": "minimal",
+      "supported_reasoning_levels": [
+        { "effort": "minimal", "description": "Near-off thinking for lowest latency" },
+        { "effort": "low", "description": "Light thinking for fast responses" },
+        { "effort": "medium", "description": "Balanced thinking" },
+        { "effort": "high", "description": "Deep thinking for multi-step reasoning and coding" }
+      ]
+    },
+    {
+      "slug": "gemini-3.5-flash",
+      "display_name": "Gemini 3.5 Flash",
+      "description": "Gemini 3.5 Flash; thinking defaults to medium",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "minimal", "description": "Near-off thinking for lowest latency" },
+        { "effort": "low", "description": "Light thinking for fast responses" },
+        { "effort": "medium", "description": "Balanced thinking" },
+        { "effort": "high", "description": "Deep thinking for multi-step reasoning and coding" }
+      ]
+    },
+    {
+      "slug": "gemini-4-argon",
+      "display_name": "Gemini 4 Argon",
+      "description": "Gemini 4 Argon; no minimal thinking level",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Light thinking for fast responses" },
+        { "effort": "medium", "description": "Balanced thinking" },
+        { "effort": "high", "description": "Deep thinking for multi-step reasoning and coding" }
+      ]
+    },
+    {
+      "slug": "gemini-4-hydrogen",
+      "display_name": "Gemini 4 Hydrogen",
+      "description": "Gemini 4 Hydrogen; adds an xhigh thinking level",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Light thinking for fast responses" },
+        { "effort": "medium", "description": "Balanced thinking" },
+        { "effort": "high", "description": "Deep thinking for multi-step reasoning and coding" },
+        { "effort": "xhigh", "description": "Extra deep thinking for long-horizon agentic work" }
+      ]
     }
   ]
 }

@@ -82,6 +82,27 @@
       "supports_parallel_tool_calls": true,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "grok-4.3",
+      "display_name": "Grok 4.3",
+      "description": "SpaceXAI Grok 4.3; reasoning efforts none/low/medium (default low)",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        { "effort": "none", "description": "No reasoning" },
+        { "effort": "low", "description": "Light reasoning for fast responses" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" }
+      ]
+    },
+    {
+      "slug": "grok-4.1-fast",
+      "display_name": "Grok 4.1 Fast",
+      "description": "SpaceXAI Grok 4.1 Fast (no longer in the current model docs; efforts follow the 4.x family)",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Light reasoning for fast responses" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" },
+        { "effort": "high", "description": "Deep reasoning for complex coding and agent workloads" }
+      ]
     }
   ]
 }

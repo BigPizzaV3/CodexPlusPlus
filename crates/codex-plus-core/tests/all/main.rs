@@ -113,6 +113,7 @@ mod map_unlisted_models_settings;
 mod model_catalog;
 mod model_catalog_paths;
 mod model_group_identity;
+mod model_metadata_coverage;
 mod model_suffix;
 mod named_api_keys;
 mod native_api_quota_gate;
