@@ -11,10 +11,14 @@ use codex_plus_core::routes::{
 use codex_plus_core::settings::{BackendSettings, SettingsStore};
 use serde_json::{Value, json};
 
-struct MockSettings(Option<bool>, bool);
+struct MockSettings(Option<bool>, bool, bool);
 
 #[async_trait]
 impl BridgeSettingsService for MockSettings {
+    fn extension_route_declared(&self, route: &str) -> bool {
+        route == "/usage/execution-detail" && self.2
+    }
+
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
         let enabled = self
             .0
@@ -122,7 +126,7 @@ impl BridgeDataService for MockData {
 fn context(enabled: Option<bool>) -> (BridgeContext, Arc<MockData>) {
     let data = Arc::new(MockData::default());
     let ctx = BridgeContext::new(
-        Arc::new(MockSettings(enabled, false)),
+        Arc::new(MockSettings(enabled, false, false)),
         Arc::new(UnusedRuntime),
         data.clone(),
     );
@@ -217,19 +221,20 @@ async fn execution_content_requires_separate_opt_in() {
     });
     let old: BackendSettings = serde_json::from_value(json!({"usageHistoryEnabled":true})).unwrap();
     assert!(!old.usage_execution_detail_enabled);
-    for (enabled, detail, permission) in [
-        (Some(false), true, "history"),
-        (Some(true), false, "execution-detail"),
-        (None, true, ""),
-        (Some(true), true, ""),
+    for (enabled, detail, declared, permission) in [
+        (Some(false), true, true, "history"),
+        (Some(true), false, true, "execution-detail"),
+        (None, true, true, ""),
+        (Some(true), true, false, ""),
+        (Some(true), true, true, ""),
     ] {
         let ctx = BridgeContext::new(
-            Arc::new(MockSettings(enabled, detail)),
+            Arc::new(MockSettings(enabled, detail, declared)),
             Arc::new(UnusedRuntime),
             data.clone(),
         );
         let result = handle_bridge_request(ctx, "/usage/execution-detail", payload.clone()).await;
-        if enabled == Some(true) && detail {
+        if enabled == Some(true) && detail && declared {
             assert_eq!(result, json!({"status":"ok","echo":payload}));
         } else {
             assert_eq!(result["status"], "unavailable");
@@ -237,11 +242,14 @@ async fn execution_content_requires_separate_opt_in() {
             if !permission.is_empty() {
                 assert_eq!(result["permission"], permission);
             }
+            if !declared {
+                assert_eq!(result["reason"], "extension-route-not-declared");
+            }
         }
     }
     assert_eq!(*data.detail_queries.lock().unwrap(), vec![payload]);
     assert!(data.execution_queries.lock().unwrap().is_empty());
-    assert_eq!(data.clears.load(Ordering::SeqCst), 0);
+    assert_eq!(data.clears.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -1508,7 +1508,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 
 `/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
 
-`/usage/execution-detail` 只接受工具列表中的 `{ sessionId, id, revision }`。原文权限默认关闭，已开启用量历史的用户也需要在「设置 → 拓展权限」单独开启「工具调用原文与图片」。这是对已安装拓展的全局授权，撤回后不再返回新原文。返回 `detail.input`、按日志顺序的 `detail.output` 数组和已确认的 `detail.durationMs`。`partial` 表示输出尚未完成或超出单次桥接容量，`stale` 时重查工具列表；超过工具列表的 7 天原文定位范围时返回 `not_found`。日志没留下正文、已被移动或清理时，接口不重建原内容。
+`/usage/execution-detail` 只接受工具列表中的 `{ sessionId, id, revision }`，须有启用中的拓展在清单里声明该路由。原文权限默认关闭，需在「设置 → 拓展权限」同时开启「本机用量历史」和「工具调用原文与图片」。这是全局授权，不隔离同页脚本，终端输出、文件原文和图片不做脱敏。撤回后不再返回新原文。返回 `detail.input`、按日志顺序的 `detail.output` 数组和已确认的 `detail.durationMs`。`partial` 表示输出尚未完成或受单次读取预算限制；`stale` 时重查工具列表；原文超过 24 小时返回 `not_found`，不影响列表或用量统计。日志没有原文时不会重建。
 
 日志中已有的图片仍在原输出结构中，例如 Responses 内容块的 `image_url` 或 MCP 图片内容块的 `mimeType` / `data`。消费方可从这些字段读取内嵌栅格数据用于预览，避免把正文作为 HTML，也不要把外部 URL、任意文件路径或 SVG 当作可直接预览的数据。接口不访问图片路径、不下载 URL，也不在索引中保存正文或图片。
 
