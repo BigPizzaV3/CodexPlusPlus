@@ -1,0 +1,561 @@
+{
+  "models": [
+    {
+      "slug": "claude-fable-5.2",
+      "display_name": "Claude Fable 5.2",
+      "description": "Anthropic's flagship for demanding reasoning and long-horizon agentic work (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 0,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-fable-5.1",
+      "display_name": "Claude Fable 5.1",
+      "description": "Anthropic Fable 5.1 reasoning flagship with adaptive thinking (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-fable-5",
+      "display_name": "Claude Fable 5",
+      "description": "Anthropic Fable 5 reasoning flagship with adaptive thinking (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 2,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-opus-5.5",
+      "display_name": "Claude Opus 5.5",
+      "description": "Long-running agentic coding and knowledge work; defaults to medium effort (1M context)",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 3,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-opus-5",
+      "display_name": "Claude Opus 5",
+      "description": "Anthropic Opus 5 flagship with adaptive thinking and all five effort levels (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 4,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-opus-4.8",
+      "display_name": "Claude Opus 4.8",
+      "description": "Anthropic Opus 4.8 for long-running agentic coding and knowledge work (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 5,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-opus-4.7",
+      "display_name": "Claude Opus 4.7",
+      "description": "Anthropic Opus 4.7 with strict effort levels for coding and agentic work (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 6,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-sonnet-5.5",
+      "display_name": "Claude Sonnet 5.5",
+      "description": "The best combination of speed and intelligence; all five effort levels (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 7,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-sonnet-5",
+      "display_name": "Claude Sonnet 5",
+      "description": "Anthropic Sonnet 5 with adaptive thinking and all five effort levels (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 8,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-sonnet-4.6",
+      "display_name": "Claude Sonnet 4.6",
+      "description": "Balanced speed and intelligence; supports max but not xhigh (1M context)",
+      "default_reasoning_level": "high",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 9,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    },
+    {
+      "slug": "claude-haiku-5.5",
+      "display_name": "Claude Haiku 5.5",
+      "description": "High-volume, latency-sensitive tasks such as classification, extraction and routing (1M context)",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balanced reasoning for general tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Deep reasoning for complex coding and agent work"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra deep reasoning for long-horizon agentic work"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum capability with no token constraints"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 10,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": {
+        "mode": "bytes",
+        "limit": 10000
+      },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "max_output_tokens": 128000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text",
+        "image"
+      ]
+    }
+  ]
+}
