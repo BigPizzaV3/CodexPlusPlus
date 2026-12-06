@@ -17,6 +17,8 @@ export type ReasoningLevelProbe = {
   reasoningTokens: number | null;
   /** 流里出现过思考增量。 */
   sawReasoning: boolean;
+  /** 观察到的思考文本长度（字符）；没有 token 计数时用它判断档位差别。 */
+  reasoningChars: number;
   error: string;
 };
 
@@ -61,9 +63,11 @@ export function reasoningLevelDetail(probe: ReasoningLevelProbe): ProbeHint {
       ? { text: "思考 {0} tokens", args: [String(probe.reasoningTokens)] }
       : { text: "上游没有报思考 token", args: [] };
   }
-  return probe.sawReasoning
-    ? { text: "观察到思考", args: [] }
-    : { text: "没有观察到思考", args: [] };
+  if (!probe.sawReasoning) return { text: "没有观察到思考", args: [] };
+  // 没有 token 计数的上游（Anthropic 等）只能给思考文本长度。
+  return probe.reasoningChars > 0
+    ? { text: "观察到思考（{0} 字符）", args: [String(probe.reasoningChars)] }
+    : { text: "观察到思考", args: [] };
 }
 
 /** 验证后能保留的档位：拒收的去掉，其余保持原有顺序。 */

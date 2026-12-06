@@ -157,6 +157,7 @@ export function ModelReasoningVerify({
               {t("当前设为「不发送思考参数」：验证不会带上档位，结果只说明这一点。")}
             </p>
           ) : null}
+          <p className="pf-note">{t("验证读的是已保存的供应商配置；这里的改动请先保存。")}</p>
           <div className="pf-reasoning-verify-actions">
             <Button
               disabled={running || !levels.length || !canProbe}
@@ -166,6 +167,11 @@ export function ModelReasoningVerify({
             >
               {running ? t("验证中…") : report ? t("重新验证") : t("开始验证")}
             </Button>
+            {running ? (
+              <Button onClick={cancel} size="sm" type="button" variant="ghost">
+                {t("取消验证")}
+              </Button>
+            ) : null}
             {kept.length && rejected.length ? (
               <Button onClick={() => void apply()} size="sm" type="button" variant="ghost">
                 {t("按结果收敛档位")}
