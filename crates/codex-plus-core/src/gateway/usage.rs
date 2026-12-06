@@ -189,16 +189,6 @@ impl UsageStore {
         self.summary_with_catalog(today, days, gateway, None)
     }
 
-    /// 是否存在「已删除且无价格存档」的供应商行：只有这种行才需要公开价格表兜底。
-    /// 给轮询调用方用：为真才去读价格表缓存，避免高频路径无谓读盘。
-    pub fn needs_public_price_fallback(&self, gateway: &GatewaySettings) -> anyhow::Result<bool> {
-        let file = self.load()?;
-        Ok(file.days.values().flatten().any(|row| {
-            gateway.provider(&row.provider_id).is_none()
-                && !gateway.forgotten_prices.contains_key(&row.provider_id)
-        }))
-    }
-
     /// 同 [`Self::summary`]，但供应商现价、存档价都拿不到时按公开价格表（models.dev）兜底估算，
     /// 让旧版（2.9.5 之前）就已退出、没有价格存档的账号的历史用量也能显示费用（#3464）。
     pub fn summary_with_catalog(
@@ -207,6 +197,20 @@ impl UsageStore {
         days: Option<u32>,
         gateway: &GatewaySettings,
         catalog: Option<&crate::model_pricing::PriceCatalog>,
+    ) -> anyhow::Result<UsageSummary> {
+        let catalog = catalog.map(|catalog| std::sync::Arc::new(catalog.clone()));
+        self.summary_with_fallback(today, days, gateway, move || catalog.clone())
+    }
+
+    /// 同 [`Self::summary_with_catalog`]，但价格表按需提供：`fallback` 在整个汇总过程中最多调用
+    /// 一次，且只有目标 `days` 窗口内真的出现「已删除且无价格存档」的供应商行才会调用——调用方
+    /// 可以放心在里面读盘甚至触发预热，没有兜底需求时零开销（#3464）。
+    pub fn summary_with_fallback(
+        &self,
+        today: &str,
+        days: Option<u32>,
+        gateway: &GatewaySettings,
+        mut fallback: impl FnMut() -> Option<std::sync::Arc<crate::model_pricing::PriceCatalog>>,
     ) -> anyhow::Result<UsageSummary> {
         let file = self.load()?;
         let today_date = Date::parse(today, &Iso8601::DATE)?;
@@ -228,6 +232,9 @@ impl UsageStore {
         // 公开价格表兜底的按模型查询缓存：多天多行重复模型不再反复线性扫全表。
         let mut fallback_price_cache: std::collections::HashMap<&str, Option<ProviderPrice>> =
             std::collections::HashMap::new();
+        // 公开价格表按需解析：窗口内真的遇到「已删除且无价格存档」的行才调用一次 fallback，
+        // 没有兜底需求时调用方提供的闭包根本不会执行（读盘/预热零开销）。
+        let mut catalog: Option<Option<std::sync::Arc<crate::model_pricing::PriceCatalog>>> = None;
         for (day, rows) in &file.days {
             if rows.is_empty() {
                 continue;
@@ -262,6 +269,8 @@ impl UsageStore {
                             if gateway.forgotten_prices.contains_key(&row.provider_id) {
                                 return None;
                             }
+                            let resolved = catalog.get_or_insert_with(|| fallback());
+                            let catalog = resolved.as_deref();
                             fallback_price_cache
                                 .entry(row.model.as_str())
                                 .or_insert_with(|| public_price_for(catalog, &row.model))
@@ -749,6 +758,50 @@ mod tests {
         assert_eq!(summary.costs.len(), 1);
         assert_eq!(summary.costs[0].currency, "USD");
         assert!((summary.costs[0].amount - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fallback_provider_is_resolved_lazily_once_per_summary() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        record_entry_in(&store, &entry(Some("claude"), "ds", 1_000_000, 0, 0)).unwrap();
+        let day = local_day(1_790_000_000_000);
+        let gateway = GatewaySettings::default();
+
+        // 窗口内没有「已删除且无价格存档」的行时，fallback 闭包一次都不该被调用。
+        let mut gateway_active = GatewaySettings::default();
+        gateway_active.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "ds".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        ));
+        let mut calls = 0;
+        let summary = store
+            .summary_with_fallback(&day, Some(7), &gateway_active, || {
+                calls += 1;
+                None
+            })
+            .unwrap();
+        assert!(summary.costs.is_empty());
+        assert_eq!(calls, 0, "没有兜底需求就不该碰价格表");
+
+        // 窗口内有兜底行时：多行同模型只调用一次 fallback，且结果被缓存复用。
+        let catalog = crate::model_pricing::PriceCatalog::parse(
+            r#"{"ds": {"id": "ds", "name": "DS", "models": {"deepseek-v4-pro": {"id": "deepseek-v4-pro", "cost": {"input": 1.0, "output": 4.0, "cache_read": 0.2}, "limit": {"context": 128000}}}}}"#,
+        )
+        .unwrap();
+        record_entry_in(&store, &entry(Some("claude"), "ds", 500_000, 0, 0)).unwrap();
+        let summary = store
+            .summary_with_fallback(&day, Some(7), &gateway, || {
+                calls += 1;
+                Some(std::sync::Arc::new(catalog.clone()))
+            })
+            .unwrap();
+        assert_eq!(calls, 1, "fallback 整个汇总过程最多调用一次");
+        assert_eq!(summary.costs.len(), 2);
+        assert!(summary.costs.iter().all(|cost| cost.currency == "USD"));
     }
 
     #[test]
