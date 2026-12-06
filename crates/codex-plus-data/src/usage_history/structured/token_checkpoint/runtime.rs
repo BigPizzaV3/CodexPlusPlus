@@ -119,7 +119,8 @@ impl Runtime {
             }
         }
         let (retained, unavailable_archives) = if let Some(to) = days.1.filter(|to| *to >= days.0) {
-            self.store.retained_archives(&self.home, &existing, days.0, to)?
+            self.store
+                .retained_archives(&self.home, &existing, days.0, to)?
         } else {
             Default::default()
         };

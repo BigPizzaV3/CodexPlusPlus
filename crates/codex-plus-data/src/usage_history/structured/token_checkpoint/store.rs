@@ -406,7 +406,12 @@ impl Store {
                  SELECT source_id FROM token_observations WHERE day >= ?3 AND day <= ?4
              )",
         )?;
-        let mut rows = statement.query(params![prefix.len(), prefix, from.to_string(), to.to_string()])?;
+        let mut rows = statement.query(params![
+            prefix.len(),
+            prefix,
+            from.to_string(),
+            to.to_string()
+        ])?;
         let mut result = BTreeSet::new();
         let mut unavailable = 0;
         let active_ids = present
