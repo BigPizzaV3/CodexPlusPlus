@@ -1,8 +1,15 @@
 import { Children, useEffect, useState, type ReactNode } from "react";
-import { BadgeCheck, Download, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { BadgeCheck, Copy, Download, Loader2, ShieldAlert, ShieldCheck, Wand2 } from "lucide-react";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxSection } from "./cx-layout";
 import { MenuItem } from "./ManagementPages";
 import { InstallDialog, request, type Prepared } from "./CommunityExtensionsPanel";
+import {
+  ExtensionPreviewModal,
+  ExtensionRemixDialog,
+  extensionDeepLinkUrl,
+  extensionWebPlazaUrl,
+  type RemixResult,
+} from "./ExtensionEcosystem";
 import { errorText } from "./lib/utils";
 import { ExtensionCard, githubAvatar } from "./ExtensionCard";
 import { CurationReviewDialog, curationRequest, useCurationStatus, type CuratedUpdate } from "./ExtensionCuration";
@@ -20,6 +27,8 @@ export type CuratedPackage = {
   tags: string[];
   homepage: string;
   icon: string;
+  preview?: string;
+  screenshots?: string[];
   updatedAt: string;
   repo: string;
   tag: string | null;
@@ -74,6 +83,17 @@ export function CuratedPackagesSection({
   const curation = useCurationStatus();
   const [updates, setUpdates] = useState<Record<string, CuratedUpdate>>({});
   const [reviewing, setReviewing] = useState("");
+  const [previewTarget, setPreviewTarget] = useState<{ name: string; images: string[] } | null>(null);
+  const [remixTarget, setRemixTarget] = useState<{ name: string; repo: string } | null>(null);
+
+  const copyShare = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(tf("已复制{0}。", [label]));
+    } catch {
+      setError(t("无法写入剪贴板。"));
+    }
+  };
   const packageKey = packages.map((item) => `${item.repo}@${item.sha}`).join(",");
   useEffect(() => {
     if (!curation?.maintainer || !packageKey) return;
@@ -150,6 +170,7 @@ export function CuratedPackagesSection({
     ].filter(Boolean).join(" · ");
     // 已是审核版本时不再给按钮：状态标签已经说明。
     const showInstall = !item.localSource && (!item.installed || item.updateAvailable);
+    const images = [item.preview, ...(item.screenshots ?? [])].filter((img, idx, arr): img is string => Boolean(img) && arr.indexOf(img) === idx);
     return (
       <ExtensionCard
         badges={item.official ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge> : null}
@@ -158,15 +179,28 @@ export function CuratedPackagesSection({
         key={item.id}
         link={{ url: `https://github.com/${item.repo}`, text: item.repo }}
         menu={
-          curation?.maintainer ? (
-            <MenuItem disabled={reviewing !== ""} onClick={() => setReviewing(item.repo)}>
-              <span className="ext-row-menu-item"><ShieldCheck size={14} />{update ? tf("审核更新 {0}", [update.latestTag ?? update.latestSha.slice(0, 7)]) : t("审核")}</span>
+          <>
+            <MenuItem onClick={() => setRemixTarget({ name: item.name, repo: item.repo })}>
+              <span className="ext-row-menu-item"><Wand2 size={14} />{t("用 AI 改造（Remix）")}</span>
             </MenuItem>
-          ) : null
+            <MenuItem onClick={() => void copyShare(extensionWebPlazaUrl(item.repo), t("拓展广场分享链接"))}>
+              <span className="ext-row-menu-item"><Copy size={14} />{t("复制拓展广场链接")}</span>
+            </MenuItem>
+            <MenuItem onClick={() => void copyShare(extensionDeepLinkUrl(item.repo, { id: item.id, channel: item.channel }), t("一键安装链接"))}>
+              <span className="ext-row-menu-item"><Download size={14} />{t("复制一键安装链接")}</span>
+            </MenuItem>
+            {curation?.maintainer ? (
+              <MenuItem disabled={reviewing !== ""} onClick={() => setReviewing(item.repo)}>
+                <span className="ext-row-menu-item"><ShieldCheck size={14} />{update ? tf("审核更新 {0}", [update.latestTag ?? update.latestSha.slice(0, 7)]) : t("审核")}</span>
+              </MenuItem>
+            ) : null}
+          </>
         }
         meta={facts}
         name={item.name}
         onOpenUrl={onOpenUrl}
+        onPreview={images.length ? () => setPreviewTarget({ name: item.name, images }) : undefined}
+        preview={images[0]}
         primary={
           showInstall ? (
             <button className={item.updateAvailable ? "cx-secondary" : "cx-secondary ext-install"} disabled={preparing !== ""} onClick={() => void prepare(item)} type="button">
@@ -213,6 +247,16 @@ export function CuratedPackagesSection({
         <CxCard><CxEmpty title={packages.length || hasScripts ? t("没有匹配的拓展。") : emptyText} /></CxCard>
       ) : null}
       {prepared ? <InstallDialog onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
+      {previewTarget ? <ExtensionPreviewModal images={previewTarget.images} name={previewTarget.name} onClose={() => setPreviewTarget(null)} /> : null}
+      {remixTarget ? (
+        <ExtensionRemixDialog
+          onClose={() => setRemixTarget(null)}
+          onCreated={onInstalled}
+          onRun={(idea) => request<RemixResult>("remix", { repo: remixTarget.repo, idea })}
+          targetLabel={remixTarget.repo}
+          targetName={remixTarget.name}
+        />
+      ) : null}
       {reviewing ? (
         <CurationReviewDialog
           onApproved={(message) => {

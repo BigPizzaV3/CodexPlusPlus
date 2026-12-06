@@ -164,6 +164,8 @@ fn main() {
             if codex_plus_manager_lib::handle_dream_skin_url(&arg) {
                 codex_plus_manager_lib::focus_existing_manager_window();
             }
+        } else if codex_plus_manager_lib::handle_extension_install_url(&arg) {
+            codex_plus_manager_lib::focus_existing_manager_window();
         } else if codex_plus_manager_lib::handle_provider_import_url(&arg) {
             codex_plus_manager_lib::focus_existing_manager_window();
         }

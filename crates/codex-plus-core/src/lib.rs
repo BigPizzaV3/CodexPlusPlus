@@ -38,6 +38,7 @@ pub mod computer_use;
 pub mod dsh_plugins;
 pub mod extension_curation;
 pub mod extension_discovery;
+pub mod extension_install_link;
 pub mod extension_launch;
 pub mod window_capture;
 pub mod computer_use_approval;

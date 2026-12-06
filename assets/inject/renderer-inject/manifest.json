@@ -63,7 +63,7 @@
     {
       "name": "41-extension-sources.js",
       "description": "拓展页的「社区 / 我发布的 / dsh 插件」分栏与精选 / 社区排序，经宿主路由交给管理器",
-      "lines": 1126
+      "lines": 1136
     },
     {
       "name": "42-provider-editing.generated.js",

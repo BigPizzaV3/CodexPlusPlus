@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, Loader2, RefreshCw, ShieldAlert, ShieldCheck, Star } from "lucide-react";
+import { Copy, Download, Globe, Loader2, RefreshCw, ShieldAlert, ShieldCheck, Star, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxSection } from "./cx-layout";
 import { MenuItem } from "./ManagementPages";
@@ -8,6 +8,18 @@ import { Switch } from "./gateway-ui";
 import { t, tf } from "./i18n";
 import { ExtensionCard } from "./ExtensionCard";
 import { CurationReviewDialog, useCurationStatus } from "./ExtensionCuration";
+import {
+  ExtensionPreviewModal,
+  ExtensionRemixDialog,
+  StarterPacksBar,
+  WEB_PLAZA_BASE_URL,
+  extensionDeepLinkUrl,
+  extensionWebPlazaUrl,
+  resolveSafetyProfile,
+  safetyTone,
+  type RemixResult,
+  type SafetyProfile,
+} from "./ExtensionEcosystem";
 import { errorText } from "./lib/utils";
 import { useModalShell } from "./use-modal-shell";
 import "./CommunityExtensionsPanel.css";
@@ -61,10 +73,14 @@ type Entry = {
   author: string;
   homepage: string;
   icon: string;
+  preview?: string;
+  screenshots?: string[];
   keywords: string[];
   engine: number | string;
   compatible: boolean;
   permissions: Permissions;
+  safetyProfile?: SafetyProfile;
+  lowQuality?: boolean;
   installed: Installed;
   /** 精选清单给出的警示：与官方 / 精选拓展同 id、自称官方。 */
   warnings?: string[];
@@ -88,6 +104,7 @@ export type Prepared = {
   fromDefaultBranch: boolean;
   fromAsset: boolean;
   permissions: Permissions;
+  safetyProfile?: SafetyProfile;
   /** 本机已装着的同 id 包声明的能力（更新、重新安装、替换时有）；没装时为 null。 */
   previousPermissions?: Permissions | null;
   channel?: Channel;
@@ -182,19 +199,37 @@ function minutesAgo(seconds: number): number {
   return Math.max(0, Math.floor((Date.now() / 1000 - seconds) / 60));
 }
 
-/** 搜索、排序由拓展页的工具条统一控制，和精选栏同一排；列表按「已安装」「可安装」分节。 */
+/** 搜索、排序由拓展页的工具条统一控制，与精选合在「市场」一处浏览；支持按仓库去重。 */
 export function CommunityExtensionsPanel({
   search,
   sort,
   onInstalled,
   onCurated,
   onOpenUrl,
+  excludeRepos,
+  embedded = false,
+  hideEmpty = false,
+  refreshNonce = 0,
+  onCountChange,
+  onMatchCountChange,
 }: {
   search: string;
   sort: CommunitySort;
   onInstalled: () => Promise<void>;
   onCurated?: () => Promise<void>;
   onOpenUrl: (url: string) => void;
+  /** 已在精选栏展示的仓库（小写 owner/repo），合并视图下自动去重。 */
+  excludeRepos?: string[];
+  /** 嵌入在「市场」合并视图下展示时，用「社区 · 已安装 / 可安装」区分分节并避免重复空态。 */
+  embedded?: boolean;
+  /** 合并视图下精选区域已有匹配结果时，社区无匹配不重复画空卡片。 */
+  hideEmpty?: boolean;
+  /** 外部「刷新列表」触发强制重载社区缓存。 */
+  refreshNonce?: number;
+  /** 回传去重后的社区可见总数（用于「市场」胶囊计数）。 */
+  onCountChange?: (count: number | null) => void;
+  /** 回传当前筛选后的社区匹配条数（用于协调合并视图空态）。 */
+  onMatchCountChange?: (count: number) => void;
 }) {
   const [listing, setListing] = useState<Listing | null>(null);
   const [loading, setLoading] = useState(false);
@@ -205,6 +240,10 @@ export function CommunityExtensionsPanel({
   // 维护者（gh 账号对市场仓库有写权限）才有「审核」入口。
   const curation = useCurationStatus();
   const [reviewing, setReviewing] = useState("");
+  const [safetyFilter, setSafetyFilter] = useState<"all" | "appearance" | "readonly" | "withPreview">("all");
+  const [showHiddenLowQuality, setShowHiddenLowQuality] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<{ name: string; images: string[] } | null>(null);
+  const [remixTarget, setRemixTarget] = useState<{ name: string; repo: string } | null>(null);
 
   const load = useCallback(async (force: boolean) => {
     setLoading(true);
@@ -219,21 +258,70 @@ export function CommunityExtensionsPanel({
   }, []);
 
   useEffect(() => {
-    void load(false);
-  }, [load]);
+    void load(refreshNonce > 0);
+  }, [load, refreshNonce]);
 
-  const entries = useMemo(() => {
+  const excludedRepoSet = useMemo(
+    () => new Set((excludeRepos ?? []).map((repo) => repo.toLowerCase())),
+    [excludeRepos],
+  );
+
+  const dedupedTotalCount = useMemo(() => {
+    if (!listing) return null;
+    if (!listing.enabled) return 0;
+    return listing.entries.filter((entry) => {
+      if (excludedRepoSet.has(entry.repo.toLowerCase())) return false;
+      return !entry.lowQuality || Boolean(entry.installed);
+    }).length;
+  }, [listing, excludedRepoSet]);
+
+  useEffect(() => {
+    onCountChange?.(dedupedTotalCount);
+  }, [dedupedTotalCount, onCountChange]);
+
+  const { entries, hiddenLowQualityCount } = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
-    const list = (listing?.entries ?? []).filter((entry) =>
-      !query || [entry.name, entry.id, entry.repo, entry.description, entry.author, ...entry.keywords].join(" ").toLocaleLowerCase().includes(query),
-    );
+    let hiddenCount = 0;
+    const list = (listing?.entries ?? []).filter((entry) => {
+      if (excludedRepoSet.has(entry.repo.toLowerCase())) return false;
+      const matched = !query || [entry.name, entry.id, entry.repo, entry.description, entry.author, ...entry.keywords].join(" ").toLocaleLowerCase().includes(query);
+      if (!matched) return false;
+      // 非搜索状态下默认隐藏明显测试/占位仓库，保持社区列表整洁。
+      if (!query && !showHiddenLowQuality && entry.lowQuality && !entry.installed) {
+        hiddenCount += 1;
+        return false;
+      }
+      if (safetyFilter === "withPreview") {
+        return Boolean(entry.preview || entry.screenshots?.length);
+      }
+      if (safetyFilter === "appearance" || safetyFilter === "readonly") {
+        const profile = resolveSafetyProfile(entry.permissions, entry.safetyProfile);
+        return profile.level === safetyFilter;
+      }
+      return true;
+    });
     const sorted = [...list];
     if (sort === "updated") sorted.sort((a, b) => b.pushedAt.localeCompare(a.pushedAt));
     else if (sort === "name") sorted.sort((a, b) => a.name.localeCompare(b.name));
     else sorted.sort((a, b) => b.stars - a.stars);
     // 需要更新 Codex++ 的排到最后。
-    return sorted.sort((a, b) => Number(b.compatible) - Number(a.compatible));
-  }, [listing, search, sort]);
+    return {
+      entries: sorted.sort((a, b) => Number(b.compatible) - Number(a.compatible)),
+      hiddenLowQualityCount: hiddenCount,
+    };
+  }, [listing, excludedRepoSet, search, sort, safetyFilter, showHiddenLowQuality]);
+
+  useEffect(() => {
+    onMatchCountChange?.(listing?.enabled === false ? 0 : entries.length);
+  }, [entries.length, listing?.enabled, onMatchCountChange]);
+
+  const installedRepos = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of listing?.entries ?? []) {
+      if (entry.installed) set.add(entry.repo.toLowerCase());
+    }
+    return set;
+  }, [listing]);
 
   const setEnabled = async (enabled: boolean) => {
     setError("");
@@ -245,16 +333,29 @@ export function CommunityExtensionsPanel({
     }
   };
 
-  const prepare = async (entry: Entry) => {
-    setPreparing(entry.repo);
+  const prepareRepo = async (repo: string) => {
+    setPreparing(repo);
     setError("");
     setNotice("");
     try {
-      setPrepared(await request<Prepared>("prepare", { repo: entry.repo }));
+      setPrepared(await request<Prepared>("prepare", { repo }));
     } catch (failure) {
-      setError(tf("准备安装 {0} 失败：{1}", [entry.repo, errorText(failure)]));
+      setError(tf("准备安装 {0} 失败：{1}", [repo, errorText(failure)]));
     } finally {
       setPreparing("");
+    }
+  };
+
+  const prepare = async (entry: Entry) => {
+    await prepareRepo(entry.repo);
+  };
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(tf("已复制{0}。", [label]));
+    } catch {
+      setError(t("无法写入剪贴板。"));
     }
   };
 
@@ -293,11 +394,15 @@ export function CommunityExtensionsPanel({
       !entry.compatible ? engineWarning(entry.engine) : "",
     ].filter(Boolean).join(" · ");
     const local = entry.installed?.channel === "local";
+    const safety = resolveSafetyProfile(entry.permissions, entry.safetyProfile);
+    const images = [entry.preview, ...(entry.screenshots ?? [])].filter((item, idx, arr): item is string => Boolean(item) && arr.indexOf(item) === idx);
     return (
       <ExtensionCard
         badges={
           <>
+            {embedded ? <CxBadge title={t("来自 GitHub 社区，未经 Codex++ 审核")}>{t("社区")}</CxBadge> : null}
             <CxBadge title={t("GitHub 星数")}><Star size={11} />{entry.stars}</CxBadge>
+            <CxBadge title={safety.summary} tone={safetyTone(safety.level)}>{safety.label}</CxBadge>
             {riskBadges(entry.permissions).map((badge) => <CxBadge key={badge} title={t("安装前会列出它要的全部权限")}>{badge}</CxBadge>)}
             {entry.warnings?.length ? <CxBadge title={entry.warnings.join("\n")} tone="danger">{t("可疑")}</CxBadge> : null}
             {!entry.compatible ? <CxBadge title={facts} tone="warn">{t("需要更新 Codex++")}</CxBadge> : null}
@@ -310,6 +415,15 @@ export function CommunityExtensionsPanel({
         link={{ url: entry.url, text: entry.repo }}
         menu={
           <>
+            <MenuItem onClick={() => setRemixTarget({ name: entry.name, repo: entry.repo })}>
+              <span className="ext-row-menu-item"><Wand2 size={14} />{t("用 AI 改造（Remix）")}</span>
+            </MenuItem>
+            <MenuItem onClick={() => void copyText(extensionWebPlazaUrl(entry.repo), t("拓展广场分享链接"))}>
+              <span className="ext-row-menu-item"><Copy size={14} />{t("复制拓展广场链接")}</span>
+            </MenuItem>
+            <MenuItem onClick={() => void copyText(extensionDeepLinkUrl(entry.repo), t("一键安装链接"))}>
+              <span className="ext-row-menu-item"><Download size={14} />{t("复制一键安装链接")}</span>
+            </MenuItem>
             {entry.installed && !local ? (
               <MenuItem disabled={!entry.compatible || preparing !== ""} onClick={() => void prepare(entry)}>
                 <span className="ext-row-menu-item"><Download size={14} />{t("重新安装")}</span>
@@ -325,6 +439,8 @@ export function CommunityExtensionsPanel({
         meta={facts}
         name={entry.name}
         onOpenUrl={onOpenUrl}
+        onPreview={images.length ? () => setPreviewTarget({ name: entry.name, images }) : undefined}
+        preview={images[0]}
         primary={
           // 本机源码不给安装按钮：从 GitHub 重装会覆盖本机源码；已安装的重装收进菜单。
           entry.installed ? null : (
@@ -371,28 +487,78 @@ export function CommunityExtensionsPanel({
       {listing?.message ? <div className={`community-ext-notice${listing.stale ? " is-error" : ""}`}>{listing.message}</div> : null}
       {error ? <div className="community-ext-notice is-error" role="alert">{error}</div> : null}
       {notice ? <div className="community-ext-notice" role="status">{notice}</div> : null}
+      {enabled ? (
+        <div className="community-ext-filter-bar">
+          <div aria-label={t("按安全级别筛选")} className="community-ext-filter-pills" role="group">
+            {(
+              [
+                ["all", t("全部")],
+                ["appearance", t("仅改外观")],
+                ["readonly", t("只读本地")],
+                ["withPreview", t("带预览图")],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                aria-pressed={safetyFilter === key}
+                className="community-ext-filter-pill"
+                data-active={safetyFilter === key ? "true" : undefined}
+                key={key}
+                onClick={() => setSafetyFilter(key)}
+                type="button"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <button className="cx-link" onClick={() => onOpenUrl(WEB_PLAZA_BASE_URL)} type="button">
+            <Globe size={13} style={{ display: "inline", verticalAlign: "-2px", marginRight: 4 }} />
+            {t("在 Web 拓展广场浏览 ↗")}
+          </button>
+        </div>
+      ) : null}
+      {enabled && !search.trim() && safetyFilter === "all" ? (
+        <StarterPacksBar installedRepos={installedRepos} onPrepareRepo={(repo) => void prepareRepo(repo)} preparingRepo={preparing} />
+      ) : null}
       {enabled && installed.length ? (
-        <CxSection aside={refreshed} count={installed.length} title={t("已安装")}>
+        <CxSection aside={refreshed} count={installed.length} title={embedded ? t("社区 · 已安装") : t("已安装")}>
           <CxCard>{installed.map(row)}</CxCard>
         </CxSection>
       ) : null}
       {enabled && available.length ? (
-        <CxSection aside={installed.length ? null : refreshed} count={available.length} title={t("可安装")}>
+        <CxSection aside={installed.length ? null : refreshed} count={available.length} title={embedded ? t("社区 · 可安装") : t("可安装")}>
           <CxCard>{available.map(row)}</CxCard>
         </CxSection>
       ) : null}
+      {enabled && hiddenLowQualityCount > 0 ? (
+        <div className="community-ext-hidden-row">
+          <span>{tf("已自动折叠 {0} 个测试或无说明的占位仓库。", [hiddenLowQualityCount])}</span>
+          <button className="cx-link" onClick={() => setShowHiddenLowQuality(true)} type="button">{t("展开查看")}</button>
+        </div>
+      ) : null}
       {!enabled ? (
-        <CxCard>
-          <CxEmpty title={t("社区拓展已关闭，不会访问 GitHub。")}>
-            <button className="cx-secondary" onClick={() => void setEnabled(true)} type="button">{t("显示社区拓展")}</button>
-          </CxEmpty>
-        </CxCard>
-      ) : !entries.length ? (
+        embedded ? null : (
+          <CxCard>
+            <CxEmpty title={t("社区拓展已关闭，不会访问 GitHub。")}>
+              <button className="cx-secondary" onClick={() => void setEnabled(true)} type="button">{t("显示社区拓展")}</button>
+            </CxEmpty>
+          </CxCard>
+        )
+      ) : !entries.length && !(embedded && hideEmpty && !loading && safetyFilter === "all") ? (
         <CxCard>
           <CxEmpty title={loading ? t("正在读取社区拓展…") : listing?.entries.length ? t("没有匹配的拓展。") : t("还没有社区拓展。给仓库加上 codexpp-extension 标签即可出现在这里。")} />
         </CxCard>
       ) : null}
       {prepared ? <InstallDialog onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
+      {previewTarget ? <ExtensionPreviewModal images={previewTarget.images} name={previewTarget.name} onClose={() => setPreviewTarget(null)} /> : null}
+      {remixTarget ? (
+        <ExtensionRemixDialog
+          onClose={() => setRemixTarget(null)}
+          onCreated={onInstalled}
+          onRun={(idea) => request<RemixResult>("remix", { repo: remixTarget.repo, idea })}
+          targetLabel={remixTarget.repo}
+          targetName={remixTarget.name}
+        />
+      ) : null}
       {reviewing ? (
         <CurationReviewDialog
           onApproved={(message) => {
@@ -415,6 +581,7 @@ export function InstallDialog({ prepared, onCancel, onInstall }: { prepared: Pre
   // 装上就启用：大多数人装了就是要用，不想用的可以在这里取消勾选。
   const [enable, setEnable] = useState(true);
   const lines = permissionLines(prepared.permissions, prepared.previousPermissions);
+  const safety = resolveSafetyProfile(prepared.permissions, prepared.safetyProfile);
   const addedCount = lines.filter((line) => line.added).length;
   // 精选 / 官方拓展审核过，不用危险样式吓人；社区拓展保持红色确认。
   const reviewed = prepared.channel === "official" || prepared.channel === "curated";
@@ -447,6 +614,11 @@ export function InstallDialog({ prepared, onCancel, onInstall }: { prepared: Pre
                 ? tf("作者未发布版本，将安装默认分支的提交 {0}", [prepared.sha.slice(0, 7)])
                 : tf("版本 {0}，锁定提交 {1}", [prepared.tag ?? prepared.version, prepared.sha.slice(0, 7)])}
             </span>
+          </div>
+          <div className="community-ext-dialog-section">
+            <CxBadge title={safety.summary} tone={safetyTone(safety.level)}>{safety.label}</CxBadge>
+            {" "}
+            <span>{safety.summary}</span>
           </div>
           <div className="community-ext-dialog-section">{t("它会获得这些能力：")}</div>
           {lines.length ? (

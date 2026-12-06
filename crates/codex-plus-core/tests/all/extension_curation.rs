@@ -49,6 +49,8 @@ fn builds_entries_from_staged_meta() {
         author: String::new(),
         homepage: String::new(),
         icon: "https://raw.githubusercontent.com/x/icon.png".into(),
+        preview: String::new(),
+        screenshots: vec![],
         keywords: vec![],
         engine: json!(1),
         compatible: true,

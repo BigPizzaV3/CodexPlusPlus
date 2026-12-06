@@ -46,6 +46,8 @@ pub struct CheckReport {
     pub bytes: u64,
     pub has_readme: bool,
     pub has_license: bool,
+    pub has_preview: bool,
+    pub preview: String,
     /// 之前发布过的仓库（`owner/repo`）。
     pub published_repo: Option<String>,
     /// 默认仓库名。
@@ -209,11 +211,30 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
     let has = |names: &[&str]| files.iter().any(|(file, _)| names.iter().any(|name| file.eq_ignore_ascii_case(name)));
     let has_readme = has(&["README.md", "README", "README.zh.md"]);
     let has_license = has(&["LICENSE", "LICENSE.md", "LICENSE.txt"]);
+    let preview = {
+        let direct = text("preview");
+        if !direct.is_empty() {
+            direct
+        } else {
+            manifest
+                .get("screenshots")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let has_preview = !preview.is_empty();
     if !has_readme {
         warnings.push("没有 README，发布时会按清单生成一份".into());
     }
     if !has_license {
         warnings.push("没有 LICENSE，可以在发布时选择许可证".into());
+    }
+    if !has_preview {
+        warnings.push("未设置预览图（preview / screenshots），带效果图在拓展市场更容易被发现".into());
     }
     let state = load_publish_state(config_dir);
     let published_repo = state
@@ -234,6 +255,8 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
         bytes,
         has_readme,
         has_license,
+        has_preview,
+        preview,
         suggested_repo_name: published_repo
             .as_deref()
             .and_then(|repo| repo.split('/').nth(1))

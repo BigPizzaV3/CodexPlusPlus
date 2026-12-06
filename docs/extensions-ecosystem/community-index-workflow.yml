@@ -1,0 +1,35 @@
+# 将本文件放入 BigPizzaV3/CodexPlusPlusScriptMarket 的 `.github/workflows/community-index.yml`
+# 同时把仓库根目录 `scripts/build-community-index.mjs` 复制到市场仓库 `tools/build-community-index.mjs`。
+name: Build Community Extensions Index
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Generate community.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node tools/build-community-index.mjs community.json
+      - name: Commit updated community.json
+        run: |
+          if git diff --quiet community.json; then
+            echo "No changes to community.json"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add community.json
+          git commit -m "chore: update community extensions index"
+          git push
