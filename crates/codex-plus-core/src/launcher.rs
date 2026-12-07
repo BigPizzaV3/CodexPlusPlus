@@ -5864,9 +5864,23 @@ pub(crate) async fn next_upstream_chunk<T, S>(
 where
     S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
 {
+    next_upstream_chunk_cancellable(chunks, idle, None).await
+}
+
+pub(crate) async fn next_upstream_chunk_cancellable<T, S>(
+    chunks: &mut S,
+    idle: std::time::Duration,
+    live_request_id: Option<&str>,
+) -> Option<Result<T, String>>
+where
+    S: futures_util::Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
+{
     tokio::select! {
         chunk = chunks.next() => {
             chunk.map(|result| result.map_err(|error| error.without_url().to_string()))
+        }
+        _ = crate::request_log::wait_cancelled(live_request_id) => {
+            Some(Err("请求已在请求日志中手动取消".to_string()))
         }
         _ = tokio::time::sleep(idle) => {
             Some(Err(format!(
@@ -5893,6 +5907,27 @@ pub(crate) async fn forward_protocol_proxy_stream<S: SseSink>(
 )> {
     forward_protocol_proxy_stream_for_client(
         stream, prefix, response, wire_api, request, thread_id, false,
+    )
+    .await
+}
+
+pub(crate) async fn forward_protocol_proxy_stream_with_live_request<S: SseSink>(
+    stream: &mut S,
+    prefix: &[u8],
+    response: reqwest::Response,
+    wire_api: crate::protocol_proxy::UpstreamWireApi,
+    request: Option<&Value>,
+    thread_id: Option<&str>,
+    live_request_id: Option<&str>,
+) -> anyhow::Result<(
+    Option<String>,
+    Option<crate::request_log::RequestUsage>,
+    Option<String>,
+    Option<u64>,
+)> {
+    let mut ignored = None;
+    forward_protocol_proxy_stream_for_client_with_live_request(
+        stream, prefix, response, wire_api, request, thread_id, false, live_request_id, &mut ignored,
     )
     .await
 }
@@ -5953,7 +5988,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 return Ok((transformer.finish(), usage, detail, first_output_at_ms));
             }
         }
-        while let Some(next) = next_upstream_chunk(&mut chunks, UPSTREAM_STREAM_IDLE).await {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6000,7 +6035,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let mut converter = request
             .map(crate::anthropic_bridge::AnthropicSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(next) = next_upstream_chunk(&mut chunks, UPSTREAM_STREAM_IDLE).await {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6110,7 +6145,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     let mut converter = request
         .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
         .unwrap_or_default();
-    while let Some(next) = next_upstream_chunk(&mut chunks, UPSTREAM_STREAM_IDLE).await {
+    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
         match next {
             Ok(bytes) => {
                 observe_protocol_proxy_output(

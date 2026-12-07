@@ -237,16 +237,76 @@ fn live_requests() -> &'static std::sync::Mutex<std::collections::BTreeMap<Strin
     LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
+fn live_cancels() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
+> {
+    static CANCELS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    > = std::sync::OnceLock::new();
+    CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 在请求日志里手动取消一条进行中的请求（#3250）。
+/// 触发其取消通道后，正在等待上游连接或流式接收的任务会立即中断并释放连接。
+pub fn cancel_live_request(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let sender = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(trimmed)
+        .cloned();
+    let Some(sender) = sender else {
+        return false;
+    };
+    let _ = sender.send(true);
+    update_running_phase(trimmed, "cancelling");
+    true
+}
+
+/// 等待指定进行中请求被手动取消；若不存在或未传 id 则永不返回。
+pub async fn wait_cancelled(id: Option<&str>) {
+    let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return std::future::pending().await;
+    };
+    let rx = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(id)
+        .map(tokio::sync::watch::Sender::subscribe);
+    let Some(mut rx) = rx else {
+        return std::future::pending().await;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// 请求开始：先登记到内存里的进行中列表，管理器即可显示「运行中」并计时。
 pub fn start_request(entry: &RequestLogEntry) {
     let mut live = live_requests()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cancels = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     live.insert(entry.id.clone(), entry.clone());
+    cancels
+        .entry(entry.id.clone())
+        .or_insert_with(|| tokio::sync::watch::channel(false).0);
     // 防止异常退出前请求堆积；只保留最近的 64 条进行中记录。
     while live.len() > 64 {
         if let Some(oldest) = live.keys().next().cloned() {
             live.remove(&oldest);
+            cancels.remove(&oldest);
         } else {
             break;
         }
@@ -273,6 +333,9 @@ pub(crate) fn update_running_context(id: &str, body: &Value) {
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
     let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
+    if let Ok(mut cancels) = live_cancels().lock() {
+        cancels.remove(&entry.id);
+    }
     let logged = recorded.and_then(|recorded| {
         if recorded.context_summary.is_none() && recorded.route.is_none() { return None; }
         let mut logged = entry.clone();
@@ -1803,5 +1866,57 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 4);
         assert!(usage_from_body_bytes(b"not-json").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_live_request_wakes_wait_cancelled_and_cleans_up_on_finish() {
+        let _guard = request_log_test_guard();
+        let entry = RequestLogEntry {
+            id: "live-cancel-test-1".to_string(),
+            timestamp_ms: 1,
+            started_at_ms: 1,
+            duration_ms: 0,
+            method: "POST".to_string(),
+            path: "/v1/responses".to_string(),
+            status_code: 0,
+            success: false,
+            stream: true,
+            model: "gpt-5".to_string(),
+            thread_id: None,
+            upstream_model: "gpt-5".to_string(),
+            relay_id: "r1".to_string(),
+            relay_name: "Relay".to_string(),
+            wire_api: "Responses".to_string(),
+            attempts: 1,
+            auto_retries: 0,
+            retry_reasons: Vec::new(),
+            attempt_details: Vec::new(),
+            first_token_ms: None,
+            upstream_started_at_ms: None,
+            usage: None,
+            estimated_output_tokens: None,
+            error: None,
+            phase: Some("waiting".to_string()),
+            state: Some("running".to_string()),
+            agent: None,
+            route: None,
+            context_summary: None,
+            final_response_evidence: None,
+            final_response_id: None,
+            cache_hit_ratio: None,
+            stream_outcome: None,
+        };
+        start_request(&entry);
+        let waiter = tokio::spawn(async move {
+            wait_cancelled(Some("live-cancel-test-1")).await;
+        });
+        assert!(cancel_live_request("live-cancel-test-1"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("wait_cancelled should wake promptly")
+            .unwrap();
+        assert!(!cancel_live_request("missing-id"));
+        finish_request(&entry);
+        assert!(!cancel_live_request("live-cancel-test-1"));
     }
 }

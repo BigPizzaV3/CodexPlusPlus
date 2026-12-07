@@ -980,6 +980,12 @@ pub struct GatewaySettings {
     /// 描述里加继承指引）；打开后按请求里的模型发送，不改写也不注入指引。
     #[serde(default, skip_serializing_if = "is_false")]
     pub subagent_model_follow_request: bool,
+    /// 敏感数据脱敏与还原配置（#3181）：默认关闭。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::redaction::RedactionSettings::is_default"
+    )]
+    pub redaction: crate::gateway::redaction::RedactionSettings,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1018,6 +1024,7 @@ impl Default for GatewaySettings {
             image_keep_urls: Vec::new(),
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
+            redaction: crate::gateway::redaction::RedactionSettings::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),

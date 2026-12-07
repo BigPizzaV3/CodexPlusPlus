@@ -1389,6 +1389,17 @@ pub fn save_gateway_responses_websocket(enabled: bool) -> CommandResult<Option<G
     respond("网关选项已保存。", "保存网关选项失败", result)
 }
 
+#[tauri::command]
+pub fn save_gateway_redaction(
+    redaction: codex_plus_core::gateway::redaction::RedactionSettings,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
+        gateway.redaction = redaction;
+        Ok(())
+    });
+    respond("脱敏设置已保存。", "保存脱敏设置失败", result)
+}
+
 /// 本机已登录、还没进池的订阅账号（供应商页提示导入）。开关关着时不扫描，返回空。
 /// 单独一条命令、不放进 [`GatewayPayload`]：读 sqlite / 登录文件不便宜，payload 每次改动都会重建。
 #[tauri::command]
@@ -3787,6 +3798,72 @@ pub async fn import_gateway_chatgpt_auth_json(
     }
     .await;
     login_response(LoginOutcome::Done(outcome), &before).await
+}
+
+/// 将共享供应商池中的 Responses / Chat 供应商复制为独立的 Codex 直连配置（#3377）。
+/// 复制后的直连配置标记 `direct_only = true`，不回流进共享池，两边独立编辑与删除。
+#[tauri::command]
+pub async fn copy_gateway_provider_to_direct(
+    id: String,
+) -> CommandResult<Option<serde_json::Value>> {
+    use codex_plus_core::settings::{RelayMode, RelayProtocol};
+    let result: anyhow::Result<serde_json::Value> = (|| {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .providers
+            .iter()
+            .find(|item| item.relay.id == id)
+            .ok_or_else(|| anyhow::anyhow!("找不到共享供应商 {id}"))?;
+        if provider.linked_codex_relay.is_some() {
+            anyhow::bail!("该供应商已在直连列表中");
+        }
+        if codex_plus_core::gateway::accounts::relay_account_kind(&provider.relay).is_some() {
+            anyhow::bail!("订阅账号请直接在直连列表使用，无需复制");
+        }
+        if !matches!(
+            provider.relay.protocol,
+            RelayProtocol::Responses | RelayProtocol::ChatCompletions
+        ) {
+            anyhow::bail!("当前协议仅支持在聚合模式使用");
+        }
+        let settings_store = SettingsStore::default();
+        let mut settings = settings_store.load()?;
+        let base_id = format!("direct-{}", provider.relay.id);
+        let mut next_id = base_id.clone();
+        let mut suffix = 2usize;
+        while settings.relay_profiles.iter().any(|item| item.id == next_id) {
+            next_id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        let mut direct = provider.relay.clone();
+        direct.id = next_id.clone();
+        direct.relay_mode = RelayMode::PureApi;
+        direct.direct_only = true;
+        direct.accounts.clear();
+        direct.account_id.clear();
+        let name = direct.name.clone();
+        settings.relay_profiles.push(direct);
+        settings_store.save(&settings)?;
+        Ok(serde_json::json!({
+            "profileId": next_id,
+            "name": name,
+        }))
+    })();
+    match result {
+        Ok(payload) => {
+            let name = payload["name"].as_str().unwrap_or("");
+            CommandResult {
+                status: "ok".to_string(),
+                message: format!("已将「{name}」复制到直连列表（与共享供应商互相独立）。"),
+                payload: Some(payload),
+            }
+        }
+        Err(error) => CommandResult {
+            status: "failed".to_string(),
+            message: error.to_string(),
+            payload: None,
+        },
+    }
 }
 
 /// 账号类供应商（Copilot / SuperGrok）加进网关池；同一个账号（按 `identity_field`）已存在时只换凭据。

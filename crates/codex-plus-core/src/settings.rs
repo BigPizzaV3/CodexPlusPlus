@@ -267,6 +267,17 @@ pub struct RelayProfile {
     /// 只有一个账号时这里为空，和以前完全一样。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<RelayAccount>,
+    /// 按模型覆盖上游协议（#3410）：同一供应商内混用 Chat Completions / Responses / Anthropic / Gemini，
+    /// 键是上游模型名（不带 `[1M]` 窗口后缀，大小写不敏感）；未命中时回退供应商默认 `protocol`。
+    #[serde(
+        rename = "modelProtocols",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_protocols: BTreeMap<String, RelayProtocol>,
+    /// 仅用于直连模式（不自动以引用同步进共享供应商池，避免与池中原条目重复或联动删除，#3377）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
     /// 运行时标记：这份 relay 是 `accounts` 里哪个账号的视图（`auth_contents` 已换成它的）。
     /// 空串是第一个账号 / 供应商本身。只在内存里，不落盘。
     #[serde(skip)]
@@ -479,12 +490,55 @@ impl Default for RelayProfile {
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
             accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
             account_id: String::new(),
         }
     }
 }
 
 impl RelayProfile {
+    /// 按模型解析实际使用的上游协议（#3410）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的模型自动走 `RelayProtocol::Responses`；
+    /// 3. 其余回退供应商级默认 `self.protocol`。
+    pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
+        let normalized = model
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if let Some((_, proto)) = self.model_protocols.iter().find(|(key, _)| {
+                key.trim()
+                    .split('[')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(&normalized)
+            }) {
+                return *proto;
+            }
+            // GitHub Copilot 订阅中以下模型仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
+                && matches!(
+                    normalized.as_str(),
+                    "gpt-6-sol"
+                        | "gpt-6.1-sol"
+                        | "gpt-6.1-terra"
+                        | "gpt-6-astra"
+                        | "gpt-6.2-astra"
+                        | "grok-4.7"
+                )
+            {
+                return RelayProtocol::Responses;
+            }
+        }
+        self.protocol
+    }
+
     /// 凭据引用：供应商本身 / 第一个账号是 `id`，其余账号是 `id~账号 id`。
     pub fn credential_ref(&self) -> String {
         if self.account_id.is_empty() {
@@ -2031,6 +2085,8 @@ impl BackendSettings {
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
                 accounts: Vec::new(),
+                model_protocols: BTreeMap::new(),
+                direct_only: false,
                 account_id: String::new(),
             };
         }
@@ -2111,6 +2167,8 @@ impl BackendSettings {
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
             accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
             account_id: String::new(),
         }
     }
