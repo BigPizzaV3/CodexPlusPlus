@@ -5128,7 +5128,7 @@ async fn open_responses_proxy_request_once(
         // 去掉一批加密项（先推理、后压缩结果）后对同一候选重发；没报这个错的请求不预读、不改动。
         // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
-        // WorkBuddy 等目标读不了别家签发的原生压缩检查点：改成用本机可见历史生成的文字交接。
+        // 目标供应商读不了别家签发的原生压缩检查点：改成用本机可见历史生成的文字交接。
         let foreign_compaction_possible = !foreign_compaction_handoff_retried
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES

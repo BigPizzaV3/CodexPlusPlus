@@ -1283,7 +1283,7 @@ fn write_visible_handoff_rollout(home: &Path, thread_id: &str) {
             message(
                 "msg_goal",
                 "user",
-                "把原任务完整交给 WorkBuddy，保留 D:/pro/codex-plus-plus。",
+                "把原任务完整交给目标供应商，保留 D:/pro/codex-plus-plus。",
             ),
             message(
                 "msg_progress",
@@ -1343,7 +1343,7 @@ async fn foreign_compaction_http_rejection_retries_with_text_handoff_and_cache()
                     write_remote_compaction_response(
                         &mut stream,
                         "400 Bad Request",
-                        r#"{"error":{"code":"foreign_compaction_checkpoint","message":"This conversation contains an opaque compaction checkpoint that WorkBuddy cannot read. The earlier context has not been discarded."}}"#,
+                        r#"{"error":{"code":"invalid_request_error","message":"This opaque compaction checkpoint cannot be converted to a text summary by this provider. The earlier context has not been discarded."}}"#,
                     )
                     .await;
                 }
@@ -1405,10 +1405,10 @@ async fn foreign_compaction_http_rejection_retries_with_text_handoff_and_cache()
         remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::Responses);
     settings.relay_profiles[0].relay_mode = RelayMode::PureApi;
     settings.relay_profiles[0].official_mix_api_key = false;
-    // 压缩检查点交接不能依赖“宽松推理历史”开关；严格模式也必须处理 WorkBuddy 的明确拒收。
+    // 压缩检查点交接不能依赖“宽松推理历史”开关；严格模式也必须处理目标供应商的明确拒收。
     settings.relay_profiles[0].strict_responses_reasoning = true;
     let request = json!({
-        "model":"workbuddy-model",
+        "model":"third-party-model",
         "stream":false,
         "input":[
             {"type":"compaction","id":"cmp_foreign","encrypted_content":"gAAAAA_OPAQUE_HANDOFF"},

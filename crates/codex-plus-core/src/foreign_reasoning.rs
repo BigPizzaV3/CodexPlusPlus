@@ -229,17 +229,51 @@ pub fn is_unverifiable_reasoning_rejection(status: u16, body: &[u8]) -> bool {
         && mentions_unverifiable_encrypted_content(&String::from_utf8_lossy(body))
 }
 
-/// 目标明确表示它读不了别家签发的压缩检查点。
+/// 目标供应商明确表示它读不了别家签发的压缩检查点。
 ///
-/// WorkBuddy 在收到 OpenAI/Codex 原生 `compaction.encrypted_content` 时会返回
-/// `foreign_compaction_checkpoint`，错误正文还包含稳定的英文说明。这里只认这个
-/// 明确契约，避免把普通请求错误误判成可转换为文字交接的压缩状态。
+/// 不同供应商可能使用固定错误码，也可能只给出一段说明。这里要求错误文字同时点名
+/// 压缩检查点（或外来/供应商专属压缩）和无法读取、转换、验证、解密或不支持等拒收
+/// 语义，避免把普通请求错误误判成可转换为文字交接的压缩状态。
 pub fn mentions_foreign_compaction_checkpoint(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    text.contains("foreign_compaction_checkpoint")
-        || text.contains("opaque compaction checkpoint")
-            && text.contains("cannot read")
-            && text.contains("earlier context has not been discarded")
+    if text.contains("foreign_compaction_checkpoint") {
+        return true;
+    }
+    let subject = text.contains("compaction") || text.contains("checkpoint");
+    let foreign = ["foreign", "opaque", "provider-specific", "encrypted"]
+        .iter()
+        .any(|needle| text.contains(needle));
+    let rejection = [
+        "cannot read",
+        "can't read",
+        "cannot be read",
+        "could not be read",
+        "unable to read",
+        "cannot convert",
+        "can't convert",
+        "cannot be converted",
+        "could not be converted",
+        "unable to convert",
+        "unsupported",
+        "not supported",
+        "cannot decrypt",
+        "can't decrypt",
+        "cannot be decrypted",
+        "could not be decrypted",
+        "unable to decrypt",
+        "cannot verify",
+        "can't verify",
+        "cannot be verified",
+        "could not be verified",
+        "unable to verify",
+        "invalid",
+        "unreadable",
+        "incompatible",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    let conversion = text.contains("convert") || text.contains("summary");
+    subject && rejection && (foreign || conversion)
 }
 
 pub fn is_foreign_compaction_rejection(status: u16, body: &[u8]) -> bool {
@@ -1013,6 +1047,36 @@ mod tests {
         assert!(!is_foreign_compaction_stream_failure(
             Some("invalid_request_error"),
             Some("ordinary invalid request")
+        ));
+    }
+
+    #[test]
+    fn recognizes_generic_foreign_compaction_rejections() {
+        let cases = [
+            br#"{"error":{"code":"invalid_request_error","message":"This compaction checkpoint cannot be converted to a text summary."}}"#.as_slice(),
+            br#"{"error":{"message":"Unsupported foreign compaction checkpoint."}}"#.as_slice(),
+            br#"{"error":{"message":"The opaque compaction checkpoint could not be decrypted."}}"#.as_slice(),
+            br#"{"error":{"message":"This provider-specific checkpoint is unreadable."}}"#.as_slice(),
+        ];
+        for body in cases {
+            assert!(
+                is_foreign_compaction_rejection(400, body),
+                "did not recognize {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        assert!(is_foreign_compaction_stream_failure(
+            Some("invalid_request_error"),
+            Some("The compaction checkpoint cannot be converted to text.")
+        ));
+        assert!(!is_foreign_compaction_rejection(
+            400,
+            br#"{"error":{"message":"Compaction failed after an ordinary invalid request."}}"#
+        ));
+        assert!(!is_foreign_compaction_rejection(
+            400,
+            br#"{"error":{"message":"Unsupported parameter for compaction."}}"#
         ));
     }
 }
