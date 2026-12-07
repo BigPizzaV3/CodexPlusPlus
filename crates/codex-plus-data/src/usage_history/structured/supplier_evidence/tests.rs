@@ -70,7 +70,7 @@ fn apply(cache: &mut Cache, settings: &Path, events: Vec<UsageEvent>) -> Snapsho
         count_cache_available: true,
         ..Snapshot::default()
     };
-    cache.supplement(settings, &mut snapshot);
+    cache.supplement(settings, &mut snapshot, &HashSet::new());
     snapshot
 }
 
@@ -371,7 +371,9 @@ fn v1_schema_and_model_guard_remain_strict_and_sources_do_not_mix() {
     index.supplement_legacy_evidence(&path, &mut snapshot);
     assert!(snapshot.events[0] == original);
     assert_eq!(snapshot.provider_evidence["signatureMismatches"], 1);
-    index.supplier_evidence.supplement(&path, &mut snapshot);
+    index
+        .supplier_evidence
+        .supplement(&path, &mut snapshot, &HashSet::new());
     assert_eq!(snapshot.events[0].provider, "supplier-test");
     let mut extra = legacy;
     extra["upstreamModel"] = json!("extra");
@@ -382,7 +384,9 @@ fn v1_schema_and_model_guard_remain_strict_and_sources_do_not_mix() {
         ..Snapshot::default()
     };
     index.supplement_legacy_evidence(&path, &mut fresh);
-    index.supplier_evidence.supplement(&path, &mut fresh);
+    index
+        .supplier_evidence
+        .supplement(&path, &mut fresh, &HashSet::new());
     assert!(fresh.events[0] == original);
 }
 

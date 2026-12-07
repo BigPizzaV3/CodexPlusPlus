@@ -448,6 +448,7 @@ fn is_legacy_request_proof(version: &u8) -> bool {
 #[derive(Default)]
 struct RequestEvidenceCache {
     collision_families: HashSet<[u8; 32]>,
+    deferred_rollout_events: HashSet<[u8; 32]>,
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     records: Vec<RequestEvidence>,
@@ -1117,6 +1118,9 @@ impl RequestEvidenceCache {
                     continue;
                 }
             }
+            if self.deferred_rollout_events.contains(&event.id) {
+                continue;
+            }
             let mut delayed_pair = None;
             if self.captured_id_check_error.is_none()
                 && unknown_provider(&event.provider)
@@ -1141,13 +1145,33 @@ impl RequestEvidenceCache {
                     if !captured.complete || captured.floor > since {
                         return Ok(None);
                     }
+                    // 请求日志可能先于采集器看到历史回执，两边按同一终态身份合并。
+                    let live = supplier_requests
+                        .get(&*native.id)
+                        .and_then(|request| current.get(&request.id))
+                        .map(|&index| &self.records[index])
+                        .filter(|row| {
+                            RequestSessionAliases::identity(&row.thread_id) == event.session
+                                && (since..=until).contains(&row.timestamp_ms)
+                        });
                     let mut claims = captured
                         .rows
-                        .into_iter()
+                        .iter()
+                        .chain(live)
                         .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
                     let Some(request) = claims.next() else {
                         return Ok(None);
                     };
+                    let mut request = std::borrow::Cow::Borrowed(request);
+                    for claim in claims {
+                        match request.merge_observation(claim) {
+                            None => return Ok(None),
+                            Some(std::borrow::Cow::Owned(merged)) => {
+                                request = std::borrow::Cow::Owned(merged);
+                            }
+                            Some(std::borrow::Cow::Borrowed(_)) => {}
+                        }
+                    }
                     if !request.valid_capture()
                         || !matches!(
                             request.final_response_evidence.as_deref(),
@@ -1162,7 +1186,6 @@ impl RequestEvidenceCache {
                                     }))
                         })
                         || blocked.contains(&request.id)
-                        || claims.any(|other| request.merge_observation(&other).is_none())
                         || self
                             .records
                             .iter()
@@ -1172,11 +1195,13 @@ impl RequestEvidenceCache {
                                     || row.final_response_id.as_deref() == Some(&*native.id)
                             })
                             .any(|row| request.merge_observation(row).is_none())
-                        || !cache.rejected_proxy_ids_read_only([&request])?.is_empty()
+                        || !cache
+                            .rejected_proxy_ids_read_only([request.as_ref()])?
+                            .is_empty()
                     {
                         return Ok(None);
                     }
-                    Ok(Some(request))
+                    Ok(Some(request.into_owned()))
                 })();
                 match proof {
                     // 只有此前保存的同一请求可以按完整回执重新核对原计量。
@@ -1652,6 +1677,7 @@ impl RequestEvidenceCache {
                 || event.count_uncertain
                 || event.count_incomplete
                 || event.count_pending
+                || self.deferred_rollout_events.contains(&event.id)
                 || self.collision_families.contains(&event.original_id)
                 || self
                     .verified
@@ -2800,6 +2826,13 @@ impl Index {
                 (0usize, 0usize, 0usize, 0usize);
             let mut sources = BTreeMap::<String, usize>::new();
             for event in &mut snapshot.events {
+                if self
+                    .request_evidence
+                    .deferred_rollout_events
+                    .contains(&event.id)
+                {
+                    continue;
+                }
                 let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
                 let direct = records.get(&id).and_then(Option::as_ref);
                 // 只兼容明确复制头形成的旧身份，两端唯一且完整签名一致；不借父供应商推断。
@@ -2997,7 +3030,7 @@ impl Index {
         snapshot.provider_names = self.provider_names.clone();
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
-        let mut incomplete_native_sessions = HashSet::new();
+        let mut incomplete_rollout_sessions = HashSet::new();
         if self.use_token_snapshot && self.token_runtime.is_none() {
             match token_checkpoint::Runtime::open(home, self.storage_dir.as_deref().unwrap_or(home)) {
                 Ok(runtime) => {
@@ -3012,7 +3045,7 @@ impl Index {
             match runtime.refresh(paths, cutoff, &mut self.files, &mut snapshot) {
                 Ok(incomplete) => {
                     snapshot.token_reader = true;
-                    incomplete_native_sessions = incomplete;
+                    incomplete_rollout_sessions = incomplete;
                 }
                 Err(error) => {
                     // SQLite 失败时明确回到原始文件，不混合两种来源的半成品。
@@ -3044,7 +3077,7 @@ impl Index {
                 budget.replace(previous_usage, index_budget::Usage::default());
                 let read = state.read_with_budget(&path, cutoff, &mut budget);
                 if !matches!(&read, Ok(true)) || state.issues != 0 {
-                    state.mark_incomplete_scope(&path, &mut incomplete_native_sessions);
+                    state.mark_incomplete_scope(&path, &mut incomplete_rollout_sessions);
                 }
                 match read {
                     Err(_) => {
@@ -3524,12 +3557,28 @@ impl Index {
                 || event.context_conflicts.any()
         });
         self.request_evidence.refresh(request_log);
+        let aliases = RequestSessionAliases::new(&snapshot.aliases);
+        self.request_evidence.deferred_rollout_events.clear();
+        if snapshot.token_reader && !incomplete_rollout_sessions.is_empty() {
+            // 关联源有缺口时暂停补证，不改变可读副本的计量，也不写拒绝。
+            let gaps: HashSet<_> = incomplete_rollout_sessions
+                .iter()
+                .filter_map(|session| aliases.resolve(session))
+                .collect();
+            self.request_evidence
+                .deferred_rollout_events
+                .extend(snapshot.events.iter().filter_map(|event| {
+                    aliases
+                        .resolve(&event.session)
+                        .is_some_and(|session| gaps.contains(&session))
+                        .then_some(event.id)
+                }));
+        }
         let captured = self.request_evidence.supplement_captured(
             &snapshot.events,
             &snapshot.aliases,
             &self.provider_cache,
         );
-        let aliases = RequestSessionAliases::new(&snapshot.aliases);
         let mut observations =
             HashMap::<String, (&SessionModelObservation, bool, bool, bool)>::new();
         let mut unavailable_session_models = HashSet::new();
@@ -3633,11 +3682,15 @@ impl Index {
             } else if scan_complete {
                 native_endpoints::ScanCoverage::Complete
             } else {
-                native_endpoints::ScanCoverage::Partial(&incomplete_native_sessions)
+                native_endpoints::ScanCoverage::Partial(&incomplete_rollout_sessions)
             },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
-        self.supplier_evidence.supplement(&settings, &mut snapshot);
+        self.supplier_evidence.supplement(
+            &settings,
+            &mut snapshot,
+            &self.request_evidence.deferred_rollout_events,
+        );
         let writes = self
             .provider_cache
             .save(&self.request_evidence.verified, &current_aliases);

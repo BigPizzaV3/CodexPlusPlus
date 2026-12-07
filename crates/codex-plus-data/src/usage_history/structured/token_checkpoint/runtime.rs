@@ -181,6 +181,8 @@ impl Runtime {
                     }
                 }
             }
+            let key = path.as_os_str().as_encoded_bytes();
+            let generation = cursor.state.source_generation;
             cursor.state.bytes_read = 0;
             // 持久原始观察不随旧读取器的展示日期滚动淘汰。
             let read = cursor
@@ -188,16 +190,36 @@ impl Runtime {
                 .read_with_budget(&path, NaiveDate::MIN, &mut scan_budget);
             snapshot.bytes_read += cursor.state.bytes_read;
             snapshot.issues += cursor.state.issues;
+            if !matches!(&read, Ok(true)) || cursor.state.issues != 0 {
+                cursor
+                    .state
+                    .mark_incomplete_scope(&path, &mut incomplete_sessions);
+                // 损坏的替换文件可能还没读到头；使用此前提交的范围约束可读副本。
+                if cursor.state.source_generation != generation
+                    && let Some((_, previous)) = self.store.checkpoint(key)?
+                {
+                    previous.mark_incomplete_scope(&path, &mut incomplete_sessions);
+                }
+            }
             let complete = match read {
                 Ok(complete) => complete,
                 Err(_) => {
                     // 原文件不可读时不发布这个来源的旧版本；已提交的断点留待重试。
                     snapshot.errors += 1;
-                    cursor.state.mark_incomplete_scope(&path, &mut incomplete_sessions);
                     self.projected.remove(&path);
                     continue;
                 }
             };
+            // A damaged replacement without a session ID must not erase the previous scope.
+            if cursor.state.source_generation != generation
+                && cursor.state.issues != 0
+                && cursor.state.session.is_empty()
+                && cursor.revision.is_some()
+            {
+                snapshot.errors += 1;
+                self.projected.remove(&path);
+                continue;
+            }
             cursor.commit(&mut self.store)?;
             let revision = cursor.revision.filter(|_| {
                 cursor.committed.is_some_and(|(_, generation, _, _)| {
@@ -206,7 +228,6 @@ impl Runtime {
             });
             // 首个接入阶段复用旧读取器的归并器及其内存预算。
             // 持久读取与归并预算独立，所以长来源仍能继续提交后续观察。
-            let key = path.as_os_str().as_encoded_bytes();
             let projected = if let Some(revision) = revision {
                 if self.projected.get(&path) == Some(&revision) {
                     previous.remove(&path).map(|state| (revision, state))
@@ -238,8 +259,10 @@ impl Runtime {
             } else {
                 snapshot.errors += 1;
             }
-            if !complete || !included || cursor.state.issues != 0 {
-                cursor.state.mark_incomplete_scope(&path, &mut incomplete_sessions);
+            if !included {
+                cursor
+                    .state
+                    .mark_incomplete_scope(&path, &mut incomplete_sessions);
             }
             if cursor.state.reader.is_some() {
                 Meter::new(&cursor.state).refresh(
