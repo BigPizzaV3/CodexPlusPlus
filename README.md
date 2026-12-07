@@ -146,7 +146,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
   </tr>
 </table>
 
-想支持项目或展示品牌？[联系维护者](mailto:1727532@qq.com)。
+想支持项目或展示品牌？[联系维护者](mailto:sponsor@codexpp.cc)。
 
 ## 功能一览
 
