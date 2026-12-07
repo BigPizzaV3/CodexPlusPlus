@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 # Claude Desktop 完整功能模式核心（ClaudeMom 仓库，两边共用一份）。
-claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "5175302e6303af2ca92feb3769cf1dac41ed1f2d" }
+claude-local = { git = "https://github.com/BigPizzaV3/ClaudeMom", rev = "6f25b94a270436e78aa12a089cb4a28f8fcbd11e" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
