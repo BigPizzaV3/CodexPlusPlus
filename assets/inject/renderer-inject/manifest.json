@@ -3,7 +3,7 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 783
+      "lines": 827
     },
     {
       "name": "01-registry.js",

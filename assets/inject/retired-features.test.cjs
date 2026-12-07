@@ -153,6 +153,78 @@ test("switching force Chinese off restores the previous locale through host serv
   assert.deepEqual(fixture.reloads, ["reload"]);
 });
 
+test("force Chinese locale handles legacy managed record and late Statsig patch reload (#3514 / #3523)", async () => {
+  // 1. 旧版 managed 记录使用 `applied` 键名，关闭强制中文时仍能正确恢复原语言并清理晚重载标记。
+  const legacyHost = { localeOverride: "zh-CN" };
+  const legacyFixture = installForceChinese(forceChineseContext({
+    enabled: false,
+    hostSettings: legacyHost,
+    managed: { applied: "zh-CN", previousValue: "en-US" },
+    sessionSeed: [["codexPlus.forceChineseLocale.latePatchReload.v1", JSON.stringify("zh-CN")]],
+  }));
+  await legacyFixture.settled();
+  await legacyFixture.settled();
+  assert.equal(legacyHost.localeOverride, "en-US");
+  assert.equal(legacyFixture.local.has(legacyFixture.managedKey), false);
+  assert.equal(legacyFixture.session.has("codexPlus.forceChineseLocale.latePatchReload.v1"), false);
+  assert.deepEqual(legacyFixture.reloads, ["reload"]);
+
+  // 2. Statsig 已在补丁前初始化且 enable_i18n 为 false，但 localeOverride 已是 zh-CN：受控重载一次。
+  const lateHost = { localeOverride: "zh-CN" };
+  const lateClient = {
+    getLayer: (name) => ({
+      __value: { enable_i18n: false },
+      get: (key, fallback) => (name === "72216192" && key === "enable_i18n" ? false : fallback),
+    }),
+    getDynamicConfig: () => ({ value: {}, get: (_k, fb) => fb }),
+  };
+  const lateFixture = installForceChinese(forceChineseContext({
+    enabled: true,
+    hostSettings: lateHost,
+    statsig: { firstInstance: lateClient },
+  }));
+  await lateFixture.settled();
+  await lateFixture.settled();
+  assert.deepEqual(lateFixture.reloads, ["reload"]);
+  assert.equal(
+    lateFixture.session.get("codexPlus.forceChineseLocale.latePatchReload.v1"),
+    JSON.stringify("zh-CN"),
+  );
+
+  // 同会话带着晚重载标记再次遇到未生效状态时，不再循环重载。
+  const guardedFixture = installForceChinese(forceChineseContext({
+    enabled: true,
+    hostSettings: lateHost,
+    statsig: {
+      firstInstance: {
+        getLayer: () => ({ __value: { enable_i18n: false }, get: (_k, fb) => fb }),
+        getDynamicConfig: () => ({ value: {}, get: (_k, fb) => fb }),
+      },
+    },
+    sessionSeed: [["codexPlus.forceChineseLocale.latePatchReload.v1", JSON.stringify("zh-CN")]],
+  }));
+  await guardedFixture.settled();
+  await guardedFixture.settled();
+  assert.deepEqual(guardedFixture.reloads, []);
+
+  // 3. 若补丁安装前 enable_i18n 已为 true，不触发重载并清理晚重载标记。
+  const alreadyOnFixture = installForceChinese(forceChineseContext({
+    enabled: true,
+    hostSettings: { localeOverride: "zh-CN" },
+    statsig: {
+      firstInstance: {
+        getLayer: () => ({ __value: { enable_i18n: true }, get: (k, fb) => (k === "enable_i18n" ? true : fb) }),
+        getDynamicConfig: () => ({ value: {}, get: (_k, fb) => fb }),
+      },
+    },
+    sessionSeed: [["codexPlus.forceChineseLocale.latePatchReload.v1", JSON.stringify("zh-CN")]],
+  }));
+  await alreadyOnFixture.settled();
+  await alreadyOnFixture.settled();
+  assert.deepEqual(alreadyOnFixture.reloads, []);
+  assert.equal(alreadyOnFixture.session.has("codexPlus.forceChineseLocale.latePatchReload.v1"), false);
+});
+
 test("retired fast startup flags cannot change native fetch or Statsig initialization", () => {
   const prelude = readFileSync(`${__dirname}/renderer-inject/00-prelude.js`, "utf8");
   const end = prelude.indexOf("  const helperBase =");
@@ -189,10 +261,10 @@ test("retired fast startup flags cannot change native fetch or Statsig initializ
 });
 
 // hostSettings 模拟 Codex 26.10+：设置只能经 app-shared 导出的宿主服务读写，state API 已不存在。
-function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null } = {}) {
+function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null, statsig = null, sessionSeed = [] } = {}) {
   const managedKey = "codexPlus.forceChineseLocale.managed.v1";
   const local = new Map(managed ? [[managedKey, JSON.stringify(managed)]] : []);
-  const session = new Map();
+  const session = new Map(sessionSeed);
   const calls = [];
   const hostCalls = [];
   const writes = [];
@@ -213,6 +285,7 @@ function forceChineseContext({ enabled = true, managed = null, current = "en-US"
   const context = vm.createContext({
     window: {
       __CODEX_PLUS_FORCE_CHINESE_LOCALE__: { enabled, locale: "zh-CN" },
+      ...(statsig ? { __STATSIG__: statsig } : {}),
       localStorage: {
         getItem: (key) => local.get(key) ?? null,
         setItem: (key, value) => { writes.push([key, value]); local.set(key, value); },
