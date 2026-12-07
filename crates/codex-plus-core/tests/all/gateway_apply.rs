@@ -1718,7 +1718,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     };
 
     let opus = model("claude-opus-5-5");
-    assert_eq!(opus["display_name"], "Claude-Opus-5-5");
+    // 破折号写法（Anthropic 原生 ID）在查表兜底里归一到点号条目，显示名来自内置资产。
+    assert_eq!(opus["display_name"], "Claude Opus 5.5");
     assert!(
         opus["supported_reasoning_levels"]
             .as_array()
@@ -1758,8 +1759,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             .get("codex_plus_favorite")
             .is_none()
     );
-    // 只有一家的模型照旧用裸名、不带后缀。
-    assert_eq!(model("claude-opus-5-5")["display_name"], "Claude-Opus-5-5");
+    // 只有一家的模型照旧用裸名、不带后缀（显示名来自 Anthropic 资产）。
+    assert_eq!(model("claude-opus-5-5")["display_name"], "Claude Opus 5.5");
     let group = model("group/daily");
     assert_eq!(group["display_name"], "Daily");
     assert_eq!(group["description"], "Daily · 模型组");
@@ -1804,7 +1805,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
         metadata.get("claude-opus-5-5"),
     )
     .unwrap();
-    assert_eq!(ui["displayName"], "Claude-Opus-5-5");
+    assert_eq!(ui["displayName"], "Claude Opus 5.5");
     assert!(
         ui["supportedReasoningEfforts"]
             .as_array()
