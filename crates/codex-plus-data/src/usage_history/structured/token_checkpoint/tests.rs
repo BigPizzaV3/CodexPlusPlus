@@ -19,6 +19,107 @@ fn source_rows() -> Vec<Vec<u8>> {
     source_rows_on(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap())
 }
 
+#[test]
+fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
+    use super::super::lifecycle_tests::{SERIAL, settled_request};
+    let _serial = SERIAL.lock().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(fixture.path()).unwrap();
+    let archives = home.join("archived_sessions");
+    fs::create_dir(&archives).unwrap();
+    let archive = archives.join(format!("rollout-2024-10-01T12-00-00-{SESSION}.jsonl.zst"));
+    let other_copy = archives.join("rollout-original-copy.jsonl");
+    let date = NaiveDate::from_ymd_opt(2024, 10, 1).unwrap();
+    let mut rows = source_rows_on(date);
+    let mut meta: Value = serde_json::from_slice(&rows[0]).unwrap();
+    meta["payload"]["model_provider"] = json!("fixture-supplier");
+    rows[0] = format!("{meta}\n").into_bytes();
+    let usage = |(input, cached, output, reasoning)| {
+        json!({"input_tokens":input,"cached_input_tokens":cached,"output_tokens":output,
+            "reasoning_output_tokens":reasoning})
+    };
+    for (ordinal, total, last) in [
+        (2, (53, 40, 5, 1), (53, 40, 5, 1)),
+        (4, (153, 120, 15, 3), (100, 80, 10, 2)),
+        (5, (153, 120, 15, 3), (100, 80, 10, 2)),
+        (7, (156, 120, 17, 4), (3, 0, 2, 1)),
+        (8, (158, 120, 18, 5), (2, 0, 1, 1)),
+    ] {
+        let row = json!({"type":"event_msg","timestamp":format!("{date}T12:{ordinal:02}:00Z"),
+            "ordinal":ordinal,"payload":{"type":"token_count","info":{
+                "total_token_usage":usage(total),"last_token_usage":usage(last)}}});
+        rows[ordinal] = format!("{row}\n").into_bytes();
+    }
+    let raw = rows.concat();
+    fs::write(&archive, zstd::bulk::compress(&raw, 1).unwrap()).unwrap();
+    fs::write(&other_copy, &raw).unwrap();
+    let settings = home.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+    )
+    .unwrap();
+    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1, 1, ?2)",
+        (SESSION, archive.to_str().unwrap()),
+    )
+    .unwrap();
+    let read = |request: Value| {
+        let query = Query::parse(&request, Local::now().date_naive()).unwrap();
+        settled_request(&home, &settings, &query, &request)
+    };
+    let plain = read(json!({"tokenSnapshot":true}));
+    assert_eq!(plain["days"], json!([]));
+    assert_eq!(plain["tokenReader"], "sqlite");
+    let timestamp = |minute| {
+        DateTime::parse_from_rfc3339(&format!("{date}T12:{minute:02}:00Z"))
+            .unwrap()
+            .timestamp_millis()
+    };
+    let scope = json!({
+        "tokenSnapshot":true,"startAt":timestamp(4),"endAt":timestamp(7),
+        "sessionId":SESSION,
+    });
+    let expected = read(scope.clone());
+    assert_eq!(expected["tokenReader"], "sqlite");
+    assert_eq!(expected["days"][0]["recordCount"], 1, "{expected}");
+    assert_eq!(expected["days"][0]["usage"]["inputTokens"], 100);
+    assert_eq!(expected["days"][0]["usage"]["cachedInputTokens"], 80);
+    assert_eq!(expected["days"][0]["usage"]["outputTokens"], 10);
+    assert_eq!(expected["days"][0]["usage"]["reasoningOutputTokens"], 2);
+    assert_eq!(expected["days"][0]["usage"]["totalTokens"], 110);
+    assert_eq!(expected["scan"]["bytesRead"], 0);
+
+    fs::rename(&archive, home.join("saved-archive.zst")).unwrap();
+    fs::rename(&other_copy, home.join("saved-original.jsonl")).unwrap();
+    super::super::clear(&home);
+    let reopened = read(scope.clone());
+    assert_eq!(reopened["days"], expected["days"]);
+    assert_eq!(reopened["scan"]["bytesRead"], 0);
+    let different_day = read(json!({"tokenSnapshot":true,
+        "startAt":timestamp(4) - 3 * 86_400_000,"endAt":timestamp(7) - 3 * 86_400_000}));
+    assert_eq!(different_day["tokenReader"], "sqlite");
+    assert_eq!(different_day["days"], json!([]));
+    assert_eq!(different_day["scan"]["discoveredFiles"], 0, "{different_day}");
+    let narrower = read(json!({"tokenSnapshot":true,
+        "startAt":timestamp(7),"endAt":timestamp(8)}));
+    assert_eq!(narrower["days"][0]["recordCount"], 1);
+    assert_eq!(narrower["days"][0]["usage"]["totalTokens"], 5);
+    assert_eq!(read(json!({"tokenSnapshot":true}))["days"], json!([]));
+
+    db.execute("DELETE FROM threads WHERE id=?1", [SESSION])
+        .unwrap();
+    super::super::clear(&home);
+    assert_eq!(read(scope)["days"], json!([]));
+    super::super::clear(&home);
+}
+
 fn source_rows_on(date: NaiveDate) -> Vec<Vec<u8>> {
     let at = |minute| format!("{date}T12:{minute:02}:00Z");
     let counts = |[input, read, write, output, total]: [u64; 5]| {
@@ -800,7 +901,12 @@ fn archive_move_resumes_partial_checkpoint_and_advances_its_revision() {
     let mut refresh = |runtime: &mut Runtime, bytes_read| {
         let mut snapshot = Snapshot::default();
         runtime
-            .refresh(vec![archive.clone()], cutoff, &mut files, &mut snapshot)
+            .refresh(
+                vec![archive.clone()],
+                (cutoff, None),
+                &mut files,
+                &mut snapshot,
+            )
             .unwrap();
         assert_eq!(snapshot.errors, 0);
         assert_eq!(snapshot.bytes_read, bytes_read);

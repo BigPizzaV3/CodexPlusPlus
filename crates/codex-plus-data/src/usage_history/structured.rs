@@ -2198,6 +2198,7 @@ struct FileState {
 #[derive(Default)]
 struct Index {
     use_token_snapshot: bool,
+    historical_days: Option<(NaiveDate, NaiveDate)>,
     token_runtime: Option<token_checkpoint::Runtime>,
     supplier_evidence: supplier_evidence::Cache,
     collision_families: HashSet<[u8; 32]>,
@@ -2251,6 +2252,7 @@ struct Snapshot {
 
 struct Cache {
     settings_path: PathBuf,
+    historical_days: Option<(NaiveDate, NaiveDate)>,
     index: Option<Index>,
     snapshot: Arc<Snapshot>,
     active: bool,
@@ -2432,21 +2434,35 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             Some(id)
         }
     };
+    let bounds = request["startAt"].as_i64().zip(request["endAt"].as_i64());
+    let mut from = options.from;
+    let mut to = options.to;
     if !request["startAt"].is_null() || !request["endAt"].is_null() {
-        if request["startAt"]
-            .as_i64()
-            .zip(request["endAt"].as_i64())
-            .is_none_or(|(start, end)| start >= end)
-        {
+        let Some((start, end)) = bounds.filter(|(start, end)| start < end) else {
             return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
-        }
+        };
+        let Some((first, last)) =
+            DateTime::from_timestamp_millis(start).zip(DateTime::from_timestamp_millis(end - 1))
+        else {
+            return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
+        };
+        let first = first.with_timezone(&Local).date_naive();
+        let last = last.with_timezone(&Local).date_naive();
+        from = Some(from.map_or(first, |day| day.max(first)));
+        to = Some(to.map_or(last, |day| day.min(last)));
     }
     let storage = provider_cache::storage_dir(home, &settings);
     let use_token_snapshot = request["tokenSnapshot"] == true && !options.include_activity;
+    let today = Local::now().date_naive();
+    let historical_days = from
+        .filter(|day| use_token_snapshot && *day < today - Days::days(RETENTION_DAYS - 1))
+        .map(|day| (day, to.unwrap_or(today)))
+        .filter(|(from, to)| from <= to);
     let (snapshot, processing, live_attributions) = match cached_snapshot(
         home,
         settings,
         use_token_snapshot,
+        historical_days,
         Some(&request["liveReceipts"]),
     ) {
         Ok(result) => result,
@@ -2457,8 +2473,12 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         processing,
         request["activityPage"].as_u64().unwrap_or(1).clamp(1, 24) as usize,
         request["activityRevision"].as_i64(),
-        request["startAt"].as_i64().zip(request["endAt"].as_i64()),
+        bounds,
     );
+    if historical_days.is_some() && !snapshot.token_reader {
+        response["status"] = json!("partial");
+        response["complete"] = json!(false);
+    }
     super::legacy_summary::attach(&mut response, &storage, options, request);
     response["tokenReader"] = json!(if snapshot.token_reader {
         "sqlite"
@@ -2469,11 +2489,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         response["tokenSnapshotError"] = json!(error);
     }
     if let Some(session) = scope_session {
-        response["scopedUsage"] = snapshot.scoped_usage(
-            &session,
-            options,
-            request["startAt"].as_i64().zip(request["endAt"].as_i64()),
-        );
+        response["scopedUsage"] = snapshot.scoped_usage(&session, options, bounds);
     }
     response["liveAttributions"] = live_attributions;
     if request["includeActivity"] != true {
@@ -2506,7 +2522,7 @@ fn query_executions_with_settings(home: &Path, request: &Value, settings: PathBu
             return json!({"status":"unavailable","complete":false,"message":error.to_string()});
         }
     };
-    match cached_snapshot(home, settings, false, None) {
+    match cached_snapshot(home, settings, false, None, None) {
         Ok((snapshot, processing, _)) => {
             let now = if snapshot.ready {
                 snapshot.updated_at
@@ -2524,6 +2540,7 @@ fn cached_snapshot(
     home: &Path,
     settings: PathBuf,
     use_token_snapshot: bool,
+    historical_days: Option<(NaiveDate, NaiveDate)>,
     live_receipts: Option<&Value>,
 ) -> Result<(Arc<Snapshot>, bool, Value), Value> {
     let Ok(mut homes) = homes().lock() else {
@@ -2563,6 +2580,7 @@ fn cached_snapshot(
         let storage_dir = provider_cache::storage_dir(home, &settings);
         let cache = Arc::new(Mutex::new(Cache {
             settings_path: settings.clone(),
+            historical_days: None,
             index: Some(Index {
                 use_token_snapshot,
                 settings_path: Some(settings.clone()),
@@ -2594,29 +2612,45 @@ fn cached_snapshot(
         drop(state);
         drop(homes);
         clear(home);
-        return cached_snapshot(home, settings, use_token_snapshot, live_receipts);
+        return cached_snapshot(
+            home,
+            settings,
+            use_token_snapshot,
+            historical_days,
+            live_receipts,
+        );
     }
     state.touched = Instant::now();
     if let Err(error) = ensure_provider_capture(home, &state.settings_path) {
         return Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}));
     }
+    let scope_changed = state.historical_days != historical_days;
+    if scope_changed && state.active {
+        return Ok((Arc::new(Snapshot::default()), true, Value::Null));
+    }
     if !state.active
-        && state
-            .refreshed
-            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
+        && (scope_changed
+            || state
+                .refreshed
+                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL))
     {
-        let mut index = state.index.take().unwrap_or_else(|| Index {
-            use_token_snapshot,
-            settings_path: Some(state.settings_path.clone()),
-            storage_dir: Some(provider_cache::storage_dir(home, &state.settings_path)),
-            ..Index::default()
-        });
-        state.active = true;
         let shared = cache.clone();
         let home = home.to_owned();
         match std::thread::Builder::new()
             .name("rollout-history".into())
             .spawn(move || {
+                let mut index = {
+                    let Ok(mut state) = shared.lock() else {
+                        return;
+                    };
+                    state.index.take().unwrap_or_else(|| Index {
+                        use_token_snapshot,
+                        settings_path: Some(state.settings_path.clone()),
+                        storage_dir: Some(provider_cache::storage_dir(&home, &state.settings_path)),
+                        ..Index::default()
+                    })
+                };
+                index.historical_days = historical_days;
                 let snapshot =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.update(&home)));
                 if let Ok(mut state) = shared.lock() {
@@ -2628,10 +2662,15 @@ fn cached_snapshot(
                     state.refreshed = Some(Instant::now());
                 }
             }) {
-            Ok(worker) => state.worker = Some(worker),
+            Ok(worker) => {
+                if scope_changed {
+                    state.historical_days = historical_days;
+                    state.snapshot = Arc::new(Snapshot::default());
+                }
+                state.active = true;
+                state.worker = Some(worker);
+            }
             Err(error) => {
-                state.active = false;
-                state.refreshed = Some(Instant::now());
                 return Err(
                     json!({"status":"unavailable","complete":false,"message":error.to_string()}),
                 );
@@ -2966,6 +3005,9 @@ impl Index {
     fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> Snapshot {
         let started = Instant::now();
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
+        let (projection_start, projection_end) = self
+            .historical_days
+            .map_or((cutoff, None), |(from, to)| (from, Some(to)));
         let mut snapshot = Snapshot::default();
         let mut cache_available = true;
         let mut cache_opened = false;
@@ -3042,7 +3084,12 @@ impl Index {
         }
         if let Some(runtime) = &mut self.token_runtime {
             let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
-            match runtime.refresh(paths, cutoff, &mut self.files, &mut snapshot) {
+            match runtime.refresh(
+                paths,
+                (projection_start, projection_end),
+                &mut self.files,
+                &mut snapshot,
+            ) {
                 Ok(incomplete) => {
                     snapshot.token_reader = true;
                     incomplete_rollout_sessions = incomplete;
@@ -3195,7 +3242,13 @@ impl Index {
                 }
             }
             for event in &state.events {
-                if event.date < cutoff {
+                if event.date
+                    < if snapshot.token_reader {
+                        projection_start
+                    } else {
+                        cutoff
+                    }
+                {
                     continue;
                 }
                 if let Some(&position) = seen.get(&event.id) {
