@@ -264,7 +264,8 @@ pub fn cancel_live_request(id: &str) -> bool {
     let Some(sender) = sender else {
         return false;
     };
-    let _ = sender.send(true);
+    // 用 send_replace 保证即使此刻尚未有 wait_cancelled 订阅者，取消状态也会立即生效。
+    sender.send_replace(true);
     update_running_phase(trimmed, "cancelling");
     true
 }
