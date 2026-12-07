@@ -651,6 +651,99 @@
   opacity: 0.45;
 }
 
+/* 「验证档位」：默认收起，展开后在模型行内给出逐档结果表。 */
+.gw-portal .pf-reasoning-verify {
+  display: grid;
+  gap: 8px;
+}
+
+.gw-portal .pf-reasoning-verify-toggle {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px dashed hsl(var(--border));
+  border-radius: 999px;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.gw-portal .pf-reasoning-verify-toggle:hover {
+  border-color: hsl(var(--primary) / 0.6);
+  color: hsl(var(--primary));
+}
+
+.gw-portal .pf-reasoning-verify-panel {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid hsl(var(--border) / 0.7);
+  border-radius: 8px;
+  background: hsl(var(--muted) / 0.25);
+}
+
+.gw-portal .pf-reasoning-verify-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gw-portal .pf-reasoning-verify-meta {
+  color: hsl(var(--muted-foreground));
+  font-size: 11.5px;
+}
+
+.gw-portal .pf-reasoning-verify-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.gw-portal .pf-reasoning-verify-table th {
+  padding: 4px 6px;
+  border-bottom: 1px solid hsl(var(--border) / 0.7);
+  color: hsl(var(--muted-foreground));
+  font-weight: 500;
+  text-align: left;
+}
+
+.gw-portal .pf-reasoning-verify-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid hsl(var(--border) / 0.35);
+  vertical-align: middle;
+}
+
+.gw-portal .pf-reasoning-verify-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.gw-portal .pf-reasoning-verify-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.gw-portal .pf-reasoning-verify-badge[data-status="effective"] {
+  border-color: hsl(142 71% 45% / 0.5);
+  background: hsl(142 71% 45% / 0.12);
+  color: hsl(142 71% 38%);
+}
+
+.gw-portal .pf-reasoning-verify-badge[data-status="accepted"] {
+  border-color: hsl(38 92% 50% / 0.5);
+  background: hsl(38 92% 50% / 0.12);
+  color: hsl(38 92% 38%);
+}
+
+.gw-portal .pf-reasoning-verify-badge[data-status="rejected"] {
+  border-color: hsl(var(--destructive) / 0.5);
+  background: hsl(var(--destructive) / 0.12);
+  color: hsl(var(--destructive));
+}
+
 /* 高级折叠区（兼容选项 / 自定义请求头）：默认折叠减少视觉噪音，有配置时自动展开 */
 .gw-portal .pf-advanced-section {
   gap: 8px;

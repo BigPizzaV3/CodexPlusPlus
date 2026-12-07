@@ -38,6 +38,7 @@ export function formatProbeMs(ms: number | null | undefined): string {
 export function probeWireLabel(wire: string): string {
   if (wire === "chat") return "Chat Completions";
   if (wire === "anthropic") return "Anthropic Messages";
+  if (wire === "gemini") return "Gemini";
   return "Responses";
 }
 
