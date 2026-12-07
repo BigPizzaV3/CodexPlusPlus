@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
 const INTERVAL: Duration = Duration::from_secs(10);
-const ID_WINDOW: i64 = 16_384;
-const ROW_LIMIT: usize = 512;
+const ID_WINDOW: i64 = 131_072;
+const ROW_LIMIT: usize = 4_096;
 const LOCK_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct ProviderCollector {
@@ -383,7 +383,7 @@ impl Collector {
                 [position],
                 |row| row.get(0),
             )?;
-            // 数字 ID 大缺口直接跳到首个真实行；每轮仍至多覆盖 16384 个主键。
+            // 数字 ID 大缺口直接跳到首个真实行，每轮扫描一个主键窗口。
             let upper = high.min(first.saturating_add(ID_WINDOW - 1));
             let mut checkpoint = upper;
             let mut last_target = position;
@@ -487,8 +487,7 @@ mod backend_recovery_tests {
         let gateway = json!({"id":"gateway-b","name":"Gateway B","baseUrl":"https://b.example/v1"});
         fs::write(
             &settings,
-            json!({"padding":padding,"usageHistoryEnabled":true,"relayProfiles":[relay]})
-                .to_string(),
+            json!({"padding":padding,"usageHistoryEnabled":true,"relayProfiles":[relay]}).to_string(),
         )
         .unwrap();
         fs::write(
@@ -500,23 +499,13 @@ mod backend_recovery_tests {
         require_history_enabled(&settings).unwrap();
         let profiles = native_endpoints::profiles(&settings).unwrap();
         let endpoints = native_endpoints::endpoints(&profiles);
-        assert_eq!(
-            endpoints["https://a.example/v1/responses"].as_deref(),
-            Some("relay-a")
-        );
-        assert_eq!(
-            endpoints["https://b.example/v1/responses"].as_deref(),
-            Some("gateway-b")
-        );
+        assert_eq!(endpoints["https://a.example/v1/responses"].as_deref(), Some("relay-a"));
+        assert_eq!(endpoints["https://b.example/v1/responses"].as_deref(), Some("gateway-b"));
 
         fs::write(&settings, "{").unwrap();
         let error = require_history_enabled(&settings).unwrap_err();
         assert_eq!(error["status"], "unavailable");
-        assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|message| !message.is_empty())
-        );
+        assert!(error["message"].as_str().is_some_and(|message| !message.is_empty()));
         assert!(error.get("enabled").is_none());
     }
 
@@ -529,47 +518,29 @@ mod backend_recovery_tests {
         fs::create_dir(&sqlite).unwrap();
         let settings = root.path().join("settings.json");
         let request_log = root.path().join("requests.jsonl");
-        fs::write(
-            &settings,
-            json!({"relayProfiles":[{
-                "id":"supplier-b","name":"Supplier B","baseUrl":"https://b.example/v1"
-            }]})
-            .to_string(),
-        )
-        .unwrap();
+        fs::write(&settings, json!({"relayProfiles":[{
+            "id":"supplier-b","name":"Supplier B","baseUrl":"https://b.example/v1"
+        }]}).to_string()).unwrap();
         let mut collector = Collector::default();
-        collector
-            .tick(&home, &sqlite, &settings, &request_log)
-            .unwrap();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
         let at = Local::now().timestamp_millis();
         let session = "fifth-log-session";
         for number in 1..=5 {
             let db = Connection::open(sqlite.join(format!("logs_{number}.sqlite"))).unwrap();
             db.execute_batch("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)").unwrap();
             if number == 5 {
-                let body = format!(
-                    "{{thread.id={session} turn.id=turn model=model}}: Request completed method=POST url=https://b.example/v1/responses status=200 headers={{}}"
-                );
+                let body = format!("{{thread.id={session} turn.id=turn model=model}}: Request completed method=POST url=https://b.example/v1/responses status=200 headers={{}}");
                 db.execute(
                     "INSERT INTO logs VALUES(1,?1,?2,?3,?4,'codex_http_client::client')",
                     params![at / 1000, at % 1000 * 1_000_000, body, session],
-                )
-                .unwrap();
+                ).unwrap();
             }
         }
-        collector
-            .tick(&home, &sqlite, &settings, &request_log)
-            .unwrap();
-        let captured = collector
-            .cache
-            .captured_native(session, at - 1, at)
-            .unwrap();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+        let captured = collector.cache.captured_native(session, at - 1, at).unwrap();
         assert!(captured.complete);
         assert_eq!(captured.rows.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&captured.rows[0]).unwrap()["provider"],
-            "supplier-b"
-        );
+        assert_eq!(serde_json::to_value(&captured.rows[0]).unwrap()["provider"], "supplier-b");
     }
 
     #[test]

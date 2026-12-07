@@ -43,8 +43,12 @@ pub(super) fn referenced_prefixes(
         return BTreeMap::new();
     }
     // thread_id 指物理 rollout ID。只使用已扫描的本机会话，不从记录中读取任何路径。
-    let mut rollouts: HashMap<_, Vec<_>> = HashMap::new();
+    let mut rollouts: HashMap<_, Vec<&super::FileState>> = HashMap::new();
     for (path, state) in files {
+        // 退役投影以空状态替换旧路径，它不是仍存在的 rollout 副本。
+        if state.stamp.is_none() && state.session.is_empty() && state.events.is_empty() {
+            continue;
+        }
         if let Some(rollout) = rollout_id(path) {
             rollouts.entry(rollout).or_default().push(state);
         }
@@ -54,14 +58,22 @@ pub(super) fn referenced_prefixes(
         rollouts: &HashMap<uuid::Uuid, Vec<&'a super::FileState>>,
     ) -> Option<PrefixCount> {
         loop {
-            // 压缩归档可能停在较早位置；序号和字节都未到达引用边界的副本不能提供基线。
+            // 压缩归档可能比活动文件早；只有覆盖此次续接边界的副本才能提供基线。
             let mut copies = rollouts.get(&base.rollout)?.iter().copied().filter(|copy| {
                 !copy.rollout_extent.is_some_and(|(_, last, bytes)| {
                     last.saturating_add(1) < base.end_ordinal && bytes < base.end_offset
                 })
             });
             let source = copies.next()?;
-            if copies.next().is_some() {
+            let parent_key = |file: &super::FileState| file.history_base.as_ref()
+                .map(|parent| (parent.rollout, parent.end_ordinal, parent.end_offset));
+            if copies.any(|other| {
+                other.identity_conflict || other.invalid_counts || other.rollout_out_of_order
+                    || other.issues != 0 || other.session != source.session
+                    || other.continuation != source.continuation || parent_key(other) != parent_key(source)
+                    || other.rollout_extent != source.rollout_extent
+                    || other.expired_count != source.expired_count || other.events != source.events
+            }) {
                 return None;
             }
             let (start, last, parsed_offset) = source.rollout_extent?;
@@ -85,7 +97,10 @@ pub(super) fn referenced_prefixes(
                     .rollout_position
                     .is_some_and(|(ordinal, _, _)| ordinal < base.end_ordinal)
             });
-            let previous = split.checked_sub(1).map(|i| &source.events[i]);
+            let previous = source.events[..split]
+                .iter()
+                .rev()
+                .find(|event| event.terminal_response.is_none());
             let older = source.expired_count;
             if previous.is_some_and(|event| {
                 event
@@ -127,7 +142,8 @@ pub(super) fn referenced_prefixes(
                 || state.rollout_out_of_order
                 || !state
                     .events
-                    .first()
+                    .iter()
+                    .find(|event| event.terminal_response.is_none())
                     .is_some_and(|event| !event.has_file_baseline)
             {
                 return None;

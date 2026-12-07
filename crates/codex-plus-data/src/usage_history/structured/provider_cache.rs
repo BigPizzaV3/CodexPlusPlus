@@ -109,10 +109,12 @@ impl ProviderCache {
         )?;
         let mut aliases = BTreeMap::new();
         {
-            let mut statement = db.prepare("SELECT id,target FROM aliases WHERE last_seen>=?1")?;
-            let rows = statement.query_map([Self::since(cutoff)], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
+            let mut statement =
+                db.prepare("SELECT id,target FROM aliases WHERE last_seen>=?1")?;
+            let rows = statement
+                .query_map([Self::since(cutoff)], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
             for row in rows {
                 let (id, target) = row?;
                 aliases.insert(id, target);
@@ -224,8 +226,7 @@ impl ProviderCache {
             tx.commit()?;
         }
         {
-            let mut statement =
-                db.prepare("SELECT id,target,last_seen FROM aliases WHERE last_seen>=?1")?;
+            let mut statement = db.prepare("SELECT id,target,last_seen FROM aliases WHERE last_seen>=?1")?;
             let rows = statement.query_map([Self::since(cutoff)], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
@@ -416,7 +417,8 @@ impl ProviderCache {
             .db
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
-        let mut statement = db.prepare("SELECT id,data FROM native_attributions WHERE at>=?1")?;
+        let mut statement =
+            db.prepare("SELECT id,data FROM native_attributions WHERE at>=?1")?;
         let rows = statement.query_map([Self::since(cutoff)], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -619,13 +621,12 @@ impl ProviderCache {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
         let tx = db.unchecked_transaction()?;
-        let (floor, legacy_until, complete): (i64, i64, bool) = tx.query_row(
-            "SELECT coalesce(max(floor),0),
-             coalesce(max(CASE WHEN anchor NOT GLOB 'full:*' AND position>0 THEN at ELSE 0 END),0),
-             coalesce(min(complete),1)
+        let (floor, complete): (i64, bool) = tx.query_row(
+            "SELECT coalesce(max(CASE WHEN anchor NOT GLOB 'full:*' AND position>0
+                 THEN max(at,floor) ELSE floor END),0),coalesce(min(complete),1)
              FROM native_capture_cursors",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let floor = floor.max(self.capture_floor("completed_native_requests")?);
         let mut statement = tx.prepare(
@@ -647,17 +648,13 @@ impl ProviderCache {
         tx.commit()?;
         Ok(Captured {
             rows: result,
-            // 旧游标影响窗口完整性，但不能隐藏已经采集的竞争记录。
-            floor: floor.max(legacy_until),
+            floor,
             complete,
         })
     }
 
     pub(super) fn native_legacy_until(&self) -> anyhow::Result<i64> {
-        let db = self
-            .db
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
+        let db = self.db.as_ref().ok_or_else(|| anyhow::anyhow!("provider cache unavailable"))?;
         Ok(db.query_row(
             "SELECT max(coalesce((SELECT floor FROM capture_retention WHERE kind='native_legacy_until'),0),
                         coalesce((SELECT max(at) FROM native_capture_cursors
@@ -880,10 +877,9 @@ impl ProviderCache {
                     WHERE session=?1 AND at>?3)))
             ORDER BY at DESC,id",
         ))?;
-        let rows = statement.query_map(
-            params![session, since.max(floor), until, floor, include_neighbors],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-        )?;
+        let rows = statement.query_map(params![session, since.max(floor), until, floor, include_neighbors], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
         let rows = rows
             .map(|row| {
                 let (data, extra) = row?;
@@ -1041,8 +1037,7 @@ mod retention_tests {
     use super::*;
 
     #[test]
-    fn captures_past_the_old_row_limit_keep_competitors_and_existing_floors() -> anyhow::Result<()>
-    {
+    fn captures_past_the_old_row_limit_keep_competitors_and_existing_floors() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let cutoff = Local::now().date_naive() - Days::days(5);
         let at = Local::now().timestamp_millis();
@@ -1051,11 +1046,9 @@ mod retention_tests {
         let db = cache.db.as_ref().unwrap();
         for table in ["completed_native_requests", "completed_proxy_requests"] {
             db.execute(
-                &format!(
-                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                &format!("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
                   INSERT INTO {table}(id,at,session,data)
-                  SELECT printf('%032d',i),?2,'unrelated','{{}}' FROM n"
-                ),
+                  SELECT printf('%032d',i),?2,'unrelated','{{}}' FROM n"),
                 params![MAX_EVENTS - 1, at],
             )?;
             db.execute(
@@ -1068,14 +1061,7 @@ mod retention_tests {
                 "session":"wanted","turn":"turn","model":"model","at":at,"binding_since":at-1,
                 "identity":([id; 32]),"provider":"supplier"
             }))?;
-            cache.capture_native(
-                "source",
-                i64::from(id),
-                &[([id; 32], native)],
-                true,
-                0,
-                "test",
-            )?;
+            cache.capture_native("source", i64::from(id), &[([id; 32], native)], true, 0, "test")?;
             let proxy = serde_json::from_value(json!({
                 "id":id.to_string(),"threadId":"wanted","model":"model","upstreamModel":"model",
                 "relayId":"supplier","success":true,"state":"success","statusCode":200,
@@ -1090,9 +1076,7 @@ mod retention_tests {
         for table in ["completed_native_requests", "completed_proxy_requests"] {
             assert_eq!(cache.capture_floor(table)?, at - 60_000);
             let count: usize = cache.db.as_ref().unwrap().query_row(
-                &format!("SELECT count(*) FROM {table}"),
-                [],
-                |r| r.get(0),
+                &format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)
             )?;
             assert_eq!(count, MAX_EVENTS + 1);
         }

@@ -96,13 +96,9 @@ impl SegmentFixture {
         let file = fs::canonicalize(file).unwrap();
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         let mut state = FileState::default();
-        for _ in 0..8 {
-            let mut budget = index_budget::Budget::new(std::iter::empty());
-            if state.read_with_budget(&file, cutoff, &mut budget).unwrap() {
-                return (file, state);
-            }
-        }
-        panic!("large rollout did not finish scanning");
+        let mut budget = index_budget::Budget::new(std::iter::empty());
+        assert!(state.read_with_budget(&file, cutoff, &mut budget).unwrap());
+        (file, state)
     }
 }
 
@@ -283,16 +279,16 @@ fn local_segments_irrelevant_huge_body_does_not_damage_usage() {
     let (file, state) = fixture.read_large_line(&body);
     assert_eq!(state.issues, 0);
     assert!(!state.invalid_counts);
-    assert!(state.activity_truncated);
+    assert!(!state.activity_truncated);
     assert_eq!(state.events.len(), 1);
     fixture.index.files.insert(file, state);
     let snapshot = fixture.snapshot();
     assert_segment_totals(&snapshot, 1, 100);
-    assert_eq!(segment_response(&snapshot)["activityComplete"], false);
+    assert_eq!(segment_response(&snapshot)["activityComplete"], true);
 }
 
 #[test]
-fn local_segments_relevant_huge_line_reports_partial_and_resumes_usage() {
+fn local_segments_count_large_meter_and_resume_subsequent_usage() {
     let mut fixture = SegmentFixture::new();
     let body = format!(
         r#"{{"type":"event_msg","timestamp":"{}","payload":{{"type":"token_count","info":{},"padding":"{}"}}}}"#,
@@ -302,16 +298,13 @@ fn local_segments_relevant_huge_line_reports_partial_and_resumes_usage() {
     );
     assert!(body.len() > MAX_LINE);
     let (file, state) = fixture.read_large_line(&body);
-    assert!(state.issues > 0);
-    assert_eq!(state.events.len(), 1);
-    assert_eq!(state.events[0].total.input_tokens, 100);
+    assert_eq!(state.issues, 0);
+    assert_eq!(state.events.len(), 2);
+    assert_eq!(state.events[0].total.input_tokens, 50);
+    assert_eq!(state.events[1].total.input_tokens, 100);
     fixture.index.files.insert(file, state);
     let snapshot = fixture.snapshot();
-    let response = segment_response(&snapshot);
-    assert_eq!(snapshot.errors, 0);
-    assert!(snapshot.issues > 0);
-    assert_eq!(response["complete"], false);
-    assert_eq!(response["status"], "partial");
+    assert_segment_totals(&snapshot, 2, 100);
 }
 
 #[test]

@@ -1,5 +1,8 @@
 # Token 快照存储基线
 
+本文记录原有试用读取器。当前用量簿使用 [`usage-token-index.sqlite` 的持久快照](usage-history.md)，
+不读取或改名复用这里的 `usage-token-snapshot.sqlite`，也不在查询失败时回退旧扫描结果。
+
 独立 SQLite 保存 Token 断点、累计基线和观察记录事务。默认仍使用内存读取器；开启本机用量历史后，`/usage/history` 请求可通过 `tokenSnapshot: true` 明确试用新读取器。数据库为设置目录下的 `usage-history/<home-id>/usage-token-snapshot.sqlite`，不接管既有供应商缓存或日归档。只读探测已有数据库，拒绝未知 `user_version` 或带有现有表结构的零版本库，不以读写方式打开这些库。失败时回退原读取路径。
 
 从同一来源的已提交断点继续读，只写该位置之后的新观察。物理位置独立于事件 ID，没有 `ordinal` 的旧日志也不会因为 ID 相同而丢记录。底层读取检测到文件替换或重置后，存储在同一事务中替换该来源的观察和断点；仍被其他来源使用的会话行不受影响。
