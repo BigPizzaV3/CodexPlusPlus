@@ -3600,6 +3600,25 @@ fn fill_missing_toml_item(target: &mut Item, source: &Item) {
     }
 }
 
+/// 递归合并 TOML 节点，以 `source`（当前 live 配置）的值覆盖 `target`（模板旧副本）里的同名键，
+/// 同时保留 `target` 中存在而 `source` 未出现的额外表键。
+fn merge_live_over_target_toml_item(target: &mut Item, source: &Item) {
+    if let (Some(source_table), Some(target_table)) =
+        (source.as_table_like(), target.as_table_like_mut())
+    {
+        for (key, source_item) in source_table.iter() {
+            match target_table.get_mut(key) {
+                Some(target_item) => merge_live_over_target_toml_item(target_item, source_item),
+                None => {
+                    target_table.insert(key, source_item.clone());
+                }
+            }
+        }
+    } else {
+        *target = source.clone();
+    }
+}
+
 /// Codex 自身安装管理的 MCP 条目 id（#2583）。
 ///
 /// 这些条目由 Codex 桌面端 / 内置插件按当前安装写入 config.toml，command、args、
@@ -3926,8 +3945,7 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     // 切换供应商或重启时不能被模板冲掉（#2021）。
     preserve_missing_table_keys(&mut target_doc, &live_doc, "memories");
     // `[permissions.<名字>]` 权限档由用户自己维护，模板和通用配置都不管理它（#3016）。
-    // 切入的供应商快照里没有这张表、或只有通用配置里的旧副本时，档会整条消失或丢键，
-    // 根上的 `default_permissions` 却还指着它。live 有而目标缺的档整条补回，同名档只补缺的键。
+    // 切入的供应商快照里没有这张表、或只有通用配置里的旧副本时，不能丢档、也不能用旧副本盖过用户在 live 里改过的值。
     preserve_missing_permission_profiles(&mut target_doc, &live_doc);
     // hooks 的定义部分（除 state 外的键）同样由用户/桌面端管理，模板里没有时
     // 从 live 补回，否则切换供应商会把定义整段丢掉，只剩 hooks.state。
@@ -3981,7 +3999,7 @@ fn preserve_missing_permission_profiles(target_doc: &mut DocumentMut, live_doc: 
         profiles.set_implicit(true);
         target_doc["permissions"] = Item::Table(profiles);
     }
-    fill_missing_toml_item(&mut target_doc["permissions"], live_profiles);
+    merge_live_over_target_toml_item(&mut target_doc["permissions"], live_profiles);
 }
 
 /// 多开实例（#3144）：`[windows]`（Windows 沙箱实现 elevated / unelevated 等）以主实例

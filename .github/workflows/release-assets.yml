@@ -698,6 +698,88 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" dist/release/*.pkg.tar.zst --clobber --repo "$GITHUB_REPOSITORY"
 
+  # Fedora / RHEL .rpm 包（#3147）。与 .deb / pacman 一样不参与发布门槛：失败只少这一个附件，事后用 platform=linux 补跑。
+  linux-rpm:
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
+    name: Linux RPM (Fedora, x86_64)
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+    steps:
+      - name: Install container prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y git curl nodejs npm gh \
+            gcc gcc-c++ make pkgconf-pkg-config rpm-build desktop-file-utils \
+            openssl-devel sqlite-devel dbus-devel glib2-devel gtk3-devel \
+            webkit2gtk4.1-devel libsoup3-devel alsa-lib-devel libayatana-appindicator-gtk3-devel
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-rpm-fedora41
+
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=target/sherpa-onnx-prebuilt
+          [ -d "$root" ] || { echo "没有预编译缓存，构建时会下载"; exit 0; }
+          for extracted in "$root"/*/; do
+            extracted="${extracted%/}"
+            [ -d "$extracted" ] || continue
+            if [ ! -f "$extracted/lib/libsherpa-onnx-c-api.a" ]; then
+              rm -r -- "$extracted"
+              rm -f -- "$extracted.tar.bz2"
+            fi
+          done
+
+      - name: Build frontend and RPM
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          bash scripts/installer/linux/build-rpm.sh --frontend-only "$version"
+          bash scripts/installer/linux/build-rpm.sh --rust-only "$version"
+          bash scripts/installer/linux/build-rpm.sh --package-only "$version"
+
+      - name: Verify and stage RPM
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#[vV]}"
+          rpm_file="$(find dist/linux -maxdepth 1 -name '*.rpm' -print -quit)"
+          test -n "$rpm_file"
+          rpm -qpi "$rpm_file"
+          rpm -qpl "$rpm_file" | grep -F "/usr/bin/codex-plus-plus"
+          dnf install -y "$rpm_file"
+          test -x /usr/bin/codex-plus-plus
+          ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
+          ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
+          mkdir -p dist/release
+          cp "$rpm_file" "dist/release/CodexPlusPlus-${version}-linux-x86_64.rpm"
+
+      - name: Upload Linux RPM
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/release/*.rpm --clobber --repo "$GITHUB_REPOSITORY"
+
   latest-json:
     name: Upload checksums, latest.json and publish
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
@@ -709,9 +791,10 @@ jobs:
       - windows-installer
       - macos-build
       - macos-dmg
-      # Linux 两个包只等它们跑完、不卡发布：失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
+      # Linux 包只等它们跑完、不卡发布：失败时 Windows / macOS 照常发布，事后用 platform=linux 补跑。
       - linux-deb
       - linux-pacman
+      - linux-rpm
     steps:
       - name: Upload SHA256SUMS.txt
         env:
