@@ -1450,15 +1450,16 @@ function ProviderCatalog({
       onClick: () => onPreset(preset),
     }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
-  const subscriptions: CatalogItem[] = directOnly ? [] : (
+  // 直连模式下保留支持官方直连的 ChatGPT 订阅账号，只隐藏必须经本地服务代登录的订阅（#3475）。
+  const subscriptions: CatalogItem[] = (
     [
-      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅") },
-      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号") },
-      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅") },
-      { kind: "grok", name: "SuperGrok", sub: t("官方订阅") },
-    ] as Array<{ kind: AccountKind; name: string; sub: string }>
+      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅"), supportsDirect: true },
+      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号"), supportsDirect: false },
+      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅"), supportsDirect: false },
+      { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
+    ] as Array<{ kind: AccountKind; name: string; sub: string; supportsDirect: boolean }>
   )
-    .filter((item) => hit(item.name, t("订阅")))
+    .filter((item) => (!directOnly || item.supportsDirect) && hit(item.name, t("订阅")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,

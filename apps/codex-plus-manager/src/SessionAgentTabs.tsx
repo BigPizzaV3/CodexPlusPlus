@@ -17,12 +17,14 @@ export function SessionAgentTabs({
   value,
   onChange,
   hiddenAgents,
+  showGrok = false,
 }: {
   value: SessionTab;
   onChange: (next: SessionTab) => void;
   hiddenAgents?: readonly string[];
+  showGrok?: boolean;
 }) {
-  const visibleIds = new Set(filterVisibleSessionAgents(ALL_SESSION_TABS.map((item) => item.id), hiddenAgents));
+  const visibleIds = new Set(filterVisibleSessionAgents(ALL_SESSION_TABS.map((item) => item.id), hiddenAgents, showGrok));
   const agentTabs = ALL_SESSION_TABS.filter((item) => visibleIds.has(item.id));
   const tabs: Array<{ id: SessionTab; label: string }> = agentTabs.length > 1
     ? [...agentTabs, { id: "all", label: t("全部") }]

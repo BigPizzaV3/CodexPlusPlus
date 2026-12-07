@@ -56,7 +56,7 @@ async function loadAgentSessions(agent: SessionAgent, codexQuery: string): Promi
 }
 
 /** 传入 `agent` 时由外层页签决定显示哪个 Agent 的会话，不再显示本组件自己的筛选条。 */
-export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[] }) {
+export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok = false }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[]; showGrok?: boolean }) {
   const [lists, setLists] = useState<Partial<Record<SessionAgent, AgentList>>>(memo.lists);
   const [ownAgent, setAgentState] = useState<SessionAgent | "all">(memo.agent);
   const agent = fixedAgent ?? ownAgent;
@@ -68,7 +68,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
     memo.agent = next;
     setAgentState(next);
   };
-  const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents), [hiddenAgents]);
+  const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents, showGrok), [hiddenAgents, showGrok]);
   const effectiveAgent: SessionAgent | "all" = !fixedAgent && agent !== "all" && !visibleSessionAgents.includes(agent) ? "all" : agent;
   // 「全部」只读未隐藏 Agent 的会话。
   const wanted = useMemo(() => (effectiveAgent === "all" ? visibleSessionAgents : [effectiveAgent]), [effectiveAgent, visibleSessionAgents]);

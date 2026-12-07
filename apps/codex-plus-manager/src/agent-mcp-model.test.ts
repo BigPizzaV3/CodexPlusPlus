@@ -31,7 +31,7 @@ test("MCP 页按 Agent 三列管理，Claude / Grok 走后端命令且命令已�
   const page = readFileSync(new URL("./ManagementPages.tsx", import.meta.url), "utf8");
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
   // MCP 页每个 Agent 一列（按通用设置里的隐藏 Agent 过滤），Skill 一类条目只有 Codex 一列。
-  assert.match(page, /filterVisibleMcpAgents\(kind === "mcp" \? MCP_AGENTS : \["codex"\], hiddenAgents\)/);
+  assert.match(page, /filterVisibleMcpAgents\(kind === "mcp" \? MCP_AGENTS : \["codex"\], hiddenAgents, showGrok\)/);
   // 各 Agent 的配置并行读取，读完之前页面显示读取中而不是「还没有 MCP 服务器」。
   assert.match(page, /const results = await Promise\.all\(targets\.map\(/);
   // 读取中是和列表行一样高的占位，不是一行文字（数据到了高度不跳）。
