@@ -247,6 +247,7 @@
     "中间件链名不能为空": "Middleware chain name cannot be empty",
     "中风险": "Medium risk",
     "临时会话不能修改上下文窗口": "Cannot change context window for temporary chats",
+    "临时会话不能应用自定义上下文窗口，请先恢复默认": "Cannot apply a custom context window to a temporary session; reset to default first",
     "为代理分配独立身份上下文以便追踪权限与来源。": "Assign each agent a distinct identity context for permission and origin tracking.",
     "为会话创建独立 git worktree。": "Create an isolated Git Worktree for a session.",
     "为助手长回复提供逐段聚焦的阅读引导。": "Highlight paragraphs step by step to guide reading in long assistant replies.",
