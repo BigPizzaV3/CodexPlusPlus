@@ -340,11 +340,9 @@ fn tidy_input(body: &mut Value) {
     }
 }
 
-/// 明文的 agent_message 改成 user 消息，开头写明谁发给谁。
-/// multi_agent v2 的真实形态是 input_text 头部（以 `Payload:` 结尾）加
-/// encrypted_content 明文载荷片段，复用 protocol_proxy 的已确认形状判定；
+/// 把去程的明文任务和回程的文本结果（#3519）转成 user 消息，并标出发送方和接收方。
 /// 顶层加密的、空的、载荷 opaque 的或含其他类型内容的保持原样。
-fn agent_message_as_user(item: &Value) -> Option<Value> {
+pub(crate) fn agent_message_as_user(item: &Value) -> Option<Value> {
     if item.get("type").and_then(Value::as_str) != Some("agent_message")
         || item.get("encrypted_content").is_some()
     {
@@ -366,6 +364,9 @@ fn agent_message_as_user(item: &Value) -> Option<Value> {
             {
                 body_parts.push(part.clone());
             }
+            Some("output_text") if confirmed_plaintext => {
+                body_parts.push(json!({ "type": "input_text", "text": part["text"] }));
+            }
             Some("input_image")
                 if part.get("encrypted_content").is_none()
                     && part.get("image_url").is_some_and(Value::is_string) =>
@@ -373,18 +374,7 @@ fn agent_message_as_user(item: &Value) -> Option<Value> {
                 body_parts.push(part.clone());
             }
             Some("encrypted_content") if confirmed_plaintext => {
-                let value = part
-                    .get("encrypted_content")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if value.is_empty()
-                    || crate::protocol_proxy::encrypted_content_value_is_opaque(value)
-                {
-                    // opaque 载荷没法安全当文本透传，整条 agent_message 保持原样，
-                    // 不静默丢内容。
-                    return None;
-                }
+                let value = crate::protocol_proxy::readable_agent_payload(part)?;
                 body_parts.push(json!({ "type": "input_text", "text": value }));
             }
             _ => return None,
@@ -770,6 +760,52 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn agent_text_only_return_becomes_user_message() {
+        // #3519：Multi-Agent v2 回程把 FINAL_ANSWER 的头和正文放在同一个文本片段里，
+        // 没有 encrypted_content 载荷片段；兼容转换必须保留结果正文。
+        let request = json!({"input": [{
+            "type": "agent_message",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [{"type": "input_text", "text": "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\nTASK-SEEN demo"}]
+        }]});
+        let (shaped, _) = shape_request(request.clone()).unwrap();
+        assert_eq!(shaped["input"][0]["type"], "message");
+        assert_eq!(shaped["input"][0]["role"], "user");
+        let text = shaped["input"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("TASK-SEEN demo"),
+            "xAI return text lost: {text}"
+        );
+
+        let chat = crate::protocol_proxy::responses_to_chat_completions(request).unwrap();
+        assert_eq!(chat["messages"][0]["role"], "user");
+        assert!(
+            chat["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("TASK-SEEN demo")
+        );
+
+        // 顶层加密的回程保持 fail-closed：不透传正文。
+        let sealed = json!({"input": [{
+            "type": "agent_message",
+            "encrypted_content": "top-level-marker",
+            "author": "/root/worker",
+            "recipient": "/root",
+            "content": [{"type": "input_text", "text": "sealed-return-marker"}]
+        }]});
+        let (shaped, _) = shape_request(sealed).unwrap();
+        assert_eq!(shaped["input"][0]["type"], "agent_message");
+    }
+
     fn opaque_agent_message_payload_stays_untouched_for_xai() {
         let request = json!({
             "input": [
