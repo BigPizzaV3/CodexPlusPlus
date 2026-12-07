@@ -3,12 +3,14 @@
   // this uses stable data attributes instead of retaining DOM node references.
   (() => {
     const styleId = "codex-plus-avatar-overlay-layout-style";
-    const root = document.documentElement;
     const enabledAttribute = "data-codex-plus-activity-overlay-right";
+    let pendingDomReady = false;
 
     function installStyle() {
+      const target = document.head || document.documentElement;
+      if (!target) return false;
       const existing = document.getElementById(styleId);
-      if (existing) return;
+      if (existing) return true;
       const style = document.createElement("style");
       style.id = styleId;
       style.dataset.codexPlusExt = "builtin-avatar-overlay-layout";
@@ -32,10 +34,22 @@
           translate: calc(-100% - 8px) 0 !important;
         }
       `;
-      document.head?.appendChild(style);
+      target.appendChild(style);
+      return true;
     }
 
     function sync() {
+      const root = document.documentElement;
+      if (!root) {
+        if (!pendingDomReady) {
+          pendingDomReady = true;
+          document.addEventListener("DOMContentLoaded", () => {
+            pendingDomReady = false;
+            sync();
+          }, { once: true });
+        }
+        return;
+      }
       installStyle();
       const enabled = typeof codexPlusSettings === "function"
         && codexPlusSettings().activityOverlayRight === true;

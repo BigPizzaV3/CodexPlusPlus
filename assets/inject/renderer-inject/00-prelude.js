@@ -185,9 +185,28 @@
       }
     };
 
+    // 检测 Codex 原生界面是否仍卡在英文首帧（#3514 / #3523 真机实测）：
+    // 26.1201 首帧若在 Statsig 初始化完成或补丁落地前按 enable_i18n=false 渲染，
+    // 后续即使 gate 变成 true，React memo 也不会重算拉取中文语言包，界面仍停留在英文壳。
+    const isCodexUiStuckInEnglish = () => {
+      try {
+        if (!/^zh(?:\b|[-_])/i.test(locale)) return false;
+        const text = String(document?.body?.innerText || "");
+        if (!text) return false;
+        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")) {
+          return false;
+        }
+        return (
+          text.includes("Skip to content")
+          || text.includes("What should we build?")
+          || (text.includes("New chat") && (text.includes("Projects") || text.includes("Recents")))
+        );
+      } catch {
+        return false;
+      }
+    };
+
     if (!enabled) {
-      clearLateLocalePatchReload();
-    } else if (i18nGateWasOnAtInstall) {
       clearLateLocalePatchReload();
     }
 
@@ -199,7 +218,7 @@
       if (enabled) {
         if (currentValue === locale) {
           clearLocaleReloadMarker();
-          if (needsLatePatchReload) {
+          if (needsLatePatchReload || isCodexUiStuckInEnglish()) {
             reloadAfterLateLocalePatch(locale);
           } else {
             clearLateLocalePatchReload();
