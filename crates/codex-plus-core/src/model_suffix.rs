@@ -968,7 +968,7 @@ fn all_digits(text: &str) -> Option<u32> {
 
 /// `MMDD`：月 01..=12、日 01..=31（不区分大小月，够挡住年份 / 编号这类误剥）。
 fn is_month_day(text: &str) -> bool {
-    if text.len() != 4 {
+    if text.len() != 4 || !text.is_ascii() {
         return false;
     }
     let (month, day) = text.split_at(2);
@@ -980,7 +980,7 @@ fn is_month_day(text: &str) -> bool {
 
 /// `YYYYMMDD`：年份 2020..=2099，月日同 [`is_month_day`]。
 fn is_yyyymmdd(text: &str) -> bool {
-    if text.len() != 8 {
+    if text.len() != 8 || !text.is_ascii() {
         return false;
     }
     let (year, month_day) = text.split_at(4);
