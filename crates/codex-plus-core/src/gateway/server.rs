@@ -796,16 +796,26 @@ async fn write_dialect_error(
     Ok(())
 }
 
-/// 写出客户端格式的 SSE：Responses SSE 先过转换器，再落到 TCP 连接。
+/// 写出客户端格式的 SSE：Responses SSE 先过转换器，再按脱敏会话还原占位符后落到 TCP 连接。
 struct DialectSink<'a> {
     inner: &'a mut tokio::net::TcpStream,
     converter: StreamConverter,
+    restorer: Option<crate::gateway::redaction::StreamRestorer<'a>>,
 }
 
 impl SseSink for DialectSink<'_> {
     async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let converted = self.converter.push_bytes(bytes);
         if converted.is_empty() {
+            return Ok(());
+        }
+        if let Some(restorer) = self.restorer.as_mut()
+            && let Ok(text) = std::str::from_utf8(&converted)
+        {
+            let restored = restorer.push(text);
+            if !restored.is_empty() {
+                self.inner.write_all(restored.as_bytes()).await?;
+            }
             return Ok(());
         }
         self.inner.write_all(&converted).await
@@ -992,6 +1002,11 @@ async fn handle_claude_messages(
             return write_dialect_error(stream, &dialect, 503, &message).await;
         }
     };
+    let mut redaction_session = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
+    let mut request = request;
+    if let Some(session) = redaction_session.as_mut() {
+        session.redact_json_value(&mut request);
+    }
     let responses_body = match dialect.to_responses(&request) {
         Ok(body) => body,
         Err(error) => {
@@ -1121,7 +1136,15 @@ async fn handle_claude_messages(
                 request_log.record_stream(None, usage, None);
                 let message = dialect.json_reply(&responses_json, &client_model);
                 write_stream_headers(stream).await?;
-                stream.write_all(&dialect.reply_to_sse(&message)).await?;
+                let sse = dialect.reply_to_sse(&message);
+                if let Some(session) = redaction_session.as_ref().filter(|s| s.has_replacements())
+                    && let Ok(text) = std::str::from_utf8(&sse)
+                {
+                    let restored = session.restore_json_encoded_bytes(text);
+                    stream.write_all(restored.as_bytes()).await?;
+                } else {
+                    stream.write_all(&sse).await?;
+                }
                 stream.shutdown().await?;
                 return Ok(());
             }
@@ -1130,6 +1153,10 @@ async fn handle_claude_messages(
                 let mut sink = DialectSink {
                     inner: stream,
                     converter: dialect.converter(&client_model, input_estimate),
+                    restorer: redaction_session
+                        .as_ref()
+                        .filter(|s| s.has_replacements())
+                        .map(|s| s.stream_restorer(true)),
                 };
                 let mut explicit_chat_zero = false;
                 // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
@@ -1144,13 +1171,14 @@ async fn handle_claude_messages(
                         let prefix = std::mem::take(&mut response.stream_prefix);
                         let wire_api = response.wire_api;
                         let (failure, upstream_usage, detail, first_output_at_ms) =
-                            forward_protocol_proxy_stream(
+                            crate::launcher::forward_protocol_proxy_stream_with_live_request(
                                 &mut filtered,
                                 &prefix,
                                 response.take_response()?,
                                 wire_api,
                                 Some(&responses_body),
                                 session.as_deref(),
+                                Some(live_request_id.as_str()),
                             )
                             .await?;
                         upstream_failure = failure;
@@ -1166,7 +1194,22 @@ async fn handle_claude_messages(
                 }
                 let tail = sink.converter.finish();
                 if !tail.is_empty() {
-                    sink.inner.write_all(&tail).await?;
+                    if let Some(restorer) = sink.restorer.as_mut()
+                        && let Ok(text) = std::str::from_utf8(&tail)
+                    {
+                        let restored = restorer.push(text);
+                        if !restored.is_empty() {
+                            sink.inner.write_all(restored.as_bytes()).await?;
+                        }
+                    } else {
+                        sink.inner.write_all(&tail).await?;
+                    }
+                }
+                if let Some(restorer) = sink.restorer.as_mut() {
+                    let flushed = restorer.finish();
+                    if !flushed.is_empty() {
+                        sink.inner.write_all(flushed.as_bytes()).await?;
+                    }
                 }
                 let failure = sink.converter.failure().map(str::to_string);
                 let mut usage = sink.converter.usage();
@@ -1208,7 +1251,13 @@ async fn handle_claude_messages(
             };
             request_log.record_stream(None, usage, None);
             let message = dialect.json_reply(&responses_json, &client_model);
-            write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&message)?).await?;
+            let mut body_bytes = serde_json::to_vec(&message)?;
+            if let Some(session) = redaction_session.as_ref().filter(|s| s.has_replacements())
+                && let Ok(text) = std::str::from_utf8(&body_bytes)
+            {
+                body_bytes = session.restore_json_encoded_bytes(text).into_bytes();
+            }
+            write_http_response(stream, "200 OK", JSON, &body_bytes).await?;
             stream.shutdown().await?;
             Ok(())
         }
@@ -1331,6 +1380,9 @@ async fn write_native(
         // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，
         // InFlight 标记和本地限速名额一起泄漏（#3265）。
         _ = pipeline::client_gone(Some(&*stream)) => None,
+        _ = crate::request_log::wait_cancelled(Some(&request_log.entry.id)) => {
+            Some(Err("请求已在请求日志中手动取消".to_string()))
+        }
     } {
         match next {
             Ok(bytes) => {

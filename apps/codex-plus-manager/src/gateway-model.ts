@@ -70,6 +70,12 @@ export type GatewaySettings = {
   hideOwnModels?: string[];
   /** 子智能体按 Codex 实际请求的模型发送，不继承父回合身份（默认关）。 */
   subagentModelFollowRequest?: boolean;
+  /** 敏感数据脱敏与还原配置（#3181）。 */
+  redaction?: {
+    enabled?: boolean;
+    builtinPatterns?: boolean;
+    rules?: Array<{ id: string; name: string; pattern: string; isRegex?: boolean; enabled?: boolean }>;
+  };
 };
 
 export type GatewayPoolEntry = {

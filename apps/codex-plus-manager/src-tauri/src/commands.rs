@@ -9923,6 +9923,15 @@ pub fn clear_request_logs() -> CommandResult<Value> {
 }
 
 #[tauri::command]
+pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
+    if codex_plus_core::request_log::cancel_live_request(&id) {
+        ok("已发送取消信号，正在中断上游请求。", json!({ "id": id, "cancelled": true }))
+    } else {
+        failed("该请求已结束或不存在。", json!({ "id": id, "cancelled": false }))
+    }
+}
+
+#[tauri::command]
 pub fn set_relay_proxy(profile_id: String, proxy_url: String) -> CommandResult<Value> {
     match codex_plus_core::relay_proxy::set_proxy_for_profile(&profile_id, &proxy_url) {
         Ok(()) => ok(

@@ -205,6 +205,7 @@ async fn run(
         fail(result, "not_found", &reason);
         return;
     }
+    prepared.protocol = prepared.protocol_for_model(model);
     result.wire_api = protocol_label(&prepared).to_string();
     let candidate = GatewayCandidate {
         key: KeyRef {
@@ -503,6 +504,7 @@ pub async fn probe_reasoning_levels(
         report.total_ms = elapsed_ms(started_all);
         return Ok(report);
     }
+    prepared.protocol = prepared.protocol_for_model(&model);
     report.wire_api = protocol_label(&prepared).to_string();
     // 去重 + 上限：重复档位会撞 React key，档位过多也会放大请求数。
     let levels = normalized_probe_levels(levels);

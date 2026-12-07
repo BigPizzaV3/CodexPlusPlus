@@ -31194,13 +31194,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
           if (nativeModels.some((item) => item.model === context.model)) break;
           cursor = page.nextCursor;
-          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
+          const _ctxL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+          if (!cursor) {
+            throw new Error(_ctxL(
+              "Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送",
+              "This Codex process has not loaded the context configuration for this model yet. Please restart Codex before applying or sending.",
+            ));
+          }
         } while (cursor);
       }
+      const _ctxL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
       if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
         if (options?.sessionContext) return "deferred";
-        throw new Error("请先等待当前回复结束，再应用上下文配置");
+        throw new Error(_ctxL(
+          "请先等待当前回复结束，再应用上下文配置",
+          "Please wait for the current response to finish before applying the context configuration",
+        ));
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
       const turns = await originalSendRequest("thread/turns/list",
@@ -31209,7 +31219,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
         if (options?.sessionContext || context.override !== null) {
-          throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
+          throw new Error(_ctxL(
+            "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文",
+            "The first turn has not been saved yet. Please wait for the first reply to finish before changing the context.",
+          ));
         }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
@@ -31227,7 +31240,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
         if (!["idle", "systemError"].includes(current.thread.status.type)) {
           if (options?.sessionContext) return "deferred";
-          throw new Error("请先等待当前回复结束，再应用上下文配置");
+          throw new Error(_ctxL(
+            "请先等待当前回复结束，再应用上下文配置",
+            "Please wait for the current response to finish before applying the context configuration",
+          ));
         }
         resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
         resumeParams.modelProvider = current.modelProvider;
