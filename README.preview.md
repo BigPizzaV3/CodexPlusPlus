@@ -104,7 +104,7 @@ Codex++ 是面向 OpenAI Codex / ChatGPT 桌面应用的外部启动器与管理
   </tr>
 </table>
 
-想支持项目或展示品牌？[联系维护者](mailto:237402563+BigPizzaV3@users.noreply.github.com)。
+想支持项目或展示品牌？[联系维护者](mailto:sponsor@codexpp.cc)。
 
 ## 功能一览
 
