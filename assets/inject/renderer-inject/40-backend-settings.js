@@ -2658,13 +2658,14 @@
   // 用户在这里就能看到「暂未适配」和原因，不用再猜按钮为什么不见了。
   function codexPlusNativeFastStatusText() {
     if (codexPlusBackendSettings.enhancementsEnabled === false || codexPlusBackendSettings.codexAppNativeFastUnlock !== true) return "";
+    const l = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
     const state = window.__codexPlusNativeFastPatchState;
     if (window.__codexPlusNativeFastCompiled === "v1" || state === "patched") {
-      return _codexPlusSettingsL("已生效：当前 Codex 版本已适配。", "Active: this Codex version is supported.");
+      return l("已生效：当前 Codex 版本已适配。", "Active: this Codex version is supported.");
     }
     if (state === "failed" || state === "unsupported") {
       const reason = String(window.__codexPlusNativeFastFailureReason || window.__codexPlusNativeFastModuleDiagnostics?.reason || "").slice(0, 120);
-      return _codexPlusSettingsL(
+      return l(
         `当前 Codex 版本暂未适配，Fast 开关不会出现${reason ? `（${reason}）` : ""}。请把 codex-plus.log 里 bridge.native_module_patch_prepared 那一行反馈给我们。`,
         `This Codex version is not yet supported, so the Fast switch will not appear${reason ? ` (${reason})` : ""}. Please share the bridge.native_module_patch_prepared line from codex-plus.log.`,
       );
