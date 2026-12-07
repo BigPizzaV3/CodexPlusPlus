@@ -78,11 +78,21 @@
     const languages = [locale, "zh", "en-US", "en"];
     const managedLocaleStorageKey = "codexPlus.forceChineseLocale.managed.v1";
     const localeReloadStorageKey = "codexPlus.forceChineseLocale.reload.v1";
+    const latePatchReloadStorageKey = "codexPlus.forceChineseLocale.latePatchReload.v1";
 
     const readManagedLocale = () => {
       try {
         const value = JSON.parse(window.localStorage.getItem(managedLocaleStorageKey) || "null");
-        return value && typeof value === "object" ? value : null;
+        if (!value || typeof value !== "object") return null;
+        // 兼容旧版受管记录键名 `applied`（#3523）。
+        const appliedLocale = typeof value.appliedLocale === "string"
+          ? value.appliedLocale
+          : (typeof value.applied === "string" ? value.applied : null);
+        if (!appliedLocale) return null;
+        return {
+          appliedLocale,
+          previousValue: value.previousValue ?? null,
+        };
       } catch {
         return null;
       }
@@ -98,6 +108,27 @@
       } catch {
       }
     };
+
+    const statsigClients = () => {
+      const root = window.__STATSIG__ || globalThis.__STATSIG__;
+      if (!root || typeof root !== "object") return [];
+      const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
+      if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
+      return clients.filter((client, index, array) => client && typeof client === "object" && array.indexOf(client) === index);
+    };
+
+    // 采样注入时刻 Statsig 是否已初始化且尚未开启 enable_i18n（#3514 / #3523）：
+    // Codex 26.1201 首帧会把 useLayer("72216192").get("enable_i18n", false) 按引用 memo 住；
+    // 若补丁晚于首帧落地，即使之后改成 true 也不会加载语言包，需要受控重载一次。
+    const prePatchClients = enabled ? statsigClients() : [];
+    const i18nGateWasOnAtInstall = prePatchClients.some((client) => {
+      try {
+        return client?.getLayer?.("72216192", { disableExposureLog: true })?.get?.("enable_i18n", false) === true;
+      } catch {
+        return false;
+      }
+    });
+    const needsLatePatchReload = enabled && prePatchClients.length > 0 && !i18nGateWasOnAtInstall;
 
     // 读写走 readCodexAppSetting / writeCodexAppSetting（20-menu.js）：先找宿主服务的
     // settings.readAll / settings.write，找不到再退回 codexStateCall 的 get-setting /
@@ -126,18 +157,20 @@
     // 未写过时宿主服务里没有这个键，按 Codex 的默认值 null 处理。
     const readLocaleOverride = () => withLocaleSyncRetry(async () => (await readCodexAppSetting("localeOverride")) ?? null);
     const writeLocaleOverride = (value) => withLocaleSyncRetry(() => writeCodexAppSetting("localeOverride", value));
-    const reloadAfterLocaleChange = (value) => {
+    const reloadWithSessionMarker = (storageKey, value) => {
       const marker = JSON.stringify(value);
       try {
-        if (window.sessionStorage.getItem(localeReloadStorageKey) === marker) return;
-        window.sessionStorage.setItem(localeReloadStorageKey, marker);
+        if (window.sessionStorage.getItem(storageKey) === marker) return;
+        window.sessionStorage.setItem(storageKey, marker);
         // 标记写不进去就不要刷新，否则下次加载读不到标记，会再次刷新。
-        if (window.sessionStorage.getItem(localeReloadStorageKey) !== marker) return;
+        if (window.sessionStorage.getItem(storageKey) !== marker) return;
       } catch {
         return;
       }
       window.location.reload();
     };
+    const reloadAfterLocaleChange = (value) => reloadWithSessionMarker(localeReloadStorageKey, value);
+    const reloadAfterLateLocalePatch = (value) => reloadWithSessionMarker(latePatchReloadStorageKey, value);
 
     const clearLocaleReloadMarker = () => {
       try {
@@ -145,6 +178,18 @@
       } catch {
       }
     };
+    const clearLateLocalePatchReload = () => {
+      try {
+        window.sessionStorage.removeItem(latePatchReloadStorageKey);
+      } catch {
+      }
+    };
+
+    if (!enabled) {
+      clearLateLocalePatchReload();
+    } else if (i18nGateWasOnAtInstall) {
+      clearLateLocalePatchReload();
+    }
 
     const syncOfficialLocaleSetting = async () => {
       const managed = readManagedLocale();
@@ -154,6 +199,11 @@
       if (enabled) {
         if (currentValue === locale) {
           clearLocaleReloadMarker();
+          if (needsLatePatchReload) {
+            reloadAfterLateLocalePatch(locale);
+          } else {
+            clearLateLocalePatchReload();
+          }
           return;
         }
         if (!managed) {
@@ -167,11 +217,13 @@
       if (currentValue !== managed.appliedLocale) {
         writeManagedLocale(null);
         clearLocaleReloadMarker();
+        clearLateLocalePatchReload();
         return;
       }
       const previousValue = managed.previousValue ?? null;
       await writeLocaleOverride(previousValue);
       writeManagedLocale(null);
+      clearLateLocalePatchReload();
       reloadAfterLocaleChange(previousValue);
     };
 
@@ -220,14 +272,6 @@
         dynamicConfig.__codexPlusForceChineseLocaleGetPatched = true;
       }
       return dynamicConfig;
-    };
-
-    const statsigClients = () => {
-      const root = window.__STATSIG__ || globalThis.__STATSIG__;
-      if (!root || typeof root !== "object") return [];
-      const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
-      if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
-      return clients.filter((client, index, array) => client && typeof client === "object" && array.indexOf(client) === index);
     };
 
     // 语言包的加载 gate 读的是 Layer 而不是 DynamicConfig（issue #2329 根因 a）：

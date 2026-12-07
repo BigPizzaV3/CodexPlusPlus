@@ -404,6 +404,17 @@ const JSON: &str = "application/json";
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
 
+/// 本地假登录 JWT 需要携带的 OAuth scope：与 `gateway::accounts::CHATGPT_SCOPES` 一致，
+/// 桌面端会校验 `api.connectors.read` / `api.connectors.invoke` 判定登录态（#2908 / #3515）。
+const FAKE_TOKEN_SCOPES: &[&str] = &[
+    "openid",
+    "profile",
+    "email",
+    "offline_access",
+    "api.connectors.read",
+    "api.connectors.invoke",
+];
+
 /// 本地签发的登录 token。桌面只解码 payload，不验签。
 fn token_reply() -> Reply {
     let token = signed_token(PLAN);
@@ -415,6 +426,7 @@ fn token_reply() -> Reply {
             "id_token": token,
             "refresh_token": "local-refresh",
             "token_type": "Bearer",
+            "scope": FAKE_TOKEN_SCOPES.join(" "),
             "expires_in": TOKEN_TTL_SECS,
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -432,6 +444,7 @@ fn signed_token(plan: &str) -> String {
         "email": profile().email,
         "name": profile().name,
         "exp": exp,
+        "scp": FAKE_TOKEN_SCOPES,
         "https://api.openai.com/auth": {
             "chatgpt_account_id": ACCOUNT_ID,
             "chatgpt_plan_type": plan,
@@ -442,7 +455,8 @@ fn signed_token(plan: &str) -> String {
     format!("{header}.{payload}.sig")
 }
 
-/// 登录 token 里的邮箱、名字是不是当前资料：改了资料要重写 `auth.json`，桌面才显示新名字。
+/// 登录 token 里的邮箱、名字与必需 scope 是否已是最新格式：
+/// 改了资料或存量旧假 token 缺 `api.connectors.*` scope 时要重写 `auth.json`（#3515）。
 pub fn token_matches_profile(token: &str) -> bool {
     use base64::Engine;
     let Some(claims) = token
@@ -454,8 +468,17 @@ pub fn token_matches_profile(token: &str) -> bool {
         return false;
     };
     let profile = profile();
+    let scopes: Vec<&str> = claims
+        .get("scp")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let has_required_scopes = FAKE_TOKEN_SCOPES
+        .iter()
+        .all(|required| scopes.contains(required));
     claims.get("email").and_then(Value::as_str) == Some(profile.email.as_str())
         && claims.get("name").and_then(Value::as_str) == Some(profile.name.as_str())
+        && has_required_scopes
 }
 
 fn b64(value: &Value) -> String {
@@ -1337,5 +1360,47 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&chunked[..]);
         let (_, too_large) = read_chunked_body(&mut cursor, Vec::new(), 8).await.unwrap();
         assert!(too_large);
+    }
+
+    #[test]
+    fn fake_token_carries_connectors_scopes_and_upgrades_legacy_tokens() {
+        use base64::Engine;
+        let _guard = PROFILE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        set_profile(Profile::default());
+        let reply = token_reply();
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        let scope_str = body["scope"].as_str().unwrap();
+        assert!(scope_str.contains("api.connectors.read"));
+        assert!(scope_str.contains("api.connectors.invoke"));
+        let id_token = body["id_token"].as_str().unwrap();
+        assert!(token_matches_profile(id_token));
+
+        let payload_b64 = id_token.split('.').nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .unwrap();
+        let claims: Value = serde_json::from_slice(&bytes).unwrap();
+        let scopes: Vec<&str> = claims["scp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for required in FAKE_TOKEN_SCOPES {
+            assert!(scopes.contains(required), "missing scope {required}");
+        }
+
+        // 存量旧假 token 邮箱和名字都一致，但缺 `scp`：必须判为不匹配，触发 write_auth 原地升级。
+        let legacy_header = b64(&json!({ "alg": "none", "typ": "JWT" }));
+        let legacy_payload = b64(&json!({
+            "email": profile().email,
+            "name": profile().name,
+            "exp": 9_999_999_999u64,
+        }));
+        let legacy_token = format!("{legacy_header}.{legacy_payload}.sig");
+        assert!(!token_matches_profile(&legacy_token));
     }
 }
