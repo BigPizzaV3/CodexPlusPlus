@@ -1608,6 +1608,7 @@ fn public_settings_value(settings: &BackendSettings, codex_app_version: String) 
         "codexPlusVersion": crate::version::VERSION,
         "codexAppVersion": codex_app_version,
         "enhancementsEnabled": settings.enhancements_enabled,
+        "uiLanguage": settings.ui_language,
         "relayProfilesEnabled": settings.relay_profiles_enabled,
         "activeProfile": public_active_relay_profile(settings),
         "modelCatalogFingerprint": model_catalog_fingerprint(settings),

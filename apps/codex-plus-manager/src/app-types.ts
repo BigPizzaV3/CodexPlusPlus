@@ -110,6 +110,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   relayProfilesEnabled: boolean;
   localConfigProviderImported: boolean;
   enhancementsEnabled: boolean;
+  uiLanguage?: "" | "zh" | "en";
   codexAppStandaloneQuotaUnlock: boolean;
   codexAppPluginMarketplaceUnlock: boolean;
   codexAppModelWhitelistUnlock: boolean;
