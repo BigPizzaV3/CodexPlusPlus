@@ -2396,7 +2396,6 @@ pub(super) fn clear(home: &Path) {
 #[serde(rename_all = "camelCase", default)]
 struct UsagePermissions {
     usage_history_enabled: bool,
-    usage_execution_detail_enabled: bool,
 }
 
 fn read_usage_permissions(settings: &Path) -> anyhow::Result<UsagePermissions> {

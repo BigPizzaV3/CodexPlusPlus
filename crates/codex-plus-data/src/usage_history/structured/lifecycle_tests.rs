@@ -105,7 +105,7 @@ fn execution_query_uses_the_same_permission_and_background_index() {
 }
 
 #[test]
-fn execution_detail_reuses_list_version_but_not_its_permission() {
+fn execution_detail_uses_the_same_grant_and_observes_revocation() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
     let now = Local::now();
@@ -126,8 +126,7 @@ fn execution_detail_reuses_list_version_but_not_its_permission() {
     assert_eq!(page["items"][0]["id"], "one");
     assert!(!page.to_string().contains("content-example"));
     let request = json!({"sessionId":session,"id":"one","revision":page["revision"]});
-    assert_eq!(execution_detail::query(&home, &settings, &request)["permission"], "execution-detail");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
     let response = execution_detail::query(&home, &settings, &request);
     assert_eq!(response["status"], "ok", "{response}");
     assert_eq!(response["detail"]["input"], "content-example");
@@ -135,12 +134,10 @@ fn execution_detail_reuses_list_version_but_not_its_permission() {
     let mut forged = request.clone();
     forged["path"] = json!("outside.jsonl");
     assert_eq!(execution_detail::query(&home, &settings, &forged)["status"], "unavailable");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
-    let response = execution_detail::query(&home, &settings, &request);
-    assert_eq!(response["permission"], "execution-detail");
-    assert!(response.get("detail").is_none());
     fs::write(&settings, r#"{"usageHistoryEnabled":false,"usageExecutionDetailEnabled":true}"#).unwrap();
-    assert_eq!(execution_detail::query(&home, &settings, &request)["permission"], "history");
+    let response = execution_detail::query(&home, &settings, &request);
+    assert_eq!(response["permission"], "history");
+    assert!(response.get("detail").is_none());
     clear(&home);
 }
 

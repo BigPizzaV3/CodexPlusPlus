@@ -86,11 +86,7 @@ struct Request<'a> {
 
 fn permission_error(settings: &Path) -> Option<Value> {
     match read_usage_permissions(settings) {
-        Ok(p) if p.usage_history_enabled && p.usage_execution_detail_enabled => None,
-        Ok(p) if p.usage_history_enabled => Some(json!({
-            "status":"unavailable","enabled":false,"permission":"execution-detail",
-            "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
-        })),
+        Ok(p) if p.usage_history_enabled => None,
         Ok(_) => Some(json!({
             "status":"unavailable","enabled":false,"permission":"history",
             "message":"请在「设置 → 拓展权限」开启「本机用量历史」",

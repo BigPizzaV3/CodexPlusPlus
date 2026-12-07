@@ -826,20 +826,14 @@ pub async fn handle_bridge_request(
                 )
             }
         },
-        "/usage/execution-detail" => match ctx.settings.get_settings().await {
-            Ok(settings)
-                if settings.usage_history_enabled && settings.usage_execution_detail_enabled =>
-            {
+        "/usage/execution-detail" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => {
                 if !ctx.settings.extension_route_declared(path) {
                     return json!({"status":"unavailable","reason":"extension-route-not-declared"});
                 }
                 ctx.data.usage_execution_detail(payload.clone()).await
             }
-            Ok(settings) if settings.usage_history_enabled => Ok(json!({
-                "status":"unavailable","enabled":false,"permission":"execution-detail",
-                "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
-            })),
-            Ok(_) => {
+            Ok(false) => {
                 ctx.data.clear_usage_history().await;
                 Ok(json!({
                     "status":"unavailable","enabled":false,"permission":"history",

@@ -11,12 +11,12 @@ use codex_plus_core::routes::{
 use codex_plus_core::settings::{BackendSettings, SettingsStore};
 use serde_json::{Value, json};
 
-struct MockSettings(Option<bool>, bool, bool);
+struct MockSettings(Option<bool>, bool);
 
 #[async_trait]
 impl BridgeSettingsService for MockSettings {
     fn extension_route_declared(&self, route: &str) -> bool {
-        route == "/usage/execution-detail" && self.2
+        route == "/usage/execution-detail" && self.1
     }
 
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
@@ -25,7 +25,6 @@ impl BridgeSettingsService for MockSettings {
             .ok_or_else(|| anyhow::anyhow!("synthetic settings failure"))?;
         Ok(BackendSettings {
             usage_history_enabled: enabled,
-            usage_execution_detail_enabled: self.1,
             ..BackendSettings::default()
         })
     }
@@ -126,7 +125,7 @@ impl BridgeDataService for MockData {
 fn context(enabled: Option<bool>) -> (BridgeContext, Arc<MockData>) {
     let data = Arc::new(MockData::default());
     let ctx = BridgeContext::new(
-        Arc::new(MockSettings(enabled, false, false)),
+        Arc::new(MockSettings(enabled, false)),
         Arc::new(UnusedRuntime),
         data.clone(),
     );
@@ -211,7 +210,7 @@ async fn execution_metadata_requires_the_history_permission() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn execution_content_requires_separate_opt_in() {
+async fn execution_content_requires_only_history_and_a_declared_route() {
     let _state = crate::common::IsolatedTestState::new();
     let data = Arc::new(MockData::default());
     let payload = json!({
@@ -219,22 +218,19 @@ async fn execution_content_requires_separate_opt_in() {
         "id":"example-tool",
         "revision":123
     });
-    let old: BackendSettings = serde_json::from_value(json!({"usageHistoryEnabled":true})).unwrap();
-    assert!(!old.usage_execution_detail_enabled);
-    for (enabled, detail, declared, permission) in [
-        (Some(false), true, true, "history"),
-        (Some(true), false, true, "execution-detail"),
-        (None, true, true, ""),
-        (Some(true), true, false, ""),
-        (Some(true), true, true, ""),
+    for (enabled, declared, permission) in [
+        (Some(false), true, "history"),
+        (None, true, ""),
+        (Some(true), false, ""),
+        (Some(true), true, ""),
     ] {
         let ctx = BridgeContext::new(
-            Arc::new(MockSettings(enabled, detail, declared)),
+            Arc::new(MockSettings(enabled, declared)),
             Arc::new(UnusedRuntime),
             data.clone(),
         );
         let result = handle_bridge_request(ctx, "/usage/execution-detail", payload.clone()).await;
-        if enabled == Some(true) && detail && declared {
+        if enabled == Some(true) && declared {
             assert_eq!(result, json!({"status":"ok","echo":payload}));
         } else {
             assert_eq!(result["status"], "unavailable");
