@@ -518,6 +518,10 @@
 
   function installCodexPlusBuiltinServices() {
     window.__codexPlusSessionsCall = codexPlusSessionsCall;
+    // 管理器端固定刷新脚本（agent-collaboration-refresh.js）经 CDP 独立求值，拿不到本分片的闭包；
+    // 它依赖的 __codexPlusNativeHostClients 注册表只在请求补丁链路（模型解锁/会话删除捕获断点）跑通时才有条目，
+    // 注册表为空时由这里现取 manager RPC proxy 兜底（issue #3520）。
+    window.__codexPlusNativeHostClientFor = (hostId) => codexPlusAppServerClient(hostId);
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
       if (name === "ask") return codexPlusAsk(params || {});
