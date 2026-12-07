@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { describe, it } from "node:test";
+import vm from "node:vm";
+
+const repoRoot = new URL("../../../", import.meta.url);
+const preludeUrl = new URL("../../../assets/inject/renderer-inject/00-prelude.js", import.meta.url);
+const dictUrl = new URL("../../../assets/inject/renderer-inject/01-i18n-en.generated.js", import.meta.url);
+const enhancementSettingsUrl = new URL("../../../crates/codex-plus-core/assets/enhancement-settings.json", import.meta.url);
+
+type FakeNode = {
+  nodeType: number;
+  tagName?: string;
+  nodeValue?: string;
+  childNodes: FakeNode[];
+  attrs: Record<string, string>;
+  getAttribute: (name: string) => string | null;
+  setAttribute: (name: string, value: string) => void;
+};
+
+function makeText(value: string): FakeNode {
+  return {
+    nodeType: 3,
+    nodeValue: value,
+    childNodes: [],
+    attrs: {},
+    getAttribute: () => null,
+    setAttribute: () => {},
+  };
+}
+
+function makeElement(tagName: string, attrs: Record<string, string> = {}, children: FakeNode[] = []): FakeNode {
+  const store: Record<string, string> = { ...attrs };
+  return {
+    nodeType: 1,
+    tagName: tagName.toUpperCase(),
+    childNodes: children,
+    attrs: store,
+    getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(store, name) ? store[name] : null),
+    setAttribute: (name: string, value: string) => { store[name] = value; },
+  };
+}
+
+async function createI18nHarness(initialLang = "", initialUiLanguage = "") {
+  const [prelude, dict] = await Promise.all([
+    readFile(preludeUrl, "utf8"),
+    readFile(dictUrl, "utf8"),
+  ]);
+  const docElement = { lang: initialLang };
+  const backendSettings: Record<string, unknown> = { uiLanguage: initialUiLanguage };
+  const context = vm.createContext({
+    window: {} as Record<string, unknown>,
+    globalThis: {} as Record<string, unknown>,
+    document: { documentElement: docElement },
+    navigator: { language: "zh-CN", userAgent: "test" },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+    WeakMap,
+    Map,
+    Set,
+    RegExp,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Math,
+    JSON,
+    Promise,
+    Error,
+  });
+  context.window = context;
+  context.globalThis = context;
+
+  // 只抽取 prelude 里的 i18n 相关函数并接上 01-i18n-en.generated.js。
+  const startMarker = "  /**\n   * 注入端界面语言判断：";
+  const startIndex = prelude.indexOf(startMarker);
+  assert.ok(startIndex >= 0, "00-prelude.js 必须包含注入端界面语言判断逻辑");
+  const i18nEngine = prelude.slice(startIndex);
+  const script = `
+    let codexPlusBackendSettings = ${JSON.stringify(backendSettings)};
+    ${dict}
+    ${i18nEngine}
+    globalThis.__harness = {
+      setHtmlLang(v) { document.documentElement.lang = v; },
+      setUiLanguage(v) { codexPlusBackendSettings = { ...codexPlusBackendSettings, uiLanguage: v }; },
+      codexPlusUiIsEnglish,
+      codexPlusT,
+      codexPlusTf,
+      codexPlusTranslatePlainText,
+      codexPlusTranslateInjectedSubtree,
+      codexPlusInjectEnDict,
+      codexPlusInjectEnTemplates,
+      codexPlusInjectEnPatterns,
+    };
+  `;
+  vm.runInContext(script, context);
+  return context.__harness as {
+    setHtmlLang: (v: string) => void;
+    setUiLanguage: (v: string) => void;
+    codexPlusUiIsEnglish: () => boolean;
+    codexPlusT: (zh: string) => string;
+    codexPlusTf: (key: string, args?: Array<string | number>) => string;
+    codexPlusTranslatePlainText: (raw: string) => string;
+    codexPlusTranslateInjectedSubtree: (root: FakeNode) => void;
+    codexPlusInjectEnDict: Record<string, string>;
+    codexPlusInjectEnTemplates: Record<string, string>;
+    codexPlusInjectEnPatterns: Array<[RegExp, string]>;
+  };
+}
+
+describe("renderer-inject i18n", () => {
+  it("01-i18n-en.generated.js 与源词典无漂移", () => {
+    const output = execFileSync(process.execPath, ["scripts/assemble-inject-i18n.mjs", "--check"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    assert.match(output, /up to date/);
+  });
+
+  it("语言判定支持 <html lang> 与管理器 uiLanguage 同步，默认走中文", async () => {
+    const h = await createI18nHarness("", "");
+    assert.equal(h.codexPlusUiIsEnglish(), false);
+    assert.equal(h.codexPlusT("保存"), "保存");
+
+    h.setHtmlLang("en-US");
+    assert.equal(h.codexPlusUiIsEnglish(), true);
+    assert.equal(h.codexPlusT("保存"), "Save");
+
+    h.setHtmlLang("zh-CN");
+    assert.equal(h.codexPlusUiIsEnglish(), false);
+    assert.equal(h.codexPlusT("保存"), "保存");
+
+    h.setUiLanguage("en");
+    assert.equal(h.codexPlusUiIsEnglish(), true);
+    assert.equal(h.codexPlusT("保存"), "Save");
+
+    h.setUiLanguage("zh");
+    assert.equal(h.codexPlusUiIsEnglish(), false);
+    assert.equal(h.codexPlusT("保存"), "保存");
+  });
+
+  it("覆盖普通词条、正则动态模板、复合标签与打包 shim", async () => {
+    const h = await createI18nHarness("en-US");
+    assert.equal(h.codexPlusT("模型白名单解锁"), "Model whitelist unlock");
+    assert.equal(h.codexPlusT("请先等待当前回复结束，再应用上下文配置"), "Please wait for the current response to finish before applying the context configuration");
+    assert.equal(h.codexPlusT("状态：已启用"), "Status: Enabled");
+    assert.equal(h.codexPlusT("模型 · 已保存"), "Model · Saved");
+
+    const missingExt = h.codexPlusT("没有匹配「demo」的拓展。");
+    assert.ok(!/[\u4e00-\u9fff]/.test(missingExt), `应已翻译：${missingExt}`);
+    assert.ok(missingExt.includes("demo"));
+
+    const updateNotice = h.codexPlusT("有新版本 2.10.0 可更新");
+    assert.ok(!/[\u4e00-\u9fff]/.test(updateNotice), `应已翻译：${updateNotice}`);
+    assert.ok(updateNotice.includes("2.10.0"));
+
+    assert.equal(typeof (globalThis as Record<string, unknown>).__codexPlusTranslateText, "undefined");
+    assert.ok(Object.keys(h.codexPlusInjectEnDict).length > 1500, "合并词典应涵盖一二期全部词条");
+    assert.ok(h.codexPlusInjectEnPatterns.length > 200, "模式表应涵盖动态模板与后端消息模式");
+  });
+
+  it("DOM 子树翻译跳过 code/pre/textarea，并在切回中文时无损还原", async () => {
+    const h = await createI18nHarness("en-US");
+    const heading = makeText("供应商");
+    const buttonText = makeText("保存");
+    const codeText = makeText("保持中文代码片段");
+    const input = makeElement("input", { placeholder: "搜索拓展", "aria-label": "关闭提示", title: "刷新拓展" });
+    const textarea = makeElement("textarea", { placeholder: "搜索名称或说明" }, [makeText("用户草稿中文")]);
+    const root = makeElement("div", {}, [
+      makeElement("h2", {}, [heading]),
+      makeElement("button", {}, [buttonText]),
+      makeElement("code", {}, [codeText]),
+      input,
+      textarea,
+    ]);
+
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(heading.nodeValue, "Providers");
+    assert.equal(buttonText.nodeValue, "Save");
+    assert.equal(codeText.nodeValue, "保持中文代码片段");
+    assert.equal(input.getAttribute("placeholder"), "Search extensions");
+    assert.equal(input.getAttribute("aria-label"), "Close notification");
+    assert.equal(input.getAttribute("title"), "Refresh extensions");
+    assert.equal(textarea.childNodes[0].nodeValue, "用户草稿中文");
+
+    // 切回中文，无需重新渲染即应恢复原中文
+    h.setHtmlLang("zh-CN");
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(heading.nodeValue, "供应商");
+    assert.equal(buttonText.nodeValue, "保存");
+    assert.equal(input.getAttribute("placeholder"), "搜索拓展");
+    assert.equal(input.getAttribute("aria-label"), "关闭提示");
+    assert.equal(input.getAttribute("title"), "刷新拓展");
+  });
+
+  it("enhancement-settings.json 里的全部设置分组、标题、说明与输入框文案均能翻成英文", async () => {
+    const h = await createI18nHarness("en-US");
+    const catalog = JSON.parse(await readFile(enhancementSettingsUrl, "utf8")) as {
+      groups: Array<{ title: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+      items: Array<{
+        title: string;
+        titleEn?: string;
+        description?: string;
+        descriptionEn?: string;
+        descriptionWhenEnhancementsOn?: string;
+        descriptionWhenEnhancementsOnEn?: string;
+        codexInputs?: Array<{ label: string; labelEn?: string; hint?: string; hintEn?: string }>;
+      }>;
+    };
+    const untranslated: string[] = [];
+    const check = (label: string, text?: string, catalogEn?: string) => {
+      if (!text || !/[\u4e00-\u9fff]/.test(text)) return;
+      const out = catalogEn || h.codexPlusT(text);
+      if (/[\u4e00-\u9fff]/.test(out)) untranslated.push(`${label}: ${text} => ${out}`);
+    };
+    for (const g of catalog.groups) {
+      check("group.title", g.title, g.titleEn);
+      check("group.description", g.description, g.descriptionEn);
+    }
+    for (const item of catalog.items) {
+      check("item.title", item.title, item.titleEn);
+      check("item.description", item.description, item.descriptionEn);
+      check("item.descriptionWhenEnhancementsOn", item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn);
+      for (const inp of item.codexInputs ?? []) {
+        check("input.label", inp.label, inp.labelEn);
+        check("input.hint", inp.hint, inp.hintEn);
+      }
+    }
+    assert.deepEqual(untranslated, [], `发现未翻译设置项：\n${untranslated.join("\n")}`);
+  });
+});

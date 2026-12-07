@@ -139,6 +139,8 @@
     return capacityAutoRetryCountdownPattern.test(aside.textContent || "");
   }
 
+  const _capacityRetryL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+
   function capacityAutoRetryChip() {
     let chip = document.getElementById(capacityAutoRetryChipId);
     if (chip) return chip;
@@ -171,12 +173,12 @@
     const resume = document.createElement("button");
     resume.type = "button";
     resume.setAttribute("data-codex-plus-capacity-retry-resume", "true");
-    resume.textContent = "继续";
+    resume.textContent = _capacityRetryL("继续", "Resume");
     resume.style.cssText = "display:none;cursor:pointer;color:inherit;background:transparent;border:0;font:inherit;text-decoration:underline;padding:0";
     const stop = document.createElement("button");
     stop.type = "button";
     stop.setAttribute("data-codex-plus-capacity-retry-stop", "true");
-    stop.textContent = "停止";
+    stop.textContent = _capacityRetryL("停止", "Stop");
     stop.style.cssText = "display:none;cursor:pointer;color:inherit;background:transparent;border:0;font:inherit;text-decoration:underline;padding:0";
     resume.addEventListener("click", () => {
       capacityAutoRetryState.userPaused = false;
@@ -224,15 +226,27 @@
       : 0;
     let label = "";
     if (mode === "paused") {
-      label = `自动重试已暂停（已试 ${capacityAutoRetryState.attempts}/${max} 次）`;
+      label = _capacityRetryL(
+        `自动重试已暂停（已试 ${capacityAutoRetryState.attempts}/${max} 次）`,
+        `Auto-retry paused (${capacityAutoRetryState.attempts}/${max} tried)`,
+      );
     } else if (mode === "exhausted") {
-      label = `自动重试已达上限 ${max} 次`;
+      label = _capacityRetryL(
+        `自动重试已达上限 ${max} 次`,
+        `Auto-retry limit reached (${max})`,
+      );
     } else if (mode === "waiting") {
-      label = `模型容量不足 · 自动重试第 ${Math.min(capacityAutoRetryState.attempts + 1, max)}/${max} 次${remaining > 0 ? ` · ${remaining} 秒后` : ""}${capacityAutoRetryState.nativeCountdown ? " · 已接管原生倒计时" : ""}`;
+      const nextAttempt = Math.min(capacityAutoRetryState.attempts + 1, max);
+      label = _capacityRetryL(
+        `模型容量不足 · 自动重试第 ${nextAttempt}/${max} 次${remaining > 0 ? ` · ${remaining} 秒后` : ""}${capacityAutoRetryState.nativeCountdown ? " · 已接管原生倒计时" : ""}`,
+        `Model at capacity · Auto-retry ${nextAttempt}/${max}${remaining > 0 ? ` · in ${remaining}s` : ""}${capacityAutoRetryState.nativeCountdown ? " · Took over native countdown" : ""}`,
+      );
     } else {
-      label = detail || "模型容量不足 · 自动重试中";
+      label = detail || _capacityRetryL("模型容量不足 · 自动重试中", "Model at capacity · Retrying automatically");
     }
     text.textContent = label;
+    resume.textContent = _capacityRetryL("继续", "Resume");
+    stop.textContent = _capacityRetryL("停止", "Stop");
     resume.style.display = mode === "paused" || mode === "exhausted" ? "inline" : "none";
     stop.style.display = mode === "paused" || mode === "exhausted" ? "none" : "inline";
     chip.style.display = "inline-flex";
