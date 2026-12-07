@@ -475,9 +475,9 @@ export function ProviderFormDialog({
             ) : null}
           </section>
 
-          {(draft.protocol === "responses" || !subscriptionEditing) ? (
+          {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
             <section className="pf-section pf-advanced-section">
-              {(draft.protocol === "responses" || !subscriptionEditing) ? (
+              {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
                 <details
                   className="pf-fold"
                   onToggle={(event) => setCompatOpen(event.currentTarget.open)}
@@ -490,8 +490,8 @@ export function ProviderFormDialog({
                     <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
                   </summary>
                   <div className="pf-fold-body pf-compat-list">
-                    {draft.protocol === "responses" ? (
-                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" />
+                    {draft.protocol === "responses" || draft.protocol === "chatCompletions" ? (
+                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
                     ) : null}
                     {!subscriptionEditing ? (
                       <div className="pf-field">
