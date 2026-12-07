@@ -431,6 +431,7 @@ type RequestLogUsage = {
   outputTokens: number;
   cachedTokens?: number;
   reasoningTokens?: number;
+  serviceTier?: string;
 };
 
 type RequestLogAttemptDetail = {

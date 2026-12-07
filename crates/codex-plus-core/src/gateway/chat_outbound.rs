@@ -930,6 +930,7 @@ impl ResponsesUsage {
             cached_tokens: self.cached_tokens,
             cached_tokens_known: self.cached_tokens_known,
             reasoning_tokens: self.reasoning_tokens,
+            service_tier: None,
         }
     }
 

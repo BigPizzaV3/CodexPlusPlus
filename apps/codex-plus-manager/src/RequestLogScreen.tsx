@@ -252,6 +252,9 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
         </span>
         <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
           {isImageRequest(entry) ? <em className="request-log-kind">{t("生图")}</em> : null}
+          {entry.usage?.serviceTier === "priority" || entry.usage?.serviceTier === "fast" ? (
+            <em className="request-log-kind" title={t("实际按 Fast（priority）档位返回")}>Fast</em>
+          ) : null}
           {model || "-"}
           {entry.upstreamModel && entry.upstreamModel !== entry.model ? (
             <small> → {upstream}</small>

@@ -46,6 +46,9 @@ pub struct RequestUsage {
     pub cached_tokens_known: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// 上游实际返回的服务档位（如 `priority` / `default` / `flex`，#3065）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl RequestUsage {
@@ -885,13 +888,24 @@ pub(crate) fn converted_final_response_usage(
     })
 }
 
-/// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage。
+/// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage 与实际 service_tier（#3065）。
 pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
-    let usage = value
-        .get("response")
+    let response_obj = value.get("response");
+    let usage = response_obj
         .and_then(|response| response.get("usage"))
         .or_else(|| value.get("usage"))?;
-    usage_from_responses_usage(usage)
+    let mut parsed = usage_from_responses_usage(usage)?;
+    let tier = response_obj
+        .and_then(|response| response.get("service_tier"))
+        .or_else(|| value.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if tier.is_some() {
+        parsed.service_tier = tier;
+    }
+    Some(parsed)
 }
 
 /// Responses / Anthropic 形状的 usage 对象（input_tokens / output_tokens）。
@@ -922,16 +936,26 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        service_tier: None,
     })
 }
 
-/// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段）。
+/// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段与 service_tier）。
 pub fn usage_from_body_bytes(body: &[u8]) -> Option<RequestUsage> {
     let value: Value = serde_json::from_slice(body).ok()?;
     if let Some(usage) = usage_from_response_json(&value) {
         return Some(usage);
     }
-    usage_from_usage_value(value.get("usage")?)
+    let mut parsed = usage_from_usage_value(value.get("usage")?)?;
+    if parsed.service_tier.is_none() {
+        parsed.service_tier = value
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    Some(parsed)
 }
 
 /// 从单个 usage 对象里提取用量：Responses / Anthropic 的 input/output 字段与
@@ -962,6 +986,7 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        service_tier: None,
     })
 }
 
@@ -1022,6 +1047,7 @@ mod tests {
                 cached_tokens: 900,
                 cached_tokens_known: true,
                 reasoning_tokens: 50,
+                service_tier: None,
             }),
             cache_hit_ratio: None,
             final_response_evidence: None,

@@ -1470,6 +1470,10 @@ fn anthropic_usage(body: &[u8]) -> Option<crate::request_log::RequestUsage> {
             .and_then(Value::as_u64)
             .is_some(),
         reasoning_tokens: 0,
+        service_tier: value
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -1536,6 +1540,7 @@ impl AnthropicSseObserver {
                 cached_tokens: self.cached_tokens,
                 cached_tokens_known: self.cached_tokens_known,
                 reasoning_tokens: 0,
+                service_tier: None,
             }
         })
     }
