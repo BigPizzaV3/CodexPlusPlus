@@ -82,6 +82,33 @@
       "supports_parallel_tool_calls": true,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "grok-4.3",
+      "display_name": "Grok 4.3",
+      "description": "SpaceXAI Grok 4.3 with reasoning efforts none/low/medium (1M context)",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        { "effort": "none", "description": "No reasoning" },
+        { "effort": "low", "description": "Light reasoning for fast responses" },
+        { "effort": "medium", "description": "Balanced reasoning for general tasks" }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 3,
+      "base_instructions": "",
+      "supports_reasoning_summaries": false,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "apply_patch_tool_type": "freeform",
+      "truncation_policy": { "mode": "bytes", "limit": 10000 },
+      "context_window": 1000000,
+      "max_context_window": 1000000,
+      "effective_context_window_percent": 95,
+      "supports_parallel_tool_calls": true,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text", "image"]
     }
   ]
 }
