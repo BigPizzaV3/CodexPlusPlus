@@ -512,4 +512,42 @@ describe("runtime context refresh", () => {
     }
     assert.equal(env.calls.length, 0);
   });
+
+  it("resumes a notLoaded thread directly with context config instead of warm-loading and unsubscribing", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    env.state.unloadPolls = Infinity;
+    env.state.runtime.models.selected = { model_context_window: 262144, model_auto_compact_token_limit: 235928 };
+
+    assert.equal(await env.refresh(), true);
+    await env.send("turn/start", env.turn, {});
+
+    assert.deepEqual(
+      env.calls.map((call) => call.method),
+      ["thread/read", "thread/turns/list", "thread/resume", "turn/start"],
+    );
+    assert.equal(env.calls[2].params.config.model_context_window, 262144);
+    assert.equal(env.calls[2].params.config.model_auto_compact_token_limit, 235928);
+    assert.deepEqual(env.state.sentWindows, [262144]);
+  });
+
+  it("skips unloading when an uncached default thread already reports the target effective window", async () => {
+    const env = runtime();
+    env.state.runtime.effectiveWindows = { selected: 131072 };
+    env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 131072]]);
+    env.state.unloadPolls = Infinity;
+
+    assert.equal(await env.refresh(), null);
+    assert.deepEqual(env.calls, []);
+    assert.equal(
+      env.context.window.__codexPlusThreadContexts.get("thread"),
+      '["native",131072,117964]',
+    );
+
+    // Subsequent compact-only catalog change must still trigger a reload.
+    env.state.unloadPolls = 0;
+    env.state.runtime.models.selected = { model_context_window: 131072, model_auto_compact_token_limit: 100000 };
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, 100000);
+  });
 });
