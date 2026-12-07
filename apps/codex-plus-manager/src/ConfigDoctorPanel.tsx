@@ -285,11 +285,15 @@ export function ConfigDoctorPanel() {
       <CxSection
         aside={
           <>
-            {report ? <span className="config-doctor-time">{tf("体检于 {0}", [formatCheckedAt(report.checkedAt) || "—"])}</span> : null}
-            <button className="cx-secondary" disabled={busy !== null} onClick={() => void run(false)} type="button">
-              {busy === "run" ? <Loader2 aria-hidden="true" className="animate-spin" /> : report ? <RefreshCw aria-hidden="true" /> : <Play aria-hidden="true" />}
-              {report ? t("重新体检") : t("开始体检")}
-            </button>
+            {report ? (
+              <>
+                <span className="config-doctor-time">{tf("体检于 {0}", [formatCheckedAt(report.checkedAt) || "—"])}</span>
+                <button className="cx-secondary" disabled={busy !== null} onClick={() => void run(false)} type="button">
+                  {busy === "run" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <RefreshCw aria-hidden="true" />}
+                  {t("重新体检")}
+                </button>
+              </>
+            ) : null}
             <button className="cx-primary" disabled={busy !== null || !aiAllowed} onClick={() => void run(true)} title={blockedText} type="button">
               {busy === "run-ai" ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Sparkles aria-hidden="true" />}
               {t("AI 深度体检")}

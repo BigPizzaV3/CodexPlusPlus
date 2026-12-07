@@ -4134,12 +4134,12 @@ pub(crate) fn custom_key_name(name: &str) -> Option<String> {
 }
 
 /// Key 打码：只露头尾，露出的总长不超过 Key 的三分之一左右。
-/// 长 Key 露前 6 位和后 4 位；短 Key 按长度少露，4 位及以下一个字符都不露。
+/// 长 Key 露前 6 位和后 4 位；短 Key 按长度少露，7 位及以下（凑不出头尾）一个字符都不露。
 pub fn mask_api_key(key: &str) -> String {
     let chars: Vec<char> = key.trim().chars().collect();
     let head = (chars.len() / 5).min(6);
     let tail = (chars.len() / 8).min(4);
-    if head == 0 {
+    if head == 0 || tail == 0 {
         return "••••".to_string();
     }
     let start: String = chars[..head].iter().collect();

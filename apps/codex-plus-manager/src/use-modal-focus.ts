@@ -1,7 +1,7 @@
 import { useEffect, type RefObject } from "react";
 
 const scopes: HTMLElement[] = [];
-const modalSelector = '[aria-modal="true"], [role="alertdialog"]';
+const modalSelector = '[aria-modal="true"], [role="alertdialog"], dialog[open]';
 const focusableSelector = 'a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]';
 
 /** 只约束使用此 hook 的弹层；新打开的应用内确认框仍可接管焦点。 */

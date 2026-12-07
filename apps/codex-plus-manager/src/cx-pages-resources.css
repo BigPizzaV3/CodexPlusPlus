@@ -1,11 +1,41 @@
 /* 页面重排 · resources 组（cx-layout 骨架之外的页面专属样式）。前缀统一 `:root .shell`。 */
 
-/* ── 万物皆拓展 ──────────────────────────────────────────────── */
+/* ── 万物皆拓展（统一对齐 Codex 插件页双列极简无框风格） ───────── */
 
-/* 顶部一句理念 + 右侧宿主切换，不再是半屏横幅。 */
+:root .shell .user-scripts-page {
+  gap: 20px;
+}
+
+:root .shell .ext-market-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+:root .shell .ext-market-head .cx-filters {
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+
+:root .shell .ext-market-head .cx-filters-trailing {
+  flex: none;
+  width: min(440px, 100%);
+}
+
+:root .shell .ext-market-head .cx-toolbar {
+  width: 100%;
+  gap: 8px;
+}
+
+:root .shell .ext-market-head .cx-search {
+  min-width: 160px;
+  flex: 1 1 200px;
+}
+
+/* 顶部一句理念 + 右侧宿主切换，与 Codex 插件页说明行一致。 */
 :root .shell .ext-hero {
   display: flex;
-  min-height: 30px;
+  min-height: 22px;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
@@ -38,21 +68,831 @@
   height: 13px;
 }
 
-/* 「对话造拓展」接入后：描边按钮 + 绿色对勾。 */
-:root .shell .ext-creator[aria-pressed="true"] {
-  height: 34px;
-  border-radius: 999px;
-}
-
+/* 「对话造拓展」接入后：绿勾提示。 */
 :root .shell .ext-creator[aria-pressed="true"] svg {
   color: hsl(var(--status-success));
 }
 
 :root .shell .user-scripts-page .script-market-sort {
-  min-width: 112px;
+  min-width: 104px;
 }
 
-/* 拓展行（精选 / 社区 / 我发布的）：头像铺满 30px 方块。 */
+/* 分节容器：对齐 .plugin-market-shelf */
+:root .shell .ext-market-shelves {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+:root .shell .ext-market-shelf {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+:root .shell .ext-market-shelf-head,
+:root .shell .ext-market-shelf > .cx-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 24px;
+}
+
+:root .shell .ext-market-shelf-head h2,
+:root .shell .ext-market-shelf > .cx-section-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: hsl(var(--foreground));
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+:root .shell .ext-market-shelf-count,
+:root .shell .ext-market-shelf > .cx-section-head .cx-section-count {
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-weight: 400;
+}
+
+:root .shell .ext-market-shelf-aside {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+
+/* 方案 C：紧凑等高自动封面卡片网格（Codex 拓展 & Claude Desktop 拓展统一） */
+:root .shell .ext-market-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
+  gap: 11px;
+  align-items: stretch;
+  margin: 0;
+  padding: 0;
+}
+
+/* 卡片包装：允许内联展开设置/面板时跨满整行 */
+:root .shell .ext-market-row-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+:root .shell .ext-market-row-wrap[data-expanded="true"] {
+  grid-column: 1 / -1;
+}
+
+:root .shell .ext-market-row-wrap[data-expanded="true"] .ext-cover-stage {
+  aspect-ratio: auto;
+  height: 112px;
+}
+
+:root .shell .ext-detail-dialog .ext-market-icon,
+:root .shell .ext-detail-dialog .ext-market-icon img.ext-row-avatar {
+  width: 40px;
+  height: 40px;
+}
+
+:root .shell .ext-market-row-wrap > .ext-market-row {
+  flex: 1;
+}
+
+:root .shell .ext-market-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid hsl(var(--border));
+  border-radius: 14px;
+  background: hsl(var(--card));
+  overflow: hidden;
+  transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+
+:root .shell .ext-market-row:hover {
+  border-color: hsl(var(--foreground) / 0.22);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px hsl(var(--shadow-color) / 0.24);
+}
+
+.light .shell .ext-market-row:hover {
+  box-shadow: 0 10px 24px hsl(var(--shadow-color) / 0.14);
+}
+
+:root .shell .ext-market-row[data-muted="true"] .ext-market-row-main {
+  opacity: 0.56;
+}
+
+:root .shell .ext-market-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+:root .shell button.ext-market-row-main {
+  cursor: pointer;
+}
+
+/* 顶部等高封面区：16:7.2 紧凑比例，一屏可展示更多拓展；有图展示预览，无图自动生成柔和渐变排版封面 */
+:root .shell .ext-cover-stage {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 7.2;
+  overflow: hidden;
+  border-bottom: 1px solid hsl(var(--border) / 0.72);
+  background: hsl(var(--secondary));
+}
+
+:root .shell .ext-cover-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 240ms ease;
+}
+
+:root .shell .ext-market-row:hover .ext-cover-img {
+  transform: scale(1.025);
+}
+
+:root .shell .ext-cover-float-badge {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+}
+
+:root .shell .ext-cover-auto {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 88% 16%, var(--ext-cover-glow, hsl(var(--primary) / 0.34)), transparent 58%),
+    radial-gradient(circle at 12% 92%, var(--ext-cover-glow-2, hsl(var(--brand-accent-2) / 0.22)), transparent 55%),
+    linear-gradient(135deg, var(--ext-cover-a, hsl(236 38% 17%)), var(--ext-cover-b, hsl(262 32% 11%)));
+}
+
+:root .shell .ext-cover-auto::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.2;
+  background-image: radial-gradient(hsl(var(--foreground) / 0.24) 0.75px, transparent 0.75px);
+  background-size: 14px 14px;
+}
+
+/* 8 套色相充分拉开的调色盘（深色模式）：靛紫 / 翡翠青 / 琥珀金 / 珊瑚玫瑰 / 深海蓝 / 梅子紫 / 青柠薄荷 / 暖铜 */
+:root .shell .ext-cover-auto[data-palette="0"] {
+  --ext-cover-a: hsl(242 42% 18%);
+  --ext-cover-b: hsl(268 34% 11%);
+  --ext-cover-glow: hsl(244 88% 68% / 0.36);
+  --ext-cover-glow-2: hsl(274 78% 62% / 0.22);
+}
+
+:root .shell .ext-cover-auto[data-palette="1"] {
+  --ext-cover-a: hsl(162 42% 15%);
+  --ext-cover-b: hsl(186 38% 10%);
+  --ext-cover-glow: hsl(158 74% 52% / 0.34);
+  --ext-cover-glow-2: hsl(186 78% 50% / 0.22);
+}
+
+:root .shell .ext-cover-auto[data-palette="2"] {
+  --ext-cover-a: hsl(34 46% 16%);
+  --ext-cover-b: hsl(14 38% 11%);
+  --ext-cover-glow: hsl(38 92% 58% / 0.34);
+  --ext-cover-glow-2: hsl(18 82% 56% / 0.22);
+}
+
+:root .shell .ext-cover-auto[data-palette="3"] {
+  --ext-cover-a: hsl(348 42% 17%);
+  --ext-cover-b: hsl(12 34% 11%);
+  --ext-cover-glow: hsl(350 84% 64% / 0.34);
+  --ext-cover-glow-2: hsl(20 82% 60% / 0.20);
+}
+
+:root .shell .ext-cover-auto[data-palette="4"] {
+  --ext-cover-a: hsl(202 48% 16%);
+  --ext-cover-b: hsl(222 40% 11%);
+  --ext-cover-glow: hsl(196 90% 58% / 0.34);
+  --ext-cover-glow-2: hsl(218 82% 62% / 0.22);
+}
+
+:root .shell .ext-cover-auto[data-palette="5"] {
+  --ext-cover-a: hsl(312 38% 17%);
+  --ext-cover-b: hsl(280 34% 11%);
+  --ext-cover-glow: hsl(316 82% 64% / 0.34);
+  --ext-cover-glow-2: hsl(278 76% 64% / 0.22);
+}
+
+:root .shell .ext-cover-auto[data-palette="6"] {
+  --ext-cover-a: hsl(118 34% 15%);
+  --ext-cover-b: hsl(154 34% 10%);
+  --ext-cover-glow: hsl(112 68% 52% / 0.30);
+  --ext-cover-glow-2: hsl(160 66% 48% / 0.22);
+}
+
+:root .shell .ext-cover-auto[data-palette="7"] {
+  --ext-cover-a: hsl(18 42% 16%);
+  --ext-cover-b: hsl(354 30% 11%);
+  --ext-cover-glow: hsl(24 84% 58% / 0.32);
+  --ext-cover-glow-2: hsl(350 68% 54% / 0.20);
+}
+
+.light .shell .ext-cover-auto::after {
+  opacity: 0.14;
+}
+
+.light .shell .ext-cover-auto[data-palette="0"] {
+  --ext-cover-a: hsl(240 58% 93%);
+  --ext-cover-b: hsl(266 50% 97%);
+  --ext-cover-glow: hsl(244 82% 64% / 0.22);
+  --ext-cover-glow-2: hsl(274 72% 64% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="1"] {
+  --ext-cover-a: hsl(162 52% 92%);
+  --ext-cover-b: hsl(188 48% 97%);
+  --ext-cover-glow: hsl(160 66% 44% / 0.22);
+  --ext-cover-glow-2: hsl(188 68% 48% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="2"] {
+  --ext-cover-a: hsl(36 68% 93%);
+  --ext-cover-b: hsl(18 58% 97%);
+  --ext-cover-glow: hsl(36 88% 54% / 0.22);
+  --ext-cover-glow-2: hsl(16 78% 56% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="3"] {
+  --ext-cover-a: hsl(348 58% 93%);
+  --ext-cover-b: hsl(14 54% 97%);
+  --ext-cover-glow: hsl(350 78% 60% / 0.22);
+  --ext-cover-glow-2: hsl(18 76% 60% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="4"] {
+  --ext-cover-a: hsl(200 62% 92%);
+  --ext-cover-b: hsl(222 52% 97%);
+  --ext-cover-glow: hsl(198 84% 52% / 0.22);
+  --ext-cover-glow-2: hsl(220 74% 58% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="5"] {
+  --ext-cover-a: hsl(314 52% 93%);
+  --ext-cover-b: hsl(280 48% 97%);
+  --ext-cover-glow: hsl(316 74% 58% / 0.20);
+  --ext-cover-glow-2: hsl(280 68% 60% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="6"] {
+  --ext-cover-a: hsl(116 46% 92%);
+  --ext-cover-b: hsl(154 46% 97%);
+  --ext-cover-glow: hsl(114 60% 44% / 0.20);
+  --ext-cover-glow-2: hsl(158 58% 44% / 0.14);
+}
+
+.light .shell .ext-cover-auto[data-palette="7"] {
+  --ext-cover-a: hsl(22 58% 93%);
+  --ext-cover-b: hsl(356 46% 97%);
+  --ext-cover-glow: hsl(24 78% 54% / 0.20);
+  --ext-cover-glow-2: hsl(352 64% 56% / 0.14);
+}
+
+:root .shell .ext-cover-watermark {
+  position: absolute;
+  right: 6px;
+  bottom: -14px;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+  color: hsl(var(--foreground) / 0.075);
+  font-size: 64px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.06em;
+  transform: rotate(-8deg);
+}
+
+.light .shell .ext-cover-watermark {
+  color: hsl(var(--foreground) / 0.06);
+}
+
+:root .shell .ext-cover-auto-top,
+:root .shell .ext-cover-auto-bottom {
+  position: relative;
+  z-index: 1;
+}
+
+:root .shell .ext-cover-auto-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+:root .shell .ext-cover-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  max-width: 58%;
+  overflow: hidden;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid hsl(var(--foreground) / 0.14);
+  background: rgba(12, 14, 20, 0.44);
+  color: hsl(var(--foreground) / 0.86);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  backdrop-filter: blur(8px);
+}
+
+.light .shell .ext-cover-eyebrow {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: hsl(var(--foreground) / 0.12);
+  color: hsl(var(--foreground) / 0.82);
+}
+
+:root .shell .ext-cover-auto-badge,
+:root .shell .ext-cover-float-badge {
+  display: inline-flex;
+  align-items: center;
+}
+
+:root .shell .ext-cover-auto-badge .cx-badge,
+:root .shell .ext-cover-float-badge .cx-badge {
+  height: 21px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 550;
+  border-radius: 999px;
+  background: rgba(13, 16, 24, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: hsl(var(--foreground) / 0.94);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+:root .shell .ext-cover-auto-badge .cx-badge[data-tone="ok"],
+:root .shell .ext-cover-float-badge .cx-badge[data-tone="ok"] {
+  border-color: rgba(110, 231, 183, 0.34);
+  color: #7bf0c3;
+}
+
+:root .shell .ext-cover-auto-badge .cx-badge[data-tone="warn"],
+:root .shell .ext-cover-float-badge .cx-badge[data-tone="warn"] {
+  border-color: rgba(252, 211, 77, 0.36);
+  color: #fde073;
+}
+
+:root .shell .ext-cover-auto-badge .cx-badge[data-tone="danger"],
+:root .shell .ext-cover-float-badge .cx-badge[data-tone="danger"] {
+  border-color: rgba(252, 165, 165, 0.38);
+  color: #fca5a5;
+}
+
+.light .shell .ext-cover-auto-badge .cx-badge,
+.light .shell .ext-cover-float-badge .cx-badge {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: hsl(var(--foreground) / 0.12);
+  color: hsl(var(--foreground));
+}
+
+.light .shell .ext-cover-auto-badge .cx-badge[data-tone="ok"],
+.light .shell .ext-cover-float-badge .cx-badge[data-tone="ok"] {
+  border-color: hsl(152 56% 42% / 0.35);
+  color: hsl(152 62% 30%);
+}
+
+.light .shell .ext-cover-auto-badge .cx-badge[data-tone="warn"],
+.light .shell .ext-cover-float-badge .cx-badge[data-tone="warn"] {
+  border-color: hsl(34 84% 46% / 0.38);
+  color: hsl(30 82% 32%);
+}
+
+.light .shell .ext-cover-auto-badge .cx-badge[data-tone="danger"],
+.light .shell .ext-cover-float-badge .cx-badge[data-tone="danger"] {
+  border-color: hsl(356 68% 50% / 0.35);
+  color: hsl(356 68% 40%);
+}
+
+:root .shell .ext-cover-auto-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+:root .shell .ext-cover-slug {
+  overflow: hidden;
+  color: hsl(var(--foreground) / 0.94);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root .shell .ext-cover-chips {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow: hidden;
+}
+
+:root .shell .ext-cover-chip {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(12, 14, 20, 0.34);
+  border: 1px solid hsl(var(--foreground) / 0.1);
+  color: hsl(var(--foreground) / 0.76);
+  font-size: 10px;
+  line-height: 15px;
+}
+
+.light .shell .ext-cover-chip {
+  background: rgba(255, 255, 255, 0.68);
+  border-color: hsl(var(--foreground) / 0.1);
+  color: hsl(var(--foreground) / 0.72);
+}
+
+/* 卡片中部内容：图标 + 唯一标题/标签 + 两行等高简介 */
+:root .shell .ext-cover-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 10px 7px;
+}
+
+:root .shell .ext-cover-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+:root .shell .ext-market-icon {
+  position: relative;
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 7px;
+  border: 1px solid hsl(var(--border) / 0.7);
+  background: hsl(var(--secondary));
+  color: hsl(var(--muted-foreground));
+}
+
+:root .shell .ext-local-icon-shell {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
+
+:root .shell .ext-local-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 2px solid hsl(var(--card));
+  background: hsl(var(--muted-foreground) / 0.55);
+}
+
+:root .shell .ext-local-status-dot[data-tone="ok"] {
+  background: hsl(var(--status-success));
+}
+
+:root .shell .ext-local-status-dot[data-tone="warn"] {
+  background: hsl(var(--status-warning));
+}
+
+:root .shell .ext-local-status-dot[data-tone="danger"] {
+  background: hsl(var(--status-error));
+}
+
+:root .shell .ext-detail-heading-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+:root .shell .ext-detail-previews {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 18px;
+  overflow-x: auto;
+}
+
+:root .shell .ext-detail-preview-item {
+  flex: none;
+  width: 148px;
+  height: 92px;
+  padding: 0;
+  border: 1px solid hsl(var(--border));
+  border-radius: 10px;
+  overflow: hidden;
+  background: hsl(var(--card));
+  cursor: pointer;
+}
+
+:root .shell .ext-detail-preview-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+:root .shell .ext-detail-repo-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: hsl(var(--foreground));
+  font: inherit;
+  cursor: pointer;
+}
+
+:root .shell .ext-detail-repo-link:hover {
+  text-decoration: underline;
+}
+
+:root .shell .ext-market-icon .cx-status-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+:root .shell .ext-market-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+:root .shell .ext-market-icon img.ext-row-avatar {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  display: block;
+}
+
+:root .shell .ext-market-icon img.ext-row-avatar[data-loading="true"],
+:root .shell .ext-cover-stage img.ext-cover-img[data-loading="true"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+:root .shell .ext-row-letter {
+  color: hsl(var(--foreground) / 0.8);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+:root .shell .ext-market-row-text {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+}
+
+:root .shell .ext-market-row-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+:root .shell .ext-market-row-title strong {
+  min-width: 0;
+  overflow: hidden;
+  color: hsl(var(--foreground));
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root .shell .ext-market-row-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  max-height: 18px;
+  overflow: hidden;
+}
+
+:root .shell .ext-market-row-badges .cx-badge {
+  height: 17px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+
+:root .shell .ext-market-row-badges .cx-badge svg,
+:root .shell .ext-row .cx-badge svg {
+  width: 10px;
+  height: 10px;
+  margin-right: 2px;
+}
+
+:root .shell .ext-market-row-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-height: 32px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  line-height: 1.38;
+}
+
+/* 卡片底栏：左精简元信息 + 右「+ 安装」文字胶囊与更多菜单 */
+:root .shell .ext-market-row-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px 6px 10px;
+  border-top: 1px solid hsl(var(--border) / 0.55);
+  background: hsl(var(--secondary) / 0.34);
+}
+
+:root .shell .ext-cover-meta {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root .shell .ext-cover-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+:root .shell .ext-market-row-action {
+  display: inline-flex;
+  width: 28px;
+  height: 24px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  color: hsl(var(--muted-foreground));
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+:root .shell .ext-market-row-action.ext-install-pill {
+  width: auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 9px;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+:root .shell button.ext-market-row-action {
+  border: 1px solid hsl(var(--border));
+  background: hsl(var(--secondary));
+  color: hsl(var(--foreground));
+  cursor: pointer;
+}
+
+:root .shell button.ext-market-row-action[data-variant="update"] {
+  border-color: hsl(var(--primary) / 0.45);
+  background: hsl(var(--primary) / 0.14);
+  color: hsl(var(--primary));
+}
+
+:root .shell button.ext-market-row-action:hover:not(:disabled) {
+  border-color: hsl(var(--primary));
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+}
+
+:root .shell button.ext-market-row-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+:root .shell .ext-market-row-action svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+:root .shell .ext-market-row-installed {
+  border: 1px solid hsl(var(--status-success) / 0.28);
+  background: hsl(var(--status-success) / 0.12);
+  color: hsl(var(--status-success));
+}
+
+:root .shell .ext-market-row-more {
+  opacity: 0.68;
+  transition: opacity 140ms ease;
+}
+
+:root .shell .ext-market-row:hover .ext-market-row-more,
+:root .shell .ext-market-row:focus-within .ext-market-row-more {
+  opacity: 1;
+}
+
+/* 市场里社区区域的轻量控制行（替代大橙色横幅） */
+:root .shell .ext-community-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-top: 8px;
+  border-top: 1px solid hsl(var(--border) / 0.55);
+}
+
+:root .shell .ext-community-bar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+:root .shell .ext-community-bar-right {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+
+:root .shell .ext-community-note {
+  color: hsl(var(--muted-foreground));
+  font-size: 12.5px;
+}
+
+:root .shell .ext-market-empty {
+  margin: 4px 0;
+  padding: 20px 8px;
+  color: hsl(var(--muted-foreground));
+  font-size: 13px;
+}
+
+/* 拓展行（兼容旧 .ext-row 使用方） */
 :root .shell .ext-row .cx-row-icon {
   overflow: hidden;
 }
@@ -61,18 +901,6 @@
   width: 30px;
   height: 30px;
   object-fit: cover;
-}
-
-:root .shell .ext-row-letter {
-  color: hsl(var(--foreground) / 0.8);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-:root .shell .ext-row .cx-badge svg {
-  width: 11px;
-  height: 11px;
-  margin-right: 3px;
 }
 
 :root .shell .ext-row-menu-item,
@@ -119,12 +947,18 @@
 
 /* 行内展开（拓展设置、管理面板、dsh 插件明细）：跟在行下面，缩进到文字列。 */
 :root .shell .cx-row-expand {
-  padding: 4px 16px 16px 56px;
+  padding: 10px 16px 16px 60px;
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
 :root .shell .cx-row-expand + .cx-row {
   border-top: 1px solid hsl(var(--cx-row-divider));
+}
+
+@media (max-width: 820px) {
+  :root .shell .ext-market-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* 卡片里的提示条（社区开关）。 */
@@ -618,4 +1452,16 @@
 :root .shell .session-repair-rows > .settings-autosave {
   justify-content: flex-end;
   padding-top: 8px;
+}
+
+:root .shell .ext-community-toggle-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+:root .shell .ext-community-toggle-label {
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  white-space: nowrap;
 }

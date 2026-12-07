@@ -1150,10 +1150,22 @@
     }).join("");
   }
 
+  const codexPlusProviderKeyIcon = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.5" cy="10.5" r="3"/><path d="M7.8 8.2L13.5 2.5M11 5l2 2"/></svg>';
+
+  function codexPlusProviderKeyCount(item) {
+    const { poolEntry: entry, profile } = item || {};
+    if (entry?.account) return 0;
+    const fromEntry = entry ? Math.max(entry.credentials?.length || 0, entry.keys?.length || 0, entry.keyCount || 0) : 0;
+    if (fromEntry > 0) return fromEntry;
+    const profileKeys = (profile?.apiKeys || []).filter((k) => String(k?.apiKey || "").trim()).length;
+    if (profileKeys > 0) return profileKeys;
+    return String(profile?.apiKey || "").trim() ? 1 : 0;
+  }
+
   function codexPlusProviderApiSummary(item) {
     const api = codexPlusProviderEditingApi;
-    const key = api.unified.codexProviderKeyPreview(item);
-    if (!key && !item.poolEntry?.balanceApi) return "";
+    const keys = codexPlusProviderKeyCount(item);
+    if (keys <= 0 && !item.poolEntry?.balanceApi) return "";
     const args = codexPlusProviderRowProbe(item);
     const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
     const probe = reading?.probe;
@@ -1163,7 +1175,10 @@
     if (Number.isFinite(balance?.amount)) fields.push({ text: `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}`, tone: balance.amount <= 0 ? "danger" : "" });
     else if (balance) fields.push({ text: "余额查询失败", tone: "warning" });
     if (reading?.failure) fields.push({ text: "暂时获取失败", tone: "warning" });
-    return `<div class="codex-plus-provider-readings"${probe?.platform ? ` title="${api.billing.relayPlatformLabel(probe.platform)}"` : ""}>${key ? `<code>${escapeHtml(key)}</code>` : ""}${fields.map(({ text, tone }) => `<span data-tone="${tone || ""}">${escapeHtml(text)}</span>`).join("")}</div>`;
+    const showKeyCount = keys >= 2;
+    if (!showKeyCount && !fields.length) return "";
+    const keyBadge = showKeyCount ? `<span class="codex-plus-provider-key-count" title="${keys} 个 Key">${codexPlusProviderKeyIcon}${keys}</span>` : "";
+    return `<div class="codex-plus-provider-readings"${probe?.platform ? ` title="${api.billing.relayPlatformLabel(probe.platform)}"` : ""}>${keyBadge}${fields.map(({ text, tone }) => `<span data-tone="${tone || ""}">${escapeHtml(text)}</span>`).join("")}</div>`;
   }
 
   /**
@@ -1223,13 +1238,13 @@
       : entry
         ? [["edit", "编辑"], ...(hasHealthIssue ? [["reset-health", "重置 Key 状态"]] : []), ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
         : [];
+    const asideHtml = `${codexPlusProviderQuotaSummary(entry)}${codexPlusProviderApiSummary(item)}`;
     return `<div class="codex-plus-provider-item" role="button" tabindex="0" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
         <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
         <div class="codex-plus-provider-item-main">
           <div class="codex-plus-provider-item-name">${escapeHtml(name)}</div>
           <div class="codex-plus-provider-item-meta">${badges}</div>
-          ${codexPlusProviderQuotaSummary(entry)}${codexPlusProviderApiSummary(item)}
-        </div>${control}${menu.length ? codexPlusProviderRowMenu(item.key, menu, busy) : ""}
+        </div>${asideHtml ? `<div class="codex-plus-provider-item-aside">${asideHtml}</div>` : ""}${control}${menu.length ? codexPlusProviderRowMenu(item.key, menu, busy) : ""}
       </div>`;
   }
 

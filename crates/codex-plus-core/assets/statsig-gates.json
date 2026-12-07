@@ -1,5 +1,5 @@
 {
-  "//": "Statsig 界面增强的已知开关。defaultOverride=true：总开关打开时默认强制打开；null：默认不覆盖，只在 Feature Lab 里手动选。每一项都从 26.1111 的应用包代码核对过用途。",
+  "//": "Statsig 界面增强的已知开关。defaultOverride=true：总开关打开时默认强制打开；null：默认不覆盖，只在 Feature Lab 里手动选。每一项都从 26.1111 / 26.1201 的应用包代码核对过用途。",
   "gates": [
     {
       "id": "1174206456",
@@ -41,6 +41,213 @@
       "title": "会话内权限刷新",
       "description": "切换权限档位后当前会话立即生效，不用新开会话。",
       "defaultOverride": true,
+      "risk": "low"
+    },
+    {
+      "id": "2631421850",
+      "title": "长会话话题导航轨",
+      "description": "会话达到 8 轮及以上时，在边栏展示话题导航轨（codex.thread-topic-rail），方便快速跳转历史节点。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "1485025891",
+      "title": "Toys 彩蛋套件（音频频谱 + 彩带炮）",
+      "description": "开启原生 Toys 能力：允许在隐藏设置中开启系统播放音频频谱侧边栏与彩带炮特效。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "2880010779",
+      "title": "统一项目视图",
+      "description": "启用新版统一项目组织方式（unifiedProjects），合并本地与工作区项目视图。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "505458",
+      "title": "关联 Worktree 自动挂载",
+      "description": "在已有 git 仓库中发起会话时支持关联 Worktree 挂载与快速附着（linkedWorktreeAttach）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "459748632",
+      "title": "多窗口模式",
+      "description": "允许在新窗口中打开会话与独立工作区（multiWindow）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "183803860",
+      "title": "Artifact 模板选择器",
+      "description": "启用内置 Artifact 模板选择器（配合应用内置的 artifact-template-picker 服务）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "2425897452",
+      "title": "首页情境建议",
+      "description": "在首页展示基于近期工作区活动的情境任务建议（ambientSuggestions）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "1598376",
+      "title": "安全面板（Security）",
+      "description": "显示侧边栏安全入口，配合本地 codex-security 插件运行代码安全检查。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "1506311413",
+      "title": "原生电脑操控（Computer Use）",
+      "description": "允许主进程物化并启用内置 computer-use 插件，也是 Record & Replay 与 Messages 插件的前置开关。",
+      "defaultOverride": null,
+      "risk": "medium",
+      "note": "需要配合实验开关 computer_use 开启，并在系统设置里授予屏幕录制与辅助功能权限。"
+    },
+    {
+      "id": "2791276931",
+      "title": "Record & Replay（录屏生成 Skill）",
+      "description": "启用内置 record-and-replay 插件（仅 macOS）：录制你在 Mac 上的操作流并自动提炼成可复用 Skill。",
+      "defaultOverride": null,
+      "risk": "medium",
+      "note": "同时需要开启「原生电脑操控（1506311413）」，重载页面后主进程会自动物化该内置插件。"
+    },
+    {
+      "id": "3488289778",
+      "title": "Computer History / Chronicle（电脑活动历史）",
+      "description": "启用内置 computer-history 插件与 /settings/chronicle 设置页（仅 macOS），本地记录近期活动并可生成 Skill。",
+      "defaultOverride": null,
+      "risk": "medium",
+      "note": "需要同时在实验开关里开启 chronicle，重载页面后主进程会启用本地记录服务。"
+    },
+    {
+      "id": "1826263232",
+      "title": "电脑操控附带系统音频",
+      "description": "电脑操控运行时支持捕获系统音频上下文（computerAudio，需同时开启电脑操控）。",
+      "defaultOverride": null,
+      "risk": "medium"
+    },
+    {
+      "id": "188145323",
+      "title": "电脑操控画中画浮窗（CUA PiP）",
+      "description": "启用电脑操控任务时的画中画监控浮窗，支持收起或发送到智能伙伴。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "1529702798",
+      "title": "Deep Research 内置插件",
+      "description": "启用应用自带的 deep-research 插件，派发研究子代理执行多轮检索并产出带引用的 DOCX 报告。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "876710843",
+      "title": "Plan 内置技能插件",
+      "description": "启用应用自带的 plan 插件技能，增强规划模式下的任务拆解与执行流程。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "419294242",
+      "title": "macOS Messages 内置插件",
+      "description": "启用内置 messages 插件（仅 macOS，需同时开启电脑操控 1506311413），允许在授权后读写本机信息。",
+      "defaultOverride": null,
+      "risk": "medium"
+    },
+    {
+      "id": "3917895912",
+      "title": "直连 Codex App Tools MCP",
+      "description": "以直连模式启用内置 codex-app-tools MCP，让模型可操控会话（新建/分叉/发消息/切速度/定时任务）。",
+      "defaultOverride": null,
+      "risk": "medium"
+    },
+    {
+      "id": "410262010",
+      "title": "内置浏览器操控（In-App Browser）",
+      "description": "启用应用自带的 browser 插件与内置浏览器侧边栏操控（需配合实验开关 in_app_browser / browser_use）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "410065390",
+      "title": "外部 Chrome 操控",
+      "description": "启用内置 chrome 插件，操控本机已登录状态的 Chrome 标签页与扩展（需配合实验开关 browser_use_external）。",
+      "defaultOverride": null,
+      "risk": "medium"
+    },
+    {
+      "id": "1126370259",
+      "title": "内置浏览器网页批注 API",
+      "description": "允许在内置浏览器网页上直接圈选批注并回传给模型（browser_annotation_api）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "4131705479",
+      "title": "内置浏览器历史记录",
+      "description": "开启内置浏览器的浏览历史记录与历史管理页（/settings/browser-use/history）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "2871250183",
+      "title": "浏览器活动卡片",
+      "description": "在会话流里以活动卡片形式展示内置浏览器的页面操作步骤。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "1256703444",
+      "title": "WebMCP 网页工具接入",
+      "description": "允许内置浏览器自动发现并调用网页声明的 WebMCP 工具。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "2635985366",
+      "title": "Mini 浮窗按需自动恢复",
+      "description": "开启 Mini / 智能伙伴浮窗的 on-demand 模式状态恢复，配合全局快捷键快速呼出与隐身。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "4100906017",
+      "title": "原生听写入口",
+      "description": "开放输入框原生听写能力开关（需配合本地账号或官方登录态，及实验开关 in_app_dictation）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "1244621283",
+      "title": "全局快捷键听写",
+      "description": "开启系统级按住说话 / 单击听写快捷键控制器（需同时开启 4100906017）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "2380644311",
+      "title": "语音与刘海面板快捷键",
+      "description": "解锁语音快捷方式与刘海面板语音命令（voice / voice.shortcuts，需配合实验开关 in_app_voice）。",
+      "defaultOverride": null,
+      "risk": "medium",
+      "note": "实时语音会话本身依赖官方 Realtime 后端；仅需本地浮窗时可在「客户端隐藏设置」直接呼出 Mini 浮窗。"
+    },
+    {
+      "id": "2670279775",
+      "title": "原生 Gateway 登录向导",
+      "description": "开放 Codex 原生的网关 OAuth 登录引导入口（onboarding.gateway-sign-in.rollout）。",
+      "defaultOverride": null,
+      "risk": "low"
+    },
+    {
+      "id": "2301084207",
+      "title": "原生 GCP 登录向导",
+      "description": "开放 Codex 原生的 Google Cloud / Vertex AI 配置向导入口（onboarding.gcp-sign-in.rollout）。",
+      "defaultOverride": null,
       "risk": "low"
     },
     {

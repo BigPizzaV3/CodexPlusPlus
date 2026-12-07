@@ -96,69 +96,6 @@ html[data-language="en"] .extensions-page .lang-en {
   color: #5a6275;
 }
 
-.plaza-pack-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 14px;
-}
-
-.plaza-pack-card {
-  background: #ffffff;
-  border: 1px solid rgba(21, 23, 28, 0.1);
-  border-radius: 14px;
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  box-shadow: 0 2px 10px rgba(21, 23, 28, 0.04);
-}
-
-.plaza-pack-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.plaza-pack-head strong {
-  font-size: 1rem;
-  color: #15171c;
-}
-
-.plaza-pack-tagline {
-  margin: 0;
-  font-size: 0.87rem;
-  line-height: 1.55;
-  color: #525a6c;
-}
-
-.plaza-pack-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.plaza-pack-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
-  border-radius: 999px;
-  background: #f4f6fb;
-  border: 1px solid rgba(21, 23, 28, 0.12);
-  color: #1f2430;
-  text-decoration: none;
-  font-size: 0.82rem;
-  font-weight: 500;
-  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-.plaza-pack-chip:hover {
-  background: rgba(59, 85, 245, 0.1);
-  border-color: rgba(59, 85, 245, 0.45);
-  color: #2940d3;
-}
-
 .plaza-toolbar {
   display: flex;
   flex-wrap: wrap;

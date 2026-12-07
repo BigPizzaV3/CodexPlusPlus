@@ -46,12 +46,18 @@
   /** 一条消息上插槽的挂载位置：操作按钮进原生操作行，装饰放在正文与操作行之间。 */
   function codexPlusMessageSlotHosts(role, node) {
     if (role === "assistant") {
-      const actionRow = node.querySelector(":scope > .turn-action-controls");
-      return { decorationParent: node, decorationBefore: actionRow, actionParent: actionRow?.firstElementChild || null };
+      const actionRow = node.querySelector(":scope > .turn-action-controls")
+        || [...node.children].find((child) => child.querySelector?.("button[aria-label]") && !child.matches?.("[data-codex-plus-ext]"))
+        || null;
+      return { decorationParent: node, decorationBefore: actionRow, actionParent: actionRow?.firstElementChild || actionRow || null };
     }
-    const group = node.querySelector('[class*="group/user-message"]');
+    const group = node.querySelector('[class*="group/user-message"]') || node.querySelector("[data-user-message-bubble]")?.parentElement || null;
     const bubble = group?.querySelector(":scope > [data-user-message-bubble]");
-    const actionRow = group?.querySelector(":scope > .flex-row-reverse");
+    const actionRow = group?.querySelector(":scope > .flex-row-reverse")
+      || (group && bubble
+        ? [...group.children].find((child) => child !== bubble && !child.hasAttribute("data-codex-plus-ext") && child.querySelector?.("button"))
+        : null)
+      || null;
     return {
       decorationParent: group || null,
       decorationBefore: bubble?.nextElementSibling || null,
@@ -150,11 +156,10 @@
   }
 
   function installCodexPlusSlotStyle() {
-    if (document.getElementById("codex-plus-slot-style")) return;
-    const style = document.createElement("style");
-    style.id = "codex-plus-slot-style";
-    markCodexPlusExtensionNode(style, "builtin-message-slots");
-    style.textContent = `[data-codex-plus-message-slot="actions"]{display:contents}
+    if (typeof ensureCodexPlusScopedStyle !== "function") return;
+    ensureCodexPlusScopedStyle(
+      "codex-plus-slot-style",
+      `[data-codex-plus-message-slot="actions"]{display:contents}
       .codex-plus-message-action .codex-plus-ext-icon,.codex-plus-message-action svg{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;font-size:14px;line-height:1}
       .codex-plus-message-decorations{display:flex;flex-direction:column;gap:6px;margin-top:8px;min-width:0}
       .codex-plus-message-decorations[data-role="user"]{align-self:flex-end;align-items:flex-end;max-width:var(--user-chat-width,100%)}
@@ -193,8 +198,9 @@
       [data-codex-plus-ui-slot="approval"]{padding:0 16px 12px}
       [data-codex-plus-ui-slot="activity.after"]{margin:4px 0 2px}
       [data-codex-plus-ui-slot="overlay"]{position:fixed;inset:0;z-index:2147483600;pointer-events:none}
-      [data-codex-plus-ui-slot="overlay"] .codex-plus-ui-slot-item>*{pointer-events:auto}`;
-    document.head.append(style);
+      [data-codex-plus-ui-slot="overlay"] .codex-plus-ui-slot-item>*{pointer-events:auto}`,
+      "builtin-message-slots",
+    );
   }
 
   let codexPlusMessageSlotsRendered = false;

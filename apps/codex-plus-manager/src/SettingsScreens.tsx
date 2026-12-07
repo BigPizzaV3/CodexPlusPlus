@@ -873,7 +873,7 @@ export function GlobalSettingsScreen({
         <CxSection title={t("存放位置")}>
           <CxCard>
             <CxRow
-              detail={<code className="cx-set-path" title={settingsPath}>{settingsPath || "—"}</code>}
+              detail={<code className="cx-set-path" title={settingsPath}>{settingsPath ? settingsPath.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~") : "—"}</code>}
               title={t("配置文件路径")}
               tooltip={t("只迁移 settings.json；日志、备份、Skills 和运行状态仍留在原状态目录。更换后建议重新打开管理器。")}
             >
@@ -956,7 +956,7 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
         ) : null}
         {!shown.length ? <CxEmpty title={entries.length ? t("没有匹配的日志") : t("暂无日志。")} /> : null}
       </CxCard>
-      {logs?.path ? <code className="cx-set-caption">{logs.path}</code> : null}
+      {logs?.path ? <code className="cx-set-caption" title={logs.path}>{logs.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : null}
     </CxSection>
   );
 }

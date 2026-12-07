@@ -64,9 +64,11 @@ fn masks_keep_only_head_and_tail() {
     // 长 Key：前 6 后 4。
     assert_eq!(mask_api_key(KEY_A), "sk-alp…AAAA");
     assert_eq!(mask_api_key(&format!("  {KEY_A}\n")), "sk-alp…AAAA");
-    // 短 Key 按长度少露，露出的不到三分之一。
+    // 短 Key 按长度少露，露出的不到三分之一；凑不出头尾时不露单字（避免出现 "m…"）。
     assert_eq!(mask_api_key("sk-1234567890"), "sk…0");
-    assert_eq!(mask_api_key("abcdefg"), "a…");
+    assert_eq!(mask_api_key("abcdefgh"), "a…h");
+    assert_eq!(mask_api_key("abcdefg"), "••••");
+    assert_eq!(mask_api_key("magpie"), "••••");
     assert_eq!(mask_api_key("abcd"), "••••");
     assert_eq!(mask_api_key(""), "••••");
     for key in [KEY_A, "sk-1234567890", "abcdefghijklmnop"] {

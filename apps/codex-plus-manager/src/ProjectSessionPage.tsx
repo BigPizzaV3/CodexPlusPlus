@@ -252,7 +252,7 @@ export function ProjectSessionPage({
             <ChevronDown size={14} aria-hidden="true" className={open ? "" : "mg-chevron-collapsed"} />
             <strong title={label}>{label}</strong>
             <span className="cx-section-count" title={partial ? tf("本页 {0} 个，这个项目共 {1} 个", [group.sessions.length, group.total!]) : undefined}>{partial ? `${group.sessions.length} / ${group.total}` : group.sessions.length}</span>
-            {group.path ? <small title={group.path}>{group.path}</small> : null}
+            {group.path ? <small title={group.path}>{group.path.replace(/^\/(?:Users|home)\/[^/]+\//, "~/").replace(/^[A-Za-z]:\\Users\\[^\\]+\\/, "~\\")}</small> : null}
           </button>
           {mode === "project" && group.path ? <button type="button" className="mg-icon-button cx-session-relocate" onClick={() => void relocateProject(group.path)} aria-label={tf("重新定位目录：{0}", [group.path])} title={t("重新定位目录：项目文件夹挪了位置时，把这个目录下的全部会话改到新的文件夹")}><FolderSymlink size={15} aria-hidden="true" /></button> : null}
           {selection && mode === "project" && group.path ? <Button className="cx-secondary" disabled={projectLoading !== null} onClick={() => void selectProject(group.path)}>{projectLoading === group.path ? t("读取中…") : t("全选项目")}</Button> : null}

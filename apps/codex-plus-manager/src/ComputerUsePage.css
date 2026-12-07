@@ -23,8 +23,7 @@
 .cu-loading { display:flex; align-items:center; gap:8px; color:hsl(var(--muted-foreground)); font-size:12px; }
 .cu-note { color:hsl(var(--muted-foreground)); font-size:11px; line-height:1.7; }
 .cu-note code { font-family:var(--font-mono,monospace); font-size:10px; }
-.cu-spin { animation:cu-spin 1s linear infinite; }
-@keyframes cu-spin { to { transform:rotate(360deg); } }
+.cu-spin { animation:spin 1s linear infinite; }
 @media (prefers-reduced-motion:reduce) { .cu-spin { animation:none; } }
 @media(max-width:760px) {
   .cu-content { padding:16px; gap:14px; }

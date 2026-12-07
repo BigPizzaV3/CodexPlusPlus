@@ -48,7 +48,7 @@ test("「版本已存在」按后端的 errorCode 判断，不匹配中文错误
 });
 
 test("拓展列表的小细节：头像懒加载、提示行带 role、dsh 复制有反馈", () => {
-  assert.match(read("./ExtensionCard.tsx"), /<img alt="" className="ext-row-avatar" decoding="async" loading="lazy" onError=\{\(\) => setFailed\(true\)\} referrerPolicy="no-referrer" src=\{src\} \/>/);
+  assert.match(read("./ExtensionCard.tsx"), /<img\s+alt=""\s+className="ext-row-avatar"\s+data-loading=\{status !== "loaded" \? "true" : undefined\}\s+decoding="async"\s+loading="lazy"\s+onError=\{\(\) => setStatus\("failed"\)\}\s+onLoad=\{\(\) => setStatus\("loaded"\)\}\s+referrerPolicy="no-referrer"\s+src=\{src\}\s*\/>/);
   for (const file of ["./CommunityExtensionsPanel.tsx", "./CuratedPackages.tsx", "./MyPublishedPanel.tsx"]) {
     const source = read(file);
     assert.match(source, /className="community-ext-notice is-error" role="alert"/, file);

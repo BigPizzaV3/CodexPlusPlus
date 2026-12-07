@@ -11,7 +11,7 @@ import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase
 import { contextEntriesByKind, dedupeContextEntryList, type CodexContextEntries, type CodexContextEntry, type ContextKind } from "./context-config-text";
 import { MAIN_WINDOW_READY_EVENT, parseTrayRequest, TRAY_REQUEST_EVENT, TRAY_RESULT_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppDialogHost, appConfirm } from "./app-dialog";
-import { InstallDialog, request as extensionCommunityRequest, type Prepared as PreparedCommunityExtension } from "./CommunityExtensionsPanel";
+import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensionsPanel";
 import { GatewayNavContext, publishGatewayPayload } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
@@ -158,8 +158,6 @@ import {
   visibleActiveTool,
 } from "./routes";
 import { filterVisibleSessionAgents, filterVisibleSidebarTools, normalizeHiddenSidebarAgents, resolveVisibleSessionTab } from "./sidebar-agents";
-import { CodexMultiLaunchScreen } from "./MultiLaunchScreen";
-import { SessionRepairPanel } from "./SessionRepairPanel";
 import { HomeScreen } from "./HomeScreen";
 import {
   DreamSkinCommunityLinkDialog,
@@ -170,7 +168,6 @@ import {
   UpdateDialog,
 } from "./AppDialogs";
 import { LegacyRelayGatewayHint, ProxySettingsScreen, RelayScreen } from "./RelayScreen";
-import { RelayCommonConfigScreen } from "./RelayEditor";
 import { activeSettingsEntry, AppSidebar, CustomizeTabs, settingsNavEntries } from "./AppSidebar";
 import { lazyNamed, PageFallback, preloadLazyPages } from "./lazy-page";
 import { PageErrorBoundary } from "./page-error-boundary";
@@ -199,6 +196,15 @@ const RequestRetrySettings = lazyNamed(() => import("./SettingsScreens"), "Reque
 const AgentCachePanel = lazyNamed(() => import("./agent-cache"), "AgentCachePanel");
 const OnboardingTour = lazyNamed(() => import("./OnboardingTour"), "OnboardingTour");
 const RequestLogScreen = lazyNamed(() => import("./RequestLogScreen"), "RequestLogScreen");
+const CodexMultiLaunchScreen = lazyNamed(() => import("./MultiLaunchScreen"), "CodexMultiLaunchScreen");
+const RelayCommonConfigScreen = lazyNamed(() => import("./RelayEditor"), "RelayCommonConfigScreen");
+const SessionRepairPanel = lazyNamed(() => import("./SessionRepairPanel"), "SessionRepairPanel");
+const CommunityInstallDialog = lazyNamed(() => import("./CommunityExtensionsPanel"), "InstallDialog");
+
+async function extensionCommunityRequest<T = Record<string, unknown>>(action: string, params?: Record<string, unknown>): Promise<T> {
+  const mod = await import("./CommunityExtensionsPanel");
+  return mod.request<T>(action, params);
+}
 
 /// 多开启动后轮询「就绪/失败」结论的节奏：worker 最长等 90 秒就绪，这里给到 2 分钟。
 const MULTI_LAUNCH_POLL_INTERVAL_MS = 3000;
@@ -4170,11 +4176,13 @@ export function App() {
         />
       ) : null}
       {pendingExtensionPrepared ? (
-        <InstallDialog
-          onCancel={cancelPendingExtensionInstall}
-          onInstall={(enable) => void confirmPendingExtensionInstall(enable)}
-          prepared={pendingExtensionPrepared}
-        />
+        <Suspense fallback={null}>
+          <CommunityInstallDialog
+            onCancel={cancelPendingExtensionInstall}
+            onInstall={(enable) => void confirmPendingExtensionInstall(enable)}
+            prepared={pendingExtensionPrepared}
+          />
+        </Suspense>
       ) : null}
     </div>
     </OpenAgentConfig.Provider>

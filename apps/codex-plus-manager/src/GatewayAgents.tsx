@@ -379,8 +379,10 @@ function AgentRow({
         <div className="cx-row-main">
           <span className="cx-row-icon gw-agent-icon-box">
             <CxStatusIcon tone={!connected ? undefined : diagnostic.tone === "error" ? "danger" : "ok"}>
-              {/* 包一层：CxStatusIcon 把直接子级的 <i> 当状态点，Claude / Grok 的遮罩图标正是 <i>。 */}
-              <span className="gw-agent-glyph"><AgentIcon agent={agent.agent} className="gw-agent-icon" /></span>
+              {/* 包一层：CxStatusIcon 把直接子级的 <i> 当状态点，单色遮罩图标正是 <i>。 */}
+              <span className="gw-agent-glyph">
+                <AgentIcon agent={agent.agent} className="gw-agent-icon" />
+              </span>
             </CxStatusIcon>
           </span>
           <span className="cx-row-copy">

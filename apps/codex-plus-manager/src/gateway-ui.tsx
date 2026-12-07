@@ -120,11 +120,10 @@ export function agentIconIsColor(agent: string): boolean {
 }
 
 /**
- * 网关里 Agent 的图标。Codex 用 Codex 应用自己的彩色图标；Claude Code、Grok 只有黑色单色图，
- * 直接当 <img> 在深色主题里看不见，所以用遮罩按当前文字颜色绘制，跟随主题。
+ * 网关里 Agent 的图标。Codex、Claude Code、Grok 等单色图标用遮罩按当前文字颜色绘制，
+ * 深浅主题下都能看清且风格一致；带 -color 后缀的彩色品牌图原样渲染。
  */
 export function AgentIcon({ agent, className = "" }: { agent: string; className?: string }) {
-  if (agent === "codex") return <img alt="" className={className} src={AGENT_ICONS.codexApp} />;
   const url = AGENT_ICONS[agent];
   if (url && agentIconIsColor(agent)) return <img alt="" className={className} data-agent-icon={agent} src={url} />;
   // 通用 Agent 没有打包图标：用名字首字母。

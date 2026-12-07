@@ -18,6 +18,7 @@ fn good_profile() -> RelayProfile {
     let mut profile = RelayProfile::default();
     profile.id = "relay-good".into();
     profile.name = "测试中转".into();
+    profile.relay_mode = codex_plus_core::settings::RelayMode::PureApi;
     profile.base_url = "https://api.example.com/v1".into();
     profile.api_key = "sk-test-0000000000000000".into();
     profile.model_list = "deepseek-v4-pro[128K]\nqwen3-8b".into();
@@ -240,6 +241,7 @@ fn inactive_profile_gaps_are_not_errors() {
     let mut spare = RelayProfile::default();
     spare.id = "relay-spare".into();
     spare.name = "备用".into();
+    spare.relay_mode = codex_plus_core::settings::RelayMode::PureApi;
     let mut settings = BackendSettings::default();
     settings.relay_profiles_enabled = true;
     settings.relay_profiles = vec![active, spare];

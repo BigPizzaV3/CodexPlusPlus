@@ -306,14 +306,13 @@ impl UserScriptManager {
         )
     }
 
-    /// 原来的打字特效、背景图、用量状态栏、请求状态条也改成了官方拓展包：第一次见到时按旧设置写入配置与启停，迁移过就不再动。
+    /// 原来的打字特效、背景图、请求状态条也改成了官方拓展包：第一次见到时按旧设置写入配置与启停，迁移过就不再动。
+    /// （官方「用量状态栏」已下架，不再写入迁移状态。）
     pub fn migrate_bundled_builtins(&self, settings: &crate::settings::BackendSettings) -> anyhow::Result<()> {
         let (config, enabled) = crate::bundled_extensions::typing_effects_migration(settings);
         self.migrate_bundled(crate::bundled_extensions::TYPING_EFFECTS_KEY, config, enabled)?;
         let (config, enabled) = crate::bundled_extensions::image_overlay_migration(settings);
         self.migrate_bundled(crate::bundled_extensions::IMAGE_OVERLAY_KEY, config, enabled)?;
-        let (config, enabled) = crate::bundled_extensions::usage_statusline_migration(settings);
-        self.migrate_bundled(crate::bundled_extensions::USAGE_STATUSLINE_KEY, config, enabled)?;
         let (config, enabled) = crate::bundled_extensions::proxy_request_status_migration(settings);
         self.migrate_bundled(crate::bundled_extensions::PROXY_REQUEST_STATUS_KEY, config, enabled)?;
         Ok(())

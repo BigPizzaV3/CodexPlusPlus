@@ -23,46 +23,48 @@
 }
 
 /* ──────────────────────────────────────────────────────────────
-   设计令牌
-   深色（Graphite）：近乎中性的石墨灰为基底，层级依次抬升，强调色为靛蓝
-   浅色：以 220 色相的冷白为基底，层级依次压暗
+   设计令牌（单一色板源：中性灰阶，主按钮黑白反相，开关与状态使用语义色）
    ────────────────────────────────────────────────────────────── */
 :root,
+:root.dark,
+:root .dark,
 .dark {
-  --background: 228 10% 5.5%;
-  --foreground: 228 12% 92%;
-  --card: 228 10% 8.5%;
-  --card-foreground: 228 12% 92%;
-  --popover: 228 10% 11%;
-  --popover-foreground: 228 12% 92%;
-  --primary: 238 76% 64%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 228 9% 12.5%;
-  --secondary-foreground: 228 12% 90%;
-  --muted: 228 9% 12%;
-  --muted-foreground: 220 7% 58%;
-  --accent: 228 9% 14.5%;
-  --accent-foreground: 228 12% 92%;
-  --destructive: 356 70% 56%;
+  --background: 240 2% 8.4%;
+  --foreground: 0 0% 90%;
+  --card: 240 3% 11.2%;
+  --card-foreground: 0 0% 90%;
+  --popover: 240 3% 12.5%;
+  --popover-foreground: 0 0% 90%;
+  --primary: 0 0% 94%;
+  --primary-foreground: 240 3% 9%;
+  --secondary: 240 3% 13.5%;
+  --secondary-foreground: 0 0% 88%;
+  --muted: 240 3% 13%;
+  --muted-foreground: 240 2% 54%;
+  --accent: 220 3% 17%;
+  --accent-foreground: 0 0% 94%;
+  --destructive: 0 66% 58%;
   --destructive-foreground: 0 0% 100%;
-  --border: 228 9% 15%;
-  --input: 228 8% 20%;
-  --ring: 239 100% 76%;
-  --shell-bg: 228 10% 5.5%;
-  --sidebar-bg: 228 11% 6.8%;
-  --sidebar-muted: 228 9% 12.5%;
-  --sidebar-border: 228 9% 13%;
-  --surface-raised: 228 9% 11%;
-  --surface-sunken: 228 11% 4.2%;
-  --brand-accent: 239 100% 76%;
-  --brand-accent-2: 268 82% 72%;
-  --switch-track: 228 8% 26%;
-  --switch-thumb: 228 12% 94%;
-  --status-success: 152 48% 53%;
-  --status-warning: 36 88% 59%;
-  --status-error: 355 82% 66%;
+  --border: 240 3% 15.5%;
+  --input: 240 3% 20%;
+  --ring: 0 0% 62%;
+  --shell-bg: 240 2% 8.4%;
+  --sidebar-bg: 240 6% 10%;
+  --sidebar-muted: 220 3% 17%;
+  --sidebar-border: 240 3% 15.5%;
+  --surface-raised: 240 3% 12.5%;
+  --surface-sunken: 240 2% 7%;
+  --brand-accent: 0 0% 82%;
+  --brand-accent-2: 0 0% 70%;
+  --switch-track: 240 3% 24%;
+  --switch-thumb: 0 0% 100%;
+  --switch-on: 144 44% 44%;
+  --status-success: 144 44% 50%;
+  --status-warning: 38 80% 58%;
+  --status-error: 0 72% 64%;
   --hairline: 228 12% 92%;
-  --shadow-color: 228 30% 2%;
+  --shadow-color: 0 0% 0%;
+  --cx-row-divider: 240 3% 15.5%;
   /* 代码着色（config.toml / auth.json 编辑器） */
   --code-key: 349 84% 70%;
   --code-string: 122 44% 62%;
@@ -73,41 +75,45 @@
   --code-punct: 226 12% 58%;
 }
 
+:root.light,
+:root .light,
 .light {
   --background: 0 0% 100%;
-  --foreground: 226 26% 14%;
-  --card: 0 0% 100%;
-  --card-foreground: 226 26% 14%;
+  --foreground: 0 0% 10%;
+  --card: 0 0% 97.3%;
+  --card-foreground: 0 0% 10%;
   --popover: 0 0% 100%;
-  --popover-foreground: 226 26% 14%;
-  --primary: 238 72% 58%;
+  --popover-foreground: 0 0% 10%;
+  --primary: 0 0% 9%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 224 24% 95%;
-  --secondary-foreground: 226 26% 18%;
-  --muted: 224 24% 95.5%;
-  --muted-foreground: 224 12% 44%;
-  --accent: 224 26% 94%;
-  --accent-foreground: 226 26% 16%;
-  --destructive: 358 68% 50%;
+  --secondary: 0 0% 95.5%;
+  --secondary-foreground: 0 0% 12%;
+  --muted: 0 0% 96%;
+  --muted-foreground: 0 0% 42%;
+  --accent: 0 0% 92.5%;
+  --accent-foreground: 0 0% 9%;
+  --destructive: 0 66% 50%;
   --destructive-foreground: 0 0% 100%;
-  --border: 224 18% 89%;
-  --input: 224 16% 85%;
-  --ring: 238 72% 60%;
-  --shell-bg: 224 30% 98.5%;
-  --sidebar-bg: 224 30% 97%;
-  --sidebar-muted: 224 26% 92%;
-  --sidebar-border: 224 20% 90%;
+  --border: 0 0% 90%;
+  --input: 0 0% 85%;
+  --ring: 0 0% 40%;
+  --shell-bg: 0 0% 100%;
+  --sidebar-bg: 0 0% 97.5%;
+  --sidebar-muted: 0 0% 92.5%;
+  --sidebar-border: 0 0% 90%;
   --surface-raised: 0 0% 100%;
-  --surface-sunken: 224 30% 97.5%;
-  --brand-accent: 238 72% 58%;
-  --brand-accent-2: 268 74% 58%;
-  --switch-track: 224 14% 80%;
+  --surface-sunken: 0 0% 97%;
+  --brand-accent: 0 0% 20%;
+  --brand-accent-2: 0 0% 35%;
+  --switch-track: 0 0% 82%;
   --switch-thumb: 0 0% 100%;
-  --status-success: 152 58% 40%;
-  --status-warning: 32 86% 46%;
-  --status-error: 358 68% 52%;
+  --switch-on: 144 50% 40%;
+  --status-success: 144 50% 36%;
+  --status-warning: 32 86% 44%;
+  --status-error: 0 66% 50%;
   --hairline: 226 26% 14%;
-  --shadow-color: 226 30% 62%;
+  --shadow-color: 0 0% 60%;
+  --cx-row-divider: 0 0% 91%;
   /* 代码着色（config.toml / auth.json 编辑器） */
   --code-key: 349 74% 46%;
   --code-string: 122 46% 34%;
@@ -2913,60 +2919,50 @@ input[type="range"]:disabled {
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translateY(-10px);
   }
 
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
 @keyframes relay-detail-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
   }
 
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes relay-editor-enter {
   from {
     opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.992);
   }
 
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes relay-section-enter {
   from {
     opacity: 0;
-    transform: translateY(-4px);
   }
 
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
 @keyframes relay-field-enter {
   from {
     opacity: 0;
-    transform: translateY(5px);
   }
 
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 
@@ -4050,6 +4046,7 @@ select {
 
 .relay-vlm-section > .field-hint,
 .relay-field-user-agent,
+.relay-field-auto-review-model,
 .relay-field-proxy {
   grid-column: 1 / -1;
 }
@@ -4385,13 +4382,8 @@ select {
   border: 2px solid hsl(var(--muted));
   border-top-color: hsl(var(--primary));
   border-radius: 50%;
-  animation: vlm-test-spin 0.7s linear infinite;
+  animation: spin 0.7s linear infinite;
   vertical-align: middle;
-}
-@keyframes vlm-test-spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 .dream-skin-install-progress {
@@ -4936,7 +4928,7 @@ select {
 
 .request-log-detail dl {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
   gap: 8px 18px;
   margin: 0;
 }
@@ -4956,7 +4948,7 @@ select {
 .request-log-detail dd {
   margin: 0;
   font-size: 12px;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .request-log-detail dl > .request-log-attempts {
@@ -6081,7 +6073,6 @@ select {
 @keyframes toast-rise {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.98);
   }
 }
 
@@ -6123,7 +6114,6 @@ select {
 @keyframes modal-rise {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.985);
   }
 }
 

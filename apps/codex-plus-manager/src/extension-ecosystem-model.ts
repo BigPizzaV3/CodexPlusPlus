@@ -6,20 +6,6 @@ export type SafetyProfile = {
   summary: string;
 };
 
-export type StarterPackItem = {
-  repo: string;
-  label: string;
-  note: string;
-};
-
-export type StarterPack = {
-  id: string;
-  title: string;
-  tagline: string;
-  badge: string;
-  items: StarterPackItem[];
-};
-
 export type RemixResult = {
   id: string;
   key: string;
@@ -148,45 +134,32 @@ export function safetyTone(level: SafetyLevel): "ok" | "neutral" | "warn" {
   return "neutral";
 }
 
-/**
- * 精选场景装机包（Starter Packs）：让新用户一眼看懂「万物皆拓展」能怎么玩，
- * 点击任意拓展依然走完整 prepare → 权限确认框流程，不绕过安全确认。
- */
-export const BUILTIN_STARTER_PACKS: StarterPack[] = [
-  {
-    id: "monitor-pack",
-    title: "省钱与用量监控包",
-    tagline: "状态栏看吞吐与缓存、各家 Coding Plan 额度直出、自动给历史图片瘦身",
-    badge: "省钱监控",
-    items: [
-      { repo: "YOUIMARK/codexpp-usage-statusline", label: "用量状态栏", note: "输入框下看速度、缓存命中率与上下文占用" },
-      { repo: "sekiwhat/codexpp-glm-coding-quota", label: "GLM 额度条", note: "实时显示 GLM Coding Plan 5h 与周余量" },
-      { repo: "Bblueye/codexpp-qwen-usage-dashboard", label: "百炼 Qwen 用量", note: "侧栏直看阿里云百炼 Token Plan 余量与趋势" },
-      { repo: "littlewells/codexpp-session-image-slimmer", label: "历史图片瘦身", note: "压缩旧回合图片，降低上下文和请求体积" },
-    ],
-  },
-  {
-    id: "visual-pack",
-    title: "颜控与桌宠氛围包",
-    tagline: "彩虹进度条、流光活动标题、动态壁纸和每次请求夹米饭的桌宠",
-    badge: "视觉美学",
-    items: [
-      { repo: "BigPizzaV3/codexpp-rainbow-context-bar", label: "彩虹上下文条", note: "上下文圆环升级为彩虹渐变进度条" },
-      { repo: "BigPizzaV3/codexpp-rainbow-sidebar-active", label: "运行态彩虹标题", note: "正在思考的会话标题自动流光提示" },
-      { repo: "BigPizzaV3/codexpp-rice-maid-pet", label: "干饭桌宠", note: "每次模型请求夹一口白米饭，可拖动喂饭" },
-      { repo: "luojinghao/codex-live-wallpaper", label: "动态壁纸", note: "支持多源与本地视频的动态背景" },
-    ],
-  },
-  {
-    id: "workflow-pack",
-    title: "高频提效工作流包",
-    tagline: "框选截图直进草稿、快捷选 MCP/Skill、空回复自动续写、完成提醒",
-    badge: "效率工作流",
-    items: [
-      { repo: "fgyuuang/codexpp-composer-screen-capture", label: "聊天框选截图", note: "输入区直接框选桌面截图并插入草稿" },
-      { repo: "MRLEILOVE/codex-quick-picker", label: "MCP / Skill 速选", note: "快速切换和检索常用 MCP 与技能" },
-      { repo: "Benccol062/codex-empty-reply-guard", label: "空回复自动续写", note: "检测静默空回复并自动补发续写" },
-      { repo: "BigPizzaV3/codexpp-request-toasts", label: "请求完成提示", note: "右下角浮层显示模型、耗时、Token 与成败" },
-    ],
-  },
-];
+export const AUTO_COVER_PALETTE_COUNT = 8;
+
+/** 根据名称或仓库稳定映射到 0..7 的自动封面配色槽位，保证同一拓展在各处配色一致。 */
+export function autoCoverPalette(seed: string): number {
+  const input = seed.trim().toLowerCase() || "codex++";
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % AUTO_COVER_PALETTE_COUNT;
+}
+
+/** 拆出自动封面展示用的角标（作者/命名空间）与短标识，避免与卡片主体标题重复。 */
+export function formatAutoCoverLabels(subtitle: string, name: string): { eyebrow: string; slug: string } {
+  const raw = subtitle.trim();
+  const normalizedName = name.trim().toLowerCase();
+  if (raw && raw.includes("/") && !raw.includes(" ")) {
+    const [owner, ...rest] = raw.split("/");
+    const repo = rest.join("/").trim();
+    if (owner && repo) {
+      return { eyebrow: `@${owner}`, slug: repo };
+    }
+  }
+  if (raw && raw.toLowerCase() !== normalizedName) {
+    return { eyebrow: "Codex++", slug: raw };
+  }
+  return { eyebrow: "Codex++", slug: "extension" };
+}

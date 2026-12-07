@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
 import { onTabListKeyDown } from "./tablist-keys";
 import { formatTokens } from "./gateway-model";
+import { Switch } from "./gateway-ui";
 import { announceBackendSettingsChanged } from "./settings-events";
 import { appConfirm } from "./app-dialog";
 import { Menu, MenuItem } from "./ManagementPages";
@@ -621,37 +622,27 @@ export function ClaudeLocalizationScreen(
             detail={t("默认只列窗口不小于默认模型的模型（Claude 的窗口是启动时一份全局值，切到更小的模型不会跟着变小）；打开后池里的聊天模型全列出来，代价是切到小窗口模型可能超上限。")}
             title={t("列出全部模型")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("列出全部模型")}
-                checked={Boolean(local?.config.listAllModels)}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, listAllModels: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{local?.config.listAllModels ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("列出全部模型")}
+              on={Boolean(local?.config.listAllModels)}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, listAllModels: !local.config.listAllModels });
+              }}
+            />
           </CxRow>
           <CxRow
             detail={t("Claude 自带的 Opus、Sonnet、Haiku 等条目不对应任何供应商，选了也会被换成默认模型。打开后选择器里只留共享供应商里的模型；改完需要重新启动本地服务。")}
             title={t("隐藏无供应商的模型")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("隐藏无供应商的模型")}
-                checked={local?.config.hideUnroutedModels ?? true}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, hideUnroutedModels: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{local?.config.hideUnroutedModels ?? true ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("隐藏无供应商的模型")}
+              on={local?.config.hideUnroutedModels ?? true}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, hideUnroutedModels: !(local.config.hideUnroutedModels ?? true) });
+              }}
+            />
           </CxRow>
           </CxCard>
         </div>
@@ -713,52 +704,38 @@ export function ClaudeLocalizationScreen(
               : t("Code 页签用独立目录，请求走 Codex++ 本地服务；平时在命令行 / 3p 模式建的会话要靠会话同步才能打开。")}
             title={t("和命令行共用 ~/.claude")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("和命令行共用 ~/.claude")}
-                checked={local?.config.codeShareHome ?? true}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, codeShareHome: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{(local?.config.codeShareHome ?? true) ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("和命令行共用 ~/.claude")}
+              on={local?.config.codeShareHome ?? true}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, codeShareHome: !(local.config.codeShareHome ?? true) });
+              }}
+            />
           </CxRow>
           <CxRow
             detail={t("启动 Claude 前，把终端、BaoCode 等命令行里建的会话加进左侧列表（已在列表里的、删过的不会重复加）。")}
             title={t("显示命令行会话")}
           >
-            <label className="switch-row compact">
-              <input
-                aria-label={t("显示命令行会话")}
-                checked={local?.config.importCliSessions ?? true}
-                disabled={localDisabled || !local?.supported}
-                onChange={(event) => {
-                  if (local) void configureLocal({ ...local.config, importCliSessions: event.currentTarget.checked });
-                }}
-                type="checkbox"
-              />
-              <span>{(local?.config.importCliSessions ?? true) ? t("已开启") : t("已关闭")}</span>
-              <ToggleVisual />
-            </label>
+            <Switch
+              disabled={localDisabled || !local?.supported}
+              label={t("显示命令行会话")}
+              on={local?.config.importCliSessions ?? true}
+              onToggle={() => {
+                if (local) void configureLocal({ ...local.config, importCliSessions: !(local.config.importCliSessions ?? true) });
+              }}
+            />
           </CxRow>
           <CxRow detail={t("启动 Claude 前同步 3p 模式与完整功能模式的 Code 会话")} title={t("会话同步")}>
             <div className="claude-l10n-actions">
-              <label className="switch-row compact">
-                <input
-                  aria-label={t("会话同步")}
-                  checked={local?.config.sessionSync === true}
-                  disabled={localDisabled || !local?.supported}
-                  onChange={(event) => {
-                    if (local) void configureLocal({ ...local.config, sessionSync: event.currentTarget.checked });
-                  }}
-                  type="checkbox"
-                />
-                <ToggleVisual />
-              </label>
+              <Switch
+                disabled={localDisabled || !local?.supported}
+                label={t("会话同步")}
+                on={local?.config.sessionSync === true}
+                onToggle={() => {
+                  if (local) void configureLocal({ ...local.config, sessionSync: local.config.sessionSync !== true });
+                }}
+              />
               {(() => {
                 const syncDisabled = localDisabled || !local?.supported || Boolean(local?.claudeRunning);
                 const syncTitle = local?.claudeRunning

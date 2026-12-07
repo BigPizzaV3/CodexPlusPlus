@@ -287,9 +287,11 @@ body:has(.tray-panel) {
   gap: 10px;
 }
 
-.tray-panel .tp-codex-top > img {
-  width: 32px;
-  height: 32px;
+.tray-panel .tp-codex-top > img,
+.tray-panel .tp-codex-top > .tp-codex-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--gw-ink);
 }
 
 .tray-panel .tp-codex-name {
@@ -702,7 +704,17 @@ body:has(.tray-panel) {
   padding: 6px 12px;
 }
 
-.tray-panel .tp-log > img {
+.tray-panel .tp-log > img,
+.tray-panel .tp-log .tp-log-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--gw-ink);
+}
+
+.tray-panel .tp-log .tp-log-icon {
   width: 16px;
   height: 16px;
   object-fit: contain;

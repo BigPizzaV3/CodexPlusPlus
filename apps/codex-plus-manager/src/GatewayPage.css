@@ -481,18 +481,19 @@
 
 .gw-avatar-stack {
   display: flex;
+  gap: 4px;
 }
 
 .gw-avatar-stack .gw-avatar {
   width: 28px;
   height: 28px;
-  border: 2px solid var(--gw-card);
+  border: 1px solid hsl(var(--border));
   border-radius: 50%;
   font-size: 10px;
 }
 
 .gw-avatar-stack .gw-avatar + .gw-avatar {
-  margin-left: -8px;
+  margin-left: 0;
 }
 
 /* —— 网关 —— */
@@ -1396,7 +1397,8 @@
 }
 .gw-chart-time-range { display: flex; flex-wrap: wrap; gap: 8px 18px; padding-top: 12px; }
 .gw-chart-time-range label { display: flex; align-items: center; gap: 8px; flex: 1 1 220px; min-width: 0; color: var(--gw-mute); font-size: 12px; }
-.gw-chart-time-range label span { min-width: 58px; font-variant-numeric: tabular-nums; }
+.gw-chart-time-range label span { min-width: 52px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gw-chart-time-range label.gw-chart-time-end span { text-align: right; }
 .gw-chart-time-range input { flex: 1; min-width: 0; cursor: ew-resize; accent-color: var(--gw-accent); }
 
 .gw-chart-axis {
@@ -2857,8 +2859,10 @@ body.gw-sorting * {
 }
 
 .shell .gw-usage-agent {
+  flex: none;
   width: 20px;
   height: 20px;
+  color: var(--gw-ink);
 }
 
 .shell .gw-usage-share {

@@ -6,48 +6,6 @@
   const CACHE_KEY = "codexpp-web-plaza-cache-v1";
   const CACHE_TTL_MS = 10 * 60 * 1000;
 
-  const STARTER_PACKS = [
-    {
-      id: "monitor-pack",
-      titleZh: "省钱与用量监控包",
-      titleEn: "Usage & Cost Monitor Pack",
-      taglineZh: "状态栏看解码速度与缓存命中率、各家 Coding Plan 额度直出、自动给历史图片瘦身。",
-      taglineEn: "Live throughput/cache statusline, Coding Plan quotas, and history image slimmer.",
-      items: [
-        { repo: "YOUIMARK/codexpp-usage-statusline", labelZh: "用量状态栏", labelEn: "Usage Statusline" },
-        { repo: "sekiwhat/codexpp-glm-coding-quota", labelZh: "GLM 额度条", labelEn: "GLM Quota" },
-        { repo: "Bblueye/codexpp-qwen-usage-dashboard", labelZh: "百炼 Qwen 用量", labelEn: "Qwen Dashboard" },
-        { repo: "littlewells/codexpp-session-image-slimmer", labelZh: "历史图片瘦身", labelEn: "Image Slimmer" },
-      ],
-    },
-    {
-      id: "visual-pack",
-      titleZh: "颜控与桌宠氛围包",
-      titleEn: "Visual & Desktop Pet Pack",
-      taglineZh: "彩虹渐变进度条、流光运行态标题、动态壁纸和每次请求夹一口米饭的桌宠。",
-      taglineEn: "Rainbow progress bar, glowing active titles, live wallpaper, and desktop pet.",
-      items: [
-        { repo: "BigPizzaV3/codexpp-rainbow-context-bar", labelZh: "彩虹上下文条", labelEn: "Rainbow Context" },
-        { repo: "BigPizzaV3/codexpp-rainbow-sidebar-active", labelZh: "运行态彩虹标题", labelEn: "Rainbow Sidebar" },
-        { repo: "BigPizzaV3/codexpp-rice-maid-pet", labelZh: "干饭桌宠", labelEn: "Rice Maid Pet" },
-        { repo: "luojinghao/codex-live-wallpaper", labelZh: "动态壁纸", labelEn: "Live Wallpaper" },
-      ],
-    },
-    {
-      id: "workflow-pack",
-      titleZh: "高频提效工作流包",
-      titleEn: "Workflow Productivity Pack",
-      taglineZh: "框选截图直进草稿、快捷选 MCP/Skill、空回复自动续写、请求完成右下角提醒。",
-      taglineEn: "Region screen capture, quick MCP/Skill picker, empty-reply guard, and request toasts.",
-      items: [
-        { repo: "fgyuuang/codexpp-composer-screen-capture", labelZh: "聊天框选截图", labelEn: "Screen Capture" },
-        { repo: "MRLEILOVE/codex-quick-picker", labelZh: "MCP / Skill 速选", labelEn: "Quick Picker" },
-        { repo: "Benccol062/codex-empty-reply-guard", labelZh: "空回复自动续写", labelEn: "Empty Reply Guard" },
-        { repo: "BigPizzaV3/codexpp-request-toasts", labelZh: "请求完成提示", labelEn: "Request Toasts" },
-      ],
-    },
-  ];
-
   function isGitHubAssetUrl(url) {
     if (typeof url !== "string" || !url.startsWith("https://")) return false;
     const host = url.slice(8).split(/[/?#]/)[0] || "";
@@ -164,7 +122,6 @@
   // 供单元测试在 Node 环境直接验证核心逻辑。
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-      STARTER_PACKS,
       resolveAssetUrl,
       computeSafetyProfile,
       isLowQualityEntry,
@@ -358,28 +315,6 @@
     }
   }
 
-  function renderStarterPacks() {
-    const container = document.querySelector("[data-starter-packs]");
-    if (!container) return;
-    container.innerHTML = STARTER_PACKS.map((pack) => `
-      <article class="plaza-pack-card">
-        <div class="plaza-pack-head">
-          <strong>${escapeHtml(pick(pack.titleZh, pack.titleEn))}</strong>
-          <span class="plaza-badge">${pack.items.length} ${pick("个拓展", "exts")}</span>
-        </div>
-        <p class="plaza-pack-tagline">${escapeHtml(pick(pack.taglineZh, pack.taglineEn))}</p>
-        <div class="plaza-pack-chips">
-          ${pack.items.map((item) => `
-            <a class="plaza-pack-chip" href="${escapeHtml(buildInstallDeepLink({ repo: item.repo, channel: "community" }))}" data-pack-repo="${escapeHtml(item.repo)}" title="${escapeHtml(item.repo)}">
-              <span>${escapeHtml(pick(item.labelZh, item.labelEn))}</span>
-              <span aria-hidden="true">↓</span>
-            </a>
-          `).join("")}
-        </div>
-      </article>
-    `).join("");
-  }
-
   function filteredEntries() {
     const query = state.query.trim().toLowerCase();
     let hiddenLowQuality = 0;
@@ -520,7 +455,6 @@
 
   function renderAll() {
     document.title = pick("Codex++ 拓展广场 · 万物皆拓展", "Codex++ Extensions Plaza");
-    renderStarterPacks();
     renderCatalog();
   }
 
@@ -583,7 +517,6 @@
   }
 
   bindEvents();
-  renderStarterPacks();
   void loadCatalog().catch((error) => {
     const countEl = document.querySelector("[data-catalog-count]");
     if (countEl) countEl.textContent = pick(`加载失败：${error.message}`, `Failed to load: ${error.message}`);

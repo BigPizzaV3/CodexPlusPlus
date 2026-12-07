@@ -1,13 +1,13 @@
 // 拓展页（用户脚本、脚本市场、内置拓展）与启动急救页。
 import { invoke } from "@tauri-apps/api/core";
-import { Blocks, Check, Download, Loader2, Palette, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload, Wand2 } from "lucide-react";
+import { Blocks, Check, Download, ExternalLink, Loader2, Palette, Plus, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isGitHubRepositoryHomepage } from "./github-repository";
 import { appConfirm } from "./app-dialog";
 import { DshPluginsPanel } from "./DshPluginsPanel";
-import { CommunityExtensionsPanel, request as communityRequest, type CommunitySort } from "./CommunityExtensionsPanel";
+import { CommunityExtensionsPanel, request as communityRequest, type CommunityMergedBundle, type CommunitySort, type MarketQuickFilter } from "./CommunityExtensionsPanel";
 import { ExtensionRemixDialog, type RemixResult } from "./ExtensionEcosystem";
-import { ExtensionCard, githubAvatar } from "./ExtensionCard";
+import { ExtensionCard, ExtensionCover, ExtensionDetailDialog, githubAvatar, type ExtensionDetailInfo } from "./ExtensionCard";
 import { CuratedPackagesSection } from "./CuratedPackages";
 import { ExtensionPublishDialog } from "./ExtensionPublishDialog";
 import { MyPublishedPanel } from "./MyPublishedPanel";
@@ -311,11 +311,13 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
   const scripts = extensionsForHost(inventory?.scripts ?? [], host);
   const marketScripts = market?.market.scripts ?? [];
   const marketPackages = market?.market.packages ?? [];
-  // 参照 Cursor 的 Customize：一个搜索框管所有筛选（精选 / 社区 / 本地 / 我发布的 / dsh 插件），
-  // 一排筛选胶囊切换来源，列表按「已安装」「可安装」（本地是「已启用」「未启用」）分节。
+  // 参照 Cursor 的 Customize：一个搜索框管所有筛选（市场 / 本地 / 我发布的 / dsh 插件），
+  // 精选与社区合在「市场」同一个已安装 / 可安装双列网格里；本地按「已启用」「未启用」分节。
   const [search, setSearch] = useState("");
-  const [communitySort, setCommunitySort] = useState<CommunitySort>("stars");
-  const [codexPane, setPane] = useState<"market" | "community" | "local" | "mine" | "dsh">("market");
+  const [marketFilter, setMarketFilter] = useState<MarketQuickFilter>("all");
+  const [communityBundle, setCommunityBundle] = useState<CommunityMergedBundle | null>(null);
+  const [communityRefreshNonce, setCommunityRefreshNonce] = useState(0);
+  const [codexPane, setPane] = useState<"market" | "local" | "mine" | "dsh">("market");
   // Claude 下「已安装」里两类一起列：装在页面扩展目录里的（页面扩展和拓展包，格式和扩展市场与 ClaudeMom 相同），
   // 和 Codex++ 拓展目录里适配 Claude 的拓展包（同一个包也给 Codex 用，开关各管各的）。
   const [claudePane, setClaudePane] = useState<"installed" | "market">("installed");
@@ -345,12 +347,69 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
       return haystack.includes(query);
     });
   }, [query, marketScripts]);
+  const curatedRepos = useMemo(
+    () => marketPackages.map((item) => String(item.repo ?? "").toLowerCase()).filter(Boolean),
+    [marketPackages],
+  );
+  const filteredMarketPackages = useMemo(() => {
+    if (marketFilter === "all" || marketFilter === "curated") return marketPackages;
+    if (marketFilter === "withPreview") return marketPackages.filter((pkg) => Boolean(pkg.preview || pkg.screenshots?.length));
+    // 「仅改外观 / 只读本地」按社区安全体检分级筛选；精选包未附带权限明细，避免误判。
+    return [];
+  }, [marketFilter, marketPackages]);
+  const visibleMarketScripts = useMemo(() => {
+    if (marketFilter === "all" || marketFilter === "curated") return filteredMarketScripts;
+    return [];
+  }, [filteredMarketScripts, marketFilter]);
+  // 本地拓展图标：优先包自带 icon，其次匹配市场包/脚本的 icon 或作者 GitHub 头像，找不到才退回默认拼图图标。
+  const localIconFor = useMemo(() => {
+    const repoAvatar = (repoOrUrl?: string | null) => {
+      const m = /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9-]+)\/[A-Za-z0-9._-]+/.exec(String(repoOrUrl ?? "").trim());
+      return m ? `https://github.com/${m[1]}.png?size=64` : "";
+    };
+    const pkgIcons = new Map<string, string>();
+    for (const pkg of marketPackages) {
+      const icon = pkg.icon || repoAvatar(pkg.repo);
+      if (pkg.id && icon) pkgIcons.set(pkg.id, icon);
+    }
+    const scriptIcons = new Map<string, string>();
+    for (const item of marketScripts) {
+      const hp = String(item.homepage ?? "");
+      const icon = item.icon || (hp && !hp.includes("CodexPlusPlusScriptMarket") ? repoAvatar(hp) : "");
+      if (item.id && icon) scriptIcons.set(item.id, icon);
+    }
+    return (script: (typeof scripts)[number]): string => {
+      if (script.package?.icon) return script.package.icon;
+      if (script.package?.id && pkgIcons.has(script.package.id)) return pkgIcons.get(script.package.id)!;
+      if (script.market_id && scriptIcons.has(script.market_id)) return scriptIcons.get(script.market_id)!;
+      const hp = String(script.homepage ?? "");
+      if (hp && !hp.includes("CodexPlusPlusScriptMarket")) return repoAvatar(hp);
+      return "";
+    };
+  }, [marketPackages, marketScripts]);
+  // 本地拓展预览封面：优先匹配精选包或社区列表的 preview，让装完切到「本地」页签也能看到实拍效果图。
+  const localPreviewFor = useMemo(() => {
+    const pkgPreviews = new Map<string, string>();
+    for (const pkg of marketPackages) {
+      const img = pkg.preview || pkg.screenshots?.[0] || "";
+      if (pkg.id && img) pkgPreviews.set(pkg.id, img);
+    }
+    const communityPreviews = communityBundle?.previewById ?? {};
+    return (script: (typeof scripts)[number]): string => {
+      const pkgId = script.package?.id;
+      if (pkgId && pkgPreviews.has(pkgId)) return pkgPreviews.get(pkgId)!;
+      if (pkgId && communityPreviews[pkgId]) return communityPreviews[pkgId];
+      return "";
+    };
+  }, [communityBundle?.previewById, marketPackages]);
   // 用户没手动选排序时跟随数据：清单里每个脚本都标了更新时间就默认「最近更新」，否则保持清单原顺序。
-  const [marketSortChoice, setMarketSortChoice] = useState<ScriptMarketSort | null>(null);
+  const [marketSortChoice, setMarketSortChoice] = useState<ScriptMarketSort | "stars" | null>(null);
   const marketSort = marketSortChoice ?? defaultMarketSort(marketScripts);
+  const curatedSort: ScriptMarketSort = marketSort === "stars" ? "default" : marketSort;
+  const communitySort: CommunitySort = marketSort === "updated" ? "updated" : marketSort === "name" ? "name" : "stars";
   const sortedMarketScripts = useMemo(
-    () => sortMarketScripts(filteredMarketScripts, marketSort),
-    [filteredMarketScripts, marketSort],
+    () => sortMarketScripts(visibleMarketScripts, curatedSort),
+    [visibleMarketScripts, curatedSort],
   );
   const hasMarketUpdateTimes = marketScripts.some((script) => parseMarketTime(script.updatedAt) !== null);
   // market_id -> 本地脚本 key。只用 user 来源的脚本：内置脚本走的是 builtin: 前缀，
@@ -379,6 +438,8 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
     <ScriptRow
       key={`${host}:${script.key}`}
       host={host}
+      iconUrl={localIconFor(script)}
+      previewUrl={localPreviewFor(script)}
       script={script}
       globalEnabled={localEnabled}
       pageStatus={codexHost ? null : claudeStatus[script.key] ?? null}
@@ -414,8 +475,7 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
   );
   const switchLabel = codexHost ? t("启用本地拓展") : t("启用 Claude 拓展");
   const panes = [
-    { id: "market" as const, label: t("精选"), count: marketScripts.length + marketPackages.length },
-    { id: "community" as const, label: t("社区") },
+    { id: "market" as const, label: t("市场"), count: marketScripts.length + marketPackages.length + (communityBundle?.totalCount ?? 0) },
     { id: "local" as const, label: t("本地"), count: scripts.length },
     { id: "mine" as const, label: t("我发布的") },
     // dsh 插件不是又一个拓展来源，而是把 dsh 插件导入成 Codex 的 MCP / Skill。
@@ -433,30 +493,23 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
           label: t("最近更新"),
           title: hasMarketUpdateTimes ? undefined : t("市场清单暂未提供更新时间"),
         },
+        { value: "stars", label: t("星数") },
         { value: "name", label: t("名称") },
       ]}
       size="sm"
       title={t("拓展市场排序")}
       value={marketSort}
     />
-  ) : pane === "community" ? (
-    <AppSelect
-      ariaLabel={t("社区拓展排序")}
-      className="script-market-sort"
-      onChange={(value) => setCommunitySort(value)}
-      options={[
-        { value: "stars", label: t("星数") },
-        { value: "updated", label: t("最近更新") },
-        { value: "name", label: t("名称") },
-      ]}
-      size="sm"
-      title={t("社区拓展排序")}
-      value={communitySort}
-    />
   ) : null;
+  const refreshAllMarket = async () => {
+    setCommunityRefreshNonce((count) => count + 1);
+    await actions.refreshScriptMarket(false, false, true);
+    await actions.refreshCurrent();
+  };
   return (
     <div className="tp-page cx-page user-scripts-page">
       <TopbarActions>
+        {codexHost ? <ExtensionCreatorCard /> : null}
         {codexHost ? <button className="cx-secondary" disabled={reloading} onClick={() => void reload()} title={t("应用本地拓展及开关；旧版脚本可能需要刷新 Codex 页面")} type="button">
           <RefreshCw className={reloading ? "animate-spin" : ""} />
           {t("热重载拓展")}
@@ -466,17 +519,56 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
         </button>}
         {/* 不常用的整体开关收进三点菜单；关着时页面顶部会有一条提示带「启用」。 */}
         <Menu label={t("更多操作")}>
-          <MenuItem onClick={() => void (async () => { await actions.refreshScriptMarket(false, false, true); await actions.refreshCurrent(); })()}>{t("刷新列表")}</MenuItem>
+          <MenuItem onClick={() => void refreshAllMarket()}>{t("刷新列表")}</MenuItem>
           <MenuItem checked={localEnabled} disabled={!inventory} onClick={() => void actions.setUserScriptsEnabled(!localEnabled, host)}>{switchLabel}</MenuItem>
           {codexHost ? <MenuItem checked={skipNextStart} disabled={!inventory} onClick={() => void actions.setUserScriptsSkipNextStart(!skipNextStart)}>{t("下次启动跳过拓展")}</MenuItem> : null}
           {/* 这两个整体开关在「启动急救」页里也有一份（Codex 打不开时从那里一起处理）。 */}
           {codexHost ? <MenuItem onClick={onOpenRescue}>{t("打开启动急救")}</MenuItem> : null}
         </Menu>
       </TopbarActions>
-      <ExtensionsHero host={host} onHostChange={onHostChange} onOpenPluginMarket={codexHost ? onOpenPluginMarket : undefined} />
-      <CxToolbar onQuery={setSearch} placeholder={codexHost ? t("搜索拓展：名称、作者、描述或标签") : t("搜索适配 Claude 的拓展")} query={search}>
-        {codexHost ? <ExtensionCreatorCard /> : null}
-      </CxToolbar>
+      {codexHost ? (
+        /* 对齐「Codex 插件」页顶部：左边胶囊，右边搜索 + 排序 + 刷新；下面一行极简说明。 */
+        <div className="ext-market-head">
+          <CxFilters
+            items={panes}
+            label={t("拓展")}
+            onChange={setPane}
+            trailing={(
+              <CxToolbar onQuery={setSearch} placeholder={t("搜索拓展")} query={search}>
+                {sortControl}
+                <button
+                  aria-label={t("刷新列表")}
+                  className="cx-icon-button"
+                  onClick={() => void refreshAllMarket()}
+                  title={t("刷新列表")}
+                  type="button"
+                >
+                  <RefreshCw aria-hidden="true" />
+                </button>
+              </CxToolbar>
+            )}
+            value={codexPane}
+          />
+          <ExtensionsHero host={host} onHostChange={onHostChange} onOpenPluginMarket={onOpenPluginMarket} />
+        </div>
+      ) : (
+        // 对齐 Codex 拓展页与「Codex 插件」页顶部：一排胶囊 + 右侧圆角搜索框与工具图标，下方一行极简说明。
+        <ClaudePageExtensions
+          delivery={claudeEnhance?.delivery ?? null}
+          onClearSearch={() => setSearch("")}
+          onPageStatus={setClaudeStatus}
+          onSearchChange={setSearch}
+          packageCount={scripts.length}
+          visiblePackageCount={localScripts.length}
+          notify={(title, message, status) => void actions.showMessage(title, message, status === "ok" ? "ok" : "failed")}
+          onOpenUrl={(url) => void actions.openExternalUrl(url)}
+          onPaneChange={setClaudePane}
+          pane={claudePane}
+          search={search}
+        >
+          <ExtensionsHero host={host} onHostChange={onHostChange} />
+        </ClaudePageExtensions>
+      )}
       {/* 顶部最多一条状态提示：整体关闭优先，其次是「下次启动跳过」。 */}
       {pane === "page" || (!codexHost && !scripts.length) ? null : inventory && !localEnabled ? (
         <CxBanner
@@ -492,65 +584,68 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
           <button className="cx-secondary" onClick={() => void actions.setUserScriptsSkipNextStart(false)} type="button">{t("取消跳过")}</button>
         </CxBanner>
       ) : null}
-      {codexHost ? <CxFilters items={panes} label={t("拓展")} onChange={setPane} trailing={sortControl} value={codexPane} /> : (
-        // 和 Codex 一样一排胶囊：已安装 / 扩展市场；页面扩展组件自己管这排胶囊和它那部分列表，
-        // 「已安装」下面接着是 Codex++ 拓展目录里适配 Claude 的拓展包（见下面的 local 分支）。
-        <ClaudePageExtensions
-          delivery={claudeEnhance?.delivery ?? null}
-          onClearSearch={() => setSearch("")}
-          onPageStatus={setClaudeStatus}
-          packageCount={scripts.length}
-          visiblePackageCount={localScripts.length}
-          notify={(title, message, status) => void actions.showMessage(title, message, status === "ok" ? "ok" : "failed")}
-          onOpenUrl={(url) => void actions.openExternalUrl(url)}
-          onPaneChange={setClaudePane}
-          pane={claudePane}
-          search={search}
-        />
-      )}
       {pane === "page" ? null : pane === "market" ? (
-        <CuratedPackagesSection
-          blockedInstalled={market?.market.blockedInstalled ?? []}
-          emptyText={market?.status === "failed" ? market.message : t("正在读取拓展市场…")}
-          hasScripts={marketScripts.length > 0}
-          installedScripts={sortedMarketScripts.filter((script) => script.installed).map(marketRow)}
-          onInstalled={async () => { await actions.reloadUserScripts(); await actions.refreshScriptMarket(false, true); }}
-          onOpenUrl={(url) => void actions.openExternalUrl(url)}
-          packages={marketPackages}
-          search={search}
-          sort={marketSort}
-        >
-          {sortedMarketScripts.filter((script) => !script.installed).map(marketRow)}
-        </CuratedPackagesSection>
-      ) : pane === "community" ? (
-        <CommunityExtensionsPanel onCurated={actions.refreshScriptMarket} search={search} sort={communitySort} onInstalled={actions.reloadUserScripts} onOpenUrl={(url) => void actions.openExternalUrl(url)} />
+        <div className="ext-market-shelves">
+          <CuratedPackagesSection
+            blockedInstalled={market?.market.blockedInstalled ?? []}
+            communityEmptyText={communityBundle?.emptyText}
+            emptyText={market?.status === "failed" ? market.message : marketFilter !== "all" ? t("当前筛选下没有匹配的拓展。") : t("正在读取拓展市场…")}
+            extraAvailable={communityBundle?.availableRows ?? []}
+            extraInstalled={communityBundle?.installedRows ?? []}
+            footerSlot={communityBundle?.hiddenRow}
+            hasScripts={visibleMarketScripts.length > 0}
+            installedScripts={sortedMarketScripts.filter((script) => script.installed).map(marketRow)}
+            noticesSlot={communityBundle?.notices}
+            onInstalled={async () => { await actions.reloadUserScripts(); await actions.refreshScriptMarket(false, true); }}
+            onOpenUrl={(url) => void actions.openExternalUrl(url)}
+            packages={filteredMarketPackages}
+            search={search}
+            sort={curatedSort}
+            topSlot={communityBundle?.bar}
+          >
+            {sortedMarketScripts.filter((script) => !script.installed).map(marketRow)}
+          </CuratedPackagesSection>
+          <CommunityExtensionsPanel
+            embedded
+            excludeRepos={curatedRepos}
+            merged
+            onCurated={actions.refreshScriptMarket}
+            onInstalled={actions.reloadUserScripts}
+            onMergedChange={setCommunityBundle}
+            onOpenUrl={(url) => void actions.openExternalUrl(url)}
+            onQuickFilterChange={setMarketFilter}
+            quickFilter={marketFilter}
+            refreshNonce={communityRefreshNonce}
+            search={search}
+            sort={communitySort}
+          />
+        </div>
       ) : pane === "mine" ? (
         <MyPublishedPanel onOpenUrl={(url) => void actions.openExternalUrl(url)} search={search} />
       ) : pane === "dsh" ? (
         <DshPluginsPanel search={search} />
       ) : (
-        <>
+        <div className="ext-market-shelves">
           {enabledScripts.length ? (
-            <CxSection count={enabledScripts.length} title={codexHost ? t("已启用") : t("Codex++ 拓展包")}>
-              <CxCard>{enabledScripts.map(scriptRow)}</CxCard>
+            <CxSection className="ext-market-shelf" count={enabledScripts.length} title={codexHost ? t("已启用") : t("Codex++ 拓展包")}>
+              <div className="ext-market-grid">{enabledScripts.map(scriptRow)}</div>
             </CxSection>
           ) : null}
           {idleScripts.length ? (
-            <CxSection count={idleScripts.length} title={codexHost ? t("未启用") : t("Codex++ 拓展包 · 未启用")}>
-              <CxCard>{idleScripts.map(scriptRow)}</CxCard>
+            <CxSection className="ext-market-shelf" count={idleScripts.length} title={codexHost ? t("未启用") : t("Codex++ 拓展包 · 未启用")}>
+              <div className="ext-market-grid">{idleScripts.map(scriptRow)}</div>
             </CxSection>
           ) : null}
           {/* Claude 下空列表由页面扩展那部分说（两类都没有时它给出「浏览扩展市场」）。 */}
           {codexHost && !localScripts.length ? (
-            <CxCard>
-              <CxEmpty title={query ? t("没有匹配的拓展。") : t("还没有本地拓展。")}>
-                {query ? <button className="cx-secondary" onClick={() => setSearch("")} type="button">{t("清除搜索")}</button>
-                  : <button className="cx-secondary" onClick={() => setPane("market")} type="button">{t("浏览精选")}</button>}
-              </CxEmpty>
-            </CxCard>
+            <div className="ext-market-empty" role="status">
+              <span>{query ? t("没有匹配的拓展。") : t("还没有本地拓展。")}</span>{" "}
+              {query ? <button className="cx-link" onClick={() => setSearch("")} type="button">{t("清除搜索")}</button>
+                : <button className="cx-link" onClick={() => setPane("market")} type="button">{t("浏览市场")}</button>}
+            </div>
           ) : null}
           {codexHost && inventory?.builtins?.length ? <BuiltinExtensionsSummary builtins={inventory.builtins} /> : null}
-        </>
+        </div>
       )}
     </div>
   );
@@ -588,6 +683,7 @@ function MarketScriptCard({
   installing?: boolean;
   onInstall?: () => void;
 }) {
+  const [detailOpen, setDetailOpen] = useState(false);
   // 「未安装」是默认状态：满屏同一个徽标只是噪音，只给已安装 / 可更新打标。
   const status = script.updateAvailable ? t("可更新") : script.installed ? tf("已安装 {0}", [script.installedVersion]) : null;
   const isGitHubHomepage = script.homepage ? isGitHubRepositoryHomepage(script.homepage) : false;
@@ -600,11 +696,48 @@ function MarketScriptCard({
   // 已安装且是最新版时不再给按钮（重新安装收进菜单），未安装 / 可更新时右侧一个按钮。
   const showInstall = !script.installed || script.updateAvailable;
   const triggerInstall = onInstall ?? (() => void actions.installMarketScript(script.id));
+  const detailInfo: ExtensionDetailInfo | null = detailOpen ? {
+    name: script.name,
+    subtitle: [script.author || t("未知作者"), t("精选")].filter(Boolean).join(" · "),
+    icon,
+    badges: <CxBadge>{t("精选")}</CxBadge>,
+    description: script.description,
+    metadata: [
+      { label: t("版本"), value: `v${script.version}` },
+      { label: t("更新时间"), value: updatedText || script.updatedAt || "" },
+      { label: t("主页"), value: script.homepage ? <button className="ext-detail-repo-link" onClick={() => void actions.openExternalUrl(script.homepage)} type="button">{homepageRepo || script.homepage}<ExternalLink size={12} /></button> : "" },
+      { label: t("已安装"), value: script.installed ? script.installedVersion || t("已安装") : "" },
+    ],
+    tags: script.tags,
+    actions: (
+      <>
+        {script.homepage ? (
+          <button className="cx-secondary" onClick={() => void actions.openExternalUrl(script.homepage)} type="button">
+            <ExternalLink aria-hidden="true" />{isGitHubHomepage ? "GitHub" : t("主页")}
+          </button>
+        ) : null}
+        {installedKey ? (
+          <button className="cx-secondary plugin-market-uninstall" disabled={installing} onClick={() => { setDetailOpen(false); void actions.deleteUserScript(installedKey); }} type="button">
+            <Trash2 aria-hidden="true" />{t("卸载")}
+          </button>
+        ) : null}
+        {showInstall ? (
+          <button className="cx-primary" disabled={installing} onClick={() => { setDetailOpen(false); triggerInstall(); }} type="button">
+            <Download aria-hidden="true" />{script.updateAvailable ? t("更新") : t("安装")}
+          </button>
+        ) : null}
+      </>
+    ),
+  } : null;
   return (
+    <>
     <ExtensionCard
+      coverBadge={<CxBadge>{t("脚本")}</CxBadge>}
       description={script.description}
+      footMeta={[script.author, script.version ? `v${script.version}` : ""].filter(Boolean).join(" · ") || script.id}
       icon={icon}
       link={script.homepage ? { url: script.homepage, text: isGitHubHomepage ? tf("在 GitHub 上支持作者：{0}", [script.name]) : t("主页") } : null}
+      subtitle={script.homepage ? script.homepage.replace(/^https?:\/\/(www\.)?github\.com\//i, "").replace(/^https?:\/\/(www\.)?/i, "").replace(/\/$/, "") : (script.author || script.id)}
       menu={
         <>
           {script.installed && !script.updateAvailable ? (
@@ -621,18 +754,34 @@ function MarketScriptCard({
       }
       meta={meta}
       name={script.name}
+      onOpenDetail={() => setDetailOpen(true)}
       onOpenUrl={(url) => void actions.openExternalUrl(url)}
       primary={
         showInstall ? (
-          <button className="cx-secondary" disabled={installing} onClick={triggerInstall} type="button">
-            {installing ? <Loader2 className="animate-spin" /> : <Download />}
-            {installing ? (script.updateAvailable ? t("更新中…") : t("安装中…")) : script.updateAvailable ? t("更新") : t("安装")}
+          <button
+            aria-label={script.updateAvailable ? tf("更新 {0}", [script.name]) : tf("安装 {0}", [script.name])}
+            className="cx-icon-button ext-market-row-action ext-install-pill"
+            data-variant={script.updateAvailable ? "update" : undefined}
+            disabled={installing}
+            onClick={triggerInstall}
+            title={installing ? (script.updateAvailable ? t("更新中…") : t("安装中…")) : script.updateAvailable ? t("更新") : t("安装")}
+            type="button"
+          >
+            {installing ? <Loader2 className="animate-spin" /> : script.updateAvailable ? <Download /> : <Plus />}
+            <span>{installing ? (script.updateAvailable ? t("更新中") : t("安装中")) : script.updateAvailable ? t("更新") : t("安装")}</span>
           </button>
-        ) : null
+        ) : (
+          <span aria-label={t("已安装")} className="ext-market-row-action ext-market-row-installed ext-install-pill" title={status ?? t("已安装")}>
+            <Check aria-hidden="true" />
+            <span>{t("已安装")}</span>
+          </span>
+        )
       }
-      status={status ? { text: status, highlight: script.updateAvailable } : null}
+      status={script.updateAvailable ? { text: t("可更新"), highlight: true } : null}
       tags={script.tags}
     />
+    <ExtensionDetailDialog detail={detailInfo} onClose={() => setDetailOpen(false)} />
+    </>
   );
 }
 
@@ -855,8 +1004,8 @@ function managerRouteLabel(id: string): string {
 /// 本地脚本一行：名称 / 来源 / 开关 + 状态 / 操作。
 /// 以前「启用 / 关闭」和 loaded / disabled 各占一列、还另有启用按钮，三处说同一件事（#2781）；
 /// 现在开关直接放进状态列，状态只补充开关之外的信息（是否真正加载、失败原因）。
-function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPageAvailable = false, overrideConflicts = [] }: {
-  host: ExtensionHost; script: NonNullable<UserScriptInventory["scripts"]>[number]; globalEnabled: boolean; pageStatus?: ClaudePageStatus | null; actions: Actions;
+function ScriptRow({ host, iconUrl = "", previewUrl = "", script, globalEnabled, pageStatus, actions, managerPageAvailable = false, overrideConflicts = [] }: {
+  host: ExtensionHost; iconUrl?: string; previewUrl?: string; script: NonNullable<UserScriptInventory["scripts"]>[number]; globalEnabled: boolean; pageStatus?: ClaudePageStatus | null; actions: Actions;
   /** 这个拓展的管理器页面当前可用（启用中、清单无误、总开关开着；和侧栏入口同一个判断）。 */
   managerPageAvailable?: boolean;
   /** 声明了顶替、但被先声明的拓展抢先的管理器页面：`by` 是抢先那个拓展的名字。 */
@@ -866,6 +1015,12 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
   const claude = claudeParts(script);
   const enabled = extensionEnabledForHost(script, host);
   const isPackage = script.kind === "package";
+  const version = script.package?.version || script.version || "";
+  const sourceKind = script.market_id
+    ? t("市场")
+    : isPackage
+      ? t("拓展包")
+      : script.source === "builtin" ? t("内置") : t("用户");
   const source = script.market_id
     ? tf("市场 · {0}", [script.version || t("未知版本")])
     : isPackage
@@ -891,6 +1046,9 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
   const canPublish = codexHost && isPackage && script.source === "user" && !!script.package?.id;
   const [publishOpen, setPublishOpen] = useState(false);
   const [remixOpen, setRemixOpen] = useState(false);
+  const [iconFailed, setIconFailed] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
+  useEffect(() => { setIconFailed(false); }, [iconUrl]);
   const displayName = localizedPackageText(script.package?.locales, "title", script.name);
   const displayDescription = localizedPackageText(script.package?.locales, "description", script.package?.description ?? "");
   // 拓展声明的能力，排成一行小标签；警示类（资源超限、顶替管理器页面被别的拓展抢先）用警告色。
@@ -954,69 +1112,167 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
   const stateTone = state === "loaded" ? "ok" : state === "failed" ? "danger" : state === "off" ? "off" : "warn";
   // 开关本身已经说明「开 / 关」，状态文字只在开关之外还有话说时显示（未加载、失败、整体关闭）。
   const quietState = state === "loaded" || state === "off";
-  return (
-    <>
-    <CxRow
-      badges={
-        <>
-          <CxBadge>{source}</CxBadge>
-          {warnTags.map((tag) => <CxBadge key={tag.text} title={tag.title ?? tag.text} tone="warn">{tag.badge ?? tag.text}</CxBadge>)}
-        </>
-      }
-      className="ext-local-row"
-      detail={detailText ? <span title={detailHover}>{detailText}</span> : undefined}
-      icon={<CxStatusIcon tone={stateTone}><Puzzle /></CxStatusIcon>}
-      muted={!enabled}
-      title={displayName}
-    >
-      <span className="user-script-state-label" data-state={state} hidden={quietState || undefined} title={stateHint}>{label}</span>
-      {hasSettings ? (
-        <button
-          type="button"
-          className="mg-icon-button"
-          title={configOpen ? t("收起设置") : t("设置")}
-          aria-label={tf("{0} 设置", [displayName])}
-          aria-expanded={configOpen}
-          data-active={configOpen || undefined}
-          onClick={() => setConfigOpen((open) => !open)}
-        >
-          <Settings size={16} />
+  const expanded = Boolean((panelOpen && managerPage) || (configOpen && hasSettings));
+  const resolvedIcon = iconUrl && !iconFailed ? iconUrl : "";
+  const localDetail: ExtensionDetailInfo | null = detailOpen ? {
+    name: displayName,
+    subtitle: [source, label].filter(Boolean).join(" · "),
+    icon: resolvedIcon || undefined,
+    badges: (
+      <>
+        <CxBadge>{source}</CxBadge>
+        {warnTags.map((tag) => <CxBadge key={tag.text} title={tag.title ?? tag.text} tone="warn">{tag.badge ?? tag.text}</CxBadge>)}
+      </>
+    ),
+    description: displayDescription || detailText || t("暂无描述。"),
+    images: previewUrl ? [previewUrl] : undefined,
+    metadata: [
+      { label: t("状态"), value: stateHint ? `${label} — ${stateHint}` : label },
+      { label: t("标识"), value: script.package?.id || script.key },
+      { label: t("版本"), value: script.package?.version || script.version || "" },
+      { label: t("能力声明"), value: plainTags.length ? plainTags.map((tag) => tag.text).join("、") : "" },
+      { label: t("主页"), value: script.homepage ? <button className="ext-detail-repo-link" onClick={() => void actions.openExternalUrl(script.homepage!)} type="button">{script.homepage}<ExternalLink size={12} /></button> : "" },
+    ],
+    actions: (
+      <>
+        {hasSettings ? (
+          <button className="cx-secondary" onClick={() => { setDetailOpen(false); setConfigOpen((open) => !open); }} type="button">
+            <Settings aria-hidden="true" />{configOpen ? t("收起设置") : t("设置")}
+          </button>
+        ) : null}
+        {managerPage ? (
+          <button className="cx-secondary" onClick={() => { setDetailOpen(false); setPanelOpen((open) => !open); }} type="button">
+            <AppWindow aria-hidden="true" />{panelOpen ? t("收起面板") : t("打开面板")}
+          </button>
+        ) : null}
+        {canPublish ? (
+          <button className="cx-secondary" onClick={() => { setDetailOpen(false); setRemixOpen(true); }} type="button">
+            <Wand2 aria-hidden="true" />{t("用 AI 改造（Remix）")}
+          </button>
+        ) : null}
+        {canDelete ? (
+          <button className="cx-secondary plugin-market-uninstall" onClick={() => { setDetailOpen(false); void actions.deleteUserScript(script.key); }} type="button">
+            <Trash2 aria-hidden="true" />{t("删除")}
+          </button>
+        ) : null}
+        <button className="cx-primary" onClick={() => { setDetailOpen(false); void actions.setUserScriptEnabled(script.key, !enabled, host); }} type="button">
+          {enabled ? t("关闭该拓展") : t("启用该拓展")}
         </button>
-      ) : null}
-      <label className="relay-bare-switch" title={enabled ? t("关闭该拓展") : t("启用该拓展")}>
-        <input
-          aria-label={tf("启用 {0}", [script.name])}
-          checked={enabled}
-          onChange={() => void actions.setUserScriptEnabled(script.key, !enabled, host)}
-          type="checkbox"
+      </>
+    ),
+  } : null;
+  const localSub = script.package?.id || script.key;
+  const originLabel = script.source === "builtin" ? t("官方") : script.source === "user" ? t("用户") : "";
+  const localFootMeta = [!quietState ? label : "", version ? `v${version}` : "", originLabel].filter(Boolean).join(" · ");
+  return (
+    <div className="ext-market-row-wrap" data-expanded={expanded || undefined}>
+    <div className="ext-market-row ext-local-row ext-cover-card" data-muted={!enabled || undefined}>
+      <button
+        aria-label={tf("查看拓展 {0} 的详情", [displayName])}
+        className="ext-market-row-main"
+        onClick={() => setDetailOpen(true)}
+        title={detailHover || undefined}
+        type="button"
+      >
+        <ExtensionCover
+          badge={
+            state === "failed"
+              ? <CxBadge tone="danger">{label}</CxBadge>
+              : !quietState
+                ? <CxBadge tone="warn">{label}</CxBadge>
+                : <CxBadge>{sourceKind}</CxBadge>
+          }
+          name={displayName}
+          preview={previewUrl || undefined}
+          seed={script.package?.id || script.key || displayName}
+          subtitle={localSub}
         />
-        <ToggleVisual />
-      </label>
-      {canPublish || canDelete || managerPage ? (
-        <Menu label={tf("{0} 的更多操作", [displayName])}>
-          {managerPage ? (
-            <MenuItem onClick={() => setPanelOpen((open) => !open)}>
-              <span className="user-script-menu-item"><AppWindow className="h-4 w-4" />{panelOpen ? t("收起面板") : t("打开面板")}</span>
-            </MenuItem>
+        <span className="ext-cover-body">
+          <span className="ext-cover-head">
+            <span aria-hidden="true" className="ext-local-icon-shell">
+              <span className="ext-market-icon">
+                {resolvedIcon ? (
+                  <img alt="" className="ext-row-avatar" decoding="async" loading="lazy" onError={() => setIconFailed(true)} referrerPolicy="no-referrer" src={resolvedIcon} />
+                ) : (
+                  <Puzzle />
+                )}
+              </span>
+              <i className="ext-local-status-dot" data-tone={stateTone} />
+            </span>
+            <span className="ext-market-row-text">
+              <span className="ext-market-row-title">
+                <strong title={displayName}>{displayName}</strong>
+              </span>
+              {warnTags.length ? (
+                <span className="ext-market-row-badges">
+                  {warnTags.map((tag) => <CxBadge key={tag.text} title={tag.title ?? tag.text} tone="warn">{tag.badge ?? tag.text}</CxBadge>)}
+                </span>
+              ) : null}
+            </span>
+          </span>
+          <span className="ext-market-row-description" title={detailHover || undefined}>
+            {detailText || t("暂无描述。")}
+          </span>
+        </span>
+      </button>
+      <div className="ext-market-row-controls">
+        <span className="ext-cover-meta" title={stateHint || localFootMeta}>
+          <span className="user-script-state-label" data-state={state} hidden={quietState || undefined} title={stateHint}>{label}</span>
+          {quietState ? localFootMeta : null}
+        </span>
+        <span className="ext-cover-actions">
+          {hasSettings ? (
+            <button
+              type="button"
+              className="mg-icon-button"
+              title={configOpen ? t("收起设置") : t("设置")}
+              aria-label={tf("{0} 设置", [displayName])}
+              aria-expanded={configOpen}
+              data-active={configOpen || undefined}
+              onClick={() => setConfigOpen((open) => !open)}
+            >
+              <Settings size={16} />
+            </button>
           ) : null}
-          {canPublish ? (
-            <>
-              <MenuItem onClick={() => setRemixOpen(true)}>
-                <span className="user-script-menu-item"><Wand2 className="h-4 w-4" />{t("用 AI 改造（Remix）")}</span>
-              </MenuItem>
-              <MenuItem onClick={() => setPublishOpen(true)}>
-                <span className="user-script-menu-item"><Upload className="h-4 w-4" />{t("发布到 GitHub")}</span>
-              </MenuItem>
-            </>
+          <label className="relay-bare-switch" title={enabled ? t("关闭该拓展") : t("启用该拓展")}>
+            <input
+              aria-label={tf("启用 {0}", [script.name])}
+              checked={enabled}
+              onChange={() => void actions.setUserScriptEnabled(script.key, !enabled, host)}
+              type="checkbox"
+            />
+            <ToggleVisual />
+          </label>
+          {canPublish || canDelete || managerPage ? (
+            <span className="ext-market-row-more">
+              <Menu label={tf("{0} 的更多操作", [displayName])}>
+                {managerPage ? (
+                  <MenuItem onClick={() => setPanelOpen((open) => !open)}>
+                    <span className="user-script-menu-item"><AppWindow className="h-4 w-4" />{panelOpen ? t("收起面板") : t("打开面板")}</span>
+                  </MenuItem>
+                ) : null}
+                {canPublish ? (
+                  <>
+                    <MenuItem onClick={() => setRemixOpen(true)}>
+                      <span className="user-script-menu-item"><Wand2 className="h-4 w-4" />{t("用 AI 改造（Remix）")}</span>
+                    </MenuItem>
+                    <MenuItem onClick={() => setPublishOpen(true)}>
+                      <span className="user-script-menu-item"><Upload className="h-4 w-4" />{t("发布到 GitHub")}</span>
+                    </MenuItem>
+                  </>
+                ) : null}
+                {canDelete ? (
+                  <MenuItem danger onClick={() => void actions.deleteUserScript(script.key)}>
+                    <span className="user-script-menu-item"><Trash2 className="h-4 w-4" />{t("删除")}</span>
+                  </MenuItem>
+                ) : null}
+              </Menu>
+            </span>
           ) : null}
-          {canDelete ? (
-            <MenuItem danger onClick={() => void actions.deleteUserScript(script.key)}>
-              <span className="user-script-menu-item"><Trash2 className="h-4 w-4" />{t("删除")}</span>
-            </MenuItem>
-          ) : null}
-        </Menu>
-      ) : <span className="user-script-menu-spacer" aria-hidden="true" />}
-    </CxRow>
+        </span>
+      </div>
+    </div>
+    <ExtensionDetailDialog detail={localDetail} onClose={() => setDetailOpen(false)} />
     {publishOpen && script.package?.id ? (
       <ExtensionPublishDialog id={script.package.id} onClose={() => setPublishOpen(false)} onOpenUrl={(url) => void actions.openExternalUrl(url)} />
     ) : null}
@@ -1059,6 +1315,6 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
         }}
       /></div>
     ) : null}
-    </>
+    </div>
   );
 }

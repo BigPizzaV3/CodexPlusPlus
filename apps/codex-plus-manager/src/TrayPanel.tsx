@@ -64,7 +64,7 @@ import {
   maskAccountName,
   visibleOwnModels,
 } from "./gateway-model";
-import { AGENT_ICONS, APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gateway-ui";
+import { APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gateway-ui";
 import { HubTopology } from "./HubOverview";
 import type { HubLink } from "./hub-overview-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
@@ -543,7 +543,7 @@ function HomeTab({
     <>
       <div className="tp-card tp-codex">
         <div className="tp-codex-top">
-          <img alt="" src={AGENT_ICONS.codexApp} />
+          <AgentIcon agent="codex" className="tp-codex-icon" />
           <div className="tp-codex-name">
             <strong>Codex</strong>
             <small>{overview?.codex_version ? `v${overview.codex_version}` : state === "missing" ? t("没有找到 Codex 应用") : "—"}</small>
@@ -820,7 +820,9 @@ function GatewayTab({
             const tokens = entry.usage ? `${formatTokens(entry.usage.inputTokens)} → ${formatTokens(entry.usage.outputTokens)}` : "";
             return (
               <div className="tp-log" key={entry.id}>
-                <img alt="" data-agent-icon={agent} src={AGENT_ICONS[agent === "codex" ? "codexApp" : agent] ?? AGENT_ICONS.codexApp} title={agentName(agent)} />
+                <span className="tp-log-icon-wrap" title={agentName(agent)}>
+                  <AgentIcon agent={agent} className="tp-log-icon" />
+                </span>
                 <div className="tp-log-main">
                   <strong>{groupDisplayName(payload, entry.upstreamModel || entry.model || "") ?? (entry.upstreamModel || entry.model || "—")}</strong>
                   <small>{[maskAccountName(entry.relayName ?? ""), tokens, entry.durationMs ? `${(entry.durationMs / 1000).toFixed(1)}s` : ""].filter(Boolean).join(" · ")}</small>

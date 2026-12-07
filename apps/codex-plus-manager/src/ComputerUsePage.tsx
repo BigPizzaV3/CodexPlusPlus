@@ -131,12 +131,17 @@ function onRadioGroupKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
   radios[next]?.focus();
   radios[next]?.click();
 }
-// 配置路径通常很长，保留首尾两段比整体省略更能看清是哪个客户端。
+// 把本机用户家目录缩成 ~/，再按需要保留首尾两段，比直接截断更易读。
+const shortenHomePath = (value: string) => value
+  .replace(/^\/(?:Users|home)\/[^/]+\//, "~/")
+  .replace(/^[A-Za-z]:\\Users\\[^\\]+\\/, "~\\");
+
 const elidePath = (value: string, limit = 52) => {
-  if (value.length <= limit) return value;
+  const short = shortenHomePath(value);
+  if (short.length <= limit) return short;
   const head = Math.ceil(limit * 0.45);
   const tail = limit - head - 1;
-  return `${value.slice(0, head)}…${value.slice(-tail)}`;
+  return `${short.slice(0, head)}…${short.slice(-tail)}`;
 };
 /** 列表行的图标：借用「本地服务」里同一个客户端的图标，没有打包图标的显示首字母。 */
 const cuAgentIcon: Record<CuTargetId, string> = {
@@ -582,7 +587,7 @@ function ComputerUseMacPage() {
         ? t("接入后重启对应客户端。JS 方式下桌面与浏览器都用 mcp__codex-plus-cu__js，codex-plus-browser 不提供工具。")
         : t("接入后重启对应客户端，工具名以 mcp__codex-plus-cu__ 与 mcp__codex-plus-browser__ 开头。");
     // 「接入后重启客户端、工具名」这段注脚收进右侧小字的悬停，卡片下面不再多一段话。
-    return <CxSection aside={<span title={restartNote}>{t("对新开的客户端会话生效")}</span>} title={t("codex-plus-cu 设置")}>
+    return <CxSection aside={<span title={restartNote}>{t("对新开的客户端会话生效")}</span>} title={t("运行引擎设置")}>
       <CxCard>
         <CxRow
           badges={status ? <CxBadge tone={found ? "ok" : "warn"}>{found ? t("可用") : t("未找到")}</CxBadge> : null}
@@ -1014,20 +1019,20 @@ function ComputerUseMacPage() {
             />
             {cuPackage === "claude" ? <>
               <CxRow
-                detail={hasValue(status?.claudeAppPath) ? <code className="cx-set-path" title={status?.claudeAppPath}>{status?.claudeAppPath}</code> : "—"}
+                detail={hasValue(status?.claudeAppPath) ? <code className="cx-set-path" title={status?.claudeAppPath}>{shortenHomePath(status!.claudeAppPath!)}</code> : "—"}
                 title={t("包路径")}
               />
               <CxRow detail={hasValue(status?.claudeAppVersion) ? <code className="cx-set-path">{status?.claudeAppVersion}</code> : "—"} title={t("应用版本")} />
-              <CxRow detail={hasValue(status?.claudeNodePath) ? <code className="cx-set-path" title={status?.claudeNodePath}>{status?.claudeNodePath}</code> : "—"} title={t("Node 运行时")} />
+              <CxRow detail={hasValue(status?.claudeNodePath) ? <code className="cx-set-path" title={status?.claudeNodePath}>{shortenHomePath(status!.claudeNodePath!)}</code> : "—"} title={t("Node 运行时")} />
               <CxRow detail={<code className="cx-set-path">computer_use.node · claude-native-binding.node</code>} title={t("原生模块")} />
             </> : <>
               <CxRow
-                detail={hasValue(status?.appPath) ? <code className="cx-set-path" title={status?.appPath}>{status?.appPath}</code> : "—"}
+                detail={hasValue(status?.appPath) ? <code className="cx-set-path" title={status?.appPath}>{shortenHomePath(status!.appPath!)}</code> : "—"}
                 title={t("应用路径")}
               />
               <CxRow detail={hasValue(status?.packageVersion) ? <code className="cx-set-path">{status?.packageVersion}</code> : "—"} title="@oai/cua-repl" />
               <CxRow detail={<code className="cx-set-path">SkyComputerUseClient</code>} title={t("CU server")} />
-              <CxRow detail={hasValue(status?.servicePath) ? <code className="cx-set-path" title={status?.servicePath}>{status?.servicePath}</code> : "—"} title={t("CU 服务路径")} />
+              <CxRow detail={hasValue(status?.servicePath) ? <code className="cx-set-path" title={status?.servicePath}>{shortenHomePath(status!.servicePath!)}</code> : "—"} title={t("CU 服务路径")} />
             </>}
           </CxCard>
         </CxSection>

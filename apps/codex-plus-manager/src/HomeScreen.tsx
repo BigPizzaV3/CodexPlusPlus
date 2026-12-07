@@ -298,7 +298,10 @@ export function HomeScreen({
   // 薄型概览条：复用首页已在拉的用量和本地服务状态，不引入额外请求或大模块。
   const todayCalls = usage?.totals.calls ?? 0;
   const todayCost = costText(usage?.costs);
-  const todayTokens = usage?.totals ? formatTokens(usage.totals.inputTokens + usage.totals.outputTokens) : "";
+  const totalTodayTokens = usage?.totals ? usage.totals.inputTokens + usage.totals.outputTokens : 0;
+  const todayTokens = usage?.totals
+    ? (totalTodayTokens > 0 ? tf("{0} tokens", [formatTokens(totalTodayTokens)]) : t("0 tokens"))
+    : "";
   const usageSub = todayCalls > 0
     ? (todayCost || todayTokens)
     : (gatewayInUse ? t("今日暂无调用") : t("经本地服务统计"));
@@ -308,7 +311,7 @@ export function HomeScreen({
     ? tf("端口 {0}", [gateway?.port ?? 0])
     : t("直连模式");
   const serviceSub = serviceRunning
-    ? tf("{0} 家供应商 · {1} 个接入", [pool.length, connected.size])
+    ? tf("{0} 供应商 · {1} 接入", [pool.length, connected.size])
     : pool.length
       ? tf("{0} 家共享供应商", [pool.length])
       : t("按需启用");

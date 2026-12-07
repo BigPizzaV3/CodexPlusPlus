@@ -836,6 +836,8 @@ function GroupEditor({
     setMembers(next);
   };
   const error = !name.trim() ? t("请填写模型组名称") : members.length === 0 ? t("模型组至少要有一个成员") : "";
+  // 新建弹窗刚打开、用户还没动过表单时不直接亮红字，动过或编辑现有组时才显示校验错误。
+  const visibleError = Boolean(group) || dirty ? error : "";
   const modes: Array<{ value: GroupMode; label: string }> = [
     { value: "inOrder", label: t("依次") },
     { value: "rotate", label: t("轮换") },
@@ -1049,7 +1051,7 @@ function GroupEditor({
           </div>
         </div>
         <footer>
-          <span className="gw-error">{error}</span>
+          <span className="gw-error">{visibleError}</span>
           <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
           <Button disabled={busy !== null || Boolean(error)} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>

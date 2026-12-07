@@ -6,8 +6,7 @@ import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import type { GatewayAgentView, GatewayDisconnectPreview, PickerItem } from "./gateway-model";
 import { disconnectFileLabel, disconnectPreviewReady, fullSwitchReady } from "./gateway-agent-safety";
-import { useEscapeLayer } from "./use-escape-layer";
-import { useModalFocus } from "./use-modal-focus";
+import { useModalShell } from "./use-modal-shell";
 
 type PreviewResult = { status: string; message: string; preview?: GatewayDisconnectPreview | null };
 type Loaded = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; preview: GatewayDisconnectPreview };
@@ -34,10 +33,9 @@ export function AgentDisconnectDialog({
   const [applying, setApplying] = useState(false);
   const latest = useRef(0);
   const applyingRef = useRef(false);
-  const rootRef = useRef<HTMLDivElement>(null);
   const close = () => { if (!busy && !applyingRef.current) onClose(); };
-  useEscapeLayer(true, close);
-  useModalFocus(rootRef);
+  const title = ownModel ? tf("断开并直连 {0}", [agent.name]) : tf("断开 {0} 并还原", [agent.name]);
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: close, ariaLabel: title });
 
   const load = async () => {
     if (applyingRef.current) return;
@@ -87,11 +85,9 @@ export function AgentDisconnectDialog({
       }
     }
   };
-  const title = ownModel ? tf("断开并直连 {0}", [agent.name]) : tf("断开 {0} 并还原", [agent.name]);
-
   return createPortal(
-    <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-      <div aria-busy={blocked || loaded.state === "loading"} aria-label={title} aria-modal="true" className="gw-modal gw-disconnect-modal" ref={rootRef} role="dialog" tabIndex={-1}>
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div aria-busy={blocked || loaded.state === "loading"} className="gw-modal gw-disconnect-modal" {...dialogProps}>
         <header>
           <Unplug aria-hidden="true" className="h-4 w-4" />
           <strong>{title}</strong>

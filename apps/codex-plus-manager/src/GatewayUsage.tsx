@@ -26,7 +26,7 @@ import {
   type UsageSummary,
   maskAccountName,
 } from "./gateway-model";
-import { AGENT_ICONS, Avatar, type Notify, type Run } from "./gateway-ui";
+import { AGENT_ICONS, AgentIcon, Avatar, type Notify, type Run } from "./gateway-ui";
 import { successRate } from "./hub-overview-model";
 import { openRequestLog, requestLogAgent } from "./UsageTabs";
 import { TopbarActions } from "./TopbarActions";
@@ -166,7 +166,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
             value: totals?.calls ?? 0,
             hint: (
               <span data-tone={totals?.errors ? "err" : undefined}>
-                {rate === null ? (loading && !summary ? t("正在读取…") : t("还没有请求")) : totals?.errors ? tf("成功率 {0}% · {1} 次出错", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}
+                {rate === null ? (loading && !summary ? t("正在读取…") : t("还没有请求")) : totals?.errors ? tf("成功 {0}% · {1} 失败", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}
                 {totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}
               </span>
             ),
@@ -262,7 +262,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
               >
                 <span className="gw-usage-name">
                   {split === "agent" ? (
-                    AGENT_ICONS[group.key] ? <img alt="" className="gw-usage-agent" data-agent-icon={group.key} src={AGENT_ICONS[group.key]} /> : <Avatar name={group.label} size="sm" />
+                    AGENT_ICONS[group.key] ? <AgentIcon agent={group.key} className="gw-usage-agent" /> : <Avatar name={group.label} size="sm" />
                   ) : (
                     <Avatar baseUrl={providerEntry?.baseUrl} name={name || "?"} size="sm" />
                   )}
@@ -550,9 +550,10 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
           <input type="range" aria-label={t("起始日期")} min={0} max={available.length - 1} value={start}
             onChange={event => selectWindow({ start: Math.min(end - 1, Number(event.target.value)), end })} />
         </label>
-        <label><span>{label(available[end - 1].date)}</span>
+        <label className="gw-chart-time-end">
           <input type="range" aria-label={t("结束日期")} min={0} max={available.length - 1} value={end - 1}
             onChange={event => selectWindow({ start, end: Math.max(start + 1, Number(event.target.value) + 1) })} />
+          <span>{label(available[end - 1].date)}</span>
         </label>
         {canPan && <button type="button" className="gw-text-button" onClick={() => selectWindow(full)}>{t("显示完整范围")}</button>}
       </div>}

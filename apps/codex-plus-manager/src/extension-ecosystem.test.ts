@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
-  BUILTIN_STARTER_PACKS,
+  AUTO_COVER_PALETTE_COUNT,
+  autoCoverPalette,
   buildExtensionShareMarkdown,
   extensionDeepLinkUrl,
   extensionWebPlazaUrl,
+  formatAutoCoverLabels,
   resolveSafetyProfile,
 } from "./extension-ecosystem-model.ts";
 
@@ -28,12 +30,27 @@ it("share and deep link helpers produce valid codexplusplus:// and codexpp.cc UR
   assert.match(md, /codexplusplus:\/\/v1\/extension\/install\?repo=alice%2Fdemo/);
 });
 
-it("starter packs contain valid owner/repo slugs", () => {
-  assert.ok(BUILTIN_STARTER_PACKS.length >= 3);
-  for (const pack of BUILTIN_STARTER_PACKS) {
-    assert.ok(pack.items.length >= 3);
-    for (const item of pack.items) {
-      assert.match(item.repo, /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/);
-    }
-  }
+it("autoCoverPalette deterministically maps seeds into valid palette slots", () => {
+  const first = autoCoverPalette("BigPizzaV3/codexpp-rice-maid-pet");
+  const second = autoCoverPalette("bigpizzav3/codexpp-rice-maid-pet");
+  assert.equal(first, second);
+  assert.ok(first >= 0 && first < AUTO_COVER_PALETTE_COUNT);
+  assert.equal(AUTO_COVER_PALETTE_COUNT, 8);
+  const empty = autoCoverPalette("");
+  assert.ok(empty >= 0 && empty < AUTO_COVER_PALETTE_COUNT);
+});
+
+it("formatAutoCoverLabels extracts owner eyebrow and repo slug without duplicating card title", () => {
+  assert.deepEqual(
+    formatAutoCoverLabels("YOUIMARK/codexpp-hide-sidebar", "隐藏 Codex++ 侧栏按钮"),
+    { eyebrow: "@YOUIMARK", slug: "codexpp-hide-sidebar" },
+  );
+  assert.deepEqual(
+    formatAutoCoverLabels("agent-pet · v1.0.0", "Agent 桌宠"),
+    { eyebrow: "Codex++", slug: "agent-pet · v1.0.0" },
+  );
+  assert.deepEqual(
+    formatAutoCoverLabels("同名拓展", "同名拓展"),
+    { eyebrow: "Codex++", slug: "extension" },
+  );
 });

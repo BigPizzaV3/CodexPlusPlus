@@ -51,6 +51,7 @@ function renderRow(props: Record<string, unknown>) {
       if (!(index in states)) states[index] = initial;
       return [states[index], (next: unknown) => { states[index] = typeof next === "function" ? (next as (value: unknown) => unknown)(states[index]) : next; }];
     },
+    useEffect: () => {},
     claudeParts, extensionEnabledForHost, extensionStateForHost,
     isKnownRoute: (id: string) => Object.hasOwn(routeLabels, id),
     routeTitle: (id: string) => routeLabels[id],

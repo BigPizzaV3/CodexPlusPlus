@@ -71,7 +71,7 @@ test("#3115：保存时 Codex 以编辑器里改过的启停为准，不再一�
 test("#3115：「切换时保留」在连接页对直连和网关都可见，不再藏在直连供应商编辑里", async () => {
   const { readFileSync } = await import("node:fs");
   const app = readAppSource();
-  assert.equal(app.match(/relayPreserveNonproviderSettings: event\.currentTarget\.checked/g)?.length, 1);
+  assert.equal(app.match(/relayPreserveNonproviderSettings:\s*(?:event\.currentTarget\.checked|!\(normalized\.relayPreserveNonproviderSettings === true\))/g)?.length, 1);
   const row = app.indexOf('className="cx-preserve-row"');
   assert.ok(row > 0);
   // 只受配置切换总开关控制，不受「被网关接管」影响。

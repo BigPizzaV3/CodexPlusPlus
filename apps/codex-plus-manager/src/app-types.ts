@@ -391,7 +391,7 @@ export type UserScriptInventory = {
     source: string;
     kind?: "script" | "package";
     package?: {
-      id: string; version: string; description: string; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
+      id: string; version: string; description: string; icon?: string | null; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
       configSchema?: ExtensionConfigField[]; config?: Record<string, unknown>; backend?: boolean;
       gatewayRequest?: number; gatewayResponse?: number; gatewayError?: number; services?: string[];
       providers?: Array<{ id: string; name: string; models: string[] }>;

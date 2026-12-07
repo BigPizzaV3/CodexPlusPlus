@@ -138,6 +138,16 @@ function harness(own = false) {
     "./gateway-agent-safety": { disconnectFileLabel, disconnectPreviewReady },
     "./use-escape-layer": { useEscapeLayer: (_active: boolean, close: () => void) => { escape = close; } },
     "./use-modal-focus": { useModalFocus: () => {} },
+    "./use-modal-shell": {
+      useModalShell: ({ onClose, canClose = true, labelledBy }: { onClose: () => void; canClose?: boolean; labelledBy?: string }) => {
+        escape = () => { if (canClose) onClose(); };
+        return {
+          requestClose: () => { if (canClose) onClose(); },
+          backdropProps: { onMouseDown: (event: { target: unknown; currentTarget: unknown }) => { if (canClose && event.target === event.currentTarget) onClose(); } },
+          dialogProps: { ref: { current: null }, role: "dialog", "aria-modal": "true", "aria-labelledby": labelledBy },
+        };
+      },
+    },
   };
   vm.runInNewContext(source, {
     exports, document: { body: {} },

@@ -633,7 +633,7 @@
   min-width: 0;
   flex-direction: column;
   gap: 4px;
-  padding: 11px 13px;
+  padding: 11px 11px;
   border: 1px solid hsl(var(--border));
   border-radius: var(--cx-radius);
   background: hsl(var(--card));
@@ -674,15 +674,14 @@
   display: flex;
   min-width: 0;
   align-items: baseline;
-  gap: 6px;
+  gap: 5px;
 }
 
 :root .shell .home-metric-val strong {
-  overflow: hidden;
-  font-size: 14px;
+  flex: none;
+  font-size: 13.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -690,7 +689,7 @@
   overflow: hidden;
   min-width: 0;
   color: hsl(var(--muted-foreground));
-  font-size: 11.5px;
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -767,6 +766,20 @@
 :root .shell .home-heroes[data-single] .home-hero {
   display: grid;
   grid-template-columns: minmax(220px, 38%) minmax(0, 1fr);
+}
+
+@media (max-width: 960px) {
+  :root .shell .home-heroes[data-single] .home-hero {
+    display: flex;
+  }
+
+  :root .shell .home-heroes[data-single] .home-hero-image {
+    height: 148px;
+    min-height: 0;
+    max-height: none;
+    border-right: 0;
+    border-bottom: 1px solid hsl(var(--border));
+  }
 }
 
 :root .shell .home-hero:hover,
@@ -955,10 +968,11 @@
   height: 40px;
   flex: none;
   overflow: hidden;
+  padding: 2px;
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
   background: hsl(var(--secondary));
-  object-fit: cover;
+  object-fit: contain;
   object-position: center;
 }
 
@@ -1456,9 +1470,14 @@
   min-height: 44px;
 }
 
+:root .shell .cx-diagnostic-card .cx-row-ctrl {
+  min-width: 0;
+  max-width: 60%;
+}
+
 :root .shell .cx-diagnostic-value {
   overflow: hidden;
-  max-width: min(460px, 55%);
+  max-width: min(460px, 100%);
   color: hsl(var(--foreground) / 0.85);
   font-family: var(--font-mono);
   font-size: 12px;

@@ -216,11 +216,26 @@ function upstreamUrl(profile: RelayBillingProfile): string {
   return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
 }
 
-/** 官方登录、聚合、免鉴权或缺地址 / Key 的供应商不去识别。 */
+/** 本机回环地址（Ollama、LM Studio、本地代理等）不是商业中转站，不自动探测余额接口，避免反复报「暂时获取失败」。 */
+function isLoopbackBaseUrl(raw: string): boolean {
+  const text = raw.trim();
+  if (!text) return false;
+  try {
+    const url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost");
+  } catch {
+    return false;
+  }
+}
+
+/** 官方登录、聚合、免鉴权、本机地址或缺地址 / Key 的供应商不去识别。 */
 export function relayBillingProbeEligible(profile: RelayBillingProfile): boolean {
   if (profile.relayMode === "aggregate" || profile.noAuth) return false;
   if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-  return Boolean(upstreamUrl(profile) && activeApiKey(profile));
+  const url = upstreamUrl(profile);
+  if (!url || isLoopbackBaseUrl(url)) return false;
+  return Boolean(activeApiKey(profile));
 }
 
 // FNV-1a：缓存键里只放 Key 的指纹，不落明文。
@@ -252,7 +267,7 @@ export function relayBillingGatewayCacheKey(entry: {
   newapiAccess?: { masked: string; userId: string } | null;
   activeKeyId?: string;
 }): string {
-  if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
+  if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim() || isLoopbackBaseUrl(entry.baseUrl)) return "";
   const url = entry.baseUrl.trim().replace(/\/+$/, "");
   const access = entry.newapiAccess ? `\n${entry.newapiAccess.masked}\n${entry.newapiAccess.userId}` : "";
   // 没选过当前 Key（旧数据 / 单 Key）时不进指纹，键和以前一样。

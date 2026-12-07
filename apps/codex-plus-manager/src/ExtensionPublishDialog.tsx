@@ -22,6 +22,8 @@ type Report = {
   bytes: number;
   hasReadme: boolean;
   hasLicense: boolean;
+  hasPreview?: boolean;
+  preview?: string;
   publishedRepo: string | null;
   suggestedRepoName: string;
   gh: { ready: boolean; account?: string; message?: string };
@@ -129,7 +131,10 @@ export function ExtensionPublishDialog({ id, onClose, onOpenUrl }: { id: string;
             <>
               <div className="community-ext-dialog-version">
                 <code>{report.name} v{report.version}</code>
-                <span>{tf("{0} 个文件，{1} KB", [report.files, Math.ceil(report.bytes / 1024)])}</span>
+                <span>
+                  {tf("{0} 个文件，{1} KB", [report.files, Math.ceil(report.bytes / 1024)])}
+                  {report.hasPreview ? ` · ${tf("已带封面图（{0}）", [report.preview || "preview"])}` : ` · ${t("未带封面图（将自动生成渐变封面）")}`}
+                </span>
               </div>
               {report.gh.ready ? (
                 <p className="community-ext-dialog-section">{tf("将以 GitHub 账号 {0} 发布为公开仓库，打上 codexpp-extension 标签，其他 Codex++ 用户能在「社区拓展」里看到并安装。", [report.gh.account ?? ""])}</p>

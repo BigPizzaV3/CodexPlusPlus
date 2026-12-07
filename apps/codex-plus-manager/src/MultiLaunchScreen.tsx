@@ -1,8 +1,8 @@
 // Codex 多开页。
 import { Info, Layers3, PowerOff, RefreshCw, RotateCcw, Rocket } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AgentIcon, Avatar } from "./gateway-ui";
+import { AGENT_ICONS, Avatar } from "./gateway-ui";
 import { useGatewayPayload } from "./hub-shared";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
 import { t, tf } from "@/i18n";
@@ -162,7 +162,7 @@ export function CodexMultiLaunchScreen({
                 <CxRow
                   badges={<CxBadge tone={tone === "good" ? "ok" : tone === "bad" ? "danger" : tone === "warn" ? "warn" : "neutral"}>{statusLabel(status)}</CxBadge>}
                   detail={<span data-failed={failure ? "true" : undefined} title={detail}>{detail || t("未提供进程详情")}</span>}
-                  icon={<CxStatusIcon tone={running ? "ok" : failure ? "danger" : "off"}>{instance.isMain ? <AgentIcon agent="codex" className="multi-launch-main-icon" /> : <span className="multi-launch-initial">{providerInitial(label)}</span>}</CxStatusIcon>}
+                  icon={<CxStatusIcon tone={running ? "ok" : failure ? "danger" : "off"}>{instance.isMain ? <i aria-hidden="true" className="gw-agent-mono multi-launch-main-icon" style={{ "--gw-agent-icon": `url("${AGENT_ICONS.codex}")` } as CSSProperties} /> : <span className="multi-launch-initial">{providerInitial(label)}</span>}</CxStatusIcon>}
                   title={label}
                 >
                   <span title={(!canRestart || pending || mainInstance) ? restartTitle : undefined}>

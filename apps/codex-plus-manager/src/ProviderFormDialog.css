@@ -144,6 +144,10 @@
   gap: 10px;
 }
 
+.pf-grid:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .pf-field {
   display: grid;
   gap: 5px;

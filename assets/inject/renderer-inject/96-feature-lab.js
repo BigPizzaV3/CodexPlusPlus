@@ -1,13 +1,15 @@
   /**
    * 内置拓展「Feature Lab」。
    *
-   * Codex 的 app-server 已经暴露了 `experimentalFeature/list`：按 stage（stable / beta /
-   * underDevelopment / deprecated / removed）、默认值、说明列出所有 feature。原生设置页只把
-   * `stage === "beta"` 的一小部分画出来，而且排除了 multi_agent / plugins / remote_control /
-   * realtime_* 等；这里补一个完整面板，方便排查「原生有、界面不出现」的功能。
-   *
-   * 写开关走 `config/batchWrite` 的 `features.<name>`（和原生 Fast 补丁同一路径），
-   * 不直接改 config.toml。改动需要重启 Codex 才生效，面板里会明确提示。
+   * 汇总 Codex Desktop（26.1201 / app-server 0.174+）四个维度的底层能力控制：
+   *   1. Codex 实验开关：全量 experimentalFeature/list + 写 features.<name> + 回读校验。
+   *   2. Statsig 开关：已知客户端/本地能力开关清单、逐项覆盖、一键解锁预设与查询记录器。
+   *   3. 客户端隐藏设置：读写 electron-persisted-atom-state（含 ultra/persistent 推理档位、
+   *      LSP 代码导航、Toys 频谱/彩带、Worktree 清理、LaTeX 自动编译、内置浏览器高级项）
+   *      及 Mini / 刘海浮窗（avatar-overlay-open / close / hide）实时控制。
+   *   4. 内置插件套件：管理随包内置的 openai-bundled 插件（Record & Replay、Computer History、
+   *      Visualize、LaTeX、Deep Research、内置浏览器、Chrome、Computer Use、Plan、Messages、
+   *      Codex App Tools），支持一键解锁前置 Statsig + feature 开关并触发主进程重载。
    */
   const codexPlusFeatureLabStageMeta = {
     stable: { label: "稳定", tone: "stable", order: 0 },
@@ -21,26 +23,64 @@
   const codexPlusFeatureLabNamePattern = /^[A-Za-z][A-Za-z0-9_]*$/;
 
   /**
-   * Codex 应用启动时经 experimentalFeature/enablement/set 推送的 feature（26.1111 应用包里的白名单）。
+   * Codex 应用启动时经 experimentalFeature/enablement/set 或 defaultEnableFeatures 推送的 feature
+   * （同步自 26.1201 应用包 lx63 / x9i8 推送清单）。
    * 推送值来自 Statsig，只改 app-server 进程内的默认；config.toml 里写了 features.<name> 的以 config 为准。
-   * 所以这些项「默认」一栏可能和列表里看到的不一致，在这里写一次才算钉住。
    */
   const codexPlusFeatureLabPushedByApp = new Set([
     "api_key_cyber_access_programs",
     "api_key_model_discovery",
+    "apps",
     "auth_elicitation",
     "background_paginated_rollout_migration",
     "codex_apps_mcp_2026_07_28",
+    "codex_git_commit",
+    "code_mode_buffered_exec",
+    "code_mode_interrupt",
+    "code_mode_mcp_result_dedup",
+    "collaboration_modes",
+    "compact_filesystem_context",
+    "compaction_image_budget",
+    "concurrent_reasoning_summaries",
     "daybreak_program_propagation",
+    "deferred_tool_world_state",
+    "enable_mcp_apps",
+    "executed_tool_call_metadata",
+    "guardian_approval",
+    "guardian_native_multi_agent_history",
+    "guardian_reuse_parent_compaction",
+    "image_detail_original",
+    "image_generation",
+    "incremental_tools",
+    "instant_interrupt",
+    "item_ids",
+    "local_work_search_mcp",
     "mcp_2026_07_28",
     "mcp_connection_sharing",
     "mcp_lazy_stdio_startup",
+    "mcp_shared_repl_cwd",
     "memories",
     "mentions_v2",
+    "output_token_replay",
+    "plugins",
+    "reasoning_effort_override",
+    "recommended_plugins",
     "remote_control",
+    "remote_models",
     "remote_plugin",
+    "request_rule",
+    "responses_websockets_v2",
+    "shell_snapshot",
+    "shell_snapshot_v2",
+    "skill_catalog_deltas",
+    "standalone_web_search",
+    "tool_call_mcp_elicitation",
+    "tool_search_always_defer_mcp_tools",
     "tool_suggest",
+    "unified_exec",
     "windows_sandbox_service",
+    "write_stdin_approval",
+    "writing_blocks",
   ]);
 
   /** 被 Codex 启动时推送的 feature 的提示；不在白名单里返回空串。 */
@@ -53,17 +93,22 @@
   }
 
   /**
-   * 内置说明表。
+   * 内置说明表（同步自 codex-cli 0.174.0-alpha.17 / ChatGPT.app 26.1201）。
    *
-   * `experimentalFeature/list` 只给极少数 feature 带 displayName / description（实测 215 项里只有 5 项），
-   * 其余在界面上只有裸的英文 key。这里按 key 补中文标题与说明，服务端下发了描述时以服务端为准。
-   * 只收「名字能对得上行为、且从应用包/二进制里能核实」的项；拿不准的不写，界面照旧显示（没有说明）。
+   * `experimentalFeature/list` 只给极少数 feature 带 displayName / description，
+   * 其余在界面上只有裸英文 key。这里按 key 补中文标题与说明，服务端下发了描述时以服务端为准。
    */
   const codexPlusFeatureLabCatalog = {
     // —— 模型与工具调用 ——
     code_mode: { title: "Code mode", description: "让模型写一段 JS 编排多次工具调用，而不是一次只发一个工具调用。宿主进程 codex-code-mode-host 已随应用提供。" },
     code_mode_only: { title: "Code mode（仅此模式）", description: "只保留 code mode，不再暴露逐个工具调用。需先开 code_mode。" },
     code_mode_only_strict_3p_tools: { title: "Code mode 严格约束第三方工具", description: "第三方 MCP 工具也必须在 code mode 内调用。" },
+    code_mode_host: { title: "Code mode 独立宿主", description: "使用随应用自带的 codex-code-mode-host 独立进程运行 Code mode。" },
+    code_mode_host_output_truncation: { title: "Code mode 输出截断保护", description: "限制 Code mode 宿主返回的单次输出体积，避免撑爆上下文。" },
+    code_mode_interrupt: { title: "Code mode 支持中断", description: "允许在 Code mode 脚本执行中途即时打断。" },
+    code_mode_buffered_exec: { title: "Code mode 缓冲执行", description: "对 Code mode 内的命令输出做缓冲批处理。" },
+    code_mode_all_tools_schema: { title: "Code mode 暴露全部工具 Schema", description: "在 Code mode 中向模型下发完整工具参数 Schema。" },
+    code_mode_mcp_result_dedup: { title: "Code mode MCP 结果去重", description: "对 Code mode 中重复的 MCP 工具返回做去重，省 token。" },
     code_mode_prewarm: { title: "Code mode 预热", description: "提前启动 code mode 宿主，减少首次调用的等待。" },
     code_mode_tool_search: { title: "Code mode 工具检索", description: "工具多时先检索再调用，压缩提示词里的工具清单。" },
     deferred_executor: { title: "延迟执行器", description: "把工具执行推迟到批次末尾统一调度。" },
@@ -74,11 +119,16 @@
     standalone_web_search: { title: "独立网页搜索", description: "网页搜索作为独立能力，不依附于特定工具面。" },
     web_search_cached: { title: "网页搜索走缓存", description: "搜索引擎结果优先命中缓存，省流量、更快。" },
     web_search_request: { title: "网页搜索请求开关", description: "允许模型主动发起网页搜索请求。" },
+    web_search_indexed_default: { title: "网页搜索默认走索引", description: "网页搜索默认优先查询索引源而非实时抓取。" },
     unified_exec: { title: "统一 exec 工具", description: "把命令执行收敛到一个工具里。" },
     unified_exec_tty: { title: "统一 exec 支持 TTY", description: "统一 exec 工具可开交互式终端。" },
     shell_tool: { title: "shell 工具", description: "内置 shell 命令工具。" },
     sleep_tool: { title: "sleep 工具", description: "允许模型主动等待一小段时间再继续。" },
     view_image: { title: "看图工具", description: "内置读取图片的工具。" },
+    apply_patch_streaming_events: { title: "补丁流式事件", description: "应用代码补丁时边执行边推送流式进度事件。" },
+    cwd_relative_turn_diffs: { title: "按工作目录相对路径输出 Diff", description: "每轮代码变更 Diff 按当前工作目录相对路径整理。" },
+    executed_tool_call_metadata: { title: "记录已执行工具元数据", description: "在工具结果中附带执行耗时与来源元数据。" },
+    untrusted_as_tool_output: { title: "不可信内容隔离为工具输出", description: "外部抓取或不可信文本按工具输出边界封装，降低提示注入风险。" },
     item_ids: { title: "给条目分配 id", description: "会话条目带稳定 id，便于撤销、去重与前端定位。" },
     content_item_kinds: { title: "条目类型细分", description: "内容条目区分更多类型，前端可按类型渲染。" },
     incremental_tools: { title: "增量工具流", description: "工具清单与结果按增量下发，减少整包重传。" },
@@ -89,20 +139,27 @@
     // —— 多代理 / 子代理 ——
     multi_agent: { title: "多代理", description: "主会话可以派生子代理并行干活。" },
     multi_agent_v2: { title: "多代理 v2", description: "新版多代理编排。" },
+    multi_agent_v2_dynamic_tools: { title: "多代理 v2 动态工具", description: "多代理 v2 支持按子任务动态装配工具集。" },
     multi_agent_mode: { title: "多代理模式", description: "多代理的回合模式切换。" },
     enable_fanout: { title: "扇出", description: "一次任务扇出到多个代理。" },
     agent_message_board: { title: "代理留言板", description: "多个代理之间通过留言板交换消息。" },
     agent_message_board_mcp: { title: "代理留言板（MCP）", description: "把留言板以 MCP 工具的形式暴露给代理。" },
     wake_on_agent_messages: { title: "有消息即唤醒", description: "代理收到消息时唤醒休眠中的会话。" },
+    defer_mailbox_preemption: { title: "延迟邮箱抢占", description: "子代理邮箱消息不立刻打断正在进行的步骤。" },
     send_message_to_user_async: { title: "异步给用户发消息", description: "代理可在回合之外主动给用户发消息。" },
     subagent_default_context_limits: { title: "子代理默认上下文上限", description: "给子代理设置默认的上下文窗口上限。" },
     subagent_thread_environments: { title: "子代理独立环境", description: "每个子代理拥有自己的运行环境。" },
     runtime_agent_instances: { title: "代理运行实例", description: "按实例管理运行中的代理。" },
+    use_agent_identity: { title: "启用代理独立身份", description: "为代理分配独立身份上下文以便追踪权限与来源。" },
 
     // —— 记忆 / 上下文 / 压缩 ——
     memories: { title: "记忆", description: "跨会话记忆：会话结束后提炼要点，下次带回来。" },
     external_agent_memory_import: { title: "导入外部 Agent 的记忆", description: "把别的 Agent（如 Claude Code）的记忆导进来。" },
     context_management: { title: "上下文管理", description: "按策略主动整理上下文，而不是只在超限时压缩。" },
+    compact_filesystem_context: { title: "精简文件系统上下文", description: "自动压缩上下文中冗长的目录树与文件列表。" },
+    current_time_reminder: { title: "当前时间提醒", description: "在上下文里注入当前时间提示，避免模型日期漂移。" },
+    utc_environment_date: { title: "环境日期统一用 UTC", description: "环境日期提示统一使用 UTC 时区，减少缓存失效。" },
+    restored_history_prewarm: { title: "恢复历史会话预热", description: "打开历史会话时提前预热上下文与缓存，降低首轮等待。" },
     token_budget: { title: "token 预算", description: "给回合设定 token 预算，超出时按预算策略处理。" },
     rollout_budget: { title: "rollout 预算", description: "限制整段会话轨迹的预算。" },
     async_compaction: { title: "异步压缩", description: "长上下文压缩不阻塞下一轮，边压边跑。" },
@@ -112,11 +169,18 @@
     transcript_v2: { title: "会话记录 v2", description: "新版会话记录格式。" },
     local_thread_store_compression: { title: "本地会话库压缩", description: "压缩本地会话存储，长期使用后体积不至于失控。" },
     local_thread_store_shared_compression: { title: "本地会话库共享压缩", description: "多实例共享同一份压缩后的会话库。" },
+    background_paginated_rollout_migration: { title: "后台分页迁移会话记录", description: "在后台分批迁移旧格式 rollout，避免启动卡顿。" },
     model_catalog_in_context: { title: "模型目录进上下文", description: "把模型目录随上下文一起下发，模型按目录选型。" },
     step_model_switching: { title: "按步骤切模型", description: "同一回合里按步骤切换模型。" },
     reasoning_effort_override: { title: "覆盖推理强度", description: "允许按会话覆盖默认推理强度。" },
+    suppress_model_change_announcements: { title: "屏蔽模型切换提示", description: "切换模型时不再在会话中插入模型变更公告。" },
 
-    // —— 网络与凭据 ——
+    // —— 网络、守护进程与凭据 ——
+    daemon_auto_start: { title: "本地守护进程自动启动", description: "自动拉起本地 Codex 常驻守护进程（daemon），加快客户端连接。" },
+    daemon_updates: { title: "守护进程自动更新", description: "版本升级时自动同步更新本地守护进程。" },
+    bedrock_setup_wizard: { title: "Bedrock 配置向导", description: "启用 AWS Bedrock 供应商原生接入向导。" },
+    gcp_setup_wizard: { title: "GCP 配置向导", description: "启用 Google Cloud / Vertex AI 原生接入向导。" },
+    gateway_setup_wizard: { title: "Gateway 配置向导", description: "启用自定义网关 OAuth 原生接入向导。" },
     network_proxy: { title: "网络代理限制", description: "对已开放网络的沙箱会话施加代理限制。" },
     respect_system_proxy: { title: "跟随系统代理", description: "Codex 请求使用 macOS / Windows 的系统代理设置。" },
     system_proxy_fallback: { title: "系统代理回退", description: "系统代理不可用时回退到直连或环境变量。" },
@@ -124,11 +188,18 @@
     unbounded_connection_retries: { title: "无限重连", description: "连接断开时不再限制重试次数。" },
     credential_masking: { title: "凭据打码", description: "日志与界面里的密钥自动打码。" },
     secret_auth_storage: { title: "密钥库存储", description: "密钥改存系统密钥库，而不是明文配置文件。" },
+    cli_resume_account_check: { title: "CLI 恢复会话校验账号", description: "CLI 恢复历史会话前检查当前登录账号是否一致。" },
 
     // —— 权限与审批 ——
     guardian_approval: { title: "替我审批", description: "越界操作交给审批助手判断，只在检测到风险时才问你。" },
     guardian_include_additional_context: { title: "审批时附带更多上下文", description: "审批助手能看到更多会话上下文再作判断。" },
     guardian_reuse_parent_compaction: { title: "审批复用父会话压缩", description: "审批助手复用父会话的压缩结果，省 token。" },
+    guardian_conversation_history_tools: { title: "审批助手可查对话历史", description: "审批助手可按需查阅历史工具调用记录辅助判断。" },
+    guardian_denial_reconsideration: { title: "审批拒绝后可复议", description: "允许模型补充理由让审批助手重新评估被拒操作。" },
+    guardian_native_multi_agent_history: { title: "审批读取多代理历史", description: "审批助手可直接读取原生多代理子会话上下文。" },
+    guardian_nested_approval_context: { title: "嵌套审批上下文", description: "子任务触发审批时携带外层调用链上下文。" },
+    guardian_root_handoff_context: { title: "审批附带根任务交接上下文", description: "跨会话交接后仍向审批助手传递根会话目标。" },
+    guardian_trust_orchestrator_connectors: { title: "审批信任编排器连接器", description: "审批助手放行来自受信任编排器的内置连接器调用。" },
     guardianv2: { title: "审批助手 v2", description: "新版审批助手。" },
     guardianv2_decisions_comparison: { title: "审批决策对比", description: "对比新旧审批助手的判断，用于调优。" },
     guardianv3: { title: "审批助手 v3", description: "实验中的审批助手第三代实现。" },
@@ -136,29 +207,42 @@
     request_permissions_tool: { title: "权限申请工具", description: "模型可主动申请额外权限的工具。" },
     write_stdin_approval: { title: "写 stdin 需审批", description: "向运行中的进程写输入需要审批。" },
 
-    // —— 会话与界面 ——
+    // —— 会话、TUI 与界面 ——
+    tui_extensions_statusline: { title: "TUI 自定义状态栏", description: "在 TUI 中支持 /statusline 自定义底部状态栏（Beta，需重启 TUI）。" },
+    tui_workspace: { title: "TUI 工作区模式", description: "在 TUI 中启用完整工作区视图与项目导航。" },
+    tui_multi_backend: { title: "TUI 多后端切换", description: "允许 TUI 同时连接并切换多个后端实例。" },
+    terminal_visualization_instructions: { title: "终端可视化提示指令", description: "引导模型在输出中使用更清晰的终端排版与可视化结构。" },
     goals: { title: "会话目标", description: "给会话设置长期目标，配合预算与提醒。" },
     hooks: { title: "Hooks", description: "在工具调用、会话开始结束等节点挂脚本。" },
     worktrees: { title: "Worktree", description: "为会话创建独立 git worktree。" },
     undo: { title: "撤销", description: "撤销上一步操作。" },
     steer: { title: "运行中纠偏", description: "会话运行中改方向，不打断当前回合。" },
-    chronicle: { title: "Computer history", description: "按应用与网站记录活动，供记忆使用（可设排除名单）。" },
+    chronicle: { title: "Computer history", description: "按应用与网站记录活动，供记忆与技能生成使用（可设排除名单）。" },
     artifact: { title: "Artifact", description: "生成可预览、可导出的文档 / 表格 / 幻灯片。" },
     image_generation: { title: "生成图片", description: "模型直接出图。" },
+    defer_image_generation: { title: "延迟生图工具暴露", description: "生图工具按需检索加载，不默认塞进工具列表。" },
     image_generation_animation: { title: "图片生成动画", description: "生成过程的动态预览。" },
     image_resize_notice: { title: "图片缩放提示", description: "图片被缩放时告知模型。" },
     resize_all_images: { title: "统一缩放图片", description: "所有图片按统一规则缩放。" },
+    safe_image_decoder: { title: "安全图片解码器", description: "使用更严格隔离的图片解码管线处理用户与工具图片。" },
     unified_image_budget: { title: "统一图片预算", description: "图片共用一份额度。" },
+    file_backed_tool_audio: { title: "文件型工具音频传递", description: "工具产出的音频通过本地临时文件传递而非内联 base64。" },
+    realtime_frames_local: { title: "本地实时帧采集", description: "在本地实时语音/视觉会话中推送本地画面帧。" },
     mentions_v2: { title: "提及 v2", description: "输入框 @ 提及文件/会话的新版实现。" },
     skill_search: { title: "技能检索", description: "技能多时按需检索。" },
     skill_catalog_deltas: { title: "技能目录增量", description: "技能清单按增量下发。" },
     skill_mcp_dependency_install: { title: "自动装技能依赖", description: "技能声明了 MCP 依赖时自动安装。" },
+    skip_host_skill_discovery: { title: "跳过宿主技能扫描", description: "不扫描宿主机全局技能目录，加快启动或隔离环境。" },
     plugins: { title: "插件", description: "插件系统。" },
     plugin_sharing: { title: "插件分享", description: "把插件分享给他人（plugin/share/*）。" },
     plugin_hooks: { title: "插件 hooks", description: "插件可以挂 hooks。" },
     recommended_plugins: { title: "推荐插件", description: "在界面里推荐插件。" },
     remote_plugin: { title: "远程插件", description: "从远端目录加载插件。" },
     apps: { title: "连接器", description: "ChatGPT 侧的连接器（Gmail、Drive 等）。" },
+    enable_mcp_apps: { title: "启用 MCP Apps", description: "允许 MCP 服务提供内嵌交互式 App 界面。" },
+    apps_early_resource_discovery: { title: "连接器资源提前发现", description: "会话启动阶段提前发现连接器暴露的资源清单。" },
+    catalog_apps_instructions: { title: "连接器目录使用指令", description: "在系统提示中注入已安装连接器的使用指引。" },
+    connector_tool_result_passthrough: { title: "连接器结果透传", description: "连接器工具返回结果直接透传给模型，减少二次包装。" },
     in_app_browser: { title: "应用内浏览器", description: "内置浏览器面板。" },
     in_app_chat: { title: "应用内对话", description: "应用内嵌的对话视图。" },
     in_app_voice: { title: "应用内语音", description: "语音通话界面。" },
@@ -168,8 +252,8 @@
     computer_use: { title: "电脑操控", description: "让模型操作本机界面。" },
     browser_use: { title: "浏览器操控", description: "让模型驱动浏览器。" },
     browser_use_full_cdp_access: { title: "浏览器完整 CDP 权限", description: "允许走完整 CDP 协议控制浏览器。" },
-    browser_use_external: { title: "外部浏览器", description: "操控本机已安装的浏览器。" },
-    browser_annotation_api: { title: "浏览器标注 API", description: "在页面上标注并回传给模型。" },
+    browser_use_external: { title: "外部浏览器", description: "操控本机已安装的 Chrome 等外部浏览器。" },
+    browser_annotation_api: { title: "浏览器标注 API", description: "在页面上圈选批注并回传给模型。" },
     realtime_conversation: { title: "实时语音对话", description: "走 Realtime 后端的语音对话，需要官方登录。" },
 
     // —— 环境与沙箱 ——
@@ -179,6 +263,7 @@
     shell_zsh_fork: { title: "zsh fork 优化", description: "用 fork 方式起 zsh，减少启动开销。" },
     unified_exec_zsh_fork: { title: "统一 exec 用 zsh fork", description: "统一 exec 也走 zsh fork。" },
     login_shell_package_path: { title: "保留登录 shell 的工具", description: "登录 shell 重置 PATH 时仍保留 ripgrep 等内置工具。" },
+    powershell_shell_version: { title: "检测 PowerShell 版本", description: "Windows 上精准探测 PowerShell 版本以适配命令语法。" },
     use_linux_sandbox_bwrap: { title: "Linux 用 bwrap 沙箱", description: "Linux 上改用 bubblewrap 做沙箱。" },
     use_legacy_landlock: { title: "旧版 Landlock", description: "回退旧的 Landlock 沙箱实现。" },
     windows_sandbox_service: { title: "Windows 沙箱服务", description: "Windows 上的沙箱服务。" },
@@ -186,7 +271,10 @@
     workspace_dependencies: { title: "工作区依赖", description: "按工作区解析与安装依赖。" },
     workspace_owner_usage_nudge: { title: "工作区用量提醒", description: "接近配额时提示工作区管理员。" },
     multi_env_copy_file: { title: "跨环境复制文件", description: "在多个运行环境之间复制文件。" },
+    per_environment_context: { title: "按环境隔离上下文", description: "每个运行环境独立维护自己的环境描述上下文。" },
     stable_environment_tools: { title: "稳定的环境工具", description: "环境相关工具使用稳定实现。" },
+    executor_capability_discovery: { title: "执行器能力探测", description: "动态探测当前运行环境支持的工具与能力。" },
+    executor_capability_discovery_v2: { title: "执行器能力探测 v2", description: "新版执行器能力探测协议。" },
 
     // —— 性能与诊断 ——
     fast_mode: { title: "Fast 模式", description: "优先速度的模型与服务档位。" },
@@ -200,8 +288,9 @@
     app_server_websocket_compression: { title: "app-server 帧压缩", description: "app-server 的 WebSocket 帧压缩。" },
     omit_app_server_notification_media: { title: "通知里不带媒体", description: "通知消息省略图片等大字段。" },
     omit_skill_descriptions: { title: "省略技能描述", description: "下发技能清单时不带描述，省 token。" },
+    statsig_gates: { title: "CLI 侧 Statsig 开关", description: "在 app-server / CLI 侧读取 Statsig 开关评估。" },
 
-    // —— 会话组织 ——
+    // —— 会话组织与 MCP ——
     personality: { title: "人格", description: "给助手设定人格风格。" },
     collaboration_modes: { title: "协作模式", description: "Plan 等协作模式。" },
     default_mode_request_user_input: { title: "默认模式可主动提问", description: "非 Plan 模式下也能主动向你提问。" },
@@ -211,11 +300,447 @@
     tool_suggest: { title: "工具建议", description: "根据当前任务建议可用的工具。" },
     tool_call_mcp_elicitation: { title: "工具调用触发追问", description: "MCP 工具可在调用中向你追问。" },
     mcp_connection_sharing: { title: "共享 MCP 连接", description: "多个会话共用同一条 MCP 连接。" },
+    mcp_shared_repl_cwd: { title: "MCP 共享 REPL 工作目录", description: "让共享 MCP REPL 跟随当前会话工作目录。" },
+    mcp_tool_list_changed: { title: "响应 MCP 工具列表变更", description: "MCP 服务动态增删工具时即时刷新工具清单。" },
+    multi_environment_mcp: { title: "多环境 MCP 支持", description: "允许按不同运行环境分别挂载与路由 MCP 服务。" },
+    non_prefixed_mcp_tool_names: { title: "无前缀 MCP 工具名", description: "不强行给 MCP 工具名加服务器前缀，工具调用更简洁。" },
     mcp_lazy_stdio_startup: { title: "MCP 懒启动", description: "stdio 型 MCP 按需启动，不占启动时间。" },
     mcp_oauth_refresh_coordination: { title: "MCP OAuth 刷新协调", description: "多进程协调 MCP 的 OAuth 刷新，避免互相顶掉。" },
     auth_elicitation: { title: "鉴权追问", description: "需要重新登录时在会话里直接追问。" },
     api_key_model_discovery: { title: "API Key 模式发现模型", description: "纯 API Key 也能从上游拉模型清单。" },
   };
+
+  /** 推理强度全部原生档位（26.1201 enabled-reasoning-efforts 默认列表）。 */
+  const codexPlusFeatureLabReasoningEfforts = [
+    { id: "low", label: "Low" },
+    { id: "medium", label: "Medium" },
+    { id: "high", label: "High" },
+    { id: "xhigh", label: "XHigh" },
+    { id: "ultra", label: "Ultra" },
+    { id: "persistent", label: "Persistent" },
+  ];
+
+  /**
+   * 26.1201 实测确认的高价值客户端隐藏设置（persisted-atom，写 electron-persisted-atom-state）。
+   * 通过原生 persisted-atom-update 消息热写入，即时同步到所有窗口并落盘 .codex-global-state.json。
+   */
+  const codexPlusFeatureLabHiddenSettingSpecs = [
+    // —— 模型与推理 ——
+    {
+      group: "模型与推理",
+      key: "show-ultra-in-model-picker-slider",
+      title: "模型滑块显示 Ultra 档位",
+      description: "在输入框模型推理滑块里露出 Ultra 档位选项。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "模型与推理",
+      key: "enabled-reasoning-efforts",
+      title: "可用推理强度档位",
+      description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
+      kind: "efforts",
+      defaultValue: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
+    },
+    {
+      group: "模型与推理",
+      key: "default-mode-request-user-input-enabled",
+      title: "非 Plan 模式允许主动提问",
+      description: "普通对话模式下模型也可以弹选项卡片向你确认细节。",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    // —— Mini 浮窗、刘海与画中画 ——
+    {
+      group: "Mini 浮窗与画中画",
+      key: "pet-visibility",
+      title: "Mini 浮窗常驻策略",
+      description: "决定点击其他应用时，Mini 浮窗是始终保持可见还是按需自动隐身。",
+      kind: "enum",
+      defaultValue: "always-visible",
+      options: [
+        ["always-visible", "始终可见（always-visible）"],
+        ["on-demand", "按需显示（on-demand）"],
+      ],
+    },
+    {
+      group: "Mini 浮窗与画中画",
+      key: "avatar-overlay-pet-visible",
+      title: "Mini 控制栏显示智能伙伴",
+      description: "在 Mini 浮窗控制条上方展示原生智能伙伴形象。",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    {
+      group: "Mini 浮窗与画中画",
+      key: "appshotAlwaysSendToMini",
+      title: "全局截图优先发给 Mini",
+      description: "Mini 浮窗可见时，全局快捷键截屏自动附着到 Mini 会话。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "Mini 浮窗与画中画",
+      key: "computerUseAlwaysHidePictureInPicture",
+      title: "始终隐藏电脑操控画中画",
+      description: "运行电脑操控时不弹出画中画监控浮窗。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    // —— Toys 与界面体验 ——
+    {
+      group: "Toys 与界面体验",
+      key: "toys-audio-visualizer-enabled",
+      title: "侧边栏音频频谱动效",
+      description: "让会话导航轨随系统播放音乐跳动频谱（走内置 system-audio-spectrum）。",
+      kind: "boolean",
+      defaultValue: false,
+      hint: "需在「Statsig 开关」开启 Toys 彩蛋套件（1485025891）后生效。",
+    },
+    {
+      group: "Toys 与界面体验",
+      key: "toys-confetti-enabled",
+      title: "彩带炮庆祝特效",
+      description: "PR 合并或触发彩蛋时在窗口内播放彩带炮动效。",
+      kind: "boolean",
+      defaultValue: false,
+      hint: "需在「Statsig 开关」开启 Toys 彩蛋套件（1485025891）后生效。",
+    },
+    {
+      group: "Toys 与界面体验",
+      key: "default-workspace-full-view",
+      title: "新会话默认工作区全视图",
+      description: "新建任务时默认以工作区完整视图展开。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "Toys 与界面体验",
+      key: "sidebar-show-projects-in-recents",
+      title: "最近列表同时显示项目会话",
+      description: "按项目分组时，仍把项目内的会话同步展示在「最近」列表里。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    // —— 代码导航与 Worktree ——
+    {
+      group: "代码导航与 Worktree",
+      key: "code-navigation-enabled",
+      title: "内置 LSP 代码导航",
+      description: "允许 Codex 启动语言服务器提供符号跳转、诊断、引用与代码导航。",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    {
+      group: "代码导航与 Worktree",
+      key: "worktree-auto-cleanup-enabled",
+      title: "自动清理旧 Worktree",
+      description: "自动清理超过保留数量上限的托管 git worktree。",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    {
+      group: "代码导航与 Worktree",
+      key: "worktree-keep-count",
+      title: "保留最近 Worktree 数量",
+      description: "自动清理触发时最多保留多少个近期托管 worktree。",
+      kind: "number-enum",
+      defaultValue: 10,
+      options: [
+        ["5", "保留 5 个"],
+        ["10", "保留 10 个"],
+        ["20", "保留 20 个"],
+        ["50", "保留 50 个"],
+      ],
+    },
+    {
+      group: "代码导航与 Worktree",
+      key: "autoArchiveAfterDays",
+      title: "本地会话自动归档天数",
+      description: "闲置超过指定天后自动归档本地会话（0 表示关闭自动归档）。",
+      kind: "number-enum",
+      defaultValue: 0,
+      options: [
+        ["0", "关闭（0 天）"],
+        ["7", "7 天"],
+        ["14", "14 天"],
+        ["30", "30 天"],
+        ["90", "90 天"],
+      ],
+    },
+    // —— LaTeX、阅读辅助与内置浏览器 ——
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "latex-auto-compile",
+      title: "LaTeX 编辑时自动编译",
+      description: "编辑 LaTeX 文档时自动调用内置 Tectonic 引擎实时编译预览。",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "learningModeEnabled",
+      title: "阅读辅助模式（Learning Mode）",
+      description: "在助手回复里启用阅读辅助与学习模式排版。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "learningModeReadingGuide",
+      title: "段落阅读引导线",
+      description: "为助手长回复提供逐段聚焦的阅读引导。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "replyExplainSelection",
+      title: "回复划词解释",
+      description: "在助手回复里选中文本时，弹出快速解释浮钮。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "browser-show-device-toolbar-in-new-tabs",
+      title: "内置浏览器新标签页显示设备栏",
+      description: "在内置浏览器打开新标签页时默认展示移动端/响应式设备模拟栏。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "browser-bookmarks-bar-visibility",
+      title: "内置浏览器书签栏显示",
+      description: "控制内置浏览器顶部书签栏的显示方式。",
+      kind: "enum",
+      defaultValue: "new-tab",
+      options: [
+        ["always", "始终显示（always）"],
+        ["new-tab", "仅新标签页（new-tab）"],
+        ["never", "隐藏（never）"],
+      ],
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "browser-extensions-toolbar-visible",
+      title: "内置浏览器固定扩展按钮",
+      description: "在内置浏览器工具栏固定拼图扩展入口图标。",
+      kind: "boolean",
+      defaultValue: false,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "browser-annotation-markers-visible",
+      title: "显示网页批注标记",
+      description: "在内置浏览器页面上展示已保存的圈选批注锚点。",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    {
+      group: "LaTeX、阅读与内置浏览器",
+      key: "browser-annotation-screenshots-mode",
+      title: "网页批注附带截图策略",
+      description: "决定将网页批注发给模型时何时自动附带对应区域截图。",
+      kind: "enum",
+      defaultValue: "auto",
+      options: [
+        ["auto", "自动（auto）"],
+        ["always", "始终附带（always）"],
+        ["never", "不附带（never）"],
+      ],
+    },
+  ];
+
+  /**
+   * 26.1201 随包内置官方插件套件清单（Resources/plugins/openai-bundled）。
+   * gates：让主进程物化该内置插件所需的 Statsig 闸门；features：config.toml 中所需的实验开关。
+   */
+  const codexPlusFeatureLabBundledPluginSpecs = [
+    {
+      name: "record-and-replay",
+      title: "Record & Replay（录屏生成 Skill）",
+      description: "录制你在 Mac 上的鼠标点击、输入和窗口交互（最长 30 分钟），自动提炼成可复用 Skill。纯本地 stdio MCP。",
+      platform: "macOS",
+      gates: ["1506311413", "2791276931"],
+      features: ["computer_use"],
+    },
+    {
+      name: "computer-history",
+      title: "Computer History / Chronicle（电脑活动历史）",
+      description: "私密本地记录近期应用与网页活动，回答「刚才在做什么 / 从哪停下」，并支持从活动记录一键生成 Skill。",
+      platform: "macOS",
+      gates: ["3488289778"],
+      features: ["chronicle"],
+    },
+    {
+      name: "visualize",
+      title: "Visualize（交互式图表与 3D 可视化）",
+      description: "在对话内直接生成可交互图表（折线/柱状/热力/桑基/火焰图/瀑布图）、地图、3D 模型与 UI 预览。",
+      platform: "全平台",
+      gates: [],
+      features: [],
+    },
+    {
+      name: "latex",
+      title: "LaTeX（内置 Tectonic 编译）",
+      description: "调用随包内置的 Tectonic 引擎本地编译 LaTeX/PDF，自动回退系统 TeX Live / MacTeX。",
+      platform: "全平台",
+      gates: [],
+      features: [],
+    },
+    {
+      name: "deep-research",
+      title: "Deep Research（多轮深度研究报告）",
+      description: "派生研究子代理执行多轮检索与证据核对，交付带引用且经视觉校验的 DOCX 研究报告。",
+      platform: "全平台",
+      gates: ["1529702798"],
+      features: [],
+    },
+    {
+      name: "browser",
+      title: "Browser（内置浏览器操控 + 网页批注）",
+      description: "操控应用内置持久化浏览器标签页，配合网页批注模式直接在页面圈选问题回传模型。",
+      platform: "全平台",
+      gates: ["410262010", "1126370259", "4131705479", "1256703444"],
+      features: ["in_app_browser", "browser_use", "browser_annotation_api"],
+    },
+    {
+      name: "chrome",
+      title: "Chrome（操控本机 Chrome 浏览器）",
+      description: "直接复用本机已登录状态的 Chrome 标签页、Cookie 与扩展执行网页任务。",
+      platform: "全平台",
+      gates: ["410065390"],
+      features: ["browser_use_external"],
+    },
+    {
+      name: "computer-use",
+      title: "Computer Use（原生桌面操控）",
+      description: "通过原生桌面操控服务操作本机应用窗口，也是 Record & Replay 与 Messages 的前置能力。",
+      platform: "macOS / Windows",
+      gates: ["1506311413", "188145323"],
+      features: ["computer_use"],
+    },
+    {
+      name: "plan",
+      title: "Plan（官方规划技能）",
+      description: "提供官方内置 Plan 技能，强化复杂任务的拆解与分步验收。",
+      platform: "全平台",
+      gates: ["876710843"],
+      features: ["collaboration_modes"],
+    },
+    {
+      name: "messages",
+      title: "Messages（macOS 信息集成）",
+      description: "授权后读取和发送本机 macOS 信息（需要电脑操控前置开关）。",
+      platform: "macOS",
+      gates: ["1506311413", "419294242"],
+      features: ["computer_use"],
+    },
+    {
+      name: "codex-app-tools",
+      title: "Codex App Tools（跨会话操控 MCP）",
+      description: "向模型暴露操控 Codex 桌面端自身的工具（新建/分叉/交接/删除/移动会话、发消息、改定时任务）。",
+      platform: "全平台",
+      gates: ["3917895912"],
+      features: [],
+    },
+  ];
+
+  /** Statsig 页签快捷预设：不改动原有默认，只在用户点击时批量写入逐项覆盖并打开总开关。 */
+  const codexPlusStatsigLabPresets = {
+    ui: {
+      label: "解锁界面与导航增强",
+      gates: ["2631421850", "1485025891", "505458", "183803860", "2635985366"],
+    },
+    bundled: {
+      label: "一键解锁内置插件套件",
+      gates: [
+        "1506311413",
+        "2791276931",
+        "3488289778",
+        "1529702798",
+        "876710843",
+        "410262010",
+        "410065390",
+        "1126370259",
+        "4131705479",
+        "1256703444",
+        "188145323",
+      ],
+    },
+  };
+
+  /** 合并一批要强制打开的 Statsig 开关 ID，返回新的覆盖表。不改入参。 */
+  function codexPlusFeatureLabMergeGateIdsOn(overrides, gateIds) {
+    let next = {};
+    for (const [key, value] of Object.entries(overrides && typeof overrides === "object" ? overrides : {})) {
+      if (/^\d{1,12}$/.test(key) && (value === "on" || value === "off" || value === "native")) next[key] = value;
+    }
+    for (const rawId of gateIds || []) {
+      const id = String(rawId || "").trim();
+      if (/^\d{1,12}$/.test(id)) next[id] = "on";
+    }
+    return next;
+  }
+
+  /** 计算更新后的推理强度数组（保持官方档位顺序，至少保留一个档位）。 */
+  function codexPlusFeatureLabNextReasoningEfforts(current, effortId, enabled) {
+    const order = codexPlusFeatureLabReasoningEfforts.map((item) => item.id);
+    const base = Array.isArray(current) && current.length
+      ? current.filter((item) => order.includes(item))
+      : [...order];
+    const set = new Set(base);
+    if (enabled) set.add(effortId);
+    else if (set.size > 1) set.delete(effortId);
+    return order.filter((id) => set.has(id));
+  }
+
+  /** 从 plugin/list 与 plugin/installed 汇总 openai-bundled 市场里的插件状态。 */
+  function codexPlusFeatureLabIndexBundledPlugins(listResult, installedResult) {
+    const map = new Map();
+    let marketplacePath = "";
+    const collect = (result, markInstalled) => {
+      const markets = Array.isArray(result?.marketplaces) ? result.marketplaces : [];
+      for (const market of markets) {
+        const name = String(market?.name || "");
+        if (name !== "openai-bundled" && !name.startsWith("openai-bundled-")) continue;
+        if (!marketplacePath && typeof market?.path === "string" && market.path) {
+          marketplacePath = market.path;
+        }
+        const plugins = Array.isArray(market?.plugins) ? market.plugins : [];
+        for (const plugin of plugins) {
+          if (!plugin || typeof plugin.name !== "string") continue;
+          const prev = map.get(plugin.name) || {};
+          map.set(plugin.name, {
+            name: plugin.name,
+            id: typeof plugin.id === "string" && plugin.id ? plugin.id : `${plugin.name}@${name}`,
+            marketplaceName: name,
+            marketplacePath: typeof market?.path === "string" && market.path ? market.path : prev.marketplacePath || "",
+            installed: Boolean(plugin.installed || markInstalled || prev.installed),
+            enabled: typeof plugin.enabled === "boolean" ? plugin.enabled : Boolean(prev.enabled),
+            inMarketplace: true,
+          });
+        }
+      }
+    };
+    collect(listResult, false);
+    collect(installedResult, true);
+    return { marketplacePath, plugins: map };
+  }
+
+  /** 按搜索词与风险等级过滤 Statsig 已知开关清单。 */
+  function codexPlusStatsigLabFilterCatalog(entries, query, risk) {
+    const q = String(query || "").trim().toLowerCase();
+    const r = String(risk || "all");
+    return (entries || []).filter((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      if (r !== "all" && String(entry.risk || "low") !== r) return false;
+      if (!q) return true;
+      return `${entry.id || ""} ${entry.title || ""} ${entry.description || ""} ${entry.note || ""}`.toLowerCase().includes(q);
+    });
+  }
 
   /** 内置说明表命中的 feature：界面上标「常用」，也可只看这些。 */
   function codexPlusFeatureLabCatalogEntry(name) {
@@ -296,12 +821,13 @@
 
   /** 写入 `features.<name>`。原生 Fast 补丁用同一条 config/batchWrite 路径。 */
   async function codexPlusFeatureLabWrite(client, feature, enabled) {
-    if (!feature || !codexPlusFeatureLabNamePattern.test(String(feature.name || ""))) {
+    const name = typeof feature === "string" ? feature : feature?.name;
+    if (!codexPlusFeatureLabNamePattern.test(String(name || ""))) {
       throw new Error("feature 名称不合法");
     }
     return client.sendRequest("config/batchWrite", {
       edits: [{
-        keyPath: `features.${feature.name}`,
+        keyPath: `features.${name}`,
         value: enabled === true,
         mergeStrategy: "upsert",
       }],
@@ -311,12 +837,24 @@
     });
   }
 
+  /** 批量写入多个 `features.<name> = true`。 */
+  async function codexPlusFeatureLabWriteMany(client, names) {
+    const valid = [...new Set((names || []).map((item) => String(item || "").trim()).filter((n) => codexPlusFeatureLabNamePattern.test(n)))];
+    if (!valid.length) return null;
+    return client.sendRequest("config/batchWrite", {
+      edits: valid.map((name) => ({
+        keyPath: `features.${name}`,
+        value: true,
+        mergeStrategy: "upsert",
+      })),
+      filePath: null,
+      expectedVersion: null,
+      reloadUserConfig: true,
+    });
+  }
+
   /**
    * 写入后回读一个 feature 当前是否真的生效。
-   *
-   * `config/batchWrite` 对任何 key 都返回 ok，连不存在的 feature 也会写进 config.toml；
-   * 而 `removed` 阶段里有的会生效（search_tool）、有的不会（js_repl、remote_control）。
-   * 所以「写成功」不等于「已生效」，必须回读列表里同名的 enabled 才能给准话。
    * 返回 true / false / null（列表里没有这一项，无从判断）。
    */
   async function codexPlusFeatureLabVerify(client, name) {
@@ -334,8 +872,85 @@
     return null;
   }
 
-  // 改下面任何 CSS 都要把它 +1：已注入过的页面靠它判断旧 <style> 是否过期。
-  const codexPlusFeatureLabStyleVersion = "3";
+  /** 通过原生 Electron bridge 发送主进程消息。 */
+  async function codexPlusFeatureLabSendHostMessage(message) {
+    const bridge = window.electronBridge;
+    if (!bridge || typeof bridge.sendMessageFromView !== "function") {
+      throw new Error("当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）");
+    }
+    return await bridge.sendMessageFromView(message);
+  }
+
+  /**
+   * 读取 Codex 客户端持久化原子状态（electron-persisted-atom-state）。
+   * 优先走原生 persisted-atom-sync-request，超时后回退到 getCodexGlobalState。
+   */
+  async function codexPlusFeatureLabReadPersistedAtoms() {
+    const bridge = window.electronBridge;
+    if (bridge && typeof bridge.sendMessageFromView === "function" && typeof window.addEventListener === "function") {
+      const fromSync = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (state) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener("message", onMessage);
+          resolve(state);
+        };
+        const onMessage = (event) => {
+          const data = event?.data;
+          if (data && data.type === "persisted-atom-sync" && data.state && typeof data.state === "object") {
+            finish({ ...data.state });
+          }
+        };
+        const timer = setTimeout(() => finish(null), 900);
+        window.addEventListener("message", onMessage);
+        Promise.resolve(bridge.sendMessageFromView({ type: "persisted-atom-sync-request" })).catch(() => finish(null));
+      });
+      if (fromSync) return fromSync;
+    }
+    if (typeof getCodexGlobalState === "function") {
+      const raw = await getCodexGlobalState("electron-persisted-atom-state");
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
+    }
+    return {};
+  }
+
+  /** 热写入单个 persisted-atom；deleted=true 时重置为默认值。 */
+  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false } = {}) {
+    if (!key || typeof key !== "string") throw new Error("配置键不合法");
+    const payload = deleted
+      ? { type: "persisted-atom-update", key, deleted: true }
+      : { type: "persisted-atom-update", key, value };
+    await codexPlusFeatureLabSendHostMessage(payload);
+  }
+
+  /** 查询 Mini / 刘海浮窗当前是否打开。 */
+  async function codexPlusFeatureLabQueryMiniState() {
+    const bridge = window.electronBridge;
+    if (!bridge || typeof bridge.sendMessageFromView !== "function" || typeof window.addEventListener !== "function") {
+      return null;
+    }
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        resolve(val);
+      };
+      const onMessage = (event) => {
+        const data = event?.data;
+        if (data && data.type === "avatar-overlay-open-state-changed" && typeof data.isOpen === "boolean") {
+          finish(data.isOpen);
+        }
+      };
+      const timer = setTimeout(() => finish(null), 600);
+      window.addEventListener("message", onMessage);
+      Promise.resolve(bridge.sendMessageFromView({ type: "avatar-overlay-open-state-request" })).catch(() => finish(null));
+    });
+  }
 
   // 配色、圆角、开关全部复用 Codex++ 设置页（10-style.js :root）的变量，
   // 而它们又落到 Codex 原生 token 上——这样分区和左栏其它分组看起来是同一套。
@@ -353,17 +968,41 @@
       .codex-plus-feature-lab * { box-sizing: border-box; }
       .codex-plus-feature-lab h3 { margin: 12px 0 0; font-size: 13px; font-weight: 500; line-height: calc(1.25 / .875); }
       .codex-plus-feature-lab .cpl-panel { display: flex; flex-direction: column; gap: 12px; }
-      .codex-plus-feature-lab .cpl-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--codex-plus-settings-card-border); }
+      /* 与兄弟「皮肤」页一致的胶囊分段页签，取代旧下划线页签。 */
+      .codex-plus-feature-lab .cpl-tabs {
+        display: inline-flex; flex-wrap: wrap; align-self: flex-start; gap: 2px; padding: 2px;
+        border: 1px solid var(--codex-plus-control-border);
+        border-radius: var(--codex-plus-control-radius);
+        background: var(--codex-plus-button-bg);
+      }
       .codex-plus-feature-lab .cpl-tab {
-        height: 30px; padding: 0 12px; border: 0 !important; border-bottom: 2px solid transparent !important;
-        border-radius: 0 !important; background: transparent !important; color: var(--codex-plus-text-secondary);
+        height: 26px !important; padding: 0 11px !important; border: 0 !important;
+        border-radius: calc(var(--codex-plus-control-radius) - 2px) !important;
+        background: transparent !important; color: var(--codex-plus-text-secondary);
+        font-size: 12.5px;
       }
       .codex-plus-feature-lab .cpl-tab:hover { color: var(--codex-plus-text); }
-      .codex-plus-feature-lab .cpl-tab[aria-selected="true"] { color: var(--codex-plus-text); border-bottom-color: var(--codex-plus-text) !important; font-weight: 500; }
+      .codex-plus-feature-lab .cpl-tab[aria-selected="true"] {
+        background: var(--codex-plus-settings-card-bg) !important;
+        color: var(--codex-plus-text); font-weight: 500;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, .14);
+      }
       .codex-plus-feature-lab .cpl-hint { color: var(--codex-plus-text-tertiary); font-size: 12px; line-height: 16px; }
       .codex-plus-feature-lab .cpl-warn { color: var(--codex-plus-warning); font-size: 12px; line-height: 16px; }
       .codex-plus-feature-lab .cpl-push-note { color: var(--codex-plus-warning); }
       .codex-plus-feature-lab .cpl-row .codex-plus-select-menu { flex: 0 0 auto; }
+      .codex-plus-feature-lab .cpl-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; flex: 0 0 auto; }
+      .codex-plus-feature-lab .cpl-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+      .codex-plus-feature-lab .cpl-chip {
+        height: 24px !important; padding: 0 9px !important; font-size: 12px !important;
+        border: 1px solid var(--codex-plus-control-border) !important;
+        background: transparent !important; color: var(--codex-plus-text-secondary) !important;
+      }
+      .codex-plus-feature-lab .cpl-chip[aria-pressed="true"] {
+        border-color: var(--codex-plus-switch-on) !important;
+        background: color-mix(in srgb, var(--codex-plus-switch-on) 14%, transparent) !important;
+        color: var(--codex-plus-text) !important; font-weight: 500;
+      }
       .codex-plus-feature-lab p { margin: 0; }
       .codex-plus-feature-lab .cpl-sub { color: var(--codex-plus-text-secondary); }
       .codex-plus-feature-lab code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
@@ -375,22 +1014,21 @@
         color: inherit; font: inherit; outline: none;
       }
       .codex-plus-feature-lab input[type="search"]:focus { border-color: var(--codex-plus-focus); }
-      .codex-plus-feature-lab input[type="search"] { flex: 1 1 240px; min-width: 160px; }
-      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item) {
+      .codex-plus-feature-lab input[type="search"] { flex: 1 1 220px; min-width: 150px; }
+      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):not(.cpl-switch) {
         height: 28px; padding: 0 12px; border-radius: var(--codex-plus-control-radius); cursor: pointer;
         border: 0;
         background: var(--codex-plus-button-bg);
         color: inherit; font: inherit;
       }
-      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):hover:not(:disabled) { background: var(--codex-plus-button-hover-bg); }
-      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):disabled { cursor: default; opacity: .55; }
+      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):not(.cpl-switch):hover:not(:disabled) { background: var(--codex-plus-button-hover-bg); }
+      .codex-plus-feature-lab button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item):not(.cpl-switch):disabled { cursor: default; opacity: .55; }
       .codex-plus-feature-lab .cpl-status { min-height: 16px; color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 16px; }
       .codex-plus-feature-lab .cpl-status:empty { display: none; }
       .codex-plus-feature-lab .cpl-status[data-tone="error"] { color: var(--codex-plus-danger); }
       .codex-plus-feature-lab .cpl-status[data-tone="ok"] { color: var(--codex-plus-success); }
       .codex-plus-feature-lab .cpl-status[data-tone="warn"] { color: var(--codex-plus-warning); }
-      .codex-plus-feature-lab .cpl-known { display: inline-flex; align-items: center; gap: 5px; color: var(--codex-plus-text-secondary); cursor: pointer; user-select: none; }
-      .codex-plus-feature-lab .cpl-known input { appearance: auto !important; margin: 0; }
+      .codex-plus-feature-lab .cpl-known { display: inline-flex; align-items: center; gap: 6px; color: var(--codex-plus-text-secondary); cursor: pointer; user-select: none; }
       /* 与设置页的 .codex-plus-settings-card 一致：一张卡片，行之间分隔线。 */
       .codex-plus-feature-lab .cpl-list,
       .codex-plus-feature-lab .cpl-master {
@@ -402,7 +1040,7 @@
       }
       .codex-plus-feature-lab .cpl-list:empty { display: none; }
       .codex-plus-feature-lab .cpl-row {
-        display: flex; gap: 24px; align-items: center;
+        display: flex; gap: 20px; align-items: center;
         min-height: 52px; padding: 12px 0;
       }
       .codex-plus-feature-lab .cpl-row.cpl-master { flex-direction: row; padding: 12px 16px; }
@@ -447,15 +1085,9 @@
   }
 
   function codexPlusFeatureLabEnsureStyles() {
-    const id = "codex-plus-feature-lab-style";
-    const existing = document.getElementById(id);
-    if (existing?.dataset.codexPlusStyleVersion === codexPlusFeatureLabStyleVersion) return;
-    existing?.remove();
-    const style = document.createElement("style");
-    style.id = id;
-    style.dataset.codexPlusStyleVersion = codexPlusFeatureLabStyleVersion;
-    style.textContent = codexPlusFeatureLabStyles();
-    document.head.appendChild(style);
+    if (typeof ensureCodexPlusScopedStyle === "function") {
+      ensureCodexPlusScopedStyle("codex-plus-feature-lab-style", codexPlusFeatureLabStyles(), "feature-lab");
+    }
   }
 
   /** 「Codex 实验开关」页签：app-server 的 experimentalFeature。渲染是瞬态，每次打开都重新拉列表。 */
@@ -463,6 +1095,7 @@
     if (!container) return;
     const root = document.createElement("div");
     root.className = "cpl-panel";
+    root.setAttribute("data-codex-plus-ext", "feature-lab");
     root.innerHTML = `
       <p class="cpl-sub">Codex app-server 暴露的全部实验开关。改动写入 config.toml 的 <code>features.&lt;name&gt;</code>，重启 Codex 后生效。</p>
       <div class="cpl-toolbar">
@@ -737,8 +1370,9 @@
     if (!container) return;
     const root = document.createElement("div");
     root.className = "cpl-panel";
+    root.setAttribute("data-codex-plus-ext", "feature-lab");
     root.innerHTML = `
-      <p class="cpl-sub">Codex 界面里不少功能由 Statsig 远程开关决定。这里可以逐个覆盖，只改本机界面，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，<b>重新加载 Codex 页面后生效</b>。</p>
+      <p class="cpl-sub">Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，<b>重新加载 Codex 页面后生效</b>。</p>
       <div class="cpl-row cpl-master">
         <div class="cpl-main">
           <div class="cpl-title"><span>总开关：Statsig 界面增强</span></div>
@@ -747,11 +1381,17 @@
         <button type="button" class="cpl-switch cpl-master-switch" role="switch" aria-label="Statsig 界面增强总开关"></button>
       </div>
       <div class="cpl-toolbar">
+        <button type="button" class="cpl-preset-ui">${codexPlusStatsigLabPresets.ui.label}</button>
+        <button type="button" class="cpl-preset-bundled">${codexPlusStatsigLabPresets.bundled.label}</button>
         <button type="button" class="cpl-page-reload">重新加载 Codex 页面</button>
-        <span class="cpl-hint">改完后点这里，界面才会按新值重新读取开关。</span>
       </div>
       <div class="cpl-status" role="status"></div>
       <h3>已知开关</h3>
+      <div class="cpl-toolbar">
+        <input type="search" class="cpl-gate-search" placeholder="搜索开关名称、ID 或说明" aria-label="搜索 Statsig 开关" />
+        <span class="cpl-risk-menu-slot"></span>
+        <span class="cpl-count cpl-known-count"></span>
+      </div>
       <div class="cpl-list cpl-known-list"></div>
       <h3>页面查询过的其他开关</h3>
       <p class="cpl-sub">开始记录后在 Codex 里切几个页面（设置、会话、命令面板），这里会列出页面实际查询过、但不在上面清单里的开关和它们的原值。作用不明，覆盖前请自行确认。</p>
@@ -766,13 +1406,35 @@
 
     const masterSwitch = root.querySelector(".cpl-master-switch");
     const masterDesc = root.querySelector(".cpl-master-desc");
+    const presetUiBtn = root.querySelector(".cpl-preset-ui");
+    const presetBundledBtn = root.querySelector(".cpl-preset-bundled");
     const status = root.querySelector(".cpl-status");
+    const gateSearch = root.querySelector(".cpl-gate-search");
+    const riskMenuSlot = root.querySelector(".cpl-risk-menu-slot");
+    const knownCount = root.querySelector(".cpl-known-count");
     const knownList = root.querySelector(".cpl-known-list");
     const unknownList = root.querySelector(".cpl-unknown-list");
     const recordButton = root.querySelector(".cpl-record");
     const recordClear = root.querySelector(".cpl-record-clear");
     const recordCount = root.querySelector(".cpl-record-count");
     const pageReload = root.querySelector(".cpl-page-reload");
+    const filterState = { query: "", risk: "all" };
+
+    const riskMenu = codexPlusCreateSelectMenu({
+      value: filterState.risk,
+      ariaLabel: "按风险过滤",
+      options: [
+        ["all", "全部风险"],
+        ["low", "低风险"],
+        ["medium", "中风险"],
+        ["high", "高风险"],
+      ],
+      onChange: (value) => {
+        filterState.risk = value;
+        drawKnown();
+      },
+    });
+    riskMenuSlot.replaceWith(riskMenu.element);
 
     const setStatus = (message, tone = "") => {
       if (!status.isConnected) return;
@@ -854,9 +1516,15 @@
 
     const drawKnown = () => {
       if (!knownList.isConnected) return;
-      const entries = catalog();
-      if (!entries.length) {
+      const allEntries = catalog();
+      const entries = codexPlusStatsigLabFilterCatalog(allEntries, filterState.query, filterState.risk);
+      knownCount.textContent = allEntries.length ? `${entries.length} / ${allEntries.length} 项` : "";
+      if (!allEntries.length) {
         knownList.innerHTML = '<div class="cpl-empty">没有拿到开关清单（Codex++ 注入配置缺失）。</div>';
+        return;
+      }
+      if (!entries.length) {
+        knownList.innerHTML = '<div class="cpl-empty">没有匹配的 Statsig 开关。</div>';
         return;
       }
       knownList.replaceChildren(...entries.map((entry) => buildRow({
@@ -897,6 +1565,25 @@
       drawMaster();
       drawKnown();
       drawUnknown();
+    };
+
+    const applyPreset = async (preset, button) => {
+      button.disabled = true;
+      setStatus(`正在应用「${preset.label}」…`);
+      try {
+        const nextOverrides = codexPlusFeatureLabMergeGateIdsOn(userOverrides(), preset.gates);
+        await codexPlusStatsigLabSave("codexAppStatsigGateOverrides", nextOverrides);
+        if (!masterOn()) {
+          await codexPlusStatsigLabSave("codexAppStatsigOverrides", true);
+        }
+        if (typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
+        setStatus(`已开启 ${preset.gates.length} 项开关并打开总开关，点「重新加载 Codex 页面」后完整生效。`, "ok");
+      } catch (error) {
+        setStatus(`应用失败：${error?.message || error}`, "error");
+      } finally {
+        button.disabled = false;
+        drawAll();
+      }
     };
 
     const changeChoice = async (gate, menu, choice) => {
@@ -946,6 +1633,19 @@
       }
     });
 
+    presetUiBtn.addEventListener("click", () => void applyPreset(codexPlusStatsigLabPresets.ui, presetUiBtn));
+    presetBundledBtn.addEventListener("click", () => void applyPreset(codexPlusStatsigLabPresets.bundled, presetBundledBtn));
+
+    let searchTimer = null;
+    gateSearch.addEventListener("input", () => {
+      filterState.query = gateSearch.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        drawKnown();
+      }, 120);
+    });
+
     recordButton.addEventListener("click", () => {
       const next = !(typeof codexPlusStatsigRecording === "function" && codexPlusStatsigRecording());
       window.__codexPlusStatsigRecording = next;
@@ -971,16 +1671,556 @@
     }, 1500);
   }
 
-  /** 设置页分区本体：两个页签共用一个外壳。 */
+  /** 「客户端隐藏设置」页签：读写 electron-persisted-atom-state + 实时控制 Mini/刘海浮窗。 */
+  function codexPlusFeatureLabRenderClientSettings({ container }) {
+    if (!container) return;
+    const root = document.createElement("div");
+    root.className = "cpl-panel";
+    root.setAttribute("data-codex-plus-ext", "feature-lab");
+    root.innerHTML = `
+      <p class="cpl-sub">暴露 Codex Desktop 26.1201 已内置但默认隐藏的客户端配置（写入 <code>electron-persisted-atom-state</code>，通过原生桥接即时同步到所有窗口，无需修改安装包）。</p>
+      <div class="cpl-row cpl-master">
+        <div class="cpl-main">
+          <div class="cpl-title">
+            <span>Mini / 刘海浮窗控制</span>
+            <span class="cpl-stage cpl-mini-badge" data-tone="dev">检测中</span>
+          </div>
+          <div class="cpl-desc">直接调用主进程 <code>avatar-overlay-open / close / hide</code> 呼出原生悬浮小窗（默认全局快捷键 <code>Alt+Space</code>；刘海切换 <code>Alt+C</code>；刘海语音 <code>Alt+V</code>）。</div>
+        </div>
+        <div class="cpl-actions">
+          <button type="button" class="cpl-mini-toggle">打开 / 切换</button>
+          <button type="button" class="cpl-mini-hide">隐藏</button>
+          <button type="button" class="cpl-mini-close">关闭</button>
+        </div>
+      </div>
+      <div class="cpl-toolbar">
+        <input type="search" class="cpl-hidden-search" placeholder="搜索隐藏设置名称或 key" aria-label="搜索隐藏设置" />
+        <button type="button" class="cpl-hidden-reload">重新读取</button>
+        <span class="cpl-count cpl-hidden-count"></span>
+      </div>
+      <div class="cpl-status" role="status"></div>
+      <div class="cpl-hidden-groups"></div>
+    `;
+    container.replaceChildren(root);
+
+    const miniBadge = root.querySelector(".cpl-mini-badge");
+    const miniToggleBtn = root.querySelector(".cpl-mini-toggle");
+    const miniHideBtn = root.querySelector(".cpl-mini-hide");
+    const miniCloseBtn = root.querySelector(".cpl-mini-close");
+    const search = root.querySelector(".cpl-hidden-search");
+    const reload = root.querySelector(".cpl-hidden-reload");
+    const count = root.querySelector(".cpl-hidden-count");
+    const status = root.querySelector(".cpl-status");
+    const groupsEl = root.querySelector(".cpl-hidden-groups");
+
+    const state = { atoms: {}, query: "", loading: false, miniOpen: null };
+
+    const setStatus = (message, tone = "") => {
+      if (!status.isConnected) return;
+      status.textContent = message || "";
+      status.dataset.tone = tone;
+    };
+
+    const drawMiniBadge = () => {
+      if (!miniBadge.isConnected) return;
+      if (state.miniOpen === true) {
+        miniBadge.textContent = "已打开";
+        miniBadge.dataset.tone = "stable";
+      } else if (state.miniOpen === false) {
+        miniBadge.textContent = "未打开";
+        miniBadge.dataset.tone = "dev";
+      } else {
+        miniBadge.textContent = "就绪";
+        miniBadge.dataset.tone = "known";
+      }
+    };
+
+    const runMiniAction = async (type, extra = {}) => {
+      setStatus("正在通知 Codex 主进程…");
+      try {
+        await codexPlusFeatureLabSendHostMessage({ type, ...extra });
+        const nextOpen = await codexPlusFeatureLabQueryMiniState();
+        if (typeof nextOpen === "boolean") state.miniOpen = nextOpen;
+        drawMiniBadge();
+        setStatus(
+          type === "avatar-overlay-open"
+            ? "已切换 Mini 浮窗显示状态。"
+            : type === "avatar-overlay-hide"
+              ? "已隐藏 Mini 浮窗。"
+              : "已关闭 Mini 浮窗。",
+          "ok",
+        );
+      } catch (error) {
+        setStatus(`操作失败：${error?.message || error}`, "error");
+      }
+    };
+
+    const readSpecValue = (spec) => {
+      if (Object.prototype.hasOwnProperty.call(state.atoms, spec.key) && state.atoms[spec.key] !== undefined) {
+        return { value: state.atoms[spec.key], custom: true };
+      }
+      return { value: spec.defaultValue, custom: false };
+    };
+
+    const updateAtom = async (spec, nextValue, { deleted = false } = {}) => {
+      setStatus(`正在写入 ${spec.key}…`);
+      try {
+        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, { deleted });
+        if (deleted) delete state.atoms[spec.key];
+        else state.atoms[spec.key] = nextValue;
+        setStatus(
+          deleted
+            ? `已将「${spec.title}」恢复默认。`
+            : `已更新「${spec.title}」（已同步到 Codex 窗口）。`,
+          "ok",
+        );
+      } catch (error) {
+        setStatus(`写入失败：${error?.message || error}`, "error");
+      } finally {
+        draw();
+      }
+    };
+
+    const draw = () => {
+      if (!groupsEl.isConnected) return;
+      const q = state.query.trim().toLowerCase();
+      const matched = codexPlusFeatureLabHiddenSettingSpecs.filter((spec) => {
+        if (!q) return true;
+        return `${spec.group} ${spec.key} ${spec.title} ${spec.description} ${spec.hint || ""}`.toLowerCase().includes(q);
+      });
+      count.textContent = state.loading ? "" : `${matched.length} / ${codexPlusFeatureLabHiddenSettingSpecs.length} 项`;
+      if (!matched.length) {
+        groupsEl.innerHTML = `<div class="cpl-list"><div class="cpl-empty">${state.loading ? "正在读取…" : "没有匹配的隐藏设置"}</div></div>`;
+        return;
+      }
+
+      const byGroup = new Map();
+      for (const spec of matched) {
+        if (!byGroup.has(spec.group)) byGroup.set(spec.group, []);
+        byGroup.get(spec.group).push(spec);
+      }
+
+      const fragment = document.createDocumentFragment();
+      for (const [groupName, specs] of byGroup.entries()) {
+        const heading = document.createElement("h3");
+        heading.textContent = groupName;
+        const list = document.createElement("div");
+        list.className = "cpl-list";
+
+        for (const spec of specs) {
+          const { value, custom } = readSpecValue(spec);
+          const row = document.createElement("div");
+          row.className = "cpl-row";
+          row.dataset.atomKey = spec.key;
+
+          const main = document.createElement("div");
+          main.className = "cpl-main";
+          const head = document.createElement("div");
+          head.className = "cpl-title";
+          const titleEl = document.createElement("span");
+          titleEl.textContent = spec.title;
+          const keyEl = document.createElement("span");
+          keyEl.className = "cpl-name";
+          keyEl.textContent = spec.key;
+          head.append(titleEl, keyEl);
+          if (custom) {
+            const tag = document.createElement("span");
+            tag.className = "cpl-stage";
+            tag.dataset.tone = "known";
+            tag.textContent = "已自定义";
+            head.appendChild(tag);
+          }
+
+          const desc = document.createElement("div");
+          desc.className = "cpl-desc";
+          desc.textContent = spec.description;
+          main.append(head, desc);
+
+          if (spec.hint) {
+            const hint = document.createElement("div");
+            hint.className = "cpl-hint";
+            hint.textContent = spec.hint;
+            main.appendChild(hint);
+          }
+
+          if (spec.kind === "efforts") {
+            const chips = document.createElement("div");
+            chips.className = "cpl-chips";
+            const active = new Set(Array.isArray(value) ? value : spec.defaultValue);
+            for (const effort of codexPlusFeatureLabReasoningEfforts) {
+              const pressed = active.has(effort.id);
+              const chip = document.createElement("button");
+              chip.type = "button";
+              chip.className = "cpl-chip";
+              chip.textContent = effort.label;
+              chip.setAttribute("aria-pressed", pressed ? "true" : "false");
+              chip.addEventListener("click", () => {
+                const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
+                void updateAtom(spec, next);
+              });
+              chips.appendChild(chip);
+            }
+            main.appendChild(chips);
+          }
+
+          const actions = document.createElement("div");
+          actions.className = "cpl-actions";
+
+          if (spec.kind === "boolean") {
+            const checked = value === true;
+            const toggle = document.createElement("button");
+            toggle.type = "button";
+            toggle.className = "cpl-switch";
+            toggle.setAttribute("role", "switch");
+            toggle.setAttribute("aria-checked", checked ? "true" : "false");
+            toggle.setAttribute("aria-label", `${spec.title} 开关`);
+            toggle.addEventListener("click", () => void updateAtom(spec, !checked));
+            actions.appendChild(toggle);
+          } else if (spec.kind === "enum" || spec.kind === "number-enum") {
+            const strVal = String(value ?? spec.defaultValue);
+            const options = spec.options.some(([v]) => v === strVal)
+              ? spec.options
+              : [[strVal, `当前值（${strVal}）`], ...spec.options];
+            const menu = codexPlusCreateSelectMenu({
+              value: strVal,
+              ariaLabel: spec.title,
+              options,
+              onChange: (nextStr) => {
+                const parsed = spec.kind === "number-enum" ? Number(nextStr) : nextStr;
+                void updateAtom(spec, parsed);
+              },
+            });
+            actions.appendChild(menu.element);
+          }
+
+          if (custom) {
+            const reset = document.createElement("button");
+            reset.type = "button";
+            reset.textContent = "恢复默认";
+            reset.addEventListener("click", () => void updateAtom(spec, undefined, { deleted: true }));
+            actions.appendChild(reset);
+          }
+
+          row.append(main, actions);
+          list.appendChild(row);
+        }
+
+        fragment.append(heading, list);
+      }
+      groupsEl.replaceChildren(fragment);
+    };
+
+    const load = async () => {
+      state.loading = true;
+      reload.disabled = true;
+      setStatus("正在读取客户端隐藏设置…");
+      draw();
+      try {
+        const [atoms, miniOpen] = await Promise.all([
+          codexPlusFeatureLabReadPersistedAtoms(),
+          codexPlusFeatureLabQueryMiniState(),
+        ]);
+        state.atoms = atoms || {};
+        state.miniOpen = miniOpen;
+        state.loading = false;
+        setStatus("");
+      } catch (error) {
+        state.loading = false;
+        setStatus(`读取失败：${error?.message || error}`, "error");
+      } finally {
+        reload.disabled = false;
+        drawMiniBadge();
+        draw();
+      }
+    };
+
+    miniToggleBtn.addEventListener("click", () => void runMiniAction("avatar-overlay-open"));
+    miniHideBtn.addEventListener("click", () => void runMiniAction("avatar-overlay-hide"));
+    miniCloseBtn.addEventListener("click", () => void runMiniAction("avatar-overlay-close"));
+    reload.addEventListener("click", () => void load());
+    let searchTimer = null;
+    search.addEventListener("input", () => {
+      state.query = search.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        draw();
+      }, 120);
+    });
+    void load();
+  }
+
+  /** 「内置插件套件」页签：一键解锁并管理 26.1201 随包自带的 openai-bundled 官方插件。 */
+  function codexPlusFeatureLabRenderBundledPlugins({ container }) {
+    if (!container) return;
+    const root = document.createElement("div");
+    root.className = "cpl-panel";
+    root.setAttribute("data-codex-plus-ext", "feature-lab");
+    root.innerHTML = `
+      <p class="cpl-sub">Codex Desktop 安装包内已经自带全套官方本地插件（<code>openai-bundled</code>），无需联网下载；很多套件在 API Key 模式下仅被 Statsig 门控隐藏。点「解锁前置开关」会自动配置对应 Statsig 开关与 <code>features.*</code>。</p>
+      <div class="cpl-toolbar">
+        <button type="button" class="cpl-bundled-unlock-all">一键解锁全部套件</button>
+        <button type="button" class="cpl-bundled-host-reload">通知主进程重载内置插件</button>
+        <button type="button" class="cpl-bundled-refresh">刷新状态</button>
+        <button type="button" class="cpl-bundled-page-reload">重新加载 Codex 页面</button>
+      </div>
+      <div class="cpl-status" role="status"></div>
+      <div class="cpl-list cpl-bundled-list"></div>
+      <div class="cpl-note">部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。</div>
+    `;
+    container.replaceChildren(root);
+
+    const unlockAllBtn = root.querySelector(".cpl-bundled-unlock-all");
+    const hostReloadBtn = root.querySelector(".cpl-bundled-host-reload");
+    const refreshBtn = root.querySelector(".cpl-bundled-refresh");
+    const pageReloadBtn = root.querySelector(".cpl-bundled-page-reload");
+    const status = root.querySelector(".cpl-status");
+    const list = root.querySelector(".cpl-bundled-list");
+
+    const state = {
+      loading: false,
+      marketplacePath: "",
+      plugins: new Map(),
+      featureStates: new Map(),
+    };
+
+    const setStatus = (message, tone = "") => {
+      if (!status.isConnected) return;
+      status.textContent = message || "";
+      status.dataset.tone = tone;
+    };
+
+    const masterOn = () => codexPlusStatsigLabBackendSettings().codexAppStatsigOverrides === true;
+    const userOverrides = () => (typeof codexPlusStatsigUserGateOverrides === "function" ? codexPlusStatsigUserGateOverrides() : {});
+    const effectiveGates = () => (typeof codexPlusStatsigGateOverrides === "function" ? codexPlusStatsigGateOverrides() : {});
+    const nativeGate = (id) => (typeof codexPlusStatsigNativeGateValue === "function" ? codexPlusStatsigNativeGateValue(id) : null);
+
+    const isGateActive = (id) => {
+      const eff = effectiveGates();
+      if (masterOn() && Object.prototype.hasOwnProperty.call(eff, id)) return eff[id] === true;
+      return nativeGate(id) === true;
+    };
+
+    const unlockSpecs = async (specs, triggerButton) => {
+      if (triggerButton) triggerButton.disabled = true;
+      setStatus("正在写入前置 Statsig 与实验开关…");
+      try {
+        const allGates = [];
+        const allFeatures = [];
+        for (const spec of specs) {
+          allGates.push(...(spec.gates || []));
+          allFeatures.push(...(spec.features || []));
+        }
+        if (allGates.length) {
+          const nextOverrides = codexPlusFeatureLabMergeGateIdsOn(userOverrides(), allGates);
+          await codexPlusStatsigLabSave("codexAppStatsigGateOverrides", nextOverrides);
+          if (!masterOn()) {
+            await codexPlusStatsigLabSave("codexAppStatsigOverrides", true);
+          }
+          if (typeof codexPlusStatsigOverridesTick === "function") codexPlusStatsigOverridesTick();
+        }
+        if (allFeatures.length) {
+          const client = await codexPlusAppServerClient("local").catch(() => null);
+          if (client) {
+            await codexPlusFeatureLabWriteMany(client, allFeatures);
+          }
+        }
+        await codexPlusFeatureLabSendHostMessage({ type: "reload-bundled-plugins" }).catch(() => {});
+        setStatus("已写入前置开关并通知主进程刷新；如插件仍未出现，请点「重新加载 Codex 页面」（含新实验开关时需重启 Codex）。", "ok");
+      } catch (error) {
+        setStatus(`解锁失败：${error?.message || error}`, "error");
+      } finally {
+        if (triggerButton) triggerButton.disabled = false;
+        await load(false);
+      }
+    };
+
+    const toggleBundledPlugin = async (spec, record, button) => {
+      button.disabled = true;
+      setStatus(`正在处理 ${spec.name}…`);
+      try {
+        const client = await codexPlusAppServerClient("local");
+        if (!record?.installed) {
+          const mp = record?.marketplacePath || state.marketplacePath;
+          if (!mp) {
+            throw new Error("未找到已物化的 openai-bundled 清单路径，请先解锁前置开关并重载页面。");
+          }
+          await client.sendRequest("plugin/install", { marketplacePath: mp, pluginName: spec.name });
+          setStatus(`已安装内置插件 ${spec.name}。`, "ok");
+        } else {
+          const pluginId = record.id || `${spec.name}@openai-bundled`;
+          const nextEnabled = !record.enabled;
+          await client.sendRequest("config/batchWrite", {
+            edits: [{
+              keyPath: `plugins.${pluginId}.enabled`,
+              value: nextEnabled,
+              mergeStrategy: "upsert",
+            }],
+            filePath: null,
+            expectedVersion: null,
+            reloadUserConfig: true,
+          });
+          setStatus(`已${nextEnabled ? "启用" : "停用"} ${pluginId}。`, "ok");
+        }
+      } catch (error) {
+        setStatus(`操作失败：${error?.message || error}`, "error");
+      } finally {
+        button.disabled = false;
+        await load(false);
+      }
+    };
+
+    const draw = () => {
+      if (!list.isConnected) return;
+      if (state.loading && !state.plugins.size) {
+        list.innerHTML = '<div class="cpl-empty">正在查询本地内置插件状态…</div>';
+        return;
+      }
+      const fragment = document.createDocumentFragment();
+      for (const spec of codexPlusFeatureLabBundledPluginSpecs) {
+        const record = state.plugins.get(spec.name) || null;
+        const missingGates = (spec.gates || []).filter((id) => !isGateActive(id));
+        const missingFeatures = (spec.features || []).filter((f) => state.featureStates.get(f) !== true);
+
+        const row = document.createElement("div");
+        row.className = "cpl-row";
+        row.dataset.plugin = spec.name;
+
+        const main = document.createElement("div");
+        main.className = "cpl-main";
+        const head = document.createElement("div");
+        head.className = "cpl-title";
+        const titleEl = document.createElement("span");
+        titleEl.textContent = spec.title;
+        const nameEl = document.createElement("span");
+        nameEl.className = "cpl-name";
+        nameEl.textContent = `${spec.name}@openai-bundled`;
+        const platBadge = document.createElement("span");
+        platBadge.className = "cpl-stage";
+        platBadge.textContent = spec.platform;
+        const statusBadge = document.createElement("span");
+        statusBadge.className = "cpl-stage";
+        if (record?.installed && record.enabled) {
+          statusBadge.textContent = "已启用";
+          statusBadge.dataset.tone = "stable";
+        } else if (record?.installed) {
+          statusBadge.textContent = "已安装（停用）";
+          statusBadge.dataset.tone = "beta";
+        } else if (record?.inMarketplace) {
+          statusBadge.textContent = "可安装";
+          statusBadge.dataset.tone = "known";
+        } else if (missingGates.length || missingFeatures.length) {
+          statusBadge.textContent = "待解锁前置";
+          statusBadge.dataset.tone = "dev";
+        } else {
+          statusBadge.textContent = "待重载物化";
+          statusBadge.dataset.tone = "dev";
+        }
+        head.append(titleEl, nameEl, platBadge, statusBadge);
+
+        const desc = document.createElement("div");
+        desc.className = "cpl-desc";
+        desc.textContent = spec.description;
+        main.append(head, desc);
+
+        const reqParts = [];
+        if (spec.gates?.length) {
+          reqParts.push(`Statsig: ${spec.gates.join(", ")}${missingGates.length ? `（缺 ${missingGates.length} 项）` : "（已满足）"}`);
+        }
+        if (spec.features?.length) {
+          reqParts.push(`实验开关: ${spec.features.join(", ")}${missingFeatures.length ? `（未开：${missingFeatures.join(", ")}）` : "（已开）"}`);
+        }
+        if (reqParts.length) {
+          const meta = document.createElement("div");
+          meta.className = "cpl-meta";
+          meta.textContent = reqParts.join(" · ");
+          main.appendChild(meta);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "cpl-actions";
+
+        if (missingGates.length || missingFeatures.length) {
+          const unlockBtn = document.createElement("button");
+          unlockBtn.type = "button";
+          unlockBtn.textContent = "解锁前置开关";
+          unlockBtn.addEventListener("click", () => void unlockSpecs([spec], unlockBtn));
+          actions.appendChild(unlockBtn);
+        }
+
+        if (record?.installed || record?.inMarketplace) {
+          const actBtn = document.createElement("button");
+          actBtn.type = "button";
+          actBtn.textContent = !record.installed ? "安装" : record.enabled ? "停用" : "启用";
+          actBtn.addEventListener("click", () => void toggleBundledPlugin(spec, record, actBtn));
+          actions.appendChild(actBtn);
+        }
+
+        row.append(main, actions);
+        fragment.appendChild(row);
+      }
+      list.replaceChildren(fragment);
+    };
+
+    const load = async (announce = true) => {
+      state.loading = true;
+      refreshBtn.disabled = true;
+      if (announce) setStatus("正在读取本地内置插件与开关状态…");
+      draw();
+      try {
+        const client = await codexPlusAppServerClient("local");
+        const [listRes, installedRes, features] = await Promise.all([
+          client.sendRequest("plugin/list", {}).catch(() => null),
+          client.sendRequest("plugin/installed", {}).catch(() => null),
+          codexPlusFeatureLabFetch(client).catch(() => []),
+        ]);
+        const indexed = codexPlusFeatureLabIndexBundledPlugins(listRes, installedRes);
+        state.marketplacePath = indexed.marketplacePath;
+        state.plugins = indexed.plugins;
+        state.featureStates = new Map(features.map((f) => [f.name, f.enabled === true]));
+        state.loading = false;
+        if (announce) setStatus("");
+      } catch (error) {
+        state.loading = false;
+        if (announce) setStatus(`读取失败：${error?.message || error}`, "error");
+      } finally {
+        refreshBtn.disabled = false;
+        draw();
+      }
+    };
+
+    unlockAllBtn.addEventListener("click", () => void unlockSpecs(codexPlusFeatureLabBundledPluginSpecs, unlockAllBtn));
+    hostReloadBtn.addEventListener("click", async () => {
+      hostReloadBtn.disabled = true;
+      setStatus("正在通知主进程重载内置插件…");
+      try {
+        await codexPlusFeatureLabSendHostMessage({ type: "reload-bundled-plugins" });
+        setStatus("已发送重载指令，正在刷新状态…", "ok");
+        setTimeout(() => void load(false), 600);
+      } catch (error) {
+        setStatus(`发送失败：${error?.message || error}`, "error");
+      } finally {
+        hostReloadBtn.disabled = false;
+      }
+    });
+    refreshBtn.addEventListener("click", () => void load(true));
+    pageReloadBtn.addEventListener("click", () => window.location.reload());
+    void load(true);
+  }
+
+  /** 设置页分区本体：四个页签共用一个外壳。 */
   function codexPlusFeatureLabRender({ container, ctx }) {
     if (!container) return;
     codexPlusFeatureLabEnsureStyles();
     const root = document.createElement("div");
     root.className = "codex-plus-feature-lab";
+    root.setAttribute("data-codex-plus-ext", "feature-lab");
     root.innerHTML = `
       <div class="cpl-tabs" role="tablist">
         <button type="button" role="tab" class="cpl-tab" data-tab="features" aria-selected="true">Codex 实验开关</button>
         <button type="button" role="tab" class="cpl-tab" data-tab="statsig" aria-selected="false">Statsig 开关</button>
+        <button type="button" role="tab" class="cpl-tab" data-tab="client" aria-selected="false">客户端隐藏设置</button>
+        <button type="button" role="tab" class="cpl-tab" data-tab="bundled" aria-selected="false">内置插件套件</button>
       </div>
       <div class="cpl-tab-body"></div>
     `;
@@ -991,6 +2231,8 @@
         button.setAttribute("aria-selected", button.dataset.tab === tab ? "true" : "false");
       }
       if (tab === "statsig") codexPlusStatsigLabRender({ container: body, ctx });
+      else if (tab === "client") codexPlusFeatureLabRenderClientSettings({ container: body, ctx });
+      else if (tab === "bundled") codexPlusFeatureLabRenderBundledPlugins({ container: body, ctx });
       else codexPlusFeatureLabRenderFeatures({ container: body, ctx });
     };
     for (const button of root.querySelectorAll(".cpl-tab")) {

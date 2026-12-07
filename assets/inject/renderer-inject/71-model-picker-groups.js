@@ -980,7 +980,11 @@
     if (!content) return null;
     const native = content.querySelector(`.${codexPlusModelPickerNativeLabelClass}`);
     const own = content.querySelector(`.${codexPlusModelPickerOwnLabelClass}`);
-    const outer = content.querySelector("span.flex-1, span[class*='flex-1'], div.flex-1, div[class*='flex-1']");
+    const outer = content.querySelector("span.flex-1, span[class*='flex-1'], div.flex-1, div[class*='flex-1']")
+      || [...content.children].find((child) => (child.tagName === "SPAN" || child.tagName === "DIV")
+        && !child.hasAttribute("data-codex-plus-ext")
+        && String(child.textContent || "").trim().length > 0)
+      || null;
     // 原生副标题行使用 div.flex-1，普通单行及旧版骨架使用 span.flex-1。
     const inner = outer?.tagName === "DIV" ? outer : outer?.firstElementChild;
     // 原始标签优先；没打过补丁时就是 inner 里的第一个 span。
