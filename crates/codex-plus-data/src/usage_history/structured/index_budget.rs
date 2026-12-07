@@ -600,7 +600,8 @@ impl Meter {
             + state.execution_running.len() * (std::mem::size_of::<(u64, usize)>() + 32)
             + state.execution_polls.capacity()
                 * (std::mem::size_of::<(String, (String, i64, u64))>() + 32)
-            + state.execution_poll_bytes;
+            + state.execution_poll_bytes
+            + state.execution_detail_bytes;
         state.retained_charge = std::mem::size_of::<FileState>()
             + cursor_bytes
             + match &state.pending_response {
