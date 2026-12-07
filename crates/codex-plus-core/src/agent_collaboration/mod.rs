@@ -1088,6 +1088,10 @@ mod delete_tasks_tests {
         for agent in &mut cfg.agents {
             agent.enabled = true;
         }
+        // 本用例只验证删除规则，不应依赖 CI 上是否装了 codex CLI：把可执行文件指向测试进程本身。
+        if let Some(agent) = cfg.agents.iter_mut().find(|agent| agent.id == "codex") {
+            agent.executable = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        }
         store.save_config(cfg).unwrap();
 
         let dir = temp.path().to_string_lossy().to_string();
