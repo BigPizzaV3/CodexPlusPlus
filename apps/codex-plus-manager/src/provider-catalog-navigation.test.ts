@@ -37,3 +37,12 @@ test("Codex 与 Claude 供应商页在 Key 冷却/停用或熔断时均提供「
     assert.match(source, /reset_gateway_key_health/, `${name} should invoke reset_gateway_key_health`);
   }
 });
+
+test("直连模式下添加供应商仍保留 ChatGPT 官方订阅，切官方直连时自动补建配置并校验切换结果（#3475）", () => {
+  assert.match(gatewayProviders, /kind: "chatgpt", name: "ChatGPT", sub: t\("官方订阅"\), supportsDirect: true/);
+  assert.match(gatewayProviders, /filter\(\(item\) => \(!directOnly \|\| item\.supportsDirect\)/);
+  const directSwitch = app.slice(app.indexOf("const switchChatgptDirect"), app.indexOf("const codexToolEntry"));
+  assert.match(directSwitch, /needsDirectProvider/);
+  assert.match(directSwitch, /const switched = await switchRelayProfile\(/);
+  assert.match(directSwitch, /if \(!switched\) return;/);
+});

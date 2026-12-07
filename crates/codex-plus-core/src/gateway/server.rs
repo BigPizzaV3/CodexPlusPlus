@@ -407,10 +407,12 @@ async fn handle_images(
                 continue;
             }
         };
-        let request = match &target.model {
-            Some(model) => crate::gateway::images::rewrite_model(body, content_type, model),
-            None => body.to_vec(),
-        };
+        let request = crate::gateway::images::prepare_request_body(
+            body,
+            content_type,
+            &relay,
+            target.model.as_deref(),
+        );
         log.entry.attempts += 1;
         log.entry.relay_id = target.relay.id.clone();
         log.entry.relay_name = target.relay.name.clone();
@@ -438,8 +440,8 @@ async fn handle_images(
             last_error = format!("{} 返回 {}", target.relay.name, upstream.status_code);
             continue;
         }
-        let status = upstream.status();
-        let content_type = if upstream.content_type.is_empty() {
+        let mut status = upstream.status();
+        let mut resp_content_type = if upstream.content_type.is_empty() {
             JSON.to_string()
         } else {
             upstream.content_type.clone()
@@ -452,6 +454,35 @@ async fn handle_images(
                 continue;
             }
         };
+        // 若上游仍因可选扩展参数 400/422 拒收，剥离非通用字段后对同一上游重试一次（#3503）。
+        if !upstream.is_success()
+            && crate::gateway::images::looks_like_unsupported_param_error(
+                upstream.status_code,
+                &answer,
+            )
+            && let Some(minimal_request) =
+                crate::gateway::images::strip_optional_json_fields(&request, content_type)
+            && let Ok(mut retry_upstream) = crate::protocol_proxy::open_gateway_image_request(
+                &relay,
+                edits,
+                &minimal_request,
+                content_type,
+                user_agent,
+            )
+            .await
+        {
+            log.entry.auto_retries += 1;
+            if let Ok(retry_answer) = retry_upstream.read_body().await {
+                upstream = retry_upstream;
+                status = upstream.status();
+                resp_content_type = if upstream.content_type.is_empty() {
+                    JSON.to_string()
+                } else {
+                    upstream.content_type.clone()
+                };
+                answer = retry_answer;
+            }
+        }
         if upstream.is_success() && gateway.inline_image_urls_for(agent) {
             // 只给了图片链接的，下载下来补成 b64_json（Codex 只认它）；走这家自己的代理。
             if let Ok(client) =
@@ -471,7 +502,7 @@ async fn handle_images(
                 target.relay.name, upstream.status_code, preview
             ));
         }
-        write_http_response(stream, &status, &content_type, &answer).await?;
+        write_http_response(stream, &status, &resp_content_type, &answer).await?;
         log_helper_response(
             if upstream.is_success() {
                 "gateway.image_ok"

@@ -453,8 +453,16 @@ jobs:
   linux-deb:
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
-    name: Linux DEB (Ubuntu 24.04, amd64)
-    runs-on: ubuntu-24.04
+    name: Linux DEB (Ubuntu 24.04, ${{ matrix.deb_arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -472,10 +480,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux
+          key: linux-${{ matrix.deb_arch }}
           save-if: false
 
-      # 与 pr-build.yml 相同：默认 Azure 镜像不通时限时失败并换官方源重试。
+      # 与 pr-build.yml 相同：默认 Azure 镜像不通时限时失败并换官方源重试（arm64 使用 ports.ubuntu.com）。
       - name: Install Linux build dependencies
         timeout-minutes: 20
         run: |
@@ -485,21 +493,31 @@ jobs:
             libayatana-appindicator3-dev libjavascriptcoregtk-4.1-dev \
             libwebkit2gtk-4.1-dev libsoup-3.0-dev libz3-dev"
           apt="sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15"
+          arch="$(dpkg --print-architecture)"
+          if [ "$arch" = "arm64" ]; then
+            azure_host="azure.ports.ubuntu.com"
+            azure_url="http://azure.ports.ubuntu.com/ubuntu-ports"
+            official_url="http://ports.ubuntu.com/ubuntu-ports"
+          else
+            azure_host="azure.archive.ubuntu.com"
+            azure_url="http://azure.archive.ubuntu.com/ubuntu"
+            official_url="http://archive.ubuntu.com/ubuntu"
+          fi
           try_install() {
             timeout 480 bash -c "$apt update -qq && $apt install -y --no-install-recommends $pkgs"
           }
           # 新版 runner 的源写成 mirror+file:/etc/apt/apt-mirrors.txt（里面是 azure 镜像），旧版直接写 azure 地址，两种都换。
           use_official_mirror() {
-            echo "::warning::默认 Ubuntu 镜像不可用，改用 archive.ubuntu.com"
+            echo "::warning::默认 Ubuntu 镜像不可用，改用 ${official_url}"
             for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
               if [ -f "$f" ]; then
-                sudo sed -i -e 's#mirror+file:/etc/apt/apt-mirrors.txt#http://archive.ubuntu.com/ubuntu#g' \
-                  -e 's#http://azure.archive.ubuntu.com/ubuntu#http://archive.ubuntu.com/ubuntu#g' "$f"
+                sudo sed -i -e "s#mirror+file:/etc/apt/apt-mirrors.txt#${official_url}#g" \
+                  -e "s#${azure_url}#${official_url}#g" "$f"
               fi
             done
           }
           # 域名都解析不了时 apt 要白等好几分钟才放弃（2026-11-11 实测），先探一下，不通直接换。
-          if ! getent hosts azure.archive.ubuntu.com >/dev/null; then
+          if ! getent hosts "$azure_host" >/dev/null; then
             use_official_mirror
           fi
           if ! try_install; then
@@ -525,6 +543,7 @@ jobs:
           root=target/sherpa-onnx-prebuilt
           [ -d "$root" ] || { echo "没有预编译缓存，构建时会下载"; exit 0; }
           ls -la "$root"
+          cleaned=0
           for extracted in "$root"/*/; do
             extracted="${extracted%/}"
             [ -d "$extracted" ] || continue
@@ -534,8 +553,12 @@ jobs:
               echo "缺 libsherpa-onnx-c-api.a，清掉 $extracted 和对应压缩包，构建时重新下载"
               rm -r -- "$extracted"
               rm -f -- "$extracted.tar.bz2"
+              cleaned=1
             fi
           done
+          if [ "$cleaned" -eq 1 ]; then
+            cargo clean --release --package sherpa-onnx-sys
+          fi
 
       - name: Build application
         run: cargo build --release -p codex-plus-manager
@@ -554,17 +577,19 @@ jobs:
           deb_file="$(find dist/linux -maxdepth 1 -name "*.deb" -print -quit)"
           test -n "$deb_file"
           version="${RELEASE_TAG#[vV]}"
+          deb_arch="${{ matrix.deb_arch }}"
           test "$(dpkg-deb -f "$deb_file" Package)" = "codex-plus-plus"
           test "$(dpkg-deb -f "$deb_file" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb_file" Architecture)" = "$deb_arch"
           dpkg-deb -c "$deb_file" | grep -F "./usr/bin/codex-plus-plus"
           sudo apt-get install -y "./$deb_file"
           test -x /usr/bin/codex-plus-plus
           dpkg -V codex-plus-plus
           ldd /usr/bin/codex-plus-plus | tee /tmp/codex-plus-plus-ldd.log
           ! grep -q "not found" /tmp/codex-plus-plus-ldd.log
-          # 统一成 CodexPlusPlus-<版本>-linux-amd64.deb：SHA256SUMS 按 CodexPlusPlus-* 收录，应用内更新按 .deb + amd64 识别。
+          # 统一成 CodexPlusPlus-<版本>-linux-<架构>.deb：SHA256SUMS 按 CodexPlusPlus-* 收录，应用内更新按 .deb + 架构识别。
           mkdir -p dist/release
-          cp "$deb_file" "dist/release/CodexPlusPlus-${version}-linux-amd64.deb"
+          cp "$deb_file" "dist/release/CodexPlusPlus-${version}-linux-${deb_arch}.deb"
 
       - name: Upload Linux DEB
         shell: bash

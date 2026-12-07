@@ -328,7 +328,7 @@ function useSkillsData(notify: Notify) {
   return { data, setDataState, batchOwner, mounted, dataRequest, loading, refreshingCatalog, loadError, load, reloadLocal, applyCurrentPayload };
 }
 
-export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAgents?: readonly string[] }) {
+export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify: Notify; hiddenAgents?: readonly string[]; showGrok?: boolean }) {
   const { data, setDataState, batchOwner, mounted, dataRequest, loading, refreshingCatalog, loadError, load, reloadLocal, applyCurrentPayload } = useSkillsData(notify);
   const [tab, setTab] = useState<"discover" | "installed">("installed");
   const [query, setQuery] = useState("");
@@ -350,8 +350,8 @@ export function SkillsPage({ notify, hiddenAgents }: { notify: Notify; hiddenAge
   const [repoSelection, setRepoSelection] = useState<string | null>(null);
   // 每个 Agent 一列。数组是每个 SkillRow 的属性，用 useMemo 保持引用稳定，避免行的 memo 失效。
   const agentColumns = useMemo<McpAgentId[]>(
-    () => filterVisibleMcpAgents(MCP_AGENTS, hiddenAgents),
-    [hiddenAgents],
+    () => filterVisibleMcpAgents(MCP_AGENTS, hiddenAgents, showGrok),
+    [hiddenAgents, showGrok],
   );
   // 显式折叠/展开记录：分组数 <= 3 时默认展开，更多分组默认折叠。
   const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());

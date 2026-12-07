@@ -12,7 +12,7 @@ import { contextEntriesByKind, dedupeContextEntryList, type CodexContextEntries,
 import { MAIN_WINDOW_READY_EVENT, parseTrayRequest, TRAY_REQUEST_EVENT, TRAY_RESULT_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppDialogHost, appConfirm } from "./app-dialog";
 import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensionsPanel";
-import { GatewayNavContext, publishGatewayPayload } from "./gateway-store";
+import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
 import { draftFromBinding, bindingFromDraft, maskAccountName, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
@@ -3382,10 +3382,63 @@ export function App() {
     try {
       const normalizedBefore = normalizeSettings(settingsForm);
       if (normalizedBefore.activeRelayId === CODEX_GATEWAY_RELAY_ID) {
-        const previewRes = await invoke<{ status: string; message: string; preview?: { previewToken?: string; canDisconnect?: boolean; fullSwitch?: { relayId: string } | null } }>(
+        type DisconnectPreviewResponse = {
+          status: string;
+          message: string;
+          preview?: {
+            previewToken?: string;
+            canDisconnect?: boolean;
+            needsDirectProvider?: boolean;
+            fullSwitch?: { relayId: string } | null;
+          };
+        };
+        let previewRes = await invoke<DisconnectPreviewResponse>(
           "preview_gateway_disconnect",
           { agent: "codex" },
         );
+        // 聚合模式下如果没有别的直连供应商，先补建一个 OpenAI Official 直连配置，再重新预演断开（#3475）。
+        if (
+          isSuccessStatus(previewRes.status as Status)
+          && previewRes.preview
+          && !previewRes.preview.canDisconnect
+          && !previewRes.preview.fullSwitch
+          && previewRes.preview.needsDirectProvider
+        ) {
+          const freshBefore = await invoke<SettingsResult>("load_settings");
+          if (isSuccessStatus(freshBefore.status)) {
+            const currentBefore = normalizeSettings(freshBefore.settings);
+            const hasOfficial = currentBefore.relayProfiles.some(
+              (profile) => profile.relayMode === "official" && !profile.officialMixApiKey,
+            );
+            if (!hasOfficial) {
+              const officialDraft = {
+                ...createRelayProfile(currentBefore),
+                name: "OpenAI Official",
+                relayMode: "official" as const,
+                officialMixApiKey: false,
+                protocol: "responses" as const,
+                baseUrl: "",
+                upstreamBaseUrl: "",
+                apiKey: "",
+                configContents: "",
+                authContents: "",
+              };
+              const savedOfficial = await invoke<SettingsResult>("save_settings", {
+                settings: syncLegacyRelayFields({
+                  ...currentBefore,
+                  relayProfiles: [...currentBefore.relayProfiles, officialDraft],
+                }),
+                expectedRevision: currentBefore.revision,
+              });
+              if (isSuccessStatus(savedOfficial.status)) {
+                previewRes = await invoke<DisconnectPreviewResponse>(
+                  "preview_gateway_disconnect",
+                  { agent: "codex" },
+                );
+              }
+            }
+          }
+        }
         const preview = previewRes.preview;
         const token = preview?.previewToken?.trim() ?? "";
         if (!isSuccessStatus(previewRes.status as Status) || !preview || !token || (!preview.canDisconnect && !preview.fullSwitch)) {
@@ -3426,10 +3479,11 @@ export function App() {
         createdOfficial = true;
       }
       if (createdOfficial || current.activeRelayId !== official.id) {
-        await switchRelayProfile(
+        const switched = await switchRelayProfile(
           syncLegacyRelayFields({ ...current, relayProfiles: nextProfiles, activeRelayId: official.id }),
           current.activeRelayId,
         );
+        if (!switched) return;
       }
       const identityRes = await invoke<NativeAuthResult>("set_codex_login_identity", { kind: "account", accountRef });
       if (identityRes.status !== "ok") {
@@ -3554,12 +3608,16 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTool, hiddenSidebarAgents, route]);
 
+  const gatewaySnapshot = useSyncExternalStore(subscribeGatewayState, getGatewayState, getGatewayState);
+  // Grok 已从侧栏固定隐藏：MCP、Skills 与会话页仅在 Grok 已接入本地服务时展示它（#3516）。
+  const grokVisible = Boolean(gatewaySnapshot.payload?.agents?.some((item) => item.agent === "grok" && item.enabled));
+
   // 会话页当前选中的 Agent 页签被用户隐藏时，回退到第一个可见的 Agent 页签。
   useEffect(() => {
-    const visibleTabs = filterVisibleSessionAgents(["codex", "claude", "grok"] as const, hiddenSidebarAgents);
+    const visibleTabs = filterVisibleSessionAgents(["codex", "claude", "grok"] as const, hiddenSidebarAgents, grokVisible);
     const nextTab = resolveVisibleSessionTab<SessionTab>(sessionTab, visibleTabs);
     if (nextTab !== sessionTab) setSessionTab(nextTab);
-  }, [hiddenSidebarAgents, sessionTab]);
+  }, [hiddenSidebarAgents, grokVisible, sessionTab]);
 
   // 停在不属于当前 Agent 的页面上：回到当前 Agent 的落脚页。
   useEffect(() => {
@@ -3881,11 +3939,11 @@ export function App() {
             </div>
           ) : null}
           {/* Codex 页签是完整的会话管理，其余页签是各 Agent 的会话列表。 */}
-          {route === "sessions" ? <SessionAgentTabs hiddenAgents={hiddenSidebarAgents} onChange={setSessionTab} value={sessionTab} /> : null}
+          {route === "sessions" ? <SessionAgentTabs hiddenAgents={hiddenSidebarAgents} onChange={setSessionTab} showGrok={grokVisible} value={sessionTab} /> : null}
           {route === "sessions" && sessionTab !== "codex" ? (
             <div className="mg-page gateway-page">
               <div className="mg-content gw-content">
-                <SessionsView agent={sessionTab} hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} />
+                <SessionsView agent={sessionTab} hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} showGrok={grokVisible} />
               </div>
             </div>
           ) : null}
@@ -3920,6 +3978,7 @@ export function App() {
             <McpPage
               entries={mcpPageEntries}
               hiddenAgents={hiddenSidebarAgents}
+              showGrok={grokVisible}
               onSave={(kind, id, body) => actions.applyContextEntry(settingsForm, kind, id, body)}
               onDelete={(entry) => actions.applyContextEntry(settingsForm, entry.kind, entry.id, null)}
               onRefresh={async () => { await Promise.all([actions.refreshLiveContextEntries(), actions.refreshRelayFiles()]); }}
@@ -3932,7 +3991,7 @@ export function App() {
               notify={actions.showMessage}
             />
           ) : null}
-          {route === "skills" ? <SkillsPage hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} /> : null}
+          {route === "skills" ? <SkillsPage hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} showGrok={grokVisible} /> : null}
           {route === "weixin" ? (
             <WeixinConnectScreen
               form={settingsForm}

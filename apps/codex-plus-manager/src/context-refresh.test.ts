@@ -538,7 +538,7 @@ describe("runtime context refresh", () => {
     env.state.unloadPolls = Infinity;
 
     assert.equal(await env.refresh(), null);
-    assert.deepEqual(env.calls, []);
+    assert.equal(env.calls.length, 0);
     assert.equal(
       env.context.window.__codexPlusThreadContexts.get("thread"),
       '["native",131072,117964]',
@@ -548,6 +548,7 @@ describe("runtime context refresh", () => {
     env.state.unloadPolls = 0;
     env.state.runtime.models.selected = { model_context_window: 131072, model_auto_compact_token_limit: 100000 };
     assert.equal(await env.refresh(), true);
-    assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, 100000);
+    const lastCall = env.calls[env.calls.length - 1];
+    assert.equal(lastCall?.params?.config?.model_auto_compact_token_limit, 100000);
   });
 });

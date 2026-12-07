@@ -60,25 +60,31 @@ export function resolveVisibleActiveTool(
   return toggleableSidebarAgents.find((id) => !fixedHidden.has(id) && !userHidden.has(id)) ?? "codex";
 }
 
-/** 按用户隐藏设置过滤 MCP / Skills 页要展示的 Agent 列（只隐藏用户在通用设置里关闭的 Agent）。 */
+/** 按用户隐藏设置过滤 MCP / Skills 页要展示的 Agent 列：隐藏用户在通用设置里关闭的 Agent，且 Grok 仅在已接入本地服务时展示（#3516）。 */
 export function filterVisibleMcpAgents<T extends string>(
   agents: readonly T[],
   hiddenAgents?: readonly string[] | null,
+  showGrok = false,
 ): T[] {
   const userHidden = new Set<string>(normalizeHiddenSidebarAgents(hiddenAgents));
-  const filtered = agents.filter((agent) => !userHidden.has(agent));
+  const filtered = agents.filter((agent) => {
+    if (agent === "grok" && !showGrok) return false;
+    return !userHidden.has(agent);
+  });
   return filtered.length ? filtered : [...agents];
 }
 
-/** 按用户隐藏设置过滤「会话」页的 Agent 页签：Claude 会话页合并了 Claude Code 与 Claude Desktop，两者都隐藏时才隐去该页签。 */
+/** 按用户隐藏设置过滤「会话」页的 Agent 页签：Claude 会话页合并了 Claude Code 与 Claude Desktop，两者都隐藏时才隐去该页签；Grok 仅在已接入本地服务时展示（#3516）。 */
 export function filterVisibleSessionAgents<T extends string>(
   agents: readonly T[],
   hiddenAgents?: readonly string[] | null,
+  showGrok = false,
 ): T[] {
   const userHidden = new Set<string>(normalizeHiddenSidebarAgents(hiddenAgents));
   const hideClaudeSessions = userHidden.has("claude") && userHidden.has("claude-desktop");
   const filtered = agents.filter((agent) => {
     if (agent === "claude") return !hideClaudeSessions;
+    if (agent === "grok" && !showGrok) return false;
     return !userHidden.has(agent);
   });
   return filtered.length ? filtered : [...agents];

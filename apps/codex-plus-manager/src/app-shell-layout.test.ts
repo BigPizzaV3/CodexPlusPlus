@@ -325,7 +325,7 @@ test("Skills 与 MCP 同一种行：每个 Skill 一行，右侧每个 Agent 一
   const css = readSource("./ManagementPages.css");
   assert.match(extra, /<CxRow className="cx-skill-row"/);
   // 列数组是每一行的属性，按隐藏设置过滤并用 useMemo 保持引用稳定。
-  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents\)/);
+  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents, showGrok\)/);
   // 行里每个 Agent 一枚开关；分组标题同一列是这一组的批量开关。
   assert.match(extra, /agentColumns\.map\(\(agent\) => \{[\s\S]*?return <AgentToggle /);
   assert.match(extra, /agentColumns\.map\(\(agent\) => <GroupAgentSelect /);

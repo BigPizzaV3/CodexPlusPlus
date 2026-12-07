@@ -1111,4 +1111,25 @@ mod tests {
             Some(LinuxPackageManager::Rpm)
         );
     }
+
+    #[test]
+    fn linux_arm64_dpkg_selects_arm64_deb() {
+        let debs = [
+            "CodexPlusPlus-2.9.9-linux-amd64.deb",
+            "CodexPlusPlus-2.9.9-linux-arm64.deb",
+            "CodexPlusPlus-2.9.9-macos-arm64.dmg",
+        ];
+        assert_eq!(
+            select_linux_asset(&debs, "aarch64", LinuxPackageManager::Dpkg).as_deref(),
+            Some("CodexPlusPlus-2.9.9-linux-arm64.deb")
+        );
+        assert_eq!(
+            select_linux_asset(&debs, "x86_64", LinuxPackageManager::Dpkg).as_deref(),
+            Some("CodexPlusPlus-2.9.9-linux-amd64.deb")
+        );
+        assert_eq!(
+            select_linux_asset(&debs, "aarch64", LinuxPackageManager::Pacman),
+            None
+        );
+    }
 }

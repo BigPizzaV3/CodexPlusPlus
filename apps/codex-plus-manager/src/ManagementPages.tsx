@@ -188,17 +188,17 @@ async function copyValue(text: string, notify: Notify) {
 /** 「全局管理 · MCP」：每个服务器一行，Codex / Claude Code / Grok 各一列开关。
  *  Codex 一列走公共配置（onSave / onDelete，停用 = enabled = false）；另外两列直接读写各自的配置文件
  *  （load_agent_mcp / save_agent_mcp，后端换算格式并在写前备份）。插件只有 Codex，仍是单列列表。 */
-export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents }: {
+export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify, hiddenAgents, showGrok = false }: {
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
-  onImport: (json: string) => Promise<boolean>; notify: Notify; hiddenAgents?: readonly string[];
+  onImport: (json: string) => Promise<boolean>; notify: Notify; hiddenAgents?: readonly string[]; showGrok?: boolean;
 }) {
   const [query, setQuery] = useState("");
   // 插件配置挪到了「Codex 插件」页的「本机配置」；这一页只管 MCP。
   const kind = "mcp" as const;
   const agents = useMemo<McpAgentId[]>(
-    () => filterVisibleMcpAgents(kind === "mcp" ? MCP_AGENTS : ["codex"], hiddenAgents),
-    [kind, hiddenAgents],
+    () => filterVisibleMcpAgents(kind === "mcp" ? MCP_AGENTS : ["codex"], hiddenAgents, showGrok),
+    [kind, hiddenAgents, showGrok],
   );
   const remoteAgents = useMemo<Array<"claude" | "grok">>(
     () => (["claude", "grok"] as const).filter((agent) => agents.includes(agent)),

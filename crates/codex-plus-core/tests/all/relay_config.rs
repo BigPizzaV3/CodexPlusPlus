@@ -6834,7 +6834,7 @@ experimental_bearer_token = "sk-deepseek"
     .unwrap();
     let model = &catalog["models"][0];
     assert_eq!(model["slug"], "deepseek-v4-flash");
-    assert_eq!(model["shell_type"], "shell_command");
+    assert_eq!(model["shell_type"], "unified_exec");
     assert_eq!(model["apply_patch_tool_type"], "freeform");
     assert!(model["tool_mode"].is_null());
     assert_eq!(model["use_responses_lite"], false);
