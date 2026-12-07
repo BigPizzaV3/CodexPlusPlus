@@ -1080,7 +1080,7 @@ mod tests {
         gateway.providers.push(provider.clone());
 
         // 未配置 Fast 价格时，priority 档位返回 None（不静默按标准价误算）
-        let mut fast_entry = entry(Some("codex"), "p1", 1_000_000, 0, 1_000_000);
+        let mut fast_entry = entry(Some("codex"), "p1", 1_000_000, 1_000_000, 0);
         fast_entry.usage.as_mut().unwrap().service_tier = Some("priority".to_string());
         assert!(entry_cost(&fast_entry, &gateway).is_none());
 
