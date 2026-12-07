@@ -518,6 +518,10 @@
 
   function installCodexPlusBuiltinServices() {
     window.__codexPlusSessionsCall = codexPlusSessionsCall;
+    // 同进程的注入脚本（协作页的 MCP 刷新）复用同一个 host client 解析：
+    // 断点捕获失败时 __codexPlusNativeHostClients 是空的，但 AppScope 的 forHost
+    // RPC 仍然可用（issue #3520）。只给内部脚本用，不进拓展路由白名单。
+    window.__codexPlusResolveHostClient = (hostId = "local") => codexPlusAppServerClient(hostId);
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
       if (name === "ask") return codexPlusAsk(params || {});
