@@ -61,6 +61,8 @@ const registry = new Map([['local',entry]]);
 const root = {};
 const window = {location:{pathname:'/thread/'+uuid,search:'',hash:''},__codexPlusNativeHostClients:registry,__codexQueryClient:queryClient};
 if (mode==='no-bridge') delete window.__codexPlusNativeHostClients;
+if (mode==='registry-empty-fallback') { registry.clear(); window.__codexPlusNativeHostClientFor = async () => client; }
+if (mode==='fallback-hook-throws') { registry.clear(); window.__codexPlusNativeHostClientFor = async () => { throw new Error('FAKE_SECRET_HOOK must never escape'); }; }
 if (mode==='remote-host') client.hostId='remote';
 if (mode==='mismatched-entry') entry.hostId='remote';
 if (mode==='disposed') client.disposed=true;
@@ -83,7 +85,7 @@ const document = {body:root,documentElement:{},getElementById:id=>id==='root'?ro
 const context = {window,document,Map,Set,Promise,JSON,Object,Array,Error,setTimeout,clearTimeout};
 (async()=>{
  const report=JSON.parse(await vm.runInNewContext(source,context,{timeout:1000}));
- if (['no-bridge','remote-host','mismatched-entry','disposed','getter-bound'].includes(mode)) {
+ if (['no-bridge','remote-host','mismatched-entry','disposed','getter-bound','fallback-hook-throws'].includes(mode)) {
    assert.equal(report.status,'unavailable'); assert.equal(report.reloadSucceeded,false); assert.equal(calls.length,0);
  } else if (mode==='reload-error') {
    assert.equal(report.status,'error'); assert.equal(report.reloadSucceeded,false); assert.equal(calls.length,2); assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_FIXTURE'));
@@ -128,6 +130,7 @@ const context = {window,document,Map,Set,Promise,JSON,Object,Array,Error,setTime
  assert.deepEqual(Object.keys(report).sort(),['status','message','reloadSucceeded','toolsReady','toolCount','threadVerified','cacheRefreshed'].sort());
  assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_PREFLIGHT'));
  assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_CACHE'));
+ assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_HOOK'));
  assert.ok(!JSON.stringify(report).includes('CODEX_PLUS_REFRESH_TIMEOUT'));
  console.log('fixture passed: '+mode);
 })().catch(error=>{console.error(error);process.exitCode=1;});
@@ -154,9 +157,15 @@ fn native_refresh_refuses_missing_remote_disposed_and_cross_scope_clients() {
         "mismatched-entry",
         "disposed",
         "getter-bound",
+        "fallback-hook-throws",
     ] {
         fixture(mode);
     }
+}
+
+#[test]
+fn native_refresh_falls_back_to_the_injection_host_client_hook_when_registry_is_empty() {
+    fixture("registry-empty-fallback");
 }
 
 #[test]
