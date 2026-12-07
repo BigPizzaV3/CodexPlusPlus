@@ -23,6 +23,7 @@ fn price(input: f64) -> ProviderPrice {
         input,
         cached_input: 0.0,
         output: input,
+        ..Default::default()
     }
 }
 

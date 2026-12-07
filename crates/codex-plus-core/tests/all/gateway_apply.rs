@@ -2742,12 +2742,14 @@ fn gateway_provider_proxy_is_its_own_setting() {
         input: 2.0,
         cached_input: 0.1,
         output: 10.0,
+        ..Default::default()
     };
     let pro = codex_plus_core::gateway::store::ProviderPrice {
         currency: "USD".into(),
         input: 4.0,
         cached_input: 0.2,
         output: 16.0,
+        ..Default::default()
     };
     let saved = codex_plus_core::gateway::apply::set_provider_extras(
         &ctx.gateway,
@@ -3372,6 +3374,9 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     };
     let settings = BackendSettings {
         relay_profiles: vec![
