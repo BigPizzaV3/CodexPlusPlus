@@ -4364,17 +4364,20 @@ async fn open_responses_proxy_request_once(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    // 聚合指定了审批成员（#2703）时，codex-auto-review 先按它解析，
-    // 不再交给默认成员 / 轮转（默认成员是官方登录时会消耗官方额度）。
+    // 聚合指定了审批成员（#2703）或记忆成员（#3539）时，对应托管模型先按指定成员解析，
+    // 不再交给默认成员 / 轮转（不可用时直接 400 报错，绝不静默改派）。
     let aggregate_model = match if forced.is_some() {
         Ok(None)
     } else {
-        crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model).and_then(
-            |binding| match binding {
+        crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model)
+            .and_then(|binding| match binding {
+                Some(binding) => Ok(Some(binding)),
+                None => crate::aggregate_catalog::resolve_memory_member(&settings, &source_model),
+            })
+            .and_then(|binding| match binding {
                 Some(binding) => Ok(Some(binding)),
                 None => crate::aggregate_catalog::resolve_active_model(&settings, &source_model),
-            },
-        )
+            })
     } {
         Ok(binding) => binding,
         Err(error) => {
@@ -14106,6 +14109,9 @@ mod unlisted_model_mapping_tests {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }];
         // 聚合有自己的按成员归因与「不做静默改派」策略，不在此映射。
         assert_eq!(unlisted_model_replacement(&settings, "gpt-5.4"), None);

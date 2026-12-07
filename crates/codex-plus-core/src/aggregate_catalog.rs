@@ -199,19 +199,144 @@ fn resolve_by_default_provider(
 /// Codex 自动审批（「替我审批」）请求使用的固定模型 slug。
 pub const CODEX_AUTO_REVIEW_MODEL: &str = "codex-auto-review";
 
-/// 写进 Codex 模型目录的 `visibility`：审批模型只给「替我审批」内部用，和官方目录一样
-/// 标成 `hide`，不进 Codex 的模型选择器；`<供应商 id>/codex-auto-review` 同样隐藏。
+/// Codex 记忆提取 / 整合在聚合「记忆成员」（#3539）启用时写入 `[memories]` 的托管模型 slug。
+/// 使用独立前缀，既能在按模型聚合与轮转池两种模式下都精确命中记忆成员，
+/// 也能在清空记忆成员或切回直连/官方供应商时只清理托管项而不误删用户手写配置。
+pub const CODEX_MEMORY_EXTRACT_MODEL: &str = "cpx-memory/extract";
+pub const CODEX_MEMORY_CONSOLIDATION_MODEL: &str = "cpx-memory/consolidation";
+
+pub fn is_aggregate_memory_model(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    trimmed == CODEX_MEMORY_EXTRACT_MODEL || trimmed == CODEX_MEMORY_CONSOLIDATION_MODEL
+}
+
+/// 写进 Codex 模型目录的 `visibility`：审批模型与记忆托管模型只给内部后台任务用，
+/// 和官方目录一样标成 `hide`，不进 Codex 的模型选择器；`<供应商 id>/codex-auto-review` 同样隐藏。
 pub fn catalog_visibility(slug: &str) -> &'static str {
     let slug = slug.trim();
     let is_review = slug.eq_ignore_ascii_case(CODEX_AUTO_REVIEW_MODEL)
         || slug
             .rsplit_once('/')
             .is_some_and(|(_, model)| model.eq_ignore_ascii_case(CODEX_AUTO_REVIEW_MODEL));
-    if is_review {
+    if is_review || is_aggregate_memory_model(slug) {
         "hide"
     } else {
         "list"
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryStage {
+    Extract,
+    Consolidation,
+}
+
+impl MemoryStage {
+    fn from_model(slug: &str) -> Option<Self> {
+        match slug.trim() {
+            CODEX_MEMORY_EXTRACT_MODEL => Some(Self::Extract),
+            CODEX_MEMORY_CONSOLIDATION_MODEL => Some(Self::Consolidation),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Extract => "提取",
+            Self::Consolidation => "整合",
+        }
+    }
+
+    fn configured_model<'a>(self, aggregate: &'a AggregateRelayProfile) -> &'a str {
+        match self {
+            Self::Extract => aggregate.memory_extract_model.trim(),
+            Self::Consolidation => aggregate.memory_consolidation_model.trim(),
+        }
+    }
+}
+
+fn resolve_memory_stage_upstream_model(
+    aggregate: &AggregateRelayProfile,
+    relay: &RelayProfile,
+    stage: MemoryStage,
+) -> String {
+    let configured = stage.configured_model(aggregate);
+    let raw = if !configured.is_empty() {
+        configured.to_string()
+    } else {
+        crate::relay_config::relay_profile_model(relay)
+            .trim()
+            .to_string()
+    };
+    let (stripped, _) = crate::model_suffix::parse_model_suffix(&raw);
+    strip_member_model_prefix(&relay.id, stripped.trim())
+        .trim()
+        .to_string()
+}
+
+/// 聚合的「记忆成员」（#3539）：活动聚合（按模型聚合或轮转池都算）指定了记忆成员时，
+/// Codex `[memories]` 的提取与整合请求（`cpx-memory/extract` / `cpx-memory/consolidation`）
+/// 只交给该成员，并按阶段分别路由到对应上游模型（未填则回落该成员默认模型）。
+///
+/// 非记忆托管模型返回 `Ok(None)`，由调用方继续按原有规则路由；
+/// 命中记忆托管模型但记忆成员未配置、已移出、已删除、未就绪或缺模型时硬报错，
+/// 绝不静默转给默认成员或其他聚合成员。
+pub fn resolve_memory_member(
+    settings: &BackendSettings,
+    requested: &str,
+) -> anyhow::Result<Option<AggregateModelBinding>> {
+    let Some(stage) = MemoryStage::from_model(requested) else {
+        return Ok(None);
+    };
+    let Some(aggregate) = settings.active_aggregate_relay_profile() else {
+        anyhow::bail!(
+            "当前未启用聚合供应商，但请求了聚合记忆模型（{}）：请重新应用当前供应商以清理残留的 [memories] 配置",
+            requested.trim()
+        );
+    };
+    let relay_id = aggregate.memory_relay_id.trim();
+    if relay_id.is_empty() {
+        anyhow::bail!(
+            "聚合未配置记忆成员，但请求了聚合记忆模型（{}）：请到聚合供应商里重新选择记忆成员，或保存并重新应用以恢复默认路由",
+            requested.trim()
+        );
+    }
+    if !aggregate
+        .members
+        .iter()
+        .any(|member| member.relay_id == relay_id)
+    {
+        anyhow::bail!(
+            "聚合的记忆成员（{relay_id}）已不是聚合成员：请到聚合供应商里重新选择记忆成员，或清空让记忆请求按原规则路由"
+        );
+    }
+    let Some(relay) = settings
+        .relay_profiles
+        .iter()
+        .find(|relay| relay.id == relay_id)
+    else {
+        anyhow::bail!("聚合的记忆成员当前不可用：成员供应商不存在（{relay_id}），请检查聚合配置");
+    };
+    if !crate::relay_rotation::member_relay_ready(relay) {
+        anyhow::bail!(
+            "聚合的记忆成员「{}」当前不可用：需要可用的 API 地址与认证配置，或完成官方登录",
+            relay.name
+        );
+    }
+    let upstream_model = resolve_memory_stage_upstream_model(&aggregate, relay, stage);
+    if upstream_model.is_empty() {
+        anyhow::bail!(
+            "聚合的记忆成员「{}」没有可用的记忆{}模型：请为该阶段选择模型，或给该成员填写默认模型",
+            relay.name,
+            stage.label()
+        );
+    }
+    Ok(Some(AggregateModelBinding {
+        catalog_model: requested.trim().to_string(),
+        relay_id: relay.id.clone(),
+        upstream_model,
+        relay: relay.clone(),
+    }))
 }
 
 /// 聚合的「审批成员」（#2703）：活动聚合（按模型聚合或轮转池都算）指定了审批成员时，
@@ -547,9 +672,72 @@ pub fn build_catalog_json(
     if models.is_empty() {
         anyhow::bail!("按模型聚合至少需要一个成员模型，请先填写成员供应商的模型列表");
     }
+    append_hidden_memory_catalog_entries(settings, aggregate, &mut models);
     let mut catalog = json!({ "models": models });
     crate::relay_config::fill_required_catalog_fields(&mut catalog);
     Ok(serde_json::to_string_pretty(&catalog)?)
+}
+
+/// 聚合指定了「记忆成员」（#3539）时，把托管记忆模型作为隐藏项写入目录，
+/// 让 Codex 沿用对应上游模型的上下文窗口与能力元数据，同时不污染模型选择器。
+fn append_hidden_memory_catalog_entries(
+    settings: &BackendSettings,
+    aggregate: &AggregateRelayProfile,
+    models: &mut Vec<Value>,
+) {
+    let relay_id = aggregate.memory_relay_id.trim();
+    if relay_id.is_empty()
+        || !aggregate
+            .members
+            .iter()
+            .any(|member| member.relay_id == relay_id)
+    {
+        return;
+    }
+    let Some(relay) = settings
+        .relay_profiles
+        .iter()
+        .find(|relay| relay.id == relay_id)
+    else {
+        return;
+    };
+    if !crate::relay_rotation::member_relay_ready(relay) {
+        return;
+    }
+    let member_payload = build_member_catalog(relay).ok();
+    let member_entries = member_payload
+        .as_ref()
+        .and_then(|payload| payload["models"].as_array());
+    for (stage, slug) in [
+        (MemoryStage::Extract, CODEX_MEMORY_EXTRACT_MODEL),
+        (MemoryStage::Consolidation, CODEX_MEMORY_CONSOLIDATION_MODEL),
+    ] {
+        let upstream = resolve_memory_stage_upstream_model(aggregate, relay, stage);
+        if upstream.is_empty() {
+            continue;
+        }
+        let mut entry = member_entries
+            .and_then(|entries| {
+                entries.iter().find(|item| {
+                    let candidate = strip_member_model_prefix(
+                        &relay.id,
+                        item["slug"].as_str().unwrap_or_default(),
+                    );
+                    candidate == upstream
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| json!({ "slug": upstream.clone(), "display_name": upstream.clone() }));
+        entry["slug"] = json!(slug);
+        entry["display_name"] = json!(format!("{upstream}（{}）", relay.name));
+        entry["description"] = json!(format!("{upstream} · {}", relay.name));
+        entry["comp_hash"] = json!("codex-plus-aggregate");
+        entry["multi_agent_version"] = json!("v1");
+        entry["use_responses_lite"] = json!(false);
+        entry["visibility"] = json!("hide");
+        entry["priority"] = json!(1000 + models.len());
+        models.push(entry);
+    }
 }
 
 /// apply 流程只拿到活动 RelayProfile；从持久化 settings 取出成员引用，
@@ -1158,6 +1346,9 @@ mod tests {
             model_aggregation_enabled: true,
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
             strategy: AggregateRelayStrategy::Failover,
             members: vec![
                 AggregateRelayMember {
@@ -1424,6 +1615,69 @@ mod tests {
         settings.relay_profiles[0].api_key = String::new();
         let error = resolve_auto_review_member(&settings, "codex-auto-review").unwrap_err();
         assert!(error.to_string().contains("DeepSeek"), "{error}");
+    }
+
+    /// #3539：记忆成员按提取/整合两阶段分别路由到指定成员与模型；不可用或未配置时显式报错不回落，
+    /// 并在聚合目录中以 hidden 项暴露上下文窗口等元数据。
+    #[test]
+    fn memory_member_routes_extract_and_consolidation_and_fails_closed() {
+        let mut settings = settings();
+        // 普通模型不受记忆成员影响。
+        assert!(resolve_memory_member(&settings, "deepseek-reasoner").unwrap().is_none());
+        // 未配置记忆成员却收到托管记忆 slug 时硬报错，绝不静默转给默认成员。
+        assert!(resolve_memory_member(&settings, CODEX_MEMORY_EXTRACT_MODEL).is_err());
+
+        settings.aggregate_relay_profiles[0].memory_relay_id = "deepseek".to_string();
+        let extract = resolve_memory_member(&settings, CODEX_MEMORY_EXTRACT_MODEL)
+            .unwrap()
+            .expect("提取请求交给记忆成员");
+        assert_eq!(extract.relay_id, "deepseek");
+        assert_eq!(extract.upstream_model, "deepseek-chat", "未填阶段模型时回落成员默认模型");
+        let consolidate = resolve_memory_member(&settings, CODEX_MEMORY_CONSOLIDATION_MODEL)
+            .unwrap()
+            .expect("整合请求交给记忆成员");
+        assert_eq!(consolidate.relay_id, "deepseek");
+        assert_eq!(consolidate.upstream_model, "deepseek-chat");
+
+        // 两阶段分别配置不同模型（带窗口后缀时自动剥离）。
+        settings.aggregate_relay_profiles[0].memory_extract_model = "deepseek-chat[128K]".to_string();
+        settings.aggregate_relay_profiles[0].memory_consolidation_model = "deepseek-reasoner".to_string();
+        assert_eq!(
+            resolve_memory_member(&settings, CODEX_MEMORY_EXTRACT_MODEL)
+                .unwrap()
+                .unwrap()
+                .upstream_model,
+            "deepseek-chat"
+        );
+        assert_eq!(
+            resolve_memory_member(&settings, CODEX_MEMORY_CONSOLIDATION_MODEL)
+                .unwrap()
+                .unwrap()
+                .upstream_model,
+            "deepseek-reasoner"
+        );
+
+        // 目录中写入隐藏的托管记忆模型条目，不污染可见模型选择器。
+        let catalog_text = build_catalog_json(&settings, &settings.aggregate_relay_profiles[0]).unwrap();
+        let catalog: Value = serde_json::from_str(&catalog_text).unwrap();
+        let models = catalog["models"].as_array().unwrap();
+        for slug in [CODEX_MEMORY_EXTRACT_MODEL, CODEX_MEMORY_CONSOLIDATION_MODEL] {
+            let item = models
+                .iter()
+                .find(|entry| entry["slug"].as_str() == Some(slug))
+                .unwrap_or_else(|| panic!("目录应包含隐藏记忆模型 {slug}"));
+            assert_eq!(item["visibility"].as_str(), Some("hide"));
+        }
+
+        // 成员未就绪时点名报错，不静默回落。
+        settings.relay_profiles[0].api_key = String::new();
+        let error = resolve_memory_member(&settings, CODEX_MEMORY_EXTRACT_MODEL).unwrap_err();
+        assert!(error.to_string().contains("DeepSeek"), "{error}");
+
+        // 记忆成员已不是聚合成员时同样硬报错。
+        settings.aggregate_relay_profiles[0].memory_relay_id = "ghost".to_string();
+        let error = resolve_memory_member(&settings, CODEX_MEMORY_CONSOLIDATION_MODEL).unwrap_err();
+        assert!(error.to_string().contains("ghost"), "{error}");
     }
 
     /// 活动目录发布的模型 ID：聚合是 `cpx-*`，普通供应商是它自己的目录条目加路由源模型名。

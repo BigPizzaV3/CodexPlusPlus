@@ -52,6 +52,9 @@ fn aggregate(member_ids: &[&str], default_relay_id: &str) -> AggregateRelayProfi
         default_relay_id: default_relay_id.to_string(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     }
 }
 

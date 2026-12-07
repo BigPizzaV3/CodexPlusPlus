@@ -233,6 +233,9 @@ fn imported_aggregate_preserves_members_and_routes_after_switching_away_and_back
         default_relay_id: "first".into(),
         sync_default_member_login: true,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     };
     let settings = BackendSettings {
         relay_profiles_enabled: true,

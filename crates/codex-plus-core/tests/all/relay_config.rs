@@ -8698,6 +8698,101 @@ consolidation_model = "gpt-5.4"
     assert_eq!(doc["model"].as_str(), Some("glm-5.2"));
 }
 
+/// issue #3539：聚合配置记忆成员时写入托管 `[memories]`，清空或切走时只清托管项并保留用户自有键。
+#[test]
+fn aggregate_memory_member_syncs_and_cleans_managed_memories_without_touching_user_keys() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "model = \"gpt-5.4\"\n\n[memories]\nuse_memories = true\nextract_model = \"gpt-5.4-mini\"\n",
+    )
+    .unwrap();
+
+    let member = RelayProfile {
+        id: "mem-member".to_string(),
+        name: "MemMember".to_string(),
+        model: "deepseek-chat".to_string(),
+        base_url: "https://api.example.com/v1".to_string(),
+        api_key: "sk-mem".to_string(),
+        relay_mode: RelayMode::PureApi,
+        ..RelayProfile::default()
+    };
+    let aggregate_profile = RelayProfile {
+        id: "agg-mem".to_string(),
+        name: "AggMem".to_string(),
+        model: "gpt-5.4".to_string(),
+        relay_mode: RelayMode::Aggregate,
+        ..RelayProfile::default()
+    };
+    let mut settings = codex_plus_core::settings::BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: aggregate_profile.id.clone(),
+        active_aggregate_relay_id: aggregate_profile.id.clone(),
+        relay_profiles: vec![member.clone(), aggregate_profile.clone()],
+        aggregate_relay_profiles: vec![codex_plus_core::settings::AggregateRelayProfile {
+            id: aggregate_profile.id.clone(),
+            name: aggregate_profile.name.clone(),
+            model_aggregation_enabled: false,
+            members: vec![codex_plus_core::settings::AggregateRelayMember {
+                relay_id: member.id.clone(),
+                weight: 1,
+            }],
+            memory_relay_id: member.id.clone(),
+            memory_extract_model: "deepseek-chat".to_string(),
+            memory_consolidation_model: "deepseek-reasoner".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let store = codex_plus_core::settings::SettingsStore::default();
+    store.save(&settings).unwrap();
+
+    apply_relay_profile_to_home_with_switch_rules(&home, &aggregate_profile, "").unwrap();
+    let doc = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(
+        doc["memories"]["extract_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL)
+    );
+    assert_eq!(
+        doc["memories"]["consolidation_model"].as_str(),
+        Some(codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL)
+    );
+    assert_eq!(doc["memories"]["use_memories"].as_bool(), Some(true));
+
+    // 清空记忆成员并重新应用：托管键被清理，用户自有键 `use_memories` 保留。
+    let mut settings = store.load().unwrap();
+    settings.aggregate_relay_profiles[0].memory_relay_id.clear();
+    store.save(&settings).unwrap();
+    apply_relay_profile_to_home_with_switch_rules(&home, &aggregate_profile, "").unwrap();
+    let doc = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert!(doc["memories"].get("extract_model").is_none());
+    assert!(doc["memories"].get("consolidation_model").is_none());
+    assert_eq!(doc["memories"]["use_memories"].as_bool(), Some(true));
+
+    // 再次开启记忆成员后切回直连供应商：托管键同样被清理，不污染直连配置。
+    let mut settings = store.load().unwrap();
+    settings.aggregate_relay_profiles[0].memory_relay_id = member.id.clone();
+    store.save(&settings).unwrap();
+    apply_relay_profile_to_home_with_switch_rules(&home, &aggregate_profile, "").unwrap();
+    apply_relay_profile_to_home_with_switch_rules(&home, &member, "").unwrap();
+    let doc = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert!(doc["memories"].get("extract_model").is_none());
+    assert!(doc["memories"].get("consolidation_model").is_none());
+    assert_eq!(doc["memories"]["use_memories"].as_bool(), Some(true));
+}
+
 #[test]
 fn provider_test_uses_the_profile_default_model() {
     // 旧配置里残留的测试模型不再生效：测的就是供应商实际使用的默认模型。

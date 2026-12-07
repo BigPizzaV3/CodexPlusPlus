@@ -332,6 +332,12 @@ export type RelayAggregateConfig = {
   syncDefaultMemberLogin?: boolean;
   /** 审批成员（#2703）：codex-auto-review 只发给它，模型取它的「自动审批模型」；空串表示未设置。 */
   autoReviewRelayId?: string;
+  /** 记忆成员（#3539）：单独指定一个聚合成员处理 Codex 记忆提取与整合；空串表示未设置。 */
+  memoryRelayId?: string;
+  /** 记忆提取阶段（[memories].extract_model）使用的模型；空串跟随成员默认模型。 */
+  memoryExtractModel?: string;
+  /** 记忆整合阶段（[memories].consolidation_model）使用的模型；空串跟随成员默认模型。 */
+  memoryConsolidationModel?: string;
 };
 type AggregateRelayMember = {
   relayId: string;
@@ -350,6 +356,12 @@ export type AggregateRelayProfile = {
   syncDefaultMemberLogin?: boolean;
   /** 审批成员（#2703），空串表示未设置。 */
   autoReviewRelayId?: string;
+  /** 记忆成员（#3539），空串表示未设置。 */
+  memoryRelayId?: string;
+  /** 记忆提取阶段模型，空串跟随成员默认模型。 */
+  memoryExtractModel?: string;
+  /** 记忆整合阶段模型，空串跟随成员默认模型。 */
+  memoryConsolidationModel?: string;
 };
 
 export type RelayContextSelection = {
