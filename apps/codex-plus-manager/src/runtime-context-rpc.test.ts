@@ -245,8 +245,8 @@ describe("runtime context through host RPC", () => {
 
   it("lets a same-port interrupt through while the next turn waits for context", async () => {
     const env = runtime();
-    const resume = Promise.withResolvers<void>();
-    env.state.resumeWait = resume.promise;
+    let resume!: () => void;
+    env.state.resumeWait = new Promise<void>((resolve) => { resume = resolve; });
     env.subscribe("local");
     env.port.postMessage(turnFrame());
     try {
@@ -258,7 +258,7 @@ describe("runtime context through host RPC", () => {
       assert.deepEqual(env.sent.at(-1), interrupt);
       assert.equal(env.sent.some((frame) => frame[0] === "resolve" && frame[1] === -0.25), false);
     } finally {
-      resume.resolve();
+      resume();
       await env.settle();
     }
     assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
