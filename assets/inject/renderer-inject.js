@@ -28036,6 +28036,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       && observedWindow !== context.effectiveWindow;
     const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
     if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
+    // 重启或重注入后内存缓存为空，但已观测到该会话当前有效窗口与目录默认值一致且无会话覆盖时，
+    // 无需再触发 thread/unsubscribe 卸载重载（Codex 26.1201+ 空闲卸载会等待 60 秒）。
+    if (!options?.sessionContext && context.override === null && !contexts.has(threadId)
+        && observedWindow !== undefined && observedWindow === context.effectiveWindow) {
+      contexts.set(threadId, context.signature);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return null;
+    }
     // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
     const needsRefresh = contexts.get(threadId) !== context.signature
       || (mismatch && attempts.get(threadId) !== target);
@@ -28085,25 +28093,36 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
-      const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) {
-        if (options?.sessionContext) return "deferred";
-        throw new Error("请先等待当前回复结束，再应用上下文配置");
-      }
-      let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
-      resumeParams.modelProvider = current.modelProvider;
-      resumeParams.config = { ...resumeParams.config, ...context.config };
-      resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
-      resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
-      contexts.delete(threadId);
-      await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
-      // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
-      const unloadDeadline = Date.now() + 70000;
-      for (;;) {
-        const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
-        if (!loaded.data.includes(threadId)) break;
-        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
-        await new Promise((resolve) => setTimeout(resolve, 500));
+      let resumeParams;
+      if (read.thread.status.type === "notLoaded") {
+        // 线程尚未加载：直接带 context.config 冷 resume，避免先无参加载再 thread/unsubscribe 等待 60 秒空闲卸载。
+        resumeParams = codexThreadReloadParams(threadId, read.thread, { ...params, model: context.model });
+        if (read.thread?.modelProvider) resumeParams.modelProvider = read.thread.modelProvider;
+        resumeParams.config = { ...resumeParams.config, ...context.config };
+        resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
+        resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+        contexts.delete(threadId);
+      } else {
+        const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
+        if (!["idle", "systemError"].includes(current.thread.status.type)) {
+          if (options?.sessionContext) return "deferred";
+          throw new Error("请先等待当前回复结束，再应用上下文配置");
+        }
+        resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
+        resumeParams.modelProvider = current.modelProvider;
+        resumeParams.config = { ...resumeParams.config, ...context.config };
+        resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
+        resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+        contexts.delete(threadId);
+        await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+        // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
+        const unloadDeadline = Date.now() + 70000;
+        for (;;) {
+          const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
+          if (!loaded.data.includes(threadId)) break;
+          if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
       }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
