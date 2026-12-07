@@ -117,7 +117,7 @@ describe("runtime context refresh", () => {
     assert.equal((await env.api.session.set("thread", "selected", 400000)).status, "deferred");
     assert.equal(env.api.session.read().config.model_context_window, 400000);
     assert.deepEqual(env.events, ["sessionContext/changed", "sessionContext/changed"]);
-    assert.deepEqual(env.calls, [], "saving must not use the native request queue");
+    assert.equal(env.calls.length, 0, "saving must not use the native request queue");
     assert.equal(env.state.nativeWindow, 131072, "the running turn keeps its original window");
     await env.send("turn/interrupt", { threadId: "thread" }, {});
     assert.deepEqual(env.calls.map((call) => call.method), ["turn/interrupt"]);
@@ -259,7 +259,7 @@ describe("runtime context refresh", () => {
     const session = env.api.session;
     env.state.status = "active";
     assert.equal((await session.set("thread", "selected", 250000)).status, "deferred");
-    assert.deepEqual(env.calls, []);
+    assert.equal(env.calls.length, 0);
     env.state.status = "idle";
     assert.equal(await env.refresh(), true);
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 250000);
