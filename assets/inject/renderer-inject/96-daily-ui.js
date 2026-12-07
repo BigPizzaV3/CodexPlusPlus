@@ -22,7 +22,7 @@
   }
 
   function dailyUiButton(label, activate) {
-    const button = dailyUiElement("button", "codex-plus-menu-trigger", label);
+    const button = dailyUiElement("button", "codex-plus-action-button", label);
     button.type = "button";
     button.addEventListener("click", activate);
     return button;
@@ -99,7 +99,7 @@
     input.type = "text";
     input.placeholder = "桌面默认目录";
     input.setAttribute("aria-label", "新建项目默认目录");
-    const status = dailyUiElement("div", "codex-plus-row-description");
+    const status = dailyUiElement("div", "codex-plus-row-description codex-plus-daily-status");
     status.setAttribute("role", "status");
     let previous;
     const settingKey = "defaultProjectParent";
@@ -146,7 +146,9 @@
     const retry = dailyUiButton("重试", () => void load());
     retry.hidden = true;
     input.addEventListener("input", update);
-    dailyUiRow(container, "新建项目默认目录", "用于从头创建本地项目。清空并保存可恢复桌面默认目录。", input, save, retry);
+    const controls = dailyUiElement("div", "codex-plus-daily-project-controls");
+    controls.append(input, save, retry);
+    dailyUiRow(container, "新建项目默认目录", "用于从头创建本地项目。清空并保存可恢复桌面默认目录。", controls);
     container.appendChild(status);
     await load();
   }
@@ -282,40 +284,63 @@
       const list = ctx.storage.keys().filter((key) => key.startsWith(dailyUiBookmarkPrefix)).map((key) => [key, ctx.storage.get(key)])
         .filter(([,mark]) => mark && normalizedCodexThreadUuid(mark.thread) === mark.thread && typeof mark.anchor === "string" && mark.anchor.length <= 512)
         .sort((left,right) => right[1].date - left[1].date);
-      if (!list.length) container.appendChild(dailyUiElement("p", "codex-plus-row-description", "在消息操作栏点击书签即可收藏。"));
+      if (!list.length) {
+        const emptyRow = dailyUiElement("div", "codex-plus-row");
+        emptyRow.appendChild(dailyUiElement("div", "codex-plus-row-description", "在消息操作栏点击书签即可收藏。"));
+        container.appendChild(emptyRow);
+      }
       for (const [key,mark] of list) {
-        dailyUiRow(container, mark.title || (mark.role === "user" ? "用户消息" : "助手消息"), `会话 ${mark.thread.slice(0,8)}`,
+        const actions = dailyUiElement("div", "codex-plus-daily-project-controls");
+        actions.append(
           dailyUiButton("打开", () => {
             pendingJump?.();
             closeCodexPlusPage();
             if (dailyUiNavigateToMark(mark)) pendingJump = dailyUiScrollToMark(mark, () => { pendingJump = null; });
-          }), dailyUiButton("移除", () => { ctx.storage.remove(key); bookmarks(container); }));
+          }),
+          dailyUiButton("移除", () => { ctx.storage.remove(key); bookmarks(container); }),
+        );
+        dailyUiRow(container, mark.title || (mark.role === "user" ? "用户消息" : "助手消息"), `会话 ${mark.thread.slice(0,8)}`, actions);
       }
     }
     ctx.registerSettingsSection({ id: "daily-ui", title: "界面与日常操作", order: 45, render({ container }) {
       container.replaceChildren();
-      dailyUiRow(container, "新任务默认 Plan 模式", "在空白的新任务中开启计划模式，可在输入框里随时切换。",
+      const root = dailyUiElement("div", "codex-plus-daily-ui");
+      container.appendChild(root);
+
+      const generalCard = dailyUiElement("div", "codex-plus-settings-card");
+      root.appendChild(generalCard);
+      dailyUiRow(generalCard, "新任务默认 Plan 模式", "在空白的新任务中开启计划模式，可在输入框里随时切换。",
         dailyUiSwitch("新任务默认 Plan 模式", ctx.storage.get("defaultPlan", false) === true, (enabled) => { ctx.storage.set("defaultPlan", enabled); plan(); }));
-      void dailyUiProjectControl(container);
-      const nav = dailyUiElement("section");
-      container.appendChild(nav);
+      void dailyUiProjectControl(generalCard);
+
+      const navSection = dailyUiElement("section", "codex-plus-daily-section");
+      root.appendChild(navSection);
       const renderSidebar = () => {
-        nav.replaceChildren(dailyUiElement("h3", "codex-plus-settings-section-title", "侧栏显示项目"));
+        navSection.replaceChildren(dailyUiElement("h3", "codex-plus-daily-heading", "侧栏显示项目"));
+        const navCard = dailyUiElement("div", "codex-plus-settings-card");
+        navSection.appendChild(navCard);
         const choices = dailyUiSidebarChoices();
         for (const [id,label] of Object.entries(hidden || {})) if (dailyUiSidebarSelector(id) && !choices.has(id)) choices.set(id, String(label));
-        for (const [id,label] of choices) dailyUiRow(nav, label, "", dailyUiSwitch(label, !Object.hasOwn(hidden || {}, id), (visible) => {
+        for (const [id,label] of choices) dailyUiRow(navCard, label, "", dailyUiSwitch(label, !Object.hasOwn(hidden || {}, id), (visible) => {
           const next = { ...ctx.storage.get("hiddenSidebar", {}) };
           if (visible) delete next[id]; else next[id] = label;
           ctx.storage.set("hiddenSidebar", next);
           syncSidebar();
         }));
-        nav.appendChild(dailyUiButton("恢复全部侧栏项目", () => { ctx.storage.remove("hiddenSidebar"); syncSidebar(); renderSidebar(); }));
+        dailyUiRow(navCard, "恢复默认侧栏", "重新显示所有被隐藏的侧栏项目。",
+          dailyUiButton("恢复全部侧栏项目", () => { ctx.storage.remove("hiddenSidebar"); syncSidebar(); renderSidebar(); }));
       };
       renderSidebar();
-      const saved = dailyUiElement("div");
-      dailyUiRow(container, "消息书签", "将消息位置和简短摘录保存在本机。", dailyUiSwitch("消息书签", ctx.storage.get("bookmarksEnabled",false) === true,
+
+      const bookmarkSection = dailyUiElement("section", "codex-plus-daily-section");
+      bookmarkSection.appendChild(dailyUiElement("h3", "codex-plus-daily-heading", "消息书签"));
+      const bookmarkCard = dailyUiElement("div", "codex-plus-settings-card");
+      bookmarkSection.appendChild(bookmarkCard);
+      const saved = dailyUiElement("div", "codex-plus-daily-bookmarks");
+      dailyUiRow(bookmarkCard, "启用消息书签", "将消息位置和简短摘录保存在本机。", dailyUiSwitch("消息书签", ctx.storage.get("bookmarksEnabled",false) === true,
         (enabled) => { ctx.storage.set("bookmarksEnabled", enabled); syncActions(); bookmarks(saved); }));
-      container.appendChild(saved);
+      bookmarkCard.appendChild(saved);
+      root.appendChild(bookmarkSection);
       bookmarks(saved);
     } });
     ctx.onScan(plan, { phase: "light" });

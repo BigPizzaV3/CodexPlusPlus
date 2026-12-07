@@ -5,8 +5,7 @@ import { Button } from "@/components/ui/button";
 import { noticeDuration, noticeTone } from "./notice-model";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { t, tf } from "@/i18n";
-import { useEscapeLayer } from "./use-escape-layer";
-import { useModalFocus } from "./use-modal-focus";
+import { useModalShell } from "./use-modal-shell";
 import type { LiveConflictResolution, NoticeState, ProviderImportRequest, SessionIndexCleanupCandidate, TaskProgress, UpdateResult } from "./app-types";
 import { Metric, TaskProgressBox, Toolbar } from "./app-shared";
 
@@ -128,15 +127,13 @@ export function LiveConflictDialog({
   profileName: string;
   onChoose: (choice: LiveConflictResolution | null) => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const close = () => onChoose(null);
-  useEscapeLayer(true, close);
-  useModalFocus(dialogRef);
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: close, labelledBy: titleId });
 
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-      <div aria-labelledby={titleId} aria-modal="true" className="modal-card confirm-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
+    <div className="modal-backdrop" {...backdropProps}>
+      <div className="modal-card confirm-modal" {...dialogProps}>
         <div className="modal-head">
           <div>
             <h2 id={titleId}>{t("实时配置已被修改")}</h2>
@@ -174,10 +171,8 @@ export function SessionIndexCleanupDialog({
   onConfirm: (selectedIds: string[]) => void;
   onCancel: () => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useEscapeLayer(true, onCancel);
-  useModalFocus(dialogRef);
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: onCancel, labelledBy: titleId });
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const allSelected = request.candidates.length > 0 && selectedIds.size === request.candidates.length;
@@ -191,8 +186,8 @@ export function SessionIndexCleanupDialog({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
-      <div aria-labelledby={titleId} aria-modal="true" className="modal-card session-index-cleanup-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
+    <div className="modal-backdrop" {...backdropProps}>
+      <div className="modal-card session-index-cleanup-modal" {...dialogProps}>
         <div className="modal-head">
           <div>
             <h2 id={titleId}>{t("清理幽灵任务索引")}</h2>
@@ -249,15 +244,13 @@ export function PendingProviderImportDialog({
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useEscapeLayer(true, onDismiss);
-  useModalFocus(dialogRef);
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: onDismiss, labelledBy: titleId });
 
   const toPool = request.target === "pool";
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onDismiss(); }}>
-      <div aria-labelledby={titleId} aria-modal="true" className="modal-card provider-import-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
+    <div className="modal-backdrop" {...backdropProps}>
+      <div className="modal-card provider-import-modal" {...dialogProps}>
         <div className="modal-head">
           <div>
             <h2 id={titleId}>{t("导入 Codex++ 供应商")}</h2>
@@ -304,15 +297,13 @@ export function DreamSkinCommunityLinkDialog({
   onConfirm: () => void;
   onDismiss: () => void;
 }) {
-  const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const close = () => { if (!installPending) onDismiss(); };
-  useEscapeLayer(true, close);
-  useModalFocus(dialogRef);
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose: close, labelledBy: titleId });
 
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-      <div aria-labelledby={titleId} aria-modal="true" className="modal-card provider-import-modal" ref={dialogRef} role="dialog" tabIndex={-1}>
+    <div className="modal-backdrop" {...backdropProps}>
+      <div className="modal-card provider-import-modal" {...dialogProps}>
         <div className="modal-head">
           <div>
             <h2 id={titleId}>{t("从 DreamSkin.cc 安装主题")}</h2>

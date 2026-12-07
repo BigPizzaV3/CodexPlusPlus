@@ -521,9 +521,6 @@
     }
   }
 
-  // 改下面任何 CSS 都要把它 +1：已注入过的页面靠它判断旧 <style> 是否过期。
-  const codexPlusHooksEditorStyleVersion = "3";
-
   // 配色、圆角、开关复用 Codex++ 设置页（10-style.js :root）的变量，与左栏其它分组一致。
   function codexPlusHooksEditorStyles() {
     return `
@@ -551,7 +548,6 @@
       }
       .codex-plus-hooks-editor input:focus,
       .codex-plus-hooks-editor textarea:focus { border-color: var(--codex-plus-focus); }
-      .codex-plus-hooks-editor input[type="checkbox"] { appearance: auto !important; margin: 0; }
       .codex-plus-hooks-editor textarea { width: 100%; resize: vertical; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
       .codex-plus-hooks-editor button:not(.codex-plus-menu-trigger):not(.codex-plus-menu-item) {
         height: 28px; padding: 0 12px; border-radius: var(--codex-plus-control-radius); cursor: pointer;
@@ -566,7 +562,13 @@
       .codex-plus-hooks-editor button.che-primary:hover:not(:disabled) { opacity: .85; }
       .codex-plus-hooks-editor button.che-danger { color: var(--codex-plus-danger); }
       .codex-plus-hooks-editor .che-file { flex: 1 1 320px; min-width: 220px; }
-      .codex-plus-hooks-editor .che-file .codex-plus-menu-trigger { width: 100%; justify-content: space-between; }
+      .codex-plus-hooks-editor .che-file .codex-plus-menu-trigger {
+        width: 100%; justify-content: space-between;
+        min-height: 28px; padding: 4px 10px;
+        border-radius: var(--codex-plus-control-radius);
+        border: 1px solid var(--codex-plus-control-border);
+        background: var(--codex-plus-control-bg);
+      }
       .codex-plus-hooks-editor .che-root-input { flex: 1 1 260px; }
       .codex-plus-hooks-editor .che-roots { display: flex; flex-wrap: wrap; gap: 6px; }
       .codex-plus-hooks-editor .che-roots:empty { display: none; }
@@ -590,6 +592,20 @@
       .codex-plus-hooks-editor .che-note { color: var(--codex-plus-text-tertiary); font-size: 12px; line-height: 16px; }
       .codex-plus-hooks-editor .che-note[data-tone="warn"] { color: var(--codex-plus-warning); }
       /* 与设置页的 .codex-plus-settings-card 一致：一张卡片，行之间分隔线。 */
+      .codex-plus-hooks-editor .che-controls-card {
+        display: flex; flex-direction: column; gap: 10px;
+        padding: 12px 16px;
+        border: 1px solid var(--codex-plus-settings-card-border);
+        border-radius: var(--codex-plus-card-radius);
+        background: var(--codex-plus-settings-card-bg);
+      }
+      .codex-plus-hooks-editor .che-empty {
+        padding: 18px 16px;
+        border: 1px solid var(--codex-plus-settings-card-border);
+        border-radius: var(--codex-plus-card-radius);
+        background: var(--codex-plus-settings-card-bg);
+        color: var(--codex-plus-text-secondary);
+      }
       .codex-plus-hooks-editor .che-list {
         display: flex; flex-direction: column;
         padding: 0 16px;
@@ -650,20 +666,13 @@
         margin: 0; padding: 8px 10px; border-radius: var(--codex-plus-control-radius); max-height: 220px; overflow: auto; white-space: pre-wrap;
         background: var(--codex-plus-button-bg); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
       }
-      .codex-plus-hooks-editor .che-empty { padding: 14px 0; color: var(--codex-plus-text-secondary); }
     `;
   }
 
   function codexPlusHooksEditorEnsureStyles() {
-    const id = "codex-plus-hooks-editor-style";
-    const existing = document.getElementById(id);
-    if (existing?.dataset.codexPlusStyleVersion === codexPlusHooksEditorStyleVersion) return;
-    existing?.remove();
-    const style = document.createElement("style");
-    style.id = id;
-    style.dataset.codexPlusStyleVersion = codexPlusHooksEditorStyleVersion;
-    style.textContent = codexPlusHooksEditorStyles();
-    document.head.appendChild(style);
+    if (typeof ensureCodexPlusScopedStyle === "function") {
+      ensureCodexPlusScopedStyle("codex-plus-hooks-editor-style", codexPlusHooksEditorStyles(), "hooks-editor");
+    }
   }
 
   function codexPlusHooksEditorEl(tag, props = {}, ...children) {
@@ -740,17 +749,21 @@
       }),
       el(
         "div",
-        { className: "che-toolbar" },
-        fileMenu.element,
-        el("button", { type: "button", text: "重新读取", onclick: () => void load() }),
+        { className: "che-controls-card" },
+        el(
+          "div",
+          { className: "che-toolbar" },
+          fileMenu.element,
+          el("button", { type: "button", text: "重新读取", onclick: () => void load() }),
+        ),
+        el(
+          "div",
+          { className: "che-toolbar" },
+          rootInput,
+          el("button", { type: "button", text: "添加项目", onclick: () => void addRoot() }),
+        ),
+        extraRootsBar,
       ),
-      el(
-        "div",
-        { className: "che-toolbar" },
-        rootInput,
-        el("button", { type: "button", text: "添加项目", onclick: () => void addRoot() }),
-      ),
-      extraRootsBar,
       status,
       body,
       el("div", {
@@ -1269,14 +1282,15 @@
       );
     };
 
+    const shortHomePath = (value) => String(value || "").replace(/^\/(?:Users|home)\/[^/]+\//, "~/");
     const draw = () => {
       if (!body.isConnected) return;
       fileMenu.setOptions(
         state.files.map((file, index) => [
           String(index),
           file.scope === "user"
-            ? `用户层 · ${file.path}${file.exists ? "" : "（未创建）"}`
-            : `项目 · ${file.root}${file.trusted ? "" : "（未受信任）"}${file.exists ? "" : "（未创建）"}`,
+            ? `用户层 · ${shortHomePath(file.path)}${file.exists ? "" : "（未创建）"}`
+            : `项目 · ${shortHomePath(file.root)}${file.trusted ? "" : "（未受信任）"}${file.exists ? "" : "（未创建）"}`,
         ]),
         String(state.fileIndex),
       );

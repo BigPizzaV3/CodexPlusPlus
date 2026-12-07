@@ -129,13 +129,13 @@
   function installCodexPlusInputTriggerHandlers() {
     // 共用命令提示的样式（命令提示的处理器同时装上也无妨：没有命令时它什么都不做）。
     installCodexPlusCommandHandlers();
-    if (!document.getElementById("codex-plus-input-trigger-style")) {
-      const style = document.createElement("style");
-      style.id = "codex-plus-input-trigger-style";
-      markCodexPlusExtensionNode(style, "builtin-input-triggers");
-      style.textContent = `#codex-plus-input-trigger-hints{position:fixed;z-index:2147483645;display:flex;flex-direction:column;gap:2px;max-height:min(360px,50vh);overflow:auto;padding:6px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13px}
-        #codex-plus-input-trigger-hints .codex-plus-command-hint[aria-selected="true"]{background:color-mix(in srgb,currentColor 12%,transparent)}`;
-      document.head.append(style);
+    if (typeof ensureCodexPlusScopedStyle === "function") {
+      ensureCodexPlusScopedStyle(
+        "codex-plus-input-trigger-style",
+        `#codex-plus-input-trigger-hints{position:fixed;z-index:var(--codex-plus-z-hints,2147483645);display:flex;flex-direction:column;gap:2px;max-height:min(360px,50vh);overflow:auto;padding:6px;border-radius:12px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 8px 24px rgba(0,0,0,.25));font-size:13px}
+        #codex-plus-input-trigger-hints .codex-plus-command-hint[aria-selected="true"]{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent))}`,
+        "builtin-input-triggers",
+      );
     }
     if (codexPlusInputTriggerHandlersInstalled) return;
     codexPlusInputTriggerHandlersInstalled = true;
@@ -385,19 +385,20 @@
   }
 
   function installCodexPlusAskStyle() {
-    if (document.getElementById("codex-plus-ask-style")) return;
-    const style = document.createElement("style");
-    style.id = "codex-plus-ask-style";
-    markCodexPlusExtensionNode(style, "builtin-ask");
-    style.textContent = `.codex-plus-ask-overlay{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35)}
-      .codex-plus-ask{width:min(440px,calc(100vw - 48px));display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:14px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 16px 48px rgba(0,0,0,.28));font-size:13px}
+    if (typeof ensureCodexPlusScopedStyle !== "function") return;
+    ensureCodexPlusScopedStyle(
+      "codex-plus-ask-style",
+      `.codex-plus-ask-overlay{position:fixed;inset:0;z-index:var(--codex-plus-z-modal,2147483646);display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35)}
+      .codex-plus-ask{width:min(440px,calc(100vw - 48px));display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:14px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 16px 48px rgba(0,0,0,.28));font-size:13px}
       .codex-plus-ask-title{font-size:15px;font-weight:600}
       .codex-plus-ask-message{white-space:pre-wrap;opacity:.8;line-height:1.5}
-      .codex-plus-ask-input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:transparent;color:inherit;font:inherit;resize:vertical}
+      .codex-plus-ask-input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 18%,transparent));background:var(--codex-plus-control-bg,transparent);color:inherit;font:inherit;resize:vertical}
       .codex-plus-ask-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
-      .codex-plus-ask-actions button{padding:6px 14px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 16%,transparent);background:transparent;color:inherit;cursor:pointer;font:inherit}
-      .codex-plus-ask-actions .codex-plus-ask-option:last-child{background:var(--color-token-text-primary,#eee);color:var(--color-token-main-surface-primary,#111);border-color:transparent}`;
-    document.head.append(style);
+      .codex-plus-ask-actions button{padding:6px 14px;border-radius:8px;border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 16%,transparent));background:transparent;color:inherit;cursor:pointer;font:inherit}
+      .codex-plus-ask-actions button:hover{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 8%,transparent))}
+      .codex-plus-ask-actions .codex-plus-ask-option:last-child{background:var(--color-token-text-primary,#eee);color:var(--color-token-main-surface-primary,#111);border-color:transparent}`,
+      "builtin-ask",
+    );
   }
 
   // ---------------------------------------------------------------- 拓展变更事件

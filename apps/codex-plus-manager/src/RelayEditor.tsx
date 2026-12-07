@@ -3383,33 +3383,40 @@ function AggregateRelayProfileEditor({
 
 function SyncedTextarea({
   value,
+  displayValue,
   onValueChange,
   className,
+  readOnly = false,
 }: {
   value: string;
+  displayValue?: string;
   onValueChange: (value: string) => void;
   className?: string;
+  readOnly?: boolean;
 }) {
-  const [localValue, setLocalValue] = useState(value);
+  const shown = displayValue ?? value;
+  const [localValue, setLocalValue] = useState(shown);
   const isFocusedRef = useRef(false);
-  const latestExternalValueRef = useRef(value);
+  const latestExternalValueRef = useRef(shown);
 
   useEffect(() => {
-    latestExternalValueRef.current = value;
-    if (!isFocusedRef.current) {
-      setLocalValue(value);
+    latestExternalValueRef.current = shown;
+    if (!isFocusedRef.current || readOnly) {
+      setLocalValue(shown);
     }
-  }, [value]);
+  }, [shown, readOnly]);
 
   return (
     <Textarea
       className={className}
+      readOnly={readOnly}
       value={localValue}
       onBlur={() => {
         isFocusedRef.current = false;
         setLocalValue(latestExternalValueRef.current);
       }}
       onChange={(event) => {
+        if (readOnly) return;
         const next = event.currentTarget.value;
         setLocalValue(next);
         onValueChange(next);
@@ -3420,6 +3427,32 @@ function SyncedTextarea({
       spellCheck={false}
     />
   );
+}
+
+/** 预览 config.toml / auth.json 时默认掩码凭据值，避免切到「配置预览」或截屏时直接暴露明文密钥。 */
+function maskPreviewSecretValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("...") || /^•+$/.test(trimmed)) return raw;
+  const bearer = /^(\s*Bearer\s+)(.+)$/i.exec(raw);
+  if (bearer) return `${bearer[1]}${maskPreviewSecretValue(bearer[2])}`;
+  if (trimmed.length >= 12) return `${trimmed.slice(0, 6)}...${trimmed.slice(-4)}`;
+  if (trimmed.length >= 5) return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  return "••••";
+}
+
+function maskConfigPreviewSecrets(text: string): string {
+  if (!text) return text;
+  // JSON 凭据字段（auth.json 等）
+  let masked = text.replace(
+    /("(?:openai_api_key|api_key|apikey|access_token|refresh_token|id_token|bearer_token|experimental_bearer_token|authorization)"\s*:\s*")([^"\r\n]+)(")/gi,
+    (_m, pre: string, val: string, suf: string) => `${pre}${maskPreviewSecretValue(val)}${suf}`,
+  );
+  // TOML 凭据键值（config.toml 的 experimental_bearer_token / Authorization 等）
+  masked = masked.replace(
+    /^(\s*(?:["']?)(?:experimental_bearer_token|bearer_token|api_key|openai_api_key|authorization)(?:["']?)\s*=\s*(["']))([^"'\r\n]+)(\2)/gim,
+    (_m, pre: string, _q: string, val: string, suf: string) => `${pre}${maskPreviewSecretValue(val)}${suf}`,
+  );
+  return masked;
 }
 
 export function RelayCommonConfigScreen({ onSave, onBack, onDirtyChange }: {
@@ -3502,7 +3535,17 @@ function RelayFileEditors({
   actions: Actions;
 }) {
   const [fileTab, setFileTab] = useState<"config-preview" | "common-config" | "auth-preview">("config-preview");
+  const [revealSecrets, setRevealSecrets] = useState(false);
+  useEffect(() => {
+    setRevealSecrets(false);
+  }, [profileId]);
   const configPreview = effectiveRelayConfigPreview(profile, form, contextProfile);
+  const maskedConfigPreview = useMemo(() => maskConfigPreviewSecrets(configPreview), [configPreview]);
+  const maskedAuthContents = useMemo(() => maskConfigPreviewSecrets(profile.authContents), [profile.authContents]);
+  const configHasSecrets = maskedConfigPreview !== configPreview;
+  const authHasSecrets = maskedAuthContents !== profile.authContents;
+  const currentTabHasSecrets = (fileTab === "config-preview" && configHasSecrets)
+    || (fileTab === "auth-preview" && authHasSecrets);
   const entries = contextEntriesForProfile(form, contextProfile);
   const fileTabs: Array<{ id: "config-preview" | "common-config" | "auth-preview"; label: string }> = [
     { id: "config-preview", label: t("config.toml 预览") },
@@ -3527,6 +3570,16 @@ function RelayFileEditors({
             </button>
           ))}
         </div>
+        {currentTabHasSecrets ? (
+          <button
+            className="pf-action"
+            onClick={() => setRevealSecrets((value) => !value)}
+            type="button"
+          >
+            {revealSecrets ? <EyeOff /> : <Eye />}
+            {revealSecrets ? t("隐藏凭据") : t("显示完整凭据")}
+          </button>
+        ) : null}
         {fileTab === "common-config" ? (
           <button
             className="pf-action"
@@ -3563,9 +3616,12 @@ function RelayFileEditors({
         <>
           <p className="pf-note">
             {isActive ? t("当前供应商切换后会写入的预览；上下文开关变化会立即反映") : t("切换到此供应商时会写入的预览；上下文开关变化会立即反映")}
+            {configHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
+            displayValue={configHasSecrets && !revealSecrets ? maskedConfigPreview : undefined}
+            readOnly={configHasSecrets && !revealSecrets}
             value={configPreview}
             onValueChange={(value) => {
               const withoutCommon = stripCommonConfigTextFallback(
@@ -3599,9 +3655,12 @@ function RelayFileEditors({
                 ? t("当前使用中：保留此供应商的 auth 存档，避免 Codex 登录密钥覆盖供应商密钥")
                 : t("当前使用中：打开时从 Codex 主目录的 auth.json 回填，保存后会作为此供应商 auth 存档")
               : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
+            {authHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
+            displayValue={authHasSecrets && !revealSecrets ? maskedAuthContents : undefined}
+            readOnly={authHasSecrets && !revealSecrets}
             value={profile.authContents}
             onValueChange={(value) => onProfileChange(deriveRelayProfileFromFiles({ ...profile, authContents: value }, "auth"))}
           />

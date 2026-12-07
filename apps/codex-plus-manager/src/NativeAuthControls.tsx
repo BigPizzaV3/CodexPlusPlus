@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Check, Loader2, RefreshCw, RotateCw } from "lucide-react";
@@ -6,7 +6,7 @@ import { t } from "./i18n";
 import { loginIdentityArgs, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
 import { AppSelect } from "./AppSelect";
 import { CxCard, CxRow } from "./cx-layout";
-import { AgentIcon } from "./gateway-ui";
+import { AGENT_ICONS } from "./gateway-ui";
 import { LocalAccountProfile } from "./ChatgptCompatSection";
 import type { BackendSettings } from "./app-types";
 import "./NativeAuthControls.css";
@@ -125,7 +125,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
       <CxRow
         className="native-auth-current"
         detail={state ? `${t("已写入凭证：")}${state.actualLabel ? t(state.actualLabel) : t("未登录")}` : undefined}
-        icon={<AgentIcon agent="codex" />}
+        icon={<i aria-hidden="true" className="gw-agent-mono native-auth-codex-icon" style={{ "--gw-agent-icon": `url("${AGENT_ICONS.codex}")` } as CSSProperties} />}
         // 「Codex 登录身份」：Codex 自己用哪个身份登录；和各供应商绑定的「供应商登录账号」区分开。
         title={t("Codex 登录身份")}
       >

@@ -34,8 +34,9 @@
    后续默认使用本对话的关联继续修改。代码放在 `files` 里（默认入口 `renderer.js`）。`codexpp.json` 由工具生成，不要自己写。
 4. 看返回结果里的 `status` / `error`：
    - `reload.reloaded = null`：重载请求超时、执行结果尚未确认。先检查实际效果，不要自动重复重载。
-   - `loaded` 且没有 `error`：改了界面的话用 `codexpp_extension_screenshot` 截图确认真的生效（选择器没命中
-     时拓展不会报错，只是没效果），再告诉用户去哪里看（例如「左侧图标栏新出现的 X 入口」）。
+   - `loaded` 且没有 `error`：改了界面的话，默认调用 `codexpp_extension_screenshot({ saveAs: "assets/preview.png", setPreview: true })`
+     （需要聚焦某个区域可附带 `selector`），既确认选择器真的生效、又顺手把实拍封面图存进包内并写入 `codexpp.json` 的
+     `preview` 字段（拓展市场和 Web 拓展广场会直接展示这张效果图），再告诉用户去哪里看（例如「左侧图标栏新出现的 X 入口」）。
    - `failed` 或有 `error`：读错误、改代码、在同一个关联拓展上再写一次，不要因报错另建一个。
    - `reload.reloaded = false`：按 `reload.reason` 告诉用户需要做什么（通常是在 Codex++ 管理器里点「热重载」）。
 5. 改已有拓展前先 `codexpp_extension_read` 读回现有代码，在它的基础上改。

@@ -331,11 +331,12 @@ test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力�
   assert.ok(skip);
   assert.equal(skip.props.checked, true);
   assert.ok(nodes.some((node) => node.type === "button" && elementText(node).includes("热重载拓展")));
-  // 来源筛选是一排胶囊（精选 / 社区 / 本地 / 我发布的 / dsh 插件）。
+  // 来源筛选是一排胶囊（市场 / 本地 / 我发布的 / dsh 插件），精选与社区合在「市场」。
   const filters = nodes.find((node) => node.type === "CxFilters");
   assert.ok(filters);
-  assert.deepEqual(Array.from(filters.props.items, (item: { id: string }) => item.id), ["market", "community", "local", "mine", "dsh"]);
+  assert.deepEqual(Array.from(filters.props.items, (item: { id: string }) => item.id), ["market", "local", "mine", "dsh"]);
   assert.equal(filters.props.value, "market");
+  assert.ok(nodes.some((node) => node.type === "CommunityExtensionsPanel"));
   filters.props.onChange("local");
   nodes = elements(h.render("UserScriptsScreen", props));
   assert.deepEqual(nodes.filter((node) => node.type === h.context.ScriptRow).map((node) => node.props.script.key), [

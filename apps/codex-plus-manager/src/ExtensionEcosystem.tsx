@@ -1,12 +1,10 @@
 import { useId, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Copy, Download, Image as ImageIcon, Loader2, Sparkles, Wand2 } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, Image as ImageIcon, Loader2, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { CxBadge, CxCard, CxSection } from "./cx-layout";
 import { t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
 import { useModalShell } from "./use-modal-shell";
 import {
-  BUILTIN_STARTER_PACKS,
   WEB_PLAZA_BASE_URL,
   buildExtensionShareMarkdown,
   extensionDeepLinkUrl,
@@ -16,12 +14,9 @@ import {
   type RemixResult,
   type SafetyLevel,
   type SafetyProfile,
-  type StarterPack,
-  type StarterPackItem,
 } from "./extension-ecosystem-model";
 
 export {
-  BUILTIN_STARTER_PACKS,
   WEB_PLAZA_BASE_URL,
   buildExtensionShareMarkdown,
   extensionDeepLinkUrl,
@@ -31,89 +26,7 @@ export {
   type RemixResult,
   type SafetyLevel,
   type SafetyProfile,
-  type StarterPack,
-  type StarterPackItem,
 };
-
-export function StarterPacksBar({
-  installedRepos,
-  preparingRepo,
-  onPrepareRepo,
-}: {
-  installedRepos: Set<string>;
-  preparingRepo: string;
-  onPrepareRepo: (repo: string) => void;
-}) {
-  const [expanded, setExpanded] = useState(true);
-  return (
-    <CxSection
-      aside={
-        <button className="cx-link" onClick={() => setExpanded((value) => !value)} type="button">
-          {expanded ? t("收起") : t("展开")}
-        </button>
-      }
-      count={BUILTIN_STARTER_PACKS.length}
-      title={t("场景装机包")}
-    >
-      {expanded ? (
-        <div className="ext-starter-grid">
-          {BUILTIN_STARTER_PACKS.map((pack) => {
-            const doneCount = pack.items.filter((item) => installedRepos.has(item.repo.toLowerCase())).length;
-            const nextPending = pack.items.find((item) => !installedRepos.has(item.repo.toLowerCase()));
-            return (
-              <CxCard className="ext-starter-card" key={pack.id}>
-                <div className="ext-starter-head">
-                  <div>
-                    <div className="ext-starter-title-row">
-                      <strong>{t(pack.title)}</strong>
-                      <CxBadge tone={doneCount === pack.items.length ? "ok" : "neutral"}>
-                        {doneCount}/{pack.items.length}
-                      </CxBadge>
-                    </div>
-                    <p className="ext-starter-tagline">{t(pack.tagline)}</p>
-                  </div>
-                  {nextPending ? (
-                    <button
-                      className="cx-secondary"
-                      disabled={preparingRepo !== ""}
-                      onClick={() => onPrepareRepo(nextPending.repo)}
-                      title={tf("下一步准备安装：{0}", [nextPending.label])}
-                      type="button"
-                    >
-                      {preparingRepo === nextPending.repo ? <Loader2 className="animate-spin" size={13} /> : <Download size={13} />}
-                      {doneCount > 0 ? t("装下一个") : t("开始装这套")}
-                    </button>
-                  ) : (
-                    <CxBadge tone="ok"><Check size={11} />{t("已配齐")}</CxBadge>
-                  )}
-                </div>
-                <div className="ext-starter-items">
-                  {pack.items.map((item) => {
-                    const installed = installedRepos.has(item.repo.toLowerCase());
-                    return (
-                      <button
-                        className="ext-starter-chip"
-                        data-installed={installed ? "true" : undefined}
-                        disabled={installed || preparingRepo !== ""}
-                        key={item.repo}
-                        onClick={() => onPrepareRepo(item.repo)}
-                        title={`${item.repo}\n${t(item.note)}`}
-                        type="button"
-                      >
-                        {installed ? <Check size={12} /> : preparingRepo === item.repo ? <Loader2 className="animate-spin" size={12} /> : <Sparkles size={12} />}
-                        <span>{t(item.label)}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </CxCard>
-            );
-          })}
-        </div>
-      ) : null}
-    </CxSection>
-  );
-}
 
 /** 预览图高清灯箱（支持单图或多张 screenshots 切换）。 */
 export function ExtensionPreviewModal({

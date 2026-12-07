@@ -192,10 +192,33 @@
 
 .hub-provider-readings {
   display: block;
-  margin-top: 4px;
+  min-width: 0;
+  margin-top: 2px;
   color: hsl(var(--muted-foreground));
   font-size: 11.5px;
-  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.hub-provider-readings > span:first-child {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-provider-readings .gw-provider-reading-line {
+  flex-wrap: nowrap;
+  gap: 6px;
+  margin-top: 2px;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.hub-provider-readings .gw-provider-reading-line > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hub-node-text strong {
@@ -656,9 +679,15 @@
 }
 
 @media (max-width: 1080px) {
+  .hub-topology,
   .hub-topology.hub-topology-compact {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 10px 16px;
+    align-items: start;
+  }
+
+  .hub-topology .hub-col {
+    align-content: start;
   }
 
   .hub-topology-compact .hub-core {

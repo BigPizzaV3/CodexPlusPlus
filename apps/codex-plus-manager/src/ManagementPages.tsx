@@ -365,7 +365,13 @@ function enabledBody(body: string, enabled: boolean) {
   return `enabled = ${enabled}\n${withoutState}`;
 }
 function mcpSummary(body: string) {
-  return body.split("\n").filter((line) => /^(command|args|url)\s*=/.test(line)).join(" · ") || t("自定义配置");
+  const raw = body.split("\n").filter((line) => /^(command|args|url)\s*=/.test(line)).join(" · ");
+  if (!raw) return t("自定义配置");
+  return raw
+    .replace(/\/Users\/[^/"'\s]+(?=\/)/g, "~")
+    .replace(/\/home\/[^/"'\s]+(?=\/)/g, "~")
+    .replace(/[A-Za-z]:\\\\Users\\\\[^\\"'\s]+(?=\\\\)/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\"'\s]+(?=\\)/g, "~");
 }
 type Pair = { key: string; value: string };
 type McpForm = { transport: "stdio" | "http"; command: string; args: string[]; env: Pair[]; cwd: string; url: string; httpHeaders: Pair[]; bearerToken: string; startupTimeoutSec: string; enabled: boolean; extraToml: string };

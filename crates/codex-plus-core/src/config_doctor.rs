@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::settings::{BackendSettings, RelayProfile};
+use crate::settings::{BackendSettings, RelayMode, RelayProfile};
 
 /// 体检用模型配置的落盘文件名（与 settings.json 分开存，避免污染整份设置）。
 pub const CONFIG_FILE: &str = "config-doctor.json";
@@ -551,15 +551,21 @@ fn profile_scope(profile: &RelayProfile) -> String {
 
 fn check_profile(profile: &RelayProfile, is_active: bool, findings: &mut Vec<Finding>) {
     let scope = profile_scope(profile);
+    // 纯官方登录（非混合 API Key）与聚合配置不需要单条 base_url / API Key / model_list，
+    // 聚合配置另由 check_aggregate 检查成员；避免把 OpenAI Official 误报成缺失地址和密钥。
+    let skip_endpoint_checks = profile.relay_mode == RelayMode::Aggregate
+        || (profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key);
 
     let base_url = profile.base_url.trim();
     if base_url.is_empty() {
-        // 没在用的供应商填一半很常见，别拿它当致命错误刷屏。
-        findings.push(
-            finding(if is_active { Level::Error } else { Level::Info }, "profile.base_url.empty", "接入地址是空的", "base_url 为空时请求会发不出去。")
-                .fix("填供应商的 API 地址，例如 https://api.example.com/v1。")
-                .scope(&scope),
-        );
+        if !skip_endpoint_checks {
+            // 没在用的供应商填一半很常见，别拿它当致命错误刷屏。
+            findings.push(
+                finding(if is_active { Level::Error } else { Level::Info }, "profile.base_url.empty", "接入地址是空的", "base_url 为空时请求会发不出去。")
+                    .fix("填供应商的 API 地址，例如 https://api.example.com/v1。")
+                    .scope(&scope),
+            );
+        }
     } else if let Some((scheme, authority, path)) = split_url(base_url) {
         if scheme != "http" && scheme != "https" {
             findings.push(
@@ -609,7 +615,7 @@ fn check_profile(profile: &RelayProfile, is_active: bool, findings: &mut Vec<Fin
 
     let has_key = !profile.api_key.trim().is_empty()
         || profile.api_keys.iter().any(|key| !key.api_key.trim().is_empty());
-    if !has_key && !profile.uses_no_auth() && !profile.official_mix_api_key {
+    if !skip_endpoint_checks && !has_key && !profile.uses_no_auth() && !profile.official_mix_api_key {
         findings.push(
             finding(if is_active { Level::Error } else { Level::Info }, "profile.api_key.missing", "没有填 API Key", "这条供应商需要鉴权，但 Key 是空的，请求会直接 401。")
                 .fix("填入 Key；确认服务端不需要鉴权时，改用「纯 API + 免鉴权」。")
@@ -625,7 +631,7 @@ fn check_profile(profile: &RelayProfile, is_active: bool, findings: &mut Vec<Fin
     }
 
     let models = model_entries(&profile.model_list);
-    if models.is_empty() {
+    if !skip_endpoint_checks && models.is_empty() {
         findings.push(
             finding(Level::Info, "profile.model_list.empty", "模型列表是空的", "Codex 会显示接入点返回的模型之外只有默认模型，切换模型时选项很少。")
                 .fix("在「模型列表」里每行写一个模型名。")
@@ -1484,5 +1490,26 @@ mod tests {
         let (summary, items) = parse_ai_reply("配置看起来没问题，但建议把阈值调到 90%。");
         assert!(summary.contains("90%"));
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn official_login_profile_skips_api_endpoint_checks() {
+        let mut profile = RelayProfile::default();
+        profile.name = "OpenAI Official".into();
+        profile.relay_mode = RelayMode::Official;
+        profile.official_mix_api_key = false;
+        profile.base_url.clear();
+        profile.api_key.clear();
+        profile.model_list.clear();
+        let mut findings = Vec::new();
+        check_profile(&profile, true, &mut findings);
+        assert!(
+            findings.iter().all(|item| {
+                item.id != "profile.base_url.empty"
+                    && item.id != "profile.api_key.missing"
+                    && item.id != "profile.model_list.empty"
+            }),
+            "纯官方登录不应误报缺少地址、API Key 或模型列表: {findings:?}"
+        );
     }
 }

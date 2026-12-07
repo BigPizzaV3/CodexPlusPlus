@@ -534,7 +534,7 @@ test("Codex 被网关接管时隐藏旧版供应商功能；总开关关闭时�
   assert.doesNotMatch(screen, /actions=\{takenOverByGateway \? null : \(/);
   // 总开关收进页面底部「高级」；关闭时页面顶部一条提示带「打开配置切换」。
   // 被网关接管时整个「高级」不显示；只有总开关被关掉时才显示，好把它重新打开。
-  assert.match(screen, /\{takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(\r?\n\s*<>[\s\S]*?className="switch-row compact relay-master-switch/);
+  assert.match(screen, /\{takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(\r?\n\s*<>[\s\S]*?<Switch[\s\S]*?label=\{t\("启用供应商配置切换"\)\}/);
   assert.match(screen, /onClick=\{\(\) => void saveRelaySettings\(\{ \.\.\.normalized, relayProfilesEnabled: true \}\)\}/);
   // 加进来的供应商两种方式都能用（直连供应商以引用的方式就在共享供应商里），按钮不再分「添加直连供应商」。
   assert.match(screen, /onClick=\{openCatalog\}[^>]*>\s*<Plus \/>\s*\{t\("添加供应商"\)\}/);

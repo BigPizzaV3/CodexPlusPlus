@@ -1745,7 +1745,10 @@ export function currencySymbol(currency: string): string {
 }
 
 export function formatMoney(amount: number, currency: string): string {
-  return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+  const formatted = Number.isFinite(amount)
+    ? amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : amount.toFixed(2);
+  return `${currencySymbol(currency)}${formatted}`;
 }
 
 /** 缓存命中率（命中的输入 / 全部输入），没有输入时为 null。 */

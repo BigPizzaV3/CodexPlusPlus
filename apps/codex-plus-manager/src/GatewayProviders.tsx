@@ -970,8 +970,7 @@ function PoolRow({
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}</small>
-          <ProviderRowReadings entry={entry} />
+          <small>{sub}<ProviderRowReadings entry={entry} /></small>
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (

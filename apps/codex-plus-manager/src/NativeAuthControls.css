@@ -35,9 +35,20 @@
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   font: inherit;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.subscription-policy input[type="number"]::-webkit-inner-spin-button,
+.subscription-policy input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 :root .shell .native-auth-current > .cx-row-main {
   flex: 0 0 auto;
+}
+:root .shell .native-auth-current .native-auth-codex-icon {
+  width: 16px;
+  height: 16px;
 }
 :root .shell .native-auth-current > .cx-row-controls {
   flex: 1 1 auto;

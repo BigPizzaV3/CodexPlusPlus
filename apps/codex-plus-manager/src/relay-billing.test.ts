@@ -111,6 +111,9 @@ test("gateway pool entries are probed by id unless they are accounts or official
   assert.equal(relayBillingGatewayCacheKey({ ...entry, account: "chatgpt" }), "");
   assert.equal(relayBillingGatewayCacheKey({ ...entry, keyCount: 0 }), "");
   assert.equal(relayBillingGatewayCacheKey({ ...entry, baseUrl: " " }), "");
+  // 本机回环地址（本地代理、Ollama 等）不自动探测中转站余额，避免误报「暂时获取失败」。
+  assert.equal(relayBillingGatewayCacheKey({ ...entry, baseUrl: "http://localhost:3425/v1" }), "");
+  assert.equal(relayBillingGatewayCacheKey({ ...entry, baseUrl: "http://127.0.0.1:11434/v1" }), "");
   // 有余额接口的厂商（DeepSeek 等）余额另走「用量」页那份，不当中转站识别（#2793）。
   assert.equal(relayBillingGatewayCacheKey({ ...entry, balanceApi: true }), "");
   // 配上 / 换掉 new-api 访问令牌后重新识别，才能带上账户余额。

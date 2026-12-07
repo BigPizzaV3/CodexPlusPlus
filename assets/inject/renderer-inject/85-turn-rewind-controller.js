@@ -68,7 +68,7 @@
       panel.setAttribute('data-codex-plus-ext', 'builtin-turn-rewind');
       panel.setAttribute('role', 'status');
       panel.setAttribute('aria-live', 'polite');
-      panel.style.cssText = 'position:fixed;right:24px;bottom:24px;z-index:2147483600;max-width:420px;padding:18px;border:1px solid #6666;border-radius:14px;background:Canvas;color:CanvasText;box-shadow:0 8px 36px #0004;font:14px/1.6 system-ui;';
+      panel.style.cssText = 'position:fixed;right:24px;bottom:24px;z-index:2147483600;max-width:420px;padding:16px 18px;border:1px solid var(--color-border-subtle,var(--codex-plus-border,rgba(128,128,128,.28)));border-radius:14px;background:var(--color-surface-elevated-secondary,var(--codex-plus-bg,Canvas));color:var(--color-text-primary,var(--codex-plus-text,CanvasText));box-shadow:var(--shadow-dropdown-overlay,0 10px 30px rgba(0,0,0,.28));font:13px/1.55 var(--font-sans,system-ui);';
       const title = root.document.createElement('strong');
       title.textContent = '正在回退';
       const body = root.document.createElement('div');
@@ -100,7 +100,7 @@
       close.textContent = '关闭';
       close.hidden = true;
       close.onclick = () => panel.remove();
-      for (const b of [stop, exportButton, close]) b.style.cssText = 'margin:4px 8px 0 0;padding:4px 9px;border:1px solid #8886;border-radius:6px;cursor:pointer;';
+      for (const b of [stop, exportButton, close]) b.style.cssText = 'margin:6px 8px 0 0;padding:5px 11px;border:1px solid var(--codex-plus-control-border,var(--color-border-subtle,rgba(128,128,128,.3)));border-radius:8px;background:var(--codex-plus-button-bg,transparent);color:inherit;font:inherit;font-size:12.5px;cursor:pointer;';
       panel.append(title, body, stop, exportButton, close, exportStatus);
       root.document.body.appendChild(panel);
       return {

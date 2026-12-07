@@ -91,8 +91,7 @@
 .agent-collaboration-mcp-code h3 { font-size:12px; }
 .agent-collaboration-mcp-code pre { flex:1; }
 .agent-collaboration-mcp-command pre { margin-top:8px; }
-.agent-collaboration-spin { animation:agent-collaboration-spin 1s linear infinite; }
-@keyframes agent-collaboration-spin { to { transform:rotate(360deg); } }
+.agent-collaboration-spin { animation:spin 1s linear infinite; }
 @media (prefers-reduced-motion:reduce) { .agent-collaboration-spin { animation:none; } }
 @media(max-width:1000px) { .agent-collaboration-default { grid-template-columns:minmax(160px,240px) minmax(120px,200px); } .agent-collaboration-default>.agent-collaboration-hint { grid-column:1/-1; } }
 @media(max-width:760px) { .agent-collaboration-section-head { flex-wrap:wrap; } .agent-collaboration-default,.agent-collaboration-form-row,.agent-collaboration-task-workspace,.agent-collaboration-mcp-configs { grid-template-columns:1fr; } .agent-collaboration-task-list { max-height:240px; border-right:0; border-bottom:1px solid hsl(var(--border)); } .agent-collaboration-continuation,.agent-collaboration-form-footer { align-items:flex-start; flex-direction:column; } }

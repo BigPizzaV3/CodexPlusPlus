@@ -88,7 +88,7 @@ function harness(
     if (typeof cleanup === "function") cleanups.set(index, cleanup);
   };
   const context = vm.createContext({
-    React: { Fragment: "Fragment", createElement: (type: string, props: object, ...children: unknown[]) => ({ type, props: { ...props, children } }) },
+    React: { Fragment: "Fragment", createElement: (type: unknown, props: Record<string, unknown>, ...children: unknown[]) => (typeof type === "function" ? type({ ...props, children }) : { type, props: { ...props, children } }) },
     ...Object.fromEntries(["Panel", "CardHead", "CardContent", "Button", "Input", "Info", "RefreshCw", "ToggleVisual", "PackageOpen", "Play", "Plug", "Rocket", "ShieldCheck", "Menu", "MenuItem", "Square", "ChevronRight", "AppSelect", "ClaudeAutoTakeoverRow"].map((name) => [name, name])),
     // 页面骨架组件（cx-layout）按名字渲染成占位元素。
     AgentCx: new Proxy({}, { get: (_target, name) => String(name) }),
@@ -120,6 +120,16 @@ function harness(
     patchClaudeEnhance: () => {},
     FullModeBashTimeout: "FullModeBashTimeout",
     ClaudeProviders: "ClaudeProviders",
+    Switch: ({ label, on, disabled, onToggle }: { label?: string; on?: boolean; disabled?: boolean; onToggle?: () => void }) => ({
+      type: "input",
+      props: {
+        type: "checkbox",
+        "aria-label": label,
+        checked: Boolean(on),
+        disabled,
+        onChange: () => onToggle?.(),
+      },
+    }),
     onTabListKeyDown: () => {},
     CxBanner: "CxBanner",
     // Computer Use 接入状态不计入设置操作；同时记录 Bash 保存的参数和失败结果。

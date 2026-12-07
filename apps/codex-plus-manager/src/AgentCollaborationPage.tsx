@@ -452,7 +452,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           return <div className="cx-collab-agent" data-open={expanded || undefined} key={agent.id}>
             <CxRow
               badges={agent.enabled || available === false ? <CxBadge tone={stateTone} title={stateText}>{available === true && !availability?.recovered ? t("已找到 CLI") : available === false ? t("未找到 CLI") : availability?.recovered ? t("已自动改用当前 CLI") : !savedPath ? t("未保存") : t("待验证")}</CxBadge> : null}
-              detail={<>{availability?.path ? <code className="cx-set-path" title={stateText}>{availability.path}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
+              detail={<>{availability?.path ? <code className="cx-set-path" title={availability.path}>{availability.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
               muted={!agent.enabled}
               onClick={agent.enabled ? () => setOpenAgentId(expanded ? "" : agent.id) : undefined}
               title={agent.name}
@@ -504,12 +504,16 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
 
       <CxSection title={<span title={t("接入会登记子 Agent 工具，并尝试在本机 Codex 中刷新。已登记配置可单独刷新工具。")}>{t("在 Codex 对话中使用")}</span>}>
         <CxCard className="agent-collaboration-integration">
-          <CxRow
-            badges={<CxBadge tone={integrationStatus === "connected" ? "ok" : integrationStatus === "conflict" ? "warn" : "neutral"}>{!snapshot ? t("读取中") : integrationStatus === "connected" ? t("已接入配置") : integrationStatus === "conflict" ? t("接入配置有冲突") : t("尚未接入 Codex")}</CxBadge>}
-            detail={snapshot?.integration?.message || t("保存子 Agent 设置后，点击“一键接入并刷新”。")}
-            title={t("接入 Codex")}
-            tooltip={snapshot?.integration?.home ? tf("Codex 配置目录：{0}", [snapshot.integration.home]) : snapshot?.integration?.configPath ? tf("Codex 配置文件：{0}", [snapshot.integration.configPath]) : undefined}
-          >
+          {(() => {
+            const integrationBadge = !snapshot ? t("读取中") : integrationStatus === "connected" ? t("已接入配置") : integrationStatus === "conflict" ? t("接入配置有冲突") : t("尚未接入 Codex");
+            const integrationMessage = snapshot?.integration?.message?.trim();
+            return (
+              <CxRow
+                badges={<CxBadge tone={integrationStatus === "connected" ? "ok" : integrationStatus === "conflict" ? "warn" : "neutral"}>{integrationBadge}</CxBadge>}
+                detail={integrationMessage && integrationMessage !== integrationBadge ? integrationMessage : t("保存子 Agent 设置后，点击“一键接入并刷新”。")}
+                title={t("接入 Codex")}
+                tooltip={snapshot?.integration?.home ? tf("Codex 配置目录：{0}", [snapshot.integration.home]) : snapshot?.integration?.configPath ? tf("Codex 配置文件：{0}", [snapshot.integration.configPath]) : undefined}
+              >
             <button
               type="button"
               className="cx-primary"
@@ -520,7 +524,9 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               {busy === "connect_codex" || busy === "save_config" ? <Loader2 size={15} className="agent-collaboration-spin" /> : <ArrowRightLeft size={15} />}
               {busy === "connect_codex" ? t("接入并刷新中…") : t("一键接入并刷新")}
             </button>
-          </CxRow>
+              </CxRow>
+            );
+          })()}
           <CxRow
             badges={<CxBadge tone={runtimeTone}>{runtimeTitle}</CxBadge>}
             detail={runtimeRefreshing ? t("正在重新加载本机 MCP 配置、检查子 Agent 工具并刷新列表缓存。") : runtime?.status === "unavailable" ? t("请用 Codex++ 启动或接管 Codex 后重试，也可在 Codex 中手动重新加载 MCP。") : runtime?.message || t("检查子 Agent 工具是否已在本机 Codex 中加载")}

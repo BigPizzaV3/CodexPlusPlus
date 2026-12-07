@@ -4,11 +4,7 @@
 
 /* 按钮里的转圈图标（启动急救页的重启按钮在用）。 */
 :root .shell .cx-dash-spin {
-  animation: cx-agents-spin 1s linear infinite;
-}
-
-@keyframes cx-agents-spin {
-  to { transform: rotate(360deg); }
+  animation: spin 1s linear infinite;
 }
 
 /* ── 内置增强（EnhanceScreen） ─────────────────────────────── */
@@ -146,7 +142,7 @@
 }
 
 :root .shell .weixin-settings-card .setting-row {
-  grid-template-columns: minmax(0, 1fr) minmax(220px, 380px);
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 460px);
 }
 
 :root .shell .weixin-settings-card .setting-row-control > * {
@@ -186,7 +182,7 @@
 }
 
 :root .shell .weixin-connect-page .weixin-model-row > .weixin-effort-select {
-  width: 128px;
+  width: 132px;
   flex: none;
 }
 
@@ -294,6 +290,11 @@
 
 :root .shell .multi-launch-page.cx-page > * {
   flex: none;
+}
+
+:root .shell .multi-launch-main-icon {
+  width: 16px;
+  height: 16px;
 }
 
 :root .shell .multi-launch-page .multi-launch-instance + .multi-launch-instance,

@@ -661,7 +661,7 @@ describe("供应商页的网关页签（44 分片）", () => {
         updatedAtMs: now - 1,
         windows: [{ windowMinutes: 10080, usedPercent: 20, resetsAtMs: now - 1 }],
       } }),
-      poolEntry("api", { keys: [{ id: "primary", masked: "sk-…4321" }] }),
+      poolEntry("api", { keys: [{ id: "primary", masked: "sk-…4321" }, { id: "backup", masked: "sk-…8765" }], keyCount: 2 }),
     ]);
     (result.gateway.bindings.codex as { poolExclude: string[] }).poolExclude = ["excluded"];
     const page = loadPage({ postJson: () => result });
@@ -675,7 +675,8 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.match(html, /codex-plus-provider-readings"><span class="codex-plus-provider-quota" data-tone="low"[^>]*>5h.*codex-plus-provider-quota-tail"><span class="codex-plus-provider-quota" data-tone="mid"[^>]*>7d.*codex-plus-provider-reset-chip[^>]*>重置券 2<\/span><\/span><\/div>/);
     assert.equal(html.match(/>5h/g)?.length, 1);
     assert.match(html, /data-tone="unknown"[^>]*>7d.*待刷新/);
-    assert.match(html, /<code>sk-…4321<\/code>/);
+    assert.doesNotMatch(html, /sk-…4321/);
+    assert.match(html, /codex-plus-provider-key-count" title="2 个 Key">.*2<\/span>/);
   });
 
   it("「Codex 登录身份」和管理器同一个选择：本地账号在官方登录下置灰，选了走 set_codex_login_identity", async () => {

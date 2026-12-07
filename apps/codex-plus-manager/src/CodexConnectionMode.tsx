@@ -351,7 +351,8 @@ export function CodexProviderList({
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        detail={<>{detail}<ProviderRowReadings entry={entry} profile={profile} /></>}
+        aside={<ProviderRowReadings entry={entry} profile={profile} />}
+        detail={detail}
         icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
         key={item.key}
         muted={muted}

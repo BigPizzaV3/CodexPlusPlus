@@ -15,7 +15,7 @@ export function RoutingPath({ entry, payload }: { entry: FlowEntry; payload: Gat
   return <div className="route-path-map" role="group" aria-label={t("路由路径")}>
     <div className="route-path-node"><Terminal aria-hidden="true" /><div><b>{agentName(flowAgent(entry))}</b><code>{entry.model || t("未知模型")}</code></div></div>
     <ArrowRight aria-hidden="true" />
-    <div className="route-path-node"><GitBranch aria-hidden="true" /><div><b>Codex++</b><small>{group || t("聚合网关")}</small></div></div>
+    <div className="route-path-node"><GitBranch aria-hidden="true" /><div><b>Codex++</b><small>{group || t("本地服务")}</small></div></div>
     <ArrowRight aria-hidden="true" />
     <div className="route-path-targets">
       {targets.length === 0 && <div className="route-path-node"><Server aria-hidden="true" /><small>{t("未记录供应商")}</small></div>}

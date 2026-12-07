@@ -66,14 +66,22 @@
 :root .shell .gw-agent > .gw-agent-row.cx-row {
   display: flex;
   min-height: 60px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   row-gap: 0;
   padding: 0 12px 0 0;
   border-bottom: 0;
 }
 
 :root .shell .gw-agent-row .cx-row-main {
+  flex: 1 1 200px;
   min-width: 140px;
+  overflow: hidden;
+}
+
+@media (max-width: 860px) {
+  :root .shell .gw-agent > .gw-agent-row.cx-row {
+    flex-wrap: wrap;
+  }
 }
 
 :root .shell .gw-agent > .gw-agent-row[data-clickable="true"] {
@@ -987,6 +995,68 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* 供应商列表行统一两行等高：左侧只留名称与副标题，额度 / Key 预览 / 倍率 / 余额匀到右侧辅助列，
+   各行高度保持一致且左右视觉均衡。 */
+:root .shell .gw-pool-lists .cx-row {
+  min-height: 54px;
+}
+
+:root .shell .gw-pool-lists .cx-row-main {
+  padding: 7px 0 7px 14px;
+}
+
+:root .shell .gw-pool-lists .cx-row-copy {
+  gap: 2px;
+}
+
+:root .shell .gw-pool-lists .cx-row-title {
+  min-height: 20px;
+}
+
+:root .shell .gw-pool-lists .cx-row-detail {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+:root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 10px;
+  margin-top: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+:root .shell .gw-pool-lists .cx-row-aside > .gw-provider-reading-line code {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+:root .shell .gw-pool-lists .gw-pool-main > small > .gw-provider-reading-line:not([data-multi]) {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 0;
+  margin-left: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
+:root .shell .gw-pool-lists .gw-pool-main > small > .gw-provider-reading-line:not([data-multi])::before {
+  content: "·";
+  margin-right: -2px;
+  color: hsl(var(--muted-foreground) / 0.65);
+}
+
+:root .shell .gw-pool-lists .gw-provider-reading-line[data-multi] {
+  margin-top: 0;
+  line-height: 1.35;
 }
 
 :root .shell .gw-pool-off-toggle {

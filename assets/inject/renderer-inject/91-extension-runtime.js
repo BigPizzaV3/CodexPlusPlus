@@ -697,6 +697,11 @@
       const next = codexPlusCurrentLocale();
       if (next === last) return;
       last = next;
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+        document.querySelectorAll(`.${codexPlusPageClass}, .codex-plus-modal-overlay`).forEach((node) => {
+          codexPlusTranslateInjectedSubtree(node);
+        });
+      }
       codexPlusEmitExtensionEvent("locale/change", [{ locale: next }]);
     }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
   }

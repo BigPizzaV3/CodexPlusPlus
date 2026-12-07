@@ -240,3 +240,36 @@ fn statsig_gate_overrides_saved_through_page_settings_patch() {
     let cleared = store.update(json!({ "codexAppStatsigGateOverrides": {} })).unwrap();
     assert!(cleared.codex_app_statsig_gate_overrides.is_empty());
 }
+
+#[test]
+fn statsig_catalog_includes_26_1201_client_and_bundled_plugin_gates() {
+    let catalog = statsig_gate_catalog();
+    let by_id = catalog
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(|id| (id, entry)))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    // 26.1201 新增的一批纯客户端与内置插件闸门必须全部 opt-in（defaultOverride=null）
+    for id in [
+        "2631421850", // 长会话话题导航轨
+        "1485025891", // Toys 彩蛋套件
+        "2880010779", // 统一项目视图
+        "505458",     // 关联 Worktree
+        "1506311413", // 原生电脑操控
+        "2791276931", // Record & Replay
+        "3488289778", // Computer History / Chronicle
+        "1529702798", // Deep Research
+        "876710843",  // Plan 技能插件
+        "410262010",  // 内置浏览器操控
+        "1126370259", // 网页批注 API
+        "2635985366", // Mini 浮窗按需恢复
+    ] {
+        let entry = by_id
+            .get(id)
+            .unwrap_or_else(|| panic!("statsig-gates.json 应包含 26.1201 新开关 {id}"));
+        assert!(
+            entry["defaultOverride"].is_null(),
+            "{id} 必须为 opt-in（defaultOverride=null），不擅自改变默认行为"
+        );
+    }
+}

@@ -125,7 +125,7 @@ it("Codex 启动时推送的 feature 带提示，memories 单独说明总被推�
   assert.match(memories?.pushNote ?? "", /关闭/);
   const plain = api.normalize({ name: "code_mode", stage: "underDevelopment" });
   assert.equal(plain?.pushNote, "");
-  assert.equal(api.pushed.size, 15);
+  assert.equal(api.pushed.size, 53);
   for (const name of api.pushed) assert.match(name, /^[A-Za-z][A-Za-z0-9_]*$/, name);
 });
 

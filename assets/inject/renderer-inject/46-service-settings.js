@@ -195,6 +195,7 @@
       const isSensevoice = current.provider === "sensevoice" || baseUrl === "local://sensevoice";
       const matchesApiPreset = Object.values(codexPlusDictationPresets)
         .some((item) => item.provider === "api" && item.baseUrl === baseUrl.replace(/\/+$/, ""));
+      if (!isSensevoice && !matchesApiPreset && current.provider === "api") return;
       const patch = { provider: "api" };
       if (isSensevoice) {
         patch.baseUrl = "";

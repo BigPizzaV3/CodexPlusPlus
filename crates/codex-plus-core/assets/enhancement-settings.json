@@ -536,8 +536,8 @@
     },
     {
       "id": "dream-skin",
-      "title": "梦皮主题",
-      "description": "Codex 窗口的梦皮主题与壁纸",
+      "title": "皮肤主题",
+      "description": "Codex 窗口的皮肤与壁纸",
       "group": "appearance",
       "setting": "codexAppDreamSkinEnabled"
     },

@@ -301,17 +301,15 @@
       if (!hostFooters.has(node.parentElement)) node.remove();
     });
     if (!items.length) return;
-    if (!document.getElementById("codex-plus-composer-actions-style")) {
-      const style = document.createElement("style");
-      style.id = "codex-plus-composer-actions-style";
-      markCodexPlusExtensionNode(style, "builtin-composer-actions");
-      style.textContent = `[data-codex-plus-composer-actions]{display:inline-flex;align-items:center;gap:2px;margin-inline:2px}
+    if (typeof ensureCodexPlusScopedStyle === "function") ensureCodexPlusScopedStyle(
+      "codex-plus-composer-actions-style",
+      `[data-codex-plus-composer-actions]{display:inline-flex;align-items:center;gap:2px;margin-inline:2px}
         .codex-plus-composer-action{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--color-token-text-primary,currentColor);opacity:.9;cursor:pointer;font-size:15px;line-height:1}
-        .codex-plus-composer-action:hover{background:color-mix(in srgb,currentColor 12%,transparent);opacity:1}
-        .codex-plus-composer-action:focus-visible{outline:2px solid currentColor;outline-offset:2px}
-        .codex-plus-composer-action svg{width:16px;height:16px}`;
-      document.head.append(style);
-    }
+        .codex-plus-composer-action:hover{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent));opacity:1}
+        .codex-plus-composer-action:focus-visible{outline:2px solid var(--codex-plus-focus,currentColor);outline-offset:2px}
+        .codex-plus-composer-action svg{width:16px;height:16px}`,
+      "builtin-composer-actions",
+    );
     const renderKey = items.map((item) => `${item.id}|${item.label || ""}|${item.icon || ""}`).join("\n");
     for (const { footer, editor } of hosts) {
       let root = [...footer.children].find((node) => node.hasAttribute?.("data-codex-plus-composer-actions"));
@@ -450,16 +448,14 @@
   function installCodexPlusCommandHandlers() {
     if (codexPlusCommandHandlersInstalled) return;
     codexPlusCommandHandlersInstalled = true;
-    if (!document.getElementById("codex-plus-command-hints-style")) {
-      const style = document.createElement("style");
-      style.id = "codex-plus-command-hints-style";
-      markCodexPlusExtensionNode(style, "builtin-commands");
-      style.textContent = `#codex-plus-command-hints{position:fixed;z-index:2147483645;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-main-surface-primary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:13px}
+    if (typeof ensureCodexPlusScopedStyle === "function") ensureCodexPlusScopedStyle(
+      "codex-plus-command-hints-style",
+      `#codex-plus-command-hints{position:fixed;z-index:var(--codex-plus-z-hints,2147483645);display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#262626));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 8px 24px rgba(0,0,0,.25));font-size:13px}
         .codex-plus-command-hint{display:flex;gap:10px;align-items:baseline;padding:6px 10px;border:0;border-radius:8px;background:transparent;color:inherit;text-align:left;cursor:pointer}
-        .codex-plus-command-hint:hover,.codex-plus-command-hint:focus-visible{background:color-mix(in srgb,currentColor 10%,transparent)}
-        .codex-plus-command-hint span{opacity:.65}`;
-      document.head.append(style);
-    }
+        .codex-plus-command-hint:hover,.codex-plus-command-hint:focus-visible{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 10%,transparent))}
+        .codex-plus-command-hint span{opacity:.65}`,
+      "builtin-commands",
+    );
     const onKeyDown = (event) => {
       if (event.isComposing) return;
       const editor = codexPlusComposerEditorFrom(event.target);

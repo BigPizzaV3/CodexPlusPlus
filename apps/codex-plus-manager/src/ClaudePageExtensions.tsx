@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { BadgeCheck, Download, FolderOpen, Loader2, PackagePlus, RefreshCw, Settings, Star, Trash2 } from "lucide-react";
+import { BadgeCheck, Check, Download, ExternalLink, FolderOpen, Loader2, PackagePlus, Plus, RefreshCw, Settings, Star, Trash2 } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { appConfirm } from "./app-dialog";
-import { CxBadge, CxCard, CxEmpty, CxFilters, CxLoading, CxSection } from "./cx-layout";
-import { ExtensionCard, githubAvatar } from "./ExtensionCard";
+import { CxBadge, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
+import { ExtensionCard, ExtensionDetailDialog, githubAvatar, type ExtensionDetailInfo } from "./ExtensionCard";
 import { Switch } from "./gateway-ui";
 import { MenuItem } from "./ManagementPages";
 import { t, tf } from "./i18n";
@@ -33,8 +33,10 @@ export type ClaudeExtensionPane = "installed" | "market";
  * 胶囊和 Codex 那边一样一排：「已安装」「扩展市场」。「已安装」里除了这里的列表，拓展页还会在下面接着列出
  * Codex++ 拓展目录里适配 Claude 的拓展包（`packageCount` 是它们的数量，算进「已安装」的计数里）。
  */
-export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, packageCount, visiblePackageCount, onClearSearch, onPageStatus, onOpenUrl, notify }: {
+export function ClaudePageExtensions({ search, onSearchChange, delivery, pane, onPaneChange, packageCount, visiblePackageCount, onClearSearch, onPageStatus, onOpenUrl, notify, children }: {
   search: string;
+  /** 搜索词变更回调（放在与胶囊同一行的圆角搜索框里，对齐 Codex 插件与拓展页）。 */
+  onSearchChange?: (value: string) => void;
   delivery: ClaudeDelivery | null;
   pane: ClaudeExtensionPane;
   onPaneChange: (pane: ClaudeExtensionPane) => void;
@@ -46,6 +48,8 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
   onPageStatus: (status: Record<string, ClaudePageStatus>) => void;
   onOpenUrl: (url: string) => void;
   notify: (title: string, message: string, status?: string) => void | Promise<void>;
+  /** 紧跟在胶囊栏下方的一行说明（ExtensionsHero）。 */
+  children?: ReactNode;
 }) {
   const [installed, setInstalled] = useState<PageExtension[] | null>(null);
   const [market, setMarket] = useState<PageMarketEntry[] | null>(marketMemo.entries);
@@ -54,6 +58,8 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
   const [busy, setBusy] = useState<string | null>(null);
   const [marketSort, setMarketSort] = useState<PageMarketSort>("default");
   const [configOpen, setConfigOpen] = useState<string | null>(null);
+  const [detailInstalled, setDetailInstalled] = useState<PageExtension | null>(null);
+  const [detailMarket, setDetailMarket] = useState<PageMarketEntry | null>(null);
 
   const applyList = (result: Result<{ extensions?: PageExtension[]; pageStatus?: Record<string, ClaudePageStatus> }>) => {
     if (Array.isArray(result.extensions)) setInstalled(result.extensions);
@@ -148,73 +154,88 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
     return { text, danger: summary.kind === "failed" || summary.kind === "error" };
   };
 
+  const marketIconById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of market ?? []) {
+      const icon = githubAvatar(entry.repo);
+      if (entry.id && icon) map.set(entry.id, icon);
+    }
+    return map;
+  }, [market]);
+
   const installedRow = (item: PageExtension) => {
     const running = runtimeNote(item);
     const schema = item.configSchema ?? [];
+    const expanded = configOpen === item.id && schema.length > 0;
     // 一行只有一句说明：清单有误说原因；拓展包先说它在页面里的运行情况和要注意的事，再是描述。
     const details = [item.error, running?.text, ...(item.notes ?? []), item.error ? "" : item.description].filter(Boolean);
     return (
-    <div key={item.id}>
-    <ExtensionCard
-      badges={<>
-        {item.builtin ? <CxBadge>{t("内置")}</CxBadge> : null}
-        {item.format === "codexpp" ? <CxBadge title={t("Codex++ 拓展包：脚本里能用 codexPlus 接口、读配置、调自己的后台")}>{t("拓展包")}</CxBadge> : null}
-        {item.capabilities?.includes("backend") ? <CxBadge title={t("启用后会在本机运行包里的 Node 脚本")}>{t("带后台")}</CxBadge> : null}
-        {item.error ? <CxBadge title={item.error} tone="danger">{t("清单有误")}</CxBadge> : null}
-        {running?.danger ? <CxBadge title={running.text} tone="danger">{t("运行出错")}</CxBadge> : null}
-      </>}
-      description={details.join(" · ")}
-      menu={item.builtin && !schema.length ? undefined : (
-        <>
-          {schema.length ? (
-            <MenuItem onClick={() => setConfigOpen(configOpen === item.id ? null : item.id)}>
-              <span className="ext-row-menu-item"><Settings size={14} />{configOpen === item.id ? t("收起设置") : t("设置")}</span>
-            </MenuItem>
-          ) : null}
-          {item.builtin ? null : (
-            <MenuItem danger disabled={busy !== null} onClick={() => void remove(item)}>
-              <span className="ext-row-menu-item"><Trash2 size={14} />{t("删除")}</span>
-            </MenuItem>
+      <div className="ext-market-row-wrap" data-expanded={expanded || undefined} key={item.id}>
+        <ExtensionCard
+          badges={item.capabilities?.includes("backend") || running?.danger ? <>
+            {item.capabilities?.includes("backend") ? <CxBadge title={t("启用后会在本机运行包里的 Node 脚本")}>{t("带后台")}</CxBadge> : null}
+            {running?.danger ? <CxBadge title={running.text} tone="danger">{t("运行出错")}</CxBadge> : null}
+          </> : undefined}
+          coverBadge={item.error
+            ? <CxBadge tone="danger">{t("清单有误")}</CxBadge>
+            : item.builtin
+              ? <CxBadge>{t("内置")}</CxBadge>
+              : item.format === "codexpp"
+                ? <CxBadge>{t("拓展包")}</CxBadge>
+                : <CxBadge>{t("页面扩展")}</CxBadge>}
+          description={details.join(" · ")}
+          dimmed={!item.enabled}
+          footMeta={[item.author, item.version ? `v${item.version}` : ""].filter(Boolean).join(" · ") || item.id}
+          icon={marketIconById.get(item.id)}
+          subtitle={item.id}
+          menu={item.builtin && !schema.length ? undefined : (
+            <>
+              {schema.length ? (
+                <MenuItem onClick={() => setConfigOpen(configOpen === item.id ? null : item.id)}>
+                  <span className="ext-row-menu-item"><Settings size={14} />{configOpen === item.id ? t("收起设置") : t("设置")}</span>
+                </MenuItem>
+              ) : null}
+              {item.builtin ? null : (
+                <MenuItem danger disabled={busy !== null} onClick={() => void remove(item)}>
+                  <span className="ext-row-menu-item"><Trash2 size={14} />{t("删除")}</span>
+                </MenuItem>
+              )}
+            </>
           )}
-        </>
-      )}
-      meta={[item.author, item.version ? `v${item.version}` : ""].filter(Boolean).join(" · ")}
-      name={item.name}
-      onOpenUrl={onOpenUrl}
-      primary={(
-        <Switch
-          disabled={Boolean(item.error) && !item.enabled}
-          label={tf("启用 {0}", [item.name])}
-          on={item.enabled}
-          onToggle={() => void toggle(item)}
-          pending={busy === `toggle:${item.id}`}
+          meta={[item.author, item.version ? `v${item.version}` : ""].filter(Boolean).join(" · ")}
+          name={item.name}
+          onOpenDetail={() => setDetailInstalled(item)}
+          onOpenUrl={onOpenUrl}
+          primary={(
+            <Switch
+              disabled={Boolean(item.error) && !item.enabled}
+              label={tf("启用 {0}", [item.name])}
+              on={item.enabled}
+              onToggle={() => void toggle(item)}
+              pending={busy === `toggle:${item.id}`}
+            />
+          )}
         />
-      )}
-    />
-    {configOpen === item.id && schema.length ? (
-      <div className="cx-row-expand"><ExtensionConfigForm
-        fields={schema}
-        onCancel={() => setConfigOpen(null)}
-        onSave={async (values) => {
-          await run(`config:${item.id}`, () => invoke("claude_page_extension_config", { id: item.id, values }));
-          setConfigOpen(null);
-        }}
-        saveLabel={t("保存")}
-        values={item.config ?? {}}
-      /></div>
-    ) : null}
-    </div>
+        {expanded ? (
+          <div className="cx-row-expand"><ExtensionConfigForm
+            fields={schema}
+            onCancel={() => setConfigOpen(null)}
+            onSave={async (values) => {
+              await run(`config:${item.id}`, () => invoke("claude_page_extension_config", { id: item.id, values }));
+              setConfigOpen(null);
+            }}
+            saveLabel={t("保存")}
+            values={item.config ?? {}}
+          /></div>
+        ) : null}
+      </div>
     );
   };
 
-  // 照 Codex「精选」的样子：作者头像、「官方」标签、状态标签（可更新 / 已安装 / 内置），只有能装或能更新时才给按钮。
+  // 对齐「Codex 插件」与 Codex 拓展页：作者头像、精简标签、右侧极简 + / 更新 / 绿勾图标，点击整行弹详情框。
   const marketRow = (entry: PageMarketEntry) => {
     const action = marketAction(entry, list);
     const pending = busy === `install:${entry.id}`;
-    const status = action.kind === "update" ? { text: t("可更新"), highlight: true, title: tf("当前 {0}", [action.from]) }
-      : action.kind === "installed" ? { text: tf("已安装 {0}", [entry.version]) }
-        : action.kind === "builtin" ? { text: t("已内置"), title: t("随 Codex++ 打包，在「已安装」里开关") }
-          : null;
     const facts = [
       entry.author || entry.repo.split("/")[0],
       `v${entry.version}`,
@@ -222,26 +243,46 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
     ].join(" · ");
     return (
       <ExtensionCard
-        badges={entry.source === "official"
+        badges={entry.source !== "official" && entry.stars != null
+          ? <CxBadge title={t("GitHub 星数")}><Star size={11} />{entry.stars}</CxBadge>
+          : undefined}
+        coverBadge={entry.source === "official"
           ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge>
-          : <>
-            <CxBadge title={t("作者自己的仓库，没有经过审核")}>{t("社区")}</CxBadge>
-            {entry.stars != null ? <CxBadge title={t("GitHub 星数")}><Star size={11} />{entry.stars}</CxBadge> : null}
-          </>}
+          : <CxBadge>{t("社区")}</CxBadge>}
         description={entry.description}
+        footMeta={[entry.author || entry.repo.split("/")[0], `v${entry.version}`].filter(Boolean).join(" · ")}
         icon={githubAvatar(entry.repo)}
         key={entry.id}
         link={{ url: entry.url || `https://github.com/${entry.repo}`, text: entry.repo }}
+        subtitle={entry.repo}
         meta={facts}
         name={entry.name}
+        onOpenDetail={() => setDetailMarket(entry)}
         onOpenUrl={onOpenUrl}
         primary={action.kind === "install" || action.kind === "update" ? (
-          <button className={action.kind === "update" ? "cx-secondary" : "cx-secondary ext-install"} disabled={busy !== null} onClick={() => void install(entry)} type="button">
-            {pending ? <Loader2 className="animate-spin" /> : <Download />}
-            {action.kind === "update" ? t("更新") : t("安装")}
+          <button
+            aria-label={action.kind === "update" ? tf("更新 {0}", [entry.name]) : tf("安装 {0}", [entry.name])}
+            className="cx-icon-button ext-market-row-action ext-install-pill"
+            data-variant={action.kind === "update" ? "update" : undefined}
+            disabled={busy !== null}
+            onClick={() => void install(entry)}
+            title={action.kind === "update" ? t("更新") : t("安装")}
+            type="button"
+          >
+            {pending ? <Loader2 className="animate-spin" /> : action.kind === "update" ? <Download /> : <Plus />}
+            <span>{pending ? t("安装中") : action.kind === "update" ? t("更新") : t("安装")}</span>
           </button>
-        ) : null}
-        status={status}
+        ) : (
+          <span
+            aria-label={action.kind === "builtin" ? t("已内置") : t("已安装")}
+            className="ext-market-row-action ext-market-row-installed ext-install-pill"
+            title={action.kind === "builtin" ? t("随 Codex++ 打包，在「已安装」里开关") : tf("已安装 {0}", [entry.version])}
+          >
+            <Check aria-hidden="true" />
+            <span>{action.kind === "builtin" ? t("已内置") : t("已安装")}</span>
+          </span>
+        )}
+        status={action.kind === "update" ? { text: t("可更新"), highlight: true, title: tf("当前 {0}", [action.from]) } : action.kind === "builtin" ? { text: t("已内置"), title: t("随 Codex++ 打包，在「已安装」里开关") } : null}
       />
     );
   };
@@ -251,96 +292,204 @@ export function ClaudePageExtensions({ search, delivery, pane, onPaneChange, pac
     .sort((a, b) => Number(marketAction(b, list).kind === "update") - Number(marketAction(a, list).kind === "update"));
   const marketAvailable = shownMarket.filter((entry) => marketAction(entry, list).kind === "install");
 
-  return (
-    <>
-      <CxFilters
-        items={[
-          { id: "installed" as const, label: t("已安装"), count: list.length + packageCount },
-          { id: "market" as const, label: updates ? tf("扩展市场 · {0} 个更新", [updates]) : t("扩展市场"), count: updates ? undefined : market?.length },
-        ]}
-        label={t("Claude 拓展")}
-        onChange={onPaneChange}
-        trailing={pane === "installed" ? (
-          <>
-            <button className="cx-secondary" disabled={busy !== null} onClick={() => void importPackage()} title={t("选扩展包的 .zip，或扩展文件夹里的 manifest.json / codexpp.json")} type="button">
-              <PackagePlus />{t("导入扩展包")}
-            </button>
+  const detailInfo: ExtensionDetailInfo | null = detailMarket ? (() => {
+    const action = marketAction(detailMarket, list);
+    const repoUrl = detailMarket.url || `https://github.com/${detailMarket.repo}`;
+    return {
+      name: detailMarket.name,
+      subtitle: [detailMarket.author || detailMarket.repo.split("/")[0], detailMarket.source === "official" ? t("官方") : t("社区"), detailMarket.stars != null ? `★ ${detailMarket.stars}` : ""].filter(Boolean).join(" · "),
+      icon: githubAvatar(detailMarket.repo),
+      badges: detailMarket.source === "official"
+        ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge>
+        : <CxBadge>{t("社区")}</CxBadge>,
+      description: detailMarket.description,
+      metadata: [
+        { label: t("版本"), value: `v${detailMarket.version}` },
+        { label: t("锁定提交"), value: detailMarket.commit.slice(0, 7) },
+        { label: t("仓库"), value: <button className="ext-detail-repo-link" onClick={() => onOpenUrl(repoUrl)} type="button">{detailMarket.repo}<ExternalLink size={12} /></button> },
+        { label: t("状态"), value: action.kind === "update" ? tf("当前 {0}，可更新到 v{1}", [action.from, detailMarket.version]) : action.kind === "builtin" ? t("已内置") : action.kind === "installed" ? tf("已安装 {0}", [detailMarket.version]) : t("未安装") },
+      ],
+      actions: (
+        <>
+          <button className="cx-secondary" onClick={() => onOpenUrl(repoUrl)} type="button">
+            <ExternalLink aria-hidden="true" />GitHub
+          </button>
+          {action.kind === "install" || action.kind === "update" ? (
             <button
-              aria-label={t("打开文件夹")}
-              className="cx-secondary"
-              onClick={() => void invoke<Result<unknown>>("claude_page_extension_open_folder").then((result) => { if (result.status !== "ok") report(result); })}
-              title={t("打开扩展文件夹")}
+              className="cx-primary"
+              disabled={busy !== null}
+              onClick={() => { const target = detailMarket; setDetailMarket(null); void install(target); }}
               type="button"
             >
-              <FolderOpen />
+              <Download aria-hidden="true" />{action.kind === "update" ? t("更新") : t("安装")}
             </button>
-          </>
-        ) : pane === "market" ? (
-          <>
-            <button aria-label={t("刷新")} className="cx-secondary" disabled={marketLoading} onClick={() => void loadMarket()} title={t("刷新扩展市场")} type="button">
-              <RefreshCw className={marketLoading ? "animate-spin" : ""} />
+          ) : null}
+        </>
+      ),
+    };
+  })() : detailInstalled ? (() => {
+    const running = runtimeNote(detailInstalled);
+    const schema = detailInstalled.configSchema ?? [];
+    return {
+      name: detailInstalled.name,
+      subtitle: [detailInstalled.author, detailInstalled.version ? `v${detailInstalled.version}` : ""].filter(Boolean).join(" · "),
+      icon: marketIconById.get(detailInstalled.id),
+      badges: (
+        <>
+          {detailInstalled.builtin ? <CxBadge>{t("内置")}</CxBadge> : null}
+          {detailInstalled.format === "codexpp" ? <CxBadge>{t("拓展包")}</CxBadge> : null}
+          {detailInstalled.capabilities?.includes("backend") ? <CxBadge>{t("带后台")}</CxBadge> : null}
+          {detailInstalled.error ? <CxBadge tone="danger">{t("清单有误")}</CxBadge> : null}
+        </>
+      ),
+      description: detailInstalled.description || detailInstalled.error || t("暂无描述。"),
+      metadata: [
+        { label: t("标识"), value: detailInstalled.id },
+        { label: t("状态"), value: detailInstalled.error || running?.text || (detailInstalled.enabled ? t("已启用") : t("未启用")) },
+        { label: t("能力声明"), value: detailInstalled.capabilities?.length ? detailInstalled.capabilities.join("、") : "" },
+        { label: t("提示"), value: detailInstalled.notes?.length ? detailInstalled.notes.join(" · ") : "" },
+      ],
+      actions: (
+        <>
+          {schema.length ? (
+            <button className="cx-secondary" onClick={() => { const id = detailInstalled.id; setDetailInstalled(null); setConfigOpen(configOpen === id ? null : id); }} type="button">
+              <Settings aria-hidden="true" />{configOpen === detailInstalled.id ? t("收起设置") : t("设置")}
             </button>
-            <AppSelect
-              ariaLabel={t("扩展市场排序")}
-              className="script-market-sort"
-              onChange={(value) => setMarketSort(value)}
-              options={[
-                { value: "default" as PageMarketSort, label: t("默认顺序") },
-                { value: "name" as PageMarketSort, label: t("名称") },
-                { value: "stars" as PageMarketSort, label: t("星数") },
-              ]}
-              size="sm"
-              title={t("扩展市场排序")}
-              value={marketSort}
-            />
-          </>
-        ) : null}
-        value={pane}
-      />
+          ) : null}
+          {!detailInstalled.builtin ? (
+            <button className="cx-secondary plugin-market-uninstall" disabled={busy !== null} onClick={() => { const target = detailInstalled; setDetailInstalled(null); void remove(target); }} type="button">
+              <Trash2 aria-hidden="true" />{t("删除")}
+            </button>
+          ) : null}
+          <button
+            className="cx-primary"
+            disabled={(Boolean(detailInstalled.error) && !detailInstalled.enabled) || busy !== null}
+            onClick={() => { const target = detailInstalled; setDetailInstalled(null); void toggle(target); }}
+            type="button"
+          >
+            {detailInstalled.enabled ? t("关闭该拓展") : t("启用该拓展")}
+          </button>
+        </>
+      ),
+    };
+  })() : null;
+
+  return (
+    <>
+      <div className="ext-market-head">
+        <CxFilters
+          items={[
+            { id: "installed" as const, label: t("已安装"), count: list.length + packageCount },
+            { id: "market" as const, label: updates ? tf("扩展市场 · {0} 个更新", [updates]) : t("扩展市场"), count: updates ? undefined : market?.length },
+          ]}
+          label={t("Claude 拓展")}
+          onChange={onPaneChange}
+          trailing={(
+            <CxToolbar onQuery={onSearchChange} placeholder={t("搜索适配 Claude 的拓展")} query={search}>
+              {pane === "installed" ? (
+                <>
+                  <button
+                    aria-label={t("导入扩展包")}
+                    className="cx-icon-button"
+                    disabled={busy !== null}
+                    onClick={() => void importPackage()}
+                    title={t("导入扩展包（选 .zip 或 manifest.json / codexpp.json）")}
+                    type="button"
+                  >
+                    <PackagePlus aria-hidden="true" />
+                  </button>
+                  <button
+                    aria-label={t("打开文件夹")}
+                    className="cx-icon-button"
+                    onClick={() => void invoke<Result<unknown>>("claude_page_extension_open_folder").then((result) => { if (result.status !== "ok") report(result); })}
+                    title={t("打开扩展文件夹")}
+                    type="button"
+                  >
+                    <FolderOpen aria-hidden="true" />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <AppSelect
+                    ariaLabel={t("扩展市场排序")}
+                    className="script-market-sort"
+                    onChange={(value) => setMarketSort(value)}
+                    options={[
+                      { value: "default" as PageMarketSort, label: t("默认顺序") },
+                      { value: "name" as PageMarketSort, label: t("名称") },
+                      { value: "stars" as PageMarketSort, label: t("星数") },
+                    ]}
+                    size="sm"
+                    title={t("扩展市场排序")}
+                    value={marketSort}
+                  />
+                  <button aria-label={t("刷新")} className="cx-icon-button" disabled={marketLoading} onClick={() => void loadMarket()} title={t("刷新扩展市场")} type="button">
+                    <RefreshCw aria-hidden="true" className={marketLoading ? "animate-spin" : ""} />
+                  </button>
+                </>
+              )}
+            </CxToolbar>
+          )}
+          value={pane}
+        />
+        {children}
+      </div>
       {pane === "installed" ? (
         installed === null ? (
-          <CxCard><CxLoading label={t("正在读取页面扩展…")} /></CxCard>
+          <CxLoading label={t("正在读取页面扩展…")} />
         ) : shownInstalled.length ? (
-          <CxSection aside={<span className="claude-l10n-section-note">{applyHint}</span>} count={shownInstalled.length} title={t("页面扩展")}>
-            <CxCard>{shownInstalled.map(installedRow)}</CxCard>
-          </CxSection>
+          <section className="ext-market-shelf">
+            <header className="ext-market-shelf-head">
+              <h2>{t("页面扩展")} <span className="ext-market-shelf-count">{shownInstalled.length}</span></h2>
+              <div className="ext-market-shelf-aside">{applyHint}</div>
+            </header>
+            <div className="ext-market-grid">{shownInstalled.map(installedRow)}</div>
+          </section>
         ) : (visiblePackageCount ?? packageCount) ? null : (
-          <CxCard>
-            <CxEmpty title={search ? t("没有匹配的扩展。") : t("还没有页面扩展。")}>
-              {search ? (onClearSearch ? <button className="cx-secondary" onClick={onClearSearch} type="button">{t("清除搜索")}</button> : null)
-                : <button className="cx-secondary" onClick={() => onPaneChange("market")} type="button">{t("浏览扩展市场")}</button>}
-            </CxEmpty>
-          </CxCard>
+          <div className="ext-market-empty" role="status">
+            <span>{search ? t("没有匹配的扩展。") : t("还没有页面扩展。")}</span>{" "}
+            {search ? (onClearSearch ? <button className="cx-link" onClick={onClearSearch} type="button">{t("清除搜索")}</button> : null)
+              : <button className="cx-link" onClick={() => onPaneChange("market")} type="button">{t("浏览扩展市场")}</button>}
+          </div>
         )
       ) : marketError && !market ? (
-        <CxCard>
-          <CxEmpty detail={marketError} title={t("读不到扩展市场")}>
-            <button className="cx-secondary" onClick={() => void loadMarket()} type="button">{t("重试")}</button>
-          </CxEmpty>
-        </CxCard>
+        <div className="ext-market-empty" role="alert">
+          <span>{t("读不到扩展市场")}：{marketError}</span>{" "}
+          <button className="cx-link" onClick={() => void loadMarket()} type="button">{t("重试")}</button>
+        </div>
       ) : !market ? (
-        <CxCard><CxLoading label={t("正在读取扩展市场…")} /></CxCard>
+        <CxLoading label={t("正在读取扩展市场…")} />
       ) : shownMarket.length ? (
-        <>
+        <div className="ext-market-shelves">
           {marketInstalled.length ? (
-            <CxSection count={marketInstalled.length} title={t("已安装")}>
-              <CxCard>{marketInstalled.map(marketRow)}</CxCard>
-            </CxSection>
+            <section className="ext-market-shelf">
+              <header className="ext-market-shelf-head">
+                <h2>{t("已安装")} <span className="ext-market-shelf-count">{marketInstalled.length}</span></h2>
+              </header>
+              <div className="ext-market-grid">{marketInstalled.map(marketRow)}</div>
+            </section>
           ) : null}
           {marketAvailable.length ? (
-            <CxSection count={marketAvailable.length} title={t("可安装")}>
-              <CxCard>{marketAvailable.map(marketRow)}</CxCard>
-            </CxSection>
+            <section className="ext-market-shelf">
+              <header className="ext-market-shelf-head">
+                <h2>{t("可安装")} <span className="ext-market-shelf-count">{marketAvailable.length}</span></h2>
+              </header>
+              <div className="ext-market-grid">{marketAvailable.map(marketRow)}</div>
+            </section>
           ) : null}
-          <p className="claude-l10n-hint">
+          <p className="ext-hero-lead">
             {t("想上架自己的扩展：在 GitHub 仓库加上 claude-mom-extension 话题，市场每半小时收录一次。")}
             {" "}
             <button className="cx-link" onClick={() => onOpenUrl(MARKET_REPO_URL)} type="button">{t("怎么写扩展")}</button>
           </p>
-        </>
+        </div>
       ) : (
-        <CxCard><CxEmpty title={search ? t("没有匹配的扩展。") : t("市场里还没有扩展。")} /></CxCard>
+        <p className="ext-market-empty" role="status">{search ? t("没有匹配的扩展。") : t("市场里还没有扩展。")}</p>
       )}
+      <ExtensionDetailDialog
+        detail={detailInfo}
+        onClose={() => { setDetailInstalled(null); setDetailMarket(null); }}
+      />
     </>
   );
 }

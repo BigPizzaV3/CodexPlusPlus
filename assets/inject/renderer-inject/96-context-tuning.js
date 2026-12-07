@@ -185,9 +185,6 @@
     throw new Error(`${failure}。已恢复原值。`);
   }
 
-  // 改下面任何 CSS 都要把它 +1：已注入过的页面靠它判断旧 <style> 是否过期。
-  const codexPlusContextTuningStyleVersion = "1";
-
   function codexPlusContextTuningStyles() {
     return `
       .codex-plus-context-tuning { display: flex; flex-direction: column; gap: 12px; width: 100%; box-sizing: border-box;
@@ -215,7 +212,6 @@
       .codex-plus-context-tuning input[data-invalid="true"], .codex-plus-context-tuning textarea[data-invalid="true"] { border-color: var(--codex-plus-danger); }
       .codex-plus-context-tuning .cct-number { flex: 0 0 150px; width: 150px; }
       .codex-plus-context-tuning textarea { width: 100%; min-height: 120px; resize: vertical; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
-      .codex-plus-context-tuning input[type="checkbox"] { appearance: auto !important; margin: 0; flex: 0 0 auto; }
       .codex-plus-context-tuning .cct-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
       .codex-plus-context-tuning button { height: 28px; padding: 0 12px; border: 0; border-radius: var(--codex-plus-control-radius);
         background: var(--codex-plus-button-bg); color: inherit; font: inherit; cursor: pointer; }
@@ -235,16 +231,9 @@
   }
 
   function codexPlusContextTuningEnsureStyles() {
-    const id = "codex-plus-context-tuning-style";
-    const existing = document.getElementById(id);
-    if (existing?.dataset.codexPlusStyleVersion === codexPlusContextTuningStyleVersion) return;
-    existing?.remove();
-    const style = document.createElement("style");
-    style.id = id;
-    style.dataset.codexPlusStyleVersion = codexPlusContextTuningStyleVersion;
-    style.setAttribute("data-codex-plus-ext", "context-tuning");
-    style.textContent = codexPlusContextTuningStyles();
-    document.head.appendChild(style);
+    if (typeof ensureCodexPlusScopedStyle === "function") {
+      ensureCodexPlusScopedStyle("codex-plus-context-tuning-style", codexPlusContextTuningStyles(), "context-tuning");
+    }
   }
 
   function codexPlusContextTuningEl(tag, props = {}, ...children) {

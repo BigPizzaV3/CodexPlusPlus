@@ -126,26 +126,25 @@
   }
 
   function codexPlusShellCommandEnsureStyles() {
-    const id = "codex-plus-shell-command-style";
-    if (document.getElementById(id)) return;
-    const style = document.createElement("style");
-    style.id = id;
-    style.setAttribute("data-codex-plus-ext", "shell-command");
-    style.textContent = `
+    if (typeof ensureCodexPlusScopedStyle !== "function") return;
+    ensureCodexPlusScopedStyle(
+      "codex-plus-shell-command-style",
+      `
       .codex-plus-shell-card{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:12px;
-        border:1px solid color-mix(in srgb,currentColor 14%,transparent);background:var(--color-token-bg-secondary,color-mix(in srgb,currentColor 5%,transparent));
+        border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-token-bg-secondary,color-mix(in srgb,currentColor 5%,transparent));
         font-size:12px;line-height:1.45}
-      .codex-plus-shell-card[data-status="failed"],.codex-plus-shell-card[data-status="error"]{border-color:color-mix(in srgb,#e5534b 45%,transparent)}
+      .codex-plus-shell-card[data-status="failed"],.codex-plus-shell-card[data-status="error"]{border-color:color-mix(in srgb,var(--codex-plus-danger,#e5534b) 45%,transparent)}
       .codex-plus-shell-card-head{display:flex;align-items:center;gap:8px;min-width:0}
       .codex-plus-shell-card-command{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
       .codex-plus-shell-card-status{flex:none;color:var(--color-token-text-secondary,currentColor);opacity:.85}
       .codex-plus-shell-card-head button{flex:none;height:22px;padding:0 8px;border-radius:6px;cursor:pointer;font:inherit;color:inherit;
-        border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:transparent}
+        border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 18%,transparent));background:transparent}
       .codex-plus-shell-card-head button:disabled{opacity:.45;cursor:default}
       .codex-plus-shell-card-output{margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-all;
         font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;padding:6px 8px;border-radius:8px;background:color-mix(in srgb,currentColor 6%,transparent)}
-      .codex-plus-shell-card-note{color:var(--color-token-text-secondary,currentColor);opacity:.75;font-size:11px}`;
-    document.head.append(style);
+      .codex-plus-shell-card-note{color:var(--color-token-text-secondary,currentColor);opacity:.75;font-size:11px}`,
+      "shell-command",
+    );
   }
 
   async function codexPlusShellCommandConfirm(ctx, command) {

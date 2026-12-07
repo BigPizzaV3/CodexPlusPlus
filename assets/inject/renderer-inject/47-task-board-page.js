@@ -417,9 +417,10 @@
     const review = count("in_review");
     const blocked = count("blocked");
     const dir = codexPlusTaskBoardState.data?.dir || "";
+    const shortDir = dir.replace(/^\/Users\/[^/]+(?=\/)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\)/, "~");
     bar.innerHTML = `<span>未了结 ${tasks.filter(codexPlusTaskIsOpen).length}</span><span>进行中 ${count("in_progress")}</span>
       <span${review ? ' data-tone="warn"' : ""}>待验收 ${review}</span><span${blocked ? ' data-tone="danger"' : ""}>卡住 ${blocked}</span>
-      ${dir ? `<span class="codex-plus-task-dir" title="${escapeHtml(dir)}">保存在 ${escapeHtml(dir)}</span>` : ""}`;
+      ${dir ? `<span class="codex-plus-task-dir" title="${escapeHtml(dir)}">保存在 ${escapeHtml(shortDir)}</span>` : ""}`;
   }
 
   function renderCodexPlusTaskBanner() {

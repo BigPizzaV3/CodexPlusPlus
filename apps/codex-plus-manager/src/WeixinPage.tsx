@@ -438,7 +438,7 @@ export function WeixinConnectScreen({
             badges={<CxBadge tone={statusTone === "ok" ? "ok" : statusTone === "danger" ? "danger" : statusTone === "warn" ? "warn" : "neutral"}>{runtimeLabel}</CxBadge>}
             detail={(
               <span className="weixin-status-detail">
-                <span title={status?.message ?? t("微信连接未启动。")}>{status?.message ?? t("微信连接未启动。")}</span>
+                <span title={t(status?.message || "微信连接未启动。")}>{t(status?.message || "微信连接未启动。")}</span>
                 <span title={accountLabel}>{t("账号")} <code>{accountLabel}</code></span>
                 <span>{t("已处理消息")} <b>{status?.processedMessages ?? 0}</b></span>
                 {(status?.failedMessages ?? 0) > 0 ? (

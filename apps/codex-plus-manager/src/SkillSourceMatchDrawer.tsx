@@ -50,6 +50,9 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
   const knownRepos = snapshot.repos;
   const scanning = status === "scanning" || status === "idle";
   const busy = action !== null;
+  const shortenHomePath = (value: string) => value
+    .replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~");
 
   useEffect(() => {
     const unsubscribe = scan.subscribe(() => setSnapshot(scan.getSnapshot()));
@@ -124,7 +127,7 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
       {scanning ? <button type="button" className="cx-primary" disabled={busy || status === "idle"} onClick={() => scan.pause()}><Pause size={14}/>{t("暂停扫描")}</button>
         : <button type="button" className="cx-primary" disabled={busy || !complete} onClick={() => void apply()}>{action === "apply" ? t("正在关联来源…") : tf("关联所选 {0} 项", [choices.length])}</button>}
     </>}>
-    {localPath && <dl className="mg-detail"><dt>{t("所选安装位置")}</dt><dd>{agentLabel ? `${agentLabel} · ${localPath}` : localPath}</dd></dl>}
+    {localPath && <dl className="mg-detail"><dt>{t("所选安装位置")}</dt><dd title={localPath}>{agentLabel ? `${agentLabel} · ${shortenHomePath(localPath)}` : shortenHomePath(localPath)}</dd></dl>}
     <SkillRepoUrlInput className="mg-source-add" label={t("GitHub 仓库地址")} value={input} disabled={busy} busy={action === "add"}
       onChange={(value) => { setInput(value); setFeedback(""); }} onSubmit={() => void add()}
       icon={<Plus size={14}/>} buttonLabel={t("检查并添加")} busyLabel={t("正在检查仓库…")} />
@@ -135,7 +138,7 @@ export function SkillSourceMatchDrawer({ repos, id, localPath, agentLabel, curre
       Number(["manifest-link", "script-link"].includes(a.kind)) - Number(["manifest-link", "script-link"].includes(b.kind))
       || a.localId.localeCompare(b.localId) || a.repo.localeCompare(b.repo)).map((item, index) => <div className="mg-source-row" key={`${item.localId}:${item.repo}:${item.path}:${index}`}>
       <div><strong>{item.repo}</strong><small>{id ? evidenceLabel(item.kind) : `${item.localId} · ${evidenceLabel(item.kind)}`}</small></div>
-      <div><small>{item.path}</small><button type="button" className="cx-secondary" disabled={busy} onClick={() => setInput(`https://github.com/${item.repo}`)}>{t("填入仓库地址")}</button></div>
+      <div><small title={item.path}>{shortenHomePath(item.path)}</small><button type="button" className="cx-secondary" disabled={busy} onClick={() => setInput(`https://github.com/${item.repo}`)}>{t("填入仓库地址")}</button></div>
     </div>)}</section>}
     <p className="mg-muted" role="status">{scanning
       ? `${tf("正在检查仓库 {0}/{1}", [progress, knownRepos.length])}${currentRepo ? `${t("：")}${currentRepo}` : ""}`

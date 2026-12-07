@@ -563,3 +563,221 @@
     window.addEventListener("error", window.__codexPlusStackOverflowListeners.error, true);
     window.addEventListener("unhandledrejection", window.__codexPlusStackOverflowListeners.rejection, true);
   } catch (_) {}
+
+  /**
+   * 注入端界面语言判断：仅在 Codex 宿主显式声明英文（<html lang="en...">）时返回 true；
+   * 中文界面及未声明 lang 的单测环境默认走中文，避免影响既有断言。
+   */
+  function codexPlusUiIsEnglish() {
+    try {
+      const lang = String(document?.documentElement?.lang || "").trim();
+      return /^en(?:\b|[-_])/i.test(lang);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** 注入端轻量双语文本选择：英文 Codex 下显示英文，中文下显示中文。 */
+  function codexPlusL(zh, en) {
+    return codexPlusUiIsEnglish() && en ? en : zh;
+  }
+
+  /**
+   * 各功能分片共用的样式安装器：按样式全文 FNV-1a 哈希自动热更新，不再需要手写版本号；
+   * 同时自动加 data-codex-plus-ext 归属标记，避免触发自喂扫描。
+   */
+  function ensureCodexPlusScopedStyle(id, css, owner = "scoped-style") {
+    const text = String(css || "");
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    const version = `h-${text.length}-${(hash >>> 0).toString(36)}`;
+    const existing = document.getElementById(id);
+    if (existing?.dataset?.codexPlusStyleHash === version) return existing;
+    existing?.remove();
+    const style = document.createElement("style");
+    style.id = id;
+    style.setAttribute?.("data-codex-plus-ext", owner);
+    if (style.dataset) style.dataset.codexPlusStyleHash = version;
+    style.textContent = text;
+    (document.head || document.documentElement).appendChild(style);
+    return style;
+  }
+
+  /**
+   * 注入页通用英文词表（涵盖导航、标题、页签、按钮、表单标签与常见状态）。
+   * 仅当 Codex 宿主为英文（<html lang="en...">）时启用，中文界面零开销。
+   */
+  const codexPlusInjectEnDict = {
+    "删除": "Delete",
+    "取消": "Cancel",
+    "安装": "Install",
+    "移除": "Remove",
+    "重试": "Retry",
+    "保存": "Save",
+    "拓展": "Extensions",
+    "关闭": "Close",
+    "供应商": "Providers",
+    "远程控制": "Remote Control",
+    "与本地服务配置一致": "Matches local service config",
+    "模型": "Model",
+    "全平台": "All platforms",
+    "未连接": "Disconnected",
+    "已停用": "Disabled",
+    "未命名供应商": "Unnamed provider",
+    "编辑": "Edit",
+    "协议": "Protocol",
+    "已启用": "Enabled",
+    "已安装": "Installed",
+    "未知错误": "Unknown error",
+    "通用": "General",
+    "常规": "General",
+    "功能": "Features",
+    "启用": "Enable",
+    "停用": "Disable",
+    "名称": "Name",
+    "默认": "Default",
+    "默认模型": "Default model",
+    "连接": "Connect",
+    "清除": "Clear",
+    "市场": "Directory",
+    "更新": "Update",
+    "官方": "Official",
+    "内置": "Built-in",
+    "设置": "Settings",
+    "返回拓展列表": "Back to extensions",
+    "拓展设置": "Extension settings",
+    "工具与关于": "Tools & About",
+    "读取失败": "Failed to load",
+    "状态": "Status",
+    "测试": "Test",
+    "更多设置": "More settings",
+    "放弃修改": "Discard changes",
+    "权限": "Permissions",
+    "运行中": "Running",
+    "工作目录": "Working directory",
+    "刷新": "Refresh",
+    "重新读取": "Reload",
+    "后端已连接": "Backend connected",
+    "正在检查后端": "Checking backend",
+    "后端检查超时": "Backend check timed out",
+    "未知": "Unknown",
+    "浏览拓展": "Browse extensions",
+    "可安装": "Available",
+    "用户": "User",
+    "推荐内容": "Recommended",
+    "实验": "Labs",
+    "刷新 UI 配置": "Refresh UI config",
+    "微信连接": "WeChat Connect",
+    "星数": "Stars",
+    "社区": "Community",
+    "重新安装": "Reinstall",
+    "导入": "Import",
+    "复制失败": "Copy failed",
+    "额度耗尽": "Quota exhausted",
+    "刚刚": "Just now",
+    "上游请求失败": "Upstream request failed",
+    "文件不存在": "File not found",
+    "无法读取": "Unable to read",
+    "模型聚合": "Model aggregation",
+    "故障转移": "Failover",
+    "删除供应商": "Delete provider",
+    "模型列表": "Model list",
+    "使用": "Use",
+    "复制": "Copy",
+    "在 Codex++ 中打开": "Open in Codex++",
+    "上下文窗口": "Context window",
+    "直连": "Direct",
+    "局域网": "LAN",
+    "钉钉与飞书通知": "DingTalk & Feishu notifications",
+    "启用远程控制": "Enable Remote Control",
+    "手机与其它设备": "Phone & other devices",
+    "使用说明": "Usage guide",
+    "不可用": "Unavailable",
+    "当前值": "Current value",
+    "对话": "Chat",
+    "新建任务": "New task",
+    "打开": "Open",
+    "模型与推理": "Models & Reasoning",
+    "失败": "Failed",
+    "已禁用": "Disabled",
+    "未加载": "Not loaded",
+    "状态待确认": "Status pending",
+    "可更新": "Update available",
+    "准备中": "Preparing",
+    "精选": "Featured",
+    "未启用": "Disabled",
+    "使用要求": "Requirements",
+    "已知限制": "Known limitations",
+    "未知作者": "Unknown author",
+    "保存目录": "Save directory",
+    "打开管理工具": "Open Manager",
+    "打开 DevTools": "Open DevTools",
+    "提出问题": "Report an issue",
+    "搜索拓展": "Search extensions",
+    "刷新拓展": "Refresh extensions",
+    "任务面板": "Task Board",
+    "已保存": "Saved",
+    "模型工具": "Model tools",
+    "版本": "Version",
+    "标签": "Tags",
+    "最近更新": "Recently updated",
+    "显示社区拓展": "Show community extensions",
+    "Codex 实验开关": "Codex Feature Flags",
+    "Statsig 开关": "Statsig Gates",
+    "客户端隐藏设置": "Hidden Client Settings",
+    "内置插件套件": "Bundled Plugins",
+    "只看常用": "Common only",
+    "一键解锁全部套件": "Unlock all bundles",
+    "搜索名称或说明": "Search name or description",
+    "梦幻皮肤": "Dream Skin",
+    "壁纸透出": "Wallpaper transparency",
+    "跟随主题": "Follow theme",
+    "外观模式": "Appearance",
+    "自动": "Auto",
+    "亮色": "Light",
+    "暗色": "Dark",
+    "强调色": "Accent color",
+    "钩子编辑器": "Hooks Editor",
+    "上下文微调": "Context Tuning",
+    "语音输入服务": "Dictation Service",
+    "下一步建议服务": "Reply Suggestions Service",
+  };
+
+  /**
+   * 英文 Codex 下，把注入页容器里的常见中文标签、占位符和无障碍标签按精确词表翻译成英文。
+   * 使用轻量单遍遍历，跳过 code/pre/textarea，避免改写用户输入或代码片段。
+   */
+  function codexPlusTranslateInjectedSubtree(root) {
+    if (!codexPlusUiIsEnglish() || !root || typeof document === "undefined") return;
+    const translateValue = (value) => {
+      if (typeof value !== "string") return null;
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      const mapped = codexPlusInjectEnDict[trimmed];
+      if (!mapped) return null;
+      return value.replace(trimmed, mapped);
+    };
+    const attrs = ["placeholder", "aria-label", "title"];
+    const visitElement = (el) => {
+      if (!el || el.nodeType !== 1) return;
+      const tag = el.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "CODE" || tag === "PRE" || tag === "TEXTAREA") return;
+      for (const attr of attrs) {
+        const cur = el.getAttribute(attr);
+        const next = cur ? translateValue(cur) : null;
+        if (next && next !== cur) el.setAttribute(attr, next);
+      }
+      for (const child of el.childNodes) {
+        if (child.nodeType === 3) {
+          const next = translateValue(child.nodeValue);
+          if (next && next !== child.nodeValue) child.nodeValue = next;
+        } else if (child.nodeType === 1) {
+          visitElement(child);
+        }
+      }
+    };
+    visitElement(root);
+  }

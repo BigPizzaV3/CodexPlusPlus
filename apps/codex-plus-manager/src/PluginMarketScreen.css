@@ -299,10 +299,7 @@
 }
 
 .shell .plugin-market-spinner {
-  animation: plugin-market-spin 1s linear infinite;
-}
-@keyframes plugin-market-spin {
-  to { transform: rotate(360deg); }
+  animation: spin 1s linear infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .shell .plugin-market-spinner { animation: none; }

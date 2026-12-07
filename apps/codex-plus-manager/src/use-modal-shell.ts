@@ -10,6 +10,8 @@ export type ModalShellOptions = {
   dirty?: boolean;
   /** 标题元素的 id，作为对话框的无障碍名称。 */
   labelledBy?: string;
+  /** 没有独立标题元素 id 时，直接提供对话框的无障碍名称。 */
+  ariaLabel?: string;
   /** 点遮罩是否关闭；默认是。 */
   dismissOnBackdrop?: boolean;
   active?: boolean;
@@ -20,7 +22,7 @@ export type ModalShellOptions = {
  * `backdropProps` 给遮罩（点遮罩关闭），`dialogProps` 给卡片（role=dialog、aria-modal、焦点圈在里面），
  * Esc 走全局 Esc 栈；有未保存修改时关闭前先确认。
  */
-export function useModalShell<T extends HTMLElement = HTMLElement>({ onClose, dirty = false, labelledBy, dismissOnBackdrop = true, active = true }: ModalShellOptions) {
+export function useModalShell<T extends HTMLElement = HTMLElement>({ onClose, dirty = false, labelledBy, ariaLabel, dismissOnBackdrop = true, active = true }: ModalShellOptions) {
   const ref = useRef<T>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -54,6 +56,7 @@ export function useModalShell<T extends HTMLElement = HTMLElement>({ onClose, di
       role: "dialog" as const,
       "aria-modal": true as const,
       "aria-labelledby": labelledBy,
+      "aria-label": labelledBy ? undefined : ariaLabel,
       tabIndex: -1,
     },
   };

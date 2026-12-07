@@ -298,7 +298,8 @@ export function ClaudeProviders({
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
-        detail={<>{providerRowSubtitle(entry, payload)}<ProviderRowReadings entry={entry} /></>}
+        aside={<ProviderRowReadings entry={entry} />}
+        detail={providerRowSubtitle(entry, payload)}
         icon={<Avatar baseUrl={entry.baseUrl} name={entry.name} size="sm" />}
         key={entry.id}
         muted={muted}
