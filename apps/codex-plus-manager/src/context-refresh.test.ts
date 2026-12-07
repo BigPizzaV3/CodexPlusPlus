@@ -538,7 +538,7 @@ describe("runtime context refresh", () => {
     env.state.unloadPolls = Infinity;
 
     assert.equal(await env.refresh(), null);
-    assert.deepEqual(env.calls, []);
+    assert.equal(env.calls.length, 0);
     assert.equal(
       env.context.window.__codexPlusThreadContexts.get("thread"),
       '["native",131072,117964]',
