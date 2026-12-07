@@ -263,6 +263,9 @@ fn catalog_lookup_strips_snapshot_suffix_after_exact_misses() {
         "gemini-3.1-pro-1301",
         "gemini-3.1-pro-0000",
         "gemini-3.1-pro-20261301",
+        // 含多字节 UTF-8 且字节长度恰好为 4 或 8 的尾段不能触发 split_at panic。
+        "gemini-3.1-pro-a测",
+        "gemini-3.1-pro-测试12",
     ] {
         assert_eq!(
             find_catalog_entry_for_test(&models, invalid),
