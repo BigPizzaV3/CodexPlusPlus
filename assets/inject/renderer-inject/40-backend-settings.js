@@ -89,6 +89,9 @@
     loadBackendSettings().then((loaded) => {
       if (loaded) {
         scan();
+        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+          codexPlusRefreshInjectedLocale();
+        }
         return;
       }
       const delay = backendSettingsStartupRetryDelay(attempt);
@@ -128,6 +131,13 @@
         // 管理器里改的设置：设置页开着时，开关与随总开关切换的说明也跟着变。
         syncCodexPlusBackendToggleButtons();
         renderCodexPlusMenu();
+        if (previous && next && (previous.uiLanguage || "") !== (next.uiLanguage || "")) {
+          if (typeof refreshCodexPlusSettingsCatalogView === "function") refreshCodexPlusSettingsCatalogView();
+          if (typeof codexPlusRefreshInjectedLocale === "function") codexPlusRefreshInjectedLocale();
+          if (typeof codexPlusEmitExtensionEvent === "function" && typeof codexPlusCurrentLocale === "function") {
+            codexPlusEmitExtensionEvent("locale/change", [{ locale: codexPlusCurrentLocale() }]);
+          }
+        }
       }
       return loaded;
     } finally {
@@ -1920,7 +1930,7 @@
   function codexPlusSettingsPeekNavItems() {
     const catalog = codexPlusSettingsCatalog;
     const groups = catalog
-      ? catalog.groups.map((group) => renderCodexPlusSettingsGroup(group.id, group.title, "")).join("")
+      ? catalog.groups.map((group) => renderCodexPlusSettingsGroup(group.id, _codexPlusSettingsL(group.title, group.titleEn), "")).join("")
       : renderCodexPlusSettingsGroup("core", "常规", "");
     const menu = codexPlusExtensionItems(codexPlusRegistry.menuItems).length ? '<div data-codex-plus-ext-menu="true"></div>' : "";
     const root = document.createElement("div");
@@ -1984,6 +1994,12 @@
     if (section && pageBody) {
       window.__codexPlusEmbeddedSectionObserver = new MutationObserver(syncSection);
       window.__codexPlusEmbeddedSectionObserver.observe(pageBody, { childList: true, subtree: true });
+    }
+    if (pageBody && typeof codexPlusObserveInjectedContainer === "function") {
+      codexPlusObserveInjectedContainer(pageBody);
+    }
+    if (typeof codexPlusObserveInjectedContainer === "function") {
+      codexPlusObserveInjectedContainer(overlay);
     }
     syncSection();
     nav.addEventListener("click", (event) => {
@@ -2240,8 +2256,11 @@
     };
     Object.entries(variables).forEach(([name, value]) => overlay.style.setProperty(name, value));
     overlay.dataset.codexPlusTheme = light ? "light" : "dark";
-    if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+    if (typeof codexPlusTranslateInjectedSubtree === "function") {
       codexPlusTranslateInjectedSubtree(overlay);
+    }
+    if (typeof codexPlusObserveInjectedContainer === "function") {
+      codexPlusObserveInjectedContainer(overlay);
     }
   }
 
@@ -2576,12 +2595,15 @@
   }
 
   /** 后端连接状态不是设置项，固定放在第一组的最前面（清单读取失败时也要能看到它）。 */
+  const _codexPlusSettingsL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+  const _codexPlusSettingsTr = (text) => (typeof codexPlusTr === "function" ? codexPlusTr(text) : text);
+
   function renderCodexPlusBackendStatusRow() {
     return `
                 <div class="codex-plus-row">
-                  <div><div class="codex-plus-row-title">后端连接</div><div class="codex-plus-row-description">每 5 秒检查一次 launcher 后端状态。</div></div>
+                  <div><div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("后端连接", "Backend connection"))}</div><div class="codex-plus-row-description">${escapeHtml(_codexPlusSettingsL("每 5 秒检查一次 launcher 后端状态。", "Checks the launcher backend status every 5 seconds."))}</div></div>
                   <div class="codex-plus-backend-status">
-                    <div class="codex-plus-backend-label" data-codex-backend-status="true" data-status="checking">正在检查后端…</div>
+                    <div class="codex-plus-backend-label" data-codex-backend-status="true" data-status="checking">${escapeHtml(_codexPlusSettingsL("正在检查后端…", "Checking backend…"))}</div>
                   </div>
                 </div>`;
   }
@@ -2592,15 +2614,15 @@
    */
   function renderCodexPlusSettingsCatalogInput(input) {
     const specs = {
-      capacityAutoRetryIntervalSeconds: () => ({ attribute: "data-codex-plus-capacity-retry-interval", min: 0, max: capacityAutoRetryIntervalCeilingSeconds, step: 1, value: capacityAutoRetryIntervalSeconds(), prefix: "间隔", unit: "秒" }),
-      capacityAutoRetryMaxAttempts: () => ({ attribute: "data-codex-plus-capacity-retry-max-attempts", min: 1, max: capacityAutoRetryMaxAttemptsCeiling, step: 1, value: capacityAutoRetryMaxAttempts(), prefix: "最多", unit: "次" }),
+      capacityAutoRetryIntervalSeconds: () => ({ attribute: "data-codex-plus-capacity-retry-interval", min: 0, max: capacityAutoRetryIntervalCeilingSeconds, step: 1, value: capacityAutoRetryIntervalSeconds(), prefix: _codexPlusSettingsL("间隔", "Interval"), unit: _codexPlusSettingsL("秒", "s") }),
+      capacityAutoRetryMaxAttempts: () => ({ attribute: "data-codex-plus-capacity-retry-max-attempts", min: 1, max: capacityAutoRetryMaxAttemptsCeiling, step: 1, value: capacityAutoRetryMaxAttempts(), prefix: _codexPlusSettingsL("最多", "Max"), unit: _codexPlusSettingsL("次", "x") }),
       conversationViewMaxWidth: () => ({ attribute: "data-codex-plus-conversation-view-width", min: conversationViewMinWidth, max: conversationViewMaxAllowedWidth, step: 10, value: conversationViewWidth(), prefix: "", unit: "px" }),
     };
     const spec = specs[input?.id];
     if (!spec) return "";
     const { attribute, min, max, step, value, prefix, unit } = spec();
-    const label = escapeHtml(input.label || "");
-    const hint = escapeHtml(input.hint || input.label || "");
+    const label = escapeHtml(_codexPlusSettingsL(input.label || "", input.labelEn || ""));
+    const hint = escapeHtml(_codexPlusSettingsL(input.hint || input.label || "", input.hintEn || input.labelEn || ""));
     const inputHtml = `<input class="codex-plus-width-input" ${attribute}="true" min="${min}" max="${max}" step="${step}" type="number" value="${value}" title="${hint}" aria-label="${label}">`;
     const prefixHtml = prefix ? `<span class="codex-plus-inline-number-label">${escapeHtml(prefix)}</span>` : "";
     const unitHtml = unit ? `<span class="codex-plus-inline-number-unit">${escapeHtml(unit)}</span>` : "";
@@ -2614,7 +2636,10 @@
 
   function codexPlusSettingsCatalogDescription(item) {
     const enhancementsOn = codexPlusBackendSettings.enhancementsEnabled !== false;
-    return (enhancementsOn && item.descriptionWhenEnhancementsOn) || item.description || "";
+    if (enhancementsOn && item.descriptionWhenEnhancementsOn) {
+      return _codexPlusSettingsL(item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn || "");
+    }
+    return _codexPlusSettingsL(item.description || "", item.descriptionEn || "");
   }
 
   /** 总开关变化后刷新带两套说明的行。 */
@@ -2633,11 +2658,17 @@
   // 用户在这里就能看到「暂未适配」和原因，不用再猜按钮为什么不见了。
   function codexPlusNativeFastStatusText() {
     if (codexPlusBackendSettings.enhancementsEnabled === false || codexPlusBackendSettings.codexAppNativeFastUnlock !== true) return "";
+    const l = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
     const state = window.__codexPlusNativeFastPatchState;
-    if (window.__codexPlusNativeFastCompiled === "v1" || state === "patched") return "已生效：当前 Codex 版本已适配。";
+    if (window.__codexPlusNativeFastCompiled === "v1" || state === "patched") {
+      return l("已生效：当前 Codex 版本已适配。", "Active: this Codex version is supported.");
+    }
     if (state === "failed" || state === "unsupported") {
       const reason = String(window.__codexPlusNativeFastFailureReason || window.__codexPlusNativeFastModuleDiagnostics?.reason || "").slice(0, 120);
-      return `当前 Codex 版本暂未适配，Fast 开关不会出现${reason ? `（${reason}）` : ""}。请把 codex-plus.log 里 bridge.native_module_patch_prepared 那一行反馈给我们。`;
+      return l(
+        `当前 Codex 版本暂未适配，Fast 开关不会出现${reason ? `（${reason}）` : ""}。请把 codex-plus.log 里 bridge.native_module_patch_prepared 那一行反馈给我们。`,
+        `This Codex version is not yet supported, so the Fast switch will not appear${reason ? ` (${reason})` : ""}. Please share the bridge.native_module_patch_prepared line from codex-plus.log.`,
+      );
     }
     return "";
   }
@@ -2645,7 +2676,7 @@
   function syncCodexPlusNativeFastStatus() {
     document.querySelectorAll("[data-codex-plus-native-fast-status]").forEach((node) => {
       const text = codexPlusNativeFastStatusText();
-      const failed = String(!!text && !text.startsWith("已生效"));
+      const failed = String(!!text && !text.startsWith("已生效") && !text.startsWith("Active:"));
       if (node.textContent !== text) node.textContent = text;
       if (node.hidden !== !text) node.hidden = !text;
       if (node.dataset.failed !== failed) node.dataset.failed = failed;
@@ -2657,12 +2688,14 @@
   const codexPlusRestartHint = /重启 ?Codex|重新启动 ?Codex|下次启动 ?Codex|restart(?:ing)? Codex|relaunch/i;
 
   function renderCodexPlusSettingsCatalogTitle(item, description) {
-    const experimental = codexPlusExperimentalTitle.test(item.title);
+    const localizedTitle = _codexPlusSettingsL(item.title, item.titleEn || "");
+    const experimental = codexPlusExperimentalTitle.test(item.title) || codexPlusExperimentalTitle.test(localizedTitle);
+    const displayTitle = experimental ? localizedTitle.replace(codexPlusExperimentalTitle, "") : localizedTitle;
     const tags = [
-      experimental ? '<em class="codex-plus-feature-tag" data-tone="experimental">实验</em>' : "",
-      item.restart === true || codexPlusRestartHint.test(description) ? '<em class="codex-plus-feature-tag">需重启</em>' : "",
+      experimental ? `<em class="codex-plus-feature-tag" data-tone="experimental">${escapeHtml(_codexPlusSettingsL("实验", "Labs"))}</em>` : "",
+      item.restart === true || codexPlusRestartHint.test(description) ? `<em class="codex-plus-feature-tag">${escapeHtml(_codexPlusSettingsL("需重启", "Restart"))}</em>` : "",
     ].join("");
-    return escapeHtml(experimental ? item.title.replace(codexPlusExperimentalTitle, "") : item.title) + tags;
+    return escapeHtml(displayTitle) + tags;
   }
 
   async function loadCodexPlusUsageStorage(details) {
@@ -2672,7 +2705,7 @@
     try {
       const result = await postJson("/settings/usage-history-storage", {});
       if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || result.bytes < 0 || typeof result.directory !== "string") {
-        throw new Error(result.message || "未取得用量库存储信息");
+        throw new Error(result.message || _codexPlusSettingsL("未取得用量库存储信息", "Failed to fetch usage DB storage info"));
       }
       size.textContent = result.bytes < 1024 ** 2
         ? `${result.bytes.toLocaleString()} B`
@@ -2684,7 +2717,7 @@
       path.textContent = shortDir;
       path.title = result.directory;
     } catch (error) {
-      size.textContent = "读取失败";
+      size.textContent = _codexPlusSettingsL("读取失败", "Failed to load");
       path.textContent = error.message;
     } finally {
       delete details.dataset.loading;
@@ -2692,7 +2725,7 @@
   }
 
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
-    const title = escapeHtml(item.title);
+    const title = escapeHtml(_codexPlusSettingsL(item.title, item.titleEn || ""));
     let control = "";
     if (item.control === "bool") {
       const localKey = codexPlusLocalSettingKey(item.key);
@@ -2712,8 +2745,8 @@
     const storage = item.key === "usageHistoryEnabled" ? `
                 <div class="codex-plus-row" data-codex-plus-usage-storage>
                   <div role="status">
-                    <div class="codex-plus-row-title">用量库占用 <span data-usage-storage-bytes>正在读取</span></div>
-                    <div class="codex-plus-row-description">保存目录 <span data-usage-storage-directory></span></div>
+                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span></div>
+                    <div class="codex-plus-row-description">${escapeHtml(_codexPlusSettingsL("保存目录", "Save directory"))} <span data-usage-storage-directory></span></div>
                   </div>
                 </div>` : "";
     return `
@@ -2728,15 +2761,16 @@
    * 嵌套字段或没有设置字段的，开关走 /user-scripts/set-script-enabled（后台按清单写设置或记在用户脚本配置里）。
    */
   function renderCodexPlusBuiltinEntryRow(entry) {
-    const title = escapeHtml(entry.title);
+    const title = escapeHtml(_codexPlusSettingsL(entry.title, entry.titleEn || ""));
     const setting = typeof entry.setting === "string" && !entry.setting.includes(".") ? entry.setting : "";
     const localKey = setting ? codexPlusLocalSettingKey(setting) : "";
     const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"`
       : setting ? `data-codex-backend-setting="${escapeHtml(setting)}"`
         : `data-codex-builtin-extension="${escapeHtml(entry.id)}"`;
+    const entryDesc = _codexPlusSettingsL(entry.description || "", entry.descriptionEn || "");
     return `
                 <div class="codex-plus-row" data-codex-plus-builtin="${escapeHtml(entry.id)}">
-                  <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(entry, entry.description || "")}</div><div class="codex-plus-row-description">${escapeHtml(entry.description || "")}</div></div>
+                  <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(entry, entryDesc)}</div><div class="codex-plus-row-description">${escapeHtml(entryDesc)}</div></div>
                   <button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>
                 </div>`;
   }
@@ -2824,11 +2858,13 @@
       const rows = renderCodexPlusSettingsGroupRows(catalog, group);
       if (group.id === ambientGroupId) rows.push(renderCodexAmbientSuggestionsRow());
       if (index === 0) rows.unshift(renderCodexPlusBackendStatusRow());
-      const section = rows.length ? renderCodexPlusSettingsSection(group.title, rows.join(""), group.description || "") : "";
+      const groupTitle = _codexPlusSettingsL(group.title, group.titleEn || "");
+      const groupDesc = _codexPlusSettingsL(group.description || "", group.descriptionEn || "");
+      const section = rows.length ? renderCodexPlusSettingsSection(groupTitle, rows.join(""), groupDesc) : "";
       // 听写与 stepwise 的服务配置（46-service-settings.js）紧跟在各自分组后面，和分组同一页。
       const service = typeof renderCodexPlusServiceSettingsAfterGroup === "function" ? renderCodexPlusServiceSettingsAfterGroup(group.id) : "";
       return section || service
-        ? renderCodexPlusSettingsGroup(group.id, group.title, section + service, ' data-codex-plus-settings-catalog="group"')
+        ? renderCodexPlusSettingsGroup(group.id, groupTitle, section + service, ' data-codex-plus-settings-catalog="group"')
         : "";
     }).join("");
   }

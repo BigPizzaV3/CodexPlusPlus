@@ -77,6 +77,9 @@ pub struct UsageRow {
     pub provider_id: String,
     pub provider: String,
     pub model: String,
+    /// 请求实际使用的服务档位（如 `priority`，空串表示标准档位，#3065）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_tier: String,
     #[serde(flatten)]
     pub counts: UsageCounts,
     /// 不认识的字段（更新版本加的统计项）原样保留：回滚后这一版继续累加时不把它们丢掉。
@@ -161,6 +164,7 @@ impl UsageStore {
             known.agent == row.agent
                 && known.provider_id == row.provider_id
                 && known.model == row.model
+                && known.service_tier == row.service_tier
         }) {
             Some(known) => {
                 known.counts.add(&row.counts);
@@ -277,7 +281,8 @@ impl UsageStore {
                                 .clone()
                         }),
                 };
-                let price = price.as_ref();
+                let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
+                let price = effective_price.as_ref();
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -400,6 +405,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
         Some(provider) => provider.price_for(entry.usage_model()),
         None => gateway.forgotten_price_for(&entry.relay_id, entry.usage_model()),
     }?;
+    let effective = price.for_service_tier(usage.service_tier.as_deref())?;
     let counts = UsageCounts {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -407,7 +413,7 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
         ..UsageCounts::default()
     };
     let mut costs = Vec::new();
-    add_cost(&mut costs, price, &counts);
+    add_cost(&mut costs, &effective, &counts);
     costs.pop()
 }
 
@@ -423,6 +429,7 @@ fn public_price_for(
         input: matched.input,
         cached_input: matched.cached_input,
         output: matched.output,
+        ..ProviderPrice::default()
     })
 }
 
@@ -561,6 +568,7 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
         provider_id: entry.relay_id.clone(),
         provider: entry.relay_name.clone(),
         model: entry.usage_model().to_string(),
+        service_tier: usage.service_tier.clone().unwrap_or_default(),
         counts: UsageCounts {
             calls: 1,
             errors: u64::from(!entry.success),
@@ -718,6 +726,7 @@ mod tests {
             input: 2.0,
             cached_input: 0.5,
             output: 8.0,
+            ..ProviderPrice::default()
         });
         gateway.providers.push(provider);
         let summary = store.summary(&day, Some(7), &gateway).unwrap();
@@ -847,6 +856,7 @@ mod tests {
             input: 2.0,
             cached_input: 0.5,
             output: 8.0,
+            ..ProviderPrice::default()
         });
         gateway.providers.clear();
         gateway.providers.push(provider);
@@ -903,6 +913,7 @@ mod tests {
                 cached_tokens: cached,
                 cached_tokens_known: true,
                 reasoning_tokens: 1,
+                service_tier: None,
             }),
             cache_hit_ratio: None,
             final_response_evidence: None,
@@ -956,6 +967,7 @@ mod tests {
                 input: 2.0,
                 cached_input: 0.5,
                 output: 8.0,
+                ..ProviderPrice::default()
             }),
             upstream_new: Vec::new(),
             upstream_gone: Vec::new(),
@@ -1045,5 +1057,43 @@ mod tests {
         let row = &saved["days"][&day][0];
         assert_eq!(row["calls"], 3);
         assert_eq!(row["cacheWriteTokens"], 77);
+    }
+
+    #[test]
+    fn fast_service_tier_bills_by_fast_rate_and_never_silently_uses_standard() {
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "p1".to_string(),
+                name: "P1".to_string(),
+                ..RelayProfile::default()
+            },
+            "",
+        );
+        provider.price = Some(ProviderPrice {
+            currency: "USD".to_string(),
+            input: 10.0,
+            cached_input: 5.0,
+            output: 30.0,
+            ..ProviderPrice::default()
+        });
+        gateway.providers.push(provider.clone());
+
+        // 未配置 Fast 价格时，priority 档位返回 None（不静默按标准价误算）
+        let mut fast_entry = entry(Some("codex"), "p1", 1_000_000, 0, 1_000_000);
+        fast_entry.usage.as_mut().unwrap().service_tier = Some("priority".to_string());
+        assert!(entry_cost(&fast_entry, &gateway).is_none());
+
+        // 自动降级回 default 档位时按标准价计费（10 + 30 = 40）
+        let mut downgraded = fast_entry.clone();
+        downgraded.usage.as_mut().unwrap().service_tier = Some("default".to_string());
+        let std_cost = entry_cost(&downgraded, &gateway).unwrap();
+        assert!((std_cost.amount - 40.0).abs() < 1e-9);
+
+        // 配置 fast_multiplier = 2.0 后按 2 倍计费（80）
+        provider.price.as_mut().unwrap().fast_multiplier = Some(2.0);
+        gateway.providers[0] = provider;
+        let fast_cost = entry_cost(&fast_entry, &gateway).unwrap();
+        assert!((fast_cost.amount - 80.0).abs() < 1e-9);
     }
 }

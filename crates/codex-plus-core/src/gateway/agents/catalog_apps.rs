@@ -34,6 +34,9 @@ pub static SPECS: &[AgentSpec] = &[
     T3_CODE,
     ASTRBOT,
     OPENCLAW,
+    OPENBOT,
+    LOBEHUB,
+    OPENAI_COMPAT,
 ];
 
 // ---------------------------------------------------------------- 公用小工具
@@ -1711,6 +1714,127 @@ pub const OPENCLAW: AgentSpec = AgentSpec {
     hint: "OpenClaw 会自动重新加载；已经选过模型的会话发 /model default 切到 Codex++ 的主模型",
 };
 
+// ---------------------------------------------------------------- OpenBot (#3424)
+
+fn openbot_dir(env: &AgentEnv) -> PathBuf {
+    env.app_config().join("OpenBot")
+}
+
+fn openbot_path(env: &AgentEnv) -> PathBuf {
+    openbot_dir(env).join("codex-plus-env.json")
+}
+
+fn openbot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let root = set.json(&openbot_path(env))?;
+    root.insert("provider".to_string(), json!(PROVIDER_ID));
+    root.insert("name".to_string(), json!(PROVIDER_NAME));
+    root.insert("baseUrl".to_string(), json!(wiring.v1()));
+    root.insert("anthropicBaseUrl".to_string(), json!(wiring.root));
+    root.insert("apiKey".to_string(), json!(wiring.token));
+    root.insert("defaultModel".to_string(), json!(wiring.default_model));
+    root.insert(
+        "env".to_string(),
+        json!({
+            "OPENAI_BASE_URL": wiring.v1(),
+            "OPENAI_API_KEY": wiring.token,
+            "ANTHROPIC_BASE_URL": wiring.root,
+            "ANTHROPIC_AUTH_TOKEN": wiring.token,
+        }),
+    );
+    root.insert(
+        "models".to_string(),
+        json!(wiring.model_ids().collect::<Vec<_>>()),
+    );
+    Ok(())
+}
+
+pub const OPENBOT: AgentSpec = AgentSpec {
+    id: "openbot",
+    preferences: Preferences::ReadOnly,
+    name: "OpenBot",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |env| {
+        openbot_dir(env).is_dir() || mac_app(env, &["OpenBot.app"])
+    },
+    config_path: openbot_path,
+    write: openbot_write,
+    hint: "在 OpenBot「Settings → Providers → Environment」填入上方地址（/gw/openbot/v1）与 Token；Codex / Claude 环境变量已同步写入 OpenBot 目录下的 codex-plus-env.json",
+};
+
+// ---------------------------------------------------------------- LobeHub (#3304)
+
+fn lobehub_dir(env: &AgentEnv) -> PathBuf {
+    env.app_config().join("LobeHub")
+}
+
+fn lobehub_path(env: &AgentEnv) -> PathBuf {
+    lobehub_dir(env).join("codex-plus-provider.json")
+}
+
+fn lobehub_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let root = set.json(&lobehub_path(env))?;
+    root.insert("provider".to_string(), json!(PROVIDER_ID));
+    root.insert("name".to_string(), json!(PROVIDER_NAME));
+    root.insert("format".to_string(), json!("openai"));
+    root.insert("proxyUrl".to_string(), json!(wiring.v1()));
+    root.insert("apiKey".to_string(), json!(wiring.token));
+    root.insert("defaultModel".to_string(), json!(wiring.default_model));
+    root.insert(
+        "models".to_string(),
+        json!(wiring.model_ids().collect::<Vec<_>>()),
+    );
+    Ok(())
+}
+
+pub const LOBEHUB: AgentSpec = AgentSpec {
+    id: "lobehub",
+    preferences: Preferences::ReadOnly,
+    name: "LobeHub",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |env| {
+        lobehub_dir(env).is_dir()
+            || env.app_config().join("LobeChat").is_dir()
+            || mac_app(env, &["LobeHub.app", "LobeChat.app"])
+    },
+    config_path: lobehub_path,
+    write: lobehub_write,
+    hint: "在 LobeHub「设置 → AI 服务商 → 添加自定义服务商」选 OpenAI 格式，填入 Proxy URL（/gw/lobehub/v1）与 API Key，再点击获取模型列表即可",
+};
+
+// ---------------------------------------------------------------- 通用 OpenAI 兼容客户端 (#3304)
+
+fn openai_compat_path(env: &AgentEnv) -> PathBuf {
+    env.home_path(".codex-plus/openai-compat-client.json")
+}
+
+fn openai_compat_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
+    let root = set.json(&openai_compat_path(env))?;
+    root.insert("provider".to_string(), json!(PROVIDER_ID));
+    root.insert("name".to_string(), json!(PROVIDER_NAME));
+    root.insert("baseUrl".to_string(), json!(wiring.v1()));
+    root.insert("apiKey".to_string(), json!(wiring.token));
+    root.insert("defaultModel".to_string(), json!(wiring.default_model));
+    root.insert(
+        "models".to_string(),
+        json!(wiring.model_ids().collect::<Vec<_>>()),
+    );
+    Ok(())
+}
+
+pub const OPENAI_COMPAT: AgentSpec = AgentSpec {
+    id: "openai-compat",
+    preferences: Preferences::ReadOnly,
+    name: "OpenAI 兼容客户端",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |_| true,
+    config_path: openai_compat_path,
+    write: openai_compat_write,
+    hint: "适用于任意支持 OpenAI 兼容接口（/v1/models、/v1/chat/completions）的桌面或命令行客户端：填入上方地址与 API Key 即可独立计费与分账",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2227,6 +2351,25 @@ mod tests {
                     change.path.display()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn openbot_lobehub_and_openai_compat_write_valid_gateway_configs() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = AgentEnv::at(temp.path()).with_os(Os::Linux);
+        for spec in [&OPENBOT, &LOBEHUB, &OPENAI_COMPAT] {
+            let changes = connect(spec, &env, spec.id);
+            assert_eq!(changes.len(), 1, "{} should write 1 config file", spec.id);
+            let (_, body) = changes.iter().next().unwrap();
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["provider"], PROVIDER_ID);
+            assert_eq!(parsed["apiKey"], format!("cpx-gw-{}-1", spec.id));
+            assert!(
+                parsed["baseUrl"].as_str().or_else(|| parsed["proxyUrl"].as_str())
+                    == Some(&format!("http://127.0.0.1:57321/gw/{}/v1", spec.id)),
+                "unexpected url in {body}"
+            );
         }
     }
 }

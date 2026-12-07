@@ -51,6 +51,9 @@ pub fn rejection(relay: &RelayProfile) -> Option<String> {
     if relay.id == super::apply::CODEX_GATEWAY_RELAY_ID || relay.base_url.contains("/gw/") {
         return Some(format!("「{name}」指向本地服务本身，不能共享"));
     }
+    if relay.direct_only {
+        return Some(format!("「{name}」是独立直连副本，不自动同步进共享供应商池"));
+    }
     if relay.relay_mode == RelayMode::Aggregate {
         return Some(format!("「{name}」是聚合供应商，本地服务的组请在「路由」页里新建"));
     }

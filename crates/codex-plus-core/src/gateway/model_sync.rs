@@ -564,6 +564,7 @@ fn price_from_match(found: crate::model_pricing::PriceMatch) -> ProviderPrice {
         input: found.input,
         cached_input: found.cached_input,
         output: found.output,
+        ..ProviderPrice::default()
     }
 }
 

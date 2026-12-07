@@ -219,6 +219,18 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
         {running ? (
           <span className="request-log-status running" role="cell">
             {t("运行中")}
+            <button
+              className="cx-link-button"
+              onClick={(event) => {
+                event.stopPropagation();
+                void invoke<{ status: string; message: string }>("cancel_request_log_live", { id: entry.id });
+              }}
+              style={{ marginLeft: 6, fontSize: 11 }}
+              title={t("主动中断这条正在等待或流式中的请求")}
+              type="button"
+            >
+              {t("取消")}
+            </button>
           </span>
         ) : (
           <span
@@ -240,6 +252,9 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
         </span>
         <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
           {isImageRequest(entry) ? <em className="request-log-kind">{t("生图")}</em> : null}
+          {entry.usage?.serviceTier === "priority" || entry.usage?.serviceTier === "fast" ? (
+            <em className="request-log-kind" title={t("实际按 Fast（priority）档位返回")}>Fast</em>
+          ) : null}
           {model || "-"}
           {entry.upstreamModel && entry.upstreamModel !== entry.model ? (
             <small> → {upstream}</small>
