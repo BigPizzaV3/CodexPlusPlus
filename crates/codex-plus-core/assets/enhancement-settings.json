@@ -570,26 +570,13 @@
       "group": "ext-permissions",
       "control": "bool",
       "title": "本机用量历史",
-      "description": "允许拓展按需读取本机用量元数据。关闭后停止索引更新，不会删除原会话或已保存的归档。",
+      "description": "允许拓展读取本机用量与工具记录，并按需预览最近 24 小时的工具输入、输出和图片。原文不脱敏，可能含敏感信息；请仅启用信任的拓展。关闭后停止索引更新，不删除原会话或已保存的索引、归档。",
       "masterGated": false,
       "surfaces": [
         "codex"
       ],
       "titleEn": "Local usage history",
-      "descriptionEn": "Allow extensions to read local usage metadata on demand. Turning it off stops index updates without deleting the original sessions or saved archives."
-    },
-    {
-      "key": "usageExecutionDetailEnabled",
-      "group": "ext-permissions",
-      "control": "bool",
-      "title": "工具调用原文与图片",
-      "description": "隐私提醒：开启后可读取最近 24 小时的终端输出、文件原文和截图（均不脱敏，可能含密钥）。仅信任已启用拓展时开启；需同时开启本机用量历史。",
-      "masterGated": false,
-      "surfaces": [
-        "codex"
-      ],
-      "titleEn": "Tool call content and images",
-      "descriptionEn": "Privacy warning: extensions can read terminal output, file contents, and screenshots from the last 24 hours without redaction, including possible secrets. Enable only if you trust all active extensions. Requires Local usage history."
+      "descriptionEn": "Allow extensions to read local usage and tool records, including on-demand previews of tool inputs, outputs, and images from the last 24 hours. Content is not redacted and may be sensitive. Enable only trusted extensions. Turning this off stops indexing without deleting original sessions, saved indexes, or archives."
     }
   ],
   "builtins": [
