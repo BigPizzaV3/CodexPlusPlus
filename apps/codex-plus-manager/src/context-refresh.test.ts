@@ -87,9 +87,6 @@ function runtime() {
     codexPlusModelMetadata: () => null,
     codexPlusModelPickerNativeLabelKey: (label: string) => label.toLowerCase(),
     codexPlusEmitExtensionEvent: (event: string) => events.push(event),
-    codexPlusRpcSerializeTurn: (_thread: string, run: () => any) => run(),
-    codexPlusAppServerClient: () => ({ hostId: "local" }),
-    codexPlusRpcContextSendRequest: () => send,
     codexRemoteSessionActiveProfile: () => state.profileEnabled ? { relayMode: state.relayMode } : null,
     codexModelCatalog: { get runtimeContext() { return state.runtime; } },
     codexPlusModelCollectionSnapshots: new WeakMap(),
@@ -114,7 +111,17 @@ describe("runtime context refresh", () => {
   it("uses the changed window for the first native turn after a deferred edit", async () => {
     const env = runtime();
     env.state.status = "active";
+    env.state.fail = "thread/read";
+    assert.equal((await env.api.session.set("thread", "selected", 320000)).status, "deferred");
+    assert.equal(env.api.session.read().config.model_context_window, 320000);
     assert.equal((await env.api.session.set("thread", "selected", 400000)).status, "deferred");
+    assert.equal(env.api.session.read().config.model_context_window, 400000);
+    assert.deepEqual(env.events, ["sessionContext/changed", "sessionContext/changed"]);
+    assert.equal(env.calls.length, 0, "saving must not use the native request queue");
+    assert.equal(env.state.nativeWindow, 131072, "the running turn keeps its original window");
+    await env.send("turn/interrupt", { threadId: "thread" }, {});
+    assert.deepEqual(env.calls.map((call) => call.method), ["turn/interrupt"]);
+    env.state.fail = "";
     env.state.status = "idle";
     env.state.unloadPolls = 3;
 
@@ -144,14 +151,15 @@ describe("runtime context refresh", () => {
     assert.deepEqual(env.state.sentWindows, [400000]);
   });
 
-  it("rejects overrides when the native startup catalog is missing a model present on disk", async () => {
+  it("rejects sending when the native startup catalog is missing the selected model", async () => {
     const env = runtime();
     env.state.nativeCatalog = ["other"];
-    await assert.rejects(env.api.session.set("thread", "selected", 400000), /尚未加载.*重启/);
-    assert.equal(env.api.session.read().override, null);
+    await env.api.session.set("thread", "selected", 400000);
+    await assert.rejects(env.refresh(), /尚未加载.*重启/);
+    assert.equal(env.api.session.read().override, 400000);
     assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
     env.state.nativeCatalog = ["selected", "other"];
-    assert.equal((await env.api.session.set("thread", "selected", 400000)).status, "applied");
+    assert.equal(await env.refresh(), true);
   });
 
   it("sets and resets only the selected local thread and model, without inheriting on fork", async () => {
@@ -161,8 +169,9 @@ describe("runtime context refresh", () => {
     env.state.runtime.effectiveWindows = { selected: 124518 };
     assert.equal(session.read().defaultWindow, 131072);
     assert.equal(session.read().effectiveWindow, 124518);
-    assert.equal((await session.set("thread", "selected", 200000)).status, "applied");
+    assert.equal((await session.set("thread", "selected", 200000)).status, "deferred");
     assert.equal(session.read().effectiveWindow, 190000);
+    await env.refresh();
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 200000);
     assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, 179998);
     const fork = await env.api.prepare("thread/fork", { threadId: "thread", model: "selected" }, "local");
@@ -191,8 +200,10 @@ describe("runtime context refresh", () => {
     assert.equal(env.calls.length, 0);
     await session.set("thread", "selected", null);
     assert.equal(env.storage.size, 0);
-    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 262144);
     assert.equal(session.read().effectiveWindow, 249036);
+    assert.equal(env.calls.length, 0, "reset also only writes local state");
+    await env.refresh();
+    assert.equal(env.calls.at(-1)!.params.config.model_context_window, 262144);
     assert.deepEqual(env.events, ["sessionContext/changed", "sessionContext/changed"]);
   });
 
@@ -231,28 +242,34 @@ describe("runtime context refresh", () => {
     assert.equal(session.read().effectiveWindow, 131072);
     assert.equal(await env.refresh(), null);
     assert.equal(env.calls.length, 0, "an unspecified percentage cannot trigger a mismatch");
-    assert.equal((await session.set("thread", "selected", 200000)).status, "applied");
+    await session.set("thread", "selected", 200000);
+    assert.equal(await env.refresh(), true);
     env.context.window.__codexPlusObservedContextWindows.set("thread", 190000);
     env.calls.length = 0;
-    assert.equal((await session.set("thread", "selected", 200000)).status, "unchanged");
-    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
+    await session.set("thread", "selected", 200000);
+    assert.equal(await env.refresh(), null);
+    assert.deepEqual(env.calls, []);
+    await session.set("thread", "selected", 210000);
     env.state.ephemeral = true;
-    await assert.rejects(session.set("thread", "selected", 200000), /临时会话/);
+    await assert.rejects(env.refresh(), /临时会话/);
   });
 
-  it("does not interrupt a running turn and rolls back a failed edit", async () => {
+  it("retains a saved reset when the following native preparation fails", async () => {
     const env = runtime();
     const session = env.api.session;
     env.state.status = "active";
     assert.equal((await session.set("thread", "selected", 250000)).status, "deferred");
-    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list"]);
+    assert.equal(env.calls.length, 0);
     env.state.status = "idle";
     assert.equal(await env.refresh(), true);
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 250000);
     env.state.fail = "thread/read";
-    await assert.rejects(session.set("thread", "selected", null), /fixture failure/);
-    assert.equal(session.read().override, 250000);
+    await session.set("thread", "selected", null);
+    await assert.rejects(env.refresh(), /fixture failure/);
+    assert.equal(session.read().override, null);
     env.state.fail = "";
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.state.nativeWindow, 131072);
     env.state.runtime = { status: "failed", message: "fixture catalog unavailable" };
     await assert.rejects(session.refresh(), /fixture catalog unavailable/);
     assert.equal(session.read(), null);
@@ -266,8 +283,8 @@ describe("runtime context refresh", () => {
     }
     assert.equal(env.storage.size, 0);
     assert.equal(env.calls.length, 0);
-    assert.equal((await session.set("thread", "selected", 8000)).status, "applied");
-    assert.equal((await session.set("thread", "selected", 2000000)).status, "applied");
+    assert.equal((await session.set("thread", "selected", 8000)).status, "deferred");
+    assert.equal((await session.set("thread", "selected", 2000000)).status, "deferred");
     env.context.window.__codexSessionDeleteBridge = undefined;
     await assert.rejects(session.set("thread", "selected", 8000), /未启用/);
     env.context.window.__codexSessionDeleteBridge = {};
@@ -280,9 +297,10 @@ describe("runtime context refresh", () => {
   it("does not promise to apply an explicit edit before the first turn is persisted", async () => {
     const env = runtime();
     env.state.turns = 0;
-    await assert.rejects(env.api.session.set("thread", "selected", 250000), /尚未保存首轮/);
+    await env.api.session.set("thread", "selected", 250000);
+    await assert.rejects(env.refresh(), /尚未保存首轮/);
     assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "model/list", "thread/turns/list"]);
-    assert.equal(env.api.session.read().override, null);
+    assert.equal(env.api.session.read().override, 250000);
   });
 
   it("ignores undated and expired overrides and bounds storage", async () => {

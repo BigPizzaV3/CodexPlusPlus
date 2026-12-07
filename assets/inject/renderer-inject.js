@@ -31021,40 +31021,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       read: codexSessionContextSelection,
       refresh,
       async set(threadId, model, value) {
-        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
-          throw new Error("会话已切换，请重新打开上下文设置");
+        const selected = codexSessionContextSelection();
+        if (!threadId || selected?.threadId !== threadId || selected.model !== model) {
+          throw new Error("会话或模型已切换，请重新打开上下文设置");
         }
         if (value !== null && !codexThreadContextOverrideInRange(value)) {
           throw new Error("上下文窗口必须为 8K 至 2M 之间的整数 token 数");
         }
-        return codexPlusRpcSerializeTurn(threadId, async () => {
-          if (!codexPerModelContextEnabled()) throw new Error("当前宿主未启用会话上下文设置");
-          const client = await codexPlusAppServerClient("local");
-          const selected = await refresh();
-          if (selected?.threadId !== threadId || selected.model !== model) {
-            throw new Error("会话或模型已切换，请重新打开上下文设置");
-          }
-          const storage = window.localStorage;
-          const key = codexThreadContextOverrideKey(threadId, model);
-          const previous = storage.getItem(key);
-          const now = Date.now();
-          if (value === null) storage.removeItem(key);
-          else storage.setItem(key, `${value}:${now}`);
-          let result;
-          try {
-            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
-              "turn/start", { threadId, model }, {
-                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
-              });
-          } catch (error) {
-            if (previous === null) storage.removeItem(key);
-            else storage.setItem(key, previous);
-            throw error;
-          }
-          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
-          codexPlusEmitExtensionEvent("sessionContext/changed");
-          return { status: result === true ? "applied" : result ?? "unchanged" };
-        });
+        if (!codexPerModelContextEnabled()) throw new Error("当前宿主未启用会话上下文设置");
+        // Save outside the turn queue. Only a new turn may validate and reload the native thread.
+        const storage = window.localStorage;
+        const key = codexThreadContextOverrideKey(threadId, model);
+        const now = Date.now();
+        if (value === null) storage.removeItem(key);
+        else storage.setItem(key, `${value}:${now}`);
+        pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+        codexPlusEmitExtensionEvent("sessionContext/changed");
+        return { status: "deferred" };
       },
     });
   }
@@ -31148,7 +31131,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
+    const context = await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
     const observed = window.__codexPlusObservedContextWindows;
@@ -31160,7 +31143,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
     // 重启或重注入后内存缓存为空，但已观测到该会话当前有效窗口与目录默认值一致且无会话覆盖时，
     // 无需再触发 thread/unsubscribe 卸载重载（Codex 26.1201+ 空闲卸载会等待 60 秒）。
-    if (!options?.sessionContext && context.override === null && !contexts.has(threadId)
+    if (context.override === null && !contexts.has(threadId)
         && observedWindow !== undefined && observedWindow === context.effectiveWindow) {
       contexts.set(threadId, context.signature);
       if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
@@ -31169,7 +31152,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
     const needsRefresh = contexts.get(threadId) !== context.signature
       || (mismatch && attempts.get(threadId) !== target);
-    if (!needsRefresh && !options?.sessionContext) return null;
+    if (!needsRefresh) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -31181,12 +31164,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
-        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
+        if (context.override !== null) throw new Error("临时会话不能应用自定义上下文窗口，请先恢复默认");
         contexts.set(threadId, context.signature);
         if (mismatch) attempts.set(threadId, target);
         return null;
       }
-      if (options?.sessionContext || context.override !== null) {
+      if (context.override !== null) {
         // The on-disk catalog may be newer than the native process. Its unknown-model fallback
         // has a fixed window ceiling, so even a cold resume cannot apply this override.
         let cursor = null;
@@ -31207,7 +31190,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const _ctxL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
       if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
-        if (options?.sessionContext) return "deferred";
         throw new Error(_ctxL(
           "请先等待当前回复结束，再应用上下文配置",
           "Please wait for the current response to finish before applying the context configuration",
@@ -31219,7 +31201,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
-        if (options?.sessionContext || context.override !== null) {
+        if (context.override !== null) {
           throw new Error(_ctxL(
             "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文",
             "The first turn has not been saved yet. Please wait for the first reply to finish before changing the context.",
@@ -31240,7 +31222,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       } else {
         const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
         if (!["idle", "systemError"].includes(current.thread.status.type)) {
-          if (options?.sessionContext) return "deferred";
           throw new Error(_ctxL(
             "请先等待当前回复结束，再应用上下文配置",
             "Please wait for the current response to finish before applying the context configuration",

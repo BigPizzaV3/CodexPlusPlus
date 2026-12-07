@@ -975,9 +975,9 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
   `effectiveWindow` 是按模型可用比例计算的 token 数，可用于用量展示；目录未给比例时显示配置窗口。
 - `set(threadId, model, tokens)` 只允许写当前本机会话所选模型。无固定上限的受管目录接受 8,000 至 2,000,000 的整数
   token 数，传 `null` 恢复默认。仍声明 `max_context_window` 固定上限的旧目录不支持写入，不尝试绕过原生上限。
-  不更改供应商配置或其它会话。返回 `{ status: "applied" }` 表示已恢复会话，`"unchanged"` 表示无需恢复，
-  `"deferred"` 表示正在回复或尚无历史，将在后续发送前应用。不可用或恢复失败时拒绝 Promise，并撤回本次覆盖变更。
-  临时会话不支持写入。
+  不更改供应商配置或其它会话。返回 `{ status: "deferred" }` 表示已保存，`read()` 立即返回新值，
+  当前轮次不变。下一次真正开始新轮次前才校验原生模型并应用；不支持自定义窗口的临时会话或原生恢复失败时，
+  会拒绝发送以免沿用旧配置，并保留已保存的设置以便重试或恢复默认。
 - `ctx.on("sessionContext/changed", handler)` 在目录变化、保存或重置时通知拓展重读。切换模型后应重新读取所选模型。
 - 覆盖保存在当前 Codex 页面配置的 `localStorage` 中，按会话 ID 和完整模型 ID 隔离，随该页面配置保留，不同步到其他设备。
   恢复默认时删除对应项；从最后一次保存起保留 90 天，使用会话不会自动续期。到期后回到供应商默认窗口，再次保存可续期。
