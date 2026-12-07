@@ -3166,6 +3166,56 @@ pub async fn load_gateway_usage(
         .unwrap_or_else(|error| failed(&format!("读取用量失败：{error}"), None))
 }
 
+/// 公开价格表内存缓存：只缓存成功读到的表（绝不缓存 `None`），轮询路径反复命中时不再每次
+/// 同步读盘反序列化数 MB JSON；预热完成后由预热方直接写入缓存，下一次轮询立即可用。
+fn public_catalog_cache(
+) -> &'static std::sync::Mutex<Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>> {
+    static CACHE: std::sync::Mutex<Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>> =
+        std::sync::Mutex::new(None);
+    &CACHE
+}
+
+fn usage_public_catalog() -> Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>> {
+    if let Ok(guard) = public_catalog_cache().lock() {
+        if let Some(catalog) = guard.as_ref() {
+            return Some(catalog.clone());
+        }
+    }
+    // 内存缓存缺失：读一次本地缓存文件并写入内存缓存（只读盘不联网）。
+    let catalog = codex_plus_core::model_pricing::cached_catalog().map(std::sync::Arc::new);
+    if let Some(catalog) = catalog.as_ref() {
+        if let Ok(mut guard) = public_catalog_cache().lock() {
+            *guard = Some(catalog.clone());
+        }
+    }
+    catalog
+}
+
+/// 缓存缺失时后台拉一次价格表：成功后直接写入内存缓存，本次不带兜底费用，下次轮询就有了。
+/// 冷却期内不重复触发，避免断网时每次轮询都拉起一次最长 60 秒的下载。
+fn warm_public_catalog() {
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_WARM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+    if let Ok(mut last) = LAST_WARM.lock() {
+        if last.is_some_and(|at| at.elapsed() < COOLDOWN) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Ok((catalog, _)) = codex_plus_core::model_pricing::load_catalog(false).await {
+            if let Ok(mut guard) = public_catalog_cache().lock() {
+                *guard = Some(std::sync::Arc::new(catalog));
+            }
+        }
+        WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 fn load_gateway_usage_blocking(
     range: &str,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
@@ -3181,7 +3231,20 @@ fn load_gateway_usage_blocking(
         .map(|value| value.as_millis() as u64)
         .unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default();
-    match UsageStore::default().summary(&local_day(now), days, &gateway) {
+    let store = UsageStore::default();
+    // 公开价格表（models.dev）兜底（#3464）：单次读用量文件，窗口内真的遇到「已删除且无价格存档」
+    // 的供应商行才读价格表缓存（阻塞线程、只读盘不联网）；缓存缺失时只后台预热一次（带冷却），
+    // 绝不在轮询路径等待网络。
+    let result = store.summary_with_fallback(&local_day(now), days, &gateway, || {
+        match usage_public_catalog() {
+            Some(catalog) => Some(catalog),
+            None => {
+                warm_public_catalog();
+                None
+            }
+        }
+    });
+    match result {
         Ok(summary) => ok("用量已加载。", Some(summary)),
         Err(error) => failed(&format!("读取用量失败：{error:#}"), None),
     }
