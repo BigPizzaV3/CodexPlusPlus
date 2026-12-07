@@ -102,6 +102,49 @@ fn ensure_routable(gateway: &GatewaySettings, binding: &AgentBinding) -> anyhow:
     Ok(())
 }
 
+/// 判断上游是否指向 Anthropic 官方原生直通端点（`https://api.anthropic.com`）。
+fn is_official_anthropic_native_upstream(relay: &RelayProfile) -> bool {
+    if relay.protocol != RelayProtocol::AnthropicMessages {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(relay.base_url.trim()) else {
+        return false;
+    };
+    url.scheme().eq_ignore_ascii_case("https")
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"))
+}
+
+/// 判断 Claude 当前绑定的实际目标模型集合（默认模型 + opus / sonnet / haiku / subagent）
+/// 是否需要禁用 auto mode 服务端分类器检查（#3467）：
+/// 仅当实际命中的全部候选供应商均为 `AnthropicMessages` 且指向官方原生直通端点
+/// `api.anthropic.com` 时，认为支持官方 `safeguards` 服务端分类器；否则注入
+/// `CLAUDE_CODE_AUTO_MODE_SERVER=0`，避免非官方或协议转换路径反复弹出兼容提示。
+fn claude_binding_needs_auto_mode_server_disabled(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    target_models: &[&str],
+) -> bool {
+    let mut checked_any = false;
+    for model in target_models {
+        let model = model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        checked_any = true;
+        let candidates = route::preview_binding_model_relays(gateway, binding, model);
+        if candidates.is_empty()
+            || candidates
+                .iter()
+                .any(|relay| !is_official_anthropic_native_upstream(relay))
+        {
+            return true;
+        }
+    }
+    !checked_any
+}
+
 /// 写给 Claude Code 的托管供应商。
 pub fn claude_gateway_provider(
     gateway: &GatewaySettings,
@@ -125,20 +168,18 @@ pub fn claude_gateway_provider(
     env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), json!(binding.token));
     env.insert("ANTHROPIC_MODEL".to_string(), json!(default_model));
     let opus = role(&binding.claude_roles.opus);
+    let sonnet = role(&binding.claude_roles.sonnet);
+    let haiku = role(&binding.claude_roles.haiku);
+    let subagent = (!binding.claude_roles.subagent.trim().is_empty())
+        .then(|| role(&binding.claude_roles.subagent));
     env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(), json!(opus));
     env.insert("ANTHROPIC_DEFAULT_FABLE_MODEL".to_string(), json!(opus));
-    env.insert(
-        "ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(),
-        json!(role(&binding.claude_roles.sonnet)),
-    );
-    env.insert(
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
-        json!(role(&binding.claude_roles.haiku)),
-    );
-    if !binding.claude_roles.subagent.trim().is_empty() {
+    env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(), json!(sonnet));
+    env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), json!(haiku));
+    if let Some(subagent_model) = subagent.as_deref() {
         env.insert(
             "CLAUDE_CODE_SUBAGENT_MODEL".to_string(),
-            json!(role(&binding.claude_roles.subagent)),
+            json!(subagent_model),
         );
     }
     // Claude Code 只有一个窗口设置：按默认模型的窗口（共享供应商里写的），没写用 Agent 的默认窗口。
@@ -156,6 +197,13 @@ pub fn claude_gateway_provider(
     }
     if binding.claude_enable_effort {
         env.insert("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT".to_string(), json!("1"));
+    }
+    let mut target_models: Vec<&str> = vec![&default_model, &opus, &sonnet, &haiku];
+    if let Some(subagent_model) = subagent.as_deref() {
+        target_models.push(subagent_model);
+    }
+    if claude_binding_needs_auto_mode_server_disabled(gateway, binding, &target_models) {
+        env.insert("CLAUDE_CODE_AUTO_MODE_SERVER".to_string(), json!("0"));
     }
     ClaudeProvider {
         id: GATEWAY_PROVIDER_ID.to_string(),

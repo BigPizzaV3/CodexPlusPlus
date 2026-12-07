@@ -65,7 +65,7 @@ import {
 } from "./ProviderExtrasDialog";
 import { ProviderTestDialog } from "./ProviderTestDialog";
 import { ModelPicker, type PickerState } from "./ProviderFormDialog";
-import { pickerRows } from "./provider-sync-model";
+import { pendingPickerModels, pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
   builtinEntryToImportDocument,
@@ -643,8 +643,19 @@ export function RelayProfileDetail({
   const limitsError = hasGatewayExtras && (Number.isNaN(limitRpmValue) || Number.isNaN(limitConcurrencyValue))
     ? t("上限要填正整数，留空表示不限")
     : "";
+  const [pendingUpstreamModels, setPendingUpstreamModels] = useState<string[] | null>(null);
+  const effectiveModelWindowRows = useMemo(() => {
+    if (!pendingUpstreamModels) return modelWindowRows;
+    const keep = new Set(pendingUpstreamModels);
+    const kept = modelWindowRows.filter((row) => !row.model.trim() || keep.has(row.model.trim()));
+    const existing = new Set(kept.map((row) => row.model.trim()));
+    const addedRows = pendingUpstreamModels
+      .filter((model) => !existing.has(model))
+      .map((model) => ({ model, window: "", autoCompact: "", imageHandling: "" as const }));
+    return mergeModelWindowRows(kept, addedRows);
+  }, [modelWindowRows, pendingUpstreamModels]);
   const blockingIssue = validationError || modelRowsError || headersError || proxyError || gatewayProxyError || limitsError;
-  const currentDraft = useMemo(() => relayDraftWithModelRows(draft, modelWindowRows), [draft, modelWindowRows]);
+  const currentDraft = useMemo(() => relayDraftWithModelRows(draft, effectiveModelWindowRows), [draft, effectiveModelWindowRows]);
   const draftWithModelRows = () => currentDraft;
   // 「有未保存修改」：整份草稿（名称、地址、Key、协议、请求头、文件、网关价格 / 限速 / 代理……）和打开时的基线比，
   // 不只比模型行；基线在载入 / 外部更新草稿时重设。
@@ -945,6 +956,7 @@ export function RelayProfileDetail({
                   actions={actions}
                   modelWindowRows={modelWindowRows}
                   setModelWindowRows={setModelWindowRows}
+                  onPendingUpstreamModelsChange={setPendingUpstreamModels}
                 />
               )}
             </div>
@@ -1137,6 +1149,7 @@ function RelayProfileEditor({
   actions,
   modelWindowRows,
   setModelWindowRows,
+  onPendingUpstreamModelsChange,
 }: {
   activeTab: "basic" | "models" | "requests" | "advanced";
   /** 聚合模式下本地服务转发给这家供应商的代理。 */
@@ -1158,6 +1171,7 @@ function RelayProfileEditor({
   actions: Actions;
   modelWindowRows: SortableModelWindowRow[];
   setModelWindowRows: (value: SortableModelWindowRow[]) => void;
+  onPendingUpstreamModelsChange?: (models: string[] | null) => void;
 }) {
   const [vlmTestOpen, setVlmTestOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState("");
@@ -1649,6 +1663,12 @@ function RelayProfileEditor({
   // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
   // 留下的行连同窗口、压缩、图片处理原样保留。
   const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  useEffect(() => {
+    onPendingUpstreamModelsChange?.(pendingPickerModels(upstreamPicker));
+    return () => {
+      onPendingUpstreamModelsChange?.(null);
+    };
+  }, [upstreamPicker, onPendingUpstreamModelsChange]);
   const [shownApiKeyIds, setShownApiKeyIds] = useState<Record<string, boolean>>({});
   const [showVlmApiKey, setShowVlmApiKey] = useState(false);
   const applyPickedModels = (models: string[]) => {

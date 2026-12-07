@@ -229,6 +229,62 @@ pub fn is_unverifiable_reasoning_rejection(status: u16, body: &[u8]) -> bool {
         && mentions_unverifiable_encrypted_content(&String::from_utf8_lossy(body))
 }
 
+/// 目标供应商明确表示读不了或无法转换别家签发的压缩检查点（#3533）。
+/// 要求同时点名压缩检查点、明确拒收动作以及外来/转换语义，避免普通 4xx 误触发。
+pub fn mentions_foreign_compaction_checkpoint(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    if text.contains("foreign_compaction_checkpoint") {
+        return true;
+    }
+    let subject = text.contains("compaction") || text.contains("checkpoint");
+    let foreign = ["foreign", "opaque", "provider-specific", "encrypted"]
+        .iter()
+        .any(|needle| text.contains(needle));
+    let rejection = [
+        "cannot read",
+        "can't read",
+        "cannot be read",
+        "could not be read",
+        "unable to read",
+        "cannot convert",
+        "can't convert",
+        "cannot be converted",
+        "could not be converted",
+        "unable to convert",
+        "unsupported",
+        "not supported",
+        "cannot decrypt",
+        "can't decrypt",
+        "cannot be decrypted",
+        "could not be decrypted",
+        "unable to decrypt",
+        "cannot verify",
+        "can't verify",
+        "cannot be verified",
+        "could not be verified",
+        "unable to verify",
+        "invalid",
+        "unreadable",
+        "incompatible",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    let conversion = text.contains("convert") || text.contains("summary");
+    subject && rejection && (foreign || conversion)
+}
+
+pub fn is_foreign_compaction_rejection(status: u16, body: &[u8]) -> bool {
+    (400..500).contains(&status)
+        && mentions_foreign_compaction_checkpoint(&String::from_utf8_lossy(body))
+}
+
+pub fn is_foreign_compaction_stream_failure(code: Option<&str>, message: Option<&str>) -> bool {
+    [code, message]
+        .into_iter()
+        .flatten()
+        .any(mentions_foreign_compaction_checkpoint)
+}
+
 /// 流里的 `response.failed` / `error` 事件是不是「加密内容校验不过」。
 pub fn is_unverifiable_stream_failure(code: Option<&str>, message: Option<&str>) -> bool {
     [code, message]
@@ -970,5 +1026,32 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn recognizes_foreign_compaction_checkpoint_contract() {
+        let workbuddy = br#"{"error":{"code":"foreign_compaction_checkpoint","message":"This conversation contains an opaque compaction checkpoint that WorkBuddy cannot read."}}"#;
+        assert!(is_foreign_compaction_rejection(400, workbuddy));
+        assert!(is_foreign_compaction_stream_failure(
+            Some("foreign_compaction_checkpoint"),
+            None
+        ));
+        assert!(!is_foreign_compaction_rejection(500, workbuddy));
+        assert!(is_foreign_compaction_rejection(
+            422,
+            b"This compaction checkpoint cannot be converted to a text summary."
+        ));
+        assert!(is_foreign_compaction_rejection(
+            400,
+            b"Unsupported foreign compaction checkpoint."
+        ));
+        assert!(is_foreign_compaction_rejection(
+            400,
+            b"The opaque compaction checkpoint could not be decrypted."
+        ));
+        // 负例：普通 400、单独 unsupported、单独 compaction 不应误触发。
+        assert!(!is_foreign_compaction_rejection(400, b"Unsupported model parameter"));
+        assert!(!is_foreign_compaction_rejection(400, b"Compaction failed temporarily"));
+        assert!(!is_foreign_compaction_rejection(401, b"Invalid API key"));
     }
 }

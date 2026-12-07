@@ -61,6 +61,22 @@ const registry = new Map([['local',entry]]);
 const root = {};
 const window = {location:{pathname:'/thread/'+uuid,search:'',hash:''},__codexPlusNativeHostClients:registry,__codexQueryClient:queryClient};
 if (mode==='no-bridge') delete window.__codexPlusNativeHostClients;
+if (mode==='no-registry-with-resolver') {
+  delete window.__codexPlusNativeHostClients;
+  window.__codexPlusResolveLocalHostClient = async (...args) => { assert.equal(args.length, 0); return client; };
+}
+if (mode==='resolver-throws') {
+  delete window.__codexPlusNativeHostClients;
+  window.__codexPlusResolveLocalHostClient = async () => { throw new Error('FAKE_SECRET_RESOLVER must never escape'); };
+}
+if (mode==='resolver-returns-disposed') {
+  delete window.__codexPlusNativeHostClients;
+  window.__codexPlusResolveLocalHostClient = async () => ({...client, disposed:true});
+}
+if (mode==='resolver-returns-remote') {
+  delete window.__codexPlusNativeHostClients;
+  window.__codexPlusResolveLocalHostClient = async () => ({...client, hostId:'remote'});
+}
 if (mode==='remote-host') client.hostId='remote';
 if (mode==='mismatched-entry') entry.hostId='remote';
 if (mode==='disposed') client.disposed=true;
@@ -83,8 +99,9 @@ const document = {body:root,documentElement:{},getElementById:id=>id==='root'?ro
 const context = {window,document,Map,Set,Promise,JSON,Object,Array,Error,setTimeout,clearTimeout};
 (async()=>{
  const report=JSON.parse(await vm.runInNewContext(source,context,{timeout:1000}));
- if (['no-bridge','remote-host','mismatched-entry','disposed','getter-bound'].includes(mode)) {
+ if (['no-bridge','remote-host','mismatched-entry','disposed','getter-bound','resolver-throws','resolver-returns-disposed','resolver-returns-remote'].includes(mode)) {
    assert.equal(report.status,'unavailable'); assert.equal(report.reloadSucceeded,false); assert.equal(calls.length,0);
+   assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_RESOLVER'));
  } else if (mode==='reload-error') {
    assert.equal(report.status,'error'); assert.equal(report.reloadSucceeded,false); assert.equal(calls.length,2); assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_FIXTURE'));
  } else {
@@ -154,6 +171,9 @@ fn native_refresh_refuses_missing_remote_disposed_and_cross_scope_clients() {
         "mismatched-entry",
         "disposed",
         "getter-bound",
+        "resolver-throws",
+        "resolver-returns-disposed",
+        "resolver-returns-remote",
     ] {
         fixture(mode);
     }
@@ -162,6 +182,7 @@ fn native_refresh_refuses_missing_remote_disposed_and_cross_scope_clients() {
 #[test]
 fn native_refresh_uses_only_fixed_rpc_sequence_and_refreshes_exact_global_full_cache() {
     fixture("ready");
+    fixture("no-registry-with-resolver");
     fixture("fiber-query-client");
     fixture("no-thread");
     fixture("temporary-thread");

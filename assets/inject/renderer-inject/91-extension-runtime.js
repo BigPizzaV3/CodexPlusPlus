@@ -386,7 +386,25 @@
     if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
     // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
     codexPlusLastAppScope = scope;
-    return manager.forHost(hostId);
+    const client = manager.forHost(hostId);
+    // 顺手把解析到的本机有效客户端补录到原生 host client 注册表，避免断点捕获失败时
+    // 协作刷新等读注册表的脚本找不到本机运行时（#3520）。
+    if (
+      hostId === "local"
+      && client
+      && client.hostId === "local"
+      && client.disposed !== true
+      && typeof client.sendRequest === "function"
+    ) {
+      const registry = window.__codexPlusNativeHostClients instanceof Map
+        ? window.__codexPlusNativeHostClients
+        : (window.__codexPlusNativeHostClients = new Map());
+      if (!registry.has("local")) {
+        const ref = typeof WeakRef === "function" ? new WeakRef(client) : { deref: () => client };
+        registry.set("local", { hostId: "local", getterBound: false, ref });
+      }
+    }
+    return client;
   }
 
   function installCodexThreadContextObserver() {
@@ -518,6 +536,17 @@
 
   function installCodexPlusBuiltinServices() {
     window.__codexPlusSessionsCall = codexPlusSessionsCall;
+    // 同进程的注入脚本（协作页 MCP 刷新）在断点捕获失败时回退解析本机运行时（issue #3520）：
+    // 严格锁死仅解析 "local"（不接收外部 hostId 参数），只校验并返回有效本机客户端。
+    window.__codexPlusResolveLocalHostClient = async () => {
+      const client = await codexPlusAppServerClient("local");
+      return client
+        && client.hostId === "local"
+        && client.disposed !== true
+        && typeof client.sendRequest === "function"
+        ? client
+        : null;
+    };
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
       if (name === "ask") return codexPlusAsk(params || {});
