@@ -282,9 +282,14 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
 
     let (engine, renderer, base_css) = dream_skin_target_assets(settings);
     let managed_css = managed_dream_skin_css(settings);
+    let adjust_css = dream_skin_wallpaper_adjust_css(settings);
     // 原生 shell 兼容属于基础主题：内置图片和没有 Safe CSS 的图片也必须可达。
     let native_shell_css = include_str!("../../../assets/inject/dream-skin-native-shell-compat.css");
-    let css = format!("{base_css}\n{native_shell_css}\n{managed_css}");
+    let css = if adjust_css.is_empty() {
+        format!("{base_css}\n{native_shell_css}\n{managed_css}")
+    } else {
+        format!("{base_css}\n{native_shell_css}\n{managed_css}\n{adjust_css}")
+    };
     let theme = dream_skin_theme_json(settings);
     let style_revision = dream_skin_content_signature(css.as_bytes());
     let payload_revision =
@@ -368,6 +373,53 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
         serde_json::to_string(&payload_revision).unwrap(),
     );
     payload
+}
+
+/// 壁纸模糊、缩放与偏移偏好 CSS（#3234）：全为默认/未设置时返回空串，保证现有用户外观和签名不变。
+fn dream_skin_wallpaper_adjust_css(settings: &BackendSettings) -> String {
+    let blur = settings.codex_app_dream_skin_wallpaper_blur.unwrap_or(0).min(24);
+    let scale = settings
+        .codex_app_dream_skin_wallpaper_scale
+        .unwrap_or(100)
+        .clamp(100, 200);
+    let offset_x = settings.codex_app_dream_skin_wallpaper_offset_x.map(|v| v.min(100));
+    let offset_y = settings.codex_app_dream_skin_wallpaper_offset_y.map(|v| v.min(100));
+    if blur == 0 && scale == 100 && offset_x.is_none() && offset_y.is_none() {
+        return String::new();
+    }
+    let mut rules = Vec::new();
+    let pos_x = offset_x.unwrap_or(50);
+    let pos_y = offset_y.unwrap_or(50);
+    if offset_x.is_some() || offset_y.is_some() {
+        rules.push(format!(
+            "html[data-dream-skin=\"active\"] {{ --ds-art-position: {pos_x}% {pos_y}% !important; --dream-skin-art-position: {pos_x}% {pos_y}% !important; }}"
+        ));
+    }
+    if blur > 0 || scale > 100 {
+        // 模糊时适当微放大边缘，防止四周露白边；用户自己调了更大缩放时以用户值为准。
+        let auto_edge_scale = if blur > 0 { 1.0 + (blur as f64) * 0.004 } else { 1.0 };
+        let scale_factor = ((scale as f64) / 100.0).max(auto_edge_scale);
+        let filter_decl = if blur > 0 {
+            format!("filter: blur({blur}px) !important;")
+        } else {
+            String::new()
+        };
+        rules.push(format!(
+            "html[data-dream-skin=\"active\"] main:is(.main-surface, [data-app-shell-main-surface], [class*=\"_MainContentSurface_\"])::before, \
+             html[data-dream-skin=\"active\"] main > video[data-codex-plus-ext=\"dream-skin-video\"] {{ \
+             {filter_decl} transform: scale({scale_factor:.3}) !important; transform-origin: {pos_x}% {pos_y}% !important; }}"
+        ));
+        // 宽图模式直接铺在 body 上：用独立的 body::before 承载滤镜与缩放，绝不模糊前景界面文字。
+        rules.push(format!(
+            "html[data-dream-skin=\"active\"][data-dream-art-wide=\"true\"] body {{ background-image: none !important; }} \
+             html[data-dream-skin=\"active\"][data-dream-art-wide=\"true\"] body::before {{ \
+             content: \"\"; position: fixed; inset: 0; z-index: -1; pointer-events: none; \
+             background-image: var(--dream-skin-art); background-position: var(--ds-art-position); \
+             background-size: cover; background-repeat: no-repeat; \
+             {filter_decl} transform: scale({scale_factor:.3}); transform-origin: {pos_x}% {pos_y}%; }}"
+        ));
+    }
+    rules.join("\n")
 }
 
 fn managed_dream_skin_css(settings: &BackendSettings) -> String {
@@ -794,8 +846,14 @@ pub fn dream_skin_art_content_signature(settings: &BackendSettings) -> String {
 
 pub fn dream_skin_runtime_content_signature(settings: &BackendSettings) -> String {
     let (engine, _, css) = dream_skin_target_assets(settings);
+    let adjust_css = dream_skin_wallpaper_adjust_css(settings);
+    let full_css = if adjust_css.is_empty() {
+        css.to_string()
+    } else {
+        format!("{css}\n{adjust_css}")
+    };
     let theme = dream_skin_theme_json(settings);
-    let style_revision = dream_skin_content_signature(css.as_bytes());
+    let style_revision = dream_skin_content_signature(full_css.as_bytes());
     dream_skin_target_payload_signature(settings, engine, &style_revision, &theme)
 }
 
@@ -973,6 +1031,24 @@ mod tests {
         settings.codex_app_dream_skin_user_transparency = None;
         let theme: Value = serde_json::from_str(&dream_skin_theme_json(&settings)).unwrap();
         assert_eq!(theme["userTransparency"], 100);
+    }
+
+    #[test]
+    fn dream_skin_wallpaper_adjust_css_is_empty_by_default_and_updates_signature() {
+        let mut settings = BackendSettings::default();
+        settings.codex_app_dream_skin_enabled = true;
+        assert!(dream_skin_wallpaper_adjust_css(&settings).is_empty());
+        let base_sig = dream_skin_runtime_content_signature(&settings);
+
+        settings.codex_app_dream_skin_wallpaper_blur = Some(12);
+        settings.codex_app_dream_skin_wallpaper_scale = Some(125);
+        settings.codex_app_dream_skin_wallpaper_offset_x = Some(30);
+        settings.codex_app_dream_skin_wallpaper_offset_y = Some(70);
+        let css = dream_skin_wallpaper_adjust_css(&settings);
+        assert!(css.contains("blur(12px)"));
+        assert!(css.contains("scale(1.250)"));
+        assert!(css.contains("30% 70%"));
+        assert_ne!(dream_skin_runtime_content_signature(&settings), base_sig);
     }
 
     // 字段名和换算以上游渲染器为准：透出 40% => 面板 alpha .6；没设时回到上游自己的默认。

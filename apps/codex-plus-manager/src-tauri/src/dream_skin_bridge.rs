@@ -47,6 +47,7 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
             with_overview(serde_json::to_value(result)?)
         }
         "transparency" => set_transparency(payload.get("value")).await?,
+        "wallpaperAdjust" => set_wallpaper_adjust(&payload).await?,
         "load" => match draft_for_key(&text("key")) {
             Ok(draft) => json!({ "status": "ok", "message": "", "config": draft.config, "builtin": draft.builtin }),
             Err(error) => json!({ "status": "failed", "message": format!("读取主题失败：{error}") }),
@@ -91,7 +92,7 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
         other => anyhow::bail!("不支持的皮肤操作：{other}"),
     };
     // 开关、当前主题都存在设置里：让管理器界面跟着刷新。
-    if matches!(action, "activate" | "restore" | "save" | "rename" | "delete" | "transparency") {
+    if matches!(action, "activate" | "restore" | "save" | "rename" | "delete" | "transparency" | "wallpaperAdjust") {
         codex_plus_core::settings::notify_external_settings_change();
     }
     Ok(value)
@@ -165,6 +166,12 @@ fn overview() -> Value {
         "enhancementsEnabled": settings.enhancements_enabled,
         "activeName": settings.codex_app_dream_skin_theme_config.name,
         "userTransparency": settings.codex_app_dream_skin_user_transparency,
+        "wallpaperAdjust": {
+            "blur": settings.codex_app_dream_skin_wallpaper_blur,
+            "scale": settings.codex_app_dream_skin_wallpaper_scale,
+            "offsetX": settings.codex_app_dream_skin_wallpaper_offset_x,
+            "offsetY": settings.codex_app_dream_skin_wallpaper_offset_y,
+        },
         // 只有 dream-skin 引擎认这个偏好；雪境、玻璃视界、赛博主题等引擎不读它。
         "transparencySupported": codex_plus_core::assets::dream_skin_target_engine(&settings) == "dream-skin",
         "themes": themes,
@@ -175,7 +182,7 @@ fn overview() -> Value {
 fn with_overview(mut value: Value) -> Value {
     let fresh = overview();
     if let (Some(target), Some(source)) = (value.as_object_mut(), fresh.as_object()) {
-        for key in ["enabled", "paused", "enhancementsEnabled", "activeName", "userTransparency", "transparencySupported", "themes"] {
+        for key in ["enabled", "paused", "enhancementsEnabled", "activeName", "userTransparency", "wallpaperAdjust", "transparencySupported", "themes"] {
             target.insert(key.to_string(), source[key].clone());
         }
     }
@@ -287,6 +294,58 @@ fn transparency_patch_value(value: Option<&Value>) -> anyhow::Result<Value> {
             .map(Value::from)
             .ok_or_else(|| anyhow::anyhow!("壁纸透出必须是 0–100 的数字")),
     }
+}
+
+/// 壁纸模糊、缩放、偏移调节（#3234）：存进本机设置并在皮肤开启时实时热更新。
+async fn set_wallpaper_adjust(payload: &Value) -> anyhow::Result<Value> {
+    let parse_opt = |key: &str, f: fn(&Value) -> Option<Value>, err: &str| -> anyhow::Result<Value> {
+        match payload.get(key) {
+            None | Some(Value::Null) => Ok(Value::Null),
+            Some(raw) => f(raw).ok_or_else(|| anyhow::anyhow!("{err}")),
+        }
+    };
+    let blur = parse_opt(
+        "blur",
+        |v| codex_plus_core::settings::normalize_dream_skin_wallpaper_blur(v).map(Value::from),
+        "壁纸模糊必须是 0–24 的数字",
+    )?;
+    let scale = parse_opt(
+        "scale",
+        |v| codex_plus_core::settings::normalize_dream_skin_wallpaper_scale(v).map(Value::from),
+        "壁纸缩放必须是 100–200 的数字",
+    )?;
+    let offset_x = parse_opt(
+        "offsetX",
+        |v| codex_plus_core::settings::normalize_dream_skin_user_transparency(v).map(Value::from),
+        "水平偏移必须是 0–100 的数字",
+    )?;
+    let offset_y = parse_opt(
+        "offsetY",
+        |v| codex_plus_core::settings::normalize_dream_skin_user_transparency(v).map(Value::from),
+        "垂直偏移必须是 0–100 的数字",
+    )?;
+    let settings = SettingsStore::default().update(json!({
+        "codexAppDreamSkinWallpaperBlur": blur,
+        "codexAppDreamSkinWallpaperScale": scale,
+        "codexAppDreamSkinWallpaperOffsetX": offset_x,
+        "codexAppDreamSkinWallpaperOffsetY": offset_y,
+    }))?;
+    let live = settings.enhancements_enabled
+        && settings.codex_app_dream_skin_enabled
+        && !settings.codex_app_dream_skin_paused;
+    if !live {
+        return Ok(with_overview(json!({ "status": "ok", "message": "已保存，打开皮肤后生效。" })));
+    }
+    let (debug_port, helper_port) = launch_ports();
+    let result = match codex_plus_core::dream_skin_runtime::apply_dream_skin_live(debug_port, helper_port).await {
+        Ok(_) => json!({ "status": "ok", "message": "" }),
+        Err(error) => json!({
+            "status": "pending_restart",
+            "message": format!("已保存，重启 Codex 后生效；当前无法实时应用：{error}"),
+            "savedForNextLaunch": true,
+        }),
+    };
+    Ok(with_overview(result))
 }
 
 /// 保存自定义主题：媒体只认页面上传的文件内容，没传就沿用主题库里这个主题现有的媒体

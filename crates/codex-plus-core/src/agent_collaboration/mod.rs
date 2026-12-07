@@ -783,6 +783,38 @@ impl Store {
         })
     }
 
+    /// 批量删除已结束的历史任务记录（#3521）。仍在排队或执行中的任务不允许删除。
+    pub fn delete_tasks(&self, ids: &[String]) -> anyhow::Result<usize> {
+        let targets: std::collections::HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            bail!("请先选择要删除的任务记录");
+        }
+        self.with_state(|state| {
+            let mut matched_active = false;
+            let before = state.tasks.len();
+            state.tasks.retain(|task| {
+                if !targets.contains(task.id.as_str()) {
+                    return true;
+                }
+                if !is_terminal(&task.status) {
+                    matched_active = true;
+                    return true;
+                }
+                false
+            });
+            let deleted = before - state.tasks.len();
+            if deleted == 0 && matched_active {
+                bail!("正在执行或排队中的任务无法删除，请先取消后再删");
+            }
+            Ok(deleted)
+        })
+    }
+
     pub fn worker_should_stop(&self, id: &str) -> anyhow::Result<bool> {
         self.with_state(|state| {
             let task = state
@@ -1040,5 +1072,56 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
             task.progress = "执行进程已失联".to_string();
             task.updated_at_ms = timestamp;
         }
+    }
+}
+
+#[cfg(test)]
+mod delete_tasks_tests {
+    use super::*;
+
+    #[test]
+    fn delete_tasks_removes_only_terminal_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("collab.json"));
+        let mut cfg = store.config().unwrap();
+        cfg.enabled = true;
+        for agent in &mut cfg.agents {
+            agent.enabled = true;
+        }
+        store.save_config(cfg).unwrap();
+
+        let dir = temp.path().to_string_lossy().to_string();
+        let finished = store
+            .submit(TaskRequest {
+                agent_id: "codex".into(),
+                prompt: "done task".into(),
+                cwd: dir.clone(),
+                continue_task_id: None,
+            })
+            .unwrap();
+        store
+            .finish(&finished.id, "completed", "ok", "", "sess-1")
+            .unwrap();
+
+        let running = store
+            .submit(TaskRequest {
+                agent_id: "codex".into(),
+                prompt: "still running".into(),
+                cwd: dir,
+                continue_task_id: None,
+            })
+            .unwrap();
+
+        // 只选运行中任务时应拒绝删除。
+        assert!(store.delete_tasks(&[running.id.clone()]).is_err());
+
+        // 混合选择时仅删已结束任务，保留运行中任务。
+        let deleted = store
+            .delete_tasks(&[finished.id.clone(), running.id.clone()])
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let remaining = store.snapshot().unwrap()["tasks"].as_array().unwrap().clone();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], running.id);
     }
 }

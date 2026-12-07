@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, ArrowRightLeft, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FolderOpen, Loader2, Play, RefreshCw, Square } from "lucide-react";
+import { AlertTriangle, ArrowRightLeft, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FolderOpen, Loader2, Play, RefreshCw, Square, Trash2 } from "lucide-react";
+import { appConfirm } from "./app-dialog";
 import { TopbarActions } from "./TopbarActions";
 import { AppSelect } from "./AppSelect";
 import { Switch } from "./gateway-ui";
@@ -109,6 +110,8 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const [cwd, setCwd] = useState(defaultCwd);
   const [prompt, setPrompt] = useState("");
   const [selectedId, setSelectedId] = useState("");
+  const [batchMode, setBatchMode] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [continueTaskId, setContinueTaskId] = useState("");
   const [mcpConfig, setMcpConfig] = useState<McpConfig | null>(null);
   const [mcpLoading, setMcpLoading] = useState(false);
@@ -138,6 +141,8 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     }
     setSelectedId((current) => next.tasks.some((task) => task.id === current)
       ? current : [...next.tasks].sort((a, b) => b.createdAtMs - a.createdAtMs)[0]?.id ?? "");
+    const deletableSet = new Set(next.tasks.filter((task) => !unfinished(task)).map((task) => task.id));
+    setCheckedIds((current) => current.filter((id) => deletableSet.has(id)));
   }, []);
 
   const refresh = useCallback(async () => {
@@ -611,14 +616,128 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       </section>
 
       <section className="agent-collaboration-section" aria-labelledby="agent-collaboration-tasks-title">
-        <div className="agent-collaboration-section-head"><div><h2 id="agent-collaboration-tasks-title">{t("任务与结果")} <span className="agent-collaboration-count">{tasks.length}</span></h2><p role="status">{hasUnfinishedTasks ? t("任务执行期间每 2 秒更新状态。") : t("每 10 秒检查新任务，可接收其他客户端派发的任务。")}</p>{agentLoads.length > 0 && <p className="agent-collaboration-hint" aria-label={t("各 Agent 并发情况")}>{agentLoads.map(({ agent, state }) => tf("{0}：执行中 {1}/{2}，排队 {3}", [agent.name, state.running, state.concurrency, state.queued])).join(t("；"))}</p>}</div></div>
+        <div className="agent-collaboration-section-head">
+          <div>
+            <h2 id="agent-collaboration-tasks-title">{t("任务与结果")} <span className="agent-collaboration-count">{tasks.length}</span></h2>
+            <p role="status">{hasUnfinishedTasks ? t("任务执行期间每 2 秒更新状态。") : t("每 10 秒检查新任务，可接收其他客户端派发的任务。")}</p>
+            {agentLoads.length > 0 && <p className="agent-collaboration-hint" aria-label={t("各 Agent 并发情况")}>{agentLoads.map(({ agent, state }) => tf("{0}：执行中 {1}/{2}，排队 {3}", [agent.name, state.running, state.concurrency, state.queued])).join(t("；"))}</p>}
+          </div>
+          {tasks.some((task) => !unfinished(task)) ? (
+            <div className="agent-collaboration-batch-bar">
+              {batchMode ? (
+                <>
+                  <button
+                    type="button"
+                    className="cx-secondary"
+                    disabled={Boolean(busy)}
+                    onClick={() => {
+                      const finishedIds = tasks.filter((task) => !unfinished(task)).map((task) => task.id);
+                      setCheckedIds(checkedIds.length === finishedIds.length ? [] : finishedIds);
+                    }}
+                  >
+                    {checkedIds.length === tasks.filter((task) => !unfinished(task)).length ? t("取消全选") : t("全选已结束")}
+                  </button>
+                  <button
+                    type="button"
+                    className="cx-secondary agent-collaboration-danger-btn"
+                    disabled={Boolean(busy) || checkedIds.length === 0}
+                    onClick={() => {
+                      void appConfirm(tf("确认删除选中的 {0} 条历史任务记录吗？此操作不可撤销。", [checkedIds.length]), {
+                        title: t("批量删除任务记录"),
+                        confirmText: t("删除"),
+                        danger: true,
+                      }).then((ok) => {
+                        if (!ok) return;
+                        const count = checkedIds.length;
+                        void mutate("delete_tasks", { ids: checkedIds }, () => {
+                          setCheckedIds([]);
+                          setBatchMode(false);
+                          setNotice(tf("已删除 {0} 条任务记录。", [count]));
+                        });
+                      });
+                    }}
+                  >
+                    <Trash2 size={13} />{tf("删除所选（{0}）", [checkedIds.length])}
+                  </button>
+                  <button type="button" className="cx-secondary" disabled={Boolean(busy)} onClick={() => { setBatchMode(false); setCheckedIds([]); }}>
+                    {t("完成")}
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="cx-secondary" disabled={Boolean(busy)} onClick={() => setBatchMode(true)}>
+                  <Trash2 size={13} />{t("批量删除")}
+                </button>
+              )}
+            </div>
+          ) : null}
+        </div>
         {!tasks.length ? <div className="agent-collaboration-empty">{t("还没有子 Agent 任务。接入后，在 Codex 对话中分派第一个任务。")}</div> : <div className="agent-collaboration-task-workspace">
           <ul className="agent-collaboration-task-list" aria-label={t("协作任务")}>
-            {tasks.map((task) => <li key={task.id}><button type="button" className="agent-collaboration-task-select" aria-pressed={task.id === selectedId} onClick={() => setSelectedId(task.id)}><span className="agent-collaboration-task-title"><strong>{agentName(task.agentId)}</strong><span className="agent-collaboration-status" data-status={task.status}>{statusLabel(task.status)}</span></span><span className="agent-collaboration-task-prompt">{task.prompt}</span><small>{task.parentTaskId ? tf("{0} · 续聊", [formatTime(task.createdAtMs)]) : formatTime(task.createdAtMs)}</small></button></li>)}
+            {tasks.map((task) => {
+              const active = unfinished(task);
+              const checked = checkedIds.includes(task.id);
+              const toggleCheck = () => {
+                if (active) return;
+                setCheckedIds((current) => current.includes(task.id) ? current.filter((id) => id !== task.id) : [...current, task.id]);
+              };
+              return (
+                <li key={task.id} className={batchMode ? "agent-collaboration-task-row-batch" : undefined}>
+                  {batchMode ? (
+                    <input
+                      type="checkbox"
+                      className="agent-collaboration-task-check"
+                      checked={checked}
+                      disabled={active || Boolean(busy)}
+                      title={active ? t("运行中或排队中的任务不可删除") : t("选择此任务")}
+                      aria-label={tf("选择任务 {0}", [task.prompt.slice(0, 24)])}
+                      onChange={toggleCheck}
+                    />
+                  ) : null}
+                  <button
+                    type="button"
+                    className="agent-collaboration-task-select"
+                    aria-pressed={task.id === selectedId}
+                    onClick={() => {
+                      if (batchMode) toggleCheck();
+                      setSelectedId(task.id);
+                    }}
+                  >
+                    <span className="agent-collaboration-task-title"><strong>{agentName(task.agentId)}</strong><span className="agent-collaboration-status" data-status={task.status}>{statusLabel(task.status)}</span></span>
+                    <span className="agent-collaboration-task-prompt">{task.prompt}</span>
+                    <small>{task.parentTaskId ? tf("{0} · 续聊", [formatTime(task.createdAtMs)]) : formatTime(task.createdAtMs)}</small>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
           {selected && <div className="agent-collaboration-task-detail" key={selected.id}>
             <div className="agent-collaboration-detail-head"><div><h3>{agentName(selected.agentId)}</h3><span className="agent-collaboration-status" data-status={selected.status} role="status">{selected.cancelRequested && unfinished(selected) ? t("正在取消…") : statusLabel(selected.status)}</span></div><div className="agent-collaboration-detail-actions">
-              {unfinished(selected) ? <button type="button" className="cx-secondary" disabled={Boolean(busy) || selected.cancelRequested} onClick={() => void mutate("cancel", { id: selected.id }, () => setNotice(t("已请求取消任务，状态将在任务停止后更新。")))}><Square size={13} />{busy === "cancel" || selected.cancelRequested ? t("正在取消…") : t("取消任务")}</button> : selected.status === "completed" && Boolean(selected.sessionId) && <button type="button" className="cx-secondary" disabled={Boolean(busy)} onClick={() => continueTask(selected)}>{t("继续该任务")}</button>}
+              {unfinished(selected) ? (
+                <button type="button" className="cx-secondary" disabled={Boolean(busy) || selected.cancelRequested} onClick={() => void mutate("cancel", { id: selected.id }, () => setNotice(t("已请求取消任务，状态将在任务停止后更新。")))}><Square size={13} />{busy === "cancel" || selected.cancelRequested ? t("正在取消…") : t("取消任务")}</button>
+              ) : (
+                <>
+                  {selected.status === "completed" && Boolean(selected.sessionId) ? (
+                    <button type="button" className="cx-secondary" disabled={Boolean(busy)} onClick={() => continueTask(selected)}>{t("继续该任务")}</button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="cx-secondary"
+                    disabled={Boolean(busy)}
+                    onClick={() => {
+                      void appConfirm(t("确认删除这条历史任务记录吗？此操作不可撤销。"), {
+                        title: t("删除任务记录"),
+                        confirmText: t("删除"),
+                        danger: true,
+                      }).then((ok) => {
+                        if (!ok) return;
+                        void mutate("delete_tasks", { ids: [selected.id] }, () => setNotice(t("已删除任务记录。")));
+                      });
+                    }}
+                  >
+                    <Trash2 size={13} />{t("删除记录")}
+                  </button>
+                </>
+              )}
             </div></div>
             <dl className="agent-collaboration-task-meta"><dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd><dt>{t("任务 ID")}</dt><dd>{selected.id}</dd><dt>{t("更新时间")}</dt><dd>{formatTime(selected.updatedAtMs)}</dd>{selected.sessionId && <><dt>{t("会话 ID")}</dt><dd>{selected.sessionId}</dd></>}{selected.parentTaskId && <><dt>{t("接续任务")}</dt><dd>{selected.parentTaskId}</dd></>}</dl>
             <div className="agent-collaboration-output">

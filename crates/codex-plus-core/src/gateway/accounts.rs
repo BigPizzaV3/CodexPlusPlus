@@ -239,6 +239,45 @@ pub fn account_from_tokens(tokens: &Value) -> anyhow::Result<ChatGptAccount> {
     })
 }
 
+/// 从粘贴的 `auth.json`（或直接包含 `access_token`/`refresh_token`/`id_token` 的 JSON）解析
+/// ChatGPT 订阅账号（#2757、#1478）。拒绝虚拟本地账号假 token。
+pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("请粘贴 auth.json 的完整 JSON 内容");
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|error| anyhow::anyhow!("auth.json 不是合法的 JSON：{error}"))?;
+    let tokens = parsed
+        .get("tokens")
+        .filter(|value| value.is_object())
+        .unwrap_or(&parsed);
+    if crate::chatgpt_compat::is_local_login_tokens(tokens)
+        || tokens.get("refresh_token").and_then(Value::as_str) == Some("local-refresh")
+    {
+        bail!("这是 Codex++ 本地虚拟账号的占位凭据，不能导入为 ChatGPT 订阅账号");
+    }
+    let mut account = account_from_tokens(tokens)?;
+    if account.account_id.is_empty()
+        && let Some(id) = tokens
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        account.account_id = id.to_string();
+        if let Ok(mut doc) = serde_json::from_str::<Value>(&account.auth_contents) {
+            if let Some(obj) = doc.get_mut("tokens").and_then(Value::as_object_mut) {
+                obj.insert("account_id".to_string(), json!(id));
+            }
+            if let Ok(updated) = serde_json::to_string_pretty(&doc) {
+                account.auth_contents = updated;
+            }
+        }
+    }
+    Ok(account)
+}
+
 /// 登录得到的账号做成网关供应商（官方通道，Responses 协议，没有地址和 Key）。
 pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfile {
     let plan = match account.plan.as_str() {
@@ -2927,5 +2966,46 @@ mod tests {
         assert!(fresh.contains("登录成功"), "{fresh}");
         let params = waiting.await.unwrap().unwrap();
         assert_eq!(params["code"], "c1");
+    }
+
+    #[test]
+    fn account_from_auth_json_parses_standard_and_rejects_local_fake_tokens() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            json!({
+                "email": "paste@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "acct-paste-1",
+                    "chatgpt_plan_type": "plus"
+                }
+            })
+            .to_string(),
+        );
+        let id_token = format!("{header}.{payload}.sig");
+        let raw = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "at-real",
+                "refresh_token": "rt-real",
+                "id_token": id_token,
+                "account_id": "acct-paste-1"
+            }
+        })
+        .to_string();
+        let account = account_from_auth_json(&raw).unwrap();
+        assert_eq!(account.email, "paste@example.com");
+        assert_eq!(account.plan, "plus");
+        assert_eq!(account.account_id, "acct-paste-1");
+        assert!(account.auth_contents.contains(GATEWAY_OWNED_MARKER));
+
+        let fake = json!({
+            "tokens": {
+                "access_token": "at-fake",
+                "refresh_token": "local-refresh",
+                "id_token": id_token
+            }
+        })
+        .to_string();
+        assert!(account_from_auth_json(&fake).is_err());
     }
 }
