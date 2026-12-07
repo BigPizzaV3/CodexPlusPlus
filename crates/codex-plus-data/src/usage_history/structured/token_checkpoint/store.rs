@@ -1,11 +1,16 @@
 use super::{Checkpoint, FileState, Observation, UsageEvent};
+use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Result, ensure};
 use chrono::NaiveDate;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashSet},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -305,17 +310,23 @@ impl Store {
 
     #[cfg(test)]
     pub(super) fn observations(&self, source: &[u8]) -> Result<Vec<UsageEvent>> {
-        self.read_observations(source, None)
+        self.read_observations(source, None, None)
     }
 
-    fn read_observations(&self, source: &[u8], from: Option<&str>) -> Result<Vec<UsageEvent>> {
+    fn read_observations(
+        &self,
+        source: &[u8],
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<UsageEvent>> {
         let mut stmt = self.db.prepare(
             "SELECT o.event_id, s.session, o.payload, o.original_id, o.position FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
              JOIN token_sessions s ON s.id = o.session_id
-             WHERE t.source = ?1 AND (?2 IS NULL OR o.day >= ?2) ORDER BY o.position",
+             WHERE t.source = ?1 AND (?2 IS NULL OR o.day >= ?2)
+                 AND (?3 IS NULL OR o.day <= ?3) ORDER BY o.position",
         )?;
-        let mut rows = stmt.query(params![source, from])?;
+        let mut rows = stmt.query(params![source, from, to])?;
         let mut observations = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_blob()?.try_into()?;
@@ -329,25 +340,26 @@ impl Store {
     pub(super) fn projection_source(
         &self,
         source: &[u8],
-        cutoff: NaiveDate,
+        days: (NaiveDate, Option<NaiveDate>),
         remaining_events: usize,
     ) -> Result<Option<(i64, FileState)>> {
         let read = self.db.unchecked_transaction()?;
         let Some((revision, mut state)) = self.checkpoint(source)? else {
             return Ok(None);
         };
-        let day = cutoff.to_string();
+        let day = days.0.to_string();
+        let to = days.1.map(|day| day.to_string());
         let count: usize = self.db.query_row(
             "SELECT COUNT(*) FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
-             WHERE t.source = ?1 AND o.day >= ?2",
-            params![source, day],
+             WHERE t.source = ?1 AND o.day >= ?2 AND (?3 IS NULL OR o.day <= ?3)",
+            params![source, day, to],
             |row| row.get(0),
         )?;
         if count > remaining_events {
             return Ok(None);
         }
-        state.events = self.read_observations(source, Some(&day))?;
+        state.events = self.read_observations(source, Some(&day), to.as_deref())?;
         // 逐日跨越保留边界时，持久观察的旧累计水位仍参与分段前缀解析。
         let expired: Option<Vec<u8>> = self
             .db
@@ -372,5 +384,96 @@ impl Store {
         }
         read.commit()?;
         Ok(Some((revision, state)))
+    }
+
+    pub(super) fn retained_archives(
+        &self,
+        home: &Path,
+        present: &HashSet<PathBuf>,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<(BTreeSet<PathBuf>, usize)> {
+        let root = home.join("archived_sessions");
+        let prefix = root.join("_");
+        let prefix = prefix
+            .as_os_str()
+            .as_encoded_bytes()
+            .strip_suffix(b"_")
+            .unwrap();
+        let mut statement = self.db.prepare(
+            "SELECT source FROM token_sources
+             WHERE substr(source, 1, ?1) = ?2 AND id IN (
+                 SELECT source_id FROM token_observations WHERE day >= ?3 AND day <= ?4
+             )",
+        )?;
+        let mut rows = statement.query(params![
+            prefix.len(),
+            prefix,
+            from.to_string(),
+            to.to_string()
+        ])?;
+        let mut result = BTreeSet::new();
+        let mut unavailable = 0;
+        let active_ids = present
+            .iter()
+            .filter_map(|path| rollout_id(path))
+            .collect::<HashSet<_>>();
+        let mut catalog = None;
+        while let Some(row) = rows.next()? {
+            let source = row.get_ref(0)?.as_blob()?;
+            let Ok(filename) = std::str::from_utf8(&source[prefix.len()..]) else {
+                continue;
+            };
+            let path = root.join(filename);
+            if path.parent() != Some(&root) || path.as_os_str().as_encoded_bytes() != source {
+                continue;
+            }
+            let Some(id) = rollout_id(&path).filter(|id| !active_ids.contains(id)) else {
+                continue;
+            };
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => continue,
+            }
+            if catalog.is_none() {
+                let db_path = codex_plus_core::codex_sqlite::codex_session_db_path_from_home(home);
+                if !db_path.try_exists()? {
+                    break;
+                }
+                let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                db.busy_timeout(BUSY_TIMEOUT)?;
+                catalog = Some(db);
+            }
+            // 原生目录仍明确登记同一归档时才使用已提交的观察；删除或任何已发现的副本优先。
+            let db = catalog.as_ref().unwrap();
+            let mut lookup = db.prepare_cached(
+                "SELECT rollout_path FROM threads WHERE id = ?1 AND archived = 1",
+            )?;
+            let recorded: Option<String> = lookup
+                .query_row([id.to_string()], |r| r.get(0))
+                .optional()?;
+            if recorded
+                .as_deref()
+                .and_then(|name| Path::new(name).file_name())
+                == path.file_name()
+            {
+                if self.checkpoint(source)?.is_some_and(|(_, state)| {
+                    state.stamp.is_some()
+                        && !state.session.is_empty()
+                        && !state.resume_pending
+                        && !state.skipping
+                        && !state.invalid_counts
+                        && !state.identity_conflict
+                        && !state.rollout_out_of_order
+                        && state.issues == 0
+                }) {
+                    result.insert(path);
+                } else {
+                    unavailable += 1;
+                }
+            }
+        }
+        Ok((result, unavailable))
     }
 }
