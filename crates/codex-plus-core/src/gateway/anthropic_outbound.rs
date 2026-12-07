@@ -680,6 +680,10 @@ impl ResponsesSseToAnthropicSse {
                 .and_then(Value::as_u64)
                 .is_some(),
             reasoning_tokens: usage.reasoning_tokens,
+            service_tier: response
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         });
         let stop_reason = stop_reason(response, self.emitted_tool_use);
         push_event(

@@ -9203,14 +9203,7 @@ fn current_skills_payload(manager: &codex_plus_core::skills::SkillsManager) -> S
 }
 
 pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager {
-    let manager = codex_plus_core::skills::SkillsManager::new(
-        codex_plus_core::paths::default_skills_source_dir(),
-        codex_plus_core::paths::default_skill_backups_dir(),
-        codex_plus_core::paths::default_skills_state_path(),
-        codex_plus_core::codex_home::default_codex_home_dir(),
-    )
-    // Claude Code 与 Grok 都按 `<dir>/<id>/SKILL.md` 读 Skill，可以同一份源软链过去。
-    .with_agent_dirs(vec![
+    let mut agent_dirs = vec![
         (
             "claude".to_string(),
             codex_plus_core::tools::default_claude_home_dir().join("skills"),
@@ -9219,7 +9212,30 @@ pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager
             "grok".to_string(),
             codex_plus_core::grok_config::default_grok_home_dir().join("skills"),
         ),
-    ]);
+    ];
+    // 扩展支持更多已安装 Agent 的 Skills 目录（#2983）：DeepSeek Harness / OpenCode / Cursor / Windsurf。
+    if let Some(base) = codex_plus_core::user_dirs::BaseDirs::new() {
+        let home = base.home_dir();
+        let candidates = [
+            ("dsh", home.join(".dsh"), home.join(".dsh").join("skills")),
+            ("opencode", home.join(".config").join("opencode"), home.join(".config").join("opencode").join("skills")),
+            ("cursor", home.join(".cursor"), home.join(".cursor").join("skills")),
+            ("windsurf", home.join(".codeium").join("windsurf"), home.join(".codeium").join("windsurf").join("skills")),
+        ];
+        for (id, root, skills_dir) in candidates {
+            if root.is_dir() {
+                agent_dirs.push((id.to_string(), skills_dir));
+            }
+        }
+    }
+    let manager = codex_plus_core::skills::SkillsManager::new(
+        codex_plus_core::paths::default_skills_source_dir(),
+        codex_plus_core::paths::default_skill_backups_dir(),
+        codex_plus_core::paths::default_skills_state_path(),
+        codex_plus_core::codex_home::default_codex_home_dir(),
+    )
+    // 多个 Agent 均按 `<dir>/<id>/SKILL.md` 读 Skill，同一份源软链过去。
+    .with_agent_dirs(agent_dirs);
     let shared = std::env::var_os("CODEX_PLUS_SHARED_SKILLS_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| codex_plus_core::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".agents").join("skills")));
@@ -9242,6 +9258,10 @@ pub async fn set_skill_enabled_for(
         let name = match agent.as_str() {
             "claude" => "Claude Code",
             "grok" => "Grok",
+            "dsh" => "DeepSeek Harness",
+            "opencode" => "OpenCode",
+            "cursor" => "Cursor",
+            "windsurf" => "Windsurf",
             _ => "Codex",
         };
         let result = manager.set_enabled_for(agent.trim(), id.trim(), enabled);
