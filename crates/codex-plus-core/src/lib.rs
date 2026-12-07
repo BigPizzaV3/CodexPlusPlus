@@ -119,6 +119,7 @@ pub mod script_market;
 pub mod session_names;
 pub mod side_chat;
 pub mod session_tuning;
+pub mod requirements_lock;
 pub mod settings;
 pub mod settings_catalog;
 pub mod skills;

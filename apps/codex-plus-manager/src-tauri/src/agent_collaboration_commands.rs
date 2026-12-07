@@ -67,6 +67,21 @@ pub async fn agent_collaboration_request(
                     store.cancel(id)?;
                     None
                 }
+                "delete_tasks" => {
+                    let ids: Vec<String> = payload
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    store.delete_tasks(&ids)?;
+                    None
+                }
                 _ => bail!("不支持的协作操作"),
             };
             let mut snapshot = store.snapshot()?;

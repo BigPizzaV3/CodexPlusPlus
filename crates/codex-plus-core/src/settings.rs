@@ -1605,6 +1605,38 @@ pub struct BackendSettings {
         deserialize_with = "deserialize_dream_skin_user_transparency"
     )]
     pub codex_app_dream_skin_user_transparency: Option<u8>,
+    /// 皮肤壁纸模糊半径（#3234）：0–24 px，None 或 0 表示不额外模糊。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperBlur",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_blur"
+    )]
+    pub codex_app_dream_skin_wallpaper_blur: Option<u8>,
+    /// 皮肤壁纸缩放比例（#3234）：100–200%，None 或 100 表示原始尺寸。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperScale",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_scale"
+    )]
+    pub codex_app_dream_skin_wallpaper_scale: Option<u16>,
+    /// 皮肤壁纸水平偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetX",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_x: Option<u8>,
+    /// 皮肤壁纸垂直偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetY",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_y: Option<u8>,
     #[serde(rename = "codexGoalsEnabled", default)]
     pub codex_goals_enabled: bool,
     #[serde(rename = "weixinConnectEnabled", default)]
@@ -1864,6 +1896,10 @@ impl Default for BackendSettings {
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
             codex_app_dream_skin_user_transparency: None,
+            codex_app_dream_skin_wallpaper_blur: None,
+            codex_app_dream_skin_wallpaper_scale: None,
+            codex_app_dream_skin_wallpaper_offset_x: None,
+            codex_app_dream_skin_wallpaper_offset_y: None,
             codex_goals_enabled: false,
             weixin_connect_enabled: false,
             weixin_connect_base_url: default_weixin_connect_base_url(),
@@ -2607,12 +2643,38 @@ pub fn normalize_dream_skin_user_transparency(value: &Value) -> Option<u8> {
     Some(number.round().clamp(0.0, 100.0) as u8)
 }
 
+/// 皮肤壁纸模糊半径（#3234）：限制在 0–24 px。
+pub fn normalize_dream_skin_wallpaper_blur(value: &Value) -> Option<u8> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(0.0, 24.0) as u8)
+}
+
+/// 皮肤壁纸缩放比例（#3234）：限制在 100–200%。
+pub fn normalize_dream_skin_wallpaper_scale(value: &Value) -> Option<u16> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(100.0, 200.0) as u16)
+}
+
 /// 手改坏的值不能让整份设置读不出来：读不懂就当跟随主题。
 fn deserialize_dream_skin_user_transparency<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Ok(normalize_dream_skin_user_transparency(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_blur<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_blur(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_scale<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_scale(&Value::deserialize(deserializer)?))
 }
 
 fn deserialize_stepwise_max_items<'de, D>(deserializer: D) -> Result<u8, D::Error>

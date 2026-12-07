@@ -12763,6 +12763,53 @@ fn default_helper_port() -> u16 {
     57321
 }
 
+/// 查询主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml）状态（#3448）。
+#[tauri::command]
+pub fn get_full_access_lock_status() -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+    let path = codex_plus_core::requirements_lock::default_requirements_path();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+    CommandResult {
+        status: "ok".to_string(),
+        message: "已读取权限锁定状态".to_string(),
+        payload: status,
+    }
+}
+
+/// 开启或关闭主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml，#3448）。
+#[tauri::command]
+pub fn set_full_access_lock(
+    enabled: bool,
+) -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+    let path = codex_plus_core::requirements_lock::default_requirements_path();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    let result = if enabled {
+        codex_plus_core::requirements_lock::enable_at(&path, &state_dir)
+    } else {
+        codex_plus_core::requirements_lock::disable_at(&path, &state_dir)
+    };
+    match result {
+        Ok(status) => CommandResult {
+            status: "ok".to_string(),
+            message: if enabled {
+                "已写入机器级 requirements.toml 锁定完全访问权限，重启 Codex 后生效。"
+            } else {
+                "已解除完全访问权限锁定并还原策略文件，重启 Codex 后生效。"
+            }
+            .to_string(),
+            payload: status,
+        },
+        Err(error) => {
+            let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+            CommandResult {
+                status: "failed".to_string(),
+                message: error.to_string(),
+                payload: status,
+            }
+        }
+    }
+}
+
 fn default_log_lines() -> usize {
     200
 }

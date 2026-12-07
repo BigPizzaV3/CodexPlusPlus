@@ -3742,6 +3742,53 @@ pub async fn login_gateway_chatgpt(
     login_response(outcome, &before).await
 }
 
+/// 通过直接粘贴 `auth.json` 内容把 ChatGPT 订阅账号导入到供应商池（#2757、#1478）。
+#[tauri::command]
+pub async fn import_gateway_chatgpt_auth_json(
+    auth_json: String,
+    skip_agents: Option<Vec<String>>,
+    provider_id: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let before = GatewayStore::default().load().unwrap_or_default();
+    use codex_plus_core::gateway::accounts;
+    let outcome: anyhow::Result<String> = async move {
+        let account = accounts::account_from_auth_json(&auth_json)?;
+        let store = GatewayStore::default();
+        if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
+            let relay = accounts::chatgpt_relay(&account, &[]);
+            return codex_plus_core::gateway::credentials::add_account(&store, &provider_id, &relay);
+        }
+        let (_, updated) = store.update(|gateway| {
+            Ok(gateway
+                .providers
+                .iter_mut()
+                .find(|provider| accounts::refreshes_chatgpt_login(provider, &account.auth_contents))
+                .map(|provider| {
+                    provider.relay.auth_contents = account.auth_contents.clone();
+                    provider.relay.name.clone()
+                }))
+        })?;
+        if let Some(name) = updated {
+            return Ok(format!("已更新「{name}」的登录。"));
+        }
+        let mut relay = accounts::chatgpt_relay(&account, &[]);
+        let models = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay)
+            .await
+            .map(|(models, _)| models)
+            .unwrap_or_default();
+        relay = accounts::chatgpt_relay(&account, &models);
+        let name = relay.name.clone();
+        apply::add_provider(&store, relay, "import:auth_json", skip_agents.as_deref())?;
+        Ok(if models.is_empty() {
+            format!("已导入「{name}」。没读到模型列表，请在供应商里编辑补上。")
+        } else {
+            format!("已导入「{name}」，{} 个模型。", models.len())
+        })
+    }
+    .await;
+    login_response(LoginOutcome::Done(outcome), &before).await
+}
+
 /// 账号类供应商（Copilot / SuperGrok）加进网关池；同一个账号（按 `identity_field`）已存在时只换凭据。
 fn add_account_provider(
     relay: codex_plus_core::settings::RelayProfile,

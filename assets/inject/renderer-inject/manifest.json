@@ -3,7 +3,7 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 846
+      "lines": 851
     },
     {
       "name": "01-registry.js",
@@ -243,7 +243,7 @@
     {
       "name": "96-dream-skin-page.js",
       "description": "Codex++ 设置页的「皮肤」分区：主题库、社区、市场、编辑与恢复",
-      "lines": 634
+      "lines": 743
     },
     {
       "name": "96-builtin-extensions.js",

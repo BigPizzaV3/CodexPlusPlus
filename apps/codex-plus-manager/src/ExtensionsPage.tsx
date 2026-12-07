@@ -72,6 +72,23 @@ export function EnhanceScreen({
   const restartOriginal = useRef(new Map<string, unknown>());
   const [restartBusy, setRestartBusy] = useState(false);
   const [restoringSkin, setRestoringSkin] = useState(false);
+  const [fullAccessLock, setFullAccessLock] = useState<{ locked: boolean; managed: boolean; path: string; hasBackup: boolean; template: string } | null>(null);
+  const [fullAccessBusy, setFullAccessBusy] = useState(false);
+  useEffect(() => {
+    void invoke<{ status: string; locked?: boolean; managed?: boolean; path?: string; hasBackup?: boolean; template?: string }>("get_full_access_lock_status")
+      .then((res) => {
+        if (typeof res?.locked === "boolean") {
+          setFullAccessLock({
+            locked: res.locked,
+            managed: Boolean(res.managed),
+            path: res.path || "",
+            hasBackup: Boolean(res.hasBackup),
+            template: res.template || "",
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
   const onFormChange = (next: BackendSettings) => {
     for (const item of restartItems) {
       const before = builtinSettingValue(form, item.key);
@@ -190,6 +207,48 @@ export function EnhanceScreen({
             disabled={!inventory}
             onChange={(value) => void actions.setUserScriptsSkipNextStart(value)}
             title={t("下次启动跳过拓展")}
+          />
+        </CxCard>
+      </CxSection>
+      <CxSection className="cx-feature-group" id="enhance-group-permissions" title={t("主窗口权限策略")}>
+        <CxCard className="cx-feature-card">
+          <FeatureToggle
+            checked={Boolean(fullAccessLock?.locked)}
+            detail={tf("通过写入机器级策略文件 {0} 强制锁定「完全访问权限」，防止 Codex 重启或恢复会话时回退为「帮我批准」。会影响本机所有 Codex 实例，关闭时自动还原备份。", [fullAccessLock?.path || "requirements.toml"])}
+            disabled={fullAccessBusy || !fullAccessLock}
+            onChange={(value) => {
+              if (fullAccessBusy) return;
+              void (async () => {
+                if (value) {
+                  const ok = await appConfirm(
+                    t("开启后将写入机器级 requirements.toml，对本机所有 Codex 会话（含多开实例）强制锁定「完全访问权限」。关闭时会自动恢复备份。确认开启吗？"),
+                    { title: t("锁定完全访问权限"), confirmText: t("确认锁定"), danger: true },
+                  );
+                  if (!ok) return;
+                }
+                setFullAccessBusy(true);
+                try {
+                  const res = await invoke<{ status: string; message: string; locked?: boolean; managed?: boolean; path?: string; hasBackup?: boolean; template?: string }>("set_full_access_lock", { enabled: value });
+                  if (typeof res?.locked === "boolean") {
+                    setFullAccessLock({
+                      locked: res.locked,
+                      managed: Boolean(res.managed),
+                      path: res.path || "",
+                      hasBackup: Boolean(res.hasBackup),
+                      template: res.template || "",
+                    });
+                  }
+                  if (res?.status !== "ok") {
+                    await actions.showMessage(t("锁定完全访问权限"), t(res?.message || "操作失败"), "failed");
+                  }
+                } catch (error) {
+                  await actions.showMessage(t("锁定完全访问权限"), String(error), "failed");
+                } finally {
+                  setFullAccessBusy(false);
+                }
+              })();
+            }}
+            title={t("锁定完全访问权限")}
           />
         </CxCard>
       </CxSection>
