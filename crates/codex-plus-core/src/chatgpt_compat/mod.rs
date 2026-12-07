@@ -432,6 +432,16 @@ fn signed_token(plan: &str) -> String {
         "email": profile().email,
         "name": profile().name,
         "exp": exp,
+        // 和 Codex 自带 CLI 登录一致的 scope（见 [`crate::gateway::accounts::CHATGPT_SCOPES`]）。
+        // 缺 `api.connectors.*` 时桌面端判定未登录、启动即弹登录页（#2908、#3515）。
+        "scp": [
+            "openid",
+            "profile",
+            "email",
+            "offline_access",
+            "api.connectors.read",
+            "api.connectors.invoke",
+        ],
         "https://api.openai.com/auth": {
             "chatgpt_account_id": ACCOUNT_ID,
             "chatgpt_plan_type": plan,
@@ -1155,6 +1165,25 @@ mod tests {
         assert!(plugins.body.contains("\"GitHub\""));
         assert!(!plugins.body.contains("小黄"));
         set_profile(Profile::default());
+    }
+
+    #[test]
+    fn fake_token_carries_connectors_scopes() {
+        // 桌面端拿 `scp` 里的 `api.connectors.*` 判定登录（#2908）：假 token 缺了它就启动弹登录页（#3515）。
+        let (_, reply) = reply_for("POST", "/oauth/token");
+        let token: Value = serde_json::from_str(&reply.body).unwrap();
+        let token = token["id_token"].as_str().unwrap();
+        use base64::Engine;
+        let payload = token
+            .split('.')
+            .nth(1)
+            .and_then(|part| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).ok())
+            .unwrap();
+        let claims: Value = serde_json::from_slice(&payload).unwrap();
+        let scopes: Vec<&str> = claims["scp"].as_array().unwrap().iter().map(Value::as_str).collect();
+        for required in ["api.connectors.read", "api.connectors.invoke", "offline_access"] {
+            assert!(scopes.contains(&required), "scp 缺 {required}：{scopes:?}");
+        }
     }
 
     #[test]
