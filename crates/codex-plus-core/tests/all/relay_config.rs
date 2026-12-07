@@ -9221,7 +9221,11 @@ network_access = false
         .unwrap();
     let doc = out.parse::<toml_edit::DocumentMut>().unwrap();
     let work = &doc["permissions"]["work"];
-    assert_eq!(work["network_access"].as_bool(), Some(false), "模板已有的键以模板为准：\n{out}");
+    assert_eq!(
+        work["network_access"].as_bool(),
+        Some(true),
+        "同名权限档里用户在 live 修改过的键应优先于模板旧副本：\n{out}"
+    );
     assert_eq!(work["approval_policy"].as_str(), Some("on-request"), "缺的键从 live 补回：\n{out}");
     assert_eq!(
         work["filesystem"]["writable_roots"][0].as_str(),
