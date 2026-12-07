@@ -1260,6 +1260,295 @@ async fn write_remote_compaction_typed_response(
     stream.write_all(response.as_bytes()).await.unwrap();
 }
 
+fn write_visible_handoff_rollout(home: &Path, thread_id: &str) {
+    let day = home.join("sessions/2026/11/17");
+    std::fs::create_dir_all(&day).unwrap();
+    let path = day.join(format!("rollout-2026-11-17T16-44-00-{thread_id}.jsonl"));
+    let message = |id: &str, role: &str, text: &str| {
+        json!({
+            "type":"response_item",
+            "timestamp":"2026-11-17T08:44:00Z",
+            "payload":{
+                "type":"message",
+                "id":id,
+                "role":role,
+                "content":[{"type":if role == "assistant" { "output_text" } else { "input_text" }, "text":text}]
+            }
+        })
+        .to_string()
+    };
+    std::fs::write(
+        path,
+        [
+            message(
+                "msg_goal",
+                "user",
+                "把原任务完整交给 WorkBuddy，保留 D:/pro/codex-plus-plus。",
+            ),
+            message(
+                "msg_progress",
+                "assistant",
+                "已定位到 OpenAI 原生压缩检查点，下一步自动生成文字交接。",
+            ),
+            message(
+                "msg_constraint",
+                "user",
+                "不要逐会话手工修，也不能静默丢掉前文。",
+            ),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+}
+
+fn request_json_body(request: &str) -> Value {
+    let (_, body) = request
+        .split_once("\r\n\r\n")
+        .expect("captured HTTP request has no body");
+    serde_json::from_str(body).unwrap()
+}
+
+async fn write_test_sse_response(stream: &mut tokio::net::TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn foreign_compaction_http_rejection_retries_with_text_handoff_and_cache() {
+    let _state_lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _home = EnvVarGuard::set("CODEX_HOME", temp.path().to_str().unwrap());
+    let state = temp.path().join("codex-plus-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let _state = EnvVarGuard::set("CODEX_PLUS_STATE_DIR", state.to_str().unwrap());
+    let thread = "01a1e487-http-handoff-test";
+    write_visible_handoff_rollout(temp.path(), thread);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let body = request_json_body(&request);
+            match index {
+                0 => {
+                    assert!(request.contains("gAAAAA_OPAQUE_HANDOFF"));
+                    write_remote_compaction_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        r#"{"error":{"code":"foreign_compaction_checkpoint","message":"This conversation contains an opaque compaction checkpoint that WorkBuddy cannot read. The earlier context has not been discarded."}}"#,
+                    )
+                    .await;
+                }
+                1 => {
+                    assert_eq!(body["stream"], false);
+                    assert!(
+                        body.get("tools")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                    );
+                    let prompt = body["input"][0]["content"][0]["text"].as_str().unwrap();
+                    assert!(prompt.contains("visible Codex conversation history"));
+                    assert!(prompt.contains("不要逐会话手工修"));
+                    write_remote_compaction_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "id":"resp_handoff",
+                            "object":"response",
+                            "status":"completed",
+                            "output":[{
+                                "type":"message",
+                                "role":"assistant",
+                                "content":[{"type":"output_text","text":"HTTP_HANDOFF_SUMMARY"}]
+                            }]
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                }
+                2 | 3 => {
+                    assert!(!request.contains("gAAAAA_OPAQUE_HANDOFF"));
+                    assert!(request.contains("HTTP_HANDOFF_SUMMARY"));
+                    write_remote_compaction_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "id":"resp_ok",
+                            "object":"response",
+                            "status":"completed",
+                            "output":[{
+                                "type":"message",
+                                "role":"assistant",
+                                "content":[{"type":"output_text","text":"OK"}]
+                            }]
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                }
+                _ => unreachable!(),
+            }
+            requests.push(request);
+        }
+        requests
+    });
+
+    let mut settings =
+        remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::Responses);
+    settings.relay_profiles[0].relay_mode = RelayMode::PureApi;
+    settings.relay_profiles[0].official_mix_api_key = false;
+    // 压缩检查点交接不能依赖“宽松推理历史”开关；严格模式也必须处理 WorkBuddy 的明确拒收。
+    settings.relay_profiles[0].strict_responses_reasoning = true;
+    let request = json!({
+        "model":"workbuddy-model",
+        "stream":false,
+        "input":[
+            {"type":"compaction","id":"cmp_foreign","encrypted_content":"gAAAAA_OPAQUE_HANDOFF"},
+            {"type":"message","role":"user","content":"继续完成"}
+        ]
+    });
+    let headers = ProxySessionHeaders {
+        thread_id: Some(thread),
+        ..ProxySessionHeaders::default()
+    };
+    let result = open_responses_proxy_request_with_settings_for_path_and_session_headers(
+        &request.to_string(),
+        settings.clone(),
+        "/v1/responses",
+        None,
+        headers,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status_code, 200);
+
+    let cached = open_responses_proxy_request_with_settings_for_path_and_session_headers(
+        &request.to_string(),
+        settings,
+        "/v1/responses",
+        None,
+        headers,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached.status_code, 200);
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 4);
+}
+
+#[tokio::test]
+async fn foreign_compaction_stream_failure_retries_with_text_handoff() {
+    let _state_lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _home = EnvVarGuard::set("CODEX_HOME", temp.path().to_str().unwrap());
+    let state = temp.path().join("codex-plus-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let _state = EnvVarGuard::set("CODEX_PLUS_STATE_DIR", state.to_str().unwrap());
+    let thread = "01a1e487-stream-handoff-test";
+    write_visible_handoff_rollout(temp.path(), thread);
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            match index {
+                0 => {
+                    assert!(request.contains("gAAAAA_STREAM_OPAQUE"));
+                    write_test_sse_response(
+                        &mut stream,
+                        concat!(
+                            "event: response.created\n",
+                            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                            "event: response.failed\n",
+                            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_stream\",\"status\":\"failed\",\"error\":{\"code\":\"foreign_compaction_checkpoint\",\"message\":\"This conversation contains an opaque compaction checkpoint that WorkBuddy cannot read. The earlier context has not been discarded.\"}}}\n\n"
+                        ),
+                    )
+                    .await;
+                }
+                1 => {
+                    let body = request_json_body(&request);
+                    assert_eq!(body["stream"], false);
+                    write_remote_compaction_response(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "id":"resp_handoff_stream",
+                            "object":"response",
+                            "status":"completed",
+                            "output":[{
+                                "type":"message",
+                                "role":"assistant",
+                                "content":[{"type":"output_text","text":"STREAM_HANDOFF_SUMMARY"}]
+                            }]
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                }
+                2 => {
+                    assert!(!request.contains("gAAAAA_STREAM_OPAQUE"));
+                    assert!(request.contains("STREAM_HANDOFF_SUMMARY"));
+                    write_test_sse_response(
+                        &mut stream,
+                        concat!(
+                            "event: response.created\n",
+                            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok_stream\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok_stream\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                    )
+                    .await;
+                }
+                _ => unreachable!(),
+            }
+            requests.push(request);
+        }
+        requests
+    });
+
+    let mut settings =
+        remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::Responses);
+    settings.relay_profiles[0].relay_mode = RelayMode::PureApi;
+    settings.relay_profiles[0].official_mix_api_key = false;
+    let request = json!({
+        "model":"workbuddy-model",
+        "stream":true,
+        "input":[
+            {"type":"compaction","id":"cmp_stream","encrypted_content":"gAAAAA_STREAM_OPAQUE"},
+            {"type":"message","role":"user","content":"继续"}
+        ]
+    });
+    let result = open_responses_proxy_request_with_settings_for_path_and_session_headers(
+        &request.to_string(),
+        settings,
+        "/v1/responses",
+        None,
+        ProxySessionHeaders {
+            thread_id: Some(thread),
+            ..ProxySessionHeaders::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status_code, 200);
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+}
+
 #[tokio::test]
 async fn responses_compaction_v2_falls_back_when_trigger_is_rejected() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

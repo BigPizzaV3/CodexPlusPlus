@@ -18,7 +18,7 @@ const MAX_TEXT: usize = 20_000;
 static THREAD_NAMES: OnceLock<Mutex<crate::session_names::ThreadNameCache>> = OnceLock::new();
 
 /// Codex 注入到用户消息里的上下文块，不是用户自己说的话。
-const INJECTED_PREFIXES: &[&str] = &[
+pub(crate) const INJECTED_PREFIXES: &[&str] = &[
     "<environment_context>",
     "<user_instructions>",
     "<permissions instructions>",
