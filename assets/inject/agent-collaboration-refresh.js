@@ -27,8 +27,24 @@
     const client = entry.ref.deref();
     return client && client.hostId === "local" && client.disposed !== true && typeof client.sendRequest === "function" ? client : null;
   }
+  // 注册表里没有可用的 local 客户端时（AppServerRequestClient 捕获断点整条链路没跑，
+  // 注册表就是空的——此时请求补丁、原生删除等原型级功能同样失效，但 AppScope 的
+  // manager RPC 路径仍然可用），回退到注入端的全局解析钩子：它每次现取当前
+  // AppScope 的 manager forHost，与 __codexPlusSessionsCall 是同一条已验证路径。
+  let fallbackClient = null;
+  async function resolveLocalClient() {
+    const registered = localClient();
+    if (registered) return registered;
+    if (fallbackClient && fallbackClient.disposed !== true && typeof fallbackClient.sendRequest === "function") return fallbackClient;
+    fallbackClient = null;
+    try {
+      const candidate = await window.__codexPlusNativeHostClientFor?.("local");
+      if (candidate && candidate.disposed !== true && typeof candidate.sendRequest === "function") fallbackClient = candidate;
+    } catch {}
+    return fallbackClient;
+  }
   async function request(method, params, milliseconds = 1500) {
-    const client = localClient();
+    const client = await resolveLocalClient();
     if (!client) throw new Error("local client unavailable");
     const reply = await bounded(client.sendRequest(method, params), milliseconds);
     if (reply?.error || reply?.status === "failed") throw new Error("request failed");
@@ -59,7 +75,7 @@
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : "";
   }
   const statusParams = () => ({ serverName: service, detail: "toolsAndAuthOnly", limit: 100 });
-  if (!localClient()) return result();
+  if (!(await resolveLocalClient())) return result();
   // 旧 runtime 的全局清单可能缺少刚接入的 server，甚至发现请求失败。
   // 管理器已确认配置归属；不能要求旧清单先含有新工具，才允许本次重读。
   try { await request("mcpServerStatus/list", statusParams()); } catch {}
