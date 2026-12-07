@@ -122,14 +122,15 @@
     }
     const text = document.createElement("span");
     text.className = "codex-delete-toast-text";
-    text.textContent = message;
+    text.textContent = typeof codexPlusT === "function" ? codexPlusT(String(message ?? "")) : message;
     toast.appendChild(text);
     if (undoToken) {
       const undo = document.createElement("button");
-      undo.textContent = "撤销";
+      undo.textContent = typeof codexPlusT === "function" ? codexPlusT("撤销") : "撤销";
       undo.addEventListener("click", async () => {
         const result = await postJson("/undo", { undo_token: undoToken });
-        text.textContent = result.message || "撤销完成";
+        const undoneMessage = result.message || "撤销完成";
+        text.textContent = typeof codexPlusT === "function" ? codexPlusT(undoneMessage) : undoneMessage;
         undo.remove();
         if (result.status === "undone") {
           settings.onUndone?.();
@@ -141,7 +142,7 @@
       toast.appendChild(undo);
     } else if (settings.actionLabel && typeof settings.onAction === "function") {
       const action = document.createElement("button");
-      action.textContent = settings.actionLabel;
+      action.textContent = typeof codexPlusT === "function" ? codexPlusT(String(settings.actionLabel)) : settings.actionLabel;
       action.addEventListener("click", async () => {
         action.disabled = true;
         try {
@@ -157,7 +158,7 @@
     const close = document.createElement("button");
     close.type = "button";
     close.className = "codex-delete-toast-close";
-    close.setAttribute("aria-label", "关闭提示");
+    close.setAttribute("aria-label", typeof codexPlusT === "function" ? codexPlusT("关闭提示") : "关闭提示");
     close.textContent = "×";
     close.addEventListener("click", () => dismissCodexPlusToast(toast));
     toast.appendChild(close);
@@ -207,6 +208,9 @@
           </div>
         </div>
       `;
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+        codexPlusTranslateInjectedSubtree(overlay);
+      }
       let done = false;
       const onKeyDown = (event) => {
         if (event.key === "Escape") finish(false, event);

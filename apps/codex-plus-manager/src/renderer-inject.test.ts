@@ -5689,3 +5689,46 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.notEqual(env.state().last, staleScope);
   });
 });
+
+describe("Codex 侧注入设置项英文词表覆盖（#3335）", () => {
+  it("enhancement-settings.json 中全部分组、设置项、内置拓展与行内输入均提供英文文案字段", async () => {
+    const catalog = JSON.parse(await readFile(settingsCatalogUrl, "utf8")) as {
+      groups?: Array<{ id: string; title?: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+      items?: Array<{
+        key: string;
+        title?: string;
+        titleEn?: string;
+        description?: string;
+        descriptionEn?: string;
+        descriptionWhenEnhancementsOn?: string;
+        descriptionWhenEnhancementsOnEn?: string;
+        codexInputs?: Array<{ id: string; label?: string; labelEn?: string; hint?: string; hintEn?: string }>;
+      }>;
+      builtins?: Array<{ id: string; title?: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+    };
+    const hasCjk = (value: string) => /[\u4e00-\u9fff]/.test(value);
+    const missing: string[] = [];
+    const check = (who: string, zh?: string, en?: string) => {
+      if (!zh || !hasCjk(zh)) return;
+      if (!en || !en.trim() || hasCjk(en)) missing.push(`${who}: ${zh}`);
+    };
+    for (const group of catalog.groups ?? []) {
+      check(`group:${group.id}.title`, group.title, group.titleEn);
+      check(`group:${group.id}.description`, group.description, group.descriptionEn);
+    }
+    for (const item of catalog.items ?? []) {
+      check(`item:${item.key}.title`, item.title, item.titleEn);
+      check(`item:${item.key}.description`, item.description, item.descriptionEn);
+      check(`item:${item.key}.descriptionWhenEnhancementsOn`, item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn);
+      for (const input of item.codexInputs ?? []) {
+        check(`input:${input.id}.label`, input.label, input.labelEn);
+        check(`input:${input.id}.hint`, input.hint, input.hintEn);
+      }
+    }
+    for (const builtin of catalog.builtins ?? []) {
+      check(`builtin:${builtin.id}.title`, builtin.title, builtin.titleEn);
+      check(`builtin:${builtin.id}.description`, builtin.description, builtin.descriptionEn);
+    }
+    assert.deepEqual(missing, [], `以下 enhancement-settings.json 条目缺少英文文案：\n${missing.join("\n")}`);
+  });
+});

@@ -70,6 +70,12 @@ export type GatewaySettings = {
   hideOwnModels?: string[];
   /** 子智能体按 Codex 实际请求的模型发送，不继承父回合身份（默认关）。 */
   subagentModelFollowRequest?: boolean;
+  /** 敏感数据脱敏与还原配置（#3181）。 */
+  redaction?: {
+    enabled?: boolean;
+    builtinPatterns?: boolean;
+    rules?: Array<{ id: string; name: string; pattern: string; isRegex?: boolean; enabled?: boolean }>;
+  };
 };
 
 export type GatewayPoolEntry = {
@@ -213,7 +219,16 @@ export function keyLabel(keys: ProviderKeyView[] | undefined, keyId: string): st
   return found ? (found.name?.trim() || found.masked) : keyId;
 }
 
-export type ProviderPrice = { currency: string; input: number; cachedInput: number; output: number };
+export type ProviderPrice = {
+  currency: string;
+  input: number;
+  cachedInput: number;
+  output: number;
+  fastMultiplier?: number | null;
+  fastInput?: number | null;
+  fastCachedInput?: number | null;
+  fastOutput?: number | null;
+};
 
 export type GroupMember = { model: string; weight: number };
 export type GatewayGroupEntry = {

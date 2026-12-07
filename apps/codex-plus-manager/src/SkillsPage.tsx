@@ -149,6 +149,32 @@ function SkillRowView({ skill: s, busy, update, conflict, guarded, codexToggleSa
             await actions.run("set_skill_enabled_for", { agent, id: s.id, enabled: backupModifiedCopy ? false : !skillAgents(s).includes(agent) });
           }} />;
       })}
+      {Object.keys(agentSkillsDirs ?? {})
+        .filter((agent) => !agentColumns.includes(agent as McpAgentId))
+        .map((agent) => {
+          const enabled = s.installed && skillAgents(s).includes(agent);
+          const label = agent === "dsh" ? "DeepSeek Harness"
+            : agent === "opencode" ? "OpenCode"
+              : agent === "cursor" ? "Cursor"
+                : agent === "windsurf" ? "Windsurf"
+                  : agent;
+          return (
+            <button
+              aria-pressed={enabled}
+              className={`cx-agent-pill ${enabled ? "on" : ""}`}
+              disabled={busy || !s.installed || s.bundled}
+              key={agent}
+              onClick={(event) => {
+                event.stopPropagation();
+                void actions.run("set_skill_enabled_for", { agent, id: s.id, enabled: !enabled });
+              }}
+              title={agentSkillsDirs?.[agent]}
+              type="button"
+            >
+              {label}
+            </button>
+          );
+        })}
     </div>
     <Menu>
       <MenuItem onClick={() => actions.openDetails(s)}>{t("查看详情")}</MenuItem>

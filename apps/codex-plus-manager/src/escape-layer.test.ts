@@ -103,7 +103,7 @@ describe("网关的弹窗、弹层都走 Esc 栈", () => {
     assert.match(agents, /useModalShell<HTMLDivElement>\(\{ onClose, labelledBy: titleId \}\)/, "AgentConnectDialog");
     assert.match(agents, /useEscapeLayer\(open, onClose\)/, "Floating");
     const providers = read("GatewayProviders.tsx");
-    assert.equal(providers.match(/useModalShell<HTMLDivElement>\(\{ onClose, labelledBy: titleId \}\)/g)?.length, 2, "ProviderCatalog + ImportDialog");
+    assert.equal(providers.match(/useModalShell<HTMLDivElement>\(\{ onClose, labelledBy: titleId \}\)/g)?.length, 3, "ProviderCatalog + ImportDialog + PasteAuthJsonDialog");
     assert.match(providers, /useModalShell<HTMLDivElement>\(\{ onClose: onCancel, labelledBy: titleId, dismissOnBackdrop: false \}\)/, "DeviceCodeDialog");
     // 供应商的编辑弹窗走 useModalShell（Esc 栈 + 焦点圈 + 改过先确认），每个弹窗都登记一层。
     const extras = read("ProviderExtrasDialog.tsx");

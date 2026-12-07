@@ -2166,12 +2166,15 @@ fn resolve_plan_with(
         if let Some(soonest) = order.soonest {
             cooling = Some(cooling.map_or(soonest, |current| current.min(soonest)));
         }
-        let candidate = |key: key_pool::KeyCandidate| GatewayCandidate {
-            relay: key.relay,
-            key: key.key,
-            upstream_model: upstream_model.clone(),
-            window,
-            limits,
+        let candidate = |mut key: key_pool::KeyCandidate| {
+            key.relay.protocol = key.relay.protocol_for_model(&upstream_model);
+            GatewayCandidate {
+                relay: key.relay,
+                key: key.key,
+                upstream_model: upstream_model.clone(),
+                window,
+                limits,
+            }
         };
         for key in order.available {
             if pinned_key.as_ref().is_some_and(|pinned| pinned != &key.key) {

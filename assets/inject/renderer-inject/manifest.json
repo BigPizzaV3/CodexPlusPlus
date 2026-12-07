@@ -3,7 +3,12 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 851
+      "lines": 887
+    },
+    {
+      "name": "01-i18n-en.generated.js",
+      "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
+      "lines": 2976
     },
     {
       "name": "01-registry.js",
@@ -53,7 +58,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 3729
+      "lines": 3765
     },
     {
       "name": "41-extension-detail.js",
@@ -63,12 +68,12 @@
     {
       "name": "41-extension-sources.js",
       "description": "拓展页的「社区 / 我发布的 / dsh 插件」分栏与精选 / 社区排序，经宿主路由交给管理器",
-      "lines": 1308
+      "lines": 1311
     },
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 3754
+      "lines": 3757
     },
     {
       "name": "43-provider-page.js",
@@ -118,7 +123,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2030
+      "lines": 2046
     },
     {
       "name": "71-model-picker-groups.js",
@@ -128,12 +133,12 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 733
+      "lines": 737
     },
     {
       "name": "81-capacity-auto-retry.js",
       "description": "模型容量错误自动重试：识别容量横幅并按阶梯延迟代点「重试」",
-      "lines": 352
+      "lines": 366
     },
     {
       "name": "82-boot-shell-recovery.js",
@@ -178,7 +183,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1712
+      "lines": 1721
     },
     {
       "name": "91-extension-rpc.js",
@@ -198,7 +203,7 @@
     {
       "name": "92-extension-extras.js",
       "description": "拓展输入触发、快捷键、主题、向用户提问与拓展变更事件",
-      "lines": 414
+      "lines": 417
     },
     {
       "name": "92-extension-views.js",
@@ -261,6 +266,11 @@
       "lines": 219
     },
     {
+      "name": "96-composer-helpers.js",
+      "description": "提示词增强快捷键（Mod+Shift+E，#3381）与斜杠命令触发 Skills（#3232）",
+      "lines": 231
+    },
+    {
       "name": "96-dsh-client.js",
       "description": "dsh 前端插件运行时：用 Codex 的 React 渲染 dsh 插槽组件，映射到 Codex++ 的界面插槽",
       "lines": 1066
@@ -268,7 +278,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 197
+      "lines": 203
     },
     {
       "name": "98-avatar-overlay-layout.js",

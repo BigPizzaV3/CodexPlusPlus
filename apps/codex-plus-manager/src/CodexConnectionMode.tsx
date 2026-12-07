@@ -29,6 +29,7 @@ import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
 import { SortableRows, type SortableRowProps } from "./SortableRows";
+import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "@/i18n";
 
 export type CodexConnectionMode = "aggregate" | "direct";
@@ -297,6 +298,22 @@ export function CodexProviderList({
     });
     if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
   };
+  const copyPoolToDirect = async (entry: GatewayPoolEntry) => {
+    try {
+      const result = await invoke<{ status: string; message: string; payload?: { profileId?: string } }>(
+        "copy_gateway_provider_to_direct",
+        { id: entry.id },
+      );
+      if (result.status !== "ok") {
+        notify(t("复制到直连"), result.message || t("复制失败"), "failed");
+        return;
+      }
+      await actions.refreshSettings();
+      notify(t("复制到直连"), result.message, "ok");
+    } catch (error) {
+      notify(t("复制到直连"), String(error), "failed");
+    }
+  };
 
   const renderRow = (item: CodexUnifiedProvider, folded: boolean, sortProps?: SortableRowProps) => {
     const { profile, poolEntry: entry } = item;
@@ -371,7 +388,20 @@ export function CodexProviderList({
             {t("重置")}
           </button>
         ) : null}
-        {folded ? null : mode === "aggregate" && entry ? (
+        {folded ? (
+          mode === "direct" && !profile && entry && !entry.account
+          && (entry.protocol === "responses" || entry.protocol === "chatCompletions") ? (
+            <button
+              className="cx-secondary"
+              disabled={busy !== null}
+              onClick={() => void copyPoolToDirect(entry)}
+              title={t("复制一份独立配置到直连列表，之后两边互不影响")}
+              type="button"
+            >
+              {t("复制到直连")}
+            </button>
+          ) : null
+        ) : mode === "aggregate" && entry ? (
           <Switch
             label={tf("给 Codex 用 {0}", [maskAccountName(entry.name)])}
             on={aggOn}

@@ -1177,6 +1177,37 @@ function GatewayView({
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
   const websocketHint = t("Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。");
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
+  const redaction = payload.gateway.redaction ?? { enabled: false, builtinPatterns: true, rules: [] };
+  const redactionEnabled = redaction.enabled === true;
+  const [redactionText, setRedactionText] = useState(() =>
+    (redaction.rules ?? []).map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern)).join("\n"),
+  );
+  useEffect(() => {
+    setRedactionText(
+      (payload.gateway.redaction?.rules ?? [])
+        .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
+        .join("\n"),
+    );
+  }, [payload.gateway.redaction]);
+  const saveRedaction = (nextEnabled: boolean, nextBuiltin: boolean, rawLines: string) => {
+    const rules = rawLines
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line, index) => {
+        const isRegex = line.startsWith("regex:");
+        const pattern = isRegex ? line.slice(6).trim() : line;
+        return { id: `rule-${index + 1}`, name: pattern.slice(0, 24), pattern, isRegex, enabled: true };
+      })
+      .filter((r) => r.pattern.length > 0);
+    return run(
+      "redaction",
+      "save_gateway_redaction",
+      { redaction: { enabled: nextEnabled, builtinPatterns: nextBuiltin, rules } },
+      t("保存敏感数据脱敏设置"),
+      true,
+    );
+  };
   const saveOptions = (keyRotation: string, restore: boolean, disableAuth = disableOnAuthError) =>
     void run("options", "save_gateway_options", { keyRotation, restoreOnExit: restore, disableOnAuthError: disableAuth }, t("保存本地服务选项"), true);
   const listen = `http://127.0.0.1:${payload.port}`;
@@ -1292,6 +1323,47 @@ function GatewayView({
               onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: !subagentFollow }, t("保存子智能体模型策略"), true)}
             />
           </CxRow>
+          <CxRow
+            detail={t("请求发往上游前将 API Key、私钥和自定义敏感词替换为占位符，模型返回时自动还原；默认关闭。")}
+            title={t("敏感数据脱敏（实验）")}
+          >
+            <Switch
+              pending={busy !== null}
+              label={t("敏感数据脱敏（实验）")}
+              on={redactionEnabled}
+              onToggle={() => void saveRedaction(!redactionEnabled, redaction.builtinPatterns !== false, redactionText)}
+            />
+          </CxRow>
+          {redactionEnabled ? (
+            <div style={{ padding: "8px 16px 12px", display: "grid", gap: 8 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                <input
+                  checked={redaction.builtinPatterns !== false}
+                  onChange={(event) => void saveRedaction(true, event.target.checked, redactionText)}
+                  type="checkbox"
+                />
+                <span>{t("内置常见密钥识别（OpenAI / GitHub / AWS / PEM 私钥等）")}</span>
+              </label>
+              <textarea
+                aria-label={t("自定义脱敏词或正则")}
+                onChange={(event) => setRedactionText(event.target.value)}
+                placeholder={t("每行一条敏感词；以 regex: 开头表示正则表达式")}
+                rows={3}
+                style={{ width: "100%", fontFamily: "var(--font-mono, monospace)", fontSize: 12 }}
+                value={redactionText}
+              />
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  className="cx-secondary"
+                  disabled={busy !== null}
+                  onClick={() => void saveRedaction(true, redaction.builtinPatterns !== false, redactionText)}
+                  type="button"
+                >
+                  {t("保存脱敏规则")}
+                </button>
+              </div>
+            </div>
+          ) : null}
           {extraSettings}
           {glanceAgents(payload.agents).map((agent) => {
             const binding = payload.gateway.bindings[agent.agent];

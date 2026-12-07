@@ -650,6 +650,10 @@
   const codexPlusFallbackLocale = "en";
 
   function codexPlusCurrentLocale() {
+    const pref = typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings
+      ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
+      : "";
+    if (pref === "en") return "en-US";
     const raw = (typeof document !== "undefined" && document.documentElement?.lang) || globalThis.navigator?.language || codexPlusFallbackLocale;
     return String(raw).trim() || codexPlusFallbackLocale;
   }
@@ -726,7 +730,12 @@
       const next = codexPlusCurrentLocale();
       if (next === last) return;
       last = next;
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof refreshCodexPlusSettingsCatalogView === "function") {
+        refreshCodexPlusSettingsCatalogView();
+      }
+      if (typeof codexPlusRefreshInjectedLocale === "function") {
+        codexPlusRefreshInjectedLocale();
+      } else if (typeof codexPlusTranslateInjectedSubtree === "function") {
         document.querySelectorAll(`.${codexPlusPageClass}, .codex-plus-modal-overlay`).forEach((node) => {
           codexPlusTranslateInjectedSubtree(node);
         });

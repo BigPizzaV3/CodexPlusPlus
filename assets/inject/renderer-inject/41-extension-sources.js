@@ -273,6 +273,9 @@
         close(true);
         if (changed && typeof onChange === "function") onChange(currentValue);
       });
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+        codexPlusTranslateInjectedSubtree(popover);
+      }
       wrapper.appendChild(popover);
       trigger.setAttribute("aria-expanded", "true");
       codexPlusPositionMenuPopover(trigger, popover);

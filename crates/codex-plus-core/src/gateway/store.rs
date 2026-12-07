@@ -498,7 +498,7 @@ impl GatewayProvider {
     }
 }
 
-/// 每百万 token 的价格。命中缓存的输入单独计价。
+/// 每百万 token 的价格。命中缓存的输入单独计价；可选支持 Fast（`priority`）独立单价或倍率（#3065）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderPrice {
@@ -510,6 +510,59 @@ pub struct ProviderPrice {
     pub cached_input: f64,
     #[serde(default)]
     pub output: f64,
+    /// Fast（service_tier = priority）相对标准价的倍率（例如 2.0）；填了独立 fast_* 单价时优先用单价。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_cached_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_output: Option<f64>,
+}
+
+impl ProviderPrice {
+    /// 按请求实际使用的 service_tier 解析计费单价（#3065）：
+    /// - 标准档位（空 / `default` / `standard` / `auto`）返回原标准单价；
+    /// - Fast 档位（`priority` / `fast`）优先使用 `fast_*` 独立单价，其次按 `fast_multiplier` 计算；
+    ///   均未配置时返回 `None`，避免静默按标准价误算。
+    pub fn for_service_tier(&self, tier: Option<&str>) -> Option<Self> {
+        let normalized = tier.unwrap_or("").trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || matches!(normalized.as_str(), "default" | "standard" | "auto")
+        {
+            return Some(self.clone());
+        }
+        if matches!(normalized.as_str(), "priority" | "fast") {
+            if self.fast_input.is_some() || self.fast_output.is_some() || self.fast_cached_input.is_some() {
+                return Some(Self {
+                    currency: self.currency.clone(),
+                    input: self.fast_input.unwrap_or(self.input),
+                    cached_input: self.fast_cached_input.unwrap_or(self.cached_input),
+                    output: self.fast_output.unwrap_or(self.output),
+                    fast_multiplier: self.fast_multiplier,
+                    fast_input: self.fast_input,
+                    fast_cached_input: self.fast_cached_input,
+                    fast_output: self.fast_output,
+                });
+            }
+            if let Some(multiplier) = self.fast_multiplier.filter(|m| m.is_finite() && *m > 0.0) {
+                return Some(Self {
+                    currency: self.currency.clone(),
+                    input: self.input * multiplier,
+                    cached_input: self.cached_input * multiplier,
+                    output: self.output * multiplier,
+                    fast_multiplier: self.fast_multiplier,
+                    fast_input: self.fast_input,
+                    fast_cached_input: self.fast_cached_input,
+                    fast_output: self.fast_output,
+                });
+            }
+            return None;
+        }
+        // 其他未知档位不静默按标准价误算
+        None
+    }
 }
 
 /// 已删除供应商留下的价格存档（见 [`GatewaySettings::forgotten_prices`]）。
@@ -980,6 +1033,12 @@ pub struct GatewaySettings {
     /// 描述里加继承指引）；打开后按请求里的模型发送，不改写也不注入指引。
     #[serde(default, skip_serializing_if = "is_false")]
     pub subagent_model_follow_request: bool,
+    /// 敏感数据脱敏与还原配置（#3181）：默认关闭。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::redaction::RedactionSettings::is_default"
+    )]
+    pub redaction: crate::gateway::redaction::RedactionSettings,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1018,6 +1077,7 @@ impl Default for GatewaySettings {
             image_keep_urls: Vec::new(),
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
+            redaction: crate::gateway::redaction::RedactionSettings::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),

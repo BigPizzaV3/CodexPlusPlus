@@ -7286,6 +7286,17 @@ async fn upstream_request_parts(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let model = request_model.as_str();
+    let effective_relay_owned = {
+        let resolved = relay.protocol_for_model(model);
+        if resolved != relay.protocol {
+            let mut cloned = relay.clone();
+            cloned.protocol = resolved;
+            Some(cloned)
+        } else {
+            None
+        }
+    };
+    let relay = effective_relay_owned.as_ref().unwrap_or(relay);
     let compatibility_enabled = relay.request_compatibility_enabled();
     let reasoning_mode = if compatibility_enabled { relay.model_reasoning_parameters(model) } else { "auto" }.to_string();
     let requested_effort = request_json.pointer("/reasoning/effort").cloned();

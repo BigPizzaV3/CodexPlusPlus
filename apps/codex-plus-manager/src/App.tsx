@@ -422,7 +422,7 @@ const codexRunningPollMs = 5_000;
 
 export function App() {
   const [configTarget, setConfigTarget] = useState<ConfigTarget | null>(null);
-  useSyncExternalStore(subscribeLanguage, getLanguage, getLanguage);
+  const language = useSyncExternalStore(subscribeLanguage, getLanguage, getLanguage);
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => loadThemePreference());
   const [systemDark, setSystemDark] = useState(() => systemPrefersDark());
   const theme: Theme = resolveTheme(themePreference, systemDark);
@@ -679,6 +679,26 @@ export function App() {
   const logDiagnostic = (event: string, detail: Record<string, unknown> = {}) => {
     void invoke("write_diagnostic_event", { event, detail }).catch(() => {});
   };
+
+  // 把管理器的语言选择（zh / en）静默同步进 settings.json，供 Codex 注入页实时跟随。
+  const syncedUiLanguageRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!settings?.settings) return;
+    const saved = settings.settings.uiLanguage || "";
+    if (saved === language || syncedUiLanguageRef.current === `${settings.settings.revision || ""}:${language}`) return;
+    syncedUiLanguageRef.current = `${settings.settings.revision || ""}:${language}`;
+    void call<SettingsResult>("save_settings", {
+      settings: { ...settings.settings, uiLanguage: language },
+    }).then((result) => {
+      if (!result?.settings) return;
+      setSettings(result);
+      setSettingsForm((prev) => ({
+        ...prev,
+        uiLanguage: result.settings.uiLanguage,
+        revision: result.settings.revision,
+      }));
+    }).catch(() => {});
+  }, [language, settings?.settings?.uiLanguage, settings?.settings?.revision]);
 
   const run = async <T,>(task: () => Promise<T>): Promise<T | null> => {
     try {
