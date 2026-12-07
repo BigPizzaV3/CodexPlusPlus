@@ -3359,6 +3359,104 @@ function AggregateRelayProfileEditor({
           </Field>
         </div>
       ) : null}
+      {routeTargetOptions.length ? (() => {
+        const stripModelSuffix = (raw: string) => raw.trim().replace(/\[[^\]]*\]$/, "").trim();
+        const memoryRelayId = aggregate.memoryRelayId ?? "";
+        const memoryCandidate = memoryRelayId
+          ? candidates.find((item) => item.id === memoryRelayId)
+          : undefined;
+        const memoryDefaultModel = memoryCandidate ? stripModelSuffix(memoryCandidate.model) : "";
+        const memoryModels = memoryCandidate
+          ? [...new Set([
+            ...(memoryDefaultModel ? [memoryDefaultModel] : []),
+            ...memoryCandidate.modelList
+              .split(/[\r\n,]+/)
+              .map(stripModelSuffix)
+              .filter(Boolean),
+          ])]
+          : [];
+        const followDefaultLabel = memoryDefaultModel
+          ? tf("跟随成员默认模型（{0}）", [memoryDefaultModel])
+          : t("跟随成员默认模型");
+        const renderStageModelControl = (
+          label: string,
+          value: string,
+          onValueChange: (nextValue: string) => void,
+        ) => {
+          const trimmed = value.trim();
+          const hasCatalogModels = memoryModels.length > 0;
+          const options = [
+            { value: "", label: followDefaultLabel },
+            ...memoryModels.map((modelName) => ({ value: modelName, label: modelName })),
+            ...(trimmed && !memoryModels.includes(trimmed)
+              ? [{ value: trimmed, label: trimmed }]
+              : []),
+          ];
+          return (
+            <Field label={label}>
+              {hasCatalogModels ? (
+                <AppSelect
+                  label={label}
+                  onChange={onValueChange}
+                  options={options}
+                  value={trimmed}
+                />
+              ) : (
+                <Input
+                  onChange={(event) => onValueChange(event.currentTarget.value)}
+                  placeholder={memoryDefaultModel || t("留空则跟随成员默认模型")}
+                  value={value}
+                />
+              )}
+            </Field>
+          );
+        };
+        return (
+          <div className="aggregate-default-provider aggregate-memory-member">
+            <Field label={t("记忆成员")}>
+              <AppSelect
+                label={t("记忆成员")}
+                onChange={(value) => updateAggregate({
+                  ...aggregate,
+                  memoryRelayId: value,
+                  memoryExtractModel: value === memoryRelayId ? (aggregate.memoryExtractModel ?? "") : "",
+                  memoryConsolidationModel: value === memoryRelayId ? (aggregate.memoryConsolidationModel ?? "") : "",
+                })}
+                options={[
+                  { value: "", label: t("不单独指定"), hint: t("记忆提取与整合沿用现有路由，不改写 [memories] 配置") },
+                  ...routeTargetOptions.map((option) => {
+                    const candidate = candidates.find((item) => item.id === option.value);
+                    const defaultModel = candidate ? stripModelSuffix(candidate.model) : "";
+                    return {
+                      value: option.value,
+                      label: option.label,
+                      hint: defaultModel ? tf("记忆请求发给它，默认模型 {0}", [defaultModel]) : t("记忆请求发给它"),
+                    };
+                  }),
+                ]}
+                value={memoryRelayId}
+              />
+              {memoryRelayId ? (
+                <div className="aggregate-memory-models">
+                  {renderStageModelControl(
+                    t("记忆提取模型"),
+                    aggregate.memoryExtractModel ?? "",
+                    (nextValue) => updateAggregate({ ...aggregate, memoryExtractModel: nextValue }),
+                  )}
+                  {renderStageModelControl(
+                    t("记忆整合模型"),
+                    aggregate.memoryConsolidationModel ?? "",
+                    (nextValue) => updateAggregate({ ...aggregate, memoryConsolidationModel: nextValue }),
+                  )}
+                </div>
+              ) : null}
+              <p className="field-hint">
+                {t("指定后，Codex++ 会在 config.toml 的 [memories] 中管理 extract_model 与 consolidation_model，并固定发给该成员；若该成员不可用会直接报错，避免静默转给其他成员。")}
+              </p>
+            </Field>
+          </div>
+        );
+      })() : null}
       {!modelMode ? <div className="aggregate-routes">
         <div className="aggregate-routes-head">
           <div>

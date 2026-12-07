@@ -185,6 +185,9 @@ fn aggregate_model_catalog_pointer_is_absolute() {
             routes: Vec::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -499,6 +502,9 @@ fn wsl_aggregate_catalog_pointer_stays_relative() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         active_aggregate_relay_id: "agg".to_string(),
         ..BackendSettings::default()

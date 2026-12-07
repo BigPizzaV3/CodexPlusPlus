@@ -2090,6 +2090,7 @@
     "拓展项 id 不能为空": "Extension ID cannot be empty",
     "拦截危险命令": "Block dangerous commands",
     "拿不到远程开关时补开「替我审批」": "Restore \"Approve for me\" when remote flags are unavailable",
+    "指定后，Codex++ 会在 config.toml 的 [memories] 中管理 extract_model 与 consolidation_model，并固定发给该成员；若该成员不可用会直接报错，避免静默转给其他成员。": "When set, Codex++ manages extract_model and consolidation_model under [memories] in config.toml and routes them exclusively to this member; if unavailable, it returns an explicit error instead of falling back to another member.",
     "按 skill 导入": "Imported as skill",
     "按一次开始录音，再按一次停止并插入文字。热键冲突会在保存时报告。": "Press once to start recording, and again to stop and insert text. Hotkey conflicts are reported on save.",
     "按上报用量判断压缩": "Compact Using Reported Usage",
@@ -2637,6 +2638,7 @@
     "界面与日常操作": "Interface and everyday actions",
     "界面语言、对话宽度、回答折叠、主题与多开标识。": "Interface language, conversation width, answer folding, themes and instance badge.",
     "留空 = 用 Codex 内置的压缩提示词": "Leave empty to use Codex's built-in compaction prompt",
+    "留空则跟随成员默认模型": "Leave blank to follow the member's default model",
     "留空匹配全部；工具事件填工具名正则，如 ^Bash$": "Leave empty to match all; for tool events, enter a tool name regex like ^Bash$",
     "留空时自动从主题图片提取。": "Automatically extracted from the theme image when left empty.",
     "留空自动识别。": "Leave blank for auto-detection.",
@@ -2807,6 +2809,9 @@
     "记录每次提问": "Log every prompt",
     "记录输出 token 便于回放与排查。": "Record output tokens for replay and debugging.",
     "记忆": "Memory",
+    "记忆成员": "Memory member",
+    "记忆提取模型": "Memory extraction model",
+    "记忆整合模型": "Memory consolidation model",
     "许可": "License",
     "设为默认": "Set as default",
     "设为默认模型": "Set as default model",
@@ -2913,6 +2918,7 @@
     "超高": "Very high",
     "越界操作交给审批助手判断，只在检测到风险时才问你。": "Let the approval guardian evaluate out-of-bounds actions and only prompt you when risk is detected.",
     "跟随主题": "Follow theme",
+    "跟随成员默认模型": "Follow member default model",
     "跟随系统代理": "Follow System Proxy",
     "跟随默认": "Follow default",
     "跨会话交接后仍向审批助手传递根会话目标。": "Continue passing the root session goal to the approval guardian after handoffs.",
@@ -3292,6 +3298,7 @@
     "被限流 · {0} 后恢复": "rate limited · back in {0}",
     "订阅剩余 {0}": "Subscription left {0}",
     "读取管理器数据：{0}": "Reads manager data: {0}",
+    "跟随成员默认模型（{0}）": "Follow member default model ({0})",
     "路由规则「{0}」的优先级必须是大于等于 0 的整数。": "Route rule \"{0}\" priority must be an integer greater than or equal to 0.",
     "路由规则「{0}」的目标供应商必须是聚合成员，请先将其勾选为成员。": "Route rule \"{0}\" target provider must be an aggregate member; select it as a member first.",
     "连续出错 · {0} 后恢复": "failing · back in {0}",
@@ -18475,7 +18482,10 @@ ${key} = ${value}`]);
         })),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
       };
     });
   }
@@ -18784,6 +18794,12 @@ ${key} = ${value}`]);
       aggregate?.autoReviewRelayId,
       new Set(members.map((member) => member.profileId))
     );
+    const memoryRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.memoryRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+    const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -18791,7 +18807,10 @@ ${key} = ${value}`]);
       routes,
       defaultRelayId,
       syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-      autoReviewRelayId
+      autoReviewRelayId,
+      memoryRelayId,
+      memoryExtractModel,
+      memoryConsolidationModel
     };
   }
   function clampAggregateWeight(value) {
@@ -18941,7 +18960,10 @@ ${key} = ${value}`]);
         routes: normalizeAggregateRoutes(aggregate.routes ?? []),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
       }
     };
   }
@@ -21778,6 +21800,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (kind === "agg-strategy") codexPlusProviderUpdateAggregate({ strategy: value });
     else if (kind === "agg-session") codexPlusProviderUpdateAggregate({}, { sessionProvider: value });
     else if (kind === "agg-review") codexPlusProviderUpdateAggregate({ autoReviewRelayId: value });
+    else if (kind === "agg-memory") {
+      const current = codexPlusProviderAggregateConfig(codexPlusProviderPageState.draft).memoryRelayId || "";
+      codexPlusProviderUpdateAggregate({
+        memoryRelayId: value,
+        memoryExtractModel: value === current ? undefined : "",
+        memoryConsolidationModel: value === current ? undefined : "",
+      });
+    }
+    else if (kind === "agg-memory-extract") codexPlusProviderUpdateAggregate({ memoryExtractModel: value });
+    else if (kind === "agg-memory-consolidation") codexPlusProviderUpdateAggregate({ memoryConsolidationModel: value });
     else if (kind === "agg-route-target") codexPlusProviderUpdateRoute(Number(trigger.dataset.aggRouteIndex), { profileId: value });
     if (kind.startsWith("agg-")) return renderCodexPlusProviderPage();
     // 本地服务页签：协议写进草稿（与输入框一样不重绘）；测试用模型只在点「测试」时读按钮上的值。
@@ -22019,6 +22051,39 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       "Codex「替我审批」的请求（codex-auto-review）只发给这个成员，模型取它的「自动审批模型」，没填用它的默认模型。默认成员是官方登录时，指定一个 API 成员可避免审批消耗官方额度。",
       codexPlusProviderMenu("agg-review", aggregate.autoReviewRelayId || "", [["", "不单独指定"], ...memberOptions], "审批成员"))) : "";
 
+    let memory = "";
+    if (memberOptions.length) {
+      const stripSuffix = (raw) => String(raw || "").trim().replace(/\[[^\]]*\]$/, "").trim();
+      const memRelayId = aggregate.memoryRelayId || "";
+      const memCandidate = memRelayId ? candidates.find((item) => item.id === memRelayId) : null;
+      const memDefault = memCandidate ? stripSuffix(memCandidate.model) : "";
+      const memModels = memCandidate ? [...new Set([
+        ...(memDefault ? [memDefault] : []),
+        ...String(memCandidate.modelList || "").split(/[\r\n,]+/).map(stripSuffix).filter(Boolean),
+      ])] : [];
+      const followLabel = memDefault ? `跟随成员默认模型（${memDefault}）` : "跟随成员默认模型";
+      const renderMemStage = (kind, attr, title, currentVal) => {
+        const trimmed = String(currentVal || "").trim();
+        if (memModels.length) {
+          const opts = [["", followLabel], ...memModels.map((m) => [m, m])];
+          if (trimmed && !memModels.includes(trimmed)) opts.push([trimmed, trimmed]);
+          return codexPlusProviderActionLine(title, "", codexPlusProviderMenu(kind, trimmed, opts, title));
+        }
+        return codexPlusProviderActionLine(title, "",
+          `<input type="text" class="codex-plus-provider-input" ${attr} value="${escapeHtml(currentVal || "")}" placeholder="${escapeHtml(memDefault || "留空则跟随成员默认模型")}" spellcheck="false" aria-label="${escapeHtml(title)}">`);
+      };
+      const stageLines = memRelayId ? [
+        renderMemStage("agg-memory-extract", "data-codex-provider-agg-memory-extract", "记忆提取模型", aggregate.memoryExtractModel || ""),
+        renderMemStage("agg-memory-consolidation", "data-codex-provider-agg-memory-consolidation", "记忆整合模型", aggregate.memoryConsolidationModel || ""),
+      ].join("") : "";
+      memory = codexPlusProviderCard("记忆", [
+        codexPlusProviderActionLine("记忆成员",
+          "指定后，Codex++ 会在 config.toml 的 [memories] 中管理 extract_model 与 consolidation_model，并固定发给该成员；若该成员不可用会直接报错，避免静默转给其他成员。",
+          codexPlusProviderMenu("agg-memory", memRelayId, [["", "不单独指定"], ...memberOptions], "记忆成员")),
+        stageLines,
+      ].join(""));
+    }
+
     let routes = "";
     if (!modelMode) {
       const routeRows = (aggregate.routes || []).map((route, index) => {
@@ -22038,7 +22103,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         <div class="codex-plus-provider-agg-route-add"><button type="button" class="codex-plus-action-button" data-codex-provider-action="agg-route-add" ${aggregate.members.length ? "" : "disabled"}>+ 添加规则</button></div>`,
         "按模型名自动路由到指定成员；仅支持 * 通配符，数字越大越优先，chat/completions 协议不走路由。");
     }
-    return `${basic}${members}${defaults}${review}${routes}`;
+    return `${basic}${members}${defaults}${review}${memory}${routes}`;
   }
 
   function codexPlusProviderPreviewKey(key) {
@@ -22690,6 +22755,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       } else if (Number.isFinite(number)) {
         codexPlusProviderUpdateRoute(Number(routeIndex), { priority: codexPlusProviderEditingApi.clampAggregateRoutePriority(number) });
       }
+      return;
+    }
+    if (target.dataset.codexProviderAggMemoryExtract !== undefined) {
+      codexPlusProviderUpdateAggregate({ memoryExtractModel: target.value });
+      return;
+    }
+    if (target.dataset.codexProviderAggMemoryConsolidation !== undefined) {
+      codexPlusProviderUpdateAggregate({ memoryConsolidationModel: target.value });
       return;
     }
     const field = target.dataset.codexProviderField;

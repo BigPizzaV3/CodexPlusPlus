@@ -385,7 +385,7 @@ impl RelaySessionProvider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AggregateRelayProfile {
     pub id: String,
@@ -421,6 +421,17 @@ pub struct AggregateRelayProfile {
     /// 空串表示未设置，保持原有行为。
     #[serde(rename = "autoReviewRelayId", default, skip_serializing_if = "String::is_empty")]
     pub auto_review_relay_id: String,
+    /// 记忆成员（#3539）：单独指定一个聚合成员处理 Codex 后台记忆提取与整合。
+    /// 指定后由 Codex++ 写入 `[memories]` 的 `extract_model` / `consolidation_model`
+    /// 并在本地代理中固定路由给该成员；不可用时直接报错，不静默回落给其他成员。
+    #[serde(rename = "memoryRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub memory_relay_id: String,
+    /// 记忆提取阶段（`[memories].extract_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryExtractModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_extract_model: String,
+    /// 记忆整合阶段（`[memories].consolidation_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryConsolidationModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_consolidation_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -5757,6 +5768,9 @@ experimental_bearer_token = "sk-existing""#
                 model_aggregation_enabled: true,
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
                 strategy: AggregateRelayStrategy::WeightedRoundRobin,
                 members: vec![
                     AggregateRelayMember {

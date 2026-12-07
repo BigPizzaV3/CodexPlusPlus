@@ -1902,6 +1902,19 @@ details.relay-fold[open] > .relay-fold-body {
   padding: 12px;
 }
 
+.aggregate-memory-models {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+@media (max-width: 640px) {
+  .aggregate-memory-models {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .aggregate-member-list {
   display: grid;
   gap: 8px;

@@ -877,6 +877,8 @@ pub fn apply_relay_profile_files_to_home_with_context(
     let profile_config = complete_relay_profile_config(profile)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
+        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
+    let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
@@ -1255,6 +1257,8 @@ fn apply_relay_profile_to_home_inner(
     let profile_config = complete_relay_profile_config_with_proxy_port(profile, proxy_port)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
+        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
+    let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
@@ -1322,6 +1326,8 @@ pub fn apply_relay_profile_config_to_home_with_context(
     };
     let profile_config = complete_relay_profile_config(profile)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
+    let config_with_common =
+        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
         &profile.context_window,
@@ -1776,6 +1782,7 @@ pub fn clear_relay_config_to_home_with_auth(
     if !preserve_official_http || active_provider.as_deref() != Some(RELAY_PROVIDER) {
         remove_provider_table(&mut doc, RELAY_PROVIDER);
     }
+    strip_managed_aggregate_memory_models(&mut doc);
     let mut updated = normalize_optional_toml(doc);
     for key in [
         "OPENAI_API_KEY",
@@ -2258,6 +2265,7 @@ pub fn sanitize_official_profile_config(contents: &str) -> anyhow::Result<String
     let mut doc = parse_toml_document(&normalized)
         .map_err(|_| anyhow::anyhow!("纯官方配置快照 TOML 无法解析，已拒绝覆盖原配置。"))?;
     sanitize_official_profile_table(doc.as_table_mut());
+    strip_managed_aggregate_memory_models(&mut doc);
     update_remote_control_openai_base_url(&mut doc, false);
     Ok(normalize_optional_toml(doc))
 }
@@ -3942,8 +3950,9 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     // 模板缺 plugins 段时会把用户的插件表整段丢掉（#890 / #597 / #609）。
     preserve_missing_table_keys(&mut target_doc, &live_doc, "plugins");
     // `[memories]`（记忆的提取/整合模型等）同样是用户在 Codex 里的本机设置，
-    // 切换供应商或重启时不能被模板冲掉（#2021）。
-    preserve_missing_table_keys(&mut target_doc, &live_doc, "memories");
+    // 切换供应商或重启时不能被模板冲掉（#2021）；但聚合记忆成员写入的托管 slug
+    //（`cpx-memory/extract` / `cpx-memory/consolidation`）只由当前聚合管理，不从 live 回抄（#3539）。
+    preserve_live_memories(&mut target_doc, &live_doc);
     // `[permissions.<名字>]` 权限档由用户自己维护，模板和通用配置都不管理它（#3016）。
     // 切入的供应商快照里没有这张表、或只有通用配置里的旧副本时，不能丢档、也不能用旧副本盖过用户在 live 里改过的值。
     preserve_missing_permission_profiles(&mut target_doc, &live_doc);
@@ -3987,6 +3996,98 @@ fn preserve_missing_table_keys(
             target_table.insert(key, value.clone());
         }
     }
+}
+
+/// 保留 live `[memories]` 里用户自己写的配置，但不回抄聚合记忆成员写入的托管 slug（#3539）。
+fn preserve_live_memories(target_doc: &mut DocumentMut, live_doc: &DocumentMut) {
+    let Some(live_table) = live_doc.get("memories").and_then(Item::as_table_like) else {
+        return;
+    };
+    let entries: Vec<(&str, &Item)> = live_table
+        .iter()
+        .filter(|(key, value)| {
+            !(matches!(*key, "extract_model" | "consolidation_model")
+                && value
+                    .as_str()
+                    .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    if target_doc.get("memories").and_then(Item::as_table_like).is_none() {
+        target_doc["memories"] = toml_edit::table();
+    }
+    let target_table = target_doc["memories"]
+        .as_table_like_mut()
+        .expect("memories table was initialized above");
+    for (key, value) in entries {
+        if target_table.get(key).is_none() {
+            target_table.insert(key, value.clone());
+        }
+    }
+}
+
+/// 移除 `[memories]` 中由聚合记忆成员托管的 `cpx-memory/*` 键值；用户手写的其他键保留。
+fn strip_managed_aggregate_memory_models(doc: &mut DocumentMut) {
+    let should_remove_table = if let Some(memories) =
+        doc.get_mut("memories").and_then(Item::as_table_like_mut)
+    {
+        for key in ["extract_model", "consolidation_model"] {
+            if memories
+                .get(key)
+                .and_then(Item::as_str)
+                .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model)
+            {
+                memories.remove(key);
+            }
+        }
+        memories.is_empty()
+    } else {
+        false
+    };
+    if should_remove_table {
+        doc.as_table_mut().remove("memories");
+    }
+}
+
+/// 应用聚合供应商时同步 `[memories]`（#3539）：
+/// 若当前聚合配置了「记忆成员」，写入托管 slug 由本地代理精确路由到该成员与两阶段模型；
+/// 否则只清理托管 slug，不动用户手写的 `[memories]` 配置。
+fn apply_aggregate_memory_models_to_config_text(
+    profile: &RelayProfile,
+    config_text: &str,
+) -> anyhow::Result<String> {
+    let mut doc = parse_toml_document(config_text)?;
+    let has_memory_member = profile.relay_mode == RelayMode::Aggregate
+        && SettingsStore::default()
+            .load()
+            .ok()
+            .and_then(|settings| {
+                settings
+                    .aggregate_relay_profiles
+                    .into_iter()
+                    .find(|aggregate| aggregate.id == profile.id)
+            })
+            .is_some_and(|aggregate| !aggregate.memory_relay_id.trim().is_empty());
+    if has_memory_member {
+        if doc.get("memories").and_then(Item::as_table_like).is_none() {
+            doc["memories"] = toml_edit::table();
+        }
+        if let Some(memories) = doc.get_mut("memories").and_then(Item::as_table_like_mut) {
+            memories.insert(
+                "extract_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+            );
+            memories.insert(
+                "consolidation_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL),
+            );
+        }
+    } else {
+        strip_managed_aggregate_memory_models(&mut doc);
+    }
+    Ok(normalize_optional_toml(doc))
 }
 
 fn preserve_missing_permission_profiles(target_doc: &mut DocumentMut, live_doc: &DocumentMut) {

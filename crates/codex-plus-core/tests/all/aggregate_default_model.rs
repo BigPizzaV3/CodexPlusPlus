@@ -68,6 +68,9 @@ fn missing_model_defaults_to_default_member_not_first_member() {
         default_relay_id: "relay-c".to_string(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     }];
     SettingsStore::new(settings_path.clone()).save(&settings).unwrap();
 

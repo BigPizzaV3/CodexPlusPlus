@@ -177,6 +177,9 @@ fn publication_fixture() -> (
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     };
     let mut settings = BackendSettings::default();
     settings.active_relay_id = "agg".into();

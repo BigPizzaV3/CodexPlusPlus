@@ -5323,6 +5323,9 @@ async fn aggregate_official_member_forwards_with_oauth_credentials() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -5396,6 +5399,9 @@ fn official_aggregate_test_settings(official_id: &str, aggregate_id: &str) -> Ba
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         ..BackendSettings::default()
     }
@@ -5757,6 +5763,9 @@ async fn aggregate_official_member_refreshes_and_retries_after_401() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -6318,6 +6327,93 @@ async fn aggregate_auto_review_member_drift_does_not_fall_back() {
     assert_eq!(body["model"], "gpt-9.9-unknown");
 }
 
+/// #3539：聚合指定记忆成员后，记忆提取与整合两阶段在模型聚合与轮转池两种模式下
+/// 均严格发给记忆成员对应的阶段模型，不走默认成员或轮转池。
+#[tokio::test]
+async fn aggregate_memory_member_routes_both_stages_in_both_modes() {
+    for model_aggregation in [true, false] {
+        for (stage_slug, expected_model) in [
+            (
+                codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+                "deepseek-v4-flash",
+            ),
+            (
+                codex_plus_core::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+                "deepseek-v4-pro",
+            ),
+        ] {
+            let default_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let default_addr = default_listener.local_addr().unwrap();
+            let memory_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let memory_addr = memory_listener.local_addr().unwrap();
+            let default_server = tokio::spawn(respond_once(
+                default_listener,
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+            ));
+            let memory_server = tokio::spawn(capture_json_request_once(memory_listener));
+            let mut settings = aggregate_proxy_settings(
+                "memory-member",
+                format!("http://{default_addr}/v1"),
+                format!("http://{memory_addr}/v1"),
+            );
+            let aggregate = &mut settings.aggregate_relay_profiles[0];
+            aggregate.model_aggregation_enabled = model_aggregation;
+            aggregate.strategy = AggregateRelayStrategy::Failover;
+            aggregate.default_relay_id = settings.relay_profiles[0].id.clone();
+            aggregate.memory_relay_id = settings.relay_profiles[1].id.clone();
+            aggregate.memory_extract_model = "deepseek-v4-flash".to_string();
+            aggregate.memory_consolidation_model = "deepseek-v4-pro".to_string();
+
+            let request = format!(
+                r#"{{"model":"{stage_slug}","input":"memory","stream":false}}"#
+            );
+            let result = open_responses_proxy_request_with_settings(&request, settings)
+                .await
+                .unwrap();
+            assert_eq!(result.status_code, 200, "aggregation={model_aggregation} stage={stage_slug}");
+            let (_, body) = memory_server.await.unwrap();
+            assert_eq!(body["model"], expected_model);
+            default_server.abort();
+        }
+    }
+}
+
+/// #3539：记忆成员不可用（已移出或未就绪）时返回明确 400 错误，绝不静默转给默认成员。
+#[tokio::test]
+async fn aggregate_memory_member_unavailable_returns_400_without_fallback() {
+    let default_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let default_addr = default_listener.local_addr().unwrap();
+    let default_server = tokio::spawn(capture_json_request_once(default_listener));
+    let mut settings = aggregate_proxy_settings(
+        "memory-drift",
+        format!("http://{default_addr}/v1"),
+        format!("http://{default_addr}/v1"),
+    );
+    settings.aggregate_relay_profiles[0].model_aggregation_enabled = true;
+    settings.aggregate_relay_profiles[0].default_relay_id = settings.relay_profiles[0].id.clone();
+    settings.aggregate_relay_profiles[0].memory_relay_id = "removed-member".to_string();
+
+    let memory_req = format!(
+        r#"{{"model":"{}","input":"extract","stream":false}}"#,
+        codex_plus_core::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL
+    );
+    let result = open_responses_proxy_request_with_settings(&memory_req, settings.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.status_code, 400);
+    let err_text = String::from_utf8_lossy(result.buffered_body.as_deref().unwrap_or_default());
+    assert!(err_text.contains("记忆成员"), "{err_text}");
+
+    // 普通主对话请求不受记忆成员故障影响，照常走默认成员。
+    let normal = r#"{"model":"gpt-9.9-unknown","input":"hi","stream":false}"#;
+    let result = open_responses_proxy_request_with_settings(normal, settings)
+        .await
+        .unwrap();
+    assert_eq!(result.status_code, 200);
+    let (_, body) = default_server.await.unwrap();
+    assert_eq!(body["model"], "gpt-9.9-unknown");
+}
+
 #[tokio::test]
 async fn aggregate_live_settings_updates_preserve_selected_model_and_failover() {
     let _lock = settings_path_test_lock();
@@ -6653,6 +6749,9 @@ fn aggregate_proxy_settings(
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         ..BackendSettings::default()
     }
