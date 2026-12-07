@@ -3756,7 +3756,6 @@ export const EN_PLAIN: Record<string, string> = {
   "留空自动查找已安装的 CLI": "Leave empty to find the installed CLI automatically",
   "目标 CLI 的可执行文件不可用，请检查路径并保存。": "The target CLI executable isn't available. Check the path and save.",
   "等待 CLI 返回输出…": "Waiting for CLI output…",
-  "结果": "Result",
   "继续该任务": "Continue this task",
   "继续调试对话": "Continue the debug chat",
   "自动查找": "Find automatically",
@@ -4563,6 +4562,29 @@ export const EN_PLAIN: Record<string, string> = {
   "运行引擎设置": "Runtime engine settings",
   "市场": "Market",
   "搜索拓展": "Search extensions",
+  "验证档位": "Verify levels",
+  "收起验证": "Hide verification",
+  "先勾选至少一个档位再验证。": "Select at least one level to verify.",
+  "先保存这家供应商，再验证档位。": "Save this provider before verifying levels.",
+  "当前设为「不发送思考参数」：验证不会带上档位，结果只说明这一点。": "Reasoning parameters are set to \"don't send\": verification will not carry levels, so the result only reflects that.",
+  "验证读的是已保存的供应商配置；这里的改动请先保存。": "Verification uses the saved provider configuration; save your changes here first.",
+  "验证中…": "Verifying…",
+  "重新验证": "Verify again",
+  "开始验证": "Start verification",
+  "取消验证": "Cancel verification",
+  "按结果收敛档位": "Trim to verified levels",
+  "按结果收敛": "Trim to verified",
+  "结果": "Result",
+  "说明": "Detail",
+  "生效": "Effective",
+  "接受但未生效": "Accepted, no effect",
+  "拒收": "Rejected",
+  "请求没有发出去": "The request was never sent",
+  "上游没有报思考 token": "The upstream reported no reasoning tokens",
+  "观察到思考": "Reasoning observed",
+  "没有观察到思考": "No reasoning observed",
+  "各档位的思考信号一致，上游可能忽略了档位差异；建议对照官方文档确认。": "All levels show the same reasoning signal; the upstream may be ignoring the level. Check it against the official docs.",
+  "各档位的思考信号不同，说明上游确实区分了这些档位。": "The reasoning signal differs between levels, so the upstream does distinguish them.",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
@@ -5441,6 +5463,15 @@ export const EN_TEMPLATE: Record<string, string> = {
   "{0} 供应商 · {1} 接入": "{0} providers · {1} active",
   "成功率 {0}% · {1} 失败": "{0}% ok · {1} failed",
   "成功 {0}% · {1} 失败": "{0}% ok · {1} failed",
+  "将向上游依次发送 {0} 条最小测试请求（每个档位一条），可能产生少量 Token 消耗；不计入路由、限速与统计。": "Sends {0} minimal test requests to the upstream, one per level; this may consume a few tokens. Not counted toward routing, rate limits or stats.",
+  "共 {0}": "Total {0}",
+  "已中止剩余档位：{0}": "Remaining levels stopped: {0}",
+  "按已保存的供应商配置验证，实际协议：{0}。": "Verified against the saved provider configuration; actual protocol: {0}.",
+  "只保留验证通过的档位：{0}？被拒的 {1} 档会从该模型的覆盖里移除，可用「恢复内置」还原。": "Keep only the verified levels: {0}? The rejected level(s) {1} will be removed from this model's override; use \"Restore built-in\" to undo.",
+  "按验证结果把档位收敛为：{0}？可用「恢复内置」还原。": "Trim levels to: {0}? You can undo with \"Restore built-in\".",
+  "上游返回 HTTP {0}": "The upstream returned HTTP {0}",
+  "思考 {0} tokens": "{0} reasoning tokens",
+  "观察到思考（{0} 字符）": "Reasoning observed ({0} chars)",
 };
 
 // Backend (Rust) messages returned via result.message. These are translated
@@ -5859,6 +5890,11 @@ export const EN_BACKEND: Record<string, string> = {
   "上游冷却中，建议 {0} 后重试": "Upstream cooling down; retry in {0}",
   "{0} 缓存 · {1} 新增": "{0} cached · {1} uncached",
   "其他（{0} 项）": "Other ({0})",
+  "验证完成。": "Verification complete.",
+  "验证已取消。": "Verification cancelled.",
+  "没有进行中的验证。": "No verification is running.",
+  "没有可验证的档位。": "No levels to verify.",
+  "上游返回了成功状态，但没有任何内容": "The upstream returned success but no content",
 };
 
 // 后端接在别的消息后面的提示（如切换供应商后「Codex 登录身份已退回不登录」）：
@@ -6025,4 +6061,12 @@ export const EN_BACKEND_PATTERNS: Array<[RegExp, string]> = [
   [/^已取消归档 (\d+) 个，失败 (\d+) 个：(.+)$/, "Unarchived $1, $2 failed: $3"],
   [/^保存MCP&插件后台任务失败：(.+)$/, "Saving MCP & plugins failed in the background: $1"],
   [/^同步 live MCP&插件后台任务失败：(.+)$/, "Syncing live MCP & plugins failed in the background: $1"],
+  [/^验证失败：(.+)$/, "Verification failed: $1"],
+  [/^准备认证失败：(.+)$/, "Preparing credentials failed: $1"],
+  [/^准备认证超过 (\d+) 秒，已放弃$/, "Preparing credentials took longer than $1s; gave up"],
+  [/^整轮超过 (\d+) 秒，已中止剩余档位$/, "The whole run exceeded $1s; remaining levels were stopped"],
+  [/^(\d+) 秒内没有完成，已放弃这一档$/, "Level did not finish within $1s; skipped"],
+  [/^上游返回 HTTP (\d+)，没有错误内容$/, "Upstream returned HTTP $1 with no error details"],
+  [/^回复读到一半断开：(.+)$/, "The reply stream broke mid-way: $1"],
+  [/^上游的回复无法解析：(.+)$/, "The upstream reply could not be parsed: $1"],
 ];
