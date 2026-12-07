@@ -82,7 +82,14 @@
     const readManagedLocale = () => {
       try {
         const value = JSON.parse(window.localStorage.getItem(managedLocaleStorageKey) || "null");
-        return value && typeof value === "object" ? value : null;
+        if (!value || typeof value !== "object") return null;
+        // 旧版写入的是 applied（issue #3523）；只认 appliedLocale 会把老记录当成
+        // 别人的记录：关开关时不还原 localeOverride，开开关时也不再写受管记录。
+        const appliedLocale = typeof value.appliedLocale === "string"
+          ? value.appliedLocale
+          : typeof value.applied === "string" ? value.applied : "";
+        if (!appliedLocale) return null;
+        return { appliedLocale, previousValue: value.previousValue ?? null };
       } catch {
         return null;
       }
@@ -146,6 +153,50 @@
       }
     };
 
+    // issue #3514：Codex 26.1201 的 i18n Provider 按 layer 对象引用 memo 缓存
+    // enable_i18n，首帧读到 false 后不再重算。补丁如果晚于首帧才落地（Statsig 客户端
+    // 在注入时还不存在，或读到的仍是远端 false），界面会一直是英文——只有重载一次、
+    // 让应用重新取值才恢复。这里在补丁安装前采样，判断是否需要这次受控重载。
+    const i18nGateWasOnAtInstall = (() => {
+      try {
+        return codexPlusStatsigClients().some((client) => {
+          try {
+            return client?.getLayer?.("72216192")?.get?.("enable_i18n", false) === true;
+          } catch {
+            return false;
+          }
+        });
+      } catch {
+        return false;
+      }
+    })();
+    const pageRenderedBeforeInstall = (() => {
+      try {
+        return typeof document === "object" && !!document && document.readyState !== "loading";
+      } catch {
+        return false;
+      }
+    })();
+    const lateLocalePatchReloadKey = "codexPlus.forceChineseLocale.reload.late.v1";
+    const clearLateLocalePatchReload = () => {
+      try {
+        window.sessionStorage.removeItem(lateLocalePatchReloadKey);
+      } catch {
+      }
+    };
+    // 同一页面会话里只重载一次：补丁每次启动都晚于首帧时，不能每轮都刷新。
+    const reloadOnceForLateLocalePatch = (value) => {
+      const marker = JSON.stringify(value);
+      try {
+        if (window.sessionStorage.getItem(lateLocalePatchReloadKey) === marker) return false;
+        window.sessionStorage.setItem(lateLocalePatchReloadKey, marker);
+        if (window.sessionStorage.getItem(lateLocalePatchReloadKey) !== marker) return false;
+      } catch {
+        return false;
+      }
+      return true;
+    };
+
     const syncOfficialLocaleSetting = async () => {
       const managed = readManagedLocale();
       if (!enabled && !managed) return;
@@ -154,6 +205,13 @@
       if (enabled) {
         if (currentValue === locale) {
           clearLocaleReloadMarker();
+          if (i18nGateWasOnAtInstall) {
+            clearLateLocalePatchReload();
+            return;
+          }
+          // 首帧之后才补上的开关：重载一次让 Codex 重新读取 enable_i18n。
+          if (!pageRenderedBeforeInstall || !reloadOnceForLateLocalePatch(locale)) return;
+          window.location.reload();
           return;
         }
         if (!managed) {

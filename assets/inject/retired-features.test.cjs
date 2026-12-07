@@ -138,6 +138,48 @@ test("force Chinese locale writes through Codex host services when the state API
   assert.deepEqual(again.reloads, []);
 });
 
+test("force Chinese locale reads the legacy managed record written by older builds (#3523)", async () => {
+  // 旧版写的是 {applied, previousValue}；只认 appliedLocale 时读出来是「别人的记录」：
+  // 关开关既不还原 localeOverride，也不清受管记录，界面一直英文。
+  const hostSettings = { localeOverride: "zh-CN" };
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: false,
+    hostSettings,
+    managed: { applied: "zh-CN", previousValue: "ja-JP" },
+  }));
+  await fixture.settled();
+  await fixture.settled();
+  assert.deepEqual(fixture.hostCalls, [["readAll"], ["write", "localeOverride", "ja-JP"]]);
+  assert.equal(hostSettings.localeOverride, "ja-JP");
+  assert.equal(fixture.local.has(fixture.managedKey), false);
+  assert.deepEqual(fixture.reloads, ["reload"]);
+});
+
+test("force Chinese locale reloads once when the i18n gate was patched after first render (#3514)", async () => {
+  // Codex 26.1201 把 enable_i18n 按 layer 引用 memo 缓存；首帧读到 false 后不再重算，
+  // 补丁晚于首帧时只能重载一次。同一页面会话里不重复刷新，避免刷新循环。
+  const hostSettings = { localeOverride: "zh-CN" };
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: true,
+    hostSettings,
+    rendered: true,
+  }));
+  await fixture.settled();
+  await fixture.settled();
+  assert.deepEqual(fixture.hostCalls, [["readAll"]], "localeOverride 已经是 zh-CN，不重复写");
+  assert.deepEqual(fixture.reloads, ["reload"], "补丁晚于首帧时重载一次");
+
+  const again = installForceChinese(forceChineseContext({
+    enabled: true,
+    hostSettings,
+    rendered: true,
+    sessionSeed: fixture.session,
+  }));
+  await again.settled();
+  await again.settled();
+  assert.deepEqual(again.reloads, [], "同一页面会话只重载一次");
+});
+
 test("switching force Chinese off restores the previous locale through host services", async () => {
   const hostSettings = { localeOverride: "zh-CN" };
   const fixture = installForceChinese(forceChineseContext({
@@ -189,10 +231,10 @@ test("retired fast startup flags cannot change native fetch or Statsig initializ
 });
 
 // hostSettings 模拟 Codex 26.10+：设置只能经 app-shared 导出的宿主服务读写，state API 已不存在。
-function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null } = {}) {
+function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null, rendered = false, sessionSeed = null } = {}) {
   const managedKey = "codexPlus.forceChineseLocale.managed.v1";
   const local = new Map(managed ? [[managedKey, JSON.stringify(managed)]] : []);
-  const session = new Map();
+  const session = sessionSeed ? new Map(sessionSeed) : new Map();
   const calls = [];
   const hostCalls = [];
   const writes = [];
@@ -231,6 +273,7 @@ function forceChineseContext({ enabled = true, managed = null, current = "en-US"
       clearTimeout: () => {},
     },
     navigator: { userAgent: "test", language: "en-US", languages: ["en-US"] },
+    document: { readyState: rendered ? "complete" : "loading" },
     loadCodexAppModule: async (assetPrefix) => {
       // 宿主服务对象挂在压缩后的导出名上（实际产物里是活绑定）。
       if (host && assetPrefix === "app-shared-") return { Qot: host, tst: () => {} };
