@@ -207,10 +207,11 @@ test("force Chinese locale handles legacy managed record and late Statsig patch 
   await guardedFixture.settled();
   assert.deepEqual(guardedFixture.reloads, []);
 
-  // 3. 若补丁安装前 enable_i18n 已为 true，不触发重载并清理晚重载标记。
+  // 3. 若补丁安装前 enable_i18n 已为 true 且页面已正常渲染中文（非英文首帧），不触发重载并清理晚重载标记。
   const alreadyOnFixture = installForceChinese(forceChineseContext({
     enabled: true,
     hostSettings: { localeOverride: "zh-CN" },
+    bodyText: "跳转到内容 新聊天 项目 最近 我们要构建什么？",
     statsig: {
       firstInstance: {
         getLayer: () => ({ __value: { enable_i18n: true }, get: (k, fb) => (k === "enable_i18n" ? true : fb) }),
@@ -223,6 +224,59 @@ test("force Chinese locale handles legacy managed record and late Statsig patch 
   await alreadyOnFixture.settled();
   assert.deepEqual(alreadyOnFixture.reloads, []);
   assert.equal(alreadyOnFixture.session.has("codexPlus.forceChineseLocale.latePatchReload.v1"), false);
+
+  // 4. 若 Statsig 在首帧后自行把 enable_i18n 翻成 true，但页面仍卡在英文首帧，同样受控重载一次。
+  const stuckEnglishFixture = installForceChinese(forceChineseContext({
+    enabled: true,
+    hostSettings: { localeOverride: "zh-CN" },
+    bodyText: "Skip to content New chat Projects Recents What should we build?",
+    statsig: {
+      firstInstance: {
+        getLayer: () => ({ __value: { enable_i18n: true }, get: (k, fb) => (k === "enable_i18n" ? true : fb) }),
+        getDynamicConfig: () => ({ value: {}, get: (_k, fb) => fb }),
+      },
+    },
+  }));
+  await stuckEnglishFixture.settled();
+  await stuckEnglishFixture.settled();
+  assert.deepEqual(stuckEnglishFixture.reloads, ["reload"]);
+  assert.equal(
+    stuckEnglishFixture.session.get("codexPlus.forceChineseLocale.latePatchReload.v1"),
+    JSON.stringify("zh-CN"),
+  );
+});
+
+test("avatar overlay layout survives document_start when documentElement is null (#3514 / #3523)", () => {
+  const shard = readFileSync(`${__dirname}/renderer-inject/98-avatar-overlay-layout.js`, "utf8");
+  const listeners = [];
+  const attrs = new Map();
+  const appended = [];
+  const doc = {
+    documentElement: null,
+    head: null,
+    getElementById: () => null,
+    createElement: () => ({ id: "", dataset: {}, textContent: "" }),
+    addEventListener: (name, fn) => listeners.push([name, fn]),
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    globalThis: {},
+    codexPlusSettings: () => ({ activityOverlayRight: true }),
+  });
+  // Page.addScriptToEvaluateOnNewDocument 触发时 documentElement / head 均为 null，不能抛 TypeError 中断后续启动项。
+  assert.doesNotThrow(() => vm.runInContext(shard, ctx));
+  assert.equal(listeners.length, 1);
+  assert.equal(listeners[0][0], "DOMContentLoaded");
+
+  doc.documentElement = {
+    toggleAttribute: (k, v) => attrs.set(`toggle:${k}`, v),
+    setAttribute: (k, v) => attrs.set(k, v),
+    appendChild: (node) => appended.push(node),
+  };
+  doc.head = { appendChild: (node) => appended.push(node) };
+  listeners[0][1]();
+  assert.equal(attrs.get("data-codex-plus-activity-overlay-right"), "true");
+  assert.equal(appended.length, 1);
 });
 
 test("retired fast startup flags cannot change native fetch or Statsig initialization", () => {
@@ -261,7 +315,7 @@ test("retired fast startup flags cannot change native fetch or Statsig initializ
 });
 
 // hostSettings 模拟 Codex 26.10+：设置只能经 app-shared 导出的宿主服务读写，state API 已不存在。
-function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null, statsig = null, sessionSeed = [] } = {}) {
+function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null, statsig = null, sessionSeed = [], bodyText = "" } = {}) {
   const managedKey = "codexPlus.forceChineseLocale.managed.v1";
   const local = new Map(managed ? [[managedKey, JSON.stringify(managed)]] : []);
   const session = new Map(sessionSeed);
@@ -283,6 +337,7 @@ function forceChineseContext({ enabled = true, managed = null, current = "en-US"
     },
   };
   const context = vm.createContext({
+    document: { body: { innerText: bodyText } },
     window: {
       __CODEX_PLUS_FORCE_CHINESE_LOCALE__: { enabled, locale: "zh-CN" },
       ...(statsig ? { __STATSIG__: statsig } : {}),

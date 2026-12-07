@@ -20,15 +20,24 @@
     runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
     scheduleScan(mutations);
   });
-  window.__codexSessionDeleteObserver.observe(document.body || document.documentElement, {
-    childList: true,
-    subtree: true,
-    // Codex may promote a newly-created row from a temporary client ID to its
-    // persisted UUID without replacing the DOM node. Re-scan those rows so the
-    // action button and its delete reference are rebuilt from the canonical ID.
-    attributes: true,
-    attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
-  });
+  const startSessionDeleteObserver = () => {
+    if (window.__codexPlusRuntimeGeneration !== codexPlusRuntimeGeneration) return;
+    const observeTarget = document.body || document.documentElement;
+    if (!observeTarget) {
+      document.addEventListener("DOMContentLoaded", startSessionDeleteObserver, { once: true });
+      return;
+    }
+    window.__codexSessionDeleteObserver?.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+      // Codex may promote a newly-created row from a temporary client ID to its
+      // persisted UUID without replacing the DOM node. Re-scan those rows so the
+      // action button and its delete reference are rebuilt from the canonical ID.
+      attributes: true,
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
+    });
+  };
+  startSessionDeleteObserver();
   // 会话复制 / 自动命名两项已下线；同页重复注入时摘掉旧脚本留下的触发器监听。
   document.removeEventListener("pointerdown", window.__codexSessionActionTriggerHandler, true);
   document.removeEventListener("click", window.__codexSessionActionTriggerClickHandler, true);

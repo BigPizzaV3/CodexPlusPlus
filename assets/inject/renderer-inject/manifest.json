@@ -3,7 +3,7 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 827
+      "lines": 846
     },
     {
       "name": "01-registry.js",
@@ -178,7 +178,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1683
+      "lines": 1712
     },
     {
       "name": "91-extension-rpc.js",
@@ -273,12 +273,12 @@
     {
       "name": "98-avatar-overlay-layout.js",
       "description": "Codex 原生活动悬浮层右侧布局与波形镜像",
-      "lines": 50
+      "lines": 64
     },
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 50
+      "lines": 59
     },
     {
       "name": "99-tail.js",

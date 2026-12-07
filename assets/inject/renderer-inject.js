@@ -185,9 +185,28 @@
       }
     };
 
+    // 检测 Codex 原生界面是否仍卡在英文首帧（#3514 / #3523 真机实测）：
+    // 26.1201 首帧若在 Statsig 初始化完成或补丁落地前按 enable_i18n=false 渲染，
+    // 后续即使 gate 变成 true，React memo 也不会重算拉取中文语言包，界面仍停留在英文壳。
+    const isCodexUiStuckInEnglish = () => {
+      try {
+        if (!/^zh(?:\b|[-_])/i.test(locale)) return false;
+        const text = String(document?.body?.innerText || "");
+        if (!text) return false;
+        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")) {
+          return false;
+        }
+        return (
+          text.includes("Skip to content")
+          || text.includes("What should we build?")
+          || (text.includes("New chat") && (text.includes("Projects") || text.includes("Recents")))
+        );
+      } catch {
+        return false;
+      }
+    };
+
     if (!enabled) {
-      clearLateLocalePatchReload();
-    } else if (i18nGateWasOnAtInstall) {
       clearLateLocalePatchReload();
     }
 
@@ -199,7 +218,7 @@
       if (enabled) {
         if (currentValue === locale) {
           clearLocaleReloadMarker();
-          if (needsLatePatchReload) {
+          if (needsLatePatchReload || isCodexUiStuckInEnglish()) {
             reloadAfterLateLocalePatch(locale);
           } else {
             clearLateLocalePatchReload();
@@ -36629,7 +36648,25 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
     // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
     codexPlusLastAppScope = scope;
-    return manager.forHost(hostId);
+    const client = manager.forHost(hostId);
+    // 顺手把解析到的本机有效客户端补录到原生 host client 注册表，避免断点捕获失败时
+    // 协作刷新等读注册表的脚本找不到本机运行时（#3520）。
+    if (
+      hostId === "local"
+      && client
+      && client.hostId === "local"
+      && client.disposed !== true
+      && typeof client.sendRequest === "function"
+    ) {
+      const registry = window.__codexPlusNativeHostClients instanceof Map
+        ? window.__codexPlusNativeHostClients
+        : (window.__codexPlusNativeHostClients = new Map());
+      if (!registry.has("local")) {
+        const ref = typeof WeakRef === "function" ? new WeakRef(client) : { deref: () => client };
+        registry.set("local", { hostId: "local", getterBound: false, ref });
+      }
+    }
+    return client;
   }
 
   function installCodexThreadContextObserver() {
@@ -36761,6 +36798,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   function installCodexPlusBuiltinServices() {
     window.__codexPlusSessionsCall = codexPlusSessionsCall;
+    // 同进程的注入脚本（协作页 MCP 刷新）在断点捕获失败时回退解析本机运行时（issue #3520）：
+    // 严格锁死仅解析 "local"（不接收外部 hostId 参数），只校验并返回有效本机客户端。
+    window.__codexPlusResolveLocalHostClient = async () => {
+      const client = await codexPlusAppServerClient("local");
+      return client
+        && client.hostId === "local"
+        && client.disposed !== true
+        && typeof client.sendRequest === "function"
+        ? client
+        : null;
+    };
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {
       if (name === "ask") return codexPlusAsk(params || {});
@@ -49704,12 +49752,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   // this uses stable data attributes instead of retaining DOM node references.
   (() => {
     const styleId = "codex-plus-avatar-overlay-layout-style";
-    const root = document.documentElement;
     const enabledAttribute = "data-codex-plus-activity-overlay-right";
+    let pendingDomReady = false;
 
     function installStyle() {
+      const target = document.head || document.documentElement;
+      if (!target) return false;
       const existing = document.getElementById(styleId);
-      if (existing) return;
+      if (existing) return true;
       const style = document.createElement("style");
       style.id = styleId;
       style.dataset.codexPlusExt = "builtin-avatar-overlay-layout";
@@ -49733,10 +49783,22 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           translate: calc(-100% - 8px) 0 !important;
         }
       `;
-      document.head?.appendChild(style);
+      target.appendChild(style);
+      return true;
     }
 
     function sync() {
+      const root = document.documentElement;
+      if (!root) {
+        if (!pendingDomReady) {
+          pendingDomReady = true;
+          document.addEventListener("DOMContentLoaded", () => {
+            pendingDomReady = false;
+            sync();
+          }, { once: true });
+        }
+        return;
+      }
       installStyle();
       const enabled = typeof codexPlusSettings === "function"
         && codexPlusSettings().activityOverlayRight === true;
@@ -49771,15 +49833,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
     scheduleScan(mutations);
   });
-  window.__codexSessionDeleteObserver.observe(document.body || document.documentElement, {
-    childList: true,
-    subtree: true,
-    // Codex may promote a newly-created row from a temporary client ID to its
-    // persisted UUID without replacing the DOM node. Re-scan those rows so the
-    // action button and its delete reference are rebuilt from the canonical ID.
-    attributes: true,
-    attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
-  });
+  const startSessionDeleteObserver = () => {
+    if (window.__codexPlusRuntimeGeneration !== codexPlusRuntimeGeneration) return;
+    const observeTarget = document.body || document.documentElement;
+    if (!observeTarget) {
+      document.addEventListener("DOMContentLoaded", startSessionDeleteObserver, { once: true });
+      return;
+    }
+    window.__codexSessionDeleteObserver?.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+      // Codex may promote a newly-created row from a temporary client ID to its
+      // persisted UUID without replacing the DOM node. Re-scan those rows so the
+      // action button and its delete reference are rebuilt from the canonical ID.
+      attributes: true,
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
+    });
+  };
+  startSessionDeleteObserver();
   // 会话复制 / 自动命名两项已下线；同页重复注入时摘掉旧脚本留下的触发器监听。
   document.removeEventListener("pointerdown", window.__codexSessionActionTriggerHandler, true);
   document.removeEventListener("click", window.__codexSessionActionTriggerClickHandler, true);
