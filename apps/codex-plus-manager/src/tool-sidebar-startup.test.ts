@@ -32,6 +32,7 @@ it("广告请求持续未完成时，侧栏工具列表、设置等本地加载�
     refreshProviderSyncTargets: noOp,
     refreshPendingProviderImport: noOp,
     refreshPendingDreamSkinCommunity: noOp,
+    refreshPendingExtensionInstall: noOp,
     releaseMainWindowWhenHidden: () => { events.push("release"); },
   };
   // 仅去掉 TS 泛型，让实际启动 effect 在受控异步依赖中运行。
