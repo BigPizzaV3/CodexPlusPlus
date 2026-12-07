@@ -248,7 +248,7 @@ describe("runtime context refresh", () => {
     env.calls.length = 0;
     await session.set("thread", "selected", 200000);
     assert.equal(await env.refresh(), null);
-    assert.deepEqual(env.calls, []);
+    assert.equal(env.calls.length, 0);
     await session.set("thread", "selected", 210000);
     env.state.ephemeral = true;
     await assert.rejects(env.refresh(), /临时会话/);
@@ -397,7 +397,7 @@ describe("runtime context refresh", () => {
     assert.equal(await env.refresh(), null, "a persistent native mismatch must not reload on every send");
     observed.set("thread", 475000);
     assert.equal(await env.refresh(), null, "compare the effective window, not the configured size");
-    assert.deepEqual(env.calls, []);
+    assert.equal(env.calls.length, 0);
     observed.set("thread", 258400);
     assert.equal(await env.refresh(), true, "a new mismatch after convergence is eligible for repair");
   });
