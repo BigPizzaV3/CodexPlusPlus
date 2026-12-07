@@ -59,6 +59,7 @@ pub mod dream_skin_market;
 pub mod dream_skin_package;
 pub mod dream_skin_runtime;
 pub mod env_conflicts;
+pub(crate) mod foreign_compaction_handoff;
 pub mod foreign_reasoning;
 pub mod gateway;
 pub mod gemini_bridge;

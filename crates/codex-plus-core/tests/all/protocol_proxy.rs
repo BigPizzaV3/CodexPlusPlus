@@ -9958,3 +9958,318 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
     assert!(assistant_msg.get("reasoning_content").is_none(), "{assistant_msg}");
     assert_eq!(assistant_msg["tool_calls"][0]["function"]["arguments"], "{}");
 }
+
+#[tokio::test]
+async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() {
+    use codex_plus_core::gateway::pipeline::{self, GatewayRequest, GatewayUpstream};
+    use codex_plus_core::gateway::route;
+    use codex_plus_core::gateway::store::{AgentBinding, GatewayProvider, GatewaySettings};
+    use codex_plus_core::protocol_proxy::ProxySessionHeaders;
+    use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, RelayProtocol};
+    use codex_plus_core::tools::ToolId;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    // 改进程级环境变量必须持全局锁并 RAII 还原。
+    let _global_lock = crate::common::global_state_lock();
+    struct EnvRestore {
+        codex_home: Option<std::ffi::OsString>,
+        state_dir: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.codex_home {
+                    Some(val) => std::env::set_var("CODEX_HOME", val),
+                    None => std::env::remove_var("CODEX_HOME"),
+                }
+                match &self.state_dir {
+                    Some(val) => std::env::set_var("CODEX_PLUS_STATE_DIR", val),
+                    None => std::env::remove_var("CODEX_PLUS_STATE_DIR"),
+                }
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex-home");
+    let state_dir = temp.path().join("state");
+    let sessions_dir = codex_home.join("sessions").join("2026").join("12").join("07");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let thread_id = "019c9999-aaaa-7bbb-8ccc-dddddddddddd";
+    let rollout_path = sessions_dir.join(format!("rollout-2026-12-07T00-00-00-{thread_id}.jsonl"));
+    let rollout_lines = [
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-07T00:00:01Z",
+            "payload": {
+                "type": "message",
+                "id": "msg_u1",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "GOAL_MARKER: fix foreign compaction handoff" }]
+            }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-07T00:00:02Z",
+            "payload": {
+                "type": "message",
+                "id": "msg_a1",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "PROGRESS_MARKER: inspected proxy retry path" }]
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&rollout_path, rollout_lines).unwrap();
+
+    let _restore = EnvRestore {
+        codex_home: std::env::var_os("CODEX_HOME"),
+        state_dir: std::env::var_os("CODEX_PLUS_STATE_DIR"),
+    };
+    unsafe {
+        std::env::set_var("CODEX_HOME", &codex_home);
+        std::env::set_var("CODEX_PLUS_STATE_DIR", &state_dir);
+    }
+
+    // 1) 启动本地 mock Responses 上游（支持多请求：拒收 400 -> 摘要 200 -> 交接重试 200 -> 缓存命中 200）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen_bodies);
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (end, length) = loop {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buffer[..pos]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    break (pos + 4, length);
+                }
+            };
+            while buffer.len() < end + length {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body: Value = serde_json::from_slice(&buffer[end..end + length]).unwrap();
+            seen_server.lock().await.push(body.clone());
+
+            let has_compaction = body["input"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"));
+            let is_summary_req = body["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("text handoff"));
+
+            let (status_line, resp_body) = if has_compaction {
+                (
+                    "HTTP/1.1 400 Bad Request",
+                    json!({
+                        "error": {
+                            "code": "foreign_compaction_checkpoint",
+                            "message": "This conversation contains an opaque compaction checkpoint that WorkBuddy cannot read."
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if is_summary_req {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "id": "resp_summary",
+                        "object": "response",
+                        "status": "completed",
+                        "output_text": "HANDOFF_FROM_MOCK_UPSTREAM"
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "id": "resp_final",
+                        "object": "response",
+                        "status": "completed",
+                        "output_text": "FINAL_ANSWER_OK"
+                    })
+                    .to_string(),
+                )
+            };
+            let response = format!(
+                "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let make_provider = |id: &str, key: &str| GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
+        enabled: true,
+        source: String::new(),
+        price: None,
+        model_prices: Default::default(),
+        model_windows: Default::default(),
+        context_window: None,
+        proxy: String::new(),
+        key_rpm: None,
+        key_concurrency: None,
+        upstream_new: Vec::new(),
+        upstream_gone: Vec::new(),
+        models_checked_at_ms: 0,
+        newapi_access: None,
+        subscription_policy: None,
+        upstream_meta: Default::default(),
+        upstream_reasoning: None,
+        auto_compact: Default::default(),
+        relay: RelayProfile {
+            id: id.into(),
+            name: id.into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            base_url: format!("http://{addr}/v1"),
+            api_key: key.into(),
+            model: "hy4flash-free".into(),
+            model_list: "hy4flash-free".into(),
+            ..RelayProfile::default()
+        },
+        extra: Default::default(),
+        credentials: Default::default(),
+    };
+
+    let mut gw = GatewaySettings {
+        providers: vec![make_provider("workbuddy-3533", "sk-wb")],
+        auto_models: false,
+        ..GatewaySettings::default()
+    };
+    gw.bindings.insert(
+        "codex".into(),
+        AgentBinding {
+            enabled: true,
+            model: "hy4flash-free".into(),
+            ..AgentBinding::default()
+        },
+    );
+    let plan = route::resolve_plan(&gw, &ToolId::Codex, "hy4flash-free", None).unwrap();
+
+    let request_body = json!({
+        "model": "hy4flash-free",
+        "stream": false,
+        "input": [
+            { "type": "compaction", "encrypted_content": "foreign-encrypted-blob-3533" },
+            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "continue please" }] }
+        ]
+    });
+
+    // 2) 第一次请求：上游 400 -> 读 rollout 发摘要 -> 自动替换为文字交接重试成功（共 3 次上游交互）
+    let outcome = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body: request_body.clone(),
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: Some(thread_id),
+                thread_id: Some(thread_id),
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+    let resp = match outcome.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        _ => panic!("期望走 Pipeline"),
+    };
+    assert_eq!(resp.status_code, 200);
+    let bytes = resp.response.unwrap().bytes().await.unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(payload["output_text"], "FINAL_ANSWER_OK");
+
+    {
+        let bodies = seen_bodies.lock().await;
+        assert_eq!(bodies.len(), 3, "应经历 400 拒收 -> 摘要请求 -> 交接重试");
+        assert!(
+            bodies[1]["input"].to_string().contains("GOAL_MARKER"),
+            "摘要请求应携带 rollout 可见历史"
+        );
+        assert!(
+            bodies[2]["input"]
+                .to_string()
+                .contains("HANDOFF_FROM_MOCK_UPSTREAM"),
+            "重试请求应使用生成的文字交接替换压缩检查点"
+        );
+    }
+
+    // 3) 第二次发给同一拒收 scope：直接命中缓存，不先挨 400（只增加 1 次请求）
+    let outcome2 = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body: request_body.clone(),
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: Some(thread_id),
+                thread_id: Some(thread_id),
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+    let resp2 = match outcome2.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        _ => panic!("期望走 Pipeline"),
+    };
+    assert_eq!(resp2.status_code, 200);
+    assert_eq!(
+        seen_bodies.lock().await.len(),
+        4,
+        "同一拒收 scope 后续请求应直接命中缓存，只发 1 次请求"
+    );
+
+    server.abort();
+}

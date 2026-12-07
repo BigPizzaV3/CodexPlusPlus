@@ -38,7 +38,7 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { filterModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
 import { RelayHeaderRows } from "./RelayHeaderRows";
@@ -120,9 +120,13 @@ export function ProviderFormDialog({
   const [keyRowIds, setKeyRowIds] = useState<string[]>(() => draftKeys(draft).map(() => makeKeyRowId()));
   const [shownKeyRows, setShownKeyRows] = useState<Record<string, boolean>>({});
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
+  // 勾选面板还开着时用户直接点底部「保存」，自动合并已勾上的增删，不静默丢弃（#3524）。
+  const pendingPicked = pendingPickerModels(picker);
+  const submitDraft = pendingPicked ? withModels(draft, pendingPicked) : draft;
+  const submitChosenModel = defaultModel(submitDraft);
   const validation = subscriptionEditing
-    ? (!draft.name.trim() ? t("名称不能为空") : proxyAddressError(draft.proxy))
-    : validateProviderDraft(draft, editing);
+    ? (!submitDraft.name.trim() ? t("名称不能为空") : proxyAddressError(submitDraft.proxy))
+    : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
   const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
@@ -287,7 +291,13 @@ export function ProviderFormDialog({
         onSubmit={(event) => {
           event.preventDefault();
           setAttempted(true);
-          if (!validation) onSubmit({ ...draft, model: chosenModel });
+          if (!validation) {
+            if (pendingPicked) {
+              setDraft(submitDraft);
+              setPicker(null);
+            }
+            onSubmit({ ...submitDraft, model: submitChosenModel });
+          }
         }}
       >
         <header className="pf-head">

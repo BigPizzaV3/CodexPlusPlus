@@ -62,6 +62,17 @@ export function pickerOutcome(rows: PickerRow[], selected: ReadonlySet<string>):
   };
 }
 
+/** 勾选面板仍打开且用户改动了勾选（新增或移除）时，返回待合并的最终模型列表；
+ * 避免用户勾完新增模型后直接点底部「保存」忘记点「使用选中的 N 个」导致新增丢失（#3524）。 */
+export function pendingPickerModels(
+  picker: { rows: PickerRow[]; selected: ReadonlySet<string> } | null,
+): string[] | null {
+  if (!picker) return null;
+  const outcome = pickerOutcome(picker.rows, picker.selected);
+  if ((outcome.added === 0 && outcome.removed === 0) || outcome.models.length === 0) return null;
+  return outcome.models;
+}
+
 /** 按搜索词筛：忽略大小写的子串匹配。 */
 export function filterModels<T>(items: T[], query: string, name: (item: T) => string): T[] {
   const needle = query.trim().toLowerCase();

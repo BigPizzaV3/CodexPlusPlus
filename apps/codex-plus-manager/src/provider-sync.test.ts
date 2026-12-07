@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { modelSlug, pickerOutcome, pickerRows, upstreamDiff } from "./provider-sync-model.ts";
+import { modelSlug, pendingPickerModels, pickerOutcome, pickerRows, upstreamDiff } from "./provider-sync-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
@@ -26,6 +26,11 @@ test("编辑弹窗「从上游获取」的勾选列表：已有的默认勾上�
   assert.deepEqual(pickerOutcome(rows, new Set(["a", "custom", "big[1M]"])), { models: ["a", "custom", "big[1M]"], added: 0, removed: 0 });
   // 取消 custom、勾上 new-2。
   assert.deepEqual(pickerOutcome(rows, new Set(["a", "big[1M]", "new-2"])), { models: ["a", "big[1M]", "new-2"], added: 1, removed: 1 });
+  // 未改动勾选时不触发待合并列表；勾了新增或取消已有后直接点保存也能自动带上（#3524）。
+  assert.equal(pendingPickerModels(null), null);
+  assert.equal(pendingPickerModels({ rows, selected: new Set(["a", "custom", "big[1M]"]) }), null);
+  assert.deepEqual(pendingPickerModels({ rows, selected: new Set(["a", "custom", "big[1M]", "new-1"]) }), ["a", "custom", "big[1M]", "new-1"]);
+  assert.equal(pendingPickerModels({ rows, selected: new Set() }), null);
 });
 
 test("编辑弹窗不论上游模型多少都弹勾选列表，不再直接全部加入", () => {

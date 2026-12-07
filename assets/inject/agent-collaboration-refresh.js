@@ -19,16 +19,40 @@
       () => { clearTimeout(timer); reject(new Error("operation failed")); },
     );
   });
-  function localClient() {
+  const isValidLocalClient = client => !!client
+    && client.hostId === "local"
+    && client.disposed !== true
+    && typeof client.sendRequest === "function";
+  let resolvedClient = null;
+  // 首选页面里断点捕获到的原生 host client；捕获失败时（#3520：会话服务正常、
+  // 这里报「暂未连接到 Codex 运行时」）退回 Codex++ 自己在用的本机 AppScope 解析。
+  async function localClient() {
+    if (isValidLocalClient(resolvedClient)) return resolvedClient;
+    resolvedClient = null;
     const registry = window.__codexPlusNativeHostClients;
-    if (!(registry instanceof Map)) return null;
-    const entry = registry.get("local");
-    if (!entry || entry.hostId !== "local" || entry.getterBound === true || typeof entry.ref?.deref !== "function") return null;
-    const client = entry.ref.deref();
-    return client && client.hostId === "local" && client.disposed !== true && typeof client.sendRequest === "function" ? client : null;
+    if (registry instanceof Map) {
+      const entry = registry.get("local");
+      if (entry && entry.hostId === "local" && entry.getterBound !== true && typeof entry.ref?.deref === "function") {
+        const client = entry.ref.deref();
+        if (isValidLocalClient(client)) {
+          resolvedClient = client;
+          return client;
+        }
+      }
+    }
+    if (typeof window.__codexPlusResolveLocalHostClient === "function") {
+      try {
+        const client = await bounded(window.__codexPlusResolveLocalHostClient(), 2500);
+        if (isValidLocalClient(client)) {
+          resolvedClient = client;
+          return client;
+        }
+      } catch {}
+    }
+    return null;
   }
   async function request(method, params, milliseconds = 1500) {
-    const client = localClient();
+    const client = await localClient();
     if (!client) throw new Error("local client unavailable");
     const reply = await bounded(client.sendRequest(method, params), milliseconds);
     if (reply?.error || reply?.status === "failed") throw new Error("request failed");
@@ -59,7 +83,7 @@
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : "";
   }
   const statusParams = () => ({ serverName: service, detail: "toolsAndAuthOnly", limit: 100 });
-  if (!localClient()) return result();
+  if (!(await localClient())) return result();
   // 旧 runtime 的全局清单可能缺少刚接入的 server，甚至发现请求失败。
   // 管理器已确认配置归属；不能要求旧清单先含有新工具，才允许本次重读。
   try { await request("mcpServerStatus/list", statusParams()); } catch {}

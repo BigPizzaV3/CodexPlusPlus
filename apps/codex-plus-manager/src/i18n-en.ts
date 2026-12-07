@@ -422,6 +422,8 @@ export const EN_PLAIN: Record<string, string> = {
   "对话造拓展已接入": "Build-by-chat connected",
   "Codex++ 自带的功能，开关与参数在 Codex 里的「Codex++」设置页管理": "Features shipped with Codex++; toggles and options live on the Codex++ settings page inside Codex",
   "资源超限": "Assets too large",
+  "兼容性提示": "Compatibility notice",
+  "该单文件脚本监听页面变化并直接改写页面原生文本节点，可能导致 Codex 界面报错；如遇异常请停用此脚本。": "This single-file script watches page mutations and directly rewrites native text nodes, which may cause Codex UI errors; disable it if issues occur.",
   "已安装的拓展被下架": "Installed extensions were delisted",
   "GitHub 星数": "GitHub stars",
   "安装前会列出它要的全部权限": "All requested permissions are listed before installing",

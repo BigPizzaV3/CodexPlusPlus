@@ -1749,6 +1749,7 @@ impl UserScriptManager {
                     .package
                     .as_ref()
                     .and_then(|package| package.error.as_deref());
+                let compat_warning = script.compat_warning.as_deref();
                 let fallback_status = if !config.enabled || !script.enabled {
                     "disabled"
                 } else if package_error.is_some() {
@@ -1784,6 +1785,8 @@ impl UserScriptManager {
                     "replacedBy": script.replaced_by,
                     "status": status,
                     "error": error,
+                    // 非阻塞兼容性提示（#3495）：脚本照常注入，仅在管理页给出提示。
+                    "compatWarning": compat_warning.unwrap_or(""),
                     // 只是清单本身的问题（坏 JSON、版本不兼容……）。`error` 还混着页面里运行时报的错，
                     // 管理器判断「这个拓展的清单能不能用」（它的管理器页面、侧栏入口）要看这一项。
                     "manifestError": package_error.unwrap_or(""),
@@ -1878,6 +1881,14 @@ impl UserScriptManager {
                 package.config = resolve_extension_config(&package.config_schema, config.configs.get(&key));
                 package
             });
+            // 单文件脚本的 React 文本节点覆写检查（#3495）：非阻塞，仅在管理页提示，拓展包豁免。
+            let compat_warning = if package.is_none() {
+                fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|script_source| react_text_override_warning(&script_source))
+            } else {
+                None
+            };
             scripts.push(UserScriptFile {
                 enabled: config.scripts.get(&key).copied().unwrap_or(true),
                 key,
@@ -1888,6 +1899,7 @@ impl UserScriptManager {
                 source: source.to_string(),
                 path,
                 package,
+                compat_warning,
                 replaced_by: None,
             });
         }
@@ -1903,6 +1915,8 @@ struct UserScriptFile {
     path: PathBuf,
     enabled: bool,
     package: Option<ExtensionPackage>,
+    /// 单文件脚本的兼容性提示（非阻塞，脚本照常注入）。
+    compat_warning: Option<String>,
     /// 官方拓展包被哪个启用中的拓展包顶替（那个包的 `replaces` 写了它接替的原内置拓展 id）；顶替时 `enabled` 为 false。
     replaced_by: Option<String>,
 }
@@ -3525,6 +3539,339 @@ fn current_unix_timestamp_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_secs().to_string())
         .unwrap_or_else(|_| "0".to_string())
+}
+
+const REACT_TEXT_OVERRIDE_WARNING: &str =
+    "该单文件脚本监听页面变化并直接改写页面原生文本节点，可能导致 Codex 界面报错；如遇异常请停用此脚本。";
+
+/// 检查单文件用户脚本是否同时使用 `MutationObserver` 并改写非自建节点的文本/DOM 属性（#3495）。
+/// 返回非阻塞提示文案，不会阻止脚本加载。
+fn react_text_override_warning(source: &str) -> Option<String> {
+    let cleaned = strip_js_comments_and_strings(source);
+    if !contains_identifier(&cleaned, "MutationObserver") {
+        return None;
+    }
+    let self_created = self_created_element_receivers(&cleaned);
+    let props = [".innerText", ".textContent", ".innerHTML", ".outerHTML"];
+    let bytes = cleaned.as_bytes();
+    for prop in props {
+        let mut cursor = 0;
+        while let Some(rel) = cleaned[cursor..].find(prop) {
+            let start = cursor + rel;
+            let after_prop = start + prop.len();
+            cursor = after_prop;
+            // 确保属性名完整（后面不是标识符字符）。
+            if bytes.get(after_prop).is_some_and(|&b| is_js_ident_char(b)) {
+                continue;
+            }
+            // 跳过空白后必须是单个 `=`（排除 `==` / `===`）。
+            let mut eq_idx = after_prop;
+            while eq_idx < bytes.len() && bytes[eq_idx].is_ascii_whitespace() {
+                eq_idx += 1;
+            }
+            if bytes.get(eq_idx) != Some(&b'=') || bytes.get(eq_idx + 1) == Some(&b'=') {
+                continue;
+            }
+            let receiver = extract_receiver_before(&cleaned, start);
+            if receiver.is_empty() || !self_created.contains(&receiver) {
+                return Some(REACT_TEXT_OVERRIDE_WARNING.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn contains_identifier(text: &str, ident: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(ident) {
+        let start = cursor + rel;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_js_ident_char(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_js_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+/// 剥除 JS 单行/块注释与字符串字面量内容，避免注释和文本常量造成启发式误报。
+fn strip_js_comments_and_strings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            out.push(' ');
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            out.push(quote as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if c == quote {
+                    out.push(quote as char);
+                    i += 1;
+                    break;
+                }
+                if c == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = source[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// 提取 `x = document.createElement(...)` / `obj.prop = document.createElementNS(...)` 左侧的接收者表达式。
+fn self_created_element_receivers(cleaned: &str) -> std::collections::HashSet<String> {
+    let mut receivers = std::collections::HashSet::new();
+    let bytes = cleaned.as_bytes();
+    for call in ["createElement(", "createElementNS("] {
+        let mut cursor = 0;
+        while let Some(rel) = cleaned[cursor..].find(call) {
+            let start = cursor + rel;
+            cursor = start + call.len();
+            // 要求紧邻 `document.`（支持成员链前有空白）。
+            let before_call = cleaned[..start].trim_end();
+            let Some(before_dot) = before_call.strip_suffix('.') else {
+                continue;
+            };
+            let before_doc = before_dot.trim_end();
+            let Some(before_rhs) = before_doc.strip_suffix("document") else {
+                continue;
+            };
+            if before_rhs
+                .as_bytes()
+                .last()
+                .is_some_and(|&b| is_js_ident_char(b))
+            {
+                continue;
+            }
+            let before_eq = before_rhs.trim_end();
+            let Some(lhs_part) = before_eq.strip_suffix('=') else {
+                continue;
+            };
+            // 排除 `==` / `!=` / `<=` / `>=` / `=>`。
+            if lhs_part
+                .as_bytes()
+                .last()
+                .is_some_and(|&b| matches!(b, b'=' | b'!' | b'<' | b'>'))
+            {
+                continue;
+            }
+            let receiver = extract_receiver_before(cleaned, lhs_part.len());
+            if !receiver.is_empty() {
+                receivers.insert(receiver);
+            }
+        }
+    }
+    let _ = bytes;
+    receivers
+}
+
+/// 从 `end` 往前提取成员访问链（如 `btn`、`ui.badge`、`this.panel`）。
+fn extract_receiver_before(text: &str, end: usize) -> String {
+    let prefix = text[..end].trim_end();
+    let bytes = prefix.as_bytes();
+    let mut idx = bytes.len();
+    while idx > 0 {
+        let b = bytes[idx - 1];
+        if is_js_ident_char(b) || b == b'.' || b.is_ascii_whitespace() {
+            // 遇到非链式空白（如 `const btn` 中 `const` 和 `btn` 之间的空格）时停在变量名起点。
+            if b.is_ascii_whitespace() {
+                let mut probe = idx - 1;
+                while probe > 0 && bytes[probe - 1].is_ascii_whitespace() {
+                    probe -= 1;
+                }
+                let next_is_dot = bytes.get(idx) == Some(&b'.');
+                let prev_is_dot = probe > 0 && bytes[probe - 1] == b'.';
+                if !next_is_dot && !prev_is_dot {
+                    break;
+                }
+            }
+            idx -= 1;
+        } else {
+            break;
+        }
+    }
+    prefix[idx..]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string()
+}
+
+#[cfg(test)]
+mod react_text_override_tests {
+    use super::*;
+
+    #[test]
+    fn detects_native_text_overrides_and_handles_minified_and_property_receivers() {
+        // 标准原生节点文本覆写：命中。
+        assert!(react_text_override_warning(
+            "new MutationObserver(f).observe(document.body,{subtree:true});if(el.innerText===a)el.innerText=b;"
+        )
+        .is_some());
+
+        // 压缩单行脚本：前面有自建节点赋值、后面有原生节点覆写，不能被短路漏检。
+        let minified = r#"new MutationObserver(function(){const btn=document.createElement("button");btn.textContent="x";el.textContent=to;}).observe(document.body,{subtree:true});"#;
+        assert!(
+            react_text_override_warning(minified).is_some(),
+            "压缩单行脚本不应因前一个自建节点赋值而漏检"
+        );
+
+        // 对象属性接收者 + createElementNS：自建节点不误报。
+        let prop_receiver = r#"
+            const ui = {};
+            new MutationObserver(() => {
+              ui.badge = document.createElement("span");
+              ui.badge.textContent = "1";
+              ui.icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+              ui.icon.innerHTML = "<path />";
+            }).observe(document.body, { childList: true, subtree: true });
+        "#;
+        assert!(
+            react_text_override_warning(prop_receiver).is_none(),
+            "属性接收者自建节点不应误报"
+        );
+
+        // 单行/块注释与字符串字面量不误报。
+        let commented = r#"
+            new MutationObserver(() => {
+              // el.innerText = to;
+              /* el.textContent = to; */
+              const doc = "el.innerHTML = to";
+              if (el.textContent === "a") return;
+            }).observe(document.body, { childList: true });
+        "#;
+        assert!(
+            react_text_override_warning(commented).is_none(),
+            "注释、字符串或相等比较不应误报"
+        );
+    }
+
+    #[test]
+    fn flagged_scripts_are_still_injected_and_surface_a_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("user");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("zh-translate.user.js"),
+            "new MutationObserver(translate).observe(document.body, { childList: true, subtree: true });\nif (el.innerText === from) el.innerText = to;\n",
+        )
+        .unwrap();
+        fs::write(user_dir.join("harmless.user.js"), "window.__ok = true;\n").unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user_dir,
+            temp.path().join("config.json"),
+        );
+
+        let blocks = manager.enabled_script_blocks().unwrap();
+        let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(keys.iter().any(|key| key.contains("zh-translate.user.js")));
+        assert!(keys.iter().any(|key| key.contains("harmless.user.js")));
+
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        let script_list = listed["scripts"].as_array().expect("scripts array");
+        let flagged = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("zh-translate"))
+            .expect("flagged script listed");
+        assert_eq!(flagged["status"], "not_loaded");
+        assert_eq!(flagged["compatWarning"], REACT_TEXT_OVERRIDE_WARNING);
+
+        let quiet = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("harmless"))
+            .expect("harmless script listed");
+        assert_eq!(quiet["compatWarning"], "");
+    }
+
+    #[test]
+    fn extension_packages_are_exempt_from_the_compat_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_dir = temp.path().join("user");
+        let root = user_dir.join("zh-demo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("codexpp.json"),
+            json!({
+                "id": "zh-demo",
+                "name": "Demo",
+                "renderer": ["renderer.js"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("renderer.js"),
+            "new MutationObserver(translate).observe(document.body, { childList: true, subtree: true });\nif (el.innerText === from) el.innerText = to;\n",
+        )
+        .unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            user_dir,
+            temp.path().join("config.json"),
+        );
+
+        let blocks = manager.enabled_script_blocks().unwrap();
+        let keys: Vec<&str> = blocks.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(keys.iter().any(|key| key.contains("zh-demo")));
+
+        let listed = manager.inventory_with_runtime_status(None).unwrap();
+        let script_list = listed["scripts"].as_array().expect("scripts array");
+        let package = script_list
+            .iter()
+            .find(|script| script["key"].as_str().unwrap_or("").contains("zh-demo"))
+            .expect("package listed");
+        assert_eq!(package["kind"], "package");
+        assert_eq!(package["compatWarning"], "");
+        assert_eq!(package["status"], "not_loaded");
+    }
 }
 
 #[cfg(test)]

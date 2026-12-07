@@ -3817,9 +3817,12 @@ fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
                             })
                     });
             }
+            if item.get("encrypted_content").is_some() {
+                return true;
+            }
             item.get("content")
                 .is_some_and(message_content_has_unreadable_encrypted_content)
-        };
+        }
     let mut degraded = 0;
     match body.get_mut("input") {
         Some(Value::Array(items)) => {
@@ -4508,6 +4511,8 @@ async fn open_responses_proxy_request_once(
     let mut foreign_compaction_dropped = false;
     // 上游不收推理项的明文 content、已清空后重发过（#2917）：每个请求只重发这一次，不占上面两项的预算。
     let mut reasoning_content_retried = false;
+    // 上游明确拒收别家签发的压缩检查点、已生成文字交接后重发过（#3533）：每个请求最多一次。
+    let mut foreign_compaction_handoff_retried = false;
     let mut request_trace = crate::request_log::RequestTrace {
         model: source_model.clone(),
         ..Default::default()
@@ -4730,6 +4735,48 @@ async fn open_responses_proxy_request_once(
         // 被拒记忆按「供应商 + 这次实际使用的 Key / 账号」分开记（网关展开的 Key 候选、本地代理选中的 Key 都在
         // relay.api_key 里；官方登录成员按账号）。
         let foreign_scope = foreign_reasoning_scope(&relay, official_credential.as_ref());
+        // #3533：若该上游 scope 曾明确拒收过当前外来压缩检查点，用按 scope 隔离的缓存交接提前替换；
+        // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。
+        if crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
+            && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+                session_headers.thread_id,
+                session_headers.session_id,
+                &upstream_body,
+            )
+            && let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(&upstream_body)
+        {
+            let state_dir = crate::paths::default_app_state_dir();
+            let scope_clone = foreign_scope.clone();
+            let thread_clone = thread_id.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                crate::foreign_compaction_handoff::cached_handoff_for_scope(
+                    &state_dir,
+                    &scope_clone,
+                    &thread_clone,
+                    &digest,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(summary) = cached {
+                let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
+                    &mut upstream_body,
+                    &summary,
+                );
+                if replaced > 0 {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.foreign_compaction_handoff_applied",
+                        json!({
+                            "relayId": relay.id,
+                            "relayName": relay.name,
+                            "replaced": replaced,
+                            "source": "remembered"
+                        }),
+                    );
+                }
+            }
+        }
         let mut compaction_dropped_now = false;
         if foreign_reasoning_handled {
             // reasoning 与 compaction / compaction_summary 项一并按记忆提前去掉。
@@ -5052,13 +5099,18 @@ async fn open_responses_proxy_request_once(
         // 去掉一批加密项（先推理、后压缩结果）后对同一候选重发；没报这个错的请求不预读、不改动。
         // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
+        // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
+        let foreign_compaction_possible = !foreign_compaction_handoff_retried
+            && wire_api == UpstreamWireApi::Responses
+            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let content_rejection_possible = !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
-        if foreign_reasoning_handled
-            && (400..500).contains(&status_code)
-            && (foreign_rejection_possible || content_rejection_possible)
+        let inspect_foreign_reasoning =
+            foreign_reasoning_handled && (foreign_rejection_possible || content_rejection_possible);
+        if (400..500).contains(&status_code)
+            && (foreign_compaction_possible || inspect_foreign_reasoning)
         {
             let mut error_text = String::new();
             let mut rejection = None;
@@ -5066,13 +5118,19 @@ async fn open_responses_proxy_request_once(
             let inspected = crate::responses_exec_transport::inspect_error_body(
                 upstream,
                 |status, _, body| {
-                    if content_rejection_possible
+                    if foreign_reasoning_handled
+                        && content_rejection_possible
                         && crate::foreign_reasoning::is_reasoning_content_rejection(
                             status, body, sent_body,
                         )
                     {
                         rejection = Some(HistoryRejection::ReasoningContent);
-                    } else if foreign_rejection_possible
+                    } else if foreign_compaction_possible
+                        && crate::foreign_reasoning::is_foreign_compaction_rejection(status, body)
+                    {
+                        rejection = Some(HistoryRejection::ForeignCompaction);
+                    } else if foreign_reasoning_handled
+                        && foreign_rejection_possible
                         && crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status, body)
                     {
                         rejection = Some(HistoryRejection::EncryptedContent);
@@ -5085,8 +5143,8 @@ async fn open_responses_proxy_request_once(
             )
             .await;
             match inspected {
-                Ok((_, true))
-                    if match rejection {
+                Ok((response, true)) => {
+                    let retried = match rejection {
                         Some(HistoryRejection::ReasoningContent) => {
                             prepare_reasoning_content_retry(
                                 &relay,
@@ -5097,6 +5155,24 @@ async fn open_responses_proxy_request_once(
                                 &mut retry_reasons,
                                 &foreign_scope,
                             )
+                        }
+                        Some(HistoryRejection::ForeignCompaction) => {
+                            prepare_foreign_compaction_handoff(
+                                &relay,
+                                &endpoint,
+                                &upstream_body,
+                                wire_api,
+                                original_user_agent,
+                                beta_features,
+                                session_headers,
+                                official_credential.as_ref(),
+                                "http_status",
+                                is_stream,
+                                &mut foreign_compaction_handoff_retried,
+                                &mut retry_reasons,
+                                &foreign_scope,
+                            )
+                            .await
                         }
                         Some(HistoryRejection::EncryptedContent) => {
                             prepare_foreign_reasoning_retry(
@@ -5112,10 +5188,12 @@ async fn open_responses_proxy_request_once(
                             )
                         }
                         None => false,
-                    } =>
-                {
-                    candidate_index = attempt;
-                    continue 'request_attempts;
+                    };
+                    if retried {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    upstream = response;
                 }
                 Ok((response, _)) => upstream = response,
                 Err(error) => {
@@ -5615,6 +5693,9 @@ async fn open_responses_proxy_request_once(
         // （ChatGPT 后端、Grok 等先回 200 和 response.created，再发 response.failed / error）。
         // 只要还没提交给 Codex，同样改写请求后对同一候选重发；没开「请求避震」时也为这两类预读，
         // 但只按住生命周期事件，不拖慢推理摘要、正文等内容的转发。
+        let foreign_compaction_stream_watch = !foreign_compaction_handoff_retried
+            && wire_api == UpstreamWireApi::Responses
+            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let foreign_stream_watch = foreign_reasoning_handled
             && foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
@@ -5658,6 +5739,33 @@ async fn open_responses_proxy_request_once(
                             &mut retry_reasons,
                             &foreign_scope,
                         )
+                    {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    // 整段缓冲：流内明确拒收外来压缩检查点时，生成文字交接后重发一次（#3533）。
+                    if foreign_compaction_stream_watch
+                        && let Some((code, message)) = terminal_failure.as_ref()
+                        && crate::foreign_reasoning::is_foreign_compaction_stream_failure(
+                            code.as_deref(),
+                            message.as_deref(),
+                        )
+                        && prepare_foreign_compaction_handoff(
+                            &relay,
+                            &endpoint,
+                            &upstream_body,
+                            wire_api,
+                            original_user_agent,
+                            beta_features,
+                            session_headers,
+                            official_credential.as_ref(),
+                            "buffered_stream",
+                            is_stream,
+                            &mut foreign_compaction_handoff_retried,
+                            &mut retry_reasons,
+                            &foreign_scope,
+                        )
+                        .await
                     {
                         candidate_index = attempt;
                         continue 'request_attempts;
@@ -5758,7 +5866,10 @@ async fn open_responses_proxy_request_once(
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
-            && (auto_retry.is_some() || foreign_stream_watch || reasoning_content_watch)
+            && (auto_retry.is_some()
+                || foreign_compaction_stream_watch
+                || foreign_stream_watch
+                || reasoning_content_watch)
         {
             // 重试预算已用尽时再缓冲没有收益，直接退回旧提交时机，
             // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容 / 推理明文预读时，
@@ -5806,6 +5917,32 @@ async fn open_responses_proxy_request_once(
                             &mut retry_reasons,
                             &foreign_scope,
                         )
+                    {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
+                    // 预读还没提交给 Codex：流内明确拒收外来压缩检查点时生成文字交接重发一次（#3533）。
+                    if foreign_compaction_stream_watch
+                        && crate::foreign_reasoning::is_foreign_compaction_stream_failure(
+                            code.as_deref(),
+                            message.as_deref(),
+                        )
+                        && prepare_foreign_compaction_handoff(
+                            &relay,
+                            &endpoint,
+                            &upstream_body,
+                            wire_api,
+                            original_user_agent,
+                            beta_features,
+                            session_headers,
+                            official_credential.as_ref(),
+                            "stream",
+                            is_stream,
+                            &mut foreign_compaction_handoff_retried,
+                            &mut retry_reasons,
+                            &foreign_scope,
+                        )
+                        .await
                     {
                         candidate_index = attempt;
                         continue 'request_attempts;
@@ -6024,6 +6161,164 @@ enum HistoryRejection {
     EncryptedContent,
     /// 推理项不许带明文 content（#2917）。
     ReasoningContent,
+    /// 外来原生压缩检查点无法被目标供应商读取或转换（#3533）。
+    ForeignCompaction,
+}
+
+/// 上游明确拒收外来压缩检查点（#3533）：按 `(thread_id, digest)` 粒度加锁，
+/// 从本机可见 rollout 读取历史并生成文字交接（摘要请求失败时回退为可见历史交接），
+/// 按 `scope` 写入缓存后由调用方重发当前候选一次。
+#[allow(clippy::too_many_arguments)]
+async fn prepare_foreign_compaction_handoff(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    official_credential: Option<&crate::official_login::OfficialCredential>,
+    stage: &str,
+    is_stream: bool,
+    retried: &mut bool,
+    retry_reasons: &mut Vec<String>,
+    scope: &str,
+) -> bool {
+    let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+        session_headers.thread_id,
+        session_headers.session_id,
+        upstream_body,
+    ) else {
+        return false;
+    };
+    let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(upstream_body) else {
+        return false;
+    };
+    let _guard = crate::foreign_compaction_handoff::lock_handoff_key(&thread_id, &digest).await;
+
+    let state_dir = crate::paths::default_app_state_dir();
+    let codex_home = crate::codex_sqlite::default_codex_home_dir();
+
+    // 并发或其它 scope 可能已经为同一 (thread_id, digest) 生成过交接文本，直接复用并登记当前 scope。
+    let state_for_lookup = state_dir.clone();
+    let thread_for_lookup = thread_id.clone();
+    let digest_for_lookup = digest.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        crate::foreign_compaction_handoff::cached_summary_any_scope(
+            &state_for_lookup,
+            &thread_for_lookup,
+            &digest_for_lookup,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let (summary, used_fallback) = if let Some(cached) = existing {
+        (cached, false)
+    } else {
+        let home_for_read = codex_home.clone();
+        let thread_for_read = thread_id.clone();
+        let transcript = match tokio::task::spawn_blocking(move || {
+            crate::foreign_compaction_handoff::visible_transcript(&home_for_read, &thread_for_read)
+        })
+        .await
+        {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.foreign_compaction_handoff_transcript_failed",
+                    json!({
+                        "relayId": relay.id,
+                        "relayName": relay.name,
+                        "stage": stage,
+                        "error": error.to_string(),
+                    }),
+                );
+                return false;
+            }
+            Err(_) => return false,
+        };
+
+        let model = upstream_body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&relay.model);
+        let summary_request = json!({
+            "model": model,
+            "instructions": crate::foreign_compaction_handoff::SUMMARY_INSTRUCTION,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": transcript }]
+            }],
+            "stream": false,
+            "store": false
+        });
+        let summary_attempt = match send_responses_upstream_request(
+            relay,
+            endpoint,
+            &summary_request,
+            wire_api,
+            false,
+            original_user_agent,
+            beta_features,
+            session_headers,
+            official_credential,
+            Duration::from_secs(60),
+        )
+        .await
+        {
+            Ok(response) if response.status().is_success() => response
+                .bytes()
+                .await
+                .ok()
+                .and_then(|bytes| crate::foreign_compaction_handoff::extract_summary_text(&bytes)),
+            _ => None,
+        };
+        match summary_attempt {
+            Some(text) => (text, false),
+            None => (
+                crate::foreign_compaction_handoff::fallback_handoff_from_transcript(&transcript),
+                true,
+            ),
+        }
+    };
+
+    let state_for_save = state_dir.clone();
+    let scope_for_save = scope.to_string();
+    let thread_for_save = thread_id.clone();
+    let digest_for_save = digest.clone();
+    let summary_for_save = summary.clone();
+    let save_ok = tokio::task::spawn_blocking(move || {
+        crate::foreign_compaction_handoff::remember_handoff(
+            &state_for_save,
+            &scope_for_save,
+            &thread_for_save,
+            &digest_for_save,
+            &summary_for_save,
+        )
+    })
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if !save_ok {
+        return false;
+    }
+
+    *retried = true;
+    retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "protocol_proxy.foreign_compaction_handoff_retry",
+        json!({
+            "relayId": relay.id,
+            "relayName": relay.name,
+            "stage": stage,
+            "stream": is_stream,
+            "fallback": used_fallback,
+        }),
+    );
+    true
 }
 
 /// 上游不收推理项的明文 `content`（#2917，DeepSeek / GLM 转换回来的思考过程）：清空所有推理项的
@@ -9429,13 +9724,27 @@ fn append_responses_item(
         }
         _ => {
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
+            let is_agent = item.get("type").and_then(Value::as_str) == Some("agent_message");
+            // 顶层带 encrypted_content 的 agent_message 与 Gemini 路径一致 fail-closed，绝不透传其中片段（#3519）。
+            if is_agent && item.get("encrypted_content").is_some() {
+                return Err(UnsupportedEncryptedAgentContent.into());
+            }
             if let Some(content) = item.get("content") {
                 let role = responses_role_to_chat_role(item.get("role").and_then(Value::as_str));
                 if content.is_null() && role != "assistant" {
                     return Ok(());
                 }
-                let allow_plaintext_encrypted_content = item.get("type").and_then(Value::as_str)
-                    == Some("agent_message")
+                // Multi-Agent v2 回程（#3519）：纯文本 FINAL_ANSWER 的头和正文在同一个
+                // input_text/output_text 片段里，没有 encrypted_content 载荷片段。
+                // 兼容转换时把整条消息降成 user 消息，保留结果正文。
+                let plaintext_return = (is_agent && agent_message_content_is_text_only(content))
+                    .then(|| crate::xai_responses::agent_message_as_user(item))
+                    .flatten();
+                let (role, content) = match &plaintext_return {
+                    Some(message) => ("user", &message["content"]),
+                    None => (role, content),
+                };
+                let allow_plaintext_encrypted_content = is_agent
                     && agent_message_has_confirmed_plaintext_shape(content);
                 let mut message = json!({
                     "role": role,
@@ -10019,24 +10328,65 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
     Some(json!({ "type": "image_url", "image_url": image_url }))
 }
 
+/// Multi-Agent v2 回程的纯文本形态（#3519）：全部为无 `encrypted_content` 的文本片段。
+pub(crate) fn agent_message_content_is_text_only(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("input_text" | "output_text")
+                ) && part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none()
+            })
+    })
+}
+
+/// 在已确认明文形态内取可透传的载荷文本：空值或 opaque 密文都不可读。
+pub(crate) fn readable_agent_payload(part: &Value) -> Option<&str> {
+    part.get("encrypted_content")
+        .or_else(|| part.get("text"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !encrypted_content_value_is_opaque(value))
+}
+
 /// 已确认的 multi_agent v2 agent_message 明文形态：
-/// content[] 同时包含以 `Payload:` 结尾的 input_text 头部和 encrypted_content 载荷片段。
-/// 只有这一种结构允许把 encrypted_content 片段按明文文本透传；其余一律 fail closed。
+/// 去程同时包含以 `Payload:` 结尾的 input_text 头部和可读的 encrypted_content 明文载荷片段，
+/// 回程则只包含纯文本片段（#3519）。顶层 `encrypted_content` 由调用方单独 fail-closed 拦截。
 pub(crate) fn agent_message_has_confirmed_plaintext_shape(content: &Value) -> bool {
+    if agent_message_content_is_text_only(content) {
+        return true;
+    }
     let Some(parts) = content.as_array() else {
         return false;
     };
     let has_payload_header = parts.iter().any(|part| {
         part.get("type").and_then(Value::as_str) == Some("input_text")
+            && part.get("encrypted_content").is_none()
             && part
                 .get("text")
                 .and_then(Value::as_str)
                 .is_some_and(|text| text.trim_end().ends_with("Payload:"))
     });
-    let has_payload_fragment = parts
-        .iter()
-        .any(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"));
-    has_payload_header && has_payload_fragment
+    if !has_payload_header {
+        return false;
+    }
+    let mut has_payload_fragment = false;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("encrypted_content") if readable_agent_payload(part).is_some() => {
+                has_payload_fragment = true;
+            }
+            Some("input_text" | "output_text")
+                if part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            Some("input_image")
+                if part.get("image_url").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            _ => return false,
+        }
+    }
+    has_payload_fragment
 }
 
 fn responses_content_to_chat_content(
@@ -10092,14 +10442,7 @@ fn responses_content_to_chat_content(
                 if !allow_plaintext_encrypted_content {
                     return Err(UnsupportedEncryptedAgentContent.into());
                 }
-                let value = part
-                    .get("encrypted_content")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if value.is_empty() || encrypted_content_value_is_opaque(value) {
-                    return Err(UnsupportedEncryptedAgentContent.into());
-                }
+                let value = readable_agent_payload(part).ok_or(UnsupportedEncryptedAgentContent)?;
                 chat_parts.push(json!({ "type": "text", "text": value }));
             }
             _ => {}
@@ -16114,5 +16457,54 @@ mod callless_function_output_tests {
             .unwrap();
         assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
         assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn degrade_unreadable_encrypted_agent_history_handles_top_level_encrypted_without_content() {
+        let mut body = json!({
+            "input": [
+                { "type": "agent_message", "encrypted_content": "opaque-1" },
+                { "type": "agent_message", "encrypted_content": "opaque-2", "content": null },
+                {
+                    "type": "agent_message",
+                    "author": "/root/worker",
+                    "recipient": "/root",
+                    "content": [{ "type": "input_text", "text": "Message Type: FINAL_ANSWER\nPayload:\nOK" }]
+                }
+            ]
+        });
+        let count = degrade_unreadable_encrypted_agent_history(&mut body);
+        assert_eq!(count, 2, "无 content 与 content: null 的顶层加密 agent_message 均应降级");
+        assert_eq!(body["input"][0]["type"], "message");
+        assert_eq!(body["input"][1]["type"], "message");
+        assert_eq!(
+            body["input"][2]["type"], "agent_message",
+            "纯文本 FINAL_ANSWER 回程不应被误降级"
+        );
+
+        // 直接调用 append_responses_item（绕过前置降级）时，顶层加密 agent_message 仍 fail-closed。
+        let mut messages = Vec::new();
+        let mut pending_tool_calls = Vec::new();
+        let mut pending_reasoning = Vec::new();
+        let mut seen_tool_call_ids = std::collections::BTreeSet::new();
+        let mut seen_tool_output_ids = std::collections::BTreeSet::new();
+        let sealed_item = json!({
+            "type": "agent_message",
+            "encrypted_content": "opaque-sealed",
+            "content": [{ "type": "input_text", "text": "must-not-leak" }]
+        });
+        let err = append_responses_item(
+            &sealed_item,
+            &mut messages,
+            &mut pending_tool_calls,
+            &mut pending_reasoning,
+            &mut seen_tool_call_ids,
+            &mut seen_tool_output_ids,
+        )
+        .expect_err("顶层加密 agent_message 在 append_responses_item 应 fail-closed");
+        assert!(
+            err.downcast_ref::<UnsupportedEncryptedAgentContent>().is_some(),
+            "应返回 UnsupportedEncryptedAgentContent，实际：{err}"
+        );
     }
 }
