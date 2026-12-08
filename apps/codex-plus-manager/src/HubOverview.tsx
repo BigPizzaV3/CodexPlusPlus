@@ -14,6 +14,7 @@ import {
   type GatewayPayload,
   type RouteRecordView,
   type UsageSummary,
+  allGroups,
 } from "./gateway-model";
 import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, successRate, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { APP_LOGO_URL, Avatar, GatewayLoadError, KeyCount, MemberStatusLabel, makeRun, type Notify, type Run } from "./gateway-ui";
@@ -142,7 +143,7 @@ export function HubOverview({
                 t("按模型名路由"),
                 t("协议互转"),
                 payload?.gateway.keyPolicy.mode === "roundRobin" ? t("逐请求轮换 Key") : t("会话粘性 Key"),
-                ...(payload?.groups.length ? [tf("{0} 个模型组", [payload.groups.length])] : []),
+                ...(allGroups(payload).length ? [tf("{0} 个模型组", [allGroups(payload).length])] : []),
               ].join(" · ")}
             </p>
             <dl>

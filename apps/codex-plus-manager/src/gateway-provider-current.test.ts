@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
-import { agentModels, blankBinding, disabledGroup, draftFromBinding, isFavoriteModel, modelDisplay, ownPickerSection, pickerSections, providerEnabled, qualifiedProvider, servingProviders, type GatewayPayload, type OwnModels } from "./gateway-model.ts";
+import { agentModels, blankBinding, disabledGroup, draftFromBinding, isFavoriteModel, modelDisplay, ownPickerSection, payloadForAgent, pickerSections, providerEnabled, qualifiedProvider, servingProviders, type GatewayPayload, type OwnModels } from "./gateway-model.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
 
 const source = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8").replaceAll("\r\n", "\n");
@@ -333,6 +333,7 @@ test("选择模型或修改详情保存失败时保持已保存的显示", async
       return [hooks[index], (value: any) => { hooks[index] = value; }];
     },
     useEffect: () => {},
+    payloadForAgent,
     draftFromBinding: (binding: any) => ({ model: binding.model, poolExclude: [] }),
     bindingFromDraft: (draft: unknown) => draft,
     validateDraft: () => validationError,
@@ -396,6 +397,7 @@ test("已接入和已断开的 Agent 都能确认重置历史模型选择", asyn
     require: () => ({ jsx, jsxs: jsx, Fragment: "Fragment" }),
     useState: (initial: any) => [typeof initial === "function" ? initial() : initial, () => {}],
     useEffect: () => {},
+    payloadForAgent,
     draftFromBinding: () => ({ model: "provider/saved", poolExclude: [] }),
     agentDiagnosticPresentation: () => ({ tone: "pending", badge: "", reconnect: false }),
     agentStatusText: () => "",

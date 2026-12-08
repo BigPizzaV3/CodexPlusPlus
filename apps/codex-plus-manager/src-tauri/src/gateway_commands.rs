@@ -146,6 +146,22 @@ pub struct GatewayAgentView {
     pub direct_pool_provider: Option<String>,
 }
 
+/// 路由页上一个 Agent 的路由组（#2972）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentGroupsView {
+    pub agent: String,
+    pub name: String,
+    /// 已接入本地服务（路由页上排在前面）。
+    pub connected: bool,
+    /// 单独配置过路由组；否则沿用共用的那份（第一次改时复制过来）。
+    pub customized: bool,
+    pub groups: Vec<GatewayGroup>,
+    /// 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因（「未接入该 Agent」「供应商已关闭」等）。
+    /// 成员留在组里，只是不参与调用；供应商恢复后自动可用。
+    pub unavailable: std::collections::BTreeMap<String, String>,
+}
+
 /// 界面上的自动组：组本身 + 是否隐藏 + 有没有改过设置。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,7 +218,10 @@ pub struct GatewayPayload {
     /// Codex 旧版供应商配置总开关；网关接入 Codex 时也受此保护。
     pub relay_profiles_enabled: bool,
     pub pool: Vec<GatewayPoolEntry>,
+    /// 共用的那份路由组（还没单独配置的 Agent 沿用它）。
     pub groups: Vec<GatewayGroup>,
+    /// 各 Agent 自己的路由组（#2972）：已接入的在前。
+    pub agent_groups: Vec<AgentGroupsView>,
     /// 自动组：池里多家都有的模型各一个（含已隐藏的）。
     pub auto_groups: Vec<AutoGroupView>,
     pub agents: Vec<GatewayAgentView>,
@@ -376,6 +395,46 @@ fn default_model_view(
     (model, status, differs)
 }
 
+/// 路由页的 Agent 列表：已接入的在前，其余保持「Agent 接入」里的顺序；Claude Desktop 完整功能模式
+/// 的内部绑定不单列（它和 Claude Desktop 共用一份路由组）。成员的可用性按带拓展供应商的运行视图算。
+fn agent_group_views(gateway: &GatewaySettings, runtime: &GatewaySettings) -> Vec<AgentGroupsView> {
+    let mut views: Vec<AgentGroupsView> = listed_agents(gateway)
+        .iter()
+        .filter(|agent| codex_plus_core::gateway::store::group_owner(agent.as_str()) == agent.as_str())
+        .map(|agent| {
+            let scoped = runtime.for_agent(agent);
+            let binding = scoped.binding(agent).cloned().unwrap_or_default();
+            let groups = gateway.groups_for(agent.as_str()).to_vec();
+            let mut unavailable = std::collections::BTreeMap::new();
+            for group in &groups {
+                let models = group
+                    .members
+                    .iter()
+                    .map(|member| member.model.as_str())
+                    .chain(std::iter::once(group.image_input_model.as_str()));
+                for model in models {
+                    if let Some(reason) =
+                        codex_plus_core::gateway::route::member_unavailable_reason(&scoped, &binding, model)
+                    {
+                        unavailable.insert(model.trim().to_string(), reason.to_string());
+                    }
+                }
+            }
+            AgentGroupsView {
+                agent: agent.as_str().to_string(),
+                name: codex_plus_core::tools::tool_display_name(agent).to_string(),
+                connected: gateway.binding(agent).is_some_and(|binding| binding.enabled),
+                customized: gateway.has_own_groups(agent.as_str()),
+                groups,
+                unavailable,
+            }
+        })
+        .collect();
+    // 稳定排序：已接入的在前，其余次序不变。
+    views.sort_by_key(|view| !view.connected);
+    views
+}
+
 fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> GatewayPayload {
     let port = port();
     let runtime_gateway = gateway.clone().with_extension_providers();
@@ -440,7 +499,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
             let binding = gateway.binding(agent);
             let enabled = binding.is_some_and(|binding| binding.enabled);
             let (default_model, default_selection_status, default_model_differs) = binding
-                .map(|binding| default_model_view(&gateway, &runtime_gateway, binding))
+                .map(|binding| default_model_view(&gateway.for_agent(agent), &runtime_gateway.for_agent(agent), binding))
                 .unwrap_or_default();
             GatewayAgentView {
                 agent: agent.as_str().to_string(),
@@ -516,6 +575,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         })
         .unwrap_or_default();
     let groups = gateway.groups.clone();
+    let agent_groups = agent_group_views(&gateway, &runtime_gateway);
     let auto_groups = codex_plus_core::gateway::route::auto_groups(&gateway)
         .into_iter()
         .map(|group| {
@@ -544,6 +604,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         relay_profiles_enabled: settings.relay_profiles_enabled,
         pool,
         groups,
+        agent_groups,
         auto_groups,
         agents,
         health: key_pool::snapshot(std::time::Instant::now()),
@@ -2741,7 +2802,7 @@ pub async fn import_gateway_providers(
                     let name = GatewayStore::default()
                         .load()
                         .ok()
-                        .and_then(|gateway| gateway.group(&id).map(|group| group.name.clone()))
+                        .and_then(|gateway| gateway.groups_for(ToolId::Codex.as_str()).iter().find(|group| group.id == id).map(|group| group.name.clone()))
                         .unwrap_or(id);
                     groups.push(name);
                 }
@@ -2831,23 +2892,25 @@ fn import_from_direct(
 
 /// 新建或编辑网关路由组。
 #[tauri::command]
-pub fn save_gateway_group(group: GroupInput) -> CommandResult<Option<GatewayPayload>> {
+pub fn save_gateway_group(group: GroupInput, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(apply::save_group(&GatewayStore::default(), &group)),
+        refresh_group_agents(apply::save_group_for(&GatewayStore::default(), agent.as_deref(), &group)),
     )
 }
 
 #[tauri::command]
 pub fn save_gateway_group_settings(
     settings: GroupSettingsInput,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(apply::save_group_settings(
+        refresh_group_agents(apply::save_group_settings_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &settings,
         )),
     )
@@ -2857,12 +2920,14 @@ pub fn save_gateway_group_settings(
 pub fn reorder_gateway_group_members(
     id: String,
     models: Vec<String>,
+    agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "成员顺序已保存。",
         "保存成员顺序失败",
-        refresh_agents(apply::reorder_group_members(
+        refresh_agents(apply::reorder_group_members_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &id,
             &models,
         )),
@@ -2870,12 +2935,17 @@ pub fn reorder_gateway_group_members(
 }
 
 #[tauri::command]
-pub fn set_gateway_group_enabled(id: String, enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+pub fn set_gateway_group_enabled(
+    id: String,
+    enabled: bool,
+    agent: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已保存。",
         "模型组更新未完全完成",
-        refresh_group_agents(apply::set_group_enabled(
+        refresh_group_agents(apply::set_group_enabled_for(
             &GatewayStore::default(),
+            agent.as_deref(),
             &id,
             enabled,
         )),
@@ -2884,11 +2954,11 @@ pub fn set_gateway_group_enabled(id: String, enabled: bool) -> CommandResult<Opt
 
 /// 删除网关路由组。
 #[tauri::command]
-pub fn delete_gateway_group(id: String) -> CommandResult<Option<GatewayPayload>> {
+pub fn delete_gateway_group(id: String, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
     respond(
         "模型组已删除。",
         "删除模型组失败",
-        refresh_agents(apply::delete_group(&GatewayStore::default(), &id)),
+        refresh_agents(apply::delete_group_for(&GatewayStore::default(), agent.as_deref(), &id)),
     )
 }
 

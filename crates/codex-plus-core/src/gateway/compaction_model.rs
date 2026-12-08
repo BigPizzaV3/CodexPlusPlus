@@ -106,6 +106,9 @@ pub fn decide(
     main_plan: &RoutePlan,
     conversation: Option<&str>,
 ) -> Decision {
+    // 路由组按 Agent 各自一份（#2972）。
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let Some(binding) = gateway.active_binding(agent) else {
         return Decision::NotApplicable;
     };

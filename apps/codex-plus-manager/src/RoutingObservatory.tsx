@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { ArrowUpRight, ChevronLeft, ChevronRight, MessageSquare, Pin, Radio, Search } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { CxEmpty, CxSection } from "./cx-layout";
-import { agentName, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
+import { agentName, allGroups, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { clockTime, flowAgent, flowStatus, type FlowEntry } from "./request-flow-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
@@ -111,7 +111,7 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
         setPeriod("recent"); setPurpose("all"); setQuery(""); setStatus("error"); resetList();
       } : undefined} />
       <RequestRouteDetails entry={entry} agent={agentName(flowAgent(entry))} hideUsage story
-        groupLabel={payload?.groups.find(group => group.id === entry.route?.groupId)?.name}
+        groupLabel={allGroups(payload).find(group => group.id === entry.route?.groupId)?.name}
         exchange={<RoutingExchange entry={entry} onUsage={() => openRequestLog({ agent: requestLogAgent(flowAgent(entry)), relayId: entry.relayId || undefined, model: entry.model || undefined, range: "all" })} />} />
       <div className="route-context-target"><RoutingContext entry={entry} requests={timeline} onPick={pick} /></div>
       {live.length > 1 && <div className="route-live-sessions" role="group" aria-label={t("各会话的上下文窗口")}>
