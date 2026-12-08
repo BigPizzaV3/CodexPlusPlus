@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import { providerInput, type GatewayPayload, type ProviderDraft, type ProviderPrice } from "./gateway-model";
 import type { Run } from "./gateway-ui";
+import { ResetCreditsRow } from "./GatewayProviders";
 import { defaultPoolDialogKind, poolProviderTabs, type PoolProviderTabKind, type PoolProviderTabScope } from "./pool-provider-tabs";
 import { ProviderFormDialog } from "./ProviderFormDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
@@ -196,6 +197,7 @@ export function PoolProviderEditHost({
             : (models) => setFormWindows(models)}
           onSubmit={(draft) => void saveEdit(draft)}
           renderTabs={renderTabs}
+          resetCredits={entry.account === "chatgpt" ? <ResetCreditsRow busy={busy} entry={entry} run={run} /> : undefined}
           windowsEntry={entry}
         />
       ) : null}
