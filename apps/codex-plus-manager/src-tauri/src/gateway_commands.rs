@@ -4203,6 +4203,8 @@ pub fn start_from_saved_state_in_background() {
 pub fn start_from_saved_state() {
     // Codex 在 WSL 里运行时（仅 Windows）定期核对网关的 WSL 网卡地址：WSL 往往比 Codex++ 晚启动（#2773）。
     codex_plus_core::wsl_network::start_codex_gateway_wsl_watch();
+    // 「工作位置：WSL」配置同步（#3235，仅 Windows、默认关闭）：开着时把 Windows 侧配置的变化带到 WSL 侧。
+    codex_plus_core::wsl_sync::start_codex_wsl_sync_watch();
     let Ok(gateway) = GatewayStore::default().load() else {
         return;
     };
