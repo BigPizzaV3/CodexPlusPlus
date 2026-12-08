@@ -869,11 +869,15 @@ fn native_read_only_credential(
         || live.as_deref().is_some_and(|live| {
             crate::native_auth::same_credential_generation(live, &profile.auth_contents)
         });
-    if !is_native_owned_login(profile) && !(quota_read && native_session) {
+    let native_owned = is_native_owned_login(profile);
+    if !native_owned && !(quota_read && native_session) {
         return None;
     }
     Some((|| {
-        let auth = if native_selected || (!native_explicit && (lent_to_codex || !gateway_owned(profile))) {
+        let auth = if native_selected
+            || (quota_read && native_owned)
+            || (!native_explicit && (lent_to_codex || !gateway_owned(profile)))
+        {
             prefer_live_auth(&profile.auth_contents, live.as_deref())
         } else {
             profile.auth_contents.clone()
@@ -1152,6 +1156,46 @@ mod tests {
         drop(legacy);
         assert!(finished_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_for_native_subscription_reads_fresh_live_token_only_for_same_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let store = SettingsStore::new(settings_path.clone());
+        store.save(&crate::settings::BackendSettings::default()).unwrap();
+        let auth = |subject, exp| json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "account_id": "test-workspace",
+                "access_token": fake_jwt(json!({"sub": subject, "exp": exp})),
+                "refresh_token": "test-refresh"
+            }
+        });
+        let mut stored = auth("subscriber", 1);
+        stored[GATEWAY_OWNED_MARKER] = json!(true);
+        stored[NATIVE_OWNED_MARKER] = json!(true);
+        let profile = official_profile(&stored.to_string());
+        let auth_path = temp.path().join("auth.json");
+        let settings_before = std::fs::read(&settings_path).unwrap();
+
+        for subject in ["other-subscriber", "subscriber"] {
+            let live = auth(subject, now_ms() / 1000 + 3600);
+            std::fs::write(&auth_path, live.to_string()).unwrap();
+            let result = resolve_official_credential_mode(
+                &profile, false, &store, temp.path(), None, true,
+            ).await;
+            if subject == "subscriber" {
+                assert_eq!(
+                    result.unwrap().access_token,
+                    live["tokens"]["access_token"].as_str().unwrap(),
+                );
+            } else {
+                assert!(result.unwrap_err().to_string().contains("不会轮换"));
+            }
+            assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), live.to_string());
+            assert_eq!(std::fs::read(&settings_path).unwrap(), settings_before);
+        }
     }
 
     #[tokio::test]

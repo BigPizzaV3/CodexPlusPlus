@@ -762,9 +762,14 @@ fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(RelayProfile, u64)> {
     let mut positions = HashMap::new();
     for provider in &gateway.providers {
         for relay in provider.relay.credential_views() {
-            if provider.source == "native:external"
-                || crate::official_login::is_native_owned_login(&relay)
-                || !supports(&relay)
+            if !supports(&relay) {
+                continue;
+            }
+            // Disabled native backups are kept for account recovery. Enabled native
+            // subscriptions use the quota resolver's read-only credential path.
+            if !provider.enabled
+                && (provider.source == "native:external"
+                    || crate::official_login::is_native_owned_login(&relay))
             {
                 continue;
             }
@@ -1432,18 +1437,24 @@ mod tests {
     }
 
     #[test]
-    fn preserved_native_backups_are_not_prefetch_or_lending_targets() {
+    fn native_subscriptions_are_polled_only_when_enabled() {
         let relay = subscription_relay("native-backup-prefetch", "native-backup-owner");
         let mut gateway = GatewaySettings::default();
         add_subscription(&mut gateway, &relay, None);
         gateway.providers[0].source = "native:external".into();
+        gateway.providers[0].enabled = false;
         assert!(prefetch_targets(&gateway).is_empty());
+        gateway.providers[0].enabled = true;
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         gateway.providers[0].source.clear();
         let mut auth: Value = serde_json::from_str(&gateway.providers[0].relay.auth_contents).unwrap();
         auth[crate::official_login::GATEWAY_OWNED_MARKER] = json!(true);
         auth[crate::official_login::NATIVE_OWNED_MARKER] = json!(true);
         gateway.providers[0].relay.auth_contents = auth.to_string();
+        gateway.providers[0].enabled = false;
         assert!(prefetch_targets(&gateway).is_empty());
+        gateway.providers[0].enabled = true;
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         assert!(!crate::official_login::is_gateway_owned_login(&gateway.providers[0].relay));
     }
 
