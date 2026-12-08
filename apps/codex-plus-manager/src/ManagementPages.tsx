@@ -4,7 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Eye, EyeOff, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
+import { Eye, EyeOff, Globe, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AppSelect } from "./AppSelect";
@@ -13,6 +13,8 @@ import { TopbarActions } from "./TopbarActions";
 import { AgentGlyph } from "./hub-shared";
 import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { filterVisibleMcpAgents } from "./sidebar-agents";
+import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
+import { Switch } from "./gateway-ui";
 import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
 
@@ -246,12 +248,25 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
   const visibleCodexEntries = agents.includes("codex")
     ? codexEntries.map((entry) => ({ id: entry.id, tomlBody: entry.tomlBody, enabled: entry.enabled }))
     : [];
-  const rows = kind === "mcp"
+  const allRows = kind === "mcp"
     ? mergeMcpRows(visibleCodexEntries, {
       claude: agents.includes("claude") ? agentConfigs.claude?.entries : undefined,
       grok: agents.includes("grok") ? agentConfigs.grok?.entries : undefined,
     })
     : mergeMcpRows(visibleCodexEntries, {});
+  // Codex++ 自带的 DeepSeek 工具单独成一节（Key 与能力在它自己的抽屉里设置），不混进通用列表。
+  const rows = allRows.filter((row) => !isDeepseekRow(row));
+  const deepseekRow: McpRow = allRows.find(isDeepseekRow) ?? { id: DEEPSEEK_SERVER_ID, body: "", byAgent: {} };
+  const [deepseek, setDeepseek] = useState<DeepseekToolsStatus | null>(null);
+  const [deepseekOpen, setDeepseekOpen] = useState(false);
+  const deepseekBodiesKey = JSON.stringify(deepseekBodies(deepseekRow));
+  useEffect(() => {
+    let active = true;
+    invoke<DeepseekToolsStatus>("deepseek_tools_request", { action: "status", bodies: JSON.parse(deepseekBodiesKey) })
+      .then((status) => { if (active) setDeepseek(status); })
+      .catch(() => { if (active) setDeepseek(null); });
+    return () => { active = false; };
+  }, [deepseekBodiesKey]);
   const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
@@ -275,6 +290,48 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     if (agent === "codex") return writeAgent("codex", row.id, enabledBody(row.byAgent.codex?.tomlBody ?? row.body, !on));
     return writeAgent(agent, row.id, on ? null : enabledBody(row.body, true));
   });
+  const toggleDeepseek = (agent: McpAgentId) => {
+    if (!deepseek) return;
+    const on = mcpOn(deepseekRow, agent);
+    // 还没有 Key 时先去填 Key：写进去的条目调用必定失败。
+    if (!on && !deepseek.config.configured) { setDeepseekOpen(true); return; }
+    void write(async () => {
+      // 打开时总用最新的表体，顺带修好挪过位置的启动路径。
+      if (agent === "codex") return writeAgent("codex", DEEPSEEK_SERVER_ID, enabledBody(deepseek.tomlBody, !on));
+      return writeAgent(agent, DEEPSEEK_SERVER_ID, on ? null : enabledBody(deepseek.tomlBody, true));
+    });
+  };
+  /** 应用挪了位置后，把各 Agent 里的条目改成当前程序；启停状态不变。 */
+  const updateDeepseekEntries = () => void write(async () => {
+    if (!deepseek) return false;
+    for (const agent of deepseek.staleAgents) {
+      const entry = deepseekRow.byAgent[agent];
+      if (!entry || !agents.includes(agent)) continue;
+      if (!(await writeAgent(agent, DEEPSEEK_SERVER_ID, enabledBody(deepseek.tomlBody, entry.enabled)))) return false;
+    }
+    return true;
+  });
+  const deepseekVisible = kind === "mcp" && Boolean(deepseek) && matchesManagementQuery([DEEPSEEK_SERVER_ID, "DeepSeek", t("DeepSeek 搜索与网页读取"), t("联网搜索"), t("网页读取")], query);
+  const renderDeepseekRow = (status: DeepseekToolsStatus) => {
+    const on = agents.filter((agent) => mcpOn(deepseekRow, agent));
+    const stale = status.staleAgents.filter((agent) => agents.includes(agent));
+    const capabilities = deepseekCapabilities(status.config).map((capability) => capability === "search" ? t("联网搜索") : t("网页读取"));
+    const detail = !status.config.configured
+      ? t("填写 DeepSeek API Key 后，把联网搜索和网页读取作为工具交给 Agent")
+      : [capabilities.length ? capabilities.join(" · ") : t("没有开放任何能力"), tf("Key {0}", [status.config.keyHint])].join(" · ");
+    return <CxRow
+      icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><Globe size={16} /></CxStatusIcon>}
+      title={t("DeepSeek 搜索与网页读取")}
+      badges={<>{!status.config.configured ? <CxBadge tone="warn">{t("未设置 Key")}</CxBadge> : null}{stale.length ? <CxBadge tone="warn" title={t("Codex++ 的位置变了，这些 Agent 里的启动路径需要更新")}>{t("需更新")}</CxBadge> : null}</>}
+      detail={detail}
+      onClick={busy ? undefined : () => setDeepseekOpen(true)}
+    >
+      <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
+        {agents.map((agent) => <AgentToggle agent={agent} disabled={busy} enabled={mcpOn(deepseekRow, agent)} key={agent} name={DEEPSEEK_SERVER_ID} title={agentConfigs[agent as "claude" | "grok"]?.configPath} onToggle={() => toggleDeepseek(agent)} />)}
+      </div>
+      <Menu><MenuItem onClick={() => setDeepseekOpen(true)}>{t("设置 Key 与能力")}</MenuItem>{stale.length ? <MenuItem onClick={updateDeepseekEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+    </CxRow>;
+  };
   const refreshAll = async () => { await Promise.all([onRefresh(), loadAgents()]); };
   // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
   // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
@@ -313,9 +370,10 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
     {kind === "mcp" && failedAgents.length ? <CxBanner tone="warn" icon={<TriangleAlert size={16} />} title={t("部分 Agent 的 MCP 配置读取失败")} detail={failedAgents.map((agent) => `${agentLabel(agent)}: ${t(agentErrors[agent] || "")}`).join("\n")}><button className="cx-secondary" type="button" disabled={agentsLoading} onClick={() => void loadAgents()}>{t("重试")}</button></CxBanner> : null}
+    {deepseekVisible && deepseek ? <CxSection title={t("Codex++ 提供")}><CxCard>{renderDeepseekRow(deepseek)}</CxCard></CxSection> : null}
     {connected.length ? <CxSection title={t("已连接")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
     {idle.length ? <CxSection title={t("未启用")} count={idle.length}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
-    {!visible.length ? <CxCard>{rows.length
+    {!visible.length && !deepseekVisible ? <CxCard>{rows.length
       ? <CxEmpty title={tf("没有匹配的{0}", [noun])}><button className="cx-secondary" type="button" onClick={() => setQuery("")}>{t("清除搜索")}</button></CxEmpty>
       : kind === "mcp" && agentsLoading
         ? <CxLoading label={t("正在读取各 Agent 的 MCP 配置…")} />
@@ -349,6 +407,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
         return true;
       })}
       notify={notify} busy={busy} />}
+    {deepseekOpen && deepseek && <DeepseekToolsDrawer status={deepseek} onClose={() => setDeepseekOpen(false)} onSaved={setDeepseek} notify={notify} bodies={JSON.parse(deepseekBodiesKey)} />}
     {importing && <McpImport onClose={() => { if (!busy) setImporting(false); }} onImport={(json) => write(async () => { const saved = await onImport(json); if (saved) setImporting(false); return saved; })} busy={busy} />}
     {deleteTarget && (() => {
       const targets = mcpPresent(deleteTarget);
@@ -357,6 +416,60 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       return <ManagementDrawer modal="confirm" closeDisabled={busy} title={t("删除服务器")} onClose={() => { if (!busy) setDeleteTarget(null); }} footer={<><Action onClick={() => setDeleteTarget(null)} disabled={busy}>{t("取消")}</Action><Action danger disabled={busy} onClick={() => void write(async () => { for (const agent of targets) { if (!(await writeAgent(agent, deleteTarget.id, null))) return false; } setDeleteTarget(null); return true; })}>{t("确认删除")}</Action></>}><strong className="mg-confirm-target">{deleteTarget.id}</strong><p className="mg-confirm-text">{t("删除后会从这些 Agent 的配置中移除：")}{targets.map(agentLabel).join(t("、"))}</p>{hiddenInTargets.length ? <p className="mg-warning">{tf("注意：其中包含已隐藏的 Agent：{0}", [hiddenInTargets.map(agentLabel).join(t("、"))])}</p> : null}{hiddenUntouched.length ? <p className="mg-muted">{tf("已隐藏的 Agent（{0}）也配置了同名服务器，本次不会改动。", [hiddenUntouched.map(agentLabel).join(t("、"))])}</p> : null}</ManagementDrawer>;
     })()}
   </div>;
+}
+/** DeepSeek 工具的 Key 与开放的能力。Key 只存在本机 Codex++ 状态目录，界面只拿得到末四位。 */
+function DeepseekToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status: DeepseekToolsStatus; bodies: Record<string, string>; onClose: () => void; onSaved: (status: DeepseekToolsStatus) => void; notify: Notify }) {
+  const [apiKey, setApiKey] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [search, setSearch] = useState(status.config.search);
+  const [fetchPage, setFetchPage] = useState(status.config.fetch);
+  const [busy, setBusy] = useState<"save" | "verify" | "clear" | null>(null);
+  const [error, setError] = useState("");
+  const [verified, setVerified] = useState("");
+  const request = (action: string, extra: Record<string, unknown> = {}) =>
+    invoke<DeepseekToolsStatus>("deepseek_tools_request", { action, bodies, ...extra });
+  const run = async (kind: "save" | "verify" | "clear", task: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(kind); setError(""); setVerified("");
+    try { await task(); } catch (e) { setError(String(e)); } finally { setBusy(null); }
+  };
+  const save = () => run("save", async () => {
+    const next = await request("save", { apiKey: apiKey.trim() || null, search, fetch: fetchPage });
+    onSaved(next);
+    await notify("DeepSeek", t("已保存。Agent 新开会话后生效。"), "ok");
+    onClose();
+  });
+  const verify = () => run("verify", async () => {
+    const next = await request("verify", { apiKey: apiKey.trim() || null });
+    setVerified(tf("Key 可用，测试搜索返回 {0} 条结果。", [String(next.verified?.results ?? 0)]));
+  });
+  const clear = () => run("clear", async () => {
+    const next = await request("save", { apiKey: "" });
+    onSaved(next);
+    setApiKey("");
+  });
+  const canVerify = Boolean(apiKey.trim() || status.config.configured);
+  return <ManagementDrawer modal="form" closeDisabled={Boolean(busy)} dismissOnBackdrop={false} title={t("DeepSeek 搜索与网页读取")} onClose={() => { if (!busy) onClose(); }} footer={<>
+    <Action onClick={() => void verify()} disabled={Boolean(busy) || !canVerify} title={t("实际搜索一次，按次计费")}>{busy === "verify" ? t("正在测试…") : t("测试 Key")}</Action>
+    <Action onClick={onClose} disabled={Boolean(busy)}>{t("取消")}</Action>
+    <Action primary onClick={() => void save()} disabled={Boolean(busy)}>{busy === "save" ? t("保存中…") : t("保存")}</Action>
+  </>}>
+    <p className="mg-muted">{t("把 DeepSeek 的联网搜索和网页读取作为 MCP 工具交给 Agent，和客户端自带的搜索并存。保存后在列表行里按 Agent 打开。")}</p>
+    <Field label="DeepSeek API Key" hint={t("在 platform.deepseek.com 创建。Key 只保存在本机 Codex++，不写进各 Agent 的配置，也不会出现在对话里。")}>
+      <div className="mg-input-action">
+        <input type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={status.config.configured ? tf("已保存 {0}，留空则不修改", [status.config.keyHint]) : "sk-…"} />
+        <IconAction label={showKey ? t("隐藏 Key") : t("显示 Key")} onClick={() => setShowKey((old) => !old)}>{showKey ? <EyeOff size={15} /> : <Eye size={15} />}</IconAction>
+        {status.config.configured ? <Action danger onClick={() => void clear()} disabled={Boolean(busy)}>{t("清除 Key")}</Action> : null}
+      </div>
+    </Field>
+    <section className="mg-field"><span>{t("开放的能力")}</span>
+      <div className="mg-deepseek-capability"><div><strong>{t("联网搜索")}</strong><small>{t("deepseek_search：查最新信息、中文资料和出处链接，返回标题、链接与摘要。")}</small></div><Switch label={t("联网搜索")} on={search} disabled={Boolean(busy)} onToggle={() => setSearch((old) => !old)} /></div>
+      <div className="mg-deepseek-capability"><div><strong>{t("网页读取")}</strong><small>{t("deepseek_fetch：读取网址正文，返回 Markdown；长页面分段续读。")}</small></div><Switch label={t("网页读取")} on={fetchPage} disabled={Boolean(busy)} onToggle={() => setFetchPage((old) => !old)} /></div>
+    </section>
+    <p className="mg-muted">{t("两项都按成功调用次数计费（各 5 元 / 千次），失败和空结果不计费。改了开放的能力后，Agent 新开会话才会看到。")}</p>
+    {verified ? <p role="status" className="mg-notice">{verified}</p> : null}
+    {error ? <p role="alert" className="mg-error">{error}</p> : null}
+  </ManagementDrawer>;
 }
 function enabledBody(body: string, enabled: boolean) {
   // enabled 是根字段，必须放在第一个子表之前，不能落进 env / headers。

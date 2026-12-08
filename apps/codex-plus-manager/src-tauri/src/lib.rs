@@ -1,5 +1,6 @@
 mod agent_collaboration_commands;
 mod extension_creator_commands;
+mod deepseek_tools_commands;
 mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
@@ -401,6 +402,7 @@ pub fn run() {
             extension_publish_commands::extension_publish_request,
             extension_curation_commands::extension_curation_request,
             extension_creator_commands::extension_creator_request,
+            deepseek_tools_commands::deepseek_tools_request,
             commands::backend_version,
             commands::startup_options,
             commands::consume_pending_manager_navigation,

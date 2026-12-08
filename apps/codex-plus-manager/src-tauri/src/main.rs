@@ -32,6 +32,14 @@ fn main() {
         }
         return;
     }
+    // DeepSeek 工具（联网搜索 / 网页读取）的 MCP：由 Codex、Claude Code 等客户端拉起。
+    if args.get(1).is_some_and(|arg| arg == codex_plus_core::deepseek_tools::MCP_FLAG) {
+        if let Err(error) = codex_plus_core::deepseek_tools::run_mcp(&args[2..]) {
+            eprintln!("DeepSeek 工具 MCP 退出：{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Claude Code 的 Stop / SubagentStop 钩子调用：只往 spool 里记一行，不启动 GUI。
     // 第二个参数是安装时固化的 state 目录（钩子不继承 CODEX_PLUS_STATE_DIR）。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-browser-turn-end") {
