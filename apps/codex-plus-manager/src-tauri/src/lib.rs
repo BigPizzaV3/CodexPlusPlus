@@ -7,6 +7,7 @@ mod auto_takeover;
 mod claude_auto_takeover;
 pub mod commands;
 mod computer_use_commands;
+mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
 mod dsh_plugin_commands;
@@ -421,6 +422,7 @@ pub fn run() {
             commands::stop_codex_plus,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
+            codex_wsl_sync_commands::codex_wsl_sync_request,
             remote_control_commands::remote_control_request,
             remote_control_commands::chat_robot_request,
             commands::load_request_logs,

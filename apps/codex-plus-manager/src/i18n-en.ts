@@ -5,6 +5,16 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "默认发行版": "Default distribution",
+  "还没有同步过": "Not synced yet",
+  "WSL 工作位置": "WSL workspace",
+  "Codex 选「工作位置：WSL」时，WSL 里读的是另一份 CODEX_HOME；开启后把模型、供应商、插件和 hooks 同步过去": "When Codex runs in WSL, it reads a separate CODEX_HOME inside WSL. Turn this on to sync models, providers, plugins and hooks there",
+  "同步配置到 WSL": "Sync config to WSL",
+  "只写 WSL 侧，Windows 侧配置不变；首次覆盖 WSL 侧 config.toml 与 hooks.json 前会各留一份备份。之后 Windows 侧配置有变化时，在发行版运行期间自动同步。": "Only the WSL side is written; the Windows config stays unchanged. A backup of the WSL config.toml and hooks.json is kept before they are first overwritten. Later changes on the Windows side are synced automatically while the distribution is running.",
+  "发行版": "Distribution",
+  "同步到这个发行版里的 ~/.codex（或其中设置的 CODEX_HOME）": "Sync into ~/.codex in this distribution (or the CODEX_HOME set there)",
+  "已同步": "Synced",
+  "同步状态": "Sync status",
   "把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务": "Write this ChatGPT account to Codex sign-in and connect directly to OpenAI without the local service",
   "仅聚合": "Aggregate only",
   "仅直连": "Direct only",
@@ -4666,6 +4676,8 @@ export const EN_TEMPLATE: Record<string, string> = {
   "Key {0}": "Key {0}",
   "已保存 {0}，留空则不修改": "Saved {0}; leave blank to keep",
   "Key 可用，测试搜索返回 {0} 条结果。": "Key works; the test search returned {0} result(s).",
+  "{0} 同步失败：{1}": "Sync failed at {0}: {1}",
+  "{0} 已同步到 {1} 的 {2}": "Synced to {2} in {1} at {0}",
   "通过写入机器级策略文件 {0} 强制锁定「完全访问权限」，防止 Codex 重启或恢复会话时回退为「帮我批准」。会影响本机所有 Codex 实例，关闭时自动还原备份。": "Writes machine-level policy file {0} to lock Full Access so Codex won't revert to approval mode on resume or restart. Applies to all local Codex instances and restores backup when turned off.",
   "确认删除选中的 {0} 条历史任务记录吗？此操作不可撤销。": "Delete the {0} selected historical task record(s)? This cannot be undone.",
   "已删除 {0} 条任务记录。": "Deleted {0} task record(s).",
