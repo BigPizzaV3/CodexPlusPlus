@@ -282,6 +282,16 @@ In Aggregate mode, click **Test** in the provider row's **⋯** menu: it sends a
 
 In Aggregate mode agents keep pointing at the local service, which only runs while Codex++ is open; reopening Codex++ restores them. To fall back to direct connections on exit, turn on **Restore direct connections when Codex++ exits** under **Local service → Service & Agents**.
 
+### Can I use Codex++ with enhancements turned off?
+
+Yes. Turning off the **Enable built-in extensions** master switch and keeping only providers + launch management is a supported, long-term setup.
+
+- **Still works**: providers and the model catalog (written to `model_catalog_json` in `config.toml`, which official Codex reads at startup), protocol conversion and the local service, ChatGPT login plus third-party models, MCP & Skills, usage tracking, multi-instance and launch management. If a provider needs the local proxy, Codex++ still starts it, but nothing is injected into the Codex window.
+- **What you lose**: the in-Codex UI add-ons, such as hot-refreshing and provider grouping in the model picker, hover-to-delete for threads, Markdown export, automatic retry on capacity errors, the Codex++ settings page and extensions inside Codex, and the agent pet. With enhancements off, restart Codex once after adding or removing models in Codex++ so the model list updates.
+- **Opening official Codex yourself** from the Start menu or Dock also works: in aggregate mode Codex++ only needs to be running (the local service must be listening); direct providers that do not need the local proxy keep working even after you quit Codex++.
+
+If Codex feels slow with enhancements on, first turn off the heaviest page add-ons (the Dream Skin theme, built-in extensions such as the agent pet, and your own user scripts) and check again.
+
 ### Does it support Intel Macs?
 
 Yes. The `macos-universal.dmg` package runs on both Intel and Apple Silicon Macs.
