@@ -314,6 +314,21 @@ fn dsh_default_effort_candidates(level: &str) -> &'static [&'static str] {
     }
 }
 
+/// 退档用的顺序：先低后高（省 token），首选档位仍排在最前。
+///
+/// 只在首选档位不是全员公共档时用：压缩这类不带档位的请求不需要思考，退档时取最低的公共
+/// 档；能命中首选档位时走 `dsh_default_effort_candidates`，不受这里的顺序影响。
+fn dsh_fallback_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "low", "high"],
+        "high" => &["high", "low", "medium"],
+        "xhigh" | "max" | "ultra" => &["max", "low", "medium", "high", "xhigh"],
+        _ => &["medium", "low", "high"],
+    }
+}
+
 /// 把一份档位表里的档位名映射成 pi-ai 的写法，供路由级 `reasoning` 使用。
 ///
 /// 目录里的档位名（`none` / `low` / `high` / `max` / `ultra`）与 pi-ai 的档位名
@@ -447,10 +462,10 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
     // 落在路由上每个模型的档位表里——pi-ai 拿路由默认档逐模型校验，路由里只要有一个模型不
     // 支持它，那个模型的请求就会在发出去之前被拒（压缩这类不带会话档位的请求必踩）。
     //
-    // 主模型那个档位不是公共档时，按同一套偏好顺序退到第一个全员受理的档：档位对不齐的纯
-    // 推理路由在真实池子里是常态，整个不写会让普通会话也一起回落（用户没选档位时请求不带
-    // 档位，走的就是这个默认档）。退档只退到非 off 的档，退不到才不写——写 off 等于给会推理
-    // 的模型把思考关掉。
+    // 主模型那个档位不是公共档时，退到第一个全员受理的档：档位对不齐的纯推理路由在真实池子
+    // 里是常态，整个不写会让普通会话也一起回落（用户没选档位时请求不带档位，走的就是这个默
+    // 认档）。退档按「先低后高」走，压缩这类请求不需要思考，取最低的公共档就够。退档只退到
+    // 非 off 的档，退不到才不写——写 off 等于给会推理的模型把思考关掉。
     let route_supports = |level: &str| {
         wiring
             .models
@@ -470,7 +485,7 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
         .filter(|level| route_supports(level))
         .or_else(|| {
             let level = main_model?.default_reasoning_level.as_deref()?;
-            dsh_default_effort_candidates(level)
+            dsh_fallback_effort_candidates(level)
                 .iter()
                 .copied()
                 .filter(|candidate| *candidate != "off")
@@ -2591,7 +2606,7 @@ mod tests {
     /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，
     /// 写进去 dsh 的 pi-ai 适配器会在那个模型上抛 does not support reasoning effort——
     /// 压缩这类不带会话档位的请求必踩，而且这个错误码不重试、也换不出「继续生成」。
-    /// 默认档不是公共档时按同一套偏好顺序退档，但不落到 off。
+    /// 默认档不是公共档时按「先低后高」退档（省 token），但不落到 off。
     #[test]
     fn dsh_block_route_effort_needs_every_model() {
         let mut model = wiring("dsh");
@@ -2605,10 +2620,10 @@ mod tests {
         model.models[1].reasoning_levels =
             vec!["none".to_string(), "low".to_string(), "high".to_string()];
 
-        // 主模型有 medium，另一个模型没有：退到都受理的 high，不写 medium。
+        // 主模型有 medium，另一个模型没有：先低后高，退到最低的公共档 low。
         let block = dsh_block(&model, None);
         assert!(!block.contains("reasoning: \"medium\""), "{block}");
-        assert!(block.contains("reasoning: \"high\""), "{block}");
+        assert!(block.contains("reasoning: \"low\""), "{block}");
 
         // 两个都受理时用主模型自己的默认档，不退。
         model.models[1].reasoning_levels = vec![
@@ -2619,10 +2634,11 @@ mod tests {
         ];
         assert!(dsh_block(&model, None).contains("reasoning: \"medium\""));
 
-        // 只有 low 是公共档时退到 low。
-        model.models[1].reasoning_levels = vec!["none".to_string(), "low".to_string()];
-        let low = dsh_block(&model, None);
-        assert!(low.contains("reasoning: \"low\""), "{low}");
+        // 没有 low 可退时退到 high（仍然是全员受理的里最便宜的）。
+        model.models[1].reasoning_levels = vec!["none".to_string(), "high".to_string()];
+        let high = dsh_block(&model, None);
+        assert!(!high.contains("reasoning: \"medium\""), "{high}");
+        assert!(high.contains("reasoning: \"high\""), "{high}");
 
         // 路由上有没档位资料的模型（非推理，只受理 off）时没有公共档，不写。
         model.models[1].reasoning_levels = Vec::new();
