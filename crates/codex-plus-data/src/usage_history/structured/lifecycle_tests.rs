@@ -10,7 +10,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
     let settings = root.path().join("settings.json");
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let options = Query::parse(&json!({}), Local::now().date_naive()).unwrap();
@@ -79,7 +79,7 @@ fn execution_query_uses_the_same_permission_and_background_index() {
 
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let _ = query_executions_with_settings(&home, &request, settings.clone());
@@ -126,7 +126,6 @@ fn execution_detail_uses_the_same_grant_and_observes_revocation() {
     assert_eq!(page["items"][0]["id"], "one");
     assert!(!page.to_string().contains("content-example"));
     let request = json!({"sessionId":session,"id":"one","revision":page["revision"]});
-    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
     let response = execution_detail::query(&home, &settings, &request);
     assert_eq!(response["status"], "ok", "{response}");
     assert_eq!(response["detail"]["input"], "content-example");
@@ -134,7 +133,7 @@ fn execution_detail_uses_the_same_grant_and_observes_revocation() {
     let mut forged = request.clone();
     forged["path"] = json!("outside.jsonl");
     assert_eq!(execution_detail::query(&home, &settings, &forged)["status"], "unavailable");
-    fs::write(&settings, r#"{"usageHistoryEnabled":false,"usageExecutionDetailEnabled":true}"#).unwrap();
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
     let response = execution_detail::query(&home, &settings, &request);
     assert_eq!(response["permission"], "history");
     assert!(response.get("detail").is_none());

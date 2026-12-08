@@ -3261,7 +3261,7 @@ describe("拓展接口层", () => {
     }
     assert.ok(routes.includes("/usage/history"), "只读用量历史应开放给拓展");
     assert.ok(routes.includes("/usage/executions"), "工具分类元数据应开放给拓展");
-    assert.ok(routes.includes("/usage/execution-detail"), "独立授权的工具原文应开放给拓展");
+    assert.ok(routes.includes("/usage/execution-detail"), "本机用量历史授权的工具原文应开放给拓展");
     assert.ok(routes.includes("/usage/archive"), "固定 schema 的独立消费者封存应开放给拓展");
     assert.ok(routes.includes("/diagnostics/log"), "诊断上报应保持开放");
     assert.ok(routes.includes("/cdp/targets"), "CDP 页面列表应开放给拓展");
