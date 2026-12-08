@@ -27,6 +27,7 @@ import {
   type GatewayAgentId,
   type GatewayPoolEntry,
   type GroupMode,
+  groupsForAgent,
 } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { entriesForPage } from "./provider-owner";
@@ -117,7 +118,7 @@ export function ClaudeProviders({
   const [showOtherAgents, setShowOtherAgents] = useShowOtherAgents("claude");
   const pool = entriesForPage(allPool, "claude", showOtherAgents);
   // 能用的模型组：有成员的。
-  const groups = (payload?.groups ?? []).filter((group) => group.members.length > 0);
+  const groups = groupsForAgent(payload, agentId).filter((group) => group.members.length > 0);
   const pendingCount = pendingImports(payload).filter((item) => CLAUDE_IMPORT_SOURCES.has(item.source)).length;
 
   const claudeCode = isCode ? payload?.agents.find((item) => item.agent === "claude") : undefined;
@@ -236,7 +237,7 @@ export function ClaudeProviders({
         <Switch
           label={tf("启用模型组 {0}", [group.name])}
           on={!group.disabled}
-          onToggle={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled) }, t("保存组"), true)}
+          onToggle={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled), agent: agentId }, t("保存组"), true)}
           pending={busy === `group:${group.id}`}
         />
         <Menu label={t("模型组操作")}>

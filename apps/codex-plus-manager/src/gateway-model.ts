@@ -248,6 +248,19 @@ export type GatewayGroupEntry = {
 
 type GroupOrder = Pick<GatewayGroupEntry, "mode" | "members">;
 
+/** 路由页上一个 Agent 的路由组（#2972）。 */
+export type AgentGroupsView = {
+  agent: string;
+  name: string;
+  /** 已接入本地服务（排在前面）。 */
+  connected: boolean;
+  /** 单独配置过；否则沿用共用的那份（第一次改时复制过来）。 */
+  customized: boolean;
+  groups: GatewayGroupEntry[];
+  /** 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因。成员保留，只是不参与调用。 */
+  unavailable: Record<string, string>;
+};
+
 export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
   return (mode === "inOrder" || mode === "rotate") && members.length > 1;
 }
@@ -450,7 +463,10 @@ export type GatewayPayload = {
   relayProfilesEnabled?: boolean;
   /** 网关自己的共享供应商（不含 Key）。 */
   pool: GatewayPoolEntry[];
+  /** 共用的那份路由组（还没单独配置的 Agent 沿用它）；换成某个 Agent 的视角后是它自己的（见 `payloadForAgent`）。 */
   groups: GatewayGroupEntry[];
+  /** 各 Agent 自己的路由组（#2972），已接入的在前；旧版后端没有。 */
+  agentGroups?: AgentGroupsView[];
   agents: GatewayAgentView[];
   health: { keys: KeyHealthView[]; providers: ProviderHealthView[] };
   /** 旧版后端没有这个字段。 */
@@ -697,6 +713,57 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
 }
 
 export const GROUP_MODEL_PREFIX = "group/";
+
+/** 路由组记在哪个 Agent 名下：Claude Desktop 完整功能模式的内部绑定和 Claude Desktop 共用一份（与后端 `group_owner` 一致）。 */
+export function groupOwner(agent: string): string {
+  return agent === "claude-desktop-local" ? "claude-desktop" : agent;
+}
+
+/** 某个 Agent 的路由组（#2972）：单独配置过就是它自己的，否则沿用共用的那份。 */
+export function groupsForAgent(payload: GatewayPayload | null, agent: string): GatewayGroupEntry[] {
+  const owner = groupOwner(agent);
+  return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
+}
+
+const agentPayloads = new WeakMap<GatewayPayload, Map<string, GatewayPayload>>();
+
+/**
+ * 换成某个 Agent 的视角：`groups` 换成它的路由组，模型列表、模型下拉、默认模型显示都按这一份算
+ * （与后端 `GatewaySettings::for_agent` 一致）。同一份数据同一个 Agent 返回同一个对象，可直接当依赖。
+ */
+export function payloadForAgent(payload: GatewayPayload | null, agent: string): GatewayPayload | null {
+  if (!payload) return payload;
+  const groups = groupsForAgent(payload, agent);
+  if (groups === payload.groups) return payload;
+  let cache = agentPayloads.get(payload);
+  if (!cache) agentPayloads.set(payload, (cache = new Map()));
+  let scoped = cache.get(agent);
+  if (!scoped) cache.set(agent, (scoped = { ...payload, groups }));
+  return scoped;
+}
+
+/** 所有路由组（共用的和各 Agent 的，按 id 去重，先到先得）：只按 id 找组名时用。 */
+export function allGroups(payload: GatewayPayload | null): GatewayGroupEntry[] {
+  const seen = new Set<string>();
+  const groups: GatewayGroupEntry[] = [];
+  for (const group of [...(payload?.groups ?? []), ...(payload?.agentGroups ?? []).flatMap((view) => view.groups)]) {
+    if (seen.has(group.id)) continue;
+    seen.add(group.id);
+    groups.push(group);
+  }
+  return groups;
+}
+
+/**
+ * 编辑某个 Agent 的路由组时用的数据：成员候选只来自这个 Agent 已接入、已打开的供应商（#2972），
+ * 其余供应商从池里拿掉；`groups` 是它自己的路由组。
+ */
+export function payloadForGroupEditor(payload: GatewayPayload | null, agent: string): GatewayPayload | null {
+  const scoped = payloadForAgent(payload, agent);
+  if (!scoped) return scoped;
+  const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
+  return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+}
 
 /** 模型组当作模型时的名字：`group/<组 id>`。 */
 export function groupModelId(id: string): string {
@@ -962,7 +1029,9 @@ export function servingProviders(payload: GatewayPayload | null, model: string, 
 /** 仅解析模型组的当前名称；未找到时由显示入口保留原始值。 */
 export function groupDisplayName(payload: GatewayPayload | null, model: string): string | undefined {
   const key = model.trim().toLowerCase();
-  return payload?.groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+  const found = (groups: GatewayGroupEntry[]) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+  // 先看当前视角（换成某个 Agent 时是它的组），再看所有 Agent 的。
+  return found(payload?.groups ?? []) ?? found(allGroups(payload));
 }
 
 /** 一个模型名在按钮上的显示：模型名 + 提供它的供应商；模型组显示组名。空串用池里第一个模型。 */
@@ -1328,7 +1397,8 @@ export function routeNarrative(agent: string, record: RouteRecordView, payload: 
   const requested = groupDisplayName(payload, record.requestedModel || record.model) ?? (record.requestedModel || record.model);
   const plan = record.planned.map((member) => `${maskAccountName(member.relayName)}/${groupDisplayName(payload, member.model) ?? member.model}`).join(", ");
   if (record.groupId) {
-    const group = payload?.groups.find((item) => item.id === record.groupId);
+    const group = groupsForAgent(payload, agent).find((item) => item.id === record.groupId)
+      ?? allGroups(payload).find((item) => item.id === record.groupId);
     lines.push({ tone: "muted", text: "{0} 请求 {1}，交给模型组「{2}」：{3}", args: [who, requested, group?.name ?? record.groupId, plan] });
     if (record.planned[0]) lines.push({ tone: "step", text: "{0} 排在第一个。", args: [maskAccountName(record.planned[0].relayName)] });
   } else {

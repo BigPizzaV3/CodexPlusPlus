@@ -129,7 +129,12 @@ pub(crate) async fn handle(
         stream.shutdown().await?;
         return Ok(());
     }
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    // 路由组按 Agent 各自一份（#2972）：这次请求从头到尾只看这个 Agent 的那份。
+    let gateway = GatewayStore::default()
+        .load()
+        .unwrap_or_default()
+        .with_extension_providers()
+        .into_agent_scope(&agent);
     let Some(binding) = gateway.active_binding(&agent) else {
         let message = format!(
             "Codex++ 本地服务模式没有为 {} 开启，请在 Codex++ 里打开本地服务模式或切回直连供应商",
@@ -321,7 +326,11 @@ pub(crate) async fn handle_codex_images_from_helper(
     path: &str,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let gateway = GatewayStore::default()
+        .load()
+        .unwrap_or_default()
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
     handle_images(
         stream,
         &gateway,
@@ -539,7 +548,11 @@ pub(crate) async fn open_responses_for_agent(
     client: Option<&tokio::net::TcpStream>,
 ) -> anyhow::Result<(UpstreamProxyResponse, Option<KeySlot>)> {
     let settings = SettingsStore::default().load().unwrap_or_default();
-    let gateway = GatewayStore::default().load().unwrap_or_default().with_extension_providers();
+    let gateway = GatewayStore::default()
+        .load()
+        .unwrap_or_default()
+        .with_extension_providers()
+        .into_agent_scope(agent);
     let mut request: Value = serde_json::from_str(request_body)?;
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
     let title_model = route::title_model_override(&gateway, agent, &request);
@@ -1707,6 +1720,8 @@ async fn handle_models(
 
 /// 模型声明过的输入 / 输出模态（从上游 `/models` 同步来的），给模型列表的 `architecture` 用。
 fn model_architecture(gateway: &GatewaySettings, agent: &ToolId, model: &str) -> Option<Value> {
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let binding = gateway.binding(agent)?;
     for (relay, upstream) in route::model_entry_members(gateway, binding, model) {
         let Some(provider) = gateway
@@ -1731,13 +1746,14 @@ fn model_architecture(gateway: &GatewaySettings, agent: &ToolId, model: &str) ->
 
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn exposed_models(gateway: &GatewaySettings, agent: &ToolId) -> Vec<String> {
+    let gateway = gateway.for_agent(agent);
     gateway
         .binding(agent)
         .map(|binding| {
             if *agent == ToolId::Codex {
-                route::codex_binding_models(gateway, binding)
+                route::codex_binding_models(&gateway, binding)
             } else {
-                route::binding_exposed_models(gateway, binding)
+                route::binding_exposed_models(&gateway, binding)
             }
         })
         .unwrap_or_default()

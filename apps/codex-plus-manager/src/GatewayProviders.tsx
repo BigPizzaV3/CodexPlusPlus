@@ -68,6 +68,7 @@ import {
   type SubscriptionLoginMethod,
   type SubscriptionLoginStart,
   type SubscriptionView,
+  allGroups,
 } from "./gateway-model";
 import { AgentIcon, Avatar, KeyCount, MemberStatusLabel, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
 import { AccountQuotaDetails } from "./ProviderQuotaPanel";
@@ -122,7 +123,8 @@ export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefi
     if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
   }
   const affectedGroups: string[] = [];
-  for (const group of payload.groups ?? []) {
+  // 删供应商会从所有 Agent 的路由组里移除它的成员（#2972）。
+  for (const group of allGroups(payload)) {
     const memberHit = group.members.some((member) => {
       const text = member.model.trim();
       if (!text) return false;

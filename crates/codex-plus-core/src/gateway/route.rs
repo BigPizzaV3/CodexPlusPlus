@@ -1440,6 +1440,90 @@ pub fn member_outlives_provider(remaining: &[GatewayProvider], id: &str, member:
     declared_by_any(&relays, member)
 }
 
+/// 路由组成员（或图像输入模型）对这个 Agent 来说为什么用不了（#2972）；能用、或说不清是谁的模型时为 None。
+/// `gateway` 要已经换成这个 Agent 的视角（[`GatewaySettings::for_agent`]），`binding` 是它的绑定。
+///
+/// 成员不会因为这些原因被删掉：供应商重新接入该 Agent、重新打开后自动恢复可用。用不了的成员
+/// 本来就展开不出候选（[`binding_pool_relays`] 只给打开、没被排除的供应商），这里只是给界面说明原因。
+pub fn member_unavailable_reason(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    member: &str,
+) -> Option<&'static str> {
+    let member = member.trim();
+    if member.is_empty() {
+        return None;
+    }
+    if let Some(id) = member
+        .get(..GROUP_MODEL_PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX))
+        .map(|_| &member[GROUP_MODEL_PREFIX.len()..])
+    {
+        return match gateway
+            .groups
+            .iter()
+            .find(|group| group.id.eq_ignore_ascii_case(id))
+        {
+            None => Some("模型组不存在"),
+            Some(group) if group.disabled => Some("模型组已停用"),
+            Some(_) => None,
+        };
+    }
+    let pool = binding_pool_relays(gateway, binding);
+    let all: Vec<&RelayProfile> = gateway.providers.iter().map(|provider| &provider.relay).collect();
+    // 本来会提供它的供应商（不看开关和挑选）：这个 Agent 一家都用不了时才算不可用。
+    let owners: Vec<&GatewayProvider> = if is_pattern(member) {
+        if pool.iter().any(|relay| {
+            relay_models(relay)
+                .iter()
+                .any(|model| pattern_hits(member, relay, model, &pool))
+        }) {
+            return None;
+        }
+        gateway
+            .providers
+            .iter()
+            .filter(|provider| {
+                relay_models(&provider.relay)
+                    .iter()
+                    .any(|model| pattern_hits(member, &provider.relay, model, &all))
+            })
+            .collect()
+    } else {
+        if qualified_provider(gateway, binding, member).is_some() || declared_by_any(&pool, member) {
+            return None;
+        }
+        if declared_by_any(&all, member) {
+            gateway
+                .providers
+                .iter()
+                .filter(|provider| serves(&provider.relay, member))
+                .collect()
+        } else {
+            member
+                .split_once('/')
+                .filter(|(_, rest)| !rest.trim().is_empty())
+                .and_then(|(prefix, _)| {
+                    gateway
+                        .providers
+                        .iter()
+                        .find(|provider| provider.relay.id.eq_ignore_ascii_case(prefix))
+                })
+                .into_iter()
+                .collect()
+        }
+    };
+    if owners.is_empty() {
+        return None;
+    }
+    // 有打开的、只是这个 Agent 没用它：说「未接入」，重新勾选就能恢复；全关了才说「已关闭」。
+    if owners.iter().any(|provider| provider.enabled) {
+        Some("未接入该 Agent")
+    } else {
+        Some("供应商已关闭")
+    }
+}
+
 /// 展示时使用当前组名；请求里的模型 ID 保持不变。
 pub fn model_display_name<'a>(gateway: &'a GatewaySettings, model: &'a str) -> &'a str {
     group_by_model(gateway, model)
@@ -1980,6 +2064,9 @@ fn resolve_plan_with(
     advance: bool,
     images: bool,
 ) -> anyhow::Result<RoutePlan> {
+    // 路由组按 Agent 各自一份（#2972）：只按这个 Agent 的路由组展开。
+    let scoped = gateway.for_agent(agent);
+    let gateway: &GatewaySettings = &scoped;
     let binding = gateway
         .active_binding(agent)
         .with_context(|| format!("Codex++ 本地服务模式没有为 {} 开启", agent.as_str()))?;

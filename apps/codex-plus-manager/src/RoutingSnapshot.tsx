@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, CircleCheck, CircleMinus, CircleX, GitBranch, Server, Terminal } from "lucide-react";
-import { agentName, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
+import { agentName, allGroups, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { flowAgent, type FlowEntry } from "./request-flow-model";
 import { requestContext, routingPathTargets } from "./routing-session-model";
@@ -10,7 +10,7 @@ export function RoutingPath({ entry, payload }: { entry: FlowEntry; payload: Gat
   const [expanded, setExpanded] = useState(false);
   const route = entry.route;
   const { targets, compact, used } = routingPathTargets(entry);
-  const group = payload?.groups.find(item => item.id === route?.groupId)?.name;
+  const group = allGroups(payload).find(item => item.id === route?.groupId)?.name;
   const show = expanded ? targets : compact;
   return <div className="route-path-map" role="group" aria-label={t("路由路径")}>
     <div className="route-path-node"><Terminal aria-hidden="true" /><div><b>{agentName(flowAgent(entry))}</b><code>{entry.model || t("未知模型")}</code></div></div>
