@@ -39,6 +39,30 @@
   font-size: 11.5px;
 }
 
+.pf-head-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: hsl(var(--brand-accent));
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.pf-head-link:hover {
+  text-decoration: underline;
+}
+
+.pf-head-link svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
 .pf-icon {
   display: grid;
   place-items: center;
@@ -220,6 +244,13 @@
   margin-left: 4px;
   color: hsl(var(--muted-foreground));
   font-weight: 400;
+}
+
+.gw-portal .pf-field-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
 }
 
 .gw-portal .pf-field-head .pf-link {

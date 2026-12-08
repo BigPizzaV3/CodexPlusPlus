@@ -1865,6 +1865,7 @@ ${key} = ${value}`]);
     speedOf: () => speedOf,
     splitModels: () => splitModels,
     subscriptionBlockReason: () => subscriptionBlockReason,
+    toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
@@ -2977,7 +2978,7 @@ ${count + 1}`;
       model: preset.model,
       modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
       section,
-      apiKeyUrl: preset.apiKeyUrl
+      apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
     };
   }
   function gatewayPresets(sponsors = []) {

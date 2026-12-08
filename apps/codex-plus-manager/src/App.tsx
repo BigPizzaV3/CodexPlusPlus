@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Languages, Moon, Rocket, Sun, AppWindow } from "lucide-react";
+import { loadCachedAds, saveCachedAds } from "./ads-cache";
 import { setSponsorAds } from "./sponsor-store";
 import { keepUserScriptRuntime, managerExtensionPages, managerPageOverrideConflicts, managerPageOverrides, type ManagerExtensionPage } from "./extension-manager-pages";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
@@ -577,7 +578,7 @@ export function App() {
     percent: 0,
     message: t("尚未运行安装包更新。"),
   });
-  const [ads, setAds] = useState<AdsResult | null>(null);
+  const [ads, setAds] = useState<AdsResult | null>(() => loadCachedAds());
   const [scriptMarket, setScriptMarket] = useState<ScriptMarketResult | null>(null);
   const [launchForm, setLaunchForm] = useState({
     appPath: "",
@@ -2173,8 +2174,11 @@ export function App() {
   const refreshAds = async (silent = false) => {
     const result = await run(() => call<AdsResult>("load_ads"));
     if (result) {
-      setAds(result);
-      setSponsorAds(result);
+      if (isSuccessStatus(result.status)) {
+        setAds(result);
+        setSponsorAds(result);
+        saveCachedAds(result);
+      }
       if (!silent) showResultNotice(t("推荐内容"), result, { silentSuccess: true });
     }
   };

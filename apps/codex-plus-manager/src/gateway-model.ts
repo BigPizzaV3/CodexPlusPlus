@@ -1556,7 +1556,7 @@ const GATEWAY_EXTRA_PRESETS: GatewayPreset[] = [
   },
 ];
 
-function toGatewayPreset(preset: ProviderPreset, section: PresetSection): GatewayPreset {
+export function toGatewayPreset(preset: ProviderPreset, section: PresetSection): GatewayPreset {
   return {
     key: preset.id,
     name: preset.name,
@@ -1565,7 +1565,7 @@ function toGatewayPreset(preset: ProviderPreset, section: PresetSection): Gatewa
     model: preset.model,
     modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
     section,
-    apiKeyUrl: preset.apiKeyUrl,
+    apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl,
   };
 }
 

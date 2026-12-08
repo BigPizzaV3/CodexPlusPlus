@@ -841,6 +841,7 @@ export type AdItem = {
   image?: string;
   highlights?: string[];
   expires_at?: string;
+  preset?: unknown;
 };
 
 export type AdsResult = CommandResult<{
