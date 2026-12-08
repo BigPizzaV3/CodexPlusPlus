@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import { t, tf } from "./i18n";
 import { QuotaWindows } from "./gateway-ui";
 import type { ProviderQuota } from "./gateway-model";
@@ -6,9 +7,10 @@ import { normalizeSubscriptionPolicy, subscriptionPercentLimit, withSubscription
 import "./NativeAuthControls.css";
 import { AppSelect } from "./AppSelect";
 
-export function SubscriptionPolicyFields({ value, onChange, quota, disabled = false }: {
+export function SubscriptionPolicyFields({ value, onChange, onRefreshQuota, quota, disabled = false }: {
   value?: SubscriptionPolicyInput | null;
   onChange: (policy: SubscriptionPolicy) => void;
+  onRefreshQuota?: () => void;
   quota?: ProviderQuota | null;
   disabled?: boolean;
 }) {
@@ -22,7 +24,15 @@ export function SubscriptionPolicyFields({ value, onChange, quota, disabled = fa
   const ageValid = (text: string) => /^\d+$/.test(text.trim()) && Number(text) >= 1 && Number(text) <= 86400;
   return (
     <section className="pf-section">
-      <h4>{t("ChatGPT 订阅额度")}</h4>
+      <h4>
+        {t("ChatGPT 订阅额度")}
+        {onRefreshQuota ? (
+          <button className="pf-action" disabled={disabled} onClick={onRefreshQuota} type="button">
+            <RefreshCw aria-hidden="true" />
+            {t("刷新额度")}
+          </button>
+        ) : null}
+      </h4>
       {quota ? <div className="gw-chip-row"><QuotaWindows maxAgeSeconds={policy.maxAgeSeconds} quota={quota} /></div> : <p className="pf-hint">{t("尚未取得官方用量")}</p>}
       <div className="subscription-policy">
         <label>

@@ -66,6 +66,7 @@ export function ProviderFormDialog({
   agentPicks,
   windowsEntry,
   onEditWindows: onEditWindowsProp,
+  onRefreshQuota,
   keyList,
   accessField,
   resetCredits,
@@ -88,6 +89,7 @@ export function ProviderFormDialog({
   keyList?: ReactNode;
   /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
   accessField?: ReactNode;
+  onRefreshQuota?: () => void;
   resetCredits?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
   submitLabel?: string;
@@ -553,7 +555,7 @@ export function ProviderFormDialog({
             </section>
           ) : null}
           {subscriptionEditing ? (
-            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
+            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} onRefreshQuota={onRefreshQuota} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}
         </div>
 

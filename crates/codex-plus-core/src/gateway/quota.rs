@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::{StreamExt, stream};
 use reqwest::header::HeaderMap;
 use serde::Serialize;
 use serde_json::Value;
@@ -666,13 +667,23 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Option<ProviderQuota>>>,
 {
+    refresh_with_policy(relay, max_age_ms, true, fetch).await
+}
+
+async fn refresh_with_policy<F, Fut>(
+    relay: &RelayProfile, max_age_ms: Option<u64>, share_in_flight: bool, fetch: F,
+) -> anyhow::Result<Option<ProviderQuota>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<ProviderQuota>>>,
+{
     let started = Instant::now();
     let flight = refresh_flight(relay);
     // 取消查询时异步锁自动释放，下一次刷新不会永久等待。
     let _guard = flight.lock.lock().await;
     let previous = flight.outcome.lock().unwrap_or_else(|error| error.into_inner()).clone();
     if let Some((finished, result)) = previous {
-        if finished >= started || (max_age_ms.is_some() && result.is_err()
+        if (share_in_flight && finished >= started) || (max_age_ms.is_some() && result.is_err()
             && finished.elapsed().as_millis() < u128::from(RETRY_AFTER_MS))
             || (matches!(&result, Ok(None)) && max_age_ms.is_some_and(|age|
                 finished.elapsed().as_millis() < u128::from(age)))
@@ -701,6 +712,11 @@ where
 /// 手动刷新可绕过缓存，与同一凭证的在途查询共享结果。
 pub async fn refresh(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
     refresh_coordinated(relay, None, || fetch_reading(relay)).await
+}
+
+/// 重置成功后必须发起新查询，在途的旧查询可能读到了重置前的额度。
+pub async fn refresh_after_reset(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
+    refresh_with_policy(relay, None, false, || fetch_reading(relay)).await
 }
 
 async fn fetch_reading(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
@@ -746,9 +762,14 @@ fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(RelayProfile, u64)> {
     let mut positions = HashMap::new();
     for provider in &gateway.providers {
         for relay in provider.relay.credential_views() {
-            if provider.source == "native:external"
-                || crate::official_login::is_native_owned_login(&relay)
-                || !supports(&relay)
+            if !supports(&relay) {
+                continue;
+            }
+            // Disabled native backups are kept for account recovery. Enabled native
+            // subscriptions use the quota resolver's read-only credential path.
+            if !provider.enabled
+                && (provider.source == "native:external"
+                    || crate::official_login::is_native_owned_login(&relay))
             {
                 continue;
             }
@@ -772,9 +793,11 @@ fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(RelayProfile, u64)> {
 }
 
 pub async fn prefetch(gateway: &GatewaySettings) {
-    for (relay, max_age_ms) in prefetch_targets(gateway) {
-        let _ = refresh_coordinated(&relay, Some(max_age_ms), || fetch_reading(&relay)).await;
-    }
+    stream::iter(prefetch_targets(gateway))
+        .for_each_concurrent(4, |(relay, max_age_ms)| async move {
+            let _ = refresh_coordinated(&relay, Some(max_age_ms), || fetch_reading(&relay)).await;
+        })
+        .await;
 }
 
 /// 启动立即预取；之后按缓存年龄和重置时间更新。
@@ -1369,6 +1392,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_reset_does_not_reuse_a_query_already_in_flight() {
+        let relay = subscription_relay("quota-after-reset", "quota-after-reset");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (before, after, _) = tokio::join!(
+            biased;
+            refresh_coordinated(&relay, None, || async {
+                wait.await.unwrap();
+                Ok(Some(reading(100.0, 1_000, 60_000)))
+            }),
+            refresh_with_policy(&relay, None, false, || async {
+                Ok(Some(reading(0.0, 2_000, 60_000)))
+            }),
+            async { release.send(()).unwrap() },
+        );
+        assert_eq!(before.unwrap().unwrap().windows[0].used_percent, 100.0);
+        assert_eq!(after.unwrap().unwrap().windows[0].used_percent, 0.0);
+    }
+
+    #[tokio::test]
     async fn failed_refresh_backs_off_without_refreshing_old_data_and_manual_retry_works() {
         let relay = subscription_relay("quota-refresh-failed", "quota-refresh-failed");
         record_for_relay(&relay, weekly_usage("plus", 1000));
@@ -1395,18 +1437,24 @@ mod tests {
     }
 
     #[test]
-    fn preserved_native_backups_are_not_prefetch_or_lending_targets() {
+    fn native_subscriptions_are_polled_only_when_enabled() {
         let relay = subscription_relay("native-backup-prefetch", "native-backup-owner");
         let mut gateway = GatewaySettings::default();
         add_subscription(&mut gateway, &relay, None);
         gateway.providers[0].source = "native:external".into();
+        gateway.providers[0].enabled = false;
         assert!(prefetch_targets(&gateway).is_empty());
+        gateway.providers[0].enabled = true;
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         gateway.providers[0].source.clear();
         let mut auth: Value = serde_json::from_str(&gateway.providers[0].relay.auth_contents).unwrap();
         auth[crate::official_login::GATEWAY_OWNED_MARKER] = json!(true);
         auth[crate::official_login::NATIVE_OWNED_MARKER] = json!(true);
         gateway.providers[0].relay.auth_contents = auth.to_string();
+        gateway.providers[0].enabled = false;
         assert!(prefetch_targets(&gateway).is_empty());
+        gateway.providers[0].enabled = true;
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         assert!(!crate::official_login::is_gateway_owned_login(&gateway.providers[0].relay));
     }
 
