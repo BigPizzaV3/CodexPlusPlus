@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
+import { ChevronDown, ExternalLink, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
@@ -273,7 +273,12 @@ export function ProviderFormDialog({
   }, [autoFetchSignature, picker]);
 
   const title = form.mode === "edit" ? tf("编辑 {0}", [maskAccountName(form.entry.name)]) : preset ? tf("添加 {0}", [preset.name]) : t("添加自定义供应商");
-  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : preset?.apiKeyUrl ? tf("在 {0} 获取 Key", [presetHost(preset.apiKeyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
+  const keyUrl = !subscriptionEditing && preset?.apiKeyUrl && /^https?:\/\/\S+$/i.test(preset.apiKeyUrl.trim()) ? preset.apiKeyUrl.trim() : "";
+  const openKeyUrl = () => {
+    if (!keyUrl) return;
+    void invoke("open_external_url", { url: keyUrl }).catch(() => undefined);
+  };
+  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : keyUrl ? tf("在 {0} 获取 Key", [presetHost(keyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
   // 编辑时已保存的 Key 只列打码后的样子，增删、替换在共享供应商详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
   const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
@@ -308,7 +313,14 @@ export function ProviderFormDialog({
           {preset || editing ? <Avatar baseUrl={draft.baseUrl} name={preset?.name ?? draft.name} /> : <span className="gw-avatar gw-avatar-plus"><Plus className="h-4 w-4" /></span>}
           <div>
             <strong id={titleId}>{title}</strong>
-            <small>{subtitle}</small>
+            {keyUrl ? (
+              <button className="pf-head-link" onClick={openKeyUrl} title={keyUrl} type="button">
+                <span>{subtitle}</span>
+                <ExternalLink aria-hidden="true" />
+              </button>
+            ) : (
+              <small>{subtitle}</small>
+            )}
           </div>
           <button aria-label={t("关闭")} className="pf-icon" onClick={() => void requestClose()} type="button"><X /></button>
         </header>
@@ -349,16 +361,28 @@ export function ProviderFormDialog({
               <div className="pf-field-head">
                 <span>{t("API Key")} <small>{keyHint}</small></span>
                 {savedKeys.length ? null : (
-                  <button
-                    className="pf-link"
-                    onClick={() => {
-                      setKeyRowIds((previous) => [...previous, makeKeyRowId()]);
-                      setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]));
-                    }}
-                    type="button"
-                  >
-                    <Plus />{t("再加一个 Key")}
-                  </button>
+                  <div className="pf-field-actions">
+                    {keyUrl ? (
+                      <button
+                        className="pf-link"
+                        onClick={openKeyUrl}
+                        title={keyUrl}
+                        type="button"
+                      >
+                        <ExternalLink aria-hidden="true" />{t("获取 Key")}
+                      </button>
+                    ) : null}
+                    <button
+                      className="pf-link"
+                      onClick={() => {
+                        setKeyRowIds((previous) => [...previous, makeKeyRowId()]);
+                        setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]));
+                      }}
+                      type="button"
+                    >
+                      <Plus />{t("再加一个 Key")}
+                    </button>
+                  </div>
                 )}
               </div>
               {savedKeys.length ? (

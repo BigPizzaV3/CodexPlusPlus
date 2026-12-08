@@ -530,6 +530,8 @@ export const EN_PLAIN: Record<string, string> = {
   // 侧栏与设置模式（Cursor 风格布局）
   "推广": "Sponsored",
   "了解更多": "Learn more",
+  "获取 Key": "Get Key",
+  "配置 Key": "Set up Key",
   "首页": "Home",
   "皮肤": "Skin",
   "应用与入口": "App and entry",
@@ -4926,6 +4928,7 @@ export const EN_TEMPLATE: Record<string, string> = {
   "有新版本 {0}": "Version {0} available",
   // 网关 · 添加 / 编辑供应商
   "在 {0} 获取 Key": "Get a key at {0}",
+  "直接配置 {0}": "Set up {0}",
   "现有 {0} 个 Key": "{0} keys saved",
   "已选 {0} 个模型（新增 {1}，移除 {2}）": "{0} models selected ({1} added, {2} removed)",
   "上游返回了 {0} 个模型，列表里 {1} 个能对上，但都没有带这项资料。": "Upstream returned {0} models and {1} match the list, but none of them include this metadata.",
