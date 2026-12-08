@@ -196,6 +196,9 @@ export function PoolProviderEditHost({
             }
             : (models) => setFormWindows(models)}
           onSubmit={(draft) => void saveEdit(draft)}
+          onRefreshQuota={entry.account === "chatgpt" ? () => {
+            void run(`quota:${entry.id}`, "refresh_gateway_quota", { id: entry.id }, t("刷新额度"));
+          } : undefined}
           renderTabs={renderTabs}
           resetCredits={entry.account === "chatgpt" ? <ResetCreditsRow busy={busy} entry={entry} run={run} /> : undefined}
           windowsEntry={entry}

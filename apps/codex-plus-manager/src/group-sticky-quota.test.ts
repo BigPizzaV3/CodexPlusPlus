@@ -16,6 +16,12 @@ import {
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
+test("订阅账号编辑页提供手动额度刷新，不提交正在编辑的表单", () => {
+  assert.match(read("CodexPoolEditHost.tsx"), /onRefreshQuota=\{entry\.account === "chatgpt" \? \(\) => \{\s*void run\(`quota:\$\{entry\.id\}`, "refresh_gateway_quota", \{ id: entry\.id \}/);
+  assert.match(read("ProviderFormDialog.tsx"), /<SubscriptionPolicyFields[^\n]*onRefreshQuota=\{onRefreshQuota\}/);
+  assert.match(read("SubscriptionPolicyFields.tsx"), /<button[^>]*onClick=\{onRefreshQuota\} type="button">/);
+});
+
 function payload(): GatewayPayload {
   return {
     gateway: { version: 1, bindings: {}, keyPolicy: { mode: "sticky" }, restoreOnExit: false },

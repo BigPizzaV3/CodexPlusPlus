@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use fs2::FileExt;
@@ -30,6 +30,7 @@ const CHATGPT_RESET_CONSUME_SUFFIX: &str = "/consume";
 /// 只认这一类卡：其它重置类型（例如别的产品的额度）不属于 Codex 窗口。
 const RESET_TYPE: &str = "codex_rate_limits";
 const MAX_CREDITS: usize = 1000;
+const MAX_TRACKED_RESETS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 一张重置卡。`usable` 是这里算出来的：上游给了 `status`，但过期与否要按当前时间判。
@@ -239,7 +240,21 @@ fn abandon_in(root: &Path, account_id: &str) -> anyhow::Result<bool> {
     };
     remember(&mut journal.settled, [&pending, &pending]);
     save_journal(&path, &journal)?;
+    reset_cooldowns().remove(&path);
     Ok(true)
+}
+
+// 冷却只存在于本进程。只为本进程真正发出的请求记录清理边界。
+struct ResetCooldown {
+    request_id: String,
+    health_key: (String, String),
+    started_at: Instant,
+}
+
+fn reset_cooldowns() -> std::sync::MutexGuard<'static, HashMap<PathBuf, ResetCooldown>> {
+    static PENDING: LazyLock<Mutex<HashMap<PathBuf, ResetCooldown>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    PENDING.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 struct Redemption {
@@ -292,6 +307,43 @@ impl Redemption {
 
     fn save(&self) -> anyhow::Result<()> {
         save_journal(&self.path, &self.journal)
+    }
+
+    fn begin_cooldown_tracking(&self, relay: &RelayProfile) {
+        if self.retrying_pending {
+            return;
+        }
+        let mut pending = reset_cooldowns();
+        if pending.len() >= MAX_TRACKED_RESETS
+            && let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, reset)| reset.started_at)
+                .map(|(path, _)| path.clone())
+        {
+            pending.remove(&oldest);
+        }
+        pending.insert(
+            self.path.clone(),
+            ResetCooldown {
+                request_id: self.request_id.clone(),
+                health_key: super::key_pool::official_health_key(relay),
+                started_at: Instant::now(),
+            },
+        );
+    }
+
+    fn finish_cooldown_tracking(&self, outcome: ConsumeOutcome) {
+        if !outcome.settled() {
+            return;
+        }
+        let pending = reset_cooldowns().remove(&self.path);
+        if let Some(reset) = pending
+            && reset.request_id == self.request_id
+            && (outcome == ConsumeOutcome::Reset
+                || self.retrying_pending && outcome == ConsumeOutcome::AlreadyRedeemed)
+        {
+            super::key_pool::clear_quota_cooldown(&reset.health_key, reset.started_at);
+        }
     }
 
     /// 记下确定结果并结束未确认操作；`Unknown` 保留同一标识等下次重试。
@@ -485,16 +537,13 @@ pub async fn consume(relay: &RelayProfile, request_id: &str) -> anyhow::Result<C
         return Ok(ConsumeOutcome::AlreadyRedeemed);
     }
     let url = format!("{CHATGPT_RESET_CREDITS_URL}{CHATGPT_RESET_CONSUME_SUFFIX}");
-    let outcome = send_redemption(
-        &client_for(relay)?,
-        &url,
-        &credential,
-        &operation.request_id,
-    )
-    .await?;
+    let client = client_for(relay)?;
+    operation.begin_cooldown_tracking(relay);
+    let outcome = send_redemption(&client, &url, &credential, &operation.request_id).await?;
     // 不论结果都清缓存：下次读到的才是服务端的真实状态。
     forget(&relay.id);
     operation.finish(outcome)?;
+    operation.finish_cooldown_tracking(outcome);
     Ok(outcome)
 }
 
