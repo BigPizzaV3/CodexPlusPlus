@@ -56,7 +56,7 @@ fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
     let settings = home.join("settings.json");
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     fs::create_dir(home.join("sqlite")).unwrap();
@@ -687,7 +687,7 @@ fn optional_runtime_matches_legacy_at_the_same_cutoff_after_reopen_and_source_ch
     let log = root.join("request-log.jsonl");
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let today = Local::now().date_naive();
@@ -845,7 +845,7 @@ fn archive_move_reuses_only_the_same_rollout_checkpoint() {
         let log = home.join("request-log.jsonl");
         fs::write(
             &settings,
-            r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
         )
         .unwrap();
         let write = |path: &Path, session: &str| {
@@ -1793,7 +1793,7 @@ fn reopened_duplicate_rollouts_match_the_live_resolver_and_daily_totals() {
     let log = root.join("request-log.jsonl");
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     fs::write(&log, "").unwrap();

@@ -1650,7 +1650,7 @@ impl Fixture {
         let home = fs::canonicalize(home).unwrap();
         fs::write(
             &settings,
-            r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
         )
         .unwrap();
         fs::write(&log, "").unwrap();
