@@ -733,7 +733,6 @@ export function ProviderAdder({
   notify,
   onClose,
   startWith = "catalog",
-  initialPreset,
   includeAgents = [],
   owner,
   scope,
@@ -747,8 +746,6 @@ export function ProviderAdder({
   onClose: () => void;
   /** 「import」：引导卡片点进来，直接打开从直连模式导入。 */
   startWith?: "catalog" | "import";
-  /** 跳过目录弹窗，直接以该预设打开「添加供应商」表单（例如首页赞助商一键配置）。 */
-  initialPreset?: GatewayPreset;
   /** 不管「添加供应商时自动加入」怎么设都预先勾上的 Agent（从 Claude 页添加时勾上 Claude Desktop）。 */
   includeAgents?: GatewayAgentId[];
   /** 从哪个 Agent 的页面加的：Claude 页传 `claude`，记进供应商，两边的「显示其他 Agent 的供应商」按它筛。 */
@@ -770,9 +767,9 @@ export function ProviderAdder({
     return [...new Set([...defaultProviderAgents(payload), ...includeAgents])];
   });
   const skipAgents = skippedAgents(payload, picked);
-  const [catalogOpen, setCatalogOpen] = useState(!initialPreset && startWith === "catalog");
-  const [importOnly, setImportOnly] = useState(!initialPreset && startWith === "import");
-  const [form, setForm] = useState<FormState | null>(() => (initialPreset ? { mode: "preset", preset: initialPreset } : null));
+  const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
+  const [importOnly, setImportOnly] = useState(startWith === "import");
+  const [form, setForm] = useState<FormState | null>(null);
   const [pasteAuthOpen, setPasteAuthOpen] = useState(false);
   const [pasteAuthText, setPasteAuthText] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
@@ -856,7 +853,6 @@ export function ProviderAdder({
           form={form}
           onCancel={() => {
             setForm(null);
-            if (initialPreset) { onClose(); return; }
             if (startWith === "catalog") setCatalogOpen(true);
             else onClose();
           }}

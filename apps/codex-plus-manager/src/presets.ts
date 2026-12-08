@@ -273,11 +273,6 @@ function sponsorPreset(ad: unknown, today: string): ProviderPreset | null {
   };
 }
 
-/** 从单条赞助商广告解析出经过校验的供应商预设；非赞助位、已过期或字段不合法时返回 null。 */
-export function sponsorPresetForAd(ad: unknown, now: Date = new Date()): ProviderPreset | null {
-  return sponsorPreset(ad, localDay(now));
-}
-
 /**
  * 赞助商预设不内置：只来自远端推荐清单里赞助位的 `preset` 字段，按清单顺序（置顶位在前），
  * 过了 `expires_at`（当天仍显示）就不再出现。清单没拉到时没有赞助商预设。
