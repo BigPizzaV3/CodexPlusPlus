@@ -35,6 +35,7 @@ pub mod codex_local_storage;
 pub mod codex_sqlite;
 pub mod browser_use;
 pub mod computer_use;
+pub mod deepseek_tools;
 pub mod dsh_plugins;
 pub mod extension_curation;
 pub mod extension_discovery;
