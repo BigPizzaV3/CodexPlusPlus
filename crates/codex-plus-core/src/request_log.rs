@@ -843,11 +843,11 @@ pub(crate) fn final_response_usage(value: &Value) -> Option<FinalResponseUsage> 
     if response.get("status").and_then(Value::as_str) != Some("completed")
         || response.get("error").is_some_and(|error| !error.is_null())
         || response.get("incomplete_details").is_some_and(|details| !details.is_null())
+        || response.get("usage").is_none()
     {
         return None;
     }
-    let usage = response.get("usage")?;
-    let parsed = usage_from_responses_usage(usage)?;
+    let parsed = usage_from_response_json(value)?;
     let response_id = response
         .get("id")
         .and_then(Value::as_str)
