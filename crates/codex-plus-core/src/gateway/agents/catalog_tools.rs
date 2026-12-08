@@ -323,6 +323,19 @@ fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
         .map(|candidate| (*candidate).to_string())
 }
 
+/// 路由级 `reasoning` 这个模型是不是也受理。
+///
+/// pi-ai 把路由默认档按模型逐个校验（`getSupportedThinkingLevels`）：声明过档位的模型受理
+/// `off` 和它声明过的那几档，没有档位资料（非推理）的模型只受理 `off`。所以路由默认档取的是
+/// 整条路由的交集，只按主模型一个校验，会把同一条路由上缺这一档的模型写坏。
+fn dsh_route_effort_supported(model: &super::ModelEntry, level: &str) -> bool {
+    if level == "off" {
+        return true;
+    }
+    dsh_reasoning_efforts(&model.reasoning_levels)
+        .is_some_and(|efforts| efforts.get(level).is_some())
+}
+
 /// 生成 DSH `cordis.patch.yml` 的模型显示名（#3444）：
 /// - 常规模型优先用友好显示名（`pretty_model_name`，保留 `<供应商>/` 前缀）；
 /// - 模型组不撞名时原样用组名，避免破坏已有展示；
@@ -427,7 +440,9 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
         })
         .collect();
     // 默认档位写在路由上（pi-ai 的模型条目没有这个字段）。取主模型声明过的默认档，且必须
-    // 落在它自己的档位表里——写进去一个它没有的档位会让整条路由不可用，所以校验不过就不写。
+    // 落在路由上每个模型的档位表里——pi-ai 拿路由默认档逐模型校验，路由里只要有一个模型不
+    // 支持它，那个模型的请求就会在发出去之前被拒（压缩这类不带会话档位的请求必踩），所以
+    // 校验不过就不写，交给每个模型自己的默认。
     let default_effort = wiring
         .models
         .iter()
@@ -436,6 +451,12 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
             let efforts = dsh_reasoning_efforts(&model.reasoning_levels)?;
             let level = model.default_reasoning_level.as_deref()?;
             dsh_default_effort(&efforts, level)
+        })
+        .filter(|level| {
+            wiring
+                .models
+                .iter()
+                .all(|model| dsh_route_effort_supported(model, level))
         });
     let mut route = json!({
         "displayName": PROVIDER_NAME,
@@ -2520,6 +2541,9 @@ mod tests {
         model.models[0].default_reasoning_level = Some("max".to_string());
         // 夹具第二项也要声明，否则它仍按「没声明」回退 text+image，干扰下面的断言。
         model.models[1].input_modalities = vec!["text".to_string()];
+        // 路由默认档要整条路由都受理，第二项也得有这一档（见 dsh_block_route_effort_needs_every_model）。
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
         let block = dsh_block(&model, None);
 
         // 只声明了文本就不再宣称收图（旧行为是硬编码 text+image）。
@@ -2534,11 +2558,48 @@ mod tests {
         let mut mismatch = wiring("dsh");
         mismatch.models[0].reasoning_levels = vec!["none".to_string(), "low".to_string()];
         mismatch.models[0].default_reasoning_level = Some("max".to_string());
+        mismatch.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
         assert!(!dsh_block(&mismatch, None).contains("reasoning: \"max\""));
 
         // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
         let plain = dsh_block(&wiring("dsh"), None);
         assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，
+    /// 写进去 dsh 的 pi-ai 适配器会在那个模型上抛 does not support reasoning effort——
+    /// 压缩这类不带会话档位的请求必踩，而且这个错误码不重试、也换不出「继续生成」。
+    #[test]
+    fn dsh_block_route_effort_needs_every_model() {
+        let mut model = wiring("dsh");
+        model.models[0].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        model.models[0].default_reasoning_level = Some("medium".to_string());
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string()];
+
+        // 主模型有 medium，另一个模型没有：不写，否则那个模型整条不可用。
+        let block = dsh_block(&model, None);
+        assert!(!block.contains("reasoning: \"medium\""), "{block}");
+
+        // 两个都受理时照旧写。
+        model.models[1].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        assert!(dsh_block(&model, None).contains("reasoning: \"medium\""));
+
+        // 路由上有没档位资料的模型（非推理，只受理 off）时同样不写。
+        model.models[1].reasoning_levels = Vec::new();
+        let plain = dsh_block(&model, None);
+        assert!(!plain.contains("reasoning: \"medium\""), "{plain}");
     }
 
     /// 默认档位映射：目录的档位名和 pi-ai 的档位名不是同一套，只在表里真有对应档位时才给。
