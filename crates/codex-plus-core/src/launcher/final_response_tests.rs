@@ -50,7 +50,7 @@ fn complete_log(
     upstream: &crate::protocol_proxy::UpstreamProxyResponse,
 ) {
     let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::default();
-    transformer.push_bytes(b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n");
+    transformer.push_bytes(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_forwarded\",\"status\":\"completed\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n");
     let final_usage = transformer.final_response_usage();
     let usage = transformer.take_usage();
     let failure = transformer.finish();
@@ -95,11 +95,14 @@ async fn forwarded_codex_retry_requires_claim_and_keeps_final_route() {
                             log.entry.final_response_evidence.as_deref(),
                             Some("final-response-v1")
                         );
+                        assert_eq!(log.entry.final_response_id.as_deref(), Some("resp_forwarded"));
                         assert_eq!(log.entry.relay_id, "final-supplier");
                         assert_eq!(log.entry.upstream_model, "final-upstream-model");
                         assert_eq!(log.entry.attempts, 2);
                         assert_eq!(log.entry.auto_retries, 1);
-                        assert_eq!(log.entry.usage.as_ref().unwrap().input_tokens, 12);
+                        let usage = log.entry.usage.as_ref().unwrap();
+                        assert_eq!(usage.input_tokens, 12);
+                        assert_eq!(usage.service_tier.as_deref(), Some("default"));
                         for agent in ["claude", "grok"] {
                             log.entry.agent = Some(agent.into());
                             complete_log(&mut log, &upstream);
