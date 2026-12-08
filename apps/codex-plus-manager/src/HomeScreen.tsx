@@ -1,10 +1,9 @@
 // 首页：双卡启动台（Codex / Claude）+ 薄型概览状态条 + 左图右文精选推荐 + 紧凑赞助商列表。
-import { lazy, Suspense, useState, type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import {
   ArrowRight,
   ChevronRight,
   ExternalLink,
-  KeyRound,
   Play,
   RefreshCw,
   RotateCcw,
@@ -12,17 +11,12 @@ import {
 } from "lucide-react";
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
-import { costText, formatTokens, providerEnabled, toGatewayPreset, type GatewayPreset } from "./gateway-model";
-import { publishGatewayPayload } from "./gateway-store";
-import { makeRun, type Run } from "./gateway-ui";
-import { sponsorPresetForAd } from "./presets";
+import { costText, formatTokens, providerEnabled } from "./gateway-model";
 import { t, tf } from "@/i18n";
 import { CxSection, CxStatusIcon } from "./cx-layout";
 import type { Actions, AdItem, AdsResult, AutoTakeoverResult, ToolEntry } from "./app-types";
 import { autoTakeoverView, enhancementPlatform, StatusBadge, ToggleVisual } from "./app-shared";
 import { type Route, type ToolId } from "./routes";
-
-const HomeProviderAdder = lazy(() => import("./GatewayProviders").then((module) => ({ default: module.ProviderAdder })));
 
 /// 置顶赞助位：只读广告源的 `top_ad/topAds`（`top_ad` 可以是单个对象或数组），过期的不显示。
 function featuredAds(ads: AdsResult | null): AdItem[] {
@@ -63,9 +57,6 @@ export function HomeScreen({
   const gateway = useGatewayPayload(10_000);
   const usage = useTodayUsage();
   const [refreshingAds, setRefreshingAds] = useState(false);
-  const [setupPreset, setSetupPreset] = useState<GatewayPreset | null>(null);
-  const [providerBusy, setProviderBusy] = useState<string | null>(null);
-  const runGateway: Run = makeRun(setProviderBusy, publishGatewayPayload, actions.showMessage);
   const connected = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
   const gatewayInUse = connected.size > 0;
   const pool = gateway?.pool ?? [];
@@ -77,11 +68,6 @@ export function HomeScreen({
   const heroes = topAds;
   const rest = adPool.filter((ad) => ad.type === "sponsor");
   const open = (ad: AdItem) => void actions.openExternalUrl(ad.url);
-  const openPresetSetup = (ad: AdItem) => {
-    const preset = sponsorPresetForAd(ad);
-    if (!preset) return;
-    setSetupPreset(toGatewayPreset(preset, "sponsor"));
-  };
 
   // Codex 自动接管状态与提示：收进 Codex 卡底栏，异常或未开登录自启时再展开提醒。
   const takeover = autoTakeoverView(autoTakeover);
@@ -448,21 +434,7 @@ export function HomeScreen({
                   ) : null}
                   <div className="home-hero-foot">
                     <span className="home-hero-host">{adHost(ad.url)}</span>
-                    <div className="home-hero-actions">
-                      {sponsorPresetForAd(ad) ? (
-                        <button
-                          className="home-hero-setup"
-                          onClick={(event) => { event.stopPropagation(); openPresetSetup(ad); }}
-                          onKeyDown={(event) => event.stopPropagation()}
-                          title={tf("直接配置 {0}", [formatAdTitle(ad.title)])}
-                          type="button"
-                        >
-                          <KeyRound aria-hidden="true" />
-                          {t("配置 Key")}
-                        </button>
-                      ) : null}
-                      <span className="home-hero-cta">{t("了解更多")}<ArrowRight aria-hidden="true" /></span>
-                    </div>
+                    <span className="home-hero-cta">{t("了解更多")}<ArrowRight aria-hidden="true" /></span>
                   </div>
                 </div>
               </div>
@@ -492,34 +464,11 @@ export function HomeScreen({
                   </div>
                   <p className="home-sponsor-text">{ad.description}</p>
                 </div>
-                {sponsorPresetForAd(ad) ? (
-                  <button
-                    className="home-sponsor-setup"
-                    onClick={(event) => { event.stopPropagation(); openPresetSetup(ad); }}
-                    onKeyDown={(event) => event.stopPropagation()}
-                    title={tf("直接配置 {0}", [formatAdTitle(ad.title)])}
-                    type="button"
-                  >
-                    {t("配置 Key")}
-                  </button>
-                ) : null}
                 <ExternalLink aria-hidden="true" className="home-sponsor-go" />
               </div>
             ))}
           </div>
         </CxSection>
-      ) : null}
-      {setupPreset ? (
-        <Suspense fallback={null}>
-          <HomeProviderAdder
-            busy={providerBusy}
-            initialPreset={setupPreset}
-            notify={actions.showMessage}
-            onClose={() => setSetupPreset(null)}
-            payload={gateway}
-            run={runGateway}
-          />
-        </Suspense>
       ) : null}
     </div>
   );

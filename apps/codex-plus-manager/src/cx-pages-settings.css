@@ -906,40 +906,6 @@
   justify-content: flex-end;
 }
 
-:root .shell .home-hero-actions {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-}
-
-:root .shell .home-hero-setup {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 11px;
-  border: 1px solid hsl(var(--input));
-  border-radius: 999px;
-  background: transparent;
-  color: hsl(var(--foreground));
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-:root .shell .home-hero-setup:hover {
-  border-color: hsl(var(--foreground) / 0.35);
-  background: hsl(var(--accent));
-}
-
-:root .shell .home-hero-setup svg {
-  width: 12px;
-  height: 12px;
-}
-
 :root .shell .home-hero-cta {
   display: inline-flex;
   flex: none;
@@ -1058,27 +1024,6 @@
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-:root .shell .home-sponsor-setup {
-  flex: none;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid hsl(var(--border));
-  border-radius: 999px;
-  background: hsl(var(--background) / 0.6);
-  color: hsl(var(--foreground) / 0.85);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-:root .shell .home-sponsor-setup:hover {
-  border-color: hsl(var(--input));
-  background: hsl(var(--accent));
-  color: hsl(var(--foreground));
 }
 
 :root .shell .home-sponsor-go {
