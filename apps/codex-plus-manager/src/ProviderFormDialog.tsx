@@ -68,6 +68,7 @@ export function ProviderFormDialog({
   onEditWindows: onEditWindowsProp,
   keyList,
   accessField,
+  resetCredits,
   submitLabel,
   defaultProtocol,
   renderTabs,
@@ -87,6 +88,7 @@ export function ProviderFormDialog({
   keyList?: ReactNode;
   /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
   accessField?: ReactNode;
+  resetCredits?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
@@ -311,6 +313,7 @@ export function ProviderFormDialog({
         {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
             <div className="pf-grid">

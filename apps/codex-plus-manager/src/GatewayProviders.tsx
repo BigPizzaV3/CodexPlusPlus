@@ -200,7 +200,7 @@ function creditTime(value: number | null | undefined, missing: string): string {
  *
  * 未确认的标识由页面存储及后端账号记录共同保留，切页或重启后仍复用同一次操作。
  */
-function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
+export function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
   const cards = entry.resetCredits ?? null;
   const usable = usableResetCardCount(entry);
   const soonest = soonestResetCardExpiry(entry);

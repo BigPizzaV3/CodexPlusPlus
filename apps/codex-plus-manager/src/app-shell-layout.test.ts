@@ -308,6 +308,9 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   const unifiedList = functionSource("CodexProviderList");
   assert.match(unifiedList, /"set_gateway_pool_member", \{ agents: \["codex"\], id: entry\.id, used: !aggOn \}/);
   assert.match(unifiedList, /\{0\} 家仅支持聚合模式/);
+  assert.match(unifiedList, /isChatgptAccount && entry \? \(\s*<button[^>]*onClick=\{\(\) => openPoolDialog\(\{ kind: "edit", id: entry\.id, scope: "full" \}\)\}[^>]*>\s*\{t\("重置券"\)\}/s);
+  assert.match(readSource("./CodexPoolEditHost.tsx"), /resetCredits=\{entry\.account === "chatgpt" \? <ResetCreditsRow\b/);
+  assert.match(readSource("./ProviderFormDialog.tsx"), /<div className="pf-body">\s*\{subscriptionEditing \? resetCredits : null\}/);
   assert.match(unifiedList, /\{0\} 家仅支持直连模式/);
   // 合并规则在共用模块里（Codex 里的供应商页经 42 分片用同一份），管理器从那里引入。
   assert.match(readSource("./codex-unified-providers.ts"), /return item\.profile !== null \|\| item\.poolEntry\?\.account === "chatgpt";/);
