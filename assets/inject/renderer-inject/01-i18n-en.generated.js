@@ -2975,6 +2975,7 @@
     [/^同步 live MCP&插件后台任务失败：(.+)$/, "Syncing live MCP & plugins failed in the background: $1"],
     [/^验证失败：(.+)$/, "Verification failed: $1"],
     [/^准备认证失败：(.+)$/, "Preparing credentials failed: $1"],
+    [/^供应商不存在：(.+)$/, "Provider not found: $1"],
     [/^准备认证超过 (\d+) 秒，已放弃$/, "Preparing credentials took longer than $1s; gave up"],
     [/^整轮超过 (\d+) 秒，已中止剩余档位$/, "The whole run exceeded $1s; remaining levels were stopped"],
     [/^(\d+) 秒内没有完成，已放弃这一档$/, "Level did not finish within $1s; skipped"],

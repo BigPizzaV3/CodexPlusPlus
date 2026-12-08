@@ -100,7 +100,8 @@ export function ModelReasoningVerify({
       if (response.status === "ok") setReport(response as ReasoningProbeReport);
       else if (response.status !== "cancelled") setError(t(response.message));
     } catch (failure) {
-      if (current === seq.current) setError(String(failure));
+      // 命令本身失败时抛出来的也是后端中文消息，同样过一遍词典。
+      if (current === seq.current) setError(t(String(failure)));
     } finally {
       if (current === seq.current) {
         runningRef.current = false;

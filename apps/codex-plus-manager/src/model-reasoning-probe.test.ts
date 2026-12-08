@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { EN_BACKEND, EN_BACKEND_PATTERNS, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
 import {
   reasoningLevelDetail,
   reasoningStatusLabel,
@@ -10,6 +11,8 @@ import {
   type ReasoningLevelProbe,
   type ReasoningProbeReport,
 } from "./model-reasoning-probe.ts";
+
+const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
 
 function level(overrides: Partial<ReasoningLevelProbe>): ReasoningLevelProbe {
   return {
@@ -116,7 +119,6 @@ test("推理档位验证：只在能下判断时给结论", () => {
 });
 
 test("推理档位验证：接在思考等级弹窗里，且保留「会花 token」的提示与二次确认", () => {
-  const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
   const dialog = read("./ProviderReasoningDialog.tsx");
   assert.match(dialog, /import \{ ModelReasoningVerify \} from "\.\/ModelReasoningVerify"/);
   assert.match(dialog, /<ModelReasoningVerify/);
@@ -141,4 +143,52 @@ test("推理档位验证：接在思考等级弹窗里，且保留「会花 toke
   ]) {
     assert.ok(dictionary.includes(JSON.stringify(key)), `英文词典缺少：${key}`);
   }
+});
+
+/** 后端消息走 `t()`：先查词典，再按 `EN_BACKEND_PATTERNS` 逐条匹配替换。 */
+function translateBackend(message: string): string {
+  const plain = EN_PLAIN[message] ?? EN_BACKEND[message];
+  if (plain) return plain;
+  for (const [pattern, replacement] of EN_BACKEND_PATTERNS) {
+    if (pattern.test(message)) return message.replace(pattern, replacement);
+  }
+  return message;
+}
+
+/** 文案本身或它的模板形式能翻出来，才算英文模式不会露中文。 */
+function translatable(key: string): boolean {
+  if (translateBackend(key) !== key) return true;
+  if (EN_TEMPLATE[key]) return true;
+  return translateBackend(key.replace(/\{\d+\}/g, "42")) !== key.replace(/\{\d+\}/g, "42");
+}
+
+test("推理档位验证：后端返回的消息有对应英文规则，且规则里没有写坏的转义", () => {
+  // 面板会把后端原话显示出来，缺规则就会在英文模式下露出中文。
+  assert.equal(translateBackend("供应商不存在：relay-1"), "Provider not found: relay-1");
+  assert.equal(
+    translateBackend("整轮超过 30 秒，已中止剩余档位"),
+    "The whole run exceeded 30s; remaining levels were stopped",
+  );
+  assert.equal(
+    translateBackend("上游返回 HTTP 502，没有错误内容"),
+    "Upstream returned HTTP 502 with no error details",
+  );
+  // `(\d+)` 写成 `(\\d+)` 时正则匹配的是「反斜杠 + d」，这些规则会永远静默失效（#3507 就这么错过一次）。
+  for (const [pattern] of EN_BACKEND_PATTERNS) {
+    assert.ok(!pattern.source.includes("\\\\"), `规则里有多余的反斜杠转义：${pattern.source}`);
+  }
+});
+
+test("推理档位验证：面板和文案构造函数里的中文都能翻成英文", () => {
+  const sources = ["ModelReasoningVerify.tsx", "model-reasoning-probe.ts"];
+  const missing: string[] = [];
+  for (const file of sources) {
+    const source = read(`./${file}`);
+    for (const match of source.matchAll(/"((?:[^"\\]|\\.)*)"|`((?:[^`\\$]|\\.)*)`/g)) {
+      const literal = (match[1] ?? match[2] ?? "").replace(/\\"/g, '"').replace(/\\n/g, "\n");
+      if (!/[\u4e00-\u9fff]/.test(literal)) continue;
+      if (!translatable(literal)) missing.push(`${file}: ${literal}`);
+    }
+  }
+  assert.deepEqual(missing, [], "这些中文在英文模式下不会被翻译");
 });
