@@ -246,3 +246,9 @@
 .mg-skill-file-times ul { display:grid; gap:4px; max-height:220px; margin:6px 0; padding:0; overflow:auto; list-style:none; }
 .mg-skill-file-times li { display:flex; flex-wrap:wrap; justify-content:space-between; gap:2px 12px; overflow-wrap:anywhere; }
 .mg-skill-file-times time { white-space:nowrap; color:hsl(var(--muted-foreground)); }
+/* DeepSeek 工具抽屉：能力一行一个，左边名称与说明，右边开关。 */
+.mg-deepseek-capability { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 0; border-top:1px solid var(--mg-divider, hsl(var(--border))); }
+.mg-deepseek-capability:first-of-type { border-top:0; }
+.mg-deepseek-capability>div { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.mg-deepseek-capability strong { color:hsl(var(--foreground)); font-size:12.5px; font-weight:600; }
+.mg-deepseek-capability small { color:hsl(var(--muted-foreground)); font-size:11.5px; line-height:1.45; }

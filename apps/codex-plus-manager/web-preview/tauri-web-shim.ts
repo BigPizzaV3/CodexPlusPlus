@@ -940,6 +940,14 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     }
     case "set_extension_config": return settingsResult() as T;
     case "reload_user_scripts": return settingsResult() as T;
+    // DeepSeek 工具（MCP 与 Skills 页的「Codex++ 提供」一节）
+    case "deepseek_tools_request": return {
+      config: { configured: args.action === "save" ? Boolean(args.apiKey) : false, keyHint: args.apiKey ? "••••demo" : "", search: args.search ?? true, fetch: args.fetch ?? true },
+      serverId: "deepseek_tools",
+      tomlBody: 'command = "/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus"\nargs = ["--codex-plus-deepseek-mcp", "--state-dir", "/Users/demo/.codex-session-delete"]\n',
+      staleAgents: [],
+      verified: args.action === "verify" ? { results: 1 } : null,
+    } as T;
     case "extension_creator_request": return {
       status: args.action === "connect" ? "connected" : args.action === "disconnect" ? "disconnected" : "not_connected",
       message: "", configPath: "~/.codex/config.toml", extensionsDirectory: "~/.config/Codex++/user_scripts",
