@@ -2,6 +2,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+test("Manager 保存供应商各编辑页时在阻塞线程池执行写入", () => {
+  const commands = readFileSync(new URL("../src-tauri/src/gateway_commands.rs", import.meta.url), "utf8");
+  for (const command of [
+    "update_gateway_provider",
+    "save_gateway_provider_models",
+    "save_gateway_provider_windows",
+    "save_gateway_provider_extras",
+    "save_gateway_provider_metadata",
+    "apply_gateway_provider_models_sync",
+    "apply_gateway_provider_windows_sync",
+    "apply_gateway_provider_reasoning_sync",
+  ]) {
+    assert.match(commands, new RegExp(`pub async fn ${command}\\([^]*?\\{\\s*run_provider_save\\(`));
+  }
+  assert.match(commands, /async fn run_provider_save\([^]*?spawn_blocking\(save\)\.await/);
+});
+
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
 test("模型列表可以手动编辑、从上游同步，后台发现的差异直接带进弹窗；「+N 新模型」和「从上游同步」打开同一个弹窗", () => {

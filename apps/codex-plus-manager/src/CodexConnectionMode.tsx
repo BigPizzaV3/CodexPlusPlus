@@ -377,6 +377,15 @@ export function CodexProviderList({
         title={maskAccountName(item.name)}
         {...sortProps}
       >
+        {isChatgptAccount && entry ? (
+          <button
+            className="cx-secondary"
+            onClick={() => openPoolDialog({ kind: "edit", id: entry.id, scope: "full" })}
+            type="button"
+          >
+            {t("重置券")}
+          </button>
+        ) : null}
         {entry && hasHealthIssue ? (
           <button
             className="cx-secondary"
