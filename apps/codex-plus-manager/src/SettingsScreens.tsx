@@ -368,7 +368,13 @@ export function MaintenanceScreen({
             <StatusBadge status={overview?.codex_app.status} />
             <Menu>
               <MenuItem onClick={() => void actions.chooseCodexAppPath("folder")}>{t("选择应用目录")}</MenuItem>
-              <MenuItem onClick={() => void actions.chooseCodexAppPath("file")}>{enhancementPlatform === "windows" ? t("选择 Codex.exe") : t("选择 Codex.app")}</MenuItem>
+              <MenuItem onClick={() => void actions.chooseCodexAppPath("file")}>
+                {enhancementPlatform === "windows"
+                  ? t("选择 Codex.exe")
+                  : enhancementPlatform === "macos"
+                    ? t("选择 Codex.app")
+                    : t("选择可执行文件")}
+              </MenuItem>
               <MenuItem danger disabled={!savedCodexAppPath} onClick={() => void actions.clearCodexAppPath()}>{t("清除保存路径")}</MenuItem>
             </Menu>
           </CxRow>
@@ -482,7 +488,9 @@ export function MaintenanceScreen({
                 onChange={(event) => onLaunchFormChange({ ...launchForm, appPath: event.currentTarget.value })}
                 placeholder={savedCodexAppPath || (enhancementPlatform === "windows"
                   ? t("例如 C:\\Program Files\\WindowsApps\\OpenAI.Codex...\\app")
-                  : t("例如 /Applications/Codex.app"))}
+                  : enhancementPlatform === "macos"
+                    ? t("例如 /Applications/Codex.app")
+                    : t("例如 /usr/lib/chatgpt 或 ~/.nix-profile/bin/chatgpt"))}
               />
             </CxRow>
             <CxRow title={t("Debug 端口")}>

@@ -569,4 +569,40 @@ describe("runtime context refresh", () => {
     const lastCall = env.calls[env.calls.length - 1];
     assert.equal(lastCall?.params?.config?.model_auto_compact_token_limit, 100000);
   });
+
+  it("applies context config on cold native thread/resume so the first turn after restart never waits to unsubscribe", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    env.state.unloadPolls = Infinity;
+    await env.api.session.set("thread", "selected", 400000);
+    env.calls.length = 0;
+
+    const resumeParams = await env.api.prepare("thread/resume", { threadId: "thread" }, "local", env.send);
+    assert.equal(resumeParams.config?.model_context_window, 400000);
+    const resumed = await env.send("thread/resume", resumeParams, {});
+    env.api.note("thread/resume", resumeParams, resumed, "local");
+    env.calls.length = 0;
+
+    // 即使重启后尚未观测到 tokenUsage 通知且存在会话覆盖，首轮发送也无需卸载等待。
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.length, 0);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [400000]);
+  });
+
+  it("does not cache context on warm thread/resume or when the resumed thread uses another model", async () => {
+    const warm = runtime();
+    warm.state.unloaded = false;
+    const warmParams = await warm.api.prepare("thread/resume", { threadId: "thread" }, "local", warm.send);
+    assert.equal(warmParams.config, undefined);
+    warm.api.note("thread/resume", warmParams, warm.snapshot, "local");
+    assert.equal(warm.context.window.__codexPlusThreadContexts?.size ?? 0, 0);
+
+    const mismatched = runtime();
+    mismatched.state.unloaded = true;
+    const mismatchParams = await mismatched.api.prepare("thread/resume", { threadId: "thread" }, "local", mismatched.send);
+    assert.equal(mismatchParams.config?.model_context_window, 131072);
+    mismatched.api.note("thread/resume", mismatchParams, { ...mismatched.snapshot, model: "other" }, "local");
+    assert.equal(mismatched.context.window.__codexPlusThreadContexts?.size ?? 0, 0);
+  });
 });
