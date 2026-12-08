@@ -68,6 +68,15 @@ mod subagent_models;
 pub mod subscriptions;
 pub mod usage;
 
+/// OpenAI / Copilot 的 `/responses` 要求 `max_output_tokens >= 16`，
+/// 而 Anthropic / Chat / Gemini 客户端允许更小的值（Claude Code 切模型探活就发 `max_tokens: 1`）。
+pub const RESPONSES_MIN_MAX_OUTPUT_TOKENS: u64 = 16;
+
+/// 转成 Responses 请求时的 `max_output_tokens`：不足下限的抬到下限，避免上游 400。
+pub fn responses_max_output_tokens(requested: u64) -> u64 {
+    requested.max(RESPONSES_MIN_MAX_OUTPUT_TOKENS)
+}
+
 /// helper 收到的路径是否归网关处理。
 pub fn is_gateway_path(path: &str) -> bool {
     path == "/gw" || path.starts_with("/gw/")

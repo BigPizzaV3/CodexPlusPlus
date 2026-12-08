@@ -486,7 +486,10 @@ pub fn chat_to_responses(request: &Value) -> anyhow::Result<Value> {
         .and_then(Value::as_u64)
         .or_else(|| object.get("max_tokens").and_then(Value::as_u64))
     {
-        body.insert("max_output_tokens".to_string(), json!(max_tokens));
+        body.insert(
+            "max_output_tokens".to_string(),
+            json!(super::responses_max_output_tokens(max_tokens)),
+        );
     }
     for key in ["temperature", "top_p"] {
         if let Some(value) = object.get(key).filter(|value| value.is_number()) {
@@ -615,6 +618,15 @@ mod tests {
         for dropped in ["stream_options", "stop", "seed", "messages"] {
             assert!(body.get(dropped).is_none(), "{dropped} 应该被丢弃");
         }
+    }
+
+    #[test]
+    fn max_tokens_below_responses_minimum_is_raised() {
+        let body = chat_to_responses(&json!({
+            "model": "m", "messages": [], "max_tokens": 1
+        }))
+        .unwrap();
+        assert_eq!(body["max_output_tokens"], 16);
     }
 
     #[test]

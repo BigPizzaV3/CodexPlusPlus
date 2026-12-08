@@ -512,7 +512,10 @@ pub fn gemini_to_responses(model: &str, request: &Value, stream: bool) -> anyhow
     if let Some(max_tokens) =
         field(&config, "maxOutputTokens", "max_output_tokens").and_then(Value::as_u64)
     {
-        body.insert("max_output_tokens".to_string(), json!(max_tokens));
+        body.insert(
+            "max_output_tokens".to_string(),
+            json!(super::responses_max_output_tokens(max_tokens)),
+        );
     }
     for (camel, snake, key) in [
         ("temperature", "temperature", "temperature"),
@@ -667,7 +670,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snake["instructions"], "sys");
-        assert_eq!(snake["max_output_tokens"], 9);
+        // Responses 要求 max_output_tokens >= 16，小于下限的抬到 16
+        assert_eq!(snake["max_output_tokens"], 16);
         assert_eq!(snake["stream"], false);
     }
 

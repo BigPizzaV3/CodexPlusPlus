@@ -429,7 +429,10 @@ pub fn anthropic_to_responses(request: &Value) -> anyhow::Result<Value> {
         }
     }
     if let Some(max_tokens) = object.get("max_tokens").and_then(Value::as_u64) {
-        body.insert("max_output_tokens".to_string(), json!(max_tokens));
+        body.insert(
+            "max_output_tokens".to_string(),
+            json!(super::responses_max_output_tokens(max_tokens)),
+        );
     }
     let effort = reasoning_effort(request);
     if let Some(effort) = effort {
@@ -593,6 +596,18 @@ mod tests {
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["parallel_tool_calls"], false);
         assert_eq!(body["max_output_tokens"], 32000);
+    }
+
+    #[test]
+    fn probe_max_tokens_one_is_raised_to_responses_minimum() {
+        // Claude Code 切换模型时的探活请求带 max_tokens: 1，Copilot 等 /responses 上游要求 >= 16
+        let body = anthropic_to_responses(&json!({
+            "model": "copilot/gpt",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .unwrap();
+        assert_eq!(body["max_output_tokens"], 16);
     }
 
     #[test]
