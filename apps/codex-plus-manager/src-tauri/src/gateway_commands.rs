@@ -981,7 +981,6 @@ fn notify_codex_model_catalog_changed() {
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
 pub async fn load_gateway() -> CommandResult<Option<GatewayPayload>> {
-    refresh_quotas();
     match tauri::async_runtime::spawn_blocking(load_gateway_blocking).await {
         Ok(result) => result,
         Err(error) => failed(&format!("读取网关状态失败：{error}"), None),
@@ -2404,10 +2403,12 @@ pub async fn consume_gateway_reset_card(
     };
     match outcome {
         ConsumeOutcome::Reset | ConsumeOutcome::AlreadyRedeemed => {
-            let quota_fresh = codex_plus_core::gateway::quota::refresh(&relay)
-                .await
-                .is_ok();
-            let cards_fresh = reset_credits::refresh_if_stale(&relay, 0).await.is_ok();
+            let (quota, cards) = tokio::join!(
+                codex_plus_core::gateway::quota::refresh_after_reset(&relay),
+                reset_credits::refresh_if_stale(&relay, 0),
+            );
+            let quota_fresh = matches!(quota, Ok(Some(_)));
+            let cards_fresh = matches!(cards, Ok(Some(_)));
             let message = match (outcome == ConsumeOutcome::Reset, quota_fresh && cards_fresh) {
                 (true, true) => "已使用一张重置卡，额度已重置。额度与卡片读数已刷新。",
                 (true, false) => {
