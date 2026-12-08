@@ -302,6 +302,33 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
     thinking.then_some(Value::Object(efforts))
 }
 
+/// 目录里那个默认档位在 pi-ai 这边可接受的写法，按偏好顺序排（第一个是首选）。
+fn dsh_default_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "high", "low"],
+        "high" => &["high", "medium", "low"],
+        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
+        _ => &["medium"],
+    }
+}
+
+/// 退档用的顺序：先低后高（省 token），首选档位仍排在最前。
+///
+/// 只在首选档位不是全员公共档时用：压缩这类不带档位的请求不需要思考，退档时取最低的公共
+/// 档；能命中首选档位时走 `dsh_default_effort_candidates`，不受这里的顺序影响。
+fn dsh_fallback_effort_candidates(level: &str) -> &'static [&'static str] {
+    match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "low", "high"],
+        "high" => &["high", "low", "medium"],
+        "xhigh" | "max" | "ultra" => &["max", "low", "medium", "high", "xhigh"],
+        _ => &["medium", "low", "high"],
+    }
+}
+
 /// 把一份档位表里的档位名映射成 pi-ai 的写法，供路由级 `reasoning` 使用。
 ///
 /// 目录里的档位名（`none` / `low` / `high` / `max` / `ultra`）与 pi-ai 的档位名
@@ -309,18 +336,23 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
 /// 的档位不一定包含默认档：只在表里真有对应档位时才给，否则交给上游默认。
 fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
     let table = efforts.as_object()?;
-    let candidates: &[&str] = match level {
-        "none" | "off" | "disabled" => &["off"],
-        "minimal" | "low" => &["low", "minimal", "medium", "high"],
-        "medium" => &["medium", "high", "low"],
-        "high" => &["high", "medium", "low"],
-        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
-        _ => &["medium"],
-    };
-    candidates
+    dsh_default_effort_candidates(level)
         .iter()
         .find(|candidate| table.contains_key(**candidate))
         .map(|candidate| (*candidate).to_string())
+}
+
+/// 路由级 `reasoning` 这个模型是不是也受理。
+///
+/// pi-ai 把路由默认档按模型逐个校验（`getSupportedThinkingLevels`）：声明过档位的模型受理
+/// `off` 和它声明过的那几档，没有档位资料（非推理）的模型只受理 `off`。所以路由默认档取的是
+/// 整条路由的交集，只按主模型一个校验，会把同一条路由上缺这一档的模型写坏。
+fn dsh_route_effort_supported(model: &super::ModelEntry, level: &str) -> bool {
+    if level == "off" {
+        return true;
+    }
+    dsh_reasoning_efforts(&model.reasoning_levels)
+        .is_some_and(|efforts| efforts.get(level).is_some())
 }
 
 /// 生成 DSH `cordis.patch.yml` 的模型显示名（#3444）：
@@ -427,15 +459,38 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
         })
         .collect();
     // 默认档位写在路由上（pi-ai 的模型条目没有这个字段）。取主模型声明过的默认档，且必须
-    // 落在它自己的档位表里——写进去一个它没有的档位会让整条路由不可用，所以校验不过就不写。
-    let default_effort = wiring
+    // 落在路由上每个模型的档位表里——pi-ai 拿路由默认档逐模型校验，路由里只要有一个模型不
+    // 支持它，那个模型的请求就会在发出去之前被拒（压缩这类不带会话档位的请求必踩）。
+    //
+    // 主模型那个档位不是公共档时，退到第一个全员受理的档：档位对不齐的纯推理路由在真实池子
+    // 里是常态，整个不写会让普通会话也一起回落（用户没选档位时请求不带档位，走的就是这个默
+    // 认档）。退档按「先低后高」走，压缩这类请求不需要思考，取最低的公共档就够。退档只退到
+    // 非 off 的档，退不到才不写——写 off 等于给会推理的模型把思考关掉。
+    let route_supports = |level: &str| {
+        wiring
+            .models
+            .iter()
+            .all(|model| dsh_route_effort_supported(model, level))
+    };
+    let main_model = wiring
         .models
         .iter()
-        .find(|model| model.id == wiring.default_model)
+        .find(|model| model.id == wiring.default_model);
+    let default_effort = main_model
         .and_then(|model| {
             let efforts = dsh_reasoning_efforts(&model.reasoning_levels)?;
             let level = model.default_reasoning_level.as_deref()?;
             dsh_default_effort(&efforts, level)
+        })
+        .filter(|level| route_supports(level))
+        .or_else(|| {
+            let level = main_model?.default_reasoning_level.as_deref()?;
+            dsh_fallback_effort_candidates(level)
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != "off")
+                .find(|candidate| route_supports(candidate))
+                .map(|candidate| candidate.to_string())
         });
     let mut route = json!({
         "displayName": PROVIDER_NAME,
@@ -2520,6 +2575,9 @@ mod tests {
         model.models[0].default_reasoning_level = Some("max".to_string());
         // 夹具第二项也要声明，否则它仍按「没声明」回退 text+image，干扰下面的断言。
         model.models[1].input_modalities = vec!["text".to_string()];
+        // 路由默认档要整条路由都受理，第二项也得有这一档（见 dsh_block_route_effort_needs_every_model）。
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
         let block = dsh_block(&model, None);
 
         // 只声明了文本就不再宣称收图（旧行为是硬编码 text+image）。
@@ -2530,15 +2588,63 @@ mod tests {
         // 默认档位写在路由上，且落在模型自己的档位表里。
         assert!(block.contains("reasoning: \"max\""), "{block}");
 
-        // 目录默认档不在自己的档位表里时不写，pi-ai 会拒绝整条路由。
+        // 目录默认档不在自己的档位表里时，退到整条路由都受理的档（这里 low），不硬写 max。
         let mut mismatch = wiring("dsh");
         mismatch.models[0].reasoning_levels = vec!["none".to_string(), "low".to_string()];
         mismatch.models[0].default_reasoning_level = Some("max".to_string());
-        assert!(!dsh_block(&mismatch, None).contains("reasoning: \"max\""));
+        mismatch.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "max".to_string()];
+        let mismatch_block = dsh_block(&mismatch, None);
+        assert!(!mismatch_block.contains("reasoning: \"max\""), "{mismatch_block}");
+        assert!(mismatch_block.contains("reasoning: \"low\""), "{mismatch_block}");
 
         // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
         let plain = dsh_block(&wiring("dsh"), None);
         assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，
+    /// 写进去 dsh 的 pi-ai 适配器会在那个模型上抛 does not support reasoning effort——
+    /// 压缩这类不带会话档位的请求必踩，而且这个错误码不重试、也换不出「继续生成」。
+    /// 默认档不是公共档时按「先低后高」退档（省 token），但不落到 off。
+    #[test]
+    fn dsh_block_route_effort_needs_every_model() {
+        let mut model = wiring("dsh");
+        model.models[0].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        model.models[0].default_reasoning_level = Some("medium".to_string());
+        model.models[1].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string()];
+
+        // 主模型有 medium，另一个模型没有：先低后高，退到最低的公共档 low。
+        let block = dsh_block(&model, None);
+        assert!(!block.contains("reasoning: \"medium\""), "{block}");
+        assert!(block.contains("reasoning: \"low\""), "{block}");
+
+        // 两个都受理时用主模型自己的默认档，不退。
+        model.models[1].reasoning_levels = vec![
+            "none".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+        ];
+        assert!(dsh_block(&model, None).contains("reasoning: \"medium\""));
+
+        // 没有 low 可退时退到 high（仍然是全员受理的里最便宜的）。
+        model.models[1].reasoning_levels = vec!["none".to_string(), "high".to_string()];
+        let high = dsh_block(&model, None);
+        assert!(!high.contains("reasoning: \"medium\""), "{high}");
+        assert!(high.contains("reasoning: \"high\""), "{high}");
+
+        // 路由上有没档位资料的模型（非推理，只受理 off）时没有公共档，不写。
+        model.models[1].reasoning_levels = Vec::new();
+        let plain = dsh_block(&model, None);
+        assert!(!plain.contains("reasoning: \"medium\""), "{plain}");
+        assert!(!plain.contains("reasoning: \""), "{plain}");
     }
 
     /// 默认档位映射：目录的档位名和 pi-ai 的档位名不是同一套，只在表里真有对应档位时才给。
