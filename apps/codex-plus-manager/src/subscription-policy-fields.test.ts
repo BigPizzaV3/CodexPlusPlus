@@ -11,6 +11,7 @@ const modules: Record<string, unknown> = {
   // 无状态渲染：useState 只给初值，useEffect 不跑。
   react: { useState: (initial: unknown) => [initial, () => undefined], useEffect: () => undefined },
   "react/jsx-runtime": { jsx, jsxs: jsx },
+  "lucide-react": { RefreshCw: "RefreshCw" },
   "./i18n": {
     t: (value: string) => value,
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
@@ -37,6 +38,23 @@ function children(value: any): Element[] {
   if (Array.isArray(value)) return value.flatMap(children);
   return [value, ...children(value.props?.children)];
 }
+
+test("额度刷新按钮在尚无读数时可用，且不修改策略或提交表单", () => {
+  let refreshes = 0;
+  const props = {
+    onChange: () => assert.fail("刷新不应修改策略"),
+    onRefreshQuota: () => { refreshes += 1; },
+  };
+  const button = children(exports.SubscriptionPolicyFields(props)).find((element) => element.type === "button");
+  assert.ok(button);
+  assert.equal(button.props.type, "button");
+  assert.equal(button.props.disabled, false);
+  button.props.onClick();
+  assert.equal(refreshes, 1);
+  const busyButton = children(exports.SubscriptionPolicyFields({ ...props, disabled: true }))
+    .find((element) => element.type === "button");
+  assert.equal(busyButton?.props.disabled, true);
+});
 
 test("真实额度字段组件可编辑省略、null和空窗口表，不白屏且没有额外授权开关", () => {
   for (const windowUsedPercentLimits of [undefined, null, {}]) {
