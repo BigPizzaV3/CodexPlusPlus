@@ -10,7 +10,7 @@ import { defaultDictationSettings, normalizeDictationSettings } from "./dictatio
 import { providerAvatarText } from "./provider-name";
 import { defaultDreamSkinTheme, normalizeDreamSkinTheme } from "./dream-skin";
 import { t, tf } from "@/i18n";
-import { globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
+import { allGroups, globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
 import { getGatewayState } from "./gateway-store";
 import {
   syncLegacyRelayFields,
@@ -273,7 +273,8 @@ export function gatewayProviderDeleteImpact(
   }
 
   const affectedGroups: string[] = [];
-  for (const group of payload.groups ?? []) {
+  // 删供应商会从所有 Agent 的路由组里移除它的成员（#2972）。
+  for (const group of allGroups(payload)) {
     const memberHit = group.members.some((member) => {
       const text = member.model.trim();
       if (!text) return false;

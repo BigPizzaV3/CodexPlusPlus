@@ -27,6 +27,9 @@ pub fn wiring(
     id: &str,
     port: u16,
 ) -> Wiring {
+    // 路由组按 Agent 各自一份（#2972）：只列这个 Agent 的路由组。
+    let scoped = gateway.for_agent(&ToolId::Unknown(id.to_string()));
+    let gateway: &GatewaySettings = &scoped;
     let default_model = route::binding_default_model(gateway, binding);
     let models = route::binding_exposed_models(gateway, binding)
         .into_iter()

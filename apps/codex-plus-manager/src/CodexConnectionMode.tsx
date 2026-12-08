@@ -17,6 +17,7 @@ import {
   validateDraft,
   type GatewayPayload,
   type GatewayPoolEntry,
+  groupsForAgent,
 } from "./gateway-model";
 import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { OwnerBadge } from "./ProviderOwner";
@@ -623,7 +624,7 @@ export function CodexModelGroupsSection({
   notify: Notify;
   onManageGroups?: () => void;
 }) {
-  const groups = (payload?.groups ?? []).filter((group) => group.members.length > 0);
+  const groups = groupsForAgent(payload, "codex").filter((group) => group.members.length > 0);
   if (!groups.length) return null;
 
   const codexAgent = payload?.agents.find((item) => item.agent === "codex");
@@ -675,7 +676,7 @@ export function CodexModelGroupsSection({
               <Switch
                 label={tf("启用模型组 {0}", [group.name])}
                 on={!group.disabled}
-                onToggle={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled) }, t("保存组"), true)}
+                onToggle={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled), agent: "codex" }, t("保存组"), true)}
                 pending={busy === `group:${group.id}`}
               />
               <Menu label={t("模型组操作")}>
