@@ -942,6 +942,17 @@ pub enum DictationProvider {
     SenseVoice,
 }
 
+/// 「工作位置：WSL」配置同步（#3235）：把 Windows 侧 CODEX_HOME 的模型、供应商、插件与 hooks
+/// 配置同步一份到 WSL 侧 CODEX_HOME。默认关闭，只在 Windows 上起作用，见 [`crate::wsl_sync`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CodexWslSyncSettings {
+    pub enabled: bool,
+    /// 目标发行版；空串表示 WSL 默认发行版。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub distro: String,
+}
+
 /// 独立的听写服务配置；不复用编码供应商的密钥。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1707,6 +1718,9 @@ pub struct BackendSettings {
     pub codex_app_dream_skin_wallpaper_offset_y: Option<u8>,
     #[serde(rename = "codexGoalsEnabled", default)]
     pub codex_goals_enabled: bool,
+    /// 「工作位置：WSL」配置同步，默认关闭（#3235）。
+    #[serde(rename = "codexWslSync", default)]
+    pub codex_wsl_sync: CodexWslSyncSettings,
     #[serde(rename = "weixinConnectEnabled", default)]
     pub weixin_connect_enabled: bool,
     #[serde(
@@ -1970,6 +1984,7 @@ impl Default for BackendSettings {
             codex_app_dream_skin_wallpaper_offset_x: None,
             codex_app_dream_skin_wallpaper_offset_y: None,
             codex_goals_enabled: false,
+            codex_wsl_sync: CodexWslSyncSettings::default(),
             weixin_connect_enabled: false,
             weixin_connect_base_url: default_weixin_connect_base_url(),
             weixin_connect_token: String::new(),
@@ -3794,6 +3809,23 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     }
     if let Some(value) = source.get("codexGoalsEnabled").and_then(Value::as_bool) {
         target.insert("codexGoalsEnabled".to_string(), Value::Bool(value));
+    }
+    if let Some(patch) = source.get("codexWslSync").and_then(Value::as_object) {
+        let mut wsl_sync = target
+            .get("codexWslSync")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merge_bool_setting(&mut wsl_sync, patch, "enabled");
+        if let Some(distro) = patch.get("distro").and_then(Value::as_str) {
+            let distro = distro.trim();
+            if distro.is_empty() {
+                wsl_sync.remove("distro");
+            } else {
+                wsl_sync.insert("distro".to_string(), Value::String(distro.to_string()));
+            }
+        }
+        target.insert("codexWslSync".to_string(), Value::Object(wsl_sync));
     }
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");

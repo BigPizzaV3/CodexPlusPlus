@@ -391,7 +391,7 @@ fn query_wsl_adapter_output() -> Option<String> {
     None
 }
 
-fn wslconfig_mirrored() -> bool {
+pub(crate) fn wslconfig_mirrored() -> bool {
     std::env::var_os("USERPROFILE")
         .map(|home| Path::new(&home).join(".wslconfig"))
         .and_then(|path| std::fs::read_to_string(path).ok())
