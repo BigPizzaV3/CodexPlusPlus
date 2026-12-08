@@ -10,6 +10,9 @@ test("Manager 保存供应商各编辑页时在阻塞线程池执行写入", () 
     "save_gateway_provider_windows",
     "save_gateway_provider_extras",
     "save_gateway_provider_metadata",
+    "apply_gateway_provider_models_sync",
+    "apply_gateway_provider_windows_sync",
+    "apply_gateway_provider_reasoning_sync",
   ]) {
     assert.match(commands, new RegExp(`pub async fn ${command}\\([^]*?\\{\\s*run_provider_save\\(`));
   }
