@@ -41,6 +41,7 @@ import {
   type GatewayResult,
   type OwnModels,
   shortProviderName,
+  payloadForAgent,
 } from "./gateway-model";
 import { AppSelect } from "./AppSelect";
 import { GatewayNavContext, publishGatewayPayload, takeGatewayJump, useGatewayViewState } from "./gateway-store";
@@ -250,6 +251,8 @@ function AgentRow({
   run: Run;
   notify: Notify;
 }) {
+  // 路由组按 Agent 各自一份（#2972）：这一行的模型列表、默认模型只看这个 Agent 的路由组。
+  payload = payloadForAgent(payload, agent.agent);
   const binding = payload?.gateway.bindings[agent.agent as GatewayAgentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -1380,6 +1383,7 @@ export function AgentModelPicker({ agentId, payload, hiddenProviders, busy, run,
   run: Run;
   notify: Notify;
 }) {
+  payload = payloadForAgent(payload, agentId);
   const agent = payload?.agents.find((item) => item.agent === agentId);
   const binding = payload?.gateway.bindings[agentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));

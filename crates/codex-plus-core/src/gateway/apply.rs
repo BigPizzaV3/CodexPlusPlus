@@ -316,7 +316,12 @@ fn write_agent_config(
     reapply: bool,
 ) -> anyhow::Result<(Option<String>, bool)> {
     // 拓展声明的供应商也写进 Agent 的模型资料（只读，不落盘）。
-    let gateway = ctx.gateway.load()?.with_extension_providers();
+    // 路由组按 Agent 各自一份（#2972）：模型列表、模型目录只列这个 Agent 的路由组。
+    let gateway = ctx
+        .gateway
+        .load()?
+        .with_extension_providers()
+        .into_agent_scope(agent);
     let default_model = binding_default_model(&gateway, binding);
     let (selected_model, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
     route::check_selected_default(
@@ -2239,9 +2244,10 @@ fn enable_binding_inner(
     mut binding: AgentBinding,
 ) -> anyhow::Result<(GatewaySettings, bool)> {
     let gateway = ctx.gateway.load()?;
-    ensure_routable(&gateway, &binding)?;
+    // 路由组按 Agent 各自一份（#2972）：检查默认模型能不能路由时只看这个 Agent 的。
+    ensure_routable(&gateway.for_agent(agent), &binding)?;
     if *agent == ToolId::Codex {
-        validate_codex_model(&ctx.settings.load()?, &gateway, &binding)?;
+        validate_codex_model(&ctx.settings.load()?, &gateway.for_agent(agent), &binding)?;
     }
     let previous = gateway.binding(agent).cloned();
     binding.token = previous
@@ -2289,7 +2295,7 @@ fn enable_binding_inner(
         previous_model.eq_ignore_ascii_case(&selected_model)
             && previous.default_model_selection == binding.default_model_selection
     });
-    let gateway_with_extensions = gateway.clone().with_extension_providers();
+    let gateway_with_extensions = gateway.clone().with_extension_providers().into_agent_scope(agent);
     let model_to_check = if unchanged {
         binding_default_model(&gateway_with_extensions, &binding)
     } else {
@@ -2370,7 +2376,7 @@ pub fn reset_model_selections(
 ) -> anyhow::Result<GatewaySettings> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let (gateway, ()) = store.update(|gateway| {
-        let runtime = gateway.clone().with_extension_providers();
+        let runtime = gateway.clone().with_extension_providers().into_agent_scope(agent);
         let Some(binding) = gateway.bindings.get_mut(agent.as_str()) else {
             bail!("还没有配置本地服务绑定");
         };
@@ -3502,7 +3508,7 @@ pub fn codex_aggregates(
                 mode,
                 sticky,
                 imported: gateway
-                    .groups
+                    .groups_for(ToolId::Codex.as_str())
                     .iter()
                     .any(|group| group.name == aggregate.name),
             }
@@ -3677,15 +3683,18 @@ pub fn import_codex_aggregate(
     // 成员已经进池了：建组失败也照实返回已导入的数目，失败原因写进 notes。
     let saved = (|| {
         // 同名模型组已存在就覆盖它，重复搬不会多出一个组。
+        // 搬的是 Codex 的聚合供应商：建成 Codex 自己的路由组（#2972）。
+        let codex = ToolId::Codex.as_str();
         let existing = store
             .load()?
-            .groups
+            .groups_for(codex)
             .iter()
             .find(|group| group.name == aggregate.name)
             .map(|group| group.id.clone())
             .unwrap_or_default();
-        save_group(
+        save_group_for(
             store,
+            Some(codex),
             &GroupInput {
                 id: existing,
                 name: aggregate.name.clone(),
@@ -4712,8 +4721,10 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
         }
         // `<id>/…` 的成员一般指向它；但模型名本身带 `/`、被别的供应商声明的（如 OpenRouter 的
         // `openai/gpt-5`），以及还能匹配到别家模型的通配符，留着。
-        let remaining = &gateway.providers;
-        for group in &mut gateway.groups {
+        // 共用的那份和各 Agent 自己的路由组都要清（#2972）。
+        let remaining = gateway.providers.clone();
+        let remaining = &remaining;
+        for group in gateway.all_groups_mut().flatten() {
             group
                 .members
                 .retain(|member| route::member_outlives_provider(remaining, id, &member.model));
@@ -4864,7 +4875,30 @@ pub fn save_group(
     store: &GatewayStore,
     input: &GroupInput,
 ) -> anyhow::Result<(GatewaySettings, String)> {
-    store.update(|gateway| save_group_in(gateway, input))
+    save_group_for(store, None, input)
+}
+
+/// 同 [`save_group`]，改的是某个 Agent 自己的路由组（#2972）；`agent` 为空时改共用的那份。
+/// 这个 Agent 第一次改路由组时先从共用的那份复制，别的 Agent 不受影响。
+pub fn save_group_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    input: &GroupInput,
+) -> anyhow::Result<(GatewaySettings, String)> {
+    store.update(|gateway| save_group_in(gateway, agent, input))
+}
+
+/// 要改的那份路由组里按 id 找组。
+fn group_in<'a>(
+    gateway: &'a mut GatewaySettings,
+    agent: Option<&str>,
+    id: &str,
+) -> anyhow::Result<&'a mut GatewayGroup> {
+    gateway
+        .groups_mut_for(agent)
+        .iter_mut()
+        .find(|group| group.id == id)
+        .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))
 }
 
 /// 模型组卡片设置。省略的字段沿用当前设置。
@@ -4883,12 +4917,17 @@ pub fn save_group_settings(
     store: &GatewayStore,
     input: &GroupSettingsInput,
 ) -> anyhow::Result<GatewaySettings> {
+    save_group_settings_for(store, None, input)
+}
+
+/// 同 [`save_group_settings`]，改的是某个 Agent 自己的路由组（#2972）。
+pub fn save_group_settings_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    input: &GroupSettingsInput,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let group = gateway
-            .groups
-            .iter_mut()
-            .find(|group| group.id == input.id)
-            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{}", input.id))?;
+        let group = group_in(gateway, agent, &input.id)?;
         if let Some(mode) = input.mode {
             group.mode = mode;
         }
@@ -4944,12 +4983,18 @@ pub fn reorder_group_members(
     id: &str,
     models: &[String],
 ) -> anyhow::Result<GatewaySettings> {
+    reorder_group_members_for(store, None, id, models)
+}
+
+/// 同 [`reorder_group_members`]，改的是某个 Agent 自己的路由组（#2972）。
+pub fn reorder_group_members_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    id: &str,
+    models: &[String],
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let group = gateway
-            .groups
-            .iter_mut()
-            .find(|group| group.id == id)
-            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        let group = group_in(gateway, agent, id)?;
         validate_order_mode(group.mode)?;
         let members = ordered_group_members(
             group
@@ -4970,19 +5015,29 @@ pub fn set_group_enabled(
     id: &str,
     enabled: bool,
 ) -> anyhow::Result<GatewaySettings> {
+    set_group_enabled_for(store, None, id, enabled)
+}
+
+/// 同 [`set_group_enabled`]，改的是某个 Agent 自己的路由组（#2972）。
+pub fn set_group_enabled_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    id: &str,
+    enabled: bool,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let group = gateway
-            .groups
-            .iter_mut()
-            .find(|group| group.id == id)
-            .ok_or_else(|| anyhow::anyhow!("模型组不存在：{id}"))?;
+        let group = group_in(gateway, agent, id)?;
         group.disabled = !enabled;
         Ok(())
     })?;
     Ok(gateway)
 }
 
-fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::Result<String> {
+fn save_group_in(
+    gateway: &mut GatewaySettings,
+    agent: Option<&str>,
+    input: &GroupInput,
+) -> anyhow::Result<String> {
     let name = input.name.trim();
     if name.is_empty() {
         bail!("请填写模型组名称");
@@ -5009,12 +5064,14 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
     if members.is_empty() {
         bail!("模型组至少要有一个成员");
     }
+    let groups = gateway.groups_mut_for(agent);
+    let existing = groups.iter().find(|known| known.id == id);
     let mut group = GatewayGroup {
         id: id.clone(),
         name: name.to_string(),
-        disabled: input.disabled.unwrap_or_else(|| {
-            gateway.group(&id).is_some_and(|existing| existing.disabled)
-        }),
+        disabled: input
+            .disabled
+            .unwrap_or_else(|| existing.is_some_and(|existing| existing.disabled)),
         mode: input.mode,
         sticky: input.sticky,
         members,
@@ -5022,8 +5079,7 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
         pick: input.pick.trim().to_string(),
         image_input_model: match &input.image_input_model {
             Some(model) => model.trim().to_string(),
-            None => gateway
-                .group(&id)
+            None => existing
                 .map(|existing| existing.image_input_model.clone())
                 .unwrap_or_default(),
         },
@@ -5032,13 +5088,13 @@ fn save_group_in(gateway: &mut GatewaySettings, input: &GroupInput) -> anyhow::R
     if group.image_input_model.eq_ignore_ascii_case(&own) {
         bail!("图像输入模型不能是这个组自己");
     }
-    match gateway.groups.iter_mut().find(|known| known.id == id) {
+    match groups.iter_mut().find(|known| known.id == id) {
         Some(existing) => {
             // 更新版本写的未知字段跟着原来的组走。
             group.extra = std::mem::take(&mut existing.extra);
             *existing = group;
         }
-        None => gateway.groups.push(group),
+        None => groups.push(group),
     }
     Ok(id)
 }
@@ -5213,14 +5269,24 @@ pub fn set_auto_group_enabled(
 
 /// 删除模型组：其它组里引用它的成员一并去掉。
 pub fn delete_group(store: &GatewayStore, id: &str) -> anyhow::Result<GatewaySettings> {
+    delete_group_for(store, None, id)
+}
+
+/// 同 [`delete_group`]，删的是某个 Agent 自己的路由组（#2972），只清这个 Agent 的组里对它的引用。
+pub fn delete_group_for(
+    store: &GatewayStore,
+    agent: Option<&str>,
+    id: &str,
+) -> anyhow::Result<GatewaySettings> {
     let (gateway, ()) = store.update(|gateway| {
-        let before = gateway.groups.len();
-        gateway.groups.retain(|group| group.id != id);
-        if gateway.groups.len() == before {
+        let groups = gateway.groups_mut_for(agent);
+        let before = groups.len();
+        groups.retain(|group| group.id != id);
+        if groups.len() == before {
             bail!("模型组不存在：{id}");
         }
         let reference = format!("{GROUP_MODEL_PREFIX}{id}");
-        for group in &mut gateway.groups {
+        for group in groups.iter_mut() {
             group.members.retain(|member| member.model != reference);
             if group.image_input_model.eq_ignore_ascii_case(&reference) {
                 group.image_input_model.clear();
@@ -5717,8 +5783,11 @@ mod tests {
             outcome.notes
         );
         let gateway = store.load().unwrap();
-        let group = gateway.group(outcome.group.as_deref().unwrap()).unwrap();
+        // 搬的是 Codex 的聚合供应商：建成 Codex 自己的模型组（#2972）。
+        let id = outcome.group.as_deref().unwrap();
+        let group = gateway.groups_for("codex").iter().find(|group| group.id == id).unwrap();
         assert_eq!(group.members.len(), 2, "出错的成员之外照常建组");
+        assert!(gateway.shared_groups().is_empty(), "不进共用的那份");
         assert_eq!(gateway.providers.len(), 2);
         assert!(gateway.providers.iter().all(|provider| provider.linked_codex_relay.is_some()));
     }

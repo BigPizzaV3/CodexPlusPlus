@@ -685,6 +685,44 @@
   font-size: 12.5px;
 }
 
+/* 路由组按 Agent 各自一份（#2972）：顶部一排已接入的 Agent 页签 + 「其它 Agent」下拉。 */
+:root .shell .gw-routing-agents {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+:root .shell .gw-routing-shared-hint {
+  margin: -4px 0 0;
+  font-size: 12.5px;
+}
+
+:root .shell .gw-editor-agent {
+  margin-left: 6px;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+/* 对当前 Agent 用不了的成员：留在组里、不参与调用，红叉 + 原因。 */
+:root .shell .gw-route-member-status[data-state="unavailable"],
+:root .shell .gw-member-unavailable,
+:root .shell .gw-member-unavailable-icon {
+  color: hsl(var(--destructive));
+}
+
+:root .shell .gw-route-member-status[data-state="unavailable"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+:root .shell .gw-route-member[data-state="unavailable"] .gw-route-member-name,
+:root .shell .gw-route-member[data-state="unavailable"] .gw-avatar,
+:root .shell .gw-member-edit[data-unavailable] .gw-member-edit-name strong {
+  opacity: 0.55;
+}
+
 :root .shell .gw-route-group {
   overflow: visible;
   border: 0;

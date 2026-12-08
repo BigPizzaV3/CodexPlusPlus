@@ -983,9 +983,17 @@ pub struct GatewaySettings {
     /// 手动删除等）后，「用量」里的旧记录仍按原价估算费用。只留价格，不留凭据等连接资料。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub forgotten_prices: BTreeMap<String, ProviderPriceArchive>,
-    /// 网关的路由组。
+    /// 网关的路由组。按 Agent 单独配置以后（#2972），这里是「共用」的那一份：
+    /// 还没单独改过路由组的 Agent 沿用它（旧版所有 Agent 都用这一份，升级后原样保留，不丢配置）。
+    /// 某个 Agent 第一次改路由组时，先把这份复制进 [`Self::agent_groups`] 再改，之后它与别的 Agent 互不影响。
+    ///
+    /// 换成某个 Agent 的视角（[`Self::for_agent`]）后，这里是那个 Agent 自己的路由组，路由、模型列表都只看它。
     #[serde(default)]
     pub groups: Vec<GatewayGroup>,
+    /// 按 Agent 单独配置的路由组（#2972），键是 Agent id。没有记录的 Agent 沿用共用的 [`Self::groups`]；
+    /// 空列表表示这个 Agent 单独配置过、而且一个组都不要，不会回落到共用的那份。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_groups: BTreeMap<String, Vec<GatewayGroup>>,
     /// 左键点托盘图标弹出快捷面板（默认开）；关掉时托盘保持原来的点击行为。
     #[serde(default = "enabled_by_default")]
     pub tray_panel: bool,
@@ -1048,6 +1056,17 @@ pub struct GatewaySettings {
     /// 不认识的字段（更新版本写的）原样保留，保存时写回。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// 换成某个 Agent 的视角时记下是谁、原来共用的那份路由组（见 [`Self::for_agent`]）。不落盘；
+    /// 带着它的设置只能读，[`GatewayStore`] 拒绝把它存回去，免得共用的路由组被某个 Agent 的那份顶掉。
+    #[serde(skip)]
+    pub group_scope: Option<GroupScope>,
+}
+
+/// [`GatewaySettings::for_agent`] 换出来的视角：`groups` 已是这个 Agent 的路由组，`shared` 是原来共用的那份。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupScope {
+    pub agent: String,
+    pub shared: Vec<GatewayGroup>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1065,6 +1084,7 @@ impl Default for GatewaySettings {
             providers: Vec::new(),
             forgotten_prices: BTreeMap::new(),
             groups: Vec::new(),
+            agent_groups: BTreeMap::new(),
             tray_panel: true,
             lightweight_on_close: false,
             auto_models: true,
@@ -1081,11 +1101,107 @@ impl Default for GatewaySettings {
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
+            group_scope: None,
         }
     }
 }
 
+/// 路由组记在哪个 Agent 名下：Claude Desktop 完整功能模式用的 `claude-desktop-local` 绑定是内部的，
+/// 用户在界面上看见、编辑的是 `claude-desktop`，两者共用一份路由组。
+pub fn group_owner(agent: &str) -> &str {
+    match agent {
+        "claude-desktop-local" => "claude-desktop",
+        other => other,
+    }
+}
+
 impl GatewaySettings {
+    /// 共用的那份路由组（还没单独配置的 Agent 沿用它）。换成某个 Agent 的视角后也还是原来那份。
+    pub fn shared_groups(&self) -> &[GatewayGroup] {
+        match &self.group_scope {
+            Some(scope) => &scope.shared,
+            None => &self.groups,
+        }
+    }
+
+    /// 某个 Agent 的路由组：单独配置过就是它自己的，否则沿用共用的那份（#2972）。
+    pub fn groups_for(&self, agent: &str) -> &[GatewayGroup] {
+        let agent = group_owner(agent);
+        if let Some(scope) = &self.group_scope
+            && scope.agent == agent
+        {
+            return &self.groups;
+        }
+        self.agent_groups
+            .get(agent)
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| self.shared_groups())
+    }
+
+    /// 这个 Agent 有没有单独配置过路由组（没有时沿用共用的那份）。
+    pub fn has_own_groups(&self, agent: &str) -> bool {
+        self.agent_groups.contains_key(group_owner(agent))
+    }
+
+    /// 换成某个 Agent 的视角：`groups` 换成它的路由组（[`Self::groups_for`]），路由、模型列表、
+    /// 模型目录都按这一份算。只读：不能存回 gateway.json。没单独配置过、也没换过视角时原样借用，不复制。
+    pub fn for_agent(&self, agent: &ToolId) -> std::borrow::Cow<'_, GatewaySettings> {
+        let name = group_owner(agent.as_str());
+        let unchanged = match &self.group_scope {
+            Some(scope) => scope.agent == name,
+            None => !self.agent_groups.contains_key(name),
+        };
+        if unchanged {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(self.clone().into_agent_scope(agent))
+        }
+    }
+
+    /// 同 [`Self::for_agent`]，拿走所有权、不复制（每个请求现读的设置用它）。
+    pub fn into_agent_scope(mut self, agent: &ToolId) -> GatewaySettings {
+        let name = group_owner(agent.as_str());
+        match &self.group_scope {
+            Some(scope) if scope.agent == name => return self,
+            None if !self.agent_groups.contains_key(name) => return self,
+            _ => {}
+        }
+        let shared = match self.group_scope.take() {
+            Some(scope) => scope.shared,
+            None => std::mem::take(&mut self.groups),
+        };
+        self.groups = self
+            .agent_groups
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| shared.clone());
+        self.group_scope = Some(GroupScope {
+            agent: name.to_string(),
+            shared,
+        });
+        self
+    }
+
+    /// 要改的那份路由组：`agent` 为空时是共用的那份；否则是这个 Agent 自己的，
+    /// 第一次改时先从共用的那份复制一份（之后与别的 Agent 互不影响，共用的那份不动）。
+    pub fn groups_mut_for(&mut self, agent: Option<&str>) -> &mut Vec<GatewayGroup> {
+        match agent.map(str::trim).filter(|agent| !agent.is_empty()) {
+            None => &mut self.groups,
+            Some(agent) => {
+                let agent = group_owner(agent);
+                let shared = &self.groups;
+                self.agent_groups
+                    .entry(agent.to_string())
+                    .or_insert_with(|| shared.clone())
+            }
+        }
+    }
+
+    /// 所有路由组：共用的那份和各 Agent 自己的（删供应商时要从每一份里清掉它的成员）。
+    pub fn all_groups_mut(&mut self) -> impl Iterator<Item = &mut Vec<GatewayGroup>> {
+        std::iter::once(&mut self.groups).chain(self.agent_groups.values_mut())
+    }
+
     pub fn provider(&self, id: &str) -> Option<&GatewayProvider> {
         self.providers
             .iter()
@@ -1156,7 +1272,11 @@ impl GatewaySettings {
         };
         let taken = |candidate: &str| {
             if for_group {
-                self.groups.iter().any(|group| group.id == candidate)
+                // 各 Agent 的路由组互相独立，但组 id 还是全局不重复：会话固定、轮换进度按组 id 记。
+                self.groups
+                    .iter()
+                    .chain(self.agent_groups.values().flatten())
+                    .any(|group| group.id == candidate)
             } else {
                 self.providers
                     .iter()
@@ -1392,17 +1512,23 @@ impl GatewayStore {
         let (before, report) = read_store(&self.path)?;
         let mut settings = before.clone();
         let value = edit(&mut settings)?;
+        let codex = ToolId::Codex.as_str();
         if let Some(previous) = before.active_binding(&ToolId::Codex)
             && let Some(binding) = settings.active_binding(&ToolId::Codex)
-            && (before.providers != settings.providers || before.groups != settings.groups
+            && (before.providers != settings.providers
+                || before.groups_for(codex) != settings.groups_for(codex)
                 || previous.pool_exclude != binding.pool_exclude)
         {
-            let retired: Vec<_> = super::route::codex_binding_models(&before, previous)
-                .into_iter()
-                .filter(|model| super::route::codex_model_available(&before, previous, model)
-                    && !super::route::codex_model_available(&settings, binding, model))
-                .map(|model| model.to_ascii_lowercase())
-                .collect();
+            // 只看 Codex 自己的路由组（#2972）。
+            let retired: Vec<_> = {
+                let (old_view, new_view) = (before.for_agent(&ToolId::Codex), settings.for_agent(&ToolId::Codex));
+                super::route::codex_binding_models(&old_view, previous)
+                    .into_iter()
+                    .filter(|model| super::route::codex_model_available(&old_view, previous, model)
+                        && !super::route::codex_model_available(&new_view, binding, model))
+                    .map(|model| model.to_ascii_lowercase())
+                    .collect()
+            };
             settings.bindings.get_mut(ToolId::Codex.as_str()).unwrap().known_models.extend(retired);
         }
         // 引用同步出的变化（新引用、转换、去掉）也要写回，哪怕这次编辑本身什么都没改。
@@ -1579,6 +1705,12 @@ fn normalize_providers(settings: &mut GatewaySettings) -> bool {
 }
 
 fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
+    if let Some(scope) = &settings.group_scope {
+        anyhow::bail!(
+            "内部错误：按 Agent（{}）视角换过路由组的网关设置只能读，不能存回 gateway.json",
+            scope.agent
+        );
+    }
     let mut settings = settings.clone();
     settings.version = STORE_VERSION;
     settings.app_version = crate::version::VERSION.to_string();
@@ -1661,6 +1793,28 @@ fn preserve_raw_unknowns(new: &mut Value, old: &Value) {
             };
             keep_unknown_enum::<GroupMode>(group, old_group, "mode");
             keep_unknown_enum::<GroupSticky>(group, old_group, "sticky");
+        }
+    }
+    // 各 Agent 的路由组：先按同一个 Agent 原来的那份对，没有再按共用的那份对（刚从共用复制出来的）。
+    if let Some(agent_groups) = new.get_mut("agentGroups").and_then(Value::as_object_mut) {
+        for (agent, groups) in agent_groups {
+            let Some(groups) = groups.as_array_mut() else {
+                continue;
+            };
+            let own = old.pointer(&format!("/agentGroups/{agent}")).and_then(Value::as_array);
+            for group in groups {
+                let id = group.get("id").cloned();
+                let Some(old_group) = own
+                    .into_iter()
+                    .chain(old_groups)
+                    .flatten()
+                    .find(|old| old.get("id") == id.as_ref())
+                else {
+                    continue;
+                };
+                keep_unknown_enum::<GroupMode>(group, old_group, "mode");
+                keep_unknown_enum::<GroupSticky>(group, old_group, "sticky");
+            }
         }
     }
     if let (Some(bindings), Some(old_bindings)) = (

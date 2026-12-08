@@ -66,6 +66,7 @@ mod force_chinese_locale_settings;
 mod foreign_reasoning;
 mod full_whale_contract;
 mod gateway_account_proxy;
+mod gateway_agent_groups;
 mod gateway_agents;
 mod gateway_apply;
 mod gateway_auto_compact;
