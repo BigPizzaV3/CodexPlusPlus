@@ -284,6 +284,12 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"one_time":{"tiers":[]},"auto_reload":{"tiers":[]}}"#.to_string()
     } else if path.ends_with("/payments/payment_methods") {
         r#"{"payment_methods":[]}"#.to_string()
+    } else if path.contains("/accounts/") && path.ends_with("/settings") {
+        // 新版 Codex 桌面端启动时会调 `GET /backend-api/accounts/<id>/settings` 并用 Zod 校验
+        // `beta_settings`（必填 bool map）；缺该字段会报「无法加载工作空间设置」并跳回登录页（#3546）。
+        format!(
+            r#"{{"workspace_id":"{ACCOUNT_ID}","beta_settings":{{}},"beta_settings_str":{{}},"beta_settings_dict":{{}},"permissions":[]}}"#
+        )
     } else if path.ends_with("/notifications/settings") {
         // 设置 → 通知页直接调用 `settings.map(...)`，缺 `settings` 数组会崩溃。
         r#"{"settings":[],"page_slack":null}"#.to_string()
@@ -1402,5 +1408,16 @@ mod tests {
         }));
         let legacy_token = format!("{legacy_header}.{legacy_payload}.sig");
         assert!(!token_matches_profile(&legacy_token));
+    }
+
+    #[test]
+    fn workspace_settings_reply_includes_required_beta_settings() {
+        let (source, reply) = reply_for("GET", "/backend-api/accounts/acc-local/settings?foo=bar");
+        assert_eq!(source, ReplySource::Synthetic);
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["workspace_id"], ACCOUNT_ID);
+        assert!(body["beta_settings"].is_object());
+        assert!(body["permissions"].is_array());
     }
 }

@@ -122,6 +122,7 @@ import {
   contextEntriesFromSettings,
   contextSelectionForAllEntries,
   defaultSettings,
+  enhancementPlatform,
   isSuccessStatus,
   normalizeSettings,
   SettingsAutoSave,
@@ -3080,15 +3081,30 @@ export function App() {
       chooseCodexAppPath: async (mode: "folder" | "file") => {
         let selected: unknown;
         try {
+          const fileDialogOptions = enhancementPlatform === "windows"
+            ? {
+                directory: false,
+                multiple: false,
+                title: t("选择 Codex.exe"),
+                filters: [{ name: t("Codex 应用"), extensions: ["exe"] }],
+              }
+            : enhancementPlatform === "macos"
+              ? {
+                  directory: false,
+                  multiple: false,
+                  title: t("选择 Codex.app"),
+                  filters: [{ name: t("Codex 应用"), extensions: ["app"] }],
+                }
+              : {
+                  // Linux 下可执行文件通常无后缀（如 /usr/lib/chatgpt/ChatGPT、~/.nix-profile/bin/chatgpt），不设扩展名过滤（#3557）。
+                  directory: false,
+                  multiple: false,
+                  title: t("选择可执行文件"),
+                };
           selected = await open(
             mode === "folder"
               ? { directory: true, multiple: false, title: t("选择 Codex 应用目录") }
-              : {
-                  directory: false,
-                  multiple: false,
-                  title: t("选择 Codex.exe 或 Codex.app"),
-                  filters: [{ name: t("Codex 应用"), extensions: ["exe", "app"] }],
-                },
+              : fileDialogOptions,
           );
         } catch (error) {
           // Surface plugin failures (e.g. missing capability permission) so the

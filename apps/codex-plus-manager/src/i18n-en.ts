@@ -3012,6 +3012,8 @@ export const EN_PLAIN: Record<string, string> = {
   "远程插件": "Remote extensions",
   "选择 Codex 应用目录": "Select Codex app directory",
   "选择 Codex.exe": "Select Codex.exe",
+  "选择可执行文件": "Select executable",
+  "例如 /usr/lib/chatgpt 或 ~/.nix-profile/bin/chatgpt": "e.g. /usr/lib/chatgpt or ~/.nix-profile/bin/chatgpt",
   "选择 Codex.exe 或 Codex.app": "Select Codex.exe or Codex.app",
   "选择会话": "Select session",
   "选择应用目录": "Select app directory",

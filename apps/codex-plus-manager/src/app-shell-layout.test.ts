@@ -356,6 +356,9 @@ test("安装维护并进 Codex 设置：在设置模式的「Codex」分类里�
   assert.doesNotMatch(maintenance, /t\("当前识别"\)|t\("保存的应用路径"\)/);
   assert.match(maintenance, /actions\.chooseCodexAppPath\("folder"\)/);
   assert.match(maintenance, /actions\.clearCodexAppPath\(\)/);
+  // Linux 下允许选择无扩展名的可执行文件，文案与选择器不硬编码 .exe/.app 过滤（#3557）。
+  assert.match(maintenance, /t\("选择可执行文件"\)/);
+  assert.match(app, /title: t\("选择可执行文件"\)/);
 });
 
 test("页内目录收成单列：分组锚点不再显示；增强页不再分页签；设置模式内容限宽", () => {
