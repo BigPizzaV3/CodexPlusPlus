@@ -167,6 +167,7 @@ export function RemoteControlPage() {
       setError(tf("复制失败：{0}", [errorText(reason)]));
       return;
     }
+    setError(null);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1500);
   };
@@ -288,7 +289,7 @@ export function RemoteControlPage() {
                               aria-label={tf("复制地址 {0}", [address.url])}
                               className="cx-secondary"
                               onClick={() => void copyValue(`addr:${address.url}`, address.url)}
-                              style={{ minHeight: 22, padding: "1px 7px", fontSize: 11 }}
+                              style={{ minHeight: 24, padding: "1px 7px", fontSize: 11 }}
                               type="button"
                             >
                               {copiedKey === `addr:${address.url}` ? <Check size={12} /> : <Copy size={12} />}
@@ -361,6 +362,8 @@ export function RemoteControlPage() {
                   </div>
                 ) : null}
               </>
+            ) : lan?.enabled && !busy ? (
+              <CxRow title={t("访问地址")} detail={t("局域网监听未启动，请关闭后重新开启。")} />
             ) : null}
           </CxCard>
         </CxSection>

@@ -56,6 +56,84 @@ test("访问链接显示时把令牌打码", async () => {
   assert.match(page, /url\.replace\(\/#token=\.\*\/, "#token=…"\)/);
 });
 
+test("组装后的 Codex 远程控制页只展示实际可用的局域网地址，逐地址复制不泄露配对码", async () => {
+  const renderer = await read("../../../assets/inject/renderer-inject.js");
+  const manifest = JSON.parse(await read("../../../assets/inject/renderer-inject/manifest.json"));
+  const index = manifest.fragments.findIndex((fragment: { name: string }) => fragment.name === "45-remote-control-page.js");
+  assert.ok(index >= 0);
+  const offset = manifest.fragments.slice(0, index).reduce((sum: number, fragment: { lines: number }) => sum + fragment.lines, 0);
+  const source = renderer.split("\n").slice(offset, offset + manifest.fragments[index].lines).join("\n");
+  const panel = { innerHTML: "", closest: () => null };
+  const announcement = { textContent: "", isConnected: true };
+  const overlay = { querySelector: () => announcement };
+  const copied: string[] = [];
+  let copyTimeout: (() => void) | undefined;
+  let rejectCopy = false;
+  class CopyButton {
+    disabled = false;
+    readonly url: string;
+    constructor(url: string) { this.url = url; }
+    closest(selector: string) {
+      if (selector === ".codex-plus-remote-page") return overlay;
+      return selector === "[data-codex-remote-action]" ? this : null;
+    }
+    getAttribute(name: string) {
+      return name === "data-codex-remote-address" ? this.url : name === "data-codex-remote-action" ? "copyAddress" : null;
+    }
+  }
+  const { codexPlusRemotePageState: state, renderCodexPlusRemotePage: render, codexPlusRemoteHandleClick: click } = new Function(
+    "document", "Element", "navigator", "setTimeout", "clearTimeout",
+    `const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+     const codexPlusSectionGroupHtml = (_id, html) => html;
+     ${source}
+     return { codexPlusRemotePageState, renderCodexPlusRemotePage, codexPlusRemoteHandleClick };`,
+  )(
+    { querySelector: () => panel, activeElement: null },
+    CopyButton,
+    { clipboard: { writeText: async (text: string) => { if (rejectCopy) throw new Error("denied"); copied.push(text); } } },
+    (callback: () => void) => { copyTimeout = callback; return 1; },
+    () => { copyTimeout = undefined; },
+  );
+  const addresses = [
+    { url: "https://192.168.1.5:50123/", kind: "lan" },
+    { url: "https://100.64.0.1:50123/", kind: "tailscale" },
+  ];
+  state.data = { enabled: true, running: true, lan: { enabled: true, running: true, port: 50123, addresses }, devices: [] };
+  render();
+  assert.match(panel.innerHTML, /允许局域网访问[\s\S]*访问地址/);
+  for (const address of addresses) {
+    assert.ok(panel.innerHTML.includes(`data-codex-remote-address="${address.url}"`));
+  }
+  assert.doesNotMatch(panel.innerHTML, /class="codex-plus-remote-address">[^]*?role="status"/);
+  assert.match(source, /data-codex-remote-copy-status role="status"/);
+  rejectCopy = true;
+  await click({ target: new CopyButton(addresses[0].url) });
+  assert.match(panel.innerHTML, /复制失败：denied/);
+  rejectCopy = false;
+  await click({ target: new CopyButton(addresses[1].url) });
+  assert.deepEqual(copied, [addresses[1].url]);
+  assert.match(panel.innerHTML, /data-codex-remote-address="https:\/\/100\.64\.0\.1:50123\/">已复制<\/button>/);
+  assert.equal(announcement.textContent, "已复制");
+  assert.doesNotMatch(panel.innerHTML, /复制失败/);
+  assert.ok(copyTimeout);
+  copyTimeout();
+  assert.doesNotMatch(panel.innerHTML, />已复制<\/button>/);
+  assert.equal(announcement.textContent, "");
+  state.data.lan.running = false;
+  state.busy = "disableLan";
+  render();
+  assert.doesNotMatch(panel.innerHTML, /局域网监听未启动/);
+  state.busy = "";
+  render();
+  assert.match(panel.innerHTML, /局域网监听未启动/);
+  assert.doesNotMatch(panel.innerHTML, /data-codex-remote-action="copyAddress"/);
+  await click({ target: new CopyButton(addresses[0].url) });
+  assert.deepEqual(copied, [addresses[1].url]);
+  state.data.lan.enabled = false;
+  render();
+  assert.doesNotMatch(panel.innerHTML, /data-codex-remote-action="copyAddress"|局域网监听未启动/);
+});
+
 test("配对与设备管理：带参数的动作传对参数名，移除设备要确认", async () => {
   const page = await read("./RemoteControlPage.tsx");
   const core = await read("../../../crates/codex-plus-core/src/remote_control/mod.rs");

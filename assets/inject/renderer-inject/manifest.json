@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 2989
+      "lines": 2991
     },
     {
       "name": "01-registry.js",
@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4443
+      "lines": 4446
     },
     {
       "name": "20-menu.js",
@@ -88,7 +88,7 @@
     {
       "name": "45-remote-control-page.js",
       "description": "左侧图标栏「远程控制」页：在 Codex 里开关远程控制与局域网访问、给手机配对、管理设备（经 /remote-control 走管理器托管的服务）",
-      "lines": 543
+      "lines": 564
     },
     {
       "name": "45-weixin-connect-page.js",
