@@ -17,7 +17,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 fn checked_version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        matches!(version, 0 | 1 | 2),
+        matches!(version, 0 | 1 | 2 | 3),
         "unsupported Token snapshot version {version}"
     );
     if version == 0 {
@@ -125,6 +125,10 @@ impl Store {
                  CREATE INDEX token_observation_days ON token_observations (day, session_id);
                  PRAGMA user_version = 2;",
             )?;
+        }
+        if version < 3 {
+            // 旧读取器无法识别独立终态，不能把新观察当作累计记录读取。
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -316,17 +320,30 @@ impl Store {
     fn read_observations(
         &self,
         source: &[u8],
-        from: Option<&str>,
-        to: Option<&str>,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
     ) -> Result<Vec<UsageEvent>> {
+        let before = from
+            .and_then(|day| day.pred_opt())
+            .map(|day| day.to_string());
+        let after = to.and_then(|day| day.succ_opt()).map(|day| day.to_string());
         let mut stmt = self.db.prepare(
             "SELECT o.event_id, s.session, o.payload, o.original_id, o.position FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
              JOIN token_sessions s ON s.id = o.session_id
-             WHERE t.source = ?1 AND (?2 IS NULL OR o.day >= ?2)
-                 AND (?3 IS NULL OR o.day <= ?3) ORDER BY o.position",
+             WHERE t.source = ?1 AND (?4 IS NULL OR o.day >= ?4)
+                 AND (?5 IS NULL OR o.day <= ?5)
+                 AND (((?2 IS NULL OR o.day >= ?2) AND (?3 IS NULL OR o.day <= ?3))
+                    OR json_extract(CAST(o.payload AS TEXT), '$.terminal_response') IS NOT NULL)
+             ORDER BY o.position",
         )?;
-        let mut rows = stmt.query(params![source, from, to])?;
+        let mut rows = stmt.query(params![
+            source,
+            from.map(|day| day.to_string()),
+            to.map(|day| day.to_string()),
+            before,
+            after
+        ])?;
         let mut observations = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_blob()?.try_into()?;
@@ -349,17 +366,26 @@ impl Store {
         };
         let day = days.0.to_string();
         let to = days.1.map(|day| day.to_string());
+        // 两分钟配对窗口可跨本地零点；相邻日期的回执仅作证明，不计入查询日。
+        let before = days.0.pred_opt().map(|day| day.to_string());
+        let after = days
+            .1
+            .and_then(|day| day.succ_opt())
+            .map(|day| day.to_string());
         let count: usize = self.db.query_row(
             "SELECT COUNT(*) FROM token_observations o
              JOIN token_sources t ON t.id = o.source_id
-             WHERE t.source = ?1 AND o.day >= ?2 AND (?3 IS NULL OR o.day <= ?3)",
-            params![source, day, to],
+             WHERE t.source = ?1 AND (?4 IS NULL OR o.day >= ?4)
+                 AND (?5 IS NULL OR o.day <= ?5)
+                 AND ((o.day >= ?2 AND (?3 IS NULL OR o.day <= ?3))
+                    OR json_extract(CAST(o.payload AS TEXT), '$.terminal_response') IS NOT NULL)",
+            params![source, day, to, before, after],
             |row| row.get(0),
         )?;
         if count > remaining_events {
             return Ok(None);
         }
-        state.events = self.read_observations(source, Some(&day), to.as_deref())?;
+        state.events = self.read_observations(source, Some(days.0), days.1)?;
         // 逐日跨越保留边界时，持久观察的旧累计水位仍参与分段前缀解析。
         let expired: Option<Vec<u8>> = self
             .db
@@ -367,6 +393,7 @@ impl Store {
                 "SELECT o.payload FROM token_observations o
                  JOIN token_sources t ON t.id = o.source_id
                  WHERE t.source = ?1 AND o.day < ?2 AND o.rollout_ordinal IS NOT NULL
+                 AND json_extract(CAST(o.payload AS TEXT), '$.terminal_response') IS NULL
                  ORDER BY o.rollout_ordinal DESC, o.position DESC LIMIT 1",
                 params![source, day],
                 |row| row.get(0),

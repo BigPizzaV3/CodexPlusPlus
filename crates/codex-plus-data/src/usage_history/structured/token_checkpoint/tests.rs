@@ -307,6 +307,92 @@ fn sqlite_rechecks_a_late_historical_receipt_before_and_after_capture() -> anyho
 }
 
 #[test]
+fn sqlite_reconciles_late_terminal_cache_evidence_across_a_day_boundary() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = fs::canonicalize(dir.path())?;
+    let sessions = home.join("sessions");
+    fs::create_dir(&sessions)?;
+    let source = sessions.join("rollout-receipt.jsonl");
+    let log = home.join("requests.jsonl");
+    let storage = home.join("snapshot");
+    let day = Local::now().date_naive() - chrono::Days::new(3);
+    let midnight = day
+        .succ_opt()
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .earliest()
+        .unwrap();
+    let at = |seconds| (midnight + chrono::TimeDelta::seconds(seconds)).to_rfc3339();
+    let count = json!({"input_tokens":100,"output_tokens":10});
+    let receipt = |id, turn, cached| {
+        let usage = json!({"input_tokens":100,"cached_input_tokens":cached,"output_tokens":10});
+        json!({"type":"token_usage_record","timestamp":at(5),
+            "payload":{"thread_id":SESSION,"turn_id":turn,"response_id":id,
+            "usage":usage,"thread_token_usage":usage}})
+    };
+    let rows = [
+        json!({"type":"session_meta","timestamp":at(-15),
+            "payload":{"id":SESSION,"model_provider":"custom"}}),
+        json!({"type":"turn_context","timestamp":at(-10),
+            "payload":{"turn_id":"turn-a","model":"model-a"}}),
+        json!({"type":"event_msg","timestamp":at(-5),
+            "payload":{"type":"token_count","info":{"last_token_usage":count,"total_token_usage":count}}}),
+    ];
+    fs::write(
+        &source,
+        rows.iter().map(|row| format!("{row}\n")).collect::<String>(),
+    )?;
+    let read = |range| {
+        let mut index = Index {
+            use_token_snapshot: true,
+            historical_days: range,
+            settings_path: Some(home.join("settings.json")),
+            storage_dir: Some(storage.clone()),
+            ..Index::default()
+        };
+        let snapshot = index.update_with_request_log(&home, &log);
+        assert!(snapshot.token_reader, "{:?}", snapshot.token_snapshot_error);
+        assert_eq!(
+            (snapshot.errors, snapshot.issues, snapshot.events.len()),
+            (0, 0, 1)
+        );
+        snapshot.events.into_iter().next().unwrap()
+    };
+    let original = read(Some((day, day)));
+    assert!(!original.delta.cached_known);
+    let append = |row: Value| -> anyhow::Result<()> {
+        writeln!(OpenOptions::new().append(true).open(&source)?, "{row}")?;
+        Ok(())
+    };
+    append(receipt("wrong-turn", "turn-b", 99))?;
+    append(receipt("response-a", "turn-a", 20))?;
+    append(receipt("response-a", "turn-a", 20))?;
+
+    for range in [None, Some((day, day))] {
+        let repaired = read(range);
+        assert_eq!((repaired.id, repaired.date), (original.id, day));
+        assert_eq!(repaired.delta, Tokens::new(100, 20, 10));
+    }
+    let stored = store::Store::open(&storage.join(TOKEN_SNAPSHOT_DB))?
+        .observations(source.as_os_str().as_encoded_bytes())?;
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored[1].terminal_response.as_deref(), Some("response-a"));
+    assert_eq!(stored[1].original_id, stored[2].original_id);
+    assert!(stored[1].source_end < stored[2].source_end);
+    assert_eq!(stored[0].delta, original.delta);
+
+    append(receipt("competing-response", "turn-a", 30))?;
+    for range in [None, Some((day, day))] {
+        let revoked = read(range);
+        assert_eq!(revoked.id, original.id);
+        assert_eq!(revoked.delta, original.delta);
+    }
+    Ok(())
+}
+
+#[test]
 fn sqlite_withdraws_only_the_affected_supplier_until_the_source_recovers() -> anyhow::Result<()> {
     check_supplier_recovery(true)
 }
@@ -454,11 +540,11 @@ fn unknown_snapshot_version_is_not_modified() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("token.sqlite");
     let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 3).unwrap();
+    db.pragma_update(None, "user_version", 4).unwrap();
     drop(db);
     let before = fs::read(&path).unwrap();
     let error = store::Store::open(&path).err().unwrap();
-    assert_eq!(error.to_string(), "unsupported Token snapshot version 3");
+    assert_eq!(error.to_string(), "unsupported Token snapshot version 4");
     assert_eq!(fs::read(&path).unwrap(), before);
 }
 
@@ -474,7 +560,7 @@ fn unknown_wal_version_does_not_checkpoint_unmerged_data_on_open() {
     db.execute_batch(
         "CREATE TABLE future (entry TEXT);
          INSERT INTO future VALUES ('uncheckpointed');
-         PRAGMA user_version = 3;",
+         PRAGMA user_version = 4;",
     )
     .unwrap();
     drop(db);
@@ -483,7 +569,7 @@ fn unknown_wal_version_does_not_checkpoint_unmerged_data_on_open() {
     let wal_before = fs::read(&wal).unwrap();
     assert!(wal_before.len() > 32);
     let error = store::Store::open(&path).err().unwrap();
-    assert_eq!(error.to_string(), "unsupported Token snapshot version 3");
+    assert_eq!(error.to_string(), "unsupported Token snapshot version 4");
     assert_eq!(fs::read(&path).unwrap(), main_before);
     assert_eq!(fs::read(&wal).unwrap(), wal_before);
 }
@@ -638,7 +724,7 @@ fn v1_migration_preserves_source_positions_and_token_columns() {
             .db
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     let (restored_revision, checkpoint) = store.checkpoint(b"rollout").unwrap().unwrap();
     assert_eq!(restored_revision, revision);
@@ -1372,9 +1458,13 @@ fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
             .read_with_budget(&control, cutoff, &mut Budget::new(std::iter::empty()))
             .unwrap()
     );
-    let [event] = expected.events.as_slice() else {
-        panic!("expected one native count");
+    let [terminal, event] = expected.events.as_slice() else {
+        panic!("expected a terminal receipt and one native count");
     };
+    assert_eq!(
+        terminal.terminal_response.as_deref(),
+        Some(response_id.as_str())
+    );
     let receipt = event.native_response_id.as_ref().unwrap();
     assert_eq!(&*receipt.id, response_id);
     assert!(receipt.full_counts);
@@ -1396,9 +1486,11 @@ fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
     rows[5] = format!("{counter}\n").into_bytes();
     let prefix: usize = rows[..3].iter().map(Vec::len).sum();
     let counter_start = prefix + rows[3].len() + rows[4].len();
-    let mut expected = expected.events.pop().unwrap();
-    expected.source_end = (counter_start + rows[5].len()) as u64;
-    expected.rollout_position = Some((5, counter_start as u64, expected.source_end));
+    let mut expected = expected.events;
+    expected[0].source_end = prefix as u64;
+    expected[0].rollout_position = Some((2, (prefix - rows[2].len()) as u64, prefix as u64));
+    expected[1].source_end = (counter_start + rows[5].len()) as u64;
+    expected[1].rollout_position = Some((5, counter_start as u64, expected[1].source_end));
     let text = rows.concat();
 
     for compressed in [false, true] {
@@ -1450,7 +1542,7 @@ fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
             .observations(b"long")
             .unwrap();
         assert!(
-            events == [expected.clone()],
+            events == expected,
             "compressed={compressed}: usage or receipt changed"
         );
     }
