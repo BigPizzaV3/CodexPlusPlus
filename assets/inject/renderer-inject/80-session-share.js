@@ -24,6 +24,13 @@
 
   async function refreshRecentConversationsForHost() {
     try {
+      // 26.1201+（rspack）：manager 搬进了宿主进程，旧的 refresh-recent-conversations-for-host 消息已没有，
+      // 改调宿主 facade 的 refreshRecentConversations（原生删除、导入后刷新列表也是这一个）。
+      if (typeof codexRspackRuntime === "function" && await codexRspackRuntime()) {
+        const client = await codexPlusAppServerClient("local");
+        await client.refreshRecentConversations();
+        return true;
+      }
       const signals = await loadOptionalCodexAppModule("app-server-manager-signals-");
       const sendRequest = Object.values(signals || {}).find((candidate) => {
         if (typeof candidate !== "function") return false;
@@ -576,7 +583,7 @@
           // 也按规范 uuid 记下，侧栏重建出的同一会话照样隐藏（#2671）。
           hiddenRowIds = hideDeletedSessionRows(rawThreadId, ref.session_id);
           const refreshed = await refreshRecentConversationsForHost();
-          // 新版 Codex 已没有重读列表的请求，缓存里仍留着这条会话，只能靠上面的隐藏兜底。
+          // 刷新不可用时缓存里仍留着这条会话，只能靠上面的隐藏兜底。
           if (!refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
         }
         showToast(navigationNotice || result.message || "删除成功", {
