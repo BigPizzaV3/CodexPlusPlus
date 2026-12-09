@@ -3136,7 +3136,7 @@ pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     Ok(changed)
 }
 
-/// 退出 Codex++（用户打开了「退出时恢复直连」，默认开）或安装更新前（`force`，不看开关）
+/// 退出 Codex++（用户打开了「退出时恢复直连」，默认关）或安装更新前（`force`，不看开关）
 /// 恢复所有走网关的 Agent。绑定保留为开启状态，并记下「已恢复」，下次启动时由 [`reapply_enabled`]
 /// 重新指回网关。某个 Agent 还原失败时继续还原其它的，最后返回第一个错误。
 pub fn restore_all_for_exit(
