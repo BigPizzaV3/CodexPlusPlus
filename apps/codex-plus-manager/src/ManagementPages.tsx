@@ -4,7 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Eye, EyeOff, Globe, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
+import { Eye, EyeOff, Globe, ImageIcon, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AppSelect } from "./AppSelect";
@@ -14,6 +14,7 @@ import { AgentGlyph } from "./hub-shared";
 import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { filterVisibleMcpAgents } from "./sidebar-agents";
 import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
+import { IMAGE_SERVER_ID, imageBodies, imageMcpAgents, isImageRow, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
 import { Switch } from "./gateway-ui";
 import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
@@ -254,8 +255,8 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       grok: agents.includes("grok") ? agentConfigs.grok?.entries : undefined,
     })
     : mergeMcpRows(visibleCodexEntries, {});
-  // Codex++ 自带的 DeepSeek 工具单独成一节（Key 与能力在它自己的抽屉里设置），不混进通用列表。
-  const rows = allRows.filter((row) => !isDeepseekRow(row));
+  // Codex++ 自带的 DeepSeek 工具、生图工具单独成一节（DeepSeek 的 Key 与能力在它自己的抽屉里设置），不混进通用列表。
+  const rows = allRows.filter((row) => !isDeepseekRow(row)).filter((row) => !isImageRow(row));
   const deepseekRow: McpRow = allRows.find(isDeepseekRow) ?? { id: DEEPSEEK_SERVER_ID, body: "", byAgent: {} };
   const [deepseek, setDeepseek] = useState<DeepseekToolsStatus | null>(null);
   const [deepseekOpen, setDeepseekOpen] = useState(false);
@@ -267,6 +268,17 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       .catch(() => { if (active) setDeepseek(null); });
     return () => { active = false; };
   }, [deepseekBodiesKey]);
+  // 生图工具：默认不写进任何 Agent，用户在行里按 Agent 打开。
+  const imageRow: McpRow = allRows.find(isImageRow) ?? { id: IMAGE_SERVER_ID, body: "", byAgent: {} };
+  const [image, setImage] = useState<ImageMcpStatus | null>(null);
+  const imageBodiesKey = JSON.stringify(imageBodies(imageRow));
+  useEffect(() => {
+    let active = true;
+    invoke<ImageMcpStatus>("image_mcp_request", { bodies: JSON.parse(imageBodiesKey) })
+      .then((status) => { if (active) setImage(status); })
+      .catch(() => { if (active) setImage(null); });
+    return () => { active = false; };
+  }, [imageBodiesKey]);
   const visible = rows.filter((row) => matchesManagementQuery([row.id, row.body], query));
   const write = async (task: () => Promise<boolean>) => {
     if (lock.current) return false; lock.current = true; setBusy(true);
@@ -311,6 +323,47 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
     }
     return true;
   });
+  const toggleImage = (agent: ImageMcpAgent) => {
+    const body = image?.tomlBodies[agent];
+    if (!body) return;
+    const on = mcpOn(imageRow, agent);
+    // 打开时总用最新的表体，顺带修好挪过位置的启动路径；关掉就是从这个 Agent 的配置里移除。
+    void write(async () => {
+      const saved = await writeAgent(agent, IMAGE_SERVER_ID, on ? null : enabledBody(body, true));
+      if (saved && !on) await notify(t("生图工具"), image?.gatewayReady ? tf("已接入 {0}，新开会话后可用。", [agentLabel(agent)]) : t("已接入。生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式。"), "ok");
+      return saved;
+    });
+  };
+  const updateImageEntries = () => void write(async () => {
+    if (!image) return false;
+    for (const agent of image.staleAgents) {
+      const entry = imageRow.byAgent[agent];
+      const body = image.tomlBodies[agent];
+      if (!entry || !body || !agents.includes(agent)) continue;
+      if (!(await writeAgent(agent, IMAGE_SERVER_ID, enabledBody(body, true)))) return false;
+    }
+    return true;
+  });
+  const imageAgents = imageMcpAgents(agents);
+  const imageVisible = kind === "mcp" && Boolean(image) && imageAgents.length > 0 && matchesManagementQuery([IMAGE_SERVER_ID, "image", t("生图工具"), t("生成图片"), ...(image?.imageModels ?? [])], query);
+  const renderImageRow = (status: ImageMcpStatus) => {
+    const on = imageAgents.filter((agent) => mcpOn(imageRow, agent));
+    const stale = status.staleAgents.filter((agent) => imageAgents.includes(agent));
+    const models = status.imageModels.length
+      ? tf("可用模型：{0}", [status.imageModels.join(" · ")])
+      : t("本地服务里还没有生图模型：给供应商加上生图模型，或登录 ChatGPT 账号");
+    return <CxRow
+      icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><ImageIcon size={16} /></CxStatusIcon>}
+      title={t("生图工具")}
+      badges={<>{!status.gatewayReady ? <CxBadge tone="warn" title={t("生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式")}>{t("本地服务未开启")}</CxBadge> : null}{stale.length ? <CxBadge tone="warn" title={t("Codex++ 的位置变了，这些 Agent 里的启动路径需要更新")}>{t("需更新")}</CxBadge> : null}</>}
+      detail={[t("把本地服务里的生图模型作为 generate_image 工具交给 Agent"), models, tf("图片默认保存到 {0}", [status.outputDir])].join(" · ")}
+    >
+      <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
+        {imageAgents.map((agent) => <AgentToggle agent={agent} disabled={busy || !status.tomlBodies[agent]} enabled={mcpOn(imageRow, agent)} key={agent} name={IMAGE_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleImage(agent)} />)}
+      </div>
+      <Menu><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+    </CxRow>;
+  };
   const deepseekVisible = kind === "mcp" && Boolean(deepseek) && matchesManagementQuery([DEEPSEEK_SERVER_ID, "DeepSeek", t("DeepSeek 搜索与网页读取"), t("联网搜索"), t("网页读取")], query);
   const renderDeepseekRow = (status: DeepseekToolsStatus) => {
     const on = agents.filter((agent) => mcpOn(deepseekRow, agent));
@@ -370,10 +423,10 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       <button className="cx-primary" type="button" onClick={() => setEditor({})} disabled={busy}><Plus size={15} />{kind === "mcp" ? t("添加服务器") : t("添加插件")}</button>
     </CxToolbar>
     {kind === "mcp" && failedAgents.length ? <CxBanner tone="warn" icon={<TriangleAlert size={16} />} title={t("部分 Agent 的 MCP 配置读取失败")} detail={failedAgents.map((agent) => `${agentLabel(agent)}: ${t(agentErrors[agent] || "")}`).join("\n")}><button className="cx-secondary" type="button" disabled={agentsLoading} onClick={() => void loadAgents()}>{t("重试")}</button></CxBanner> : null}
-    {deepseekVisible && deepseek ? <CxSection title={t("Codex++ 提供")}><CxCard>{renderDeepseekRow(deepseek)}</CxCard></CxSection> : null}
+    {(deepseekVisible && deepseek) || (imageVisible && image) ? <CxSection title={t("Codex++ 提供")}><CxCard>{deepseekVisible && deepseek ? renderDeepseekRow(deepseek) : null}{imageVisible && image ? renderImageRow(image) : null}</CxCard></CxSection> : null}
     {connected.length ? <CxSection title={t("已连接")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
     {idle.length ? <CxSection title={t("未启用")} count={idle.length}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
-    {!visible.length && !deepseekVisible ? <CxCard>{rows.length
+    {!visible.length && !deepseekVisible && !imageVisible ? <CxCard>{rows.length
       ? <CxEmpty title={tf("没有匹配的{0}", [noun])}><button className="cx-secondary" type="button" onClick={() => setQuery("")}>{t("清除搜索")}</button></CxEmpty>
       : kind === "mcp" && agentsLoading
         ? <CxLoading label={t("正在读取各 Agent 的 MCP 配置…")} />

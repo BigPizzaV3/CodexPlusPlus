@@ -43,6 +43,7 @@ mod custom_prompts;
 mod diagnostic_log;
 mod diagnostic_redaction;
 mod deepseek_tools;
+mod image_mcp;
 mod dsh_plugins;
 mod extension_codex;
 mod extension_curation;

@@ -31,7 +31,7 @@ pub const SEARCH_TOOL: &str = "deepseek_search";
 pub const FETCH_TOOL: &str = "deepseek_fetch";
 
 const CONFIG_FILE: &str = "deepseek-tools.json";
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Codex 调 MCP 工具默认 60 秒超时；这里先一步放弃，模型能拿到明确的错误而不是超时。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -661,7 +661,7 @@ impl DeepseekToolsServer {
     }
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+pub(crate) fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
@@ -707,7 +707,7 @@ pub async fn serve(server: DeepseekToolsServer) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_message(message: &Value) {
+pub(crate) fn write_message(message: &Value) {
     let Ok(mut line) = serde_json::to_vec(message) else {
         return;
     };
@@ -718,7 +718,7 @@ fn write_message(message: &Value) {
     let _ = output.flush();
 }
 
-fn read_bounded_line(reader: &mut impl BufRead) -> std::io::Result<Option<Option<Vec<u8>>>> {
+pub(crate) fn read_bounded_line(reader: &mut impl BufRead) -> std::io::Result<Option<Option<Vec<u8>>>> {
     let mut line = Vec::new();
     let read = reader
         .by_ref()
