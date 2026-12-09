@@ -59,6 +59,14 @@ fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
         r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
+    fs::create_dir(home.join("sqlite")).unwrap();
+    let preferred_db = Connection::open(home.join("sqlite").join("codex-dev.db")).unwrap();
+    preferred_db
+        .execute(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT)",
+            [],
+        )
+        .unwrap();
     let db = Connection::open(home.join("state_5.sqlite")).unwrap();
     db.execute(
         "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT)",
@@ -112,6 +120,20 @@ fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
     assert_eq!(narrower["days"][0]["recordCount"], 1);
     assert_eq!(narrower["days"][0]["usage"]["totalTokens"], 5);
     assert_eq!(read(json!({"tokenSnapshot":true}))["days"], json!([]));
+
+    preferred_db
+        .execute(
+            "INSERT INTO threads VALUES (?1, 0, ?2)",
+            (SESSION, archive.to_str().unwrap()),
+        )
+        .unwrap();
+    super::super::clear(&home);
+    assert_eq!(read(scope.clone())["days"], json!([]));
+    preferred_db
+        .execute("DELETE FROM threads WHERE id=?1", [SESSION])
+        .unwrap();
+    super::super::clear(&home);
+    assert_eq!(read(scope.clone())["days"], expected["days"]);
 
     db.execute("DELETE FROM threads WHERE id=?1", [SESSION])
         .unwrap();
