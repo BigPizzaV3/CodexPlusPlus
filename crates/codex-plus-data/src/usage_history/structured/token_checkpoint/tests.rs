@@ -502,10 +502,37 @@ fn additive_payload_fields_do_not_change_counts_or_pending_evidence() {
                 .timestamp_millis(),
         ),
     });
+    event.provider_source = Some(REQUEST_SUPPLIER_PROOF.into());
+    event.legacy_identity = Some(Box::new(LegacyIdentity {
+        id: event.original_id,
+        session: event.session.clone(),
+        role: event.role.clone(),
+    }));
     let mut observation = serde_json::to_value(Observation::capture(event)).unwrap();
+    assert!(observation.get("provider_source").is_some());
+    assert!(observation.get("legacy_identity").is_some());
     observation["future_metadata"] = json!({"present":true});
     let decoded: Observation = serde_json::from_value(observation).unwrap();
     let restored = decoded
+        .into_event(
+            event.id,
+            event.original_id,
+            event.session.clone(),
+            event.source_end,
+        )
+        .unwrap();
+    assert!(restored == *event);
+
+    // Earlier payloads encoded missing optional evidence explicitly as null.
+    event.provider_source = None;
+    event.legacy_identity = None;
+    let mut observation = serde_json::to_value(Observation::capture(event)).unwrap();
+    assert!(observation.get("provider_source").is_none());
+    assert!(observation.get("legacy_identity").is_none());
+    observation["provider_source"] = Value::Null;
+    observation["legacy_identity"] = Value::Null;
+    let restored = serde_json::from_value::<Observation>(observation)
+        .unwrap()
         .into_event(
             event.id,
             event.original_id,
