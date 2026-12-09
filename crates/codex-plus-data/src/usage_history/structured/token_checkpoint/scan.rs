@@ -4,6 +4,7 @@ use super::{
     ingest::SourceReader,
     store::{
         Coverage, Store,
+        replicas::{Comparison, Probe},
     },
 };
 use crate::usage_history::structured::{FileState, discover, discover_directories, index_budget::Budget};
@@ -29,6 +30,7 @@ pub(super) struct Scan {
     more_missing: bool,
     active: Option<SourceReader>,
     revisiting: Option<SourceReader>,
+    comparing: Option<Box<Comparison>>,
     deferred: Option<SourceReader>,
     rescan: bool,
     discovered: HashSet<PathBuf>,
@@ -128,6 +130,7 @@ impl Scan {
         let mut current_inventory = false;
         let sessions_dir = home.join("sessions");
         if self.active.is_none()
+            && self.comparing.is_none()
             && (self.remaining.is_empty() || recheck_missing)
         {
             self.issues = 0;
@@ -245,9 +248,10 @@ impl Scan {
         } else {
             None
         };
+        let mut compared = false;
         let mut verify_later = Vec::new();
         let mut changed = VecDeque::new();
-        if !current_inventory && (backlogged || self.active.is_some()) {
+        if !current_inventory && (backlogged || self.active.is_some() || self.comparing.is_some()) {
             self.live.retain(|path, stamp| {
                 if self
                     .active
@@ -256,6 +260,7 @@ impl Scan {
                     .chain(&self.deferred)
                     .chain(&self.revisiting)
                     .any(|r| &r.source == path)
+                    || self.comparing.as_ref().is_some_and(|probe| probe.compares(path))
                 {
                     return true;
                 }
@@ -287,7 +292,7 @@ impl Scan {
             changed.extend(paths.into_iter().filter(|path| self.discovered.insert(path.clone())));
         }
         if !changed.is_empty() {
-            if self.active.is_none() && retry.is_none()
+            if self.active.is_none() && retry.is_none() && self.comparing.is_none()
                 && let Some(head) = self.remaining.front()
                 && self.waiting_prefixes.remove(head)
             {
@@ -306,7 +311,7 @@ impl Scan {
             }
         }
         let history_pending = self.active.is_some() || retry.is_some()
-            || !self.remaining.is_empty();
+            || self.comparing.is_some() || !self.remaining.is_empty();
         let mut live_bytes = if history_pending { budget.read_left / 2 } else { budget.read_left };
         let mut live_source_bytes = if history_pending { budget.source_left / 2 } else { budget.source_left };
         'sources: for slot in 0..SOURCES_PER_ROUND {
@@ -324,12 +329,18 @@ impl Scan {
             let mut reader = match resumed {
                 Some(source) => source,
                 None => {
+                    let comparing = if compared || revisit {
+                        None
+                    } else {
+                        self.comparing.take()
+                    };
                     let blocked_retirement = self.retirement_blocked();
                     // 只在本轮已核实所有潜在迁移目的地时优先处理缺失路径。
                     let retire_first = current_inventory
                         && !blocked_retirement
                         && !self.missing.is_empty()
                         && self.queued_counts_verified()
+                        && self.comparing.is_none()
                         && verify_later.is_empty();
                     let live_path = if revisit {
                         let path = changed.pop_front().unwrap();
@@ -338,12 +349,14 @@ impl Scan {
                     } else {
                         None
                     };
-                    let path = live_path.or_else(|| {
+                    let path = live_path
+                        .or_else(|| comparing.as_ref().map(|check| check.path().to_owned()))
+                        .or_else(|| {
                             if retire_first { None } else { self.remaining.pop_front() }
                         });
                     let Some(path) = path else {
                         // 先摄取完整的新来源，再处理旧路径，避免归档移动产生用量空窗。
-                        if !verify_later.is_empty() {
+                        if self.comparing.is_some() || !verify_later.is_empty() {
                             break;
                         }
                         if blocked_retirement {
@@ -389,20 +402,75 @@ impl Scan {
                     if self.scoped_count_gaps.remove(&path) {
                         self.issues -= 1;
                     }
-                    for i in 0..self.missing.len() {
-                        let (missing, revision) = &self.missing[i];
-                        match store.relocate_source(missing, *revision, &path) {
-                            Ok(true) => {
-                                self.missing.remove(i);
-                                break;
+                    if self
+                        .comparing
+                        .as_ref()
+                        .is_some_and(|probe| probe.holds(&path))
+                    {
+                        verify_later.push(path);
+                        continue;
+                    }
+                    let probe = if let Some(comparing) = comparing {
+                        compared = true;
+                        comparing.step(store, &mut budget)
+                    } else {
+                        for i in 0..self.missing.len() {
+                            let (missing, revision) = &self.missing[i];
+                            match store.relocate_source(missing, *revision, &path) {
+                                Ok(true) => {
+                                    self.missing.remove(i);
+                                    break;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    self.issues += 1;
+                                    self.unknown_count_scope = true;
+                                    errors.push((path, error));
+                                    continue 'sources;
+                                }
                             }
-                            Ok(false) => {}
-                            Err(error) => {
-                                self.issues += 1;
-                                self.unknown_count_scope = true;
-                                errors.push((path, error));
-                                continue 'sources;
+                        }
+                        store.probe_copy(&path).and_then(|probe| match probe {
+                            Probe::Compare(comparison) if !compared && self.comparing.is_none() => {
+                                compared = true;
+                                comparison.step(store, &mut budget)
                             }
+                            other => Ok(other),
+                        })
+                    };
+                    match probe {
+                        Ok(Probe::Compare(comparing)) => {
+                            if self.comparing.is_none() {
+                                self.comparing = Some(comparing);
+                            } else {
+                                verify_later.push(path);
+                            }
+                            continue;
+                        }
+                        Ok(Probe::Covered { moved_from }) => {
+                            if let Some(old) = moved_from {
+                                self.missing.retain(|(source, _)| *source != old);
+                            }
+                            continue;
+                        }
+                        Ok(Probe::WaitForOwner(owner)) => {
+                            if let Some(i) = self
+                                .remaining
+                                .iter()
+                                .position(|candidate| *candidate == owner)
+                            {
+                                self.remaining.remove(i);
+                                self.remaining.push_front(path);
+                                self.remaining.push_front(owner);
+                                continue;
+                            }
+                        }
+                        Ok(Probe::ReadSource) => {}
+                        Err(error) => {
+                            self.issues += 1;
+                            self.unknown_count_scope = true;
+                            errors.push((path, error));
+                            continue;
                         }
                     }
                     if budget.read_left == 0 || budget.source_left == 0 {
@@ -560,6 +628,7 @@ impl Scan {
             + usize::from(self.more_missing)
             + usize::from(self.active.is_some())
             + usize::from(self.revisiting.is_some())
+            + usize::from(self.comparing.is_some())
             + usize::from(self.deferred.is_some());
         let mut issues = self.issues;
         // The previous snapshot stays intact until this known append actually commits.

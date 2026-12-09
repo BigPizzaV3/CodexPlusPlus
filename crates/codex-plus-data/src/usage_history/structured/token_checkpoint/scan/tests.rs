@@ -959,6 +959,480 @@ fn physical_archive_move_keeps_a_long_sources_committed_index_and_append_baselin
 }
 
 #[test]
+fn sqlite_full_registering_a_copy_does_not_retract_committed_supplier_proofs() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let sessions = root.join("sessions");
+    let archives = root.join("archived_sessions");
+    fs::create_dir(&sessions)?;
+    fs::create_dir(&archives)?;
+    let source = sessions.join(format!("rollout-{FIRST}.jsonl"));
+    let copy = archives.join(source.file_name().unwrap());
+    fs::write(&source, rollout(FIRST))?;
+    fs::write(sessions.join("rollout-other.jsonl"), rollout(SECOND))?;
+    let mut store = Store::open(Connection::open(root.join("usage.sqlite"))?)?;
+    let mut scan = Scan::default();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let names = BTreeMap::new();
+    assert!(
+        scan.round(&mut store, &root, cutoff, &names, 1 << 20)
+            .complete
+    );
+    assert!(
+        store
+            .reclassify_session(SECOND, 1 << 20, &BTreeSet::new(), |events, _| {
+                for event in events {
+                    event.provider = "verified-relay".into();
+                    event.provider_source = Some("request-log-exact".into());
+                }
+                Ok(())
+            })?
+            .is_some()
+    );
+    let snapshot = |store: &Store| -> rusqlite::Result<(i64, Vec<(Vec<u8>, Vec<u8>)>)> {
+        let revision = store
+            .db
+            .query_row("SELECT revision FROM token_revision", [], |r| r.get(0))?;
+        let rows = store
+            .db
+            .prepare("SELECT event_id,payload FROM token_resolved ORDER BY event_id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((revision, rows))
+    };
+    let before = snapshot(&store)?;
+    fs::copy(&source, &copy)?;
+    store.db.execute_batch(
+        "CREATE TABLE test_pressure(data BLOB);
+         CREATE TRIGGER fill_copy_write BEFORE INSERT ON token_source_copies
+         BEGIN INSERT INTO test_pressure VALUES (zeroblob(1048576)); END;",
+    )?;
+    let pages: i64 = store
+        .db
+        .pragma_query_value(None, "page_count", |r| r.get(0))?;
+    store.db.pragma_update(None, "max_page_count", pages)?;
+    let failed = scan.round(&mut store, &root, cutoff, &names, 1 << 20);
+    assert!(!failed.can_classify);
+    assert!(
+        failed.errors.iter().any(|(path, error)| {
+            path == &copy
+                && error
+                    .downcast_ref::<rusqlite::Error>()
+                    .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull))
+        }),
+        "{:?}",
+        failed.errors
+    );
+    let under_pressure = snapshot(&store)?;
+    assert_eq!(under_pressure.0, before.0);
+    assert!(
+        under_pressure.1 == before.1,
+        "committed event payload or supplier changed"
+    );
+
+    store.db.execute_batch("DROP TRIGGER fill_copy_write")?;
+    store
+        .db
+        .pragma_update(None, "max_page_count", pages + 128)?;
+    let recovered = scan.round(&mut store, &root, cutoff, &names, 1 << 20);
+    assert!(
+        recovered.complete && recovered.can_classify,
+        "{:?}",
+        recovered.errors
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM token_source_copies", [], |r| r
+                .get::<_, u64>(0))?,
+        1
+    );
+    assert!(
+        snapshot(&store)?.1 == before.1,
+        "recovery changed a committed event"
+    );
+    Ok(())
+}
+
+#[test]
+fn identical_archive_copy_must_not_stall_the_original_append() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let active = root.join("sessions");
+    let archived = root.join("archived_sessions");
+    fs::create_dir(&active).unwrap();
+    fs::create_dir(&archived).unwrap();
+    let name = format!("rollout-{FIRST}.jsonl");
+    let source = active.join(&name);
+    let copy = archived.join(&name);
+    let initial = rollout(FIRST);
+    let (_, prototype) = initial.split_once('\n').unwrap();
+    let count = |n: i64| {
+        let mut event: serde_json::Value = serde_json::from_str(prototype).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:01:00Z").unwrap()
+            + chrono::Duration::seconds(n);
+        event["timestamp"] = json!(at.to_rfc3339());
+        event["payload"]["info"]["total_token_usage"] =
+            json!({"input_tokens":100*n,"cached_input_tokens":20*n,"output_tokens":10*n});
+        event
+    };
+    fs::write(&source, initial.as_bytes()).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(&source).unwrap();
+    for n in 2..=80 {
+        writeln!(file, "{}", count(n)).unwrap();
+    }
+    drop(file);
+    let db = root.join("usage.sqlite");
+    let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let names = BTreeMap::new();
+    let mut scan = Scan::default();
+    assert!(
+        scan.round(&mut store, &root, cutoff, &names, 1 << 20)
+            .complete
+    );
+    fs::copy(&source, &copy).unwrap();
+    assert_ne!(
+        FileState::source_stamp(&source).unwrap().2,
+        FileState::source_stamp(&copy).unwrap().2,
+    );
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER refuse_copy BEFORE INSERT ON token_source_copies
+         BEGIN SELECT RAISE(ABORT, 'test copy registration failure'); END;",
+        )
+        .unwrap();
+    const BUDGET: usize = 8192;
+    let failed = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(!failed.complete);
+    assert_eq!(failed.errors.len(), 1);
+    assert!(
+        failed.errors[0]
+            .1
+            .to_string()
+            .contains("test copy registration failure")
+    );
+    assert!(store.checkpoint(&copy).unwrap().is_none());
+    store.db.execute_batch("DROP TRIGGER refuse_copy").unwrap();
+    let registered = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(registered.complete, "{:?}", registered.errors);
+    assert!(store.checkpoint(&copy).unwrap().is_none());
+    let source_id: i64 = store
+        .db
+        .query_row("SELECT id FROM token_sources", [], |row| row.get(0))
+        .unwrap();
+    let read = |store: &mut Store| {
+        let mut counts = Vec::new();
+        Store::read_committed(&mut store.db, i64::MIN, i64::MAX, |event| {
+            counts.push((event.id, event.delta.total_tokens));
+            Ok(())
+        })
+        .unwrap();
+        counts
+    };
+    let prior = read(&mut store);
+    assert_eq!(prior.len(), 80);
+    drop(store);
+
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&source).unwrap(),
+        "{}",
+        count(81)
+    )
+    .unwrap();
+    let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
+    let mut scan = Scan::default();
+    let report = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(report.complete, "{:?}", report.errors);
+    let after = read(&mut store);
+    assert_eq!(after.len(), 81);
+    assert_eq!(after[..80], prior);
+    assert_eq!(after[80].1, 110);
+
+    fs::copy(&source, &copy).unwrap();
+    let verified = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(verified.complete, "{:?}", verified.errors);
+    fs::remove_file(&source).unwrap();
+    drop(store);
+    let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
+    let mut scan = Scan::default();
+    let promoted = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(promoted.complete, "{:?}", promoted.errors);
+    assert_eq!(read(&mut store), after);
+    assert!(store.checkpoint(&source).unwrap().is_none());
+    assert!(store.checkpoint(&copy).unwrap().is_some());
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT id FROM token_sources", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        source_id,
+    );
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&copy).unwrap(),
+        "{}",
+        count(82)
+    )
+    .unwrap();
+    let appended = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(appended.complete, "{:?}", appended.errors);
+    let final_counts = read(&mut store);
+    assert_eq!(final_counts[..81], after);
+    assert_eq!(final_counts.len(), 82);
+    assert_eq!(final_counts[81].1, 110);
+
+    fs::copy(&copy, &source).unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&source).unwrap(),
+        "{}",
+        count(83)
+    )
+    .unwrap();
+    let extended = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(extended.complete, "{:?}", extended.errors);
+    assert!(store.checkpoint(&copy).unwrap().is_none());
+    assert!(store.checkpoint(&source).unwrap().is_some());
+    let extended_counts = read(&mut store);
+    assert_eq!(extended_counts[..82], final_counts);
+    assert_eq!(extended_counts.len(), 83);
+    assert_eq!(extended_counts[82].1, 110);
+
+    fs::remove_file(&copy).unwrap();
+    fs::rename(&source, &copy).unwrap();
+    let renamed = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(renamed.complete, "{:?}", renamed.errors);
+    assert_eq!(read(&mut store), extended_counts);
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM token_source_copies", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    // If discovery first sees the copy after the original is gone, the file
+    // name and size alone must not let it inherit the committed cursor.
+    fs::copy(&copy, &source).unwrap();
+    fs::remove_file(&copy).unwrap();
+    drop(store);
+    let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
+    let unavailable = Scan::default().round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(!unavailable.complete);
+    assert!(store.checkpoint(&source).unwrap().is_none());
+    assert!(store.checkpoint(&copy).unwrap().is_some());
+    assert_eq!(read(&mut store), extended_counts);
+
+    let reread = Scan::default().round(&mut store, &root, cutoff, &names, 1 << 20);
+    assert!(reread.complete, "{:?}", reread.errors);
+    assert!(store.checkpoint(&source).unwrap().is_some());
+    assert!(store.checkpoint(&copy).unwrap().is_none());
+    assert_eq!(read(&mut store), extended_counts);
+}
+
+#[test]
+fn previously_materialized_copies_recover_a_verified_tail_without_republishing_counts() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let active = root.join("sessions");
+    let archive = root.join("archived_sessions");
+    fs::create_dir(&active).unwrap();
+    fs::create_dir(&archive).unwrap();
+    let name = format!("rollout-{FIRST}.jsonl");
+    let source = active.join(&name);
+    let copy = archive.join(&name);
+    let at = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:01:00Z").unwrap();
+    let row = |n| {
+        json!({"type":"event_msg","timestamp":(at+chrono::Duration::seconds(n)).to_rfc3339(),
+        "payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":100*n,"cached_input_tokens":20*n,"output_tokens":10*n},
+            "last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}
+        }}})
+    };
+    let head = rollout(FIRST);
+    fs::write(&source, &head).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(&source).unwrap();
+    for n in 2..=80 {
+        writeln!(file, "{}", row(n)).unwrap();
+    }
+    drop(file);
+    let db = root.join("usage.sqlite");
+    let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let names = BTreeMap::new();
+    fs::copy(&source, &copy).unwrap();
+    for path in [&source, &copy] {
+        // Reproduce the old scanner, which ingested both paths before copy proof existed.
+        assert!(
+            SourceReader::restore(&store, path)
+                .unwrap()
+                .step(
+                    &mut store,
+                    cutoff,
+                    &mut Budget::new(std::iter::empty()),
+                    &names,
+                    1 << 20
+                )
+                .unwrap()
+        );
+    }
+    let count_table = |store: &Store, query: &str| {
+        store
+            .db
+            .query_row(query, [], |row| row.get::<_, u64>(0))
+            .unwrap()
+    };
+    assert_eq!(count_table(&store, "SELECT count(*) FROM token_sources"), 2);
+    assert_eq!(
+        count_table(&store, "SELECT count(*) FROM token_linear_sources"),
+        0
+    );
+    let rows = |store: &mut Store| {
+        let mut counts = Vec::new();
+        Store::read_committed(&mut store.db, i64::MIN, i64::MAX, |e| {
+            counts.push((e.id, e.delta));
+            Ok(())
+        })
+        .unwrap();
+        counts
+    };
+    let before = rows(&mut store);
+    assert_eq!(before.len(), 80);
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&source).unwrap(),
+        "{}",
+        row(81)
+    )
+    .unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER refuse_collapse BEFORE DELETE ON token_sources
+         BEGIN SELECT RAISE(ABORT, 'test collapse failure'); END;",
+        )
+        .unwrap();
+    let failed = Scan::default().round(&mut store, &root, cutoff, &names, 8192);
+    assert!(!failed.complete);
+    assert!(
+        failed
+            .errors
+            .iter()
+            .any(|(_, error)| error.to_string().contains("test collapse failure"))
+    );
+    assert_eq!(count_table(&store, "SELECT count(*) FROM token_sources"), 2);
+    assert_eq!(
+        count_table(&store, "SELECT count(*) FROM token_linear_sources"),
+        0
+    );
+    assert_eq!(rows(&mut store), before);
+    store
+        .db
+        .execute_batch("DROP TRIGGER refuse_collapse")
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
+    let mut scan = Scan::default();
+    let recovered = scan.round(&mut store, &root, cutoff, &names, 8192);
+    assert!(recovered.complete, "{:?}", recovered.errors);
+    assert_eq!(count_table(&store, "SELECT count(*) FROM token_sources"), 1);
+    assert_eq!(
+        count_table(&store, "SELECT count(*) FROM token_source_copies"),
+        1
+    );
+    let after = rows(&mut store);
+    assert_eq!(after.len(), 81);
+    assert_eq!(after[..80], before);
+    assert_eq!(after[80].1.total_tokens, 110);
+
+    let mut fork = row(82);
+    fork["payload"]["info"]["total_token_usage"]["input_tokens"] = json!(9000);
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&copy).unwrap(),
+        "{fork}"
+    )
+    .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&source).unwrap(),
+        "{}",
+        row(82)
+    )
+    .unwrap();
+    let divergent = scan.round(&mut store, &root, cutoff, &names, 8192);
+    assert!(!divergent.complete);
+    assert_eq!(count_table(&store, "SELECT count(*) FROM token_sources"), 1);
+    let after_fork = rows(&mut store);
+    assert_eq!(after_fork[..81], after);
+    assert_eq!(after_fork.len(), 82);
+    assert_eq!(after_fork[81].1.total_tokens, 110);
+}
+
+#[test]
+fn large_copy_yields_to_other_sessions_and_a_changed_prefix_is_not_admitted_as_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let active = root.join("sessions");
+    let archived = root.join("archived_sessions");
+    fs::create_dir(&active).unwrap();
+    fs::create_dir(&archived).unwrap();
+    let name = format!("rollout-{FIRST}.jsonl");
+    let source = active.join(&name);
+    let copy = archived.join(&name);
+    let independent = active.join(format!("rollout-{SECOND}.jsonl"));
+    let padding = format!("{}\n", " ".repeat(512 * 1024)).repeat(3);
+    let bytes = format!("{}{}", rollout(FIRST), padding);
+    fs::write(&source, &bytes).unwrap();
+    let mut store = Store::open(Connection::open_in_memory().unwrap()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let names = BTreeMap::new();
+    let mut scan = Scan::default();
+    const BUDGET: usize = 8192;
+    assert!(
+        scan.round(&mut store, &root, cutoff, &names, BUDGET)
+            .complete
+    );
+
+    fs::copy(&source, &copy).unwrap();
+    fs::write(&independent, rollout(SECOND)).unwrap();
+    let pending = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert_eq!(pending.pending_sources, 1);
+    assert!(pending.errors.is_empty());
+    assert!(store.checkpoint(&independent).unwrap().is_some());
+    assert!(store.checkpoint(&copy).unwrap().is_none());
+    let ready = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(ready.complete, "{:?}", ready.errors);
+    assert!(store.checkpoint(&copy).unwrap().is_none());
+
+    fs::rename(&copy, archived.join("previous.jsonl")).unwrap();
+    fs::write(
+        &copy,
+        bytes.replacen(
+            "\"cached_input_tokens\":20",
+            "\"cached_input_tokens\":19",
+            1,
+        ),
+    )
+    .unwrap();
+    let diverged = scan.round(&mut store, &root, cutoff, &names, BUDGET);
+    assert!(diverged.complete, "{:?}", diverged.errors);
+    assert!(store.checkpoint(&source).unwrap().is_some());
+    assert!(store.checkpoint(&copy).unwrap().is_some());
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM token_source_copies", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn plain_copies_preserve_counts_and_exact_archive_replay() -> anyhow::Result<()> {
     use super::super::store::archive::ArchiveKey;
     use std::io::Write;
