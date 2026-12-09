@@ -2233,7 +2233,7 @@ function marketplacePatchRuntime(renderer: string, patchSucceeds: boolean): Mark
 }
 
 /** 取出共用的 module loader，用假时钟驱动它的失败冷却。 */
-function moduleLoaderRuntime(renderer: string) {
+function moduleLoaderRuntime(renderer: string, rspackRuntime: unknown = null) {
   const start = renderer.indexOf("  // issue #1960：失败必须被记住。");
   const end = renderer.indexOf("\n  async function loadOptionalCodexAppModule(", start);
   assert.ok(start >= 0 && end > start, "loadCodexAppModule not found in renderer-inject.js");
@@ -2249,6 +2249,8 @@ function moduleLoaderRuntime(renderer: string) {
     "codexAppAssetUrl",
     "codexAppAssetUrlFromScriptText",
     "Date",
+    "codexRspackRuntime",
+    "codexRspackModuleBag",
     `${source}\nreturn loadCodexAppModule;`,
   );
   const load = factory(
@@ -2263,6 +2265,8 @@ function moduleLoaderRuntime(renderer: string) {
       return "";
     },
     { now: () => clock },
+    async () => rspackRuntime,
+    (runtime: { bag: unknown }) => runtime.bag,
   ) as (namePart: string) => Promise<unknown>;
 
   const attempt = async (namePart = "vscode-api-") => {
@@ -2272,7 +2276,7 @@ function moduleLoaderRuntime(renderer: string) {
       /* 预期失败 */
     }
   };
-  return { attempt, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
+  return { attempt, load, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
 }
 
 describe("renderer injection codex app module loader", () => {
@@ -2310,6 +2314,17 @@ describe("renderer injection codex app module loader", () => {
 
     // 两个前缀各自试了一次；第三次命中 vscode-api- 自己的冷却。
     assert.equal(loader.sweeps(), 2);
+  });
+
+  // Codex 26.1201 换成 rspack：前缀全部落空时改用运行时模块缓存拼成的模块袋，
+  // 不再扫 asset 文本，也不记失败（异步分块加载后要能看到新模块）。
+  it("falls back to the rspack module bag without sweeping assets or recording failures", async () => {
+    const bag = { "TL6G:O1": { dispatchMessage() {}, subscribe() {} } };
+    const loader = moduleLoaderRuntime(await readFile(rendererPath, "utf8"), { bag });
+
+    for (let i = 0; i < 5; i += 1) assert.equal(await loader.load("app-shared-"), bag);
+    assert.equal(await loader.load("setting-storage-"), bag);
+    assert.equal(loader.sweeps(), 0);
   });
 });
 

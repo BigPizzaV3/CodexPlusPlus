@@ -335,7 +335,33 @@
     };
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
-      // 优先按能力识别：遍历 ESM 块导出，认 scope.get 出来带 forHost 的值。
+      // rspack 版（26.1201+）和旧版 webpack 数字分块（2.6.2 及更早）：从运行时的已初始化模块缓存里，
+      // 只在工厂源码带 manager 报错文案的模块中找原子（不对任意导出盲调 scope.get）。
+      // 26.1201 的 manager 是跨进程 RPC stub，forHost 返回的客户端同样是 stub，下游按 stub 使用。
+      const runtime = await codexRspackRuntime();
+      const modules = runtime ? codexRspackModulesWithSource(runtime, (source) =>
+        source.includes("AppServerManager RPC is unavailable for hostId:") && source.includes(".forHost(")) : [];
+      for (const { exports } of modules) {
+        let values = [];
+        try {
+          values = Object.values(exports);
+        } catch {
+          continue;
+        }
+        for (const value of values) {
+          // 原子是对象；函数导出（如 V(scope, hostId)）交给 scope.get 可能被当成派生计算执行，跳过。
+          if (!value || typeof value !== "object") continue;
+          manager = managerFrom(value);
+          if (manager) {
+            codexPlusManagerAtom = value;
+            break;
+          }
+        }
+        if (manager) break;
+      }
+    }
+    if (!manager) {
+      // 旧版 ESM 分块：按能力识别，遍历候选块的导出，认 scope.get 出来带 forHost 的值。
       const found = await codexPlusFindManagerByCapability(scope, managerFrom);
       if (found.manager) {
         manager = found.manager;
@@ -347,32 +373,8 @@
         });
       }
     }
-    if (!manager) {
-      // 回退：旧版 webpack 数字分块（兼容 2.6.2 及更早）。
-      const entries = Array.from(document.scripts || []).map((script) => script.src)
-        .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
-      for (const url of entries) {
-        const runtime = (await import(url)).__webpack_require__;
-        if (!runtime?.c || !runtime?.m) continue;
-        for (const [key, factory] of Object.entries(runtime.m)) {
-          if (typeof factory !== "function" || !runtime.c[key]) continue;
-          const source = Function.prototype.toString.call(factory);
-          if (!source.includes("AppServerManager RPC is unavailable for hostId:") || !source.includes(".forHost(")) continue;
-          for (const value of Object.values(runtime.c[key].exports || {})) {
-            if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
-            manager = managerFrom(value);
-            if (manager) {
-              codexPlusManagerAtom = value;
-              break;
-            }
-          }
-          if (manager) break;
-        }
-        if (manager) break;
-      }
-    }
-    if (!manager) {
-      // 最后回退：只试 app-initial-（旧版 ESM 布局）。
+    if (!manager && !(await codexRspackRuntime())) {
+      // 最后回退：只试 app-initial-（旧版 ESM 布局）。rspack 版拿到的是整袋导出，不能逐个 scope.get。
       const module = await loadOptionalCodexAppModule("app-initial-");
       for (const value of Object.values(module || {})) {
         if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
