@@ -1970,6 +1970,12 @@
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例，由原型补丁接管；只停掉这一层，不算失败、不重试。
+          appServerModelRequestPatchDisabled = true;
+          sendCodexPlusDiagnostic("model_app_server_request_patch_skipped", { reason: "rspack_prototype_patch_only" });
+          return;
+        }
         if (modules.length === 0) {
           noteAppServerModelRequestPatchMiss("model_app_server_request_patch_skipped", {
             reason: "app_server_request_assets_missing",

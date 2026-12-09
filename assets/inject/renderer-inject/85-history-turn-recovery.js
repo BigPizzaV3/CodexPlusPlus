@@ -51,6 +51,8 @@
     const module = await loadOptionalCodexAppModule("app-initial-");
     if (!module) return null;
     const url = codexAppAssetUrl("app-initial-") || await codexAppAssetUrlFromScriptText("app-initial-");
+    // rspack 版（26.1201+）拿到的是模块袋，没有 app-initial 源码可解析；管理器也已挪到主进程，不在这里接管。
+    if (!url) return null;
     const parsed = new URL(url);
     if (parsed.protocol !== "app:" || parsed.hostname !== "-" || !/^\/assets\/app-initial-[^/]+\.js$/.test(parsed.pathname)) return null;
     const controller = new AbortController();
