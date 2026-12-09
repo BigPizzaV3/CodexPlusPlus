@@ -1600,6 +1600,8 @@
     "命令执行前先走权限审批流程。": "Route commands through permission approval before running.",
     "命令执行走审批": "Approve Command Execution",
     "命令输出、读文件等单次工具结果进上下文前截到多少 token。调小更省上下文，但模型可能看不到完整输出。": "Max tokens kept per tool output (command output, file reads, etc.) before entering context. Lower saves context, but the model may miss full output.",
+    "命名": "Titles",
+    "命名成员": "Title member",
     "品牌副标题": "Brand subtitle",
     "响应 MCP 工具列表变更": "React to MCP Tool List Changes",
     "回包处理超时": "Response handling timed out",
@@ -2090,6 +2092,7 @@
     "拓展项 id 不能为空": "Extension ID cannot be empty",
     "拦截危险命令": "Block dangerous commands",
     "拿不到远程开关时补开「替我审批」": "Restore \"Approve for me\" when remote flags are unavailable",
+    "指定后，Codex 自动命名、重新命名会话的请求固定发给该成员，普通对话不受影响；若该成员不可用会直接报错，避免静默转给其他成员。": "When set, Codex's requests to title or retitle conversations always go to this member; regular conversations are unaffected. If the member is unavailable, it returns an explicit error instead of falling back to another member.",
     "指定后，Codex++ 会在 config.toml 的 [memories] 中管理 extract_model 与 consolidation_model，并固定发给该成员；若该成员不可用会直接报错，避免静默转给其他成员。": "When set, Codex++ manages extract_model and consolidation_model under [memories] in config.toml and routes them exclusively to this member; if unavailable, it returns an explicit error instead of falling back to another member.",
     "按 skill 导入": "Imported as skill",
     "按一次开始录音，再按一次停止并插入文字。热键冲突会在保存时报告。": "Press once to start recording, and again to stop and insert text. Hotkey conflicts are reported on save.",
@@ -2770,6 +2773,7 @@
     "自动兼容": "Automatic compatibility",
     "自动压缩上下文中冗长的目录树与文件列表。": "Automatically trim verbose directory trees and file listings in context.",
     "自动压缩阈值": "Auto-compact threshold",
+    "自动命名模型": "Auto-title model",
     "自动拉起本地 Codex 常驻守护进程（daemon），加快客户端连接。": "Automatically start the Local Codex daemon to speed up client connections.",
     "自动清理旧 Worktree": "Auto-Clean Old Worktrees",
     "自动清理触发时最多保留多少个近期托管 worktree。": "Maximum number of recent managed Worktrees to keep when auto-cleanup runs.",
@@ -18486,7 +18490,9 @@ ${key} = ${value}`]);
         autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
         memoryRelayId: aggregate.memoryRelayId ?? "",
         memoryExtractModel: aggregate.memoryExtractModel ?? "",
-        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       };
     });
   }
@@ -18801,6 +18807,11 @@ ${key} = ${value}`]);
     );
     const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
     const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+    const titleRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.titleRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -18811,7 +18822,9 @@ ${key} = ${value}`]);
       autoReviewRelayId,
       memoryRelayId,
       memoryExtractModel,
-      memoryConsolidationModel
+      memoryConsolidationModel,
+      titleRelayId,
+      titleModel
     };
   }
   function clampAggregateWeight(value) {
@@ -18964,7 +18977,9 @@ ${key} = ${value}`]);
         autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
         memoryRelayId: aggregate.memoryRelayId ?? "",
         memoryExtractModel: aggregate.memoryExtractModel ?? "",
-        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       }
     };
   }
@@ -21852,6 +21867,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     else if (kind === "agg-memory-extract") codexPlusProviderUpdateAggregate({ memoryExtractModel: value });
     else if (kind === "agg-memory-consolidation") codexPlusProviderUpdateAggregate({ memoryConsolidationModel: value });
+    else if (kind === "agg-title") {
+      const current = codexPlusProviderAggregateConfig(codexPlusProviderPageState.draft).titleRelayId || "";
+      codexPlusProviderUpdateAggregate({ titleRelayId: value, titleModel: value === current ? undefined : "" });
+    }
+    else if (kind === "agg-title-model") codexPlusProviderUpdateAggregate({ titleModel: value });
     else if (kind === "agg-route-target") codexPlusProviderUpdateRoute(Number(trigger.dataset.aggRouteIndex), { profileId: value });
     if (kind.startsWith("agg-")) return renderCodexPlusProviderPage();
     // 本地服务页签：协议写进草稿（与输入框一样不重绘）；测试用模型只在点「测试」时读按钮上的值。
@@ -22126,6 +22146,37 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       ].join(""));
     }
 
+    // 命名成员（#3560）：Codex 自动命名 / 重新命名会话的请求只发给它。
+    let title = "";
+    if (memberOptions.length) {
+      const stripSuffix = (raw) => String(raw || "").trim().replace(/\[[^\]]*\]$/, "").trim();
+      const titleRelayId = aggregate.titleRelayId || "";
+      const titleCandidate = titleRelayId ? candidates.find((item) => item.id === titleRelayId) : null;
+      const titleDefault = titleCandidate ? stripSuffix(titleCandidate.model) : "";
+      const titleModels = titleCandidate ? [...new Set([
+        ...(titleDefault ? [titleDefault] : []),
+        ...String(titleCandidate.modelList || "").split(/[\r\n,]+/).map(stripSuffix).filter(Boolean),
+      ])] : [];
+      const current = String(aggregate.titleModel || "").trim();
+      let modelLine = "";
+      if (titleRelayId) {
+        if (titleModels.length) {
+          const opts = [["", titleDefault ? `跟随成员默认模型（${titleDefault}）` : "跟随成员默认模型"], ...titleModels.map((m) => [m, m])];
+          if (current && !titleModels.includes(current)) opts.push([current, current]);
+          modelLine = codexPlusProviderActionLine("自动命名模型", "", codexPlusProviderMenu("agg-title-model", current, opts, "自动命名模型"));
+        } else {
+          modelLine = codexPlusProviderActionLine("自动命名模型", "",
+            `<input type="text" class="codex-plus-provider-input" data-codex-provider-agg-title-model value="${escapeHtml(aggregate.titleModel || "")}" placeholder="${escapeHtml(titleDefault || "留空则跟随成员默认模型")}" spellcheck="false" aria-label="自动命名模型">`);
+        }
+      }
+      title = codexPlusProviderCard("命名", [
+        codexPlusProviderActionLine("命名成员",
+          "指定后，Codex 自动命名、重新命名会话的请求固定发给该成员，普通对话不受影响；若该成员不可用会直接报错，避免静默转给其他成员。",
+          codexPlusProviderMenu("agg-title", titleRelayId, [["", "不单独指定"], ...memberOptions], "命名成员")),
+        modelLine,
+      ].join(""));
+    }
+
     let routes = "";
     if (!modelMode) {
       const routeRows = (aggregate.routes || []).map((route, index) => {
@@ -22145,7 +22196,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         <div class="codex-plus-provider-agg-route-add"><button type="button" class="codex-plus-action-button" data-codex-provider-action="agg-route-add" ${aggregate.members.length ? "" : "disabled"}>+ 添加规则</button></div>`,
         "按模型名自动路由到指定成员；仅支持 * 通配符，数字越大越优先，chat/completions 协议不走路由。");
     }
-    return `${basic}${members}${defaults}${review}${memory}${routes}`;
+    return `${basic}${members}${defaults}${review}${memory}${title}${routes}`;
   }
 
   function codexPlusProviderPreviewKey(key) {
@@ -22805,6 +22856,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     if (target.dataset.codexProviderAggMemoryConsolidation !== undefined) {
       codexPlusProviderUpdateAggregate({ memoryConsolidationModel: target.value });
+      return;
+    }
+    if (target.dataset.codexProviderAggTitleModel !== undefined) {
+      codexPlusProviderUpdateAggregate({ titleModel: target.value });
       return;
     }
     const field = target.dataset.codexProviderField;

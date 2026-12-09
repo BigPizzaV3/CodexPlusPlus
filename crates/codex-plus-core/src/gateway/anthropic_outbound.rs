@@ -137,7 +137,7 @@ impl ResponsesSseToAnthropicSse {
             self.handle_block(&rest, &mut output);
         }
         if !self.finished {
-            self.fail_into(&mut output, "api_error", "上游在完成事件前结束了响应流");
+            self.fail_into(&mut output, "api_error", crate::launcher::STREAM_CUT_MESSAGE);
         }
         output.into_bytes()
     }

@@ -844,6 +844,16 @@ pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&
     }
 }
 
+/// 响应头之后上游断流（#3563）：这次已按成功把会话固定到了这个 Key，撤掉它，
+/// 下一次请求按策略重新选 Key。会话已经改固定到别的 Key 时不动。
+pub fn unpin_conversation(key: &KeyRef, conversation: &str) {
+    let mut state = lock();
+    let slot = (key.relay_id.clone(), conversation.to_string());
+    if state.sticky.get(&slot).is_some_and(|pinned| *pinned == key.key_id) {
+        state.sticky.remove(&slot);
+    }
+}
+
 pub(super) fn official_health_key(relay: &RelayProfile) -> (String, String) {
     (relay.id.clone(), account_key_id(relay, OFFICIAL_KEY_ID))
 }
@@ -1425,6 +1435,20 @@ mod tests {
         assert_eq!(keys[0].key.key_id, "b");
         let (keys, _) = order_keys(&relay, KeyRotationMode::Sticky, Some("conv-2"), now);
         assert_eq!(keys[0].key.key_id, "a");
+    }
+
+    #[test]
+    fn a_cut_off_stream_unpins_only_its_own_key() {
+        let relay = relay("kp-unpin", &[("a", "sk-a"), ("b", "sk-b")]);
+        let now = Instant::now();
+        let keys = expand_keys(&relay);
+        let (key_a, key_b) = (keys[0].key.clone(), keys[1].key.clone());
+        record_success(&key_b, "m", Some("conv-1"));
+        // 会话已经固定到 b：撤 a 的固定不影响它。
+        unpin_conversation(&key_a, "conv-1");
+        assert_eq!(order_keys(&relay, KeyRotationMode::Sticky, Some("conv-1"), now).0[0].key.key_id, "b");
+        unpin_conversation(&key_b, "conv-1");
+        assert_eq!(order_keys(&relay, KeyRotationMode::Sticky, Some("conv-1"), now).0[0].key.key_id, "a");
     }
 
     #[test]

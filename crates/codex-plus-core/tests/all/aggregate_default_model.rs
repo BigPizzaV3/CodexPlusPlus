@@ -71,6 +71,8 @@ fn missing_model_defaults_to_default_member_not_first_member() {
         memory_relay_id: String::new(),
         memory_extract_model: String::new(),
         memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     }];
     SettingsStore::new(settings_path.clone()).save(&settings).unwrap();
 

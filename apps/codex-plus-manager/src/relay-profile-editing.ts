@@ -903,6 +903,8 @@ export function normalizeAggregateProfilesFromRelayProfiles(profiles: RelayProfi
       memoryRelayId: aggregate.memoryRelayId ?? "",
       memoryExtractModel: aggregate.memoryExtractModel ?? "",
       memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+      titleRelayId: aggregate.titleRelayId ?? "",
+      titleModel: aggregate.titleModel ?? "",
     };
   });
 }
@@ -1256,6 +1258,12 @@ export function normalizeAggregateConfig(
   );
   const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
   const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+  // 命名成员同样必须是当前成员；成员被移出时一并清空命名成员与命名模型（#3560）。
+  const titleRelayId = normalizeAggregateDefaultRelayId(
+    aggregate?.titleRelayId,
+    new Set(members.map((member) => member.profileId)),
+  );
+  const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
   return {
     strategy: modelAggregationEnabled ? "failover" : strategy,
     modelAggregationEnabled,
@@ -1267,6 +1275,8 @@ export function normalizeAggregateConfig(
     memoryRelayId,
     memoryExtractModel,
     memoryConsolidationModel,
+    titleRelayId,
+    titleModel,
   };
 }
 
@@ -1456,6 +1466,8 @@ export function hydrateAggregateRelayProfile(profile: RelayProfile, aggregate: A
       memoryRelayId: aggregate.memoryRelayId ?? "",
       memoryExtractModel: aggregate.memoryExtractModel ?? "",
       memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+      titleRelayId: aggregate.titleRelayId ?? "",
+      titleModel: aggregate.titleModel ?? "",
     },
   };
 }

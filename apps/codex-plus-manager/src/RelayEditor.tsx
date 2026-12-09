@@ -3457,6 +3457,86 @@ function AggregateRelayProfileEditor({
           </div>
         );
       })() : null}
+      {routeTargetOptions.length ? (() => {
+        const stripModelSuffix = (raw: string) => raw.trim().replace(/\[[^\]]*\]$/, "").trim();
+        const titleRelayId = aggregate.titleRelayId ?? "";
+        const titleCandidate = titleRelayId
+          ? candidates.find((item) => item.id === titleRelayId)
+          : undefined;
+        const titleDefaultModel = titleCandidate ? stripModelSuffix(titleCandidate.model) : "";
+        const titleModels = titleCandidate
+          ? [...new Set([
+            ...(titleDefaultModel ? [titleDefaultModel] : []),
+            ...titleCandidate.modelList
+              .split(/[\r\n,]+/)
+              .map(stripModelSuffix)
+              .filter(Boolean),
+          ])]
+          : [];
+        const titleModel = (aggregate.titleModel ?? "").trim();
+        const updateTitleModel = (nextValue: string) => updateAggregate({ ...aggregate, titleModel: nextValue });
+        return (
+          <div className="aggregate-default-provider aggregate-memory-member">
+            <Field label={t("命名成员")}>
+              <AppSelect
+                label={t("命名成员")}
+                onChange={(value) => updateAggregate({
+                  ...aggregate,
+                  titleRelayId: value,
+                  titleModel: value === titleRelayId ? (aggregate.titleModel ?? "") : "",
+                })}
+                options={[
+                  { value: "", label: t("不单独指定"), hint: t("自动命名跟随普通对话的路由") },
+                  ...routeTargetOptions.map((option) => {
+                    const candidate = candidates.find((item) => item.id === option.value);
+                    const defaultModel = candidate ? stripModelSuffix(candidate.model) : "";
+                    return {
+                      value: option.value,
+                      label: option.label,
+                      hint: defaultModel ? tf("命名请求发给它，默认模型 {0}", [defaultModel]) : t("命名请求发给它"),
+                    };
+                  }),
+                ]}
+                value={titleRelayId}
+              />
+              {titleRelayId ? (
+                <div className="aggregate-memory-models">
+                  <Field label={t("自动命名模型")}>
+                    {titleModels.length ? (
+                      <AppSelect
+                        label={t("自动命名模型")}
+                        onChange={updateTitleModel}
+                        options={[
+                          {
+                            value: "",
+                            label: titleDefaultModel
+                              ? tf("跟随成员默认模型（{0}）", [titleDefaultModel])
+                              : t("跟随成员默认模型"),
+                          },
+                          ...titleModels.map((modelName) => ({ value: modelName, label: modelName })),
+                          ...(titleModel && !titleModels.includes(titleModel)
+                            ? [{ value: titleModel, label: titleModel }]
+                            : []),
+                        ]}
+                        value={titleModel}
+                      />
+                    ) : (
+                      <Input
+                        onChange={(event) => updateTitleModel(event.currentTarget.value)}
+                        placeholder={titleDefaultModel || t("留空则跟随成员默认模型")}
+                        value={aggregate.titleModel ?? ""}
+                      />
+                    )}
+                  </Field>
+                </div>
+              ) : null}
+              <p className="field-hint">
+                {t("指定后，Codex 自动命名、重新命名会话的请求固定发给该成员，普通对话不受影响；若该成员不可用会直接报错，避免静默转给其他成员。")}
+              </p>
+            </Field>
+          </div>
+        );
+      })() : null}
       {!modelMode ? <div className="aggregate-routes">
         <div className="aggregate-routes-head">
           <div>

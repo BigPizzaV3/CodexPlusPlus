@@ -516,7 +516,7 @@ async fn gateway_end_to_end() {
     assert_eq!(detail["model"], "claude-sonnet-5", "{failed}");
     assert_eq!(detail["upstreamModel"], "deepseek-v4-pro", "{failed}");
     assert_eq!(detail["path"], "/gw/claude/v1/messages", "{failed}");
-    assert_eq!(detail["error"], "上游在完成事件前结束了响应流", "{failed}");
+    assert!(detail["error"].as_str().is_some_and(|e| e.starts_with("上游在完成事件前结束了响应流")), "{failed}");
     assert_eq!(detail["upstreamError"], "上游缺少完成事件", "{failed}");
     assert!(!failed.to_string().contains("sk-chat"), "诊断日志不能带上游 Key：{failed}");
     assert!(!failed.to_string().contains(token), "诊断日志不能带网关 token：{failed}");

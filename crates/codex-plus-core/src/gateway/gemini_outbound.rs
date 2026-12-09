@@ -98,7 +98,7 @@ impl ResponsesSseToGeminiSse {
             self.handle_event(&kind, &event, &mut output);
         }
         if !self.finished {
-            self.fail_into(&mut output, 500, "上游在完成事件前结束了响应流");
+            self.fail_into(&mut output, 500, crate::launcher::STREAM_CUT_MESSAGE);
         }
         output.into_bytes()
     }

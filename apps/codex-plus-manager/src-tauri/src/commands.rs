@@ -9942,6 +9942,58 @@ pub fn clear_request_logs() -> CommandResult<Value> {
     }
 }
 
+/// 在文件管理器里显示日志文件（#3567）：`request` 是请求日志，`diagnostic` 是诊断日志（codex-plus.log）。
+/// 报问题时要附日志片段，用户常常不知道文件在哪。
+#[tauri::command]
+pub fn reveal_log_file(kind: String) -> CommandResult<Value> {
+    let path = match kind.as_str() {
+        "request" => codex_plus_core::request_log::request_log_path(),
+        "diagnostic" => codex_plus_core::diagnostic_log::diagnostic_log_path(),
+        _ => return failed("未知的日志类型。", json!({ "kind": kind })),
+    };
+    let result = (|| -> anyhow::Result<()> {
+        // 文件还没写过时打开所在目录。
+        let target = if path.exists() {
+            path.clone()
+        } else {
+            path.parent()
+                .filter(|dir| dir.exists())
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| anyhow::anyhow!("{} 还不存在", path.display()))?
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = std::process::Command::new("open");
+            if target.is_file() {
+                command.arg("-R");
+            }
+            command.arg(&target).status()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let native: std::path::PathBuf = target.components().collect();
+            use std::os::windows::process::CommandExt;
+            let mut command = std::process::Command::new("explorer");
+            command.creation_flags(codex_plus_core::windows_create_no_window());
+            if native.is_file() {
+                command.arg("/select,");
+            }
+            command.arg(native).status()?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let dir = if target.is_file() { target.parent().unwrap_or(&target) } else { &target };
+            std::process::Command::new("xdg-open").arg(dir).status()?;
+        }
+        Ok(())
+    })();
+    let payload = json!({ "kind": kind, "path": path.display().to_string() });
+    match result {
+        Ok(()) => ok("已在文件管理器中显示。", payload),
+        Err(error) => failed(&format!("打开日志位置失败：{error}"), payload),
+    }
+}
+
 #[tauri::command]
 pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
     if codex_plus_core::request_log::cancel_live_request(&id) {
@@ -14218,6 +14270,8 @@ base_url = "https://example.invalid/v1"
                 memory_relay_id: String::new(),
                 memory_extract_model: String::new(),
                 memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14257,6 +14311,8 @@ base_url = "https://example.invalid/v1"
                 memory_relay_id: String::new(),
                 memory_extract_model: String::new(),
                 memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14318,6 +14374,8 @@ base_url = "https://example.invalid/v1"
                 memory_relay_id: String::new(),
                 memory_extract_model: String::new(),
                 memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };

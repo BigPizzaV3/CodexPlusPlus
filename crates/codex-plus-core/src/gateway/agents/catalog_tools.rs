@@ -249,8 +249,14 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let user_config = sources
         .iter()
         .find_map(|text| patch_entry_config(text, "llm-pi-ai"));
+    // 上一次接入写下的块：用户手写在我们这条路由上的 retryPolicy 等字段要带过去（#3566）。
+    let previous_config = before
+        .as_deref()
+        .and_then(|text| split_marked_repairable(text, &path).ok())
+        .and_then(|(_, inside)| inside)
+        .and_then(|inside| patch_entry_config(&inside, "llm-pi-ai"));
 
-    let block = dsh_block(wiring, user_config.as_deref());
+    let block = dsh_block_with(wiring, user_config.as_deref(), previous_config.as_deref());
     let mut text = if before.is_none() {
         DSH_HEAD.to_string()
     } else {
@@ -426,7 +432,37 @@ fn dsh_model_names(models: &[super::ModelEntry]) -> Vec<String> {
     resolved
 }
 
+#[cfg(test)]
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
+    dsh_block_with(wiring, user_config, None)
+}
+
+/// pi-ai 路由上由 Codex++ 管的字段，每次接入按目录重写。路由上的其它字段（`retryPolicy`、
+/// `streamIdleTimeoutMs`、`defaultInput` 等路由级配置）是用户的，接入时原样保留（#3566）。
+const DSH_MANAGED_ROUTE_KEYS: &[&str] =
+    &["displayName", "apiKeyEnv", "api", "baseURL", "models", "reasoning"];
+
+/// 用户写在我们这条路由上的非托管字段：(键名, 去掉缩进的整段 YAML)。
+/// 块外 / profile 里的配置优先于上一次接入块里的同名字段。
+fn dsh_route_extras(sources: &[Option<&str>]) -> Vec<(String, String)> {
+    let mut extras: Vec<(String, String)> = Vec::new();
+    for source in sources.iter().flatten() {
+        for (key, text) in yaml_grandchild_entries(source, "providers", PROVIDER_ID) {
+            if DSH_MANAGED_ROUTE_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            extras.retain(|(existing, _)| *existing != key);
+            extras.push((key, text));
+        }
+    }
+    extras
+}
+
+fn dsh_block_with(
+    wiring: &Wiring,
+    user_config: Option<&str>,
+    previous_config: Option<&str>,
+) -> String {
     let display_names = dsh_model_names(&wiring.models);
     let models: Vec<Value> = wiring
         .models
@@ -502,8 +538,13 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
     if let Some(level) = default_effort {
         route["reasoning"] = json!(level);
     }
+    let extras = dsh_route_extras(&[previous_config, user_config]);
     let mut config = YamlDoc::parse(user_config.unwrap_or_default());
     yaml_set_child(&mut config, "providers", PROVIDER_ID, Some(&route));
+    if !extras.is_empty() {
+        let text: String = extras.into_iter().map(|(_, text)| text).collect();
+        yaml_extend_child(&mut config, "providers", PROVIDER_ID, &text);
+    }
 
     let mut out = format!(
         "{DSH_BEGIN_LINE}\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n"
@@ -2154,6 +2195,96 @@ fn yaml_set_child(doc: &mut YamlDoc, top: &str, child: &str, value: Option<&Valu
     doc.set_block(top, strip_trailing_comments(&out.concat()));
 }
 
+/// YAML 顶层映射 `top` 下二级键 `child`（块状映射）的各个子键：(键名, 去掉缩进后的整段文本)。
+/// 子键后面的列表项、更深的行、空行与注释都算在它那一段里。找不到或不是块状映射时为空。
+fn yaml_grandchild_entries(text: &str, top: &str, child: &str) -> Vec<(String, String)> {
+    let doc = YamlDoc::parse(text);
+    let Some(block) = doc.block(top) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let Some(start) = (1..lines.len()).find(|&index| {
+        let line = lines[index];
+        is_content(line)
+            && leading_spaces(line) > 0
+            && line_key(line.trim_start()).as_deref() == Some(child)
+    }) else {
+        return Vec::new();
+    };
+    if !line_value(lines[start].trim_start()).is_empty() {
+        return Vec::new();
+    }
+    let width = leading_spaces(lines[start]);
+    let body: Vec<&str> = lines[start + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| !is_content(line) || leading_spaces(line) > width)
+        .collect();
+    let Some(sub) = body
+        .iter()
+        .find(|line| is_content(line))
+        .map(|line| leading_spaces(line))
+    else {
+        return Vec::new();
+    };
+    let pad = " ".repeat(sub);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in body {
+        if is_content(line)
+            && leading_spaces(line) == sub
+            && !line.trim_start().starts_with('-')
+            && let Some(key) = line_key(line.trim_start())
+        {
+            entries.push((key, String::new()));
+        }
+        if let Some((_, text)) = entries.last_mut() {
+            text.push_str(line.strip_prefix(pad.as_str()).unwrap_or(line.trim_start()));
+        }
+    }
+    for (_, text) in &mut entries {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    entries
+}
+
+/// 在 YAML 顶层映射 `top` 下二级键 `child` 的末尾追加子键文本（`extra` 不带缩进）。
+/// `child` 由 [`yaml_set_child`] 刚写过，是块状映射。
+fn yaml_extend_child(doc: &mut YamlDoc, top: &str, child: &str, extra: &str) {
+    let Some(block) = doc.block(top).map(str::to_string) else {
+        return;
+    };
+    let lines: Vec<&str> = block.split_inclusive('\n').collect();
+    let Some(start) = (1..lines.len()).find(|&index| {
+        let line = lines[index];
+        is_content(line)
+            && leading_spaces(line) > 0
+            && line_key(line.trim_start()).as_deref() == Some(child)
+    }) else {
+        return;
+    };
+    let width = leading_spaces(lines[start]);
+    let mut last = start;
+    for (index, line) in lines.iter().enumerate().skip(start + 1) {
+        if !is_content(line) {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent > width || (indent == width && line.trim_start().starts_with('-')) {
+            last = index;
+        } else {
+            break;
+        }
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    if !out[last].ends_with('\n') {
+        out[last].push('\n');
+    }
+    out.insert(last + 1, indent_lines(extra, width + 2));
+    doc.set_block(top, strip_trailing_comments(&out.concat()));
+}
+
 /// 补丁列表（顶层数组）里 id 为 `id` 的最后一条的 `config` 子块，去掉 4 格缩进后的文本。
 /// 没有这条、没有 `config` 或 `config` 写成行内形式时为 `None`。
 fn patch_entry_config(text: &str, id: &str) -> Option<String> {
@@ -2412,6 +2543,46 @@ mod tests {
         );
         // profile 自己的补丁层不动
         assert!(!files.contains_key(".dsh/profiles/desktop/cordis.patch.yml"));
+    }
+
+    /// 路由按字段合并（#3566）：用户写在 codexplus 路由上的 retryPolicy 等字段每次接入都保留，
+    /// Codex++ 管的字段（baseURL、models 等）照目录重写，再接入一次内容不变。
+    #[test]
+    fn dsh_keeps_user_fields_on_its_route() {
+        let home = Home::new();
+        let path = home.put(".dsh/cordis.patch.yml", "- id: ui-chat\n  config:\n    usage: compact\n");
+        let first = home.connect(&DSH);
+        let layer = first[".dsh/cordis.patch.yml"].clone();
+        assert!(layer.contains("        displayName:"), "{layer}");
+        let edited = layer.replacen(
+            "        displayName:",
+            "        retryPolicy:\n          maxRetries: 5\n          codes:\n            - TRANSPORT\n        displayName:",
+            1,
+        );
+        std::fs::write(&path, &edited).unwrap();
+        let second = home.connect(&DSH);
+        let rewritten = &second[".dsh/cordis.patch.yml"];
+        assert!(
+            rewritten.contains("        retryPolicy:\n          maxRetries: 5\n          codes:\n            - TRANSPORT\n"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("        baseURL: \"http://127.0.0.1:57321/gw/dsh/v1\"\n"), "{rewritten}");
+        assert_eq!(rewritten.matches("retryPolicy:").count(), 1, "{rewritten}");
+        // 再接入一次：字段还在，内容不再变化。
+        std::fs::write(&path, rewritten).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
+
+        // profile 层里同一条路由上的字段也带上；托管字段以 Codex++ 为准。
+        let profile = Home::new();
+        profile.put(
+            ".dsh/profiles/desktop/cordis.patch.yml",
+            "- id: llm-pi-ai\n  config:\n    providers:\n      codexplus:\n        baseURL: http://old/v1\n        streamIdleTimeoutMs: 90000\n        models:\n          - id: stale\n",
+        );
+        let files = profile.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.contains("        streamIdleTimeoutMs: 90000\n"), "{layer}");
+        assert!(!layer.contains("http://old/v1"), "{layer}");
+        assert!(!layer.contains("id: stale"), "{layer}");
     }
 
     #[test]

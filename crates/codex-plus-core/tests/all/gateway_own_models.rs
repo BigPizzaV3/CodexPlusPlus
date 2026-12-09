@@ -355,6 +355,8 @@ fn codex_own_models_skip_a_previous_aggregate() {
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         active_relay_id: "codex-plus-gateway".into(),
         ..BackendSettings::default()

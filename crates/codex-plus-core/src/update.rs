@@ -393,44 +393,85 @@ where
         percent: total_bytes.filter(|total| *total > 0).map(|_| 0.0),
         elapsed_ms: 0,
     });
+    let client = update_http_client()?;
+    let mut response = response;
     let mut bytes = Vec::new();
     let mut downloaded_bytes = 0_u64;
     let mut last_percent_bucket = -1_i32;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "update.download.body_failed",
-                    json!({
-                        "version": release.version,
-                        "assetName": release.asset_name,
-                        "downloadedBytes": downloaded_bytes,
-                        "elapsedMs": download_started.elapsed().as_millis() as u64,
-                        "error": error.to_string()
-                    }),
-                );
-                return Err(anyhow::anyhow!("读取安装包失败：{error}"));
+    let mut resumes = 0_u32;
+    loop {
+        let mut stream = response.bytes_stream();
+        let mut failure = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            };
+            downloaded_bytes += chunk.len() as u64;
+            bytes.extend_from_slice(&chunk);
+            let percent = total_bytes
+                .filter(|total| *total > 0)
+                .map(|total| (downloaded_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
+            let percent_bucket = percent.map(|value| value.floor() as i32).unwrap_or(-1);
+            let finished_known_total = total_bytes.is_some_and(|total| downloaded_bytes >= total);
+            if percent.is_none() || percent_bucket > last_percent_bucket || finished_known_total {
+                last_percent_bucket = percent_bucket;
+                on_progress(UpdateProgress {
+                    stage: UpdateStage::Downloading,
+                    downloaded_bytes,
+                    total_bytes,
+                    percent,
+                    elapsed_ms: download_started.elapsed().as_millis() as u64,
+                });
             }
-        };
-        downloaded_bytes += chunk.len() as u64;
-        bytes.extend_from_slice(&chunk);
-        let percent = total_bytes
-            .filter(|total| *total > 0)
-            .map(|total| (downloaded_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0));
-        let percent_bucket = percent.map(|value| value.floor() as i32).unwrap_or(-1);
-        let finished_known_total = total_bytes.is_some_and(|total| downloaded_bytes >= total);
-        if percent.is_none() || percent_bucket > last_percent_bucket || finished_known_total {
-            last_percent_bucket = percent_bucket;
-            on_progress(UpdateProgress {
-                stage: UpdateStage::Downloading,
-                downloaded_bytes,
-                total_bytes,
-                percent,
-                elapsed_ms: download_started.elapsed().as_millis() as u64,
-            });
         }
+        let Some(error) = failure else {
+            break;
+        };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.download.body_failed",
+            json!({
+                "version": release.version,
+                "assetName": release.asset_name,
+                "downloadedBytes": downloaded_bytes,
+                "resumes": resumes,
+                "elapsedMs": download_started.elapsed().as_millis() as u64,
+                "error": error
+            }),
+        );
+        // 网络慢或不稳时下载会在半途断开（或撞上单次请求的总超时），报
+        // 「error decoding response body」（#3567）。从已下载的位置断点续传，不从头再来。
+        let mut reopened = None;
+        while reopened.is_none() && resumes < UPDATE_DOWNLOAD_RESUMES {
+            resumes += 1;
+            tokio::time::sleep(Duration::from_secs(u64::from(resumes).min(5))).await;
+            reopened = resume_download(&client, url, downloaded_bytes).await;
+        }
+        let Some((next, restarted)) = reopened else {
+            return Err(anyhow::anyhow!(
+                "读取安装包失败：{error}（已断点续传 {resumes} 次仍未完成，请检查网络或代理后重试）"
+            ));
+        };
+        if restarted {
+            // 服务器不支持续传、整包重新发：丢掉已下载的部分。
+            bytes.clear();
+            downloaded_bytes = 0;
+            last_percent_bucket = -1;
+        }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.download.resumed",
+            json!({
+                "version": release.version,
+                "assetName": release.asset_name,
+                "fromBytes": downloaded_bytes,
+                "restarted": restarted,
+                "resumes": resumes
+            }),
+        );
+        response = next;
     }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "update.download.completed",
@@ -479,6 +520,27 @@ where
         }),
     );
     Ok((installer_path, downloaded_bytes, total_bytes))
+}
+
+/// 安装包下载半途断开时最多断点续传几次。
+const UPDATE_DOWNLOAD_RESUMES: u32 = 5;
+
+/// 从 `offset` 字节处续传。返回新的响应，以及服务器是否忽略了 Range、整包重新发送。
+async fn resume_download(
+    client: &reqwest::Client,
+    url: &str,
+    offset: u64,
+) -> Option<(reqwest::Response, bool)> {
+    let mut request = client.get(url);
+    if offset > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    }
+    let response = request.send().await.ok()?.error_for_status().ok()?;
+    match response.status() {
+        reqwest::StatusCode::PARTIAL_CONTENT if offset > 0 => Some((response, false)),
+        status if status.is_success() => Some((response, offset > 0)),
+        _ => None,
+    }
 }
 
 fn update_http_client() -> anyhow::Result<reqwest::Client> {
@@ -959,6 +1021,61 @@ mod tests {
             .iter()
             .any(|progress| progress.stage == UpdateStage::Downloading && progress.downloaded_bytes > 0));
         assert_eq!(observed.last().map(|progress| progress.stage), Some(UpdateStage::Writing));
+    }
+
+    /// #3567：下载半途断开时按 Range 从断点续传，拼出完整安装包。
+    #[tokio::test]
+    async fn interrupted_download_resumes_from_the_received_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = b"fake-installer-payload-that-gets-cut-in-half".to_vec();
+        let body_for_server = body.clone();
+        let split = body.len() / 2;
+        let server = std::thread::spawn(move || {
+            // 第一次：声明完整长度，只发一半就断开。
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = first.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_for_server.len()
+            );
+            first.write_all(header.as_bytes()).unwrap();
+            first.write_all(&body_for_server[..split]).unwrap();
+            first.flush().unwrap();
+            drop(first);
+            // 第二次：必须带 Range，从断点发剩下的部分。
+            let (mut second, _) = listener.accept().unwrap();
+            let read = second.read(&mut request).unwrap();
+            let text = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            assert!(text.contains(&format!("range: bytes={split}-")), "{text}");
+            let rest = &body_for_server[split..];
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {split}-{}/{}\r\nConnection: close\r\n\r\n",
+                rest.len(),
+                body_for_server.len() - 1,
+                body_for_server.len()
+            );
+            second.write_all(header.as_bytes()).unwrap();
+            second.write_all(rest).unwrap();
+        });
+
+        let release = Release {
+            version: "v9.9.9".to_string(),
+            url: String::new(),
+            body: String::new(),
+            asset_name: Some("CodexPlusPlus-9.9.9-windows-x64-setup.exe".to_string()),
+            asset_url: Some(format!("http://{address}/installer.exe")),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let (written_path, downloaded, total) =
+            download_release_asset_with_progress(&release, directory.path(), &mut |_| {})
+                .await
+                .unwrap();
+        server.join().unwrap();
+        assert_eq!(downloaded, body.len() as u64);
+        assert_eq!(total, Some(body.len() as u64));
+        assert_eq!(std::fs::read(&written_path).unwrap(), body);
     }
 
     fn assets_from_names(names: &[&str]) -> Vec<(String, String)> {

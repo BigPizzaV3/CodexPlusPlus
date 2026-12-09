@@ -16,6 +16,7 @@ use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
 mod local_compaction;
+mod responses_tool_retry;
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
@@ -853,11 +854,23 @@ async fn read_responses_stream_for_buffering(
         }
         let chunk = match tokio::time::timeout(remaining, upstream.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            // 没见到终态就 EOF / 读流出错：上游半途断流。整段缓冲时还没向客户端写出任何字节，
+            // 记成可重试的终态失败，交给「请求避震」重发（#3563）；不能当成正常结束。
+            Ok(Ok(None)) | Ok(Err(_)) => {
                 return BufferedResponsesStream::Complete {
                     body: buffered,
                     first_output_at_ms,
-                    terminal_failure: None,
+                    terminal_failure: Some((
+                        Some(STREAM_INCOMPLETE_CODE.to_string()),
+                        Some("upstream stream ended before response.completed".to_string()),
+                    )),
+                };
+            }
+            // 等满了整段缓冲时限：上游还在输出，已读部分作为前缀接着流式转发，不截断。
+            Err(_) => {
+                return BufferedResponsesStream::Overflow {
+                    prefix: buffered,
+                    first_output_at_ms,
                 };
             }
         };
@@ -1279,11 +1292,17 @@ fn stream_failure_detail(code: Option<&str>, message: Option<&str>) -> String {
 
 /// 流内终态失败是否值得重试。只认容量/过载，避免把上下文超限等永久错误重放；
 /// 额度耗尽、登录失效即使文案里带 overloaded 也不重试。
+/// 整段缓冲读到 EOF 却没有终态事件时记的失败码（#3563）。
+const STREAM_INCOMPLETE_CODE: &str = "stream_incomplete";
+
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
     if failure_is_quota_or_auth(code, message) {
         return false;
     }
     let code = code.unwrap_or("").trim().to_ascii_lowercase();
+    if code == STREAM_INCOMPLETE_CODE {
+        return true;
+    }
     // 官方至少见过两种拼法：server_overloaded 与 server_is_overloaded；
     // 其它上游也会用 capacity / overloaded 系列 code。
     if code.contains("overload")
@@ -4364,12 +4383,20 @@ async fn open_responses_proxy_request_once(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    // 聚合指定了审批成员（#2703）或记忆成员（#3539）时，对应托管模型先按指定成员解析，
+    // 聚合指定了审批成员（#2703）、记忆成员（#3539）或命名成员（#3560）时，对应请求先按指定成员解析，
     // 不再交给默认成员 / 轮转（不可用时直接 400 报错，绝不静默改派）。
     let aggregate_model = match if forced.is_some() {
         Ok(None)
     } else {
         crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model)
+            .and_then(|binding| match binding {
+                Some(binding) => Ok(Some(binding)),
+                None => crate::aggregate_catalog::resolve_title_member(
+                    &settings,
+                    &source_model,
+                    &request_json,
+                ),
+            })
             .and_then(|binding| match binding {
                 Some(binding) => Ok(Some(binding)),
                 None => crate::aggregate_catalog::resolve_memory_member(&settings, &source_model),
@@ -4516,6 +4543,8 @@ async fn open_responses_proxy_request_once(
     let mut reasoning_content_retried = false;
     // 上游明确拒收别家签发的压缩检查点、已生成文字交接后重发过（#3533）：每个请求最多一次。
     let mut foreign_compaction_handoff_retried = false;
+    // 聚合中转在 200 流里偶发拒收 image_gen 命名空间工具（#3565）：同一成员内原样重发、再去掉生图工具重发。
+    let mut tool_retry = responses_tool_retry::ResponsesToolRetry::default();
     let mut request_trace = crate::request_log::RequestTrace {
         model: source_model.clone(),
         ..Default::default()
@@ -4531,6 +4560,9 @@ async fn open_responses_proxy_request_once(
         let attempt = candidate_index;
         candidate_index += 1;
         let relay = relays[attempt].clone();
+        // 工具拒收重发：直接用上一次实际发出的请求体，不再过中间件和兼容改写，免得改写两遍。
+        let tool_replay = tool_retry.begin_attempt(attempt);
+        let replaying_tool_request = tool_replay.is_some();
         request_attempt += 1;
         if let Some(id) = live_request_id {
             crate::request_log::update_running_retry(
@@ -4878,7 +4910,9 @@ async fn open_responses_proxy_request_once(
         {
             upstream_context["__credential"] = json!({ "apiKey": relay.api_key.trim(), "protocol": relay.protocol });
         }
-        if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
+        if let Some(body) = tool_replay {
+            upstream_body = body;
+        } else if let Err(reason) = crate::extension_gateway::apply_upstream_request(&mut upstream_body, request_path, upstream_context)
         .await
         {
             return Ok(extension_rejected_response(&reason)?);
@@ -4960,7 +4994,8 @@ async fn open_responses_proxy_request_once(
                     &relay.id, &builder.build()?, &upstream_body, &user_agent,
                 ));
             }
-            if key.as_ref().is_some_and(crate::responses_exec_transport::cached)
+            if !replaying_tool_request
+                && key.as_ref().is_some_and(crate::responses_exec_transport::cached)
                 && let Ok(adapted) = crate::responses_exec::adapt_request(upstream_body.clone())
             {
                 upstream_body = adapted;
@@ -5705,6 +5740,8 @@ async fn open_responses_proxy_request_once(
         let reasoning_content_watch = foreign_reasoning_handled
             && !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
+        // 只在直连中转时启用：经网关转发的请求由网关那一跳处理，官方账号成员不会这样拒收。
+        let tool_rejection_watch = !via_gateway && !official_member && tool_retry.can_retry();
         let mut stream_prefix = Vec::new();
         if is_stream
             && (200..300).contains(&status_code)
@@ -5721,6 +5758,16 @@ async fn open_responses_proxy_request_once(
                     first_output_at_ms,
                     terminal_failure,
                 } => {
+                    // 整段缓冲：还没向 Codex 写出任何字节，流内拒收工具声明（#3565）就对同一成员重发。
+                    if tool_rejection_watch
+                        && let Some((code, message)) = terminal_failure.as_ref()
+                        && let Some(action) =
+                            tool_retry.prepare(&mut upstream_body, code.as_deref(), message.as_deref())
+                    {
+                        record_responses_tool_retry(&relay, action, request_attempt, &mut retry_reasons);
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
                     if let Some(first_output_at_ms) = first_output_at_ms {
                         request_trace.first_output_at_ms = Some(first_output_at_ms);
                     }
@@ -5872,7 +5919,8 @@ async fn open_responses_proxy_request_once(
             && (auto_retry.is_some()
                 || foreign_compaction_stream_watch
                 || foreign_stream_watch
-                || reasoning_content_watch)
+                || reasoning_content_watch
+                || tool_rejection_watch)
         {
             // 重试预算已用尽时再缓冲没有收益，直接退回旧提交时机，
             // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容 / 推理明文预读时，
@@ -5904,6 +5952,15 @@ async fn open_responses_proxy_request_once(
                     message,
                     first_output_at_ms,
                 } => {
+                    // 预读还没提交给 Codex：流内拒收工具声明（#3565）就对同一成员重发。
+                    if tool_rejection_watch
+                        && let Some(action) =
+                            tool_retry.prepare(&mut upstream_body, code.as_deref(), message.as_deref())
+                    {
+                        record_responses_tool_retry(&relay, action, request_attempt, &mut retry_reasons);
+                        candidate_index = attempt;
+                        continue 'request_attempts;
+                    }
                     // 预读还没提交给 Codex：流内拒收推理明文（#2917）就清空后对同一候选重发。
                     if reasoning_content_watch
                         && crate::foreign_reasoning::is_reasoning_content_stream_failure(
@@ -6101,6 +6158,26 @@ fn log_foreign_compaction_dropped(
 
 /// 把重试原因写进请求日志轨迹。去掉过别家压缩上下文时追加
 /// [`crate::foreign_reasoning::COMPACTION_DROPPED_REASON`]，它只是说明，不计入自动重试次数。
+/// 工具拒收重发记进请求日志的重试原因和诊断日志（#3565）。
+fn record_responses_tool_retry(
+    relay: &crate::settings::RelayProfile,
+    action: responses_tool_retry::ToolRetryAction,
+    request_attempt: usize,
+    retry_reasons: &mut Vec<String>,
+) {
+    let reason = action.reason();
+    retry_reasons.push(reason.to_string());
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "protocol_proxy.responses_tool_retry",
+        json!({
+            "relayId": relay.id,
+            "relayName": relay.name,
+            "requestAttempt": request_attempt,
+            "reason": reason,
+        }),
+    );
+}
+
 fn fill_retry_trace(
     trace: &mut crate::request_log::RequestTrace,
     retry_reasons: &[String],
@@ -14112,6 +14189,8 @@ mod unlisted_model_mapping_tests {
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }];
         // 聚合有自己的按成员归因与「不做静默改派」策略，不在此映射。
         assert_eq!(unlisted_model_replacement(&settings, "gpt-5.4"), None);
@@ -14587,6 +14666,8 @@ mod proxy_auto_retry_tests {
             Some("capacity field is invalid")
         ));
         assert!(stream_failure_is_retryable(Some("server_overloaded"), None));
+        // 整段缓冲读到 EOF 没有终态：还没写给客户端，可以重发（#3563）。
+        assert!(stream_failure_is_retryable(Some(STREAM_INCOMPLETE_CODE), None));
     }
 
     #[test]

@@ -62,6 +62,14 @@ impl GatewayUpstream {
         self.status_code()
             .is_some_and(|status| (200..300).contains(&status))
     }
+
+    fn is_stream(&self) -> bool {
+        match self {
+            GatewayUpstream::Pipeline(response) => response.is_stream,
+            GatewayUpstream::Native(response) => response.is_stream,
+            GatewayUpstream::Cooling(_) => false,
+        }
+    }
 }
 
 /// 客户端带来的 Anthropic 原始请求，只在 Claude Code 入口存在。
@@ -353,6 +361,12 @@ async fn open_candidates(
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
                     // （同一家的 Key 粘性、模型组记住的成员都保持原样）。
                     key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
+                    // 流式响应头 200 只说明连上了：流读完时再核对一次，半途断流要补记失败（#3563）。
+                    if upstream.is_stream()
+                        && let Some(id) = request.live_request_id
+                    {
+                        watch_stream(id, plan, candidate, conversation, deferred.is_empty());
+                    }
                     crate::gateway::speed::record(
                         &candidate.relay.id,
                         &candidate.upstream_model,
@@ -509,6 +523,130 @@ pub(crate) fn record_key_failure(
         disable_on_auth_error,
         Instant::now(),
     )
+}
+
+/// 已经按「响应头 200」记了成功、还在转发中的流式请求（按请求日志 id）。
+///
+/// 流读完时由 [`settle_stream`] 核对：上游半途断流（没有完成事件、读流出错、空闲超时）
+/// 要补记成 Key 失败，进冷却 / 熔断，并撤掉刚写下的会话粘性，免得下一次请求接着
+/// 粘到这条刚断流的线路上（#3563）。WS 路径在收到生成终态时自己记账，不走这里。
+struct StreamWatch {
+    key: key_pool::KeyRef,
+    upstream_model: String,
+    disable_on_auth_error: bool,
+    key_conversation: Option<String>,
+    group: Option<(String, String)>,
+    since: Instant,
+}
+
+/// 同时在转发的流不会很多；没有收尾（静默日志、进程内测试）的条目过一小时清掉。
+const STREAM_WATCH_TTL: Duration = Duration::from_secs(60 * 60);
+
+fn stream_watches() -> &'static std::sync::Mutex<std::collections::HashMap<String, StreamWatch>> {
+    static WATCHES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, StreamWatch>>,
+    > = std::sync::OnceLock::new();
+    WATCHES.get_or_init(Default::default)
+}
+
+fn watch_stream(
+    live_request_id: &str,
+    plan: &RoutePlan,
+    candidate: &GatewayCandidate,
+    key_conversation: Option<&str>,
+    remembered_route: bool,
+) {
+    let id = live_request_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    let group = remembered_route
+        .then(|| plan.group_id.clone().zip(plan.conversation.clone()))
+        .flatten();
+    let now = Instant::now();
+    let mut watches = stream_watches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    watches.retain(|_, watch| now.duration_since(watch.since) < STREAM_WATCH_TTL);
+    watches.insert(
+        id.to_string(),
+        StreamWatch {
+            key: candidate.key.clone(),
+            upstream_model: candidate.upstream_model.clone(),
+            disable_on_auth_error: plan.disable_on_auth_error,
+            key_conversation: key_conversation.map(str::to_string),
+            group,
+            since: now,
+        },
+    );
+}
+
+/// 请求日志里的流结果是不是「上游半途断流」：没有完成事件、读流出错、空闲超时。
+///
+/// 上游自己在流里给出的终态（错误事件、incomplete）和本地取消不算：那不是这条线路坏了。
+pub(crate) fn stream_cut_off(outcome: &str) -> bool {
+    let outcome = outcome.trim();
+    if outcome.is_empty()
+        || matches!(
+            outcome,
+            "ok" | "failed" | "incomplete" | "exec stream failed" | "上游返回了流式错误事件"
+        )
+        || outcome.contains("取消")
+        || outcome.contains("客户端")
+    {
+        return false;
+    }
+    let lower = outcome.to_ascii_lowercase();
+    outcome == "上游缺少完成事件"
+        || outcome.contains("完成事件前结束")
+        || outcome.contains("message_stop 之前结束")
+        || outcome.starts_with("上游响应流空闲超时")
+        || lower.contains("error decoding response body")
+        || lower.contains("error reading a body")
+        || lower.contains("body error")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("unexpected eof")
+}
+
+/// 请求日志收尾时调用：流正常结束什么都不做，半途断流补记 Key 失败并撤掉粘性。
+pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome: Option<&str>) {
+    let Some(watch) = stream_watches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(live_request_id.trim())
+    else {
+        return;
+    };
+    if success || !stream_outcome.is_some_and(stream_cut_off) {
+        return;
+    }
+    record_key_failure(
+        &watch.key,
+        &watch.upstream_model,
+        &FailureClass::ServerError,
+        watch.disable_on_auth_error,
+    );
+    crate::gateway::speed::record_failure(&watch.key.relay_id, &watch.upstream_model);
+    if let Some(conversation) = watch.key_conversation.as_deref() {
+        key_pool::unpin_conversation(&watch.key, conversation);
+    }
+    if let Some((group, conversation)) = &watch.group {
+        crate::gateway::route::forget_answer(
+            group,
+            conversation,
+            &watch.key.relay_id,
+            &watch.upstream_model,
+        );
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.stream_cut_off",
+        serde_json::json!({
+            "relayId": watch.key.relay_id,
+            "upstreamModel": watch.upstream_model,
+            "outcome": stream_outcome,
+        }),
+    );
 }
 
 /// 所有 Key 都在冷却时，最早恢复的那个最多等这么久（#2802）。
@@ -1206,5 +1344,86 @@ mod limit_tests {
             queue_reason(Duration::from_millis(1_500)),
             "local_rate_limit_wait_ms:1500"
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_watch_tests {
+    use super::*;
+    use crate::gateway::key_pool::KeyRef;
+
+    #[test]
+    fn only_upstream_cut_offs_count_as_stream_failures() {
+        for cut in [
+            "上游缺少完成事件",
+            "原生 Responses 上游在完成事件前结束了响应流",
+            "上游在 message_stop 之前结束了响应流",
+            "上游响应流空闲超时（300 秒没有任何数据），放弃这次转发",
+            "error decoding response body",
+        ] {
+            assert!(stream_cut_off(cut), "{cut}");
+        }
+        for not_cut in [
+            "ok",
+            "failed",
+            "incomplete",
+            "上游返回了流式错误事件",
+            "请求已在请求日志中手动取消",
+            "客户端已断开",
+        ] {
+            assert!(!stream_cut_off(not_cut), "{not_cut}");
+        }
+    }
+
+    fn watch(id: &str, relay: &str) -> KeyRef {
+        let key = KeyRef {
+            relay_id: relay.to_string(),
+            key_id: "k1".to_string(),
+            fingerprint: 0,
+        };
+        stream_watches().lock().unwrap().insert(
+            id.to_string(),
+            StreamWatch {
+                key: key.clone(),
+                upstream_model: "m".to_string(),
+                disable_on_auth_error: false,
+                key_conversation: Some("conv".to_string()),
+                group: None,
+                since: Instant::now(),
+            },
+        );
+        key
+    }
+
+    fn breaker_errors(relay: &str) -> u32 {
+        key_pool::snapshot(Instant::now())
+            .providers
+            .into_iter()
+            .find(|provider| provider.relay_id == relay)
+            .map_or(0, |provider| provider.consecutive_errors)
+    }
+
+    #[test]
+    fn a_stream_cut_after_200_is_booked_as_a_key_failure() {
+        let relay = "stream-watch-cut";
+        let key = watch("req-cut", relay);
+        key_pool::record_success(&key, "m", Some("conv"));
+        settle_stream("req-cut", false, Some("上游缺少完成事件"));
+        assert_eq!(breaker_errors(relay), 1);
+        // 同一个请求只核对一次。
+        settle_stream("req-cut", false, Some("上游缺少完成事件"));
+        assert_eq!(breaker_errors(relay), 1);
+    }
+
+    #[test]
+    fn finished_or_upstream_declared_failures_leave_the_key_alone() {
+        let relay = "stream-watch-ok";
+        let key = watch("req-ok", relay);
+        key_pool::record_success(&key, "m", None);
+        settle_stream("req-ok", true, Some("ok"));
+        watch("req-declared", relay);
+        settle_stream("req-declared", false, Some("上游返回了流式错误事件"));
+        assert_eq!(breaker_errors(relay), 0);
+        assert!(stream_watches().lock().unwrap().get("req-declared").is_none());
     }
 }

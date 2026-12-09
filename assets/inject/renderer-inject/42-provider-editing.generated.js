@@ -1171,7 +1171,9 @@ ${key} = ${value}`]);
         autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
         memoryRelayId: aggregate.memoryRelayId ?? "",
         memoryExtractModel: aggregate.memoryExtractModel ?? "",
-        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       };
     });
   }
@@ -1486,6 +1488,11 @@ ${key} = ${value}`]);
     );
     const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
     const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+    const titleRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.titleRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1496,7 +1503,9 @@ ${key} = ${value}`]);
       autoReviewRelayId,
       memoryRelayId,
       memoryExtractModel,
-      memoryConsolidationModel
+      memoryConsolidationModel,
+      titleRelayId,
+      titleModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1649,7 +1658,9 @@ ${key} = ${value}`]);
         autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
         memoryRelayId: aggregate.memoryRelayId ?? "",
         memoryExtractModel: aggregate.memoryExtractModel ?? "",
-        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       }
     };
   }

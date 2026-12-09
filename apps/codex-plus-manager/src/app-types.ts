@@ -338,6 +338,10 @@ export type RelayAggregateConfig = {
   memoryExtractModel?: string;
   /** 记忆整合阶段（[memories].consolidation_model）使用的模型；空串跟随成员默认模型。 */
   memoryConsolidationModel?: string;
+  /** 命名成员（#3560）：Codex 自动命名 / 重新命名请求只发给它；空串表示未设置。 */
+  titleRelayId?: string;
+  /** 命名请求使用的模型；空串跟随成员默认模型。 */
+  titleModel?: string;
 };
 type AggregateRelayMember = {
   relayId: string;
@@ -362,6 +366,10 @@ export type AggregateRelayProfile = {
   memoryExtractModel?: string;
   /** 记忆整合阶段模型，空串跟随成员默认模型。 */
   memoryConsolidationModel?: string;
+  /** 命名成员（#3560），空串表示未设置。 */
+  titleRelayId?: string;
+  /** 命名模型，空串跟随成员默认模型。 */
+  titleModel?: string;
 };
 
 export type RelayContextSelection = {

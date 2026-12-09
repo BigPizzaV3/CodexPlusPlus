@@ -1703,6 +1703,8 @@ mod dictation_privacy_tests {
                 memory_relay_id: String::new(),
                 memory_extract_model: String::new(),
                 memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
             }],
             ..BackendSettings::default()
         };

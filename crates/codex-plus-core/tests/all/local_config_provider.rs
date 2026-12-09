@@ -236,6 +236,8 @@ fn imported_aggregate_preserves_members_and_routes_after_switching_away_and_back
         memory_relay_id: String::new(),
         memory_extract_model: String::new(),
         memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     };
     let settings = BackendSettings {
         relay_profiles_enabled: true,
