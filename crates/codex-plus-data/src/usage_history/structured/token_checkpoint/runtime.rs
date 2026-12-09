@@ -1,7 +1,7 @@
 use super::{
     disk_full,
     historical::{EvidenceOverlay, EvidenceVerifier, Historical},
-    scan::Scan,
+    scan::{RECLAIM_BATCH, Scan},
     store::{
         Store,
         archive::{ArchiveKey, Recovered},
@@ -522,7 +522,10 @@ impl Runtime {
                 }
                 _ => {}
             }
-            let (allocated, _) = allocated_pages(&store.db)?;
+            let (allocated, free) = allocated_pages(&store.db)?;
+            if allocated - free >= page_limit || (self.retry_full && free == 0) {
+                store.evict_execution_days(cutoff, RECLAIM_BATCH)?;
+            }
             if !within_budget || allocated > page_limit {
                 store.db.execute_batch("PRAGMA incremental_vacuum(256)")?;
             }
@@ -840,6 +843,96 @@ mod tests {
             .execute("UPDATE token_revision SET revision=revision+1", [])
             .unwrap();
         assert_eq!(read_revision(root.path()), 6246);
+    }
+
+    #[test]
+    fn page_pressure_reclaims_old_tool_rows_without_changing_token_or_source_state() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        let storage = root.path().join("index");
+        let log = root.path().join("requests.jsonl");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        let mut runtime = Runtime::new(storage, settings);
+        assert!(
+            runtime
+                .update_with_request_log(&home, &log)
+                .storage_error
+                .is_none()
+        );
+        let store = runtime.store.as_mut().unwrap();
+        let today = Local::now().date_naive();
+        let cutoff = today - Days::new(59);
+        let oldest = cutoff.pred_opt().unwrap().to_string();
+        store
+            .db
+            .execute(
+                "WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id<2048)
+             INSERT INTO token_sessions SELECT id, printf('fixture-%i',id) FROM n",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO execution_daily SELECT ?1,id,2,0,0,2,0 FROM token_sessions",
+                [oldest.as_str()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO execution_daily VALUES(?1,1,3,0,0,3,0)",
+                [cutoff.to_string()],
+            )
+            .unwrap();
+        let (allocated, free) = allocated_pages(&store.db).unwrap();
+        let page_size: u64 = store
+            .db
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        let budget = (allocated - free) * page_size * 4 / 3;
+        // The first below-cap maintenance round must actually delete at most one batch.
+        let mut state = runtime.initial_state();
+        let _first = runtime.refresh(&home, cutoff, budget, &mut state);
+        let store = runtime.store.as_mut().unwrap();
+        let remaining: u32 = store
+            .db
+            .query_row(
+                "SELECT count(*) FROM execution_daily WHERE day=?1",
+                [oldest.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 2048 - RECLAIM_BATCH);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT through_day FROM execution_evicted", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            oldest
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row(
+                    "SELECT tool FROM execution_daily WHERE day=?1",
+                    [cutoff.to_string()],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM token_sessions", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            2048
+        );
     }
 
     #[test]
