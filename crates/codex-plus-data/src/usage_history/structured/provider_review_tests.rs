@@ -6,6 +6,7 @@ fn event(at: i64) -> UsageEvent {
     UsageEvent {
         source_end: 0,
         native_response_id: None,
+        terminal_response: None,
         id: [7; 32],
         original_id: [7; 32],
         session: SESSION.into(),

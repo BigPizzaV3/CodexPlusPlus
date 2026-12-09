@@ -9,6 +9,7 @@ fn event(number: u8) -> UsageEvent {
     UsageEvent {
         source_end: 0,
         native_response_id: None,
+        terminal_response: None,
         id: [number; 32],
         original_id: [number; 32],
         session: "00000000-0000-4000-8000-000000000001".into(),

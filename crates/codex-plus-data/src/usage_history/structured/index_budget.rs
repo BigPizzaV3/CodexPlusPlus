@@ -360,6 +360,9 @@ fn may_record_event(line: &[u8]) -> bool {
     let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) else {
         return false;
     };
+    if envelope.kind == "token_usage_record" {
+        return true;
+    }
     if !matches!(envelope.kind, "event_msg" | "turn_context") {
         return false;
     }
@@ -403,6 +406,17 @@ fn parse_reserve(line: &[u8], skip_activity: bool, state: Option<&FileState>) ->
             } else {
                 return LINE_OVERHEAD;
             }
+        }
+        if envelope.kind == "token_usage_record" {
+            let selected = super::terminal_receipts::fields(envelope.payload.get())
+                .map_or(0, |fields| {
+                    fields
+                        .iter()
+                        .filter_map(|(_, value)| *value)
+                        .map(|value| value.get().len().saturating_add(128))
+                        .sum::<usize>()
+                });
+            return selected.saturating_mul(64).saturating_add(LINE_OVERHEAD);
         }
         if envelope.kind == "event_msg" {
             if let Ok(item) = serde_json::from_str::<Item<'_>>(envelope.payload.get()) {
@@ -525,6 +539,7 @@ fn event_heap(event: &super::UsageEvent) -> usize {
             .native_response_id
             .as_ref()
             .map_or(0, |proof| proof.id.len())
+        + event.terminal_response.as_ref().map_or(0, |id| id.len())
         + event.legacy_identity.as_ref().map_or(0, |id| {
             std::mem::size_of::<super::LegacyIdentity>()
                 + id.session.capacity()
