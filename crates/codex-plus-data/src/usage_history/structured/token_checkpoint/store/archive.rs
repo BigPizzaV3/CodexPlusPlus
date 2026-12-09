@@ -1,5 +1,5 @@
 use super::{
-    super::{Checkpoint, SourceStamp, historical::EvidenceOverlay},
+    super::{Checkpoint, Observation, SourceStamp, historical::EvidenceOverlay},
     decode_path,
 };
 use crate::usage_history::structured::{
@@ -8,8 +8,15 @@ use crate::usage_history::structured::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+const ARCHIVE_CACHE: &str = "usage-token-archive-v1.json";
+const ARCHIVE_CACHE_DIR: &str = "usage-token-archives-v1";
+const MAX_ARCHIVE_CACHES: usize = 128;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::usage_history::structured) struct ArchiveKey {
@@ -25,6 +32,26 @@ impl ArchiveKey {
 
     fn scope(&self) -> Option<HashSet<String>> {
         self.session.as_ref().map(|id| [id.clone()].into())
+    }
+
+    fn cache_name(&self) -> String {
+        format!(
+            "{}-{}-{}.json",
+            self.first,
+            self.end,
+            self.session.as_deref().unwrap_or("all")
+        )
+    }
+
+    fn from_cache_name(name: &str) -> Option<Self> {
+        let (first, rest) = name.strip_suffix(".json")?.split_at_checked(10)?;
+        let (end, session) = rest.strip_prefix('-')?.split_at_checked(10)?;
+        let session = match session.strip_prefix('-')? {
+            "all" => None,
+            id => Some(super::super::super::super::normalize_session_id(id)?),
+        };
+        let (first, end) = (first.parse().ok()?, end.parse().ok()?);
+        (first < end).then_some(Self { first, end, session })
     }
 
     fn committed_sources(&self, read: &Connection) -> Result<Vec<Source>> {
@@ -54,6 +81,83 @@ impl ArchiveKey {
     }
 }
 
+struct CacheFile {
+    path: PathBuf,
+    metadata: Metadata,
+    key: Option<ArchiveKey>,
+}
+
+fn cache_files(storage: &Path) -> Result<Vec<CacheFile>> {
+    let mut files = Vec::new();
+    let legacy = storage.join(ARCHIVE_CACHE);
+    match fs::symlink_metadata(&legacy) {
+        Ok(metadata) if metadata.is_file() => files.push(CacheFile {
+            path: legacy,
+            metadata,
+            key: None,
+        }),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let path = storage.join(ARCHIVE_CACHE_DIR);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "archive cache path is not a directory"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(error.into()),
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let Some(key) = entry.file_name().to_str().and_then(ArchiveKey::from_cache_name) else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => files.push(CacheFile {
+                path: entry.path(),
+                metadata,
+                key: Some(key),
+            }),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(files)
+}
+
+pub(in crate::usage_history) fn archive_cache_bytes(storage: &Path) -> Result<u64> {
+    Ok(cache_files(storage)?.iter().map(|file| file.metadata.len()).sum())
+}
+
+pub(in crate::usage_history::structured::token_checkpoint) fn prune_cache(
+    storage: &Path,
+    bytes_limit: u64,
+) -> Result<()> {
+    let mut files = cache_files(storage)?;
+    let mut bytes: u64 = files.iter().map(|file| file.metadata.len()).sum();
+    if bytes <= bytes_limit && files.len() <= MAX_ARCHIVE_CACHES {
+        return Ok(());
+    }
+    let mut by_age = files
+        .drain(..)
+        .map(|file| Ok((file.metadata.modified()?, file.path, file.metadata.len())))
+        .collect::<io::Result<Vec<_>>>()?;
+    by_age.sort_unstable();
+    let excess = by_age.len().saturating_sub(MAX_ARCHIVE_CACHES);
+    for (index, (_, path, len)) in by_age.into_iter().enumerate() {
+        if index >= excess && bytes <= bytes_limit {
+            break;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        bytes -= len;
+    }
+    Ok(())
+}
+
 pub(in crate::usage_history::structured) struct Recovered {
     revision: i64,
     sources: Vec<Source>,
@@ -63,6 +167,109 @@ pub(in crate::usage_history::structured) struct Recovered {
 }
 
 impl Recovered {
+    pub(in crate::usage_history::structured::token_checkpoint) fn save(
+        &self,
+        key: &ArchiveKey,
+        storage: &Path,
+        cache_budget: u64,
+    ) -> Result<()> {
+        if cache_budget == 0 {
+            return Ok(());
+        }
+        let cached = CachedArchive {
+            first: key.first.to_string(),
+            end: key.end.to_string(),
+            session: key.session.clone(),
+            sources: self.sources.clone(),
+            events: self
+                .events
+                .iter()
+                .map(|event| (event.id, event.session.clone(), Observation::capture(event)))
+                .collect(),
+        };
+        let directory = storage.join(ARCHIVE_CACHE_DIR);
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join(key.cache_name());
+        codex_plus_core::settings::atomic_write_with(&path, |file| {
+            let mut output = BufWriter::new(file);
+            serde_json::to_writer(&mut output, &cached)?;
+            output.flush()
+        })?;
+        if fs::metadata(&path)?.len() > cache_budget {
+            fs::remove_file(path)?;
+            return Ok(());
+        }
+        prune_cache(storage, cache_budget)
+    }
+
+    pub(in crate::usage_history::structured::token_checkpoint) fn load_for(
+        db: &Connection,
+        storage: &Path,
+        requested: &ArchiveKey,
+    ) -> Result<Option<(ArchiveKey, Self)>> {
+        let exact = storage.join(ARCHIVE_CACHE_DIR).join(requested.cache_name());
+        match Self::load_file(db, &exact) {
+            Ok(Some((key, answer))) if &key == requested => return Ok(Some((key, answer))),
+            Ok(_) => {}
+            Err(error) => eprintln!("Usage archive cache restore failed: {error:#}"),
+        }
+        let mut paths: Vec<_> = cache_files(storage)?
+            .into_iter()
+            .filter_map(|file| {
+                let key = file.key?;
+                (file.path != exact && key.contains(requested))
+                    .then_some(((key.end - key.first).num_days(), file.path))
+            })
+            .collect();
+        // 精确命中直接读；只有找覆盖区间时才枚举缓存。
+        paths.sort_unstable();
+        let legacy = storage.join(ARCHIVE_CACHE);
+        for path in paths.into_iter().map(|(_, path)| path).chain([legacy]) {
+            match Self::load_file(db, &path) {
+                Ok(Some((key, answer))) if key.contains(requested) => return Ok(Some((key, answer))),
+                Ok(_) => {}
+                Err(error) => eprintln!("Usage archive cache restore failed: {error:#}"),
+            }
+        }
+        Ok(None)
+    }
+
+    fn load_file(db: &Connection, path: &Path) -> Result<Option<(ArchiveKey, Self)>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let cached: CachedArchive = serde_json::from_reader(BufReader::new(file))?;
+        let key = ArchiveKey {
+            first: cached.first.parse()?,
+            end: cached.end.parse()?,
+            session: cached.session,
+        };
+        let read = db.unchecked_transaction()?;
+        let revision = read.query_row("SELECT revision FROM token_revision", [], |row| row.get(0))?;
+        // 数据库重建后版本号可能相同，冷加载总是重新核对已提交游标。
+        if cached.sources != key.committed_sources(&read)? {
+            return Ok(None);
+        }
+        let mut recovered = Self {
+            revision,
+            sources: cached.sources,
+            events: Vec::new(),
+            evidence: None,
+        };
+        if !recovered.is_current(&read, revision, &key)? {
+            return Ok(None);
+        }
+        read.commit()?;
+        recovered.events = cached
+            .events
+            .into_iter()
+            .map(|(id, session, observation)| observation.into_event(id, session))
+            .collect::<Result<_>>()?;
+        Ok(Some((key, recovered)))
+    }
+
     pub(in crate::usage_history::structured::token_checkpoint) fn reuse(
         &self,
         db: &Connection,
@@ -103,13 +310,46 @@ impl Recovered {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[test]
+fn pruning_removes_only_rebuildable_archive_cache_files() {
+    let storage = tempfile::tempdir().unwrap();
+    let directory = storage.path().join(ARCHIVE_CACHE_DIR);
+    fs::create_dir(&directory).unwrap();
+    for range in [
+        "2026-01-01-2026-01-02-all.json",
+        "2026-01-02-2026-01-03-all.json",
+    ] {
+        fs::write(directory.join(range), [0; 64]).unwrap();
+    }
+    let unrelated = directory.join("notes.json");
+    fs::write(&unrelated, [0; 128]).unwrap();
+    let original = storage.path().join("usage-token-snapshot.sqlite");
+    fs::write(&original, [0; 128]).unwrap();
+    assert_eq!(archive_cache_bytes(storage.path()).unwrap(), 128);
+    prune_cache(storage.path(), 64).unwrap();
+    assert_eq!(archive_cache_bytes(storage.path()).unwrap(), 64);
+    prune_cache(storage.path(), 0).unwrap();
+    assert_eq!(archive_cache_bytes(storage.path()).unwrap(), 0);
+    assert!(unrelated.exists());
+    assert!(original.exists());
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Source {
     path: PathBuf,
     revision: i64,
     offset: u64,
     stamp: SourceStamp,
     session: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedArchive {
+    first: String,
+    end: String,
+    session: Option<String>,
+    sources: Vec<Source>,
+    events: Vec<([u8; 32], String, Observation)>,
 }
 
 pub(in crate::usage_history::structured::token_checkpoint) struct Replay {

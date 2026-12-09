@@ -24,6 +24,7 @@ mod segments;
 mod supplier_evidence;
 mod terminal_receipts;
 mod token_checkpoint;
+pub(super) use token_checkpoint::archive_cache_bytes;
 mod tool_receipts;
 
 const RETENTION_DAYS: i64 = 365;
