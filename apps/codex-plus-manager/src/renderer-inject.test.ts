@@ -5156,7 +5156,7 @@ describe("图标栏按钮的悬浮提示", () => {
     return new Function("document", `${text.slice(start, end)}\nreturn codexPlusNativeTooltipClass;`)({ styleSheets: [] }) as (sheets: unknown[]) => string;
   }
 
-  it("按独有的变体规则找出原生提示样式类，规则嵌在分组里也能找到", async () => {
+  it("按独有的变体规则找出原生提示样式类，兼容旧版 _Tooltip_ 与新版 Tooltip- 及无引号属性", async () => {
     const find = await finder();
     const sheets = [
       { get cssRules(): never { throw new Error("跨域样式表不可读"); } },
@@ -5166,6 +5166,16 @@ describe("图标栏按钮的悬浮提示", () => {
       ] }] },
     ];
     assert.equal(find(sheets), "_Tooltip_11i4f_2");
+
+    // 新版 Codex（rspack，#3573）类名去掉前导下划线并用短横线连接，且属性选择器无引号。
+    const findRspack = await finder();
+    const rspackSheets = [
+      { cssRules: [
+        { selectorText: ".Tooltip-BvnB3t" },
+        { selectorText: ".Tooltip-BvnB3t[data-side=bottom][data-default-side-offset=true]" },
+      ] },
+    ];
+    assert.equal(findRspack(rspackSheets), "Tooltip-BvnB3t");
   });
 
   it("找不到时返回空串（走兜底样式），且不缓存失败结果", async () => {
@@ -5176,7 +5186,7 @@ describe("图标栏按钮的悬浮提示", () => {
     assert.equal(find([]), "_Tooltip_ab_9");
   });
 
-  it("按钮不用 title（会弹系统提示），改挂自绘提示；兜底样式与提升层级齐全", async () => {
+  it("按钮不用 title（会弹系统提示），改挂自绘提示；兜底样式复用原生 tooltip 令牌与提升层级齐全", async () => {
     const text = await source();
     const create = text.slice(text.indexOf("  function createCodexPlusRailButton("), text.indexOf("  const codexPlusRailTooltipDelayMs"));
     assert.doesNotMatch(create, /setAttribute\("title"/);
@@ -5184,6 +5194,8 @@ describe("图标栏按钮的悬浮提示", () => {
     assert.match(text, /markCodexPlusExtensionNode\(wrapper, "builtin-rail-tooltip"\)/, "提示节点必须带拓展标记，否则触发扫描自喂循环");
     const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
     assert.match(style, /\.codex-plus-rail-tooltip-fallback \{/);
+    assert.match(style, /--tooltip-background-color/);
+    assert.match(style, /--tooltip-text-color/);
   });
 });
 
@@ -5702,6 +5714,44 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.equal(env.waits.length, 1);
     assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
     assert.notEqual(env.state().last, staleScope);
+  });
+
+  it("扫不到 manager 原子时回退复用已登记的原生客户端（#3577）", async () => {
+    const source = await readFile(
+      new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
+    );
+    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+      source.indexOf("  function installCodexThreadContextObserver"))
+      .replaceAll("await import(url)", "await importModule(url)");
+    const nativeClient = { hostId: "local", disposed: false, sendRequest: async () => ({ ok: true }) };
+    const win = {
+      __codexPlusNativeHostClients: new Map([
+        ["local", { hostId: "local", getterBound: false, ref: { deref: () => nativeClient } }],
+      ]),
+    };
+    const scope = { get: () => null };
+    const getClient = new Function(
+      "window", "codexPlusFindAppScope", "codexPlusInjectionStillCurrent", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "codexRspackRuntime", "codexRspackModulesWithSource", "setTimeout",
+      `let codexPlusLastAppScope = null;
+       let codexPlusManagerAtom = null;
+       ${body}
+       return codexPlusAppServerClient;`,
+    )(
+      win,
+      () => scope,
+      () => true,
+      { scripts: [] },
+      async () => ({}),
+      async () => null,
+      () => [],
+      () => {},
+      async () => null,
+      () => [],
+      (fn: () => void) => { fn(); return 0; },
+    ) as (hostId?: string) => Promise<unknown>;
+    assert.equal(await getClient("local"), nativeClient);
   });
 });
 

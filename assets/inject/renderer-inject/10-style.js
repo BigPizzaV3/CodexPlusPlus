@@ -812,15 +812,15 @@
         pointer-events: auto;
         -webkit-app-region: no-drag;
       }
-      /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，数值量自原生提示。 */
+      /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */
       .codex-plus-rail-tooltip-fallback {
         max-width: 320px;
-        padding: 5px 12px;
-        border: 1px solid var(--codex-plus-border, rgba(128, 128, 128, 0.16));
-        border-radius: 20px;
-        background: var(--color-surface-elevated-secondary, var(--codex-plus-bg-elevated, #2d2d2d));
-        box-shadow: var(--shadow-dropdown-overlay, 0 0 0 .5px var(--codex-plus-border, rgba(15, 23, 42, 0.12)), 0 8px 18px 0 rgba(15, 23, 42, 0.2));
-        color: var(--color-text-foreground, var(--codex-plus-text, #fff));
+        padding: var(--tooltip-padding-block, 5px) var(--tooltip-padding-inline, 12px);
+        border: 1px solid var(--tooltip-border-color, rgba(255, 255, 255, 0.12));
+        border-radius: var(--tooltip-border-radius, 20px);
+        background: var(--tooltip-background-color, #181818);
+        box-shadow: var(--tooltip-box-shadow, var(--shadow-dropdown-overlay, 0 8px 18px 0 rgba(0, 0, 0, 0.24)));
+        color: var(--tooltip-text-color, #ffffff);
         font-size: 13px;
         font-weight: 430;
         line-height: 18px;

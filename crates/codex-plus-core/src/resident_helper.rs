@@ -157,7 +157,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                                         && prev != &current
                                     {
                                         let context = crate::gateway::apply::ApplyContext::default_paths(port);
-                                        crate::gateway::apply::refresh_enabled(&context)?;
+                                        crate::gateway::apply::refresh_enabled_coalesced(&context)?;
                                     }
                                     anyhow::Ok(current)
                                 }).await;

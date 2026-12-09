@@ -14771,10 +14771,12 @@ pub(crate) struct ResponsesSseTransformer {
 /// 上游已带 `phase` 的消息（官方模型）不暂存、不改写；失败/中断时原样放行。
 #[derive(Default)]
 struct MessagePhaseFill {
-    /// 暂存的消息事件：原始 SSE 文本与解析后的 data JSON。
-    pending: Option<(String, Value)>,
+    /// 暂存的消息事件：原始 SSE 文本、解析后的 data JSON，以及回退文本（流式增量/完成文本）。
+    pending: Option<(String, Value, String)>,
     /// 本响应里已经出现过需要客户端执行的工具调用（这一轮还会继续）。
     saw_client_tool_call: bool,
+    /// 当前正在流式生成的助手消息文本，作为 `output_item.done` 缺 `content` 时的回退（issue #3609）。
+    streamed_text: String,
 }
 
 /// 需要 Codex 执行后再发起下一次请求的输出项类型。
@@ -14785,13 +14787,63 @@ fn is_client_tool_call_item_type(item_type: &str) -> bool {
     )
 }
 
-/// Codex 桌面端的独立界面指令（目前只有浏览器任务结束标记）。
+/// Codex 桌面端的独立界面指令（例如 `::browser-complete{title="..."}`）。
 ///
-/// 桌面端只在 `phase == "commentary"` 的助手消息里识别它，并且整条消息只能是这一条指令；
-/// 标成 `final_answer` 的话指令原文会当作最终回复显示在聊天里（issue #3244）。
+/// 桌面端只在 `phase == "commentary"` 的助手消息里消费它，并且整条消息只能是这一条指令；
+/// 标成 `final_answer` 的话指令原文会当作最终回复显示在聊天里（issue #3244 / #3609）。
+///
+/// 统一识别独立的单行 `::name{...}` 形态（忽略首尾空白，校验花括号在末尾恰好闭合、
+/// 跳过双引号内的字符与转义），避免前导换行/空格或其他同类 UI 指令漏成最终回复。
 fn is_standalone_ui_directive(text: &str) -> bool {
-    let text = text.trim_end();
-    text.starts_with("::browser-complete{") && text.ends_with('}') && !text.contains('\n')
+    let text = text.trim();
+    if text.contains('\n') || text.contains('\r') {
+        return false;
+    }
+    let Some(rest) = text.strip_prefix("::") else {
+        return false;
+    };
+    let Some(brace_pos) = rest.find('{') else {
+        return false;
+    };
+    let name = &rest[..brace_pos];
+    let mut name_chars = name.chars();
+    let Some(first) = name_chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !name_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return false;
+    }
+    let body = &rest[brace_pos..];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    // 花括号闭合处必须是整条消息的末尾，防止把 `::foo{a="1"} 正文` 或多条拼接误判成单条指令。
+                    return idx + ch.len_utf8() == body.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// 给缺 `phase` 的助手消息选阶段：后面还有工具调用，或整条消息只是一条界面指令时是
@@ -14804,18 +14856,29 @@ fn filled_message_phase(text: &str, followed_by_tool_call: bool) -> &'static str
     }
 }
 
-/// Responses 消息项里的全部文字（各 `output_text` 段按顺序拼接）。
+/// Responses 消息项里的全部文字（按顺序拼接 `output_text` / `text` / 无 type 的文本段）。
 fn response_message_item_text(item: &Value) -> String {
     item.get("content")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("output_text" | "text") | None
+            )
+        })
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect()
 }
 
-/// 缺 `phase` 的助手消息完成事件。
+/// 判断 item 是否为助手消息。
+fn is_assistant_message_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("message")
+        && item.get("role").and_then(Value::as_str) == Some("assistant")
+}
+
+/// 缺 `phase`（或空字符串）的助手消息完成事件。
 fn is_phaseless_assistant_message_done(event_type: &str, data: &Value) -> bool {
     if event_type != "response.output_item.done" {
         return false;
@@ -14823,14 +14886,72 @@ fn is_phaseless_assistant_message_done(event_type: &str, data: &Value) -> bool {
     let Some(item) = data.get("item") else {
         return false;
     };
-    item.get("type").and_then(Value::as_str) == Some("message")
-        && item.get("role").and_then(Value::as_str) == Some("assistant")
-        && item.get("phase").is_none_or(Value::is_null)
+    is_assistant_message_item(item)
+        && item
+            .get("phase")
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+}
+
+/// 独立 UI 指令消息如果上游误标了 `phase: "final_answer"`，也必须降成 `commentary`（issue #3609）。
+fn is_final_answer_standalone_directive_done(
+    event_type: &str,
+    data: &Value,
+    streamed_fallback: &str,
+) -> bool {
+    if event_type != "response.output_item.done" {
+        return false;
+    }
+    let Some(item) = data.get("item") else {
+        return false;
+    };
+    if !is_assistant_message_item(item)
+        || item.get("phase").and_then(Value::as_str) != Some("final_answer")
+    {
+        return false;
+    }
+    let item_text = response_message_item_text(item);
+    let text = if item_text.is_empty() {
+        streamed_fallback
+    } else {
+        item_text.as_str()
+    };
+    is_standalone_ui_directive(text)
+}
+
+/// 修补 `response.completed` 事件 `response.output` 里误标为 `final_answer` 的独立 UI 指令消息。
+fn patch_completed_standalone_directive_phases(event_str: &str, data: &Value) -> Option<Vec<u8>> {
+    let output = data.pointer("/response/output").and_then(Value::as_array)?;
+    let needs_patch = output.iter().any(|item| {
+        is_assistant_message_item(item)
+            && item.get("phase").and_then(Value::as_str) == Some("final_answer")
+            && is_standalone_ui_directive(&response_message_item_text(item))
+    });
+    if !needs_patch {
+        return None;
+    }
+    let mut patched = data.clone();
+    if let Some(items) = patched
+        .pointer_mut("/response/output")
+        .and_then(Value::as_array_mut)
+    {
+        for item in items {
+            if is_assistant_message_item(item)
+                && item.get("phase").and_then(Value::as_str) == Some("final_answer")
+                && is_standalone_ui_directive(&response_message_item_text(item))
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("phase".to_string(), json!("commentary"));
+            }
+        }
+    }
+    serde_json::to_string(&patched)
+        .ok()
+        .map(|new_data| replace_sse_data_line(event_str, &new_data).into_bytes())
 }
 
 impl MessagePhaseFill {
-    /// 观察一个事件；返回需要先于该事件写出的暂存消息字节，
-    /// 以及当前事件本身是否被暂存（被暂存时调用方不应再写出它）。
+    /// 观察一个事件；返回需要先于该事件写出的暂存/改写消息字节，
+    /// 以及当前事件本身是否已被本方法消费（被消费时调用方不应再原样写出它）。
     fn observe(&mut self, event_str: &str, event_type: &str, data: &Value) -> (Vec<u8>, bool) {
         let item_type = data
             .pointer("/item/type")
@@ -14843,9 +14964,27 @@ impl MessagePhaseFill {
         if is_item_event && is_client_tool_call_item_type(item_type) {
             self.saw_client_tool_call = true;
         }
-        if event_type == "response.created" {
-            // 新响应：阶段判断只看本响应的输出项。
-            self.saw_client_tool_call = false;
+        match event_type {
+            "response.created" => {
+                // 新响应：阶段判断只看本响应的输出项。
+                self.saw_client_tool_call = false;
+                self.streamed_text.clear();
+            }
+            "response.output_item.added" if item_type == "message" => {
+                self.streamed_text.clear();
+            }
+            "response.output_text.delta" => {
+                if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                    self.streamed_text.push_str(delta);
+                }
+            }
+            "response.output_text.done" => {
+                if let Some(text) = data.get("text").and_then(Value::as_str) {
+                    self.streamed_text.clear();
+                    self.streamed_text.push_str(text);
+                }
+            }
+            _ => {}
         }
         let mut out = Vec::new();
         if self.pending.is_some() {
@@ -14858,8 +14997,17 @@ impl MessagePhaseFill {
                     let text = self
                         .pending
                         .as_ref()
-                        .and_then(|(_, data)| data.get("item"))
-                        .map(response_message_item_text)
+                        .map(|(_, data, fallback)| {
+                            let item_text = data
+                                .get("item")
+                                .map(response_message_item_text)
+                                .unwrap_or_default();
+                            if item_text.is_empty() {
+                                fallback.clone()
+                            } else {
+                                item_text
+                            }
+                        })
                         .unwrap_or_default();
                     self.release(Some(filled_message_phase(&text, self.saw_client_tool_call)))
                 }
@@ -14869,16 +15017,32 @@ impl MessagePhaseFill {
             };
         }
         if is_phaseless_assistant_message_done(event_type, data) {
+            let fallback = std::mem::take(&mut self.streamed_text);
             out.extend(self.release(None));
-            self.pending = Some((event_str.to_string(), data.clone()));
+            self.pending = Some((event_str.to_string(), data.clone(), fallback));
             return (out, true);
+        }
+        if is_final_answer_standalone_directive_done(event_type, data, &self.streamed_text) {
+            self.streamed_text.clear();
+            let mut patched = data.clone();
+            if let Some(item) = patched.get_mut("item").and_then(Value::as_object_mut) {
+                item.insert("phase".to_string(), json!("commentary"));
+            }
+            match serde_json::to_string(&patched) {
+                Ok(new_data) => out.extend(replace_sse_data_line(event_str, &new_data).into_bytes()),
+                Err(_) => out.extend(event_str.as_bytes()),
+            }
+            return (out, true);
+        }
+        if event_type == "response.output_item.done" && item_type == "message" {
+            self.streamed_text.clear();
         }
         (out, false)
     }
 
     /// 放行暂存的消息；`phase` 为 `None` 时原样写出。
     fn release(&mut self, phase: Option<&str>) -> Vec<u8> {
-        let Some((event_str, mut data)) = self.pending.take() else {
+        let Some((event_str, mut data, _)) = self.pending.take() else {
             return Vec::new();
         };
         let Some(phase) = phase else {
@@ -15159,18 +15323,28 @@ impl ResponsesSseTransformer {
 
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。
         let mut released = Vec::new();
+        let mut rewritten_event: Option<Vec<u8>> = None;
         if let Some(fill) = self.phase_fill.as_mut() {
             let (bytes, held) = fill.observe(event_str, event_type, &data_json);
             if held {
                 return bytes;
             }
             released = bytes;
+            if event_type == "response.completed" {
+                rewritten_event = patch_completed_standalone_directive_phases(event_str, &data_json);
+            }
         }
+        let current_bytes = rewritten_event.as_deref().unwrap_or(event_bytes);
+        let current_str = rewritten_event
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or(event_str);
         if self.phase_only {
-            released.extend_from_slice(event_bytes);
+            released.extend_from_slice(current_bytes);
             return released;
         }
-        let processed = self.process_parsed_event(event_bytes, event_str, event_type, &data_json);
+        let processed =
+            self.process_parsed_event(current_bytes, current_str, event_type, &data_json);
         if released.is_empty() {
             return processed;
         }
@@ -15509,14 +15683,113 @@ mod responses_sse_transformer_tests {
         assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
 
         assert_eq!(filled_message_phase("::browser-complete{title=\"x\"}", false), "commentary");
-        // 指令后面还有正文、或只是正文里提到它：仍是最终回答。
+        // issue #3609：前导换行/空格、嵌套引号和通用独立 ::name{...} UI 指令也必须归为 commentary，
+        // 永远不能漏成 final_answer。
+        assert_eq!(
+            filled_message_phase("\n  ::browser-complete{title=\"Rendered UI review boards\"}\n", false),
+            "commentary"
+        );
+        assert_eq!(
+            filled_message_phase("::browser-complete{title=\"Staged {review} \\\"comment\\\"\"}", false),
+            "commentary"
+        );
+        assert_eq!(
+            filled_message_phase("::file-preview{path=\"src/main.rs\"}", false),
+            "commentary"
+        );
+        // 指令后面还有正文、两条拼接、或只是正文里提到它：仍是最终回答。
         assert_eq!(
             filled_message_phase("::browser-complete{title=\"x\"}\n已完成上传。", false),
+            "final_answer"
+        );
+        assert_eq!(
+            filled_message_phase("::browser-complete{title=\"x\"} 已完成", false),
+            "final_answer"
+        );
+        assert_eq!(
+            filled_message_phase("::a{x=\"1\"} ::b{y=\"2\"}", false),
             "final_answer"
         );
         assert_eq!(filled_message_phase("见 ::browser-complete{title=\"x\"}", false), "final_answer");
         assert_eq!(filled_message_phase("好的", false), "final_answer");
         assert_eq!(filled_message_phase("好的", true), "commentary");
+    }
+
+    #[test]
+    fn standalone_ui_directive_never_leaks_as_final_answer_in_edge_cases() {
+        // 1) 前导换行 + `content` 使用 `type: "text"`
+        let directive_leading_ws = sse(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_ws",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "text",
+                    "text": "\n::browser-complete{title=\"Rendered UI review boards\"}"
+                }]
+            }
+        }));
+        let completed = sse(json!({ "type": "response.completed", "response": {} }));
+        let mut t = ResponsesSseTransformer::for_request(None).filling_message_phase(true);
+        assert!(t.push_bytes(directive_leading_ws.as_bytes()).is_empty());
+        let out = t.push_bytes(completed.as_bytes());
+        assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
+
+        // 2) `output_item.done` 的 `content` 为空，文本只通过 `output_text.delta` 下发
+        let delta = sse(json!({
+            "type": "response.output_text.delta",
+            "delta": "::browser-complete{title=\"Staged regression comment\"}"
+        }));
+        let empty_content_done = sse(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_empty",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": []
+            }
+        }));
+        let mut t = ResponsesSseTransformer::for_request(None).filling_message_phase(true);
+        let _ = t.push_bytes(delta.as_bytes());
+        assert!(t.push_bytes(empty_content_done.as_bytes()).is_empty());
+        let out = t.push_bytes(completed.as_bytes());
+        assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
+
+        // 3) 上游把独立 UI 指令误标成 `phase: "final_answer"`（含 `response.completed.response.output`）
+        let mislabeled_item = json!({
+            "id": "msg_bad",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "final_answer",
+            "content": [{
+                "type": "output_text",
+                "text": "::browser-complete{title=\"Rendered UI review boards\"}"
+            }]
+        });
+        let mislabeled_done = sse(json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": mislabeled_item
+        }));
+        let mislabeled_completed = sse(json!({
+            "type": "response.completed",
+            "response": { "output": [mislabeled_item] }
+        }));
+        let mut t = ResponsesSseTransformer::for_request(None).filling_message_phase(true);
+        let mut out = t.push_bytes(mislabeled_done.as_bytes());
+        out.extend(t.push_bytes(mislabeled_completed.as_bytes()));
+        assert_eq!(message_phases(&out), vec![Some("commentary".to_string())]);
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains("\"final_answer\""),
+            "独立 UI 指令在 output_item.done 和 response.completed 中都不能保持 final_answer: {out_str}"
+        );
     }
 
     #[test]

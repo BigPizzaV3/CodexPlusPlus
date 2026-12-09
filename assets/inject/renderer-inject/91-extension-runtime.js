@@ -271,8 +271,23 @@
   // app-shared-*，导出名每次构建都变。旧逻辑只按块名和数字分块找，全部落空后报
   // 「版本不兼容」。改为按能力识别：遍历候选 ESM 块的全部导出，认「scope.get 出来的
   // 值带 forHost」的那一个。块名只做排序提示，不影响正确性。
-  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "chatg"];
-  const codexPlusAppServerModuleScanLimit = 16;
+  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "index-", "main-", "chatg"];
+  const codexPlusAppServerModuleScanLimit = 32;
+
+  function codexPlusFallbackNativeHostClient(hostId) {
+    if (typeof window === "undefined") return null;
+    const registry = window.__codexPlusNativeHostClients;
+    if (!(registry instanceof Map)) return null;
+    const entry = registry.get(hostId);
+    if (!entry || entry.getterBound) return null;
+    const client = entry.ref?.deref?.();
+    if (!client || client.disposed === true || typeof client.sendRequest !== "function") {
+      registry.delete(hostId);
+      return null;
+    }
+    if (typeof client.hostId === "string" && client.hostId !== hostId) return null;
+    return client;
+  }
 
   function codexPlusAppServerModuleRank(url) {
     const name = (url.split("/").pop() || "").toLowerCase();
@@ -324,7 +339,11 @@
         scope = codexPlusFindAppScope();
       }
     }
-    if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
+    if (!scope) {
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("Codex 界面还没准备好，稍后再试");
+    }
     const managerFrom = (atom) => {
       try {
         const manager = scope.get(atom);
@@ -385,7 +404,13 @@
         }
       }
     }
-    if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    if (!manager) {
+      // 原型补丁（70-model-catalog）已在首次请求时把存活的原生 AppServerClient 记入注册表：
+      // 旧版 Codex 若分块命名/数量变化导致扫不到 manager 原子，直接复用已捕获的原生客户端（issue #3577）。
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    }
     // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
     codexPlusLastAppScope = scope;
     const client = manager.forHost(hostId);
@@ -416,7 +441,7 @@
     if (state.pending || state.handle || Date.now() < state.retryAt) return state.pending;
     state.pending = (async () => {
       const client = await codexPlusAppServerClient("local");
-      if (!codexPerModelContextEnabled()) return;
+      if (!codexPerModelContextEnabled() || typeof client?.subscribe !== "function") return;
       const subscription = client.subscribe({
         type: "notification",
         key: { hostId: "local" },
