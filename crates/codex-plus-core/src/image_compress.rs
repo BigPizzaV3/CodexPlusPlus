@@ -211,7 +211,7 @@ fn cache_key(url: &str) -> String {
 }
 
 /// 压缩单张 data URL（在阻塞线程池里执行）；失败返回 None（原样放行）。
-fn compress_data_url(url: &str) -> Option<String> {
+pub(crate) fn compress_data_url(url: &str) -> Option<String> {
     let (meta, payload) = url.split_once(";base64,")?;
     let format = meta.strip_prefix("data:image/")?;
     if !matches!(format, "png" | "jpeg" | "jpg") {
