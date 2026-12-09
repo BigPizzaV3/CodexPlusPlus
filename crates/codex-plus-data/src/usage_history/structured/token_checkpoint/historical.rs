@@ -37,6 +37,7 @@ pub(super) struct Historical {
     pub(super) overlay: EvidenceOverlay,
     revision: i64,
     pub(super) days: BTreeMap<NaiveDate, HashMap<String, Vec<DayGroup>>>,
+    change_dates: HashMap<[u8; 32], NaiveDate>,
 }
 
 pub(super) struct EvidenceOverlay {
@@ -182,6 +183,7 @@ impl Historical {
         let mut supplier = guard.supplier.prepare(supplier);
         let mut changes = HashMap::new();
         let mut affected = BTreeMap::<NaiveDate, HashSet<String>>::new();
+        let mut change_dates = HashMap::new();
         let mut legacy_names = BTreeMap::new();
         let mut supplier_names = BTreeMap::new();
         Store::historical_candidates(&read, &times, |mut event| {
@@ -200,6 +202,7 @@ impl Historical {
             let next = EventClassification::of(&event);
             if next != prior {
                 changes.insert(event.id, next);
+                change_dates.insert(event.id, event.date);
                 affected.entry(event.date).or_default().insert(event.session);
             }
         })?;
@@ -228,7 +231,24 @@ impl Historical {
             revision,
             overlay,
             days,
+            change_dates,
         })))
+    }
+
+    pub(super) fn minute_changes(&self, other: Option<&Self>, days: &mut BTreeSet<NaiveDate>) {
+        if let Some(other) = other
+            && std::ptr::eq(self, other)
+        {
+            return;
+        }
+        for (id, date) in &self.change_dates {
+            if other.is_none_or(|other| {
+                other.overlay.changes.get(id) != Some(&self.overlay.changes[id])
+                    || other.change_dates.get(id) != Some(date)
+            }) {
+                days.insert(*date);
+            }
+        }
     }
 
     pub(super) fn is_current(&self, revision: i64) -> Result<bool> {
@@ -417,6 +437,10 @@ mod tests {
             let groups = &ambiguous.days[&second[..10].parse::<NaiveDate>()?]["fixture"];
             assert_eq!(groups.len(), 2);
             assert_eq!(groups.iter().map(|g| g.totals.records).sum::<u64>(), 2);
+            let mut dirty = BTreeSet::new();
+            ambiguous.minute_changes(Some(&migrated), &mut dirty);
+            migrated.minute_changes(Some(&ambiguous), &mut dirty);
+            assert_eq!(dirty, BTreeSet::from([first[..10].parse()?]));
             store.db.execute(
                 "DELETE FROM token_resolved WHERE event_id=?1",
                 [[id; 32].as_slice()],

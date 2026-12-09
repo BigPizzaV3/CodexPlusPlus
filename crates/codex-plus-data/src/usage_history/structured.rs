@@ -2884,6 +2884,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         None if processing => Err(anyhow::anyhow!("usage refresh has no published snapshot")),
         None => token_checkpoint::ReadState::open_reader(&storage),
     };
+    let cold = processing && state.refreshed.is_none() && state.refresh_readers.is_none();
     drop(state);
     let (mut response, schedule) = snapshot.read_with_archive(
         &storage,
@@ -2894,6 +2895,12 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         processing,
         &archived.iter().map(Arc::as_ref).collect::<Vec<_>>(),
     );
+    if cold
+        && let Some(response_from_disk) =
+            snapshot.read_published_days(&storage, &settings, options, request, scope_session.as_deref())
+    {
+        response = response_from_disk;
+    }
     super::legacy_summary::attach(&mut response, &storage, options, request);
     if let Some(key) = schedule
         && let Ok(mut state) = cache.lock()

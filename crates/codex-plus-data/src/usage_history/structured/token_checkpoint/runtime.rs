@@ -53,7 +53,10 @@ pub(in super::super) struct Runtime {
     historical_limited: BTreeSet<String>,
     historical: Option<Arc<Historical>>,
     historical_verifier: Arc<Mutex<EvidenceVerifier>>,
+    published_days: Option<(published_days::Publication, Option<Arc<Historical>>)>,
 }
+
+mod published_days;
 
 #[derive(Default)]
 pub(in super::super) struct ReadState {
@@ -136,6 +139,7 @@ impl Runtime {
             historical_limited: BTreeSet::new(),
             historical: None,
             historical_verifier: Arc::default(),
+            published_days: None,
         }
     }
 
@@ -188,6 +192,7 @@ impl Runtime {
         state
             .provider_names
             .clone_from(&self.evidence.provider_names);
+        let mut attribution_checked = false;
         match self.refresh(
             home,
             cutoff,
@@ -199,6 +204,8 @@ impl Runtime {
                     self.classify_retained(home, proof_cutoff, MAX_RETAINED_BYTES, request_log, &mut state)
                 {
                     state.classification_error = Some(format!("{error:#}"));
+                } else {
+                    attribution_checked = true;
                 }
             }
             Ok(_) if !evidence_available => {
@@ -232,6 +239,15 @@ impl Runtime {
             {
                 request.success = false;
             }
+        }
+        if attribution_checked
+            && state.historical_error.is_none()
+            && let Some(store) = &self.store
+            && let Err(error) = published_days::save(
+                store, &self.storage, &self.settings, &state, &mut self.published_days,
+            )
+        {
+            eprintln!("saving published usage days: {error:#}");
         }
         state
     }

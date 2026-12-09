@@ -345,7 +345,7 @@ fn history_route_keeps_committed_usage_readable_while_the_writer_retries() {
 }
 
 #[test]
-fn history_route_reads_one_published_revision_during_refresh() {
+fn history_route_reuses_published_days_without_exposing_interrupted_refresh() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
     let today = Local::now().date_naive();
@@ -372,7 +372,17 @@ fn history_route_reads_one_published_revision_during_refresh() {
     )
     .unwrap();
     let storage = provider_cache::storage_dir(&home, &settings);
-    let first = settled(&home, &settings, &options);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        let response = settled(&home, &settings, &options);
+        if storage.join("published-usage-days-v1.json").is_file() {
+            break response;
+        }
+        // A settled accounting response may precede the collector's first evidence publication.
+        assert!(Instant::now() < deadline, "{response}");
+        homes().lock().unwrap()[&home].lock().unwrap().refreshed = None;
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(first["days"][0]["usage"]["totalTokens"], 110);
     let request = json!({
         "from":today.to_string(),"to":today.to_string(),
@@ -412,19 +422,24 @@ fn history_route_reads_one_published_revision_during_refresh() {
                         UPDATE token_revision SET revision=revision+1; COMMIT;",
         )
         .unwrap();
-    let background = warm_readers.reader(true);
+    let cold = token_checkpoint::Runtime::new(storage.clone(), settings.clone());
     {
         let mut state = cache.lock().unwrap();
-        state.refresh_readers = Some(warm_readers);
+        state.refresh_readers = cold.pin_refresh_readers().unwrap();
+        state.snapshot = Arc::new(cold.initial_state());
+        state.refreshed = None;
         state.active = true;
     }
 
     let read = |request: &Value| query_with_settings(&home, &options, request, settings.clone());
     let pending = read(&request);
+    assert_eq!(pending["status"], "partial");
     assert_eq!(pending["scan"]["processing"], true);
+    assert_eq!(pending["scan"]["lastPublished"], true, "{pending}");
     assert_eq!(pending["revision"], first["revision"]);
     assert_eq!(pending["days"], first["days"]);
     let scoped_pending = read(&scoped_request);
+    assert_eq!(scoped_pending["scan"]["lastPublished"], true);
     assert_eq!(scoped_pending["revision"], scoped_committed["revision"]);
     assert_eq!(
         scoped_pending["sessionAliases"],
@@ -438,14 +453,17 @@ fn history_route_reads_one_published_revision_during_refresh() {
         scoped_pending["scopedUsage"]["days"],
         scoped_committed["scopedUsage"]["days"]
     );
-    let clipped_pinned = read(&clipped);
-    assert_eq!(clipped_pinned["revision"], first["revision"]);
-    assert_eq!(clipped_pinned["days"], clipped_committed["days"]);
-    assert_eq!(clipped_pinned["days"][0]["usage"]["totalTokens"], 110);
+    assert_eq!(scoped_pending["scopedUsage"]["complete"], false);
+    let clipped_cold = read(&clipped);
+    assert_eq!(clipped_cold["scan"]["lastPublished"], true);
+    assert_eq!(clipped_cold["revision"], first["revision"]);
+    assert_eq!(clipped_cold["days"], clipped_committed["days"]);
+    assert_eq!(clipped_cold["days"][0]["usage"]["totalTokens"], 110);
     let scoped_clip = read(&clipped_scope);
-    assert_eq!(scoped_clip["revision"], clipped_pinned["revision"]);
+    assert_eq!(scoped_clip["scan"]["lastPublished"], true);
+    assert_eq!(scoped_clip["revision"], clipped_cold["revision"]);
     assert_eq!(scoped_clip["days"], json!([]));
-    assert_eq!(scoped_clip["scopedUsage"]["days"], clipped_pinned["days"]);
+    assert_eq!(scoped_clip["scopedUsage"]["days"], clipped_cold["days"]);
     let mut excluded = clipped.clone();
     excluded["startAt"] = clipped["endAt"].clone();
     excluded["endAt"] = json!(at.timestamp_millis() + 120_000);
@@ -454,6 +472,27 @@ fn history_route_reads_one_published_revision_during_refresh() {
     excluded_scope["startAt"] = excluded["startAt"].clone();
     excluded_scope["endAt"] = excluded["endAt"].clone();
     assert_eq!(read(&excluded_scope)["scopedUsage"]["days"], json!([]));
+    let mut sub_minute = clipped.clone();
+    sub_minute["startAt"] = json!(at.timestamp_millis() + 1);
+    assert!(read(&sub_minute).get("revision").is_none());
+    let mut sub_minute_scope = clipped_scope.clone();
+    sub_minute_scope["startAt"] = sub_minute["startAt"].clone();
+    assert!(read(&sub_minute_scope).get("scopedUsage").is_none());
+
+    fs::write(
+        settings.with_file_name("usage-provider-evidence.json"),
+        "{}",
+    )
+    .unwrap();
+    let rechecking = read(&request);
+    assert!(rechecking.get("revision").is_none());
+    assert!(rechecking.get("days").is_none());
+    assert!(read(&clipped).get("revision").is_none());
+    assert!(read(&scoped_request).get("scopedUsage").is_none());
+    assert!(read(&clipped_scope).get("scopedUsage").is_none());
+
+    let background = warm_readers.reader(true);
+    cache.lock().unwrap().refresh_readers = Some(warm_readers);
     let held = background.lock().unwrap();
     let pinned = std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();

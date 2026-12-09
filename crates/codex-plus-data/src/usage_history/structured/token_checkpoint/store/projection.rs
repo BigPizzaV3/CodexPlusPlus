@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 pub(super) mod compact_range;
 mod prefix;
+pub(in super::super) mod published_minutes;
+pub(in super::super) mod published_scope;
 mod request_proofs;
 
 const CLASSIFICATION_RIGHT_MS: i64 = 2 * DELAYED_REQUEST_MATCH_WINDOW_MS;
@@ -2721,7 +2723,14 @@ impl Store {
         let scope = (request["includeSessionMetadata"] != false
             || requested.is_some()
             || request["liveReceipts"].is_array())
-        .then(|| Self::scope(read, provider_names, !scoped_only))
+        .then(|| {
+            if scoped_only
+                && let Some(scope) = published_scope::membership(read, Some(current_revision))?
+            {
+                return Ok(scope);
+            }
+            Self::scope(read, provider_names, !scoped_only)
+        })
         .transpose()?;
         let scoped = scope
             .as_ref()
@@ -3301,7 +3310,56 @@ impl Store {
             None
         };
         let needs_source_recovery = if let Some((start_ms, end_ms, start, whole)) = summary_days {
-            // 整日走日汇总，两端按精确范围读取已提交计量。
+            // 整日走日汇总，两端优先使用同版的分钟汇总。
+            let has_edges =
+                whole.is_none_or(|(_, _, left, right)| start_ms < left || right < end_ms);
+            let use_minutes = has_edges
+                && (only_members.is_some() || scopes.iter().all(Option::is_none))
+                && query.session_id.is_none()
+                && query.model.is_none()
+                && query.search.is_empty()
+                && [start_ms, end_ms]
+                    .iter()
+                    .all(|at| at.rem_euclid(published_minutes::MINUTE_MS) == 0)
+                && published_minutes::matches(
+                    read,
+                    revision,
+                    historical,
+                    local_time(end_ms - 1)?.date_naive(),
+                    only_members.is_some(),
+                )?;
+            let scoped_minutes = if use_minutes {
+                only_members.map(serde_json::to_string).transpose()?
+            } else {
+                None
+            };
+            let read_edge = |left, right| -> Result<()> {
+                if !use_minutes {
+                    return read_compact(left, right, None);
+                }
+                let first = local_time(left)?
+                    .date_naive()
+                    .max(query.from.unwrap_or(NaiveDate::MIN));
+                let last = local_time(right - 1)?
+                    .date_naive()
+                    .min(query.to.unwrap_or(NaiveDate::MAX));
+                for day in first.iter_days().take_while(|day| *day <= last) {
+                    let merge = |session: &str, group: DayGroup| {
+                        let key = (group.model, group.provider, group.role, group.conflicts);
+                        accumulate(session, day, &key, group.totals);
+                    };
+                    if let Some(members) = &scoped_minutes {
+                        published_minutes::visit_scoped_day(
+                            read, day, left, right, members, merge,
+                        )?;
+                    } else {
+                        published_minutes::visit_day(read, day, left, right, |group| {
+                            merge("", group)
+                        })?;
+                    }
+                }
+                Ok(())
+            };
             if let Some((first, last, left, right)) = whole {
                 Self::visit_summary(
                     read,
@@ -3318,13 +3376,13 @@ impl Store {
                     read_summary,
                 )?;
                 if start_ms < left {
-                    read_compact(start_ms, left, None)?;
+                    read_edge(start_ms, left)?;
                 }
                 if right < end_ms {
-                    read_compact(right, end_ms, None)?;
+                    read_edge(right, end_ms)?;
                 }
             } else {
-                read_compact(start_ms, end_ms, None)?;
+                read_edge(start_ms, end_ms)?;
             }
             let from = start.max(query.from.unwrap_or(NaiveDate::MIN));
             let to = local_time(end_ms - 1)?
