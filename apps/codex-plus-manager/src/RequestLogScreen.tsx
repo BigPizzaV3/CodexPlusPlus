@@ -511,6 +511,16 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     }
   };
 
+  // 报问题要附日志片段：直接在文件管理器里显示日志文件（#3567）。
+  const revealLog = async (kind: "request" | "diagnostic") => {
+    try {
+      const result = await invoke<{ status: Status; message: string }>("reveal_log_file", { kind });
+      if (result.status !== "ok") setError(t(result.message));
+    } catch (cause) {
+      setError(t(errorText(cause)));
+    }
+  };
+
   const sessions = useMemo(() => {
     const found = new Map<string, { id: string; title: string; count: number }>();
     for (const entry of entries) {
@@ -650,6 +660,8 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
           </button>
         )}
         <Menu>
+          <MenuItem onClick={() => void revealLog("request")}>{t("显示请求日志文件")}</MenuItem>
+          <MenuItem onClick={() => void revealLog("diagnostic")}>{t("显示诊断日志文件")}</MenuItem>
           <MenuItem danger disabled={clearing || entries.length === 0} onClick={() => void clearLogs()}>{t("清空日志")}</MenuItem>
         </Menu>
       </CxToolbar>

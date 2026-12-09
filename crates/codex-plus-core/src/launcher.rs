@@ -5867,6 +5867,11 @@ where
     next_upstream_chunk_cancellable(chunks, idle, None).await
 }
 
+/// 上游在完成事件前断流时写给客户端的错误文案。带上英文原句：不少客户端按
+/// 「stream ended before …」识别可重试的传输错误（#3563），纯中文会被当成未知错误不重试。
+pub(crate) const STREAM_CUT_MESSAGE: &str =
+    "上游在完成事件前结束了响应流（stream ended before completion event）";
+
 pub(crate) async fn next_upstream_chunk_cancellable<T, S>(
     chunks: &mut S,
     idle: std::time::Duration,
@@ -6073,7 +6078,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         // 已发出的文本和工具增量不能自动重放。
         if !converter.has_terminal_event() {
             let failed = converter.fail(
-                "上游在完成事件前结束了响应流".to_string(),
+                STREAM_CUT_MESSAGE.to_string(),
                 Some("stream_incomplete".to_string()),
             );
             stream.send(&failed).await?;
@@ -6128,7 +6133,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         }
         if !converter.has_terminal_event() {
             let failed = converter.fail(
-                "上游在完成事件前结束了响应流".to_string(),
+                STREAM_CUT_MESSAGE.to_string(),
                 Some("stream_incomplete".to_string()),
             );
             stream.send(&failed).await?;
@@ -6180,7 +6185,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     // EOF 不是 Chat 协议的完成事件；已发出的文本和工具增量不能自动重放。
     if !converter.has_terminal_event() {
         let failed = converter.fail(
-            "上游在完成事件前结束了响应流".to_string(),
+            STREAM_CUT_MESSAGE.to_string(),
             Some("stream_incomplete".to_string()),
         );
         stream.send(&failed).await?;

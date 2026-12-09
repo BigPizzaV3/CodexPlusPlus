@@ -372,6 +372,8 @@ fn fixture_with_aggregate(active_aggregate: bool) -> (Fixture, Value) {
         memory_relay_id: String::new(),
         memory_extract_model: String::new(),
         memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     }];
     if active_aggregate {
         settings.active_relay_id = "agg".into();

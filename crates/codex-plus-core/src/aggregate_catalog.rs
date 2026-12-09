@@ -339,6 +339,73 @@ pub fn resolve_memory_member(
     }))
 }
 
+/// 聚合的「命名成员」（#3560）：活动聚合指定了命名成员、且这是 Codex 自己发起的起名请求时，
+/// 交给这个成员，模型取聚合里的「自动命名模型」，没填用它的默认模型。
+///
+/// 起名请求没有专门的模型名，只能按提示词认（见 [`crate::gateway::route::is_codex_title_request`]）。
+/// 未设置或不是起名请求时返回 Ok(None)，调用方照原有规则路由；设置了但成员不可用时硬报错，
+/// 不静默转给其他成员。
+pub fn resolve_title_member(
+    settings: &BackendSettings,
+    requested: &str,
+    request: &serde_json::Value,
+) -> anyhow::Result<Option<AggregateModelBinding>> {
+    let Some(aggregate) = settings.active_aggregate_relay_profile() else {
+        return Ok(None);
+    };
+    let relay_id = aggregate.title_relay_id.trim();
+    if relay_id.is_empty()
+        || crate::extension_gateway::builtin_replaced("builtin:title-model")
+        || !crate::gateway::route::is_codex_title_request(request)
+    {
+        return Ok(None);
+    }
+    if !aggregate
+        .members
+        .iter()
+        .any(|member| member.relay_id == relay_id)
+    {
+        anyhow::bail!(
+            "聚合的命名成员（{relay_id}）已不是聚合成员：请到聚合供应商里重新选择命名成员，或清空让命名请求按原规则路由"
+        );
+    }
+    let Some(relay) = settings
+        .relay_profiles
+        .iter()
+        .find(|relay| relay.id == relay_id)
+    else {
+        anyhow::bail!("聚合的命名成员当前不可用：成员供应商不存在（{relay_id}），请检查聚合配置");
+    };
+    if !crate::relay_rotation::member_relay_ready(relay) {
+        anyhow::bail!(
+            "聚合的命名成员「{}」当前不可用：需要可用的 API 地址与认证配置，或完成官方登录",
+            relay.name
+        );
+    }
+    let configured = aggregate.title_model.trim();
+    let raw = if configured.is_empty() {
+        crate::relay_config::relay_profile_model(relay)
+            .trim()
+            .to_string()
+    } else {
+        configured.to_string()
+    };
+    let (upstream_model, _) = crate::model_suffix::parse_model_suffix(&raw);
+    let upstream_model = upstream_model.trim().to_string();
+    if upstream_model.is_empty() {
+        anyhow::bail!(
+            "聚合的命名成员「{}」没有可用的模型：请选择自动命名模型，或给该成员填写默认模型",
+            relay.name
+        );
+    }
+    Ok(Some(AggregateModelBinding {
+        catalog_model: requested.trim().to_string(),
+        relay_id: relay.id.clone(),
+        upstream_model,
+        relay: relay.clone(),
+    }))
+}
+
 /// 聚合的「审批成员」（#2703）：活动聚合（按模型聚合或轮转池都算）指定了审批成员时，
 /// `codex-auto-review` 只交给这个成员，模型取它的「自动审批模型」，没填用它的默认模型
 /// （第三方上游不认识 codex-auto-review，原样转发只会报错）。
@@ -1349,6 +1416,8 @@ mod tests {
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
             strategy: AggregateRelayStrategy::Failover,
             members: vec![
                 AggregateRelayMember {
@@ -1677,6 +1746,45 @@ mod tests {
         // 记忆成员已不是聚合成员时同样硬报错。
         settings.aggregate_relay_profiles[0].memory_relay_id = "ghost".to_string();
         let error = resolve_memory_member(&settings, CODEX_MEMORY_CONSOLIDATION_MODEL).unwrap_err();
+        assert!(error.to_string().contains("ghost"), "{error}");
+    }
+
+    /// #3560：命名成员只接 Codex 的起名请求（按提示词认），普通对话照常路由；
+    /// 模型取「自动命名模型」，没填用成员默认模型；成员不可用时点名报错，不回落。
+    #[test]
+    fn title_member_only_takes_codex_title_requests() {
+        let title = serde_json::json!({
+            "model": "cpx-openai/gpt-5.6-sol",
+            "input": [{"role": "user", "type": "message", "content": [{"type": "input_text",
+                "text": "Generate a concise, single-line task title for: fix login"}]}]
+        });
+        let chat = serde_json::json!({
+            "model": "cpx-openai/gpt-5.6-sol",
+            "input": [{"role": "user", "content": "修一下登录"}]
+        });
+        let mut settings = settings();
+        assert!(resolve_title_member(&settings, "cpx-openai/gpt-5.6-sol", &title).unwrap().is_none());
+
+        settings.aggregate_relay_profiles[0].title_relay_id = "deepseek".to_string();
+        assert!(resolve_title_member(&settings, "cpx-openai/gpt-5.6-sol", &chat).unwrap().is_none());
+        let binding = resolve_title_member(&settings, "cpx-openai/gpt-5.6-sol", &title)
+            .unwrap()
+            .expect("起名请求交给命名成员");
+        assert_eq!(binding.relay_id, "deepseek");
+        assert_eq!(binding.upstream_model, "deepseek-chat", "没填命名模型时用默认模型");
+
+        settings.aggregate_relay_profiles[0].title_model = " deepseek-reasoner[128K] ".to_string();
+        let binding = resolve_title_member(&settings, "cpx-openai/gpt-5.6-sol", &title)
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.upstream_model, "deepseek-reasoner");
+
+        settings.relay_profiles[0].api_key = String::new();
+        let error = resolve_title_member(&settings, "cpx-openai/gpt-5.6-sol", &title).unwrap_err();
+        assert!(error.to_string().contains("DeepSeek"), "{error}");
+
+        settings.aggregate_relay_profiles[0].title_relay_id = "ghost".to_string();
+        let error = resolve_title_member(&settings, "cpx-openai/gpt-5.6-sol", &title).unwrap_err();
         assert!(error.to_string().contains("ghost"), "{error}");
     }
 

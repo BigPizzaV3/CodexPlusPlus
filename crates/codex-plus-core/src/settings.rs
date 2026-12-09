@@ -432,6 +432,14 @@ pub struct AggregateRelayProfile {
     /// 记忆整合阶段（`[memories].consolidation_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
     #[serde(rename = "memoryConsolidationModel", default, skip_serializing_if = "String::is_empty")]
     pub memory_consolidation_model: String,
+    /// 命名成员（#3560）：单独指定一个聚合成员处理 Codex 的自动命名 / 重新命名请求。
+    /// 只接管 Codex 自己发起的起名请求，普通对话照常路由；不可用时直接报错，不静默回落给其他成员。
+    /// 空串表示未设置，保持原有行为。
+    #[serde(rename = "titleRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub title_relay_id: String,
+    /// 命名请求在命名成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "titleModel", default, skip_serializing_if = "String::is_empty")]
+    pub title_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -5803,6 +5811,8 @@ experimental_bearer_token = "sk-existing""#
                 memory_relay_id: String::new(),
                 memory_extract_model: String::new(),
                 memory_consolidation_model: String::new(),
+                title_relay_id: String::new(),
+                title_model: String::new(),
                 strategy: AggregateRelayStrategy::WeightedRoundRobin,
                 members: vec![
                     AggregateRelayMember {

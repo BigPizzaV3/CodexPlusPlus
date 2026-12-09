@@ -291,8 +291,38 @@ pub fn prepare_request_body(
         for field in OPENAI_GPT_IMAGE_ONLY_FIELDS {
             map.remove(*field);
         }
+        normalize_third_party_size(map);
     }
     serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+/// 第三方生图默认尺寸：几乎所有接口都认的 `宽x高` 写法。
+const THIRD_PARTY_DEFAULT_SIZE: &str = "1024x1024";
+
+/// Codex 内置生图工具缺省时发 `size: "auto"`，这是 OpenAI 独有的取值，第三方普遍拒收
+/// （如「size has invalid value "auto"; must be one of: 1K, 2K, 3K, 4K, or WIDTHxHEIGHT」，#3568）。
+/// 合法的 `宽x高` 与 `1K`~`8K` 档位原样透传（用户显式要的尺寸），其余值（auto、空串、非字符串）
+/// 改写成通用默认尺寸；没带 size 的请求不补，交给上游自己的默认值。
+fn normalize_third_party_size(map: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(size) = map.get("size") else {
+        return;
+    };
+    if size.as_str().is_some_and(is_portable_image_size) {
+        return;
+    }
+    map.insert(
+        "size".to_string(),
+        serde_json::Value::String(THIRD_PARTY_DEFAULT_SIZE.to_string()),
+    );
+}
+
+fn is_portable_image_size(size: &str) -> bool {
+    let size = size.trim();
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if let Some((width, height)) = size.split_once(['x', 'X', '*']) {
+        return digits(width) && digits(height);
+    }
+    size.strip_suffix(['K', 'k']).is_some_and(digits)
 }
 
 /// 判断上游错误是否像「拒绝了某个不支持的可选参数」（如 `background is not supported` / `unknown parameter`）。
@@ -698,6 +728,30 @@ mod tests {
         assert_eq!(kept_value["model"], "gpt-image-1");
         assert_eq!(kept_value["background"], "transparent");
         assert_eq!(kept_value["quality"], "high");
+    }
+
+    #[test]
+    fn third_party_size_auto_becomes_a_portable_default() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "third".into();
+        third_party.base_url = "https://example.com/v1".into();
+        let size_of = |size: serde_json::Value, model: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({"prompt": "cat", "size": size})).unwrap();
+            let out = prepare_request_body(&body, "application/json", &third_party, Some(model));
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()["size"].clone()
+        };
+        assert_eq!(size_of("auto".into(), "seedream-4"), "1024x1024");
+        assert_eq!(size_of("".into(), "seedream-4"), "1024x1024");
+        assert_eq!(size_of(serde_json::Value::Null, "seedream-4"), "1024x1024");
+        // 用户显式指定的合法尺寸原样透传。
+        assert_eq!(size_of("2K".into(), "seedream-4"), "2K");
+        assert_eq!(size_of("1536x1024".into(), "seedream-4"), "1536x1024");
+        // OpenAI 生图模型认 auto，不改。
+        assert_eq!(size_of("auto".into(), "gpt-image-1"), "auto");
+        // 没带 size 的不补。
+        let body = br#"{"prompt":"cat"}"#;
+        let out = prepare_request_body(body, "application/json", &third_party, Some("seedream-4"));
+        assert!(serde_json::from_slice::<serde_json::Value>(&out).unwrap().get("size").is_none());
     }
 
     #[test]

@@ -428,6 +428,7 @@ pub fn run() {
             commands::load_request_logs,
             commands::load_request_flow,
             commands::clear_request_logs,
+            commands::reveal_log_file,
             commands::cancel_request_log_live,
             commands::dictation_local_model_status,
             commands::enable_local_sensevoice_for_claude,

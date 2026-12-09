@@ -8743,6 +8743,8 @@ fn aggregate_memory_member_syncs_and_cleans_managed_memories_without_touching_us
             memory_relay_id: member.id.clone(),
             memory_extract_model: "deepseek-chat".to_string(),
             memory_consolidation_model: "deepseek-reasoner".to_string(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
             ..Default::default()
         }],
         ..Default::default()

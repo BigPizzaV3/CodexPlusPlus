@@ -724,6 +724,11 @@
     }
     else if (kind === "agg-memory-extract") codexPlusProviderUpdateAggregate({ memoryExtractModel: value });
     else if (kind === "agg-memory-consolidation") codexPlusProviderUpdateAggregate({ memoryConsolidationModel: value });
+    else if (kind === "agg-title") {
+      const current = codexPlusProviderAggregateConfig(codexPlusProviderPageState.draft).titleRelayId || "";
+      codexPlusProviderUpdateAggregate({ titleRelayId: value, titleModel: value === current ? undefined : "" });
+    }
+    else if (kind === "agg-title-model") codexPlusProviderUpdateAggregate({ titleModel: value });
     else if (kind === "agg-route-target") codexPlusProviderUpdateRoute(Number(trigger.dataset.aggRouteIndex), { profileId: value });
     if (kind.startsWith("agg-")) return renderCodexPlusProviderPage();
     // 本地服务页签：协议写进草稿（与输入框一样不重绘）；测试用模型只在点「测试」时读按钮上的值。
@@ -998,6 +1003,37 @@
       ].join(""));
     }
 
+    // 命名成员（#3560）：Codex 自动命名 / 重新命名会话的请求只发给它。
+    let title = "";
+    if (memberOptions.length) {
+      const stripSuffix = (raw) => String(raw || "").trim().replace(/\[[^\]]*\]$/, "").trim();
+      const titleRelayId = aggregate.titleRelayId || "";
+      const titleCandidate = titleRelayId ? candidates.find((item) => item.id === titleRelayId) : null;
+      const titleDefault = titleCandidate ? stripSuffix(titleCandidate.model) : "";
+      const titleModels = titleCandidate ? [...new Set([
+        ...(titleDefault ? [titleDefault] : []),
+        ...String(titleCandidate.modelList || "").split(/[\r\n,]+/).map(stripSuffix).filter(Boolean),
+      ])] : [];
+      const current = String(aggregate.titleModel || "").trim();
+      let modelLine = "";
+      if (titleRelayId) {
+        if (titleModels.length) {
+          const opts = [["", titleDefault ? `跟随成员默认模型（${titleDefault}）` : "跟随成员默认模型"], ...titleModels.map((m) => [m, m])];
+          if (current && !titleModels.includes(current)) opts.push([current, current]);
+          modelLine = codexPlusProviderActionLine("自动命名模型", "", codexPlusProviderMenu("agg-title-model", current, opts, "自动命名模型"));
+        } else {
+          modelLine = codexPlusProviderActionLine("自动命名模型", "",
+            `<input type="text" class="codex-plus-provider-input" data-codex-provider-agg-title-model value="${escapeHtml(aggregate.titleModel || "")}" placeholder="${escapeHtml(titleDefault || "留空则跟随成员默认模型")}" spellcheck="false" aria-label="自动命名模型">`);
+        }
+      }
+      title = codexPlusProviderCard("命名", [
+        codexPlusProviderActionLine("命名成员",
+          "指定后，Codex 自动命名、重新命名会话的请求固定发给该成员，普通对话不受影响；若该成员不可用会直接报错，避免静默转给其他成员。",
+          codexPlusProviderMenu("agg-title", titleRelayId, [["", "不单独指定"], ...memberOptions], "命名成员")),
+        modelLine,
+      ].join(""));
+    }
+
     let routes = "";
     if (!modelMode) {
       const routeRows = (aggregate.routes || []).map((route, index) => {
@@ -1017,7 +1053,7 @@
         <div class="codex-plus-provider-agg-route-add"><button type="button" class="codex-plus-action-button" data-codex-provider-action="agg-route-add" ${aggregate.members.length ? "" : "disabled"}>+ 添加规则</button></div>`,
         "按模型名自动路由到指定成员；仅支持 * 通配符，数字越大越优先，chat/completions 协议不走路由。");
     }
-    return `${basic}${members}${defaults}${review}${memory}${routes}`;
+    return `${basic}${members}${defaults}${review}${memory}${title}${routes}`;
   }
 
   function codexPlusProviderPreviewKey(key) {
@@ -1677,6 +1713,10 @@
     }
     if (target.dataset.codexProviderAggMemoryConsolidation !== undefined) {
       codexPlusProviderUpdateAggregate({ memoryConsolidationModel: target.value });
+      return;
+    }
+    if (target.dataset.codexProviderAggTitleModel !== undefined) {
+      codexPlusProviderUpdateAggregate({ titleModel: target.value });
       return;
     }
     const field = target.dataset.codexProviderField;

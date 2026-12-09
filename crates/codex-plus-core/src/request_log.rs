@@ -336,6 +336,12 @@ pub(crate) fn update_running_context(id: &str, body: &Value) {
 
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
+    // 网关按响应头记了成功的流：这里拿到最终结果，半途断流补记 Key 失败（#3563）。
+    crate::gateway::pipeline::settle_stream(
+        &entry.id,
+        entry.success,
+        entry.stream_outcome.as_deref(),
+    );
     let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
     if let Ok(mut cancels) = live_cancels().lock() {
         cancels.remove(&entry.id);

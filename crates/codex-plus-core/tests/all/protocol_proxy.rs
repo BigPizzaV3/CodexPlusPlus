@@ -5326,6 +5326,8 @@ async fn aggregate_official_member_forwards_with_oauth_credentials() {
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -5402,6 +5404,8 @@ fn official_aggregate_test_settings(official_id: &str, aggregate_id: &str) -> Ba
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     }
@@ -5766,6 +5770,8 @@ async fn aggregate_official_member_refreshes_and_retries_after_401() {
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     };
@@ -6752,6 +6758,8 @@ fn aggregate_proxy_settings(
             memory_relay_id: String::new(),
             memory_extract_model: String::new(),
             memory_consolidation_model: String::new(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
         }],
         ..BackendSettings::default()
     }

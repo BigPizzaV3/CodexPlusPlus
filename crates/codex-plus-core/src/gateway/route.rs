@@ -1864,6 +1864,21 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
     );
 }
 
+/// 这个成员刚按成功被记成会话固定，结果流半途断了（#3563）：撤掉这条固定，
+/// 下一次请求重新按组的顺序挑成员。已经改记成别的成员时不动。
+pub fn forget_answer(group: &str, conversation: &str, relay_id: &str, upstream_model: &str) {
+    let mut table = sticky_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (group.to_string(), conversation.to_string());
+    if table
+        .get(&key)
+        .is_some_and(|(relay, model, ..)| relay == relay_id && model == upstream_model)
+    {
+        table.remove(&key);
+    }
+}
+
 /// 表满了：先按各条自己的有效期清掉过期的；还多就从最久没用的开始淘汰，清到上限的 3/4，
 /// 之后一段时间的请求不用再扫表。
 fn trim_sticky(table: &mut StickyTable, now: Instant) {
