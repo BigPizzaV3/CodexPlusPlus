@@ -288,8 +288,6 @@ async fn new_session_picks_the_project_and_enters_focus() {
     let cwd = fixture.add_login_thread();
     let bridge = fixture.bridge();
 
-    say(&bridge, "me", "/新会话").await;
-    assert!(fixture.last_text().starts_with("用法：/新会话"));
     say(&bridge, "me", "/新会话 CodexPlusPlus").await;
     assert!(fixture.last_text().starts_with("用法：/新会话"), "只写了项目没写任务");
 
@@ -312,6 +310,26 @@ async fn new_session_picks_the_project_and_enters_focus() {
     say(&bridge, "me", "/新会话 随便干点啥").await;
     assert_eq!(fresh.sessions.lock().created, [(fresh.dir.path().display().to_string(), "随便干点啥".to_string())]);
     assert!(fresh.last_text().contains("新开「随便干点啥」"));
+}
+
+#[tokio::test]
+async fn bare_new_switches_focus_to_a_fresh_chat_without_sending_a_turn() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/focus 11111111").await;
+
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
+    assert!(fixture.last_text().contains("新开空白会话"));
+    let new_id = bridge.state().focus["me"].thread_id.clone();
+    assert_ne!(new_id, T1);
+    assert_eq!(fixture.sessions.lock().created, [(cwd, "微信新会话".to_string())]);
+    assert!(fixture.sessions.thread_view(T1).await.unwrap().is_some());
+    assert!(fixture.sessions.sent().is_empty());
+    assert!(fixture.jiajia.sent().is_empty());
+
+    say(&bridge, "me", "这是一条新消息").await;
+    assert_eq!(fixture.sessions.sent(), [(new_id, "这是一条新消息".to_string(), 0)]);
 }
 
 #[tokio::test]

@@ -671,23 +671,28 @@ impl JiajiaBridge {
         }
     }
 
-    /// `/新会话 [项目] 任务`：第一个词能对上项目就当项目，否则整句都是任务、项目用上次的（再退回微信连接的工作目录）。
+    /// `/新会话` 新开空白会话；带任务时，第一个词能对上项目就当项目，否则整句都是任务。
     async fn new_session(&self, peer: &str, text: &str) -> String {
-        const USAGE: &str = "用法：/新会话 [项目] 任务，例如「/新会话 CodexPlusPlus 修一下登录页」。项目可以省略（用上次的）。";
+        const USAGE: &str = "用法：/新会话 新开空白会话，或发送「/新会话 项目 任务」新开并发出任务。";
         let text = text.trim();
-        if text.is_empty() {
-            return USAGE.into();
-        }
-        let threads = self.sessions.list_threads().await.unwrap_or_default();
-        let (cwd, task) = match pick_project(&threads, text) {
-            Some((_, task)) if task.is_empty() => return USAGE.into(),
-            Some((cwd, task)) => (Some(cwd), task),
-            None => (self.default_project(peer), text.to_string()),
+        let (cwd, task) = if text.is_empty() {
+            (self.default_project(peer), String::new())
+        } else {
+            let threads = match self.sessions.list_threads().await {
+                Ok(threads) => threads,
+                Err(error) => return format!("没读到会话列表：{}", clip(&format!("{error:#}"), 160)),
+            };
+            match pick_project(&threads, text) {
+                Some((_, task)) if task.is_empty() => return USAGE.into(),
+                Some((cwd, task)) => (Some(cwd), task),
+                None => (self.default_project(peer), text.to_string()),
+            }
         };
         let Some(cwd) = cwd else {
             return "不知道在哪个项目里开：在任务前写上项目名，如「/新会话 项目名 任务」（/会话 里能看到项目名）。".into();
         };
-        let title = clip(&task, 20);
+        let blank = task.is_empty();
+        let title = if blank { "微信新会话".to_string() } else { clip(&task, 20) };
         let thread_id = match self.sessions.create_thread(&cwd, &title).await {
             Ok(thread_id) => thread_id,
             Err(error) => return format!("没建成会话：{}", clip(&format!("{error:#}"), 160)),
@@ -701,12 +706,15 @@ impl JiajiaBridge {
             );
             inner.state.last_projects.insert(peer.to_string(), cwd.clone());
             inner.focus_polled_at = 0;
-            inner.focus_busy = true;
-            inner.focus_sent_at = now_ms();
+            inner.focus_busy = !blank;
+            inner.focus_sent_at = if blank { 0 } else { now_ms() };
             self.save(&inner.state);
         }
         let back = self.back_label(peer);
         let project = project_name(&cwd);
+        if blank {
+            return format!("已在 {project} 新开空白会话，之后的消息直接发给它；/退出 回到{back}");
+        }
         let token = self.inner().tokens.get(peer).map(|info| info.token.clone());
         match self.send_focus_turn(peer, token.as_deref(), &thread_id, &task, &[]).await {
             Ok(_) => format!("已在 {project} 新开「{title}」并发出任务，之后的消息直接发给它；/退出 回到{back}"),
