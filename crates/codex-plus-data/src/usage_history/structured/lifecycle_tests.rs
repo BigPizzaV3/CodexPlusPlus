@@ -407,7 +407,7 @@ fn history_route_reads_one_published_revision_during_refresh() {
     let writer = rusqlite::Connection::open(storage.join(super::super::TOKEN_INDEX_DB)).unwrap();
     writer
         .execute_batch(
-            "BEGIN; DELETE FROM token_days; DELETE FROM token_resolved;
+            "BEGIN; DELETE FROM token_days; DELETE FROM token_range_projection;
                         UPDATE token_sources SET checkpoint=CAST('{}' AS BLOB);
                         UPDATE token_revision SET revision=revision+1; COMMIT;",
         )

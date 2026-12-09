@@ -240,6 +240,7 @@ impl Store {
                 SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM token_sources)
                     THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) END;",
         ))?;
+        projection::compact_range::initialize(&tx)?;
         if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
             // 已标记截断的旧来源需要重查活动，保留原检查点格式供旧版读取。
             tx.execute(

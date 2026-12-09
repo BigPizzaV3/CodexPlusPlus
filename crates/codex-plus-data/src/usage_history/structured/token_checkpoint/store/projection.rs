@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+pub(super) mod compact_range;
 mod prefix;
 mod request_proofs;
 
@@ -2393,25 +2394,21 @@ impl Store {
             let query = Query::parse(&json!({"from":day.to_string(),"to":day.to_string()}), day)
                 .expect("historical day query");
             let mut groups = HashMap::<String, Groups>::new();
-            Self::visit_committed(
+            compact_range::visit(
                 read,
                 midnight(day)?,
                 midnight(end)?,
-                Some(&query),
-                false,
-                |mut event| {
-                    if sessions.contains(&event.session) {
-                        overlay.apply(&mut event);
-                        let key = group_key(&event);
-                        let totals = DayTotals::from_event(&event);
-                        groups
-                            .entry(event.session)
-                            .or_default()
-                            .entry(key)
-                            .or_default()
-                            .merge(totals);
-                    }
-                    Ok(())
+                &query,
+                Some(overlay),
+                None,
+                compact_range::Sessions::Members(&sessions),
+                |session, _, key, totals, _| {
+                    groups
+                        .entry(session.to_owned())
+                        .or_default()
+                        .entry(key.clone())
+                        .or_default()
+                        .merge(totals);
                 },
             )?;
             let grouped = sessions
@@ -3238,8 +3235,29 @@ impl Store {
             [Some(members)] => Some(*members),
             _ => None,
         };
-        let read_precise = |start, end| {
-            Self::visit_committed(read, start, end, Some(query), false, &read_retained)
+        let read_compact = |start, end, interval: Option<i64>| {
+            let sessions = if let Some(members) = only_members {
+                compact_range::Sessions::Members(members)
+            } else if scopes.iter().any(Option::is_some) {
+                compact_range::Sessions::All
+            } else {
+                compact_range::Sessions::Omit
+            };
+            compact_range::visit(
+                read,
+                start,
+                end,
+                query,
+                historical.map(|history| &history.overlay),
+                interval,
+                sessions,
+                |session, day, key, totals, bucket| {
+                    accumulate(session, day, key, totals);
+                    if let Some(bucket) = bucket {
+                        accumulate_trend(session, bucket, key, totals);
+                    }
+                },
+            )
         };
         let summary_days = if !include_trend
             && !include_fingerprints
@@ -3300,19 +3318,26 @@ impl Store {
                     read_summary,
                 )?;
                 if start_ms < left {
-                    read_precise(start_ms, left)?;
+                    read_compact(start_ms, left, None)?;
                 }
                 if right < end_ms {
-                    read_precise(right, end_ms)?;
+                    read_compact(right, end_ms, None)?;
                 }
             } else {
-                read_precise(start_ms, end_ms)?;
+                read_compact(start_ms, end_ms, None)?;
             }
             let from = start.max(query.from.unwrap_or(NaiveDate::MIN));
             let to = local_time(end_ms - 1)?
                 .date_naive()
                 .min(query.to.unwrap_or(NaiveDate::MAX));
             from <= to && from.to_string().as_str() < precise_from.as_str()
+        } else if let Some((start, end, interval, _)) = trend_bounds
+            && !include_fingerprints
+            && query.turn_id.is_none()
+            && local_time(start)?.date_naive().to_string() >= precise_from
+        {
+            read_compact(start, end, Some(interval))?;
+            false
         } else if let Some((start, end)) = bounds {
             Self::visit_range(
                 read,

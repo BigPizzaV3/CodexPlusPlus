@@ -3908,6 +3908,61 @@ fn multi_day_partial_range_keeps_exact_boundary_counts_with_daily_summaries() ->
 }
 
 #[test]
+fn compact_range_migrates_and_follows_committed_changes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = fs::canonicalize(dir.path())?;
+    let database = root.join("usage-token-index.sqlite");
+    let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+    let source = root.join(format!("rollout-{PARENT}.jsonl"));
+    let state = parse(&source, &[header(PARENT, 0), count(1, 1, 1, true), count(2, 2, 2, true)], date);
+    let mut store = Store::open(Connection::open(&database)?)?;
+    let prepared = store.prepare(new_source(&source, &state), date, BTreeMap::new(), 8192)?;
+    store.publish(prepared)?;
+    let start = DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z")?.timestamp_millis();
+    let request = json!({"startAt":start,"endAt":start + 3_000,"includeFingerprints":false});
+    let query = Query::parse(&request, date).unwrap();
+    let mut precise = request.clone();
+    precise["includeTrend"] = json!(true);
+    let names = BTreeMap::new();
+    let check = |db: &mut Connection| -> anyhow::Result<Value> {
+        let fast = Store::read_response(db, &query, &request, None, &names)?;
+        let slow = Store::read_response(db, &query, &precise, None, &names)?;
+        assert_eq!(fast["days"], slow["days"]);
+        assert_eq!(fast["countStatus"], slow["countStatus"]);
+        Ok(fast)
+    };
+    assert_eq!(check(&mut store.db)?["days"][0]["recordCount"], 2);
+    store.db.execute_batch(
+        "DROP TRIGGER token_range_insert; DROP TRIGGER token_range_update;
+         DROP TRIGGER token_range_delete; DROP TABLE token_range_projection;",
+    )?;
+    drop(store);
+    let mut store = Store::open(Connection::open(&database)?)?;
+    assert_eq!(check(&mut store.db)?["days"][0]["recordCount"], 2);
+    store.db.execute(
+        "UPDATE token_resolved SET payload=CAST(json_set(CAST(payload AS TEXT),
+          '$.provider','supplier-b','$.provider_source','request-log-exact') AS BLOB)
+         WHERE timestamp_ms=?1",
+        [start + 1_000],
+    )?;
+    store.db.execute(
+        "UPDATE token_resolved SET payload=CAST(json_set(CAST(payload AS TEXT),
+          '$.count_uncertain',json('true')) AS BLOB) WHERE timestamp_ms=?1",
+        [start + 2_000],
+    )?;
+    let updated = check(&mut store.db)?;
+    assert_eq!(updated["days"][0]["recordCount"], 1);
+    assert!(updated["days"][0]["breakdowns"].as_array().unwrap().iter().any(|row| {
+        row["provider"] == "supplier-b" && row["classificationEvidence"] == "request-log-exact"
+    }));
+    store.db.execute_batch("BEGIN; DELETE FROM token_resolved; ROLLBACK;")?;
+    assert_eq!(check(&mut store.db)?["days"], updated["days"]);
+    store.db.execute("DELETE FROM token_resolved", [])?;
+    assert_eq!(check(&mut store.db)?["days"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn all_session_summary_can_omit_session_metadata() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = fs::canonicalize(dir.path())?.join(format!("rollout-{PARENT}.jsonl"));
