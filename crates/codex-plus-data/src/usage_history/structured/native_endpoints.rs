@@ -60,10 +60,7 @@ pub(super) fn profiles(
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        anyhow::ensure!(
-            file.metadata()?.is_file(),
-            "supplier settings path is not a file"
-        );
+        anyhow::ensure!(file.metadata()?.is_file(), "supplier settings path is not a file");
         Ok(Some(serde_json::from_reader(BufReader::new(file))?))
     }
     let before = config_stamp(path);
@@ -92,9 +89,7 @@ pub(super) fn log_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let is_log = entry
-            .file_name()
-            .to_str()
+        let is_log = entry.file_name().to_str()
             .and_then(|name| name.strip_prefix("logs_")?.strip_suffix(".sqlite"))
             .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()));
         if is_log && entry.file_type()?.is_file() {
@@ -712,6 +707,7 @@ impl Cache {
         session_aliases: &BTreeMap<String, String>,
         captured: &provider_cache::ProviderCache,
         scan: ScanCoverage<'_>,
+        scope: Option<&AttributionScope>,
     ) -> Value {
         let aliases = RequestSessionAliases::new(session_aliases);
         let mut blocked_sessions: HashSet<_> = events
@@ -724,7 +720,8 @@ impl Cache {
                 incomplete.iter().filter_map(|session| aliases.resolve(session)),
             );
         }
-        let scan_complete = matches!(scan, ScanCoverage::Complete);
+        let scan_complete = matches!(scan, ScanCoverage::Complete)
+            && !scope.is_some_and(|scope| scope.paired_only);
         let scan_available = !matches!(scan, ScanCoverage::Unavailable);
         let keys: Vec<_> = events
             .iter()
@@ -746,12 +743,14 @@ impl Cache {
         let legacy_until = captured.native_legacy_until();
         let mut unavailable = legacy_until.is_err();
         let legacy_until = legacy_until.unwrap_or(i64::MAX);
-        for (event, key) in events.iter().zip(&keys) {
+        let range = scope.map_or(0..events.len(), |scope| scope.targets.clone());
+        for (event, key) in events[range.clone()].iter().zip(&keys[range.clone()]) {
             let Some((key, at)) = key else {
                 continue;
             };
             if !scan_available
                 || (!scan_complete && !self.verified.contains_key(&event.id))
+                || scope.is_some_and(|scope| scope.native_blocked)
                 || event.count_uncertain
                 || event.context_conflicts.any()
                 || blocked_sessions.contains(&key.session)
@@ -928,7 +927,7 @@ impl Cache {
                 .or_insert(row);
         }
         let records: Vec<_> = unique.into_values().collect();
-        let stats = self.apply(
+        let stats = self.apply_scoped(
             events,
             &keys,
             &records,
@@ -936,8 +935,9 @@ impl Cache {
             &coverage,
             scan_available,
             &blocked_sessions,
+            scope,
         );
-        for (event, key) in events.iter().zip(&keys) {
+        for (event, key) in events[range.clone()].iter().zip(&keys[range]) {
             if key.as_ref().is_some_and(|(key, at)| {
                 checked.contains(&key.session)
                     && coverage.get(&key.session).is_some_and(|(floor, complete)| {
@@ -955,6 +955,7 @@ impl Cache {
             "cachedEvents":self.verified.len()})
     }
 
+    #[cfg(test)]
     fn apply(
         &mut self,
         events: &mut [UsageEvent],
@@ -964,6 +965,29 @@ impl Cache {
         coverage: &BTreeMap<String, (i64, bool)>,
         scan_available: bool,
         blocked_sessions: &HashSet<String>,
+    ) -> (usize, u64) {
+        self.apply_scoped(
+            events,
+            keys,
+            records,
+            binding_since,
+            coverage,
+            scan_available,
+            blocked_sessions,
+            None,
+        )
+    }
+
+    fn apply_scoped(
+        &mut self,
+        events: &mut [UsageEvent],
+        keys: &[Option<(RequestMatchKey, i64)>],
+        records: &[Request],
+        binding_since: i64,
+        coverage: &BTreeMap<String, (i64, bool)>,
+        scan_available: bool,
+        blocked_sessions: &HashSet<String>,
+        scope: Option<&AttributionScope>,
     ) -> (usize, u64) {
         type Group = (String, String, String);
         let mut requests: BTreeMap<Group, Vec<&Request>> = BTreeMap::new();
@@ -989,7 +1013,8 @@ impl Cache {
             rows.sort_unstable();
         }
         let (mut recovered, mut tokens) = (0, 0u64);
-        for (event, key) in events.iter_mut().zip(keys) {
+        let targets = scope.map_or(0..events.len(), |scope| scope.targets.clone());
+        for (event, key) in events[targets.clone()].iter_mut().zip(&keys[targets]) {
             if event.context_conflicts.any() || event.count_uncertain && !event.count_pending {
                 if let Some(saved) = self.verified.get_mut(&event.id) {
                     saved.rejected = true;
@@ -999,7 +1024,11 @@ impl Cache {
             if event.count_pending {
                 continue;
             }
-            if !scan_available || !unknown_provider(&event.provider) || event.turn.is_empty() {
+            if !scan_available
+                || scope.is_some_and(|scope| scope.native_blocked)
+                || !unknown_provider(&event.provider)
+                || event.turn.is_empty()
+            {
                 continue;
             }
             let Some((key, at)) = key else {
@@ -1130,7 +1159,6 @@ mod tests {
         UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id,
             original_id: id,
             session: session.into(),
@@ -1219,6 +1247,7 @@ mod tests {
             &BTreeMap::new(),
             &storage,
             ScanCoverage::Complete,
+            None,
         );
         assert_eq!(stats["capturedRequestsRead"], 20_001);
         assert_eq!(stats["logRowsRead"], 0);
@@ -1281,6 +1310,7 @@ mod tests {
                 &BTreeMap::new(),
                 storage,
                 scan,
+                None,
             )
         };
 
@@ -1401,7 +1431,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [71; 32],
             original_id: [71; 32],
             session: "session".into(),
@@ -1456,6 +1485,38 @@ mod tests {
         assert_eq!(fresh[0].model, "cpx-a/model");
         assert_eq!(cache.verified[&event.id].version, 4);
         assert_eq!(cache.verified[&event.id].original_model, event.model);
+
+        // The previous count bounds the native request, but is not itself a target.
+        let mut preceding = event.clone();
+        preceding.id = [72; 32];
+        preceding.timestamp = DateTime::from_timestamp_millis(at - 50)
+            .unwrap()
+            .to_rfc3339();
+        let previous = event_key(&preceding, &aliases).unwrap();
+        let mut earlier_request = row("cpx-a/model", "supplier-b");
+        earlier_request.at = at - 60;
+        let mut scoped_events = vec![preceding, event.clone()];
+        let mut scoped_cache = Cache::default();
+        let scope = AttributionScope {
+            targets: 1..2,
+            gateway_blocked: false,
+            paired_only: false,
+            native_blocked: false,
+            resolve_terminal: None,
+        };
+        scoped_cache.apply_scoped(
+            &mut scoped_events,
+            &[Some(previous), Some(key.clone())],
+            &[earlier_request, exact.clone()],
+            at - 100,
+            &coverage,
+            true,
+            &HashSet::new(),
+            Some(&scope),
+        );
+        assert!(unknown_provider(&scoped_events[0].provider));
+        assert!(!scoped_cache.verified.contains_key(&[72; 32]));
+        assert_eq!(scoped_events[1].provider, "supplier-a");
 
         let root = tempfile::tempdir().unwrap();
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
@@ -1682,7 +1743,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [7; 32],
             original_id: [7; 32],
             session: key.session.clone(),
@@ -1753,7 +1813,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [8; 32],
             original_id: [8; 32],
             session: key.session.clone(),
@@ -1858,7 +1917,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [9; 32],
             original_id: [9; 32],
             session: key.session.clone(),
@@ -1928,7 +1986,6 @@ mod tests {
         let mut event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [254; 32],
             original_id: [254; 32],
             session: "session".into(),
@@ -1975,7 +2032,6 @@ mod tests {
         let mut event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [253; 32],
             original_id: [253; 32],
             session: "session".into(),
@@ -2017,7 +2073,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [98; 32],
             original_id: [98; 32],
             session: "session".into(),
@@ -2100,7 +2155,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [255; 32],
             original_id: [255; 32],
             session: "session".into(),
@@ -2160,7 +2214,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [10; 32],
             original_id: [10; 32],
             session: "session".into(),
@@ -2240,7 +2293,6 @@ mod tests {
         let event = UsageEvent {
             native_response_id: None,
             terminal_response: None,
-            source_end: 0,
             id: [7; 32],
             original_id: [7; 32],
             session: key.session.clone(),

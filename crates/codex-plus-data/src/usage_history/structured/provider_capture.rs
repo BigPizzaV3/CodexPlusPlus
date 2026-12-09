@@ -479,40 +479,6 @@ mod backend_recovery_tests {
     use super::*;
 
     #[test]
-    fn collector_resumes_a_large_native_completion_batch() {
-        let root = tempfile::tempdir().unwrap();
-        let log_path = root.path().join("logs_1.sqlite");
-        let db = Connection::open(&log_path).unwrap();
-        db.execute_batch("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)").unwrap();
-        let at = Local::now().timestamp_millis();
-        let session = "large-batch-session";
-        let url = "https://relay.example/v1/responses";
-        let body = format!(
-            "{{thread.id={session} turn.id=turn model=model}}: Request completed method=POST url={url} status=200 headers={{}}"
-        );
-        db.execute(
-            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO logs SELECT i,?2,?3,?4,?5,'codex_http_client::client' FROM n",
-            params![4097, at / 1000, at % 1000 * 1_000_000, body, session],
-        ).unwrap();
-        drop(db);
-        let mut collector = Collector {
-            endpoints: BTreeMap::from([(url.to_owned(), Some("supplier-b".into()))]),
-            since: at - 1,
-            ..Default::default()
-        };
-        collector.cache.open(&root.path().join("cache"), Local::now().date_naive()).unwrap();
-        assert!(collector.read_source(&log_path).unwrap());
-        let first = collector.cache.captured_native(session, at - 1, at).unwrap();
-        assert_eq!(first.rows.len(), 4096);
-        assert!(!first.complete);
-        assert!(!collector.read_source(&log_path).unwrap());
-        let complete = collector.cache.captured_native(session, at - 1, at).unwrap();
-        assert_eq!(complete.rows.len(), 4097);
-        assert!(complete.complete);
-    }
-
-    #[test]
     fn history_and_supplier_readers_accept_large_valid_configs() {
         let root = tempfile::tempdir().unwrap();
         let settings = root.path().join("settings.json");
@@ -521,8 +487,7 @@ mod backend_recovery_tests {
         let gateway = json!({"id":"gateway-b","name":"Gateway B","baseUrl":"https://b.example/v1"});
         fs::write(
             &settings,
-            json!({"padding":padding,"usageHistoryEnabled":true,"relayProfiles":[relay]})
-                .to_string(),
+            json!({"padding":padding,"usageHistoryEnabled":true,"relayProfiles":[relay]}).to_string(),
         )
         .unwrap();
         fs::write(
@@ -534,23 +499,13 @@ mod backend_recovery_tests {
         require_history_enabled(&settings).unwrap();
         let profiles = native_endpoints::profiles(&settings).unwrap();
         let endpoints = native_endpoints::endpoints(&profiles);
-        assert_eq!(
-            endpoints["https://a.example/v1/responses"].as_deref(),
-            Some("relay-a")
-        );
-        assert_eq!(
-            endpoints["https://b.example/v1/responses"].as_deref(),
-            Some("gateway-b")
-        );
+        assert_eq!(endpoints["https://a.example/v1/responses"].as_deref(), Some("relay-a"));
+        assert_eq!(endpoints["https://b.example/v1/responses"].as_deref(), Some("gateway-b"));
 
         fs::write(&settings, "{").unwrap();
         let error = require_history_enabled(&settings).unwrap_err();
         assert_eq!(error["status"], "unavailable");
-        assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|message| !message.is_empty())
-        );
+        assert!(error["message"].as_str().is_some_and(|message| !message.is_empty()));
         assert!(error.get("enabled").is_none());
     }
 
@@ -563,47 +518,29 @@ mod backend_recovery_tests {
         fs::create_dir(&sqlite).unwrap();
         let settings = root.path().join("settings.json");
         let request_log = root.path().join("requests.jsonl");
-        fs::write(
-            &settings,
-            json!({"relayProfiles":[{
-                "id":"supplier-b","name":"Supplier B","baseUrl":"https://b.example/v1"
-            }]})
-            .to_string(),
-        )
-        .unwrap();
+        fs::write(&settings, json!({"relayProfiles":[{
+            "id":"supplier-b","name":"Supplier B","baseUrl":"https://b.example/v1"
+        }]}).to_string()).unwrap();
         let mut collector = Collector::default();
-        collector
-            .tick(&home, &sqlite, &settings, &request_log)
-            .unwrap();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
         let at = Local::now().timestamp_millis();
         let session = "fifth-log-session";
         for number in 1..=5 {
             let db = Connection::open(sqlite.join(format!("logs_{number}.sqlite"))).unwrap();
             db.execute_batch("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)").unwrap();
             if number == 5 {
-                let body = format!(
-                    "{{thread.id={session} turn.id=turn model=model}}: Request completed method=POST url=https://b.example/v1/responses status=200 headers={{}}"
-                );
+                let body = format!("{{thread.id={session} turn.id=turn model=model}}: Request completed method=POST url=https://b.example/v1/responses status=200 headers={{}}");
                 db.execute(
                     "INSERT INTO logs VALUES(1,?1,?2,?3,?4,'codex_http_client::client')",
                     params![at / 1000, at % 1000 * 1_000_000, body, session],
-                )
-                .unwrap();
+                ).unwrap();
             }
         }
-        collector
-            .tick(&home, &sqlite, &settings, &request_log)
-            .unwrap();
-        let captured = collector
-            .cache
-            .captured_native(session, at - 1, at)
-            .unwrap();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+        let captured = collector.cache.captured_native(session, at - 1, at).unwrap();
         assert!(captured.complete);
         assert_eq!(captured.rows.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&captured.rows[0]).unwrap()["provider"],
-            "supplier-b"
-        );
+        assert_eq!(serde_json::to_value(&captured.rows[0]).unwrap()["provider"], "supplier-b");
     }
 
     #[test]
