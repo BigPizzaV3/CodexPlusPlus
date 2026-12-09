@@ -160,6 +160,22 @@ test("hidden windows and unavailable native APIs return content-free diagnostic 
   assert.equal(completed.status, "completed"); assert.equal(completed.reason, null);
 });
 
+test("Codex 26.1201+ (rspack) explicitly retires recovery without touching the page or native state", async () => {
+  const h = harness();
+  h.context.codexAppAssetUrl = () => "";
+  h.context.codexRspackRuntime = async () => ({ c: {}, m: {} });
+  const result = await h.run();
+  assert.equal(result.status, "unavailable"); assert.equal(result.reason, "native_history_paginated");
+  assert.equal(h.fetches, 0); assert.equal(h.scopeReads, 0); assert.equal(h.pageTouches, 0);
+  assert.equal(h.calls.length, 0); assert.equal(h.metadataCalls.length, 0);
+  // 旧版（还能按前缀找到 app-initial）照旧补载。
+  const legacy = harness();
+  legacy.context.codexRspackRuntime = async () => ({ c: {}, m: {} });
+  assert.equal((await legacy.run()).status, "completed");
+  const rust = readFileSync(path.join(root, "crates/codex-plus-core/src/history_turn_recovery.rs"), "utf8");
+  assert.match(rust, /"native_history_paginated"/);
+});
+
 test("the default-off recovery switch is exposed in the Codex settings page and uses the backend mapping", () => {
   const app = readAppSource();
   const styles = readFileSync(path.join(fragments, "10-style.js"), "utf8");

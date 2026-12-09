@@ -2455,7 +2455,7 @@ export const EN_PLAIN: Record<string, string> = {
   "切换到深色": "Switch to dark",
   "切换对话保留位置": "Preserve scroll position across threads",
   "历史轮次补载（实验）": "Historical turn recovery (experimental)",
-  "索引检查后补齐当前会话的历史消息和用时，默认关闭。": "Recover historical messages and timing in the current conversation after an index check. Off by default.",
+  "索引检查后补齐当前会话的历史消息和用时，默认关闭。Codex 26.1201 起由原生分页加载，此项不再生效。": "Recover historical messages and timing in the current conversation after an index check. Off by default. Has no effect from Codex 26.1201, which pages history natively.",
   "用量状态栏": "Usage status line",
   "在输入框下方显示解码速度、首 token 延迟、缓存命中率和上下文占用，并在已完成消息旁显示该轮最后一次模型调用的 token 用量。数据来自本机 Codex 会话与请求记录，不改变请求内容。": "Show decode speed, first-token latency, cache hit rate, and context usage below the composer, plus the token usage of each completed message's final model call. Read from local Codex session and request logs; requests are not modified.",
   "删除": "Delete",
