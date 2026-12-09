@@ -342,7 +342,7 @@ const gateway = ok({
       claude: gatewayBinding("deepseek-v4-pro", { claudeRoles: { opus: "chatgpt-pro/gpt-5.5", sonnet: "deepseek-v4-pro", haiku: "deepseek-v4-flash", subagent: "" }, poolExclude: ["sub2api-pool"] }),
     },
     keyPolicy: { mode: "sticky", disableOnAuthError: true },
-    restoreOnExit: true,
+    restoreOnExit: false,
     autoModels: true,
     favoriteModels: ["gpt-5.5", "deepseek-v4-pro"],
   },
