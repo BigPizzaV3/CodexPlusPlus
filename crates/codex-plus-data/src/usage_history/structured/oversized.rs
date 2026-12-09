@@ -1,4 +1,41 @@
 //! 仅判断原生日志前缀的事件类型，正文中的同名字符串不参与分类。
+use serde_json::Value;
+use std::cell::Cell;
+use std::io::{self, Read};
+
+mod argument_reader;
+mod output;
+
+pub(super) fn structured_output(text: &str, skill: bool) -> io::Result<Value> {
+    let mut input = io::Cursor::new(text.as_bytes());
+    output::project(&mut input, 0, text.len() as u64, skill)
+}
+
+#[derive(Default)]
+struct FieldPrefix {
+    offset: Cell<u64>,
+    first: Cell<Option<u8>>,
+    probe: Cell<bool>,
+}
+
+struct PrefixReader<'a, R>(&'a mut R, &'a FieldPrefix);
+
+impl<R: Read> Read for PrefixReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.0.read(buf)?;
+        self.1.offset.set(self.1.offset.get() + count as u64);
+        if self.1.probe.get() && self.1.first.get().is_none() {
+            self.1.first.set(
+                buf[..count]
+                    .iter()
+                    .copied()
+                    .find(|b| !b.is_ascii_whitespace() && !matches!(b, b':' | b',')),
+            );
+        }
+        Ok(count)
+    }
+}
+
 struct UsagePrefix<'a> {
     payload: bool,
     result: &'a std::cell::Cell<Option<bool>>,
