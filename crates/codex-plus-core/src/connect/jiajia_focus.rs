@@ -321,7 +321,11 @@ impl SessionPort for LiveSessions {
                 project["id"].as_str().ok_or_else(|| anyhow::anyhow!("微信项目缺少 ID"))
             }).transpose()?;
             let thread_id = service.create_thread_in_project(cwd.as_deref(), project_id, &title).await?;
-            if let Err(error) = crate::connect::desktop_sync::record(&thread_id, project.as_ref()) {
+            // 无根目录项目的归属已由 app-server 保存；旧桌面同步记录只接受有根目录的项目。
+            let desktop_project = project.as_ref().filter(|project| {
+                project["roots"].as_array().is_some_and(|roots| !roots.is_empty())
+            });
+            if let Err(error) = crate::connect::desktop_sync::record(&thread_id, desktop_project) {
                 eprintln!("无法通知桌面刷新微信会话：{error:#}");
             }
             Ok(thread_id)
