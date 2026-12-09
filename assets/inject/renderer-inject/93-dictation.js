@@ -57,13 +57,19 @@
     codexPlusDictation.nativeApiPromise = loadOptionalCodexAppModule("app-initial-").then((module) => {
       // 构建间压缩导出名会变化，只按能力识别函数；从不写 ESM namespace。
       const functions = Object.values(module || {}).filter((value) => typeof value === "function");
+      // 有的导出是代理，Function.prototype.toString 会抛错，按空源码处理。
+      const sourceOf = (fn) => {
+        try { return Function.prototype.toString.call(fn); } catch { return ""; }
+      };
       const append = functions.find((fn) => {
-        const source = String(fn);
-        return source.length < 3000 && source.includes(".composerId===") && source.includes(".appendPromptText")
+        const source = sourceOf(fn);
+        // 26.1201（rspack）把判断写成 composerId!==，两种都认。
+        return source.length < 3000 && (source.includes(".composerId===") || source.includes(".composerId!=="))
+          && source.includes(".appendPromptText")
           && source.includes(".isDictationInProgress") && source.includes("[readonly]") && source.includes(".focus()");
       });
       const context = functions.find((fn) => {
-        const source = String(fn);
+        const source = sourceOf(fn);
         return source.length < 3000 && source.includes("document.activeElement?.closest")
           && source.includes("[data-codex-composer-root]") && source.includes("composerId:") && source.includes("root:");
       });
