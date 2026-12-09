@@ -3238,6 +3238,101 @@ pub fn refresh_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
     }
 }
 
+/// [`refresh_enabled`] 的结果：自己跑的返回刷新了几个 Agent，并进别人的那一轮则返回 `Coalesced`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Refreshed(usize),
+    Coalesced,
+}
+
+/// 共享供应商或路由组变化后刷新一次，但重叠的请求合并：同一时刻只有一份在跑，
+/// 期间进来的请求只记一笔，跑完再补跑一轮。
+///
+/// 模型多的时候单轮要几十秒到分钟级，请求叠起来会把 tokio 的阻塞线程池填满，
+/// 每个线程都在等同一把 `AGENT_CONFIG_LOCK`（issue #3599）。合并之后重叠的调用立即返回，
+/// 不再各占一个线程，CPU 只剩一份刷新的量。
+pub fn refresh_enabled_coalesced(ctx: &ApplyContext) -> anyhow::Result<RefreshOutcome> {
+    Ok(match REFRESH_GATE.run(|| refresh_enabled(ctx))? {
+        Some(count) => RefreshOutcome::Refreshed(count),
+        None => RefreshOutcome::Coalesced,
+    })
+}
+
+static REFRESH_GATE: RefreshGate = RefreshGate::new();
+
+/// 单飞闸门：同一时刻只有一份在工作，重叠的请求只记一笔，跑完至多补跑一轮。
+struct RefreshGate {
+    state: Mutex<RefreshGateState>,
+}
+
+#[derive(Default)]
+struct RefreshGateState {
+    running: bool,
+    pending: bool,
+}
+
+impl RefreshGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(RefreshGateState {
+                running: false,
+                pending: false,
+            }),
+        }
+    }
+
+    /// 自己跑时返回 `Some(结果)`；已有工作在跑时只记一笔，立即返回 `None`。
+    fn run<T>(&self, mut work: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        {
+            let mut state = self.lock();
+            if state.running {
+                state.pending = true;
+                return Ok(None);
+            }
+            state.running = true;
+        }
+        let _finish = RefreshFinish { gate: self };
+        let mut result = work();
+        // 判断「还跑不跑」和放开闸门在同一把锁里：这之间到达的请求要么被看见，
+        // 要么看到 `running = false` 后自己当 leader，不会丢。
+        let rerun = {
+            let mut state = self.lock();
+            if state.pending {
+                state.pending = false;
+                true
+            } else {
+                state.running = false;
+                false
+            }
+        };
+        if rerun {
+            // 补跑这一轮读到的就是请求方写下的最新状态；补跑期间再来的请求不再叠加。
+            result = work();
+            let mut state = self.lock();
+            state.pending = false;
+            state.running = false;
+        }
+        result.map(Some)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RefreshGateState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// 工作里 panic 也要放开闸门，否则后面的刷新都只会并进这一轮已经没了的刷新。
+struct RefreshFinish<'a> {
+    gate: &'a RefreshGate,
+}
+
+impl Drop for RefreshFinish<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        state.running = false;
+        state.pending = false;
+    }
+}
+
 /// 启动时把开着的绑定重新写进 Agent 配置（退出 / 更新前恢复过直连，或端口变了），并清掉「已恢复」标记。
 ///
 /// 某个 Agent 写失败时继续写其它的，最后返回第一个错误；有失败时「已恢复」标记留着，下次启动再试。
@@ -6047,5 +6142,49 @@ mod tests {
         ] {
             assert_eq!(pretty_model_name(raw), pretty, "{raw}");
         }
+    }
+
+    #[test]
+    fn refresh_gate_coalesces_overlapping_requests() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = RefreshGate::new();
+        let runs = AtomicUsize::new(0);
+        let started = Barrier::new(2);
+        let release = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                gate.run(|| {
+                    // 第一轮挂住，好让其它线程的请求都并进来。
+                    if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.wait();
+                        release.wait();
+                    }
+                    Ok(())
+                })
+            });
+
+            started.wait();
+            let joiners: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.run(|| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    })
+                })
+                .collect();
+            for joiner in joiners {
+                assert_eq!(joiner.join().unwrap().unwrap(), None, "重叠的请求应并进正在跑的那一轮");
+            }
+            release.wait();
+            assert_eq!(leader.join().unwrap().unwrap(), Some(()));
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "第一轮 + 一次补跑");
+        assert_eq!(gate.run(|| Ok(())).unwrap(), Some(()), "跑完之后的新请求自己当 leader");
     }
 }
