@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
 const INTERVAL: Duration = Duration::from_secs(10);
-const ID_WINDOW: i64 = 16_384;
-const ROW_LIMIT: usize = 512;
+const ID_WINDOW: i64 = 131_072;
+const ROW_LIMIT: usize = 4_096;
 const LOCK_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct ProviderCollector {
@@ -383,7 +383,7 @@ impl Collector {
                 [position],
                 |row| row.get(0),
             )?;
-            // 数字 ID 大缺口直接跳到首个真实行；每轮仍至多覆盖 16384 个主键。
+            // 数字 ID 大缺口直接跳到首个真实行，每轮扫描一个主键窗口。
             let upper = high.min(first.saturating_add(ID_WINDOW - 1));
             let mut checkpoint = upper;
             let mut last_target = position;
@@ -477,6 +477,40 @@ impl Collector {
 #[cfg(test)]
 mod backend_recovery_tests {
     use super::*;
+
+    #[test]
+    fn collector_resumes_a_large_native_completion_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let log_path = root.path().join("logs_1.sqlite");
+        let db = Connection::open(&log_path).unwrap();
+        db.execute_batch("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)").unwrap();
+        let at = Local::now().timestamp_millis();
+        let session = "large-batch-session";
+        let url = "https://relay.example/v1/responses";
+        let body = format!(
+            "{{thread.id={session} turn.id=turn model=model}}: Request completed method=POST url={url} status=200 headers={{}}"
+        );
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO logs SELECT i,?2,?3,?4,?5,'codex_http_client::client' FROM n",
+            params![4097, at / 1000, at % 1000 * 1_000_000, body, session],
+        ).unwrap();
+        drop(db);
+        let mut collector = Collector {
+            endpoints: BTreeMap::from([(url.to_owned(), Some("supplier-b".into()))]),
+            since: at - 1,
+            ..Default::default()
+        };
+        collector.cache.open(&root.path().join("cache"), Local::now().date_naive()).unwrap();
+        assert!(collector.read_source(&log_path).unwrap());
+        let first = collector.cache.captured_native(session, at - 1, at).unwrap();
+        assert_eq!(first.rows.len(), 4096);
+        assert!(!first.complete);
+        assert!(!collector.read_source(&log_path).unwrap());
+        let complete = collector.cache.captured_native(session, at - 1, at).unwrap();
+        assert_eq!(complete.rows.len(), 4097);
+        assert!(complete.complete);
+    }
 
     #[test]
     fn history_and_supplier_readers_accept_large_valid_configs() {
