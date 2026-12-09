@@ -174,7 +174,7 @@ struct Checkpoint {
 impl Checkpoint {
     fn capture(state: &FileState) -> (u64, Self) {
         // 未处理的尾行留在原会话文件，重开后从该行起点重读。
-        let offset = state.offset - state.pending.len() as u64;
+        let offset = state.committed_offset();
         (
             offset,
             Self {
@@ -198,7 +198,7 @@ impl Checkpoint {
                 stamp: state.stamp,
                 resume_pending: state.resume_pending
                     || state.reader.is_some()
-                    || !state.pending.is_empty(),
+                    || state.committed_offset() != state.offset,
                 session: state.session.clone(),
                 model: state.model.clone(),
                 model_unavailable: state.model_unavailable,

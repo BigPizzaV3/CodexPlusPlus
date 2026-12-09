@@ -2,10 +2,6 @@
 use super::*;
 
 pub(super) const MAX_JSON_TEXT_BYTES: usize = 64 * 1024;
-const MAX_SKILL_DEPTH: usize = 6;
-const MAX_TOOL_USES: usize = 64;
-const MAX_COMMAND_BYTES: usize = 128 * 1024;
-const MAX_SKILL_NAMES: usize = 64;
 
 struct RawPrefix<'a, const N: usize>(Vec<&'a RawValue>);
 
@@ -35,12 +31,12 @@ impl<'de, const N: usize> Deserialize<'de> for RawPrefix<'de, N> {
 }
 
 // 只解析分类所用的字段，不复制未知参数中的正文或稠密数组。
-struct ArgumentFields(Value);
+pub(super) struct ArgumentFields(pub(super) Value);
 
-impl ArgumentFields {
-    fn parse(raw: &str, depth: usize) -> serde_json::Result<Self> {
+impl<'de> Deserialize<'de> for ArgumentFields {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         use serde::de::{IgnoredAny, MapAccess, Visitor};
-        struct Fields(usize);
+        struct Fields;
         impl<'de> Visitor<'de> for Fields {
             type Value = ArgumentFields;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -52,30 +48,27 @@ impl ArgumentFields {
                     let value = match key.as_str() {
                         "cmd" | "command" | "path" | "file_path" | "resource" | "code"
                         | "js_code" => {
-                            let raw = map.next_value::<&RawValue>()?.get();
-                            if raw.len() <= MAX_COMMAND_BYTES {
-                                serde_json::from_str(raw).unwrap_or(Value::Null)
-                            } else {
-                                Value::Null
-                            }
+                            // Command arrays are also emitted by shell tools.
+                            map.next_value::<Value>()?
                         }
-                        "tool_uses" if self.0 < MAX_SKILL_DEPTH => {
+                        "session_id" => map.next_value::<Value>()?,
+                        "tool_uses" => {
                             #[derive(Deserialize)]
-                            struct Subcall<'a> {
-                                #[serde(borrow)]
-                                recipient_name: std::borrow::Cow<'a, str>,
-                                #[serde(borrow)]
-                                parameters: &'a RawValue,
+                            struct Subcall {
+                                recipient_name: Option<String>,
+                                parameters: Option<ArgumentFields>,
                             }
-                            let raw = map.next_value::<&RawValue>()?.get();
-                            Value::Array(serde_json::from_str::<RawPrefix<MAX_TOOL_USES>>(raw).ok()
-                                .into_iter().flat_map(|calls| calls.0)
-                                .filter_map(|call| serde_json::from_str::<Subcall<'_>>(call.get()).ok())
-                                .filter_map(|call| Some(json!({
-                                    "recipient_name":call.recipient_name,
-                                    "parameters":ArgumentFields::parse(call.parameters.get(), self.0 + 1).ok()?.0
-                                })))
-                                .collect())
+                            Value::Array(
+                                map.next_value::<Vec<Subcall>>()?
+                                    .into_iter()
+                                    .filter_map(|call| {
+                                        Some(json!({
+                                            "recipient_name":call.recipient_name?,
+                                            "parameters":call.parameters?.0
+                                        }))
+                                    })
+                                    .collect(),
+                            )
                         }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -93,10 +86,7 @@ impl ArgumentFields {
                 Ok(ArgumentFields(Value::Object(fields)))
             }
         }
-        let mut de = serde_json::Deserializer::from_str(raw);
-        let fields = serde::Deserializer::deserialize_map(&mut de, Fields(depth))?;
-        de.end()?;
-        Ok(fields)
+        de.deserialize_map(Fields)
     }
 }
 
@@ -115,6 +105,13 @@ pub(super) fn call(payload: &Value) -> Value {
         result.insert("call_id".into(), json!(id));
     }
     let name = payload["name"].as_str().unwrap_or("");
+    if !may_read_skill(name) {
+        result.insert(
+            "arguments".into(),
+            json!({"skillNames":[],"startsWithRead":false,"singleRead":false}),
+        );
+        return Value::Object(result);
+    }
     let arguments = payload
         .get("arguments")
         .filter(|arguments| !arguments.is_null())
@@ -124,7 +121,7 @@ pub(super) fn call(payload: &Value) -> Value {
     let parsed = raw
         .trim_start()
         .starts_with('{')
-        .then(|| ArgumentFields::parse(raw, 0).ok())
+        .then(|| serde_json::from_str::<ArgumentFields>(raw).ok())
         .flatten();
     let args = parsed.as_ref().map_or(arguments, |parsed| &parsed.0);
     let fallback = if raw.trim_start().starts_with(['{', '[']) {
@@ -133,7 +130,7 @@ pub(super) fn call(payload: &Value) -> Value {
         raw
     };
     let mut names = std::collections::BTreeSet::new();
-    let starts_with_read = skill_names(name, args, fallback, &mut names, 0);
+    let starts_with_read = skill_names(name, args, fallback, &mut names);
     result.insert(
         "arguments".into(),
         json!({
@@ -178,9 +175,7 @@ fn single_read(name: &str, args: &Value, fallback: &str) -> bool {
         .as_str()
         .or_else(|| args["command"].as_str())
         .unwrap_or(fallback);
-    if command.len() > MAX_COMMAND_BYTES
-        || command.chars().any(|c| "`$;\r\n&<>(){}*?[]".contains(c))
-    {
+    if command.chars().any(|c| "`$;\r\n&<>(){}*?[]".contains(c)) {
         return false;
     }
     let mut tokens = Vec::new();
@@ -203,9 +198,6 @@ fn single_read(name: &str, args: &Value, fallback: &str) -> bool {
             }
         } else {
             token.push(ch);
-        }
-        if tokens.len() > 128 {
-            return false;
         }
     }
     if quote.is_some() || tokens.is_empty() {
@@ -273,20 +265,15 @@ fn skill_names(
     args: &Value,
     fallback: &str,
     names: &mut std::collections::BTreeSet<String>,
-    depth: usize,
 ) -> bool {
-    if depth > MAX_SKILL_DEPTH || names.len() >= MAX_SKILL_NAMES {
-        return false;
-    }
     if name.ends_with("parallel") {
         if let Some(calls) = args["tool_uses"].as_array() {
-            for call in calls.iter().take(MAX_TOOL_USES) {
+            for call in calls {
                 skill_names(
                     call["recipient_name"].as_str().unwrap_or(""),
                     &call["parameters"],
                     "",
                     names,
-                    depth + 1,
                 );
             }
         }
@@ -307,10 +294,7 @@ fn skill_names(
     let argv;
     let command = if let Some(parts) = selected.and_then(Value::as_array) {
         let mut joined = String::new();
-        for part in parts.iter().take(128).filter_map(Value::as_str) {
-            if joined.len() + part.len() + 1 > MAX_COMMAND_BYTES {
-                break;
-            }
+        for part in parts.iter().filter_map(Value::as_str) {
             joined.push_str(part);
             joined.push(' ');
         }
@@ -334,8 +318,7 @@ fn skill_names(
     ]
     .iter()
     .any(|part| command.contains(part));
-    if command.len() > MAX_COMMAND_BYTES
-        || shell && !read
+    if shell && !read
         || !may_read_skill(name)
         || command
             .split([';', '\n'])
@@ -351,15 +334,11 @@ fn skill_names(
         {
             if let Some(name) = parent.rsplit('/').next().filter(|name| {
                 !name.is_empty()
-                    && name.len() <= 256
                     && name
                         .chars()
                         .all(|c| c.is_alphanumeric() || "._-:".contains(c))
             }) {
                 names.insert(name.to_owned());
-                if names.len() >= MAX_SKILL_NAMES {
-                    break;
-                }
             }
         }
     }
@@ -723,6 +702,22 @@ mod tests {
             assert_eq!(result["arguments"]["singleRead"], false);
             assert!(!result.to_string().contains("/skills/"));
         }
+    }
+
+    #[test]
+    fn parallel_arguments_keep_every_explicit_skill_read() {
+        let calls: Vec<_> = (0..80).map(|n| json!({
+            "recipient_name":"functions.exec_command",
+            "parameters":{"command":["bash","-lc",format!("cat /skills/fixture-{n}/SKILL.md")]}
+        })).collect();
+        let call = call(&json!({
+            "name":"multi_tool_use.parallel",
+            "arguments":json!({"tool_uses":calls}).to_string()
+        }));
+        assert_eq!(
+            call["arguments"]["skillNames"].as_array().unwrap().len(),
+            80
+        );
     }
 
     #[test]
