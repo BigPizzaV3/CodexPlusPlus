@@ -1380,7 +1380,7 @@ fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
     assert!(receipt.full_counts);
 
     // Fixed fixture sizes, independent of the reader's limits.
-    let body = "x".repeat(9 * 1024 * 1024);
+    let body = "x".repeat(18 * 1024 * 1024);
     let dense = vec![(); 250_000];
     let mut header = serde_json::from_slice::<Value>(&rows[1]).unwrap();
     header["payload"]["irrelevant"] = json!(dense);
@@ -1415,8 +1415,10 @@ fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
         let db = path.with_extension("sqlite");
         let mut state = FileState::default();
         let mut budget = Budget::new(std::iter::empty()).token_only();
-        budget.read_left = prefix as u64 + 2 * 1024 * 1024;
+        budget.read_left = prefix as u64 + 17 * 1024 * 1024;
+        budget.source_left = budget.read_left;
         assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+        assert!(state.oversized.is_some());
         assert_eq!(Checkpoint::capture(&state).0, prefix as u64);
         let revision = store::Store::open(&db)
             .unwrap()
