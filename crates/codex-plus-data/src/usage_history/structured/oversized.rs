@@ -7,17 +7,30 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 mod argument_reader;
 mod output;
-use argument_reader::{JsonStringContents, skip_delimiters};
+use argument_reader::{JsonStringContents, receipt_text, skip_delimiters};
 
-pub(super) fn structured_output(text: &str, skill: bool) -> io::Result<Value> {
+pub(super) fn raw_receipt(raw: &str) -> Option<Value> {
+    let input = raw.strip_prefix('"')?.as_bytes();
+    receipt_text(&mut BufReader::new(JsonStringContents::new(input)), false).ok()
+}
+
+pub(super) fn structured_output(text: &str, skill: bool) -> Option<Value> {
     let mut input = std::io::Cursor::new(text.as_bytes());
-    output::project(&mut input, 0, text.len() as u64, skill)
+    output::project(&mut input, 0, text.len() as u64, skill).ok()
 }
 
 pub(super) struct Spool {
     decompressed: Option<File>,
     pub(super) bytes: u64,
     pub(super) complete: bool,
+}
+
+pub(super) enum Projected {
+    Line(Vec<u8>),
+    Skipped {
+        affects_usage: bool,
+        ordinal: Option<u64>,
+    },
 }
 
 impl Spool {
@@ -46,8 +59,9 @@ impl Spool {
         end: u64,
         identity: Option<(u64, u64)>,
         session: &str,
+        turn: &str,
         skill_output: impl Fn(&str) -> bool,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<Projected> {
         let mut original;
         let file = if let Some(file) = &mut self.decompressed {
             file.rewind()?;
@@ -80,7 +94,7 @@ impl Spool {
             Ok(record) => record,
             Err(error) if error.is_io() => return Err(error.into()),
             // 交给普通行的语法错误处理，保留同样的诊断和序号行为。
-            Err(_) => return Ok(b"!\n".to_vec()),
+            Err(_) => return Ok(Projected::Line(b"!\n".to_vec())),
         };
         let terminal = record["type"] == "token_usage_record";
         let event = record["type"] == "event_msg";
@@ -95,10 +109,7 @@ impl Spool {
             && record["payload"]["duplicate_tool_field"] != true
             && record["payload"]["type"].as_str().is_some_and(tool_kind);
         if tool && let Some((offset, length)) = prefix.output.get() {
-            let skill = record["payload"]["call_id"]
-                .as_str()
-                .or_else(|| record["payload"]["id"].as_str())
-                .is_some_and(skill_output);
+            let skill = record["payload"]["call_id"].as_str().or_else(|| record["payload"]["id"].as_str()).is_some_and(skill_output);
             record["payload"]["output"] = output::project(file, start + offset, length, skill)?;
         }
         if tool
@@ -138,25 +149,44 @@ impl Spool {
                     payload["arguments"] = Value::String(command);
                 }
             }
-            // Leave malformed identifiers/labels for the ordinary item's rejection path.
-            if !poll
-                && ["call_id", "id", "name", "namespace"]
-                    .iter()
-                    .all(|key| payload[*key].is_null() || payload[*key].is_string())
-                && (payload["isError"].is_null() || payload["isError"].is_boolean())
-            {
+            if !poll {
                 *payload = super::tool_receipts::call(payload);
             }
         }
-        if bad_payload {
-            record["payload"] = Value::Bool(false);
-        } else if record["payload"]["duplicate_tool_field"] == true {
-            // Preserve rejection by the normal borrowed tool parser.
-            record["payload"]["name"] = Value::Bool(false);
+        if bad_payload
+            || terminal
+            || context
+            || tool
+            || event
+                && record["payload"]["type"]
+                    .as_str()
+                    .is_some_and(projected_event)
+        {
+            if bad_payload {
+                record["payload"] = Value::Bool(false);
+            } else if terminal
+                && record["payload"]["turn_id"].is_string()
+                && record["payload"]["turn_id"] != turn
+            {
+                record["payload"]["turn_id"] = Value::Bool(false);
+            }
+            let mut line = serde_json::to_vec(&record)?;
+            line.push(b'\n');
+            Ok(Projected::Line(line))
+        } else {
+            let affects_usage = match record["type"].as_str() {
+                Some("event_msg") => record["payload"]["type"]
+                    .as_str()
+                    .is_none_or(relevant_event),
+                Some("session_meta" | "turn_context") | None => true,
+                Some(_) => false,
+            };
+            let ordinal = record["ordinal"].as_u64();
+            Ok(Projected::Skipped {
+                affects_usage,
+                ordinal,
+            })
         }
-        let mut line = serde_json::to_vec(&record)?;
-        line.push(b'\n');
-        Ok(line)
     }
 }
 
@@ -218,7 +248,7 @@ enum Columns<'a> {
     Kind,
     Timestamp,
     Id(&'a str),
-    RateLimits,
+    Response,
     Number,
 }
 
@@ -238,55 +268,61 @@ impl<'de> Visitor<'de> for Columns<'_> {
         Ok(Value::Null)
     }
     fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
-        Ok(Value::Bool(b))
+        Ok(Value::Bool(matches!(self, Self::Bool | Self::Error) && b))
     }
     fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
+        Ok(if matches!(self, Self::Number) {
             Value::from(n)
+        } else {
+            Value::Bool(false)
         })
     }
     fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
+        Ok(if matches!(self, Self::Number) {
             Value::from(n)
+        } else {
+            Value::Bool(false)
         })
     }
-    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
-            Value::from(value)
-        })
+    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+        Ok(Value::Bool(false))
     }
     fn visit_str<E>(self, s: &str) -> Result<Value, E> {
         Ok(match self {
-            Self::Kind => Value::from(s),
+            Self::Kind if s.starts_with("thread_settings") => Value::from("thread_settings"),
+            Self::Kind
+                if matches!(
+                    s,
+                    "event_msg"
+                        | "token_usage_record"
+                        | "session_meta"
+                        | "turn_context"
+                        | "response_item"
+                ) || relevant_event(s)
+                    || tool_kind(s) =>
+            {
+                Value::from(s)
+            }
+            Self::Kind => Value::from(""),
             Self::Timestamp => match chrono::DateTime::parse_from_rfc3339(s) {
                 Ok(time) => Value::from(time.to_rfc3339()),
                 Err(_) => Value::from(""),
             },
             Self::Id(expected) if s == expected => Value::from(s),
             Self::Text => Value::from(s),
-            Self::Bool | Self::Number => Value::from(""),
             Self::Error => Value::Bool(true),
             Self::Source => Value::from(if s.to_ascii_lowercase().contains("subagent") {
                 "subagent"
             } else {
                 ""
             }),
+            Self::Response if super::terminal_receipts::valid_response_id(s) => Value::from(s),
             _ => Value::Bool(false),
         })
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
-            Value::Array(Vec::new())
-        })
+        Ok(Value::Bool(false))
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
         if !matches!(
@@ -302,11 +338,7 @@ impl<'de> Visitor<'de> for Columns<'_> {
                 | Self::ThreadSettings
         ) {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            return Ok(if matches!(self, Self::Error) {
-                Value::Bool(true)
-            } else {
-                Value::Object(Default::default())
-            });
+            return Ok(Value::Bool(matches!(self, Self::Error)));
         }
         let mut fields = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
@@ -317,12 +349,8 @@ impl<'de> Visitor<'de> for Columns<'_> {
                 }
                 (Self::Payload(_, prefix), "arguments" | "input" | "output") => {
                     let start = prefix.offset.get();
-                    prefix.first.set(None);
-                    prefix.probe.set(true);
                     map.next_value::<IgnoredAny>()?;
-                    prefix.probe.set(false);
-                    let span = (key == "output" || prefix.first.get() != Some(b'n'))
-                        .then_some((start, prefix.offset.get() - start));
+                    let span = Some((start, prefix.offset.get() - start));
                     match key.as_str() {
                         "arguments" => prefix.arguments.set(span),
                         "input" => prefix.input.set(span),
@@ -333,7 +361,6 @@ impl<'de> Visitor<'de> for Columns<'_> {
                 (Self::Payload(..), "isError") => map.next_value_seed(Self::Bool)?,
                 (Self::Payload(..), "error") => map.next_value_seed(Self::Error)?,
                 (Self::Payload(..), "info") => map.next_value_seed(Self::Info)?,
-                (Self::Payload(..), "rate_limits") => map.next_value_seed(Self::RateLimits)?,
                 (Self::Payload(..), "usage" | "thread_token_usage")
                 | (Self::Info, "total_token_usage" | "last_token_usage") => {
                     map.next_value_seed(Self::Counts)?
@@ -363,7 +390,7 @@ impl<'de> Visitor<'de> for Columns<'_> {
                     "model_provider" | "modelProvider" | "model",
                 )
                 | (Self::HistoryBase, "thread_id") => map.next_value_seed(Self::Text)?,
-                (Self::Payload(..), "response_id") => map.next_value_seed(Self::Text)?,
+                (Self::Payload(..), "response_id") => map.next_value_seed(Self::Response)?,
                 (Self::Envelope(..), "ordinal")
                 | (Self::Payload(..), "subagent_history_start_ordinal")
                 | (Self::HistoryBase, "end_ordinal_exclusive" | "end_byte_offset")
@@ -424,84 +451,128 @@ impl<'de> Visitor<'de> for Columns<'_> {
     }
 }
 
+fn projected_event(kind: &str) -> bool {
+    kind.starts_with("thread_settings")
+        || matches!(kind, "token_count" | "task_started" | "turn_started")
+}
+
+fn relevant_event(kind: &str) -> bool {
+    projected_event(kind)
+        || matches!(
+            kind,
+            "task_complete"
+                | "turn_completed"
+                | "task_failed"
+                | "turn_aborted"
+                | "task_aborted"
+                | "error"
+                | "stream_error"
+        )
+}
+
+struct UsagePrefix<'a> {
+    payload: bool,
+    response_item: bool,
+    result: &'a std::cell::Cell<Option<bool>>,
+    may_meter: &'a std::cell::Cell<bool>,
+    ordinal: &'a std::cell::Cell<Option<u64>>,
+}
+impl<'de> serde::de::DeserializeSeed<'de> for UsagePrefix<'_> {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for UsagePrefix<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rollout event")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+        let mut event_msg = false;
+        let mut response_item = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "type" {
+                let kind = map.next_value::<String>()?;
+                if self.payload {
+                    if self.response_item {
+                        self.may_meter.set(tool_kind(&kind));
+                        self.result.set(Some(false));
+                        return Ok(false);
+                    }
+                    let relevant = relevant_event(&kind);
+                    self.may_meter.set(projected_event(&kind));
+                    self.result.set(Some(relevant));
+                    return Ok(relevant);
+                }
+                match kind.as_str() {
+                    "session_meta" | "turn_context" | "token_usage_record" => {
+                        self.may_meter.set(true);
+                        self.result.set(Some(true));
+                        return Ok(true);
+                    }
+                    "event_msg" => event_msg = true,
+                    "response_item" => response_item = true,
+                    _ => {
+                        self.may_meter.set(false);
+                        self.result.set(Some(false));
+                        if self.ordinal.get().is_some() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            } else if key == "payload" && (event_msg || response_item) {
+                return map.next_value_seed(UsagePrefix {
+                    payload: true,
+                    response_item,
+                    result: self.result,
+                    may_meter: self.may_meter,
+                    ordinal: self.ordinal,
+                });
+            } else if !self.payload && key == "ordinal" {
+                self.ordinal.set(
+                    map.next_value::<Option<i64>>()?
+                        .and_then(|n| u64::try_from(n).ok()),
+                );
+                if self.result.get() == Some(false) {
+                    return Ok(false);
+                }
+            } else if key == "payload" && self.result.get() == Some(false) {
+                return Ok(false);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(true)
+    }
+}
+pub(super) fn inspect(prefix: &[u8]) -> (bool, Option<u64>, bool) {
+    let result = std::cell::Cell::new(None);
+    let ordinal = std::cell::Cell::new(None);
+    let may_meter = std::cell::Cell::new(true);
+    // 前缀可能没有闭合括号；已确认的类型独立保存，不依赖完整 JSON 解析成功。
+    let _ = serde::Deserializer::deserialize_map(
+        &mut serde_json::Deserializer::from_slice(prefix),
+        UsagePrefix {
+            payload: false,
+            response_item: false,
+            result: &result,
+            ordinal: &ordinal,
+            may_meter: &may_meter,
+        },
+    );
+    (result.get().unwrap_or(true), ordinal.get(), may_meter.get())
+}
+
+#[cfg(test)]
+#[path = "oversized_context_tests.rs"]
+mod context_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::super::{FileState, Index, index_budget::Budget};
+    use super::super::{FileState, index_budget::Budget};
     use chrono::NaiveDate;
     use serde_json::json;
-
-    #[test]
-    fn projection_keeps_context_and_tool_classification_fields() -> anyhow::Result<()> {
-        let session = "00000000-0000-4000-8000-000000000001";
-        let parent = "00000000-0000-4000-8000-000000000002";
-        let large = "x".repeat(1 << 20);
-        let rows = [
-            json!({"type":"session_meta", "payload":{
-                "id":session,"parent_thread_id":parent,"model_provider":"supplier",
-                "subagent_history_start_ordinal":2,
-                "source":{"subagent":{"thread_spawn":{"parent_thread_id":parent,"prompt":large}}},
-                "history_base":{"thread_id":parent,"end_ordinal_exclusive":2,"end_byte_offset":42}
-            }}),
-            json!({"type":"turn_context","payload":{
-                "private":large,"model":"route/model","modelProvider":"supplier-a","turn_id":"turn"
-            }}),
-            json!({"type":"response_item","payload":{
-                "type":"function_call","name":"functions.exec_command","id":"skill",
-                "arguments":json!({"body":large,
-                    "command":["bash","-lc","cat /skills/fixture/SKILL.md"]}).to_string()
-            }}),
-            json!({"type":"response_item","payload":{
-                "type":"function_call","name":"functions.write_stdin","call_id":"poll",
-                "arguments":json!({"chars":large,"session_id":42}).to_string()
-            }}),
-            json!({"type":"response_item","payload":{
-                "type":"function_call_output","call_id":"poll",
-                "output":json!({"exit_code":0,"body":large,"content":[
-                    {"type":"text","text":"name: fixture\n# Skill"}
-                ]}).to_string()
-            }}),
-        ];
-        let projected = rows
-            .iter()
-            .map(|row| -> anyhow::Result<_> {
-                let text = format!("{row}\n");
-                let line = super::Spool::new(text.as_bytes(), true)?.finish(
-                    std::path::Path::new("ignored"),
-                    text.len() as u64,
-                    None,
-                    session,
-                    |_| true,
-                )?;
-                assert!(
-                    !line
-                        .windows(100)
-                        .any(|window| window == &large.as_bytes()[..100])
-                );
-                Ok(serde_json::from_slice::<serde_json::Value>(&line)?)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        assert_eq!(
-            projected[0]["payload"]["source"]["subagent"]["thread_spawn"]["parent_thread_id"],
-            parent
-        );
-        assert_eq!(
-            projected[0]["payload"]["history_base"]["end_byte_offset"],
-            42
-        );
-        assert_eq!(projected[1]["payload"]["modelProvider"], "supplier-a");
-        assert_eq!(projected[1]["payload"]["turn_id"], "turn");
-        assert_eq!(
-            projected[2]["payload"]["arguments"]["skillNames"],
-            json!(["fixture"])
-        );
-        assert_eq!(projected[3]["payload"]["arguments"]["session_id"], 42);
-        assert_eq!(projected[4]["payload"]["output"]["exit_code"], 0);
-        assert_eq!(
-            projected[4]["payload"]["output"]["content"][0]["text"],
-            "name: fixture\n# Skill content observed"
-        );
-        Ok(())
-    }
 
     #[test]
     fn malformed_and_duplicate_fields_match_short_record_diagnostics() -> anyhow::Result<()> {
@@ -539,30 +610,23 @@ mod tests {
             receipt,
         ] {
             let parse = |padding: &str, id: &str| -> anyhow::Result<_> {
-                std::fs::write(&path, &prefix)?;
+                std::fs::write(
+                    &path,
+                    format!(
+                        "{prefix}{}\n",
+                        row.replace("PAD", padding).replace("ID", id)
+                    ),
+                )?;
                 let mut state = FileState::default();
                 assert!(state.read_with_budget(
                     &path,
                     cutoff,
                     &mut Budget::new(std::iter::empty())
                 )?);
-                let text = row.replace("PAD", padding).replace("ID", id) + "\n";
-                state.offset += text.len() as u64;
-                if padding.is_empty() {
-                    state.accept(text.as_bytes(), cutoff);
-                } else {
-                    let projected = super::Spool::new(text.as_bytes(), true)?.finish(
-                        &path,
-                        state.offset,
-                        None,
-                        session,
-                        |_| false,
-                    )?;
-                    state.accept_record(&projected, cutoff, text.len() as u64, true);
-                }
                 Ok((
                     state.issues,
                     state.invalid_counts,
+                    state.malformed_token_counts,
                     state.rollout_out_of_order,
                     state.rollout_extent.map(|(_, ordinal, _)| ordinal),
                     state
@@ -584,32 +648,28 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         let session = "00000000-0000-4000-8000-000000000001";
-        let at = chrono::Local::now() - chrono::Duration::minutes(5);
-        let timestamp = at.to_rfc3339();
-        let big = "x".repeat(super::super::MAX_LINE + 64);
+        let at = "2026-01-02T12:00:00Z";
+        let big = "x".repeat(5 << 20);
         let usage = json!({"input_tokens":10,"cached_input_tokens":0,"output_tokens":2});
         let rows = [
-            json!({"type":"session_meta","ordinal":0,"timestamp":timestamp,"payload":{"id":session}}),
-            json!({"type":"turn_context","ordinal":1,"timestamp":timestamp,"payload":{"turn_id":"a"}}),
-            json!({"large":big,"payload":{"response_id":"receipt-fixture","thread_id":session,
-                "turn_id":"a","usage":usage,"thread_token_usage":usage},"type":"token_usage_record","timestamp":timestamp,"ordinal":2}),
+            json!({"type":"session_meta","ordinal":0,"timestamp":at,"payload":{"id":session}}),
+            json!({"type":"turn_context","ordinal":1,"timestamp":at,"payload":{"turn_id":"a"}}),
+            json!({"large":big,"payload":{"extra":big,"response_id":big,"thread_id":session,
+                "turn_id":"a","usage":usage,"thread_token_usage":usage},"type":"token_usage_record","timestamp":at,"ordinal":2}),
             json!({"type":"event_msg","payload":{"large":big,"type":"token_count","info":{
-                "last_token_usage":usage,"total_token_usage":usage}},"timestamp":(at+chrono::Duration::seconds(1)).to_rfc3339(),"ordinal":3}),
+                "last_token_usage":usage,"total_token_usage":usage}},"timestamp":"2026-01-02T12:00:01Z","ordinal":3}),
         ];
         let lines: Vec<_> = rows.iter().map(|value| format!("{value}\n")).collect();
         let first = (lines[0].len() + lines[1].len()) as u64;
         let second = first + lines[2].len() as u64;
         let end = second + lines[3].len() as u64;
         let text = lines.concat();
-        let cutoff = at.date_naive();
+        let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         for compressed in [false, true] {
-            let home = root.join(if compressed { "compressed" } else { "plain" });
-            let sessions = home.join("sessions");
-            std::fs::create_dir_all(&sessions)?;
-            let path = sessions.join(if compressed {
-                "rollout-fixture.jsonl.zst"
+            let path = root.join(if compressed {
+                "rollout.jsonl.zst"
             } else {
-                "rollout-fixture.jsonl"
+                "rollout.jsonl"
             });
             if compressed {
                 std::fs::write(
@@ -621,7 +681,7 @@ mod tests {
             }
             let mut state = FileState::default();
             let mut complete = false;
-            for round in 0..16 {
+            for round in 0..8 {
                 let mut budget = Budget::new(std::iter::empty());
                 budget.read_left = 4 << 20;
                 if state.read_with_budget(&path, cutoff, &mut budget)? {
@@ -631,26 +691,16 @@ mod tests {
                 }
             }
             assert!(complete);
-            assert_eq!(state.issues, 0);
-            // Both immediate pairing and the persisted terminal observer produce one resolved usage.
-            let mut index = Index::default();
-            index.files.insert(path, state);
-            let snapshot = index.update_with_request_log(&home, &home.join("requests.jsonl"));
-            assert_eq!(snapshot.events.len(), 1);
+            assert_eq!(state.events.len(), 2);
+            assert!(state.events[0].terminal_response.as_deref() == Some(big.as_str()));
+            assert!(state.events[1].terminal_response.is_none());
+            assert_eq!(state.events[1].total, state.events[0].total);
+            assert_eq!(state.events[0].rollout_position, Some((2, first, second)));
             assert_eq!(
-                snapshot.events[0]
-                    .native_response_id
-                    .as_ref()
-                    .unwrap()
-                    .id
-                    .as_ref(),
-                "receipt-fixture"
-            );
-            assert_eq!(snapshot.events[0].total.total_tokens, 12);
-            assert_eq!(
-                snapshot.events[0].rollout_position,
+                state.events[1].rollout_position,
                 Some((3, second, end - u64::from(compressed)))
             );
+            assert_eq!(state.issues, 0);
         }
         let path = root.join("rollout-malformed.jsonl");
         std::fs::write(
@@ -664,14 +714,14 @@ mod tests {
             ),
         )?;
         let mut state = FileState::default();
-        for _ in 0..16 {
+        for _ in 0..8 {
             if state.read_with_budget(&path, cutoff, &mut Budget::new(std::iter::empty()))? {
                 break;
             }
         }
         assert_eq!(state.issues, 1);
         assert_eq!(state.events.len(), 1);
-        assert!(state.events[0].native_response_id.is_none());
+        assert!(state.events[0].terminal_response.is_none());
         Ok(())
     }
 }

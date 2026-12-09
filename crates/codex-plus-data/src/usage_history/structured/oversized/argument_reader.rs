@@ -78,18 +78,14 @@ pub(super) fn receipt_text(input: &mut dyn BufRead, skill: bool) -> io::Result<V
                         if number.bytes().all(|b| b.is_ascii_digit())
                             && let Ok(id) = number.parse::<u64>()
                         {
-                            if let Some(seconds) = wall {
-                                evidence.push_str(&format!("Wall time: {seconds} seconds\n"));
-                            }
+                            if let Some(seconds) = wall { evidence.push_str(&format!("Wall time: {seconds} seconds\n")); }
                             evidence.push_str(&format!("{marker}{id}\n"));
                         }
                         header = false;
                     }
                     _ => {
                         if let Ok(code) = number.parse::<i32>() {
-                            if let Some(seconds) = wall {
-                                evidence.push_str(&format!("Wall time: {seconds} seconds\n"));
-                            }
+                            if let Some(seconds) = wall { evidence.push_str(&format!("Wall time: {seconds} seconds\n")); }
                             evidence.push_str(&format!("{marker}{code}\n"));
                         }
                         header = false;

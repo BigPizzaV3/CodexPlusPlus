@@ -24,8 +24,9 @@ pub(super) struct Position {
 }
 
 impl Position {
-    pub(super) fn at_end(end: u64, length: u64) -> Option<Self> {
-        end.checked_sub(length).map(|start| Self { start, end })
+    pub(super) fn at_end(end: u64, length: usize) -> Option<Self> {
+        end.checked_sub(length as u64)
+            .map(|start| Self { start, end })
     }
 }
 
