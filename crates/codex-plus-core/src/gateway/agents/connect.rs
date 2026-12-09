@@ -31,11 +31,19 @@ pub fn wiring(
     let scoped = gateway.for_agent(&ToolId::Unknown(id.to_string()));
     let gateway: &GatewaySettings = &scoped;
     let default_model = route::binding_default_model(gateway, binding);
+    // 一条接线里的每个模型都要问一遍能力，而每问一次都会把成员目录整份重建。把缓存提到循环外面，
+    // 一个成员只建一次目录：上游上百个模型时，保存供应商从几十秒降到一次目录构建（#3574）。
+    let mut catalogs = crate::gateway::apply::MemberCatalogCache::new(gateway, binding);
     let models = route::binding_exposed_models(gateway, binding)
         .into_iter()
         .filter(|model| !model.is_empty())
         .map(|model| {
-            let caps = crate::gateway::apply::model_entry_catalog_caps(gateway, binding, &model);
+            let caps = crate::gateway::apply::model_entry_catalog_caps_cached(
+                &mut catalogs,
+                gateway,
+                binding,
+                &model,
+            );
             // 裸模型优先取 modelMetadata 的 display_name（缺省回落裸 id），模型组保持组名（#3444 / #3455）。
             let fallback = route::model_display_name(gateway, &model).to_string();
             let display_name = if model.starts_with(crate::gateway::store::GROUP_MODEL_PREFIX) {
@@ -406,5 +414,44 @@ mod tests {
         assert!(mentions_gateway("\"http://127.0.0.1:1/gw/qoder\"", "qoder"));
         assert!(!mentions_gateway("http://127.0.0.1:1/gw/qoder-cn/v1", "qoder"));
         assert!(!mentions_gateway("http://127.0.0.1:1/gw/other", "qoder"));
+    }
+
+    /// #3574：一条接线只把成员目录建一次。
+    ///
+    /// 保存供应商就卡几十秒；
+    /// 这条用例把「一个成员一份目录」钉住，以后谁把缓存放回循环里都会红。
+    #[test]
+    fn wiring_builds_each_member_catalog_once() {
+        use crate::settings::{RelayProfile, RelayProtocol};
+        use serde_json::json;
+
+        let models: Vec<String> = (0..100).map(|index| format!("m{index}")).collect();
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "a".into(),
+                    protocol: RelayProtocol::ChatCompletions,
+                    base_url: "https://gateway.test/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "m0".into(),
+                    model_list: models.join("\n"),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let binding = AgentBinding {
+            model: "m0".into(),
+            token: crate::gateway::store::new_client_token(&ToolId::Unknown("pi".into())),
+            ..AgentBinding::default()
+        };
+
+        let before = crate::aggregate_catalog::member_catalog_builds();
+        let wired = wiring(&gateway, &binding, "pi", 57321);
+        let builds = crate::aggregate_catalog::member_catalog_builds() - before;
+
+        assert_eq!(wired.models.len(), 100, "一条接线要覆盖全部模型");
+        assert_eq!(builds, 1, "100 个模型只该建一次成员目录");
     }
 }

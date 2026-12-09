@@ -1166,20 +1166,64 @@ pub struct ModelEntryCatalogCaps {
     pub max_output_tokens: Option<u64>,
 }
 
+/// 一次模型列表求解里复用的成员目录缓存。
+///
+/// [`model_entry_catalog_caps`] 每叫一次都会把成员目录整份重建一遍：`build_member_catalog`
+/// 要重新生成该成员**全部**模型的目录，再序列化、反序列化一次。逐项求解一份模型列表时，
+/// 这就成了「模型数 × 全量目录重建」——上游有上百个模型时，保存供应商要卡几十秒，而它
+/// 与这次到底勾了几个模型无关。把「池里各家 + 各自目录」提到一次求解的外面，同一个成员只建一次。
+/// （#3574）
+pub(crate) struct MemberCatalogCache<'a> {
+    relays: Vec<&'a RelayProfile>,
+    catalogs: Vec<Option<Vec<Value>>>,
+}
+
+impl<'a> MemberCatalogCache<'a> {
+    pub(crate) fn new(gateway: &'a GatewaySettings, binding: &AgentBinding) -> Self {
+        let relays = route::binding_pool_relays(gateway, binding);
+        Self {
+            catalogs: vec![None; relays.len()],
+            relays,
+        }
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.relays.iter().position(|candidate| candidate.id == id)
+    }
+
+    /// 池里第 `index` 家的成员目录条目；它的目录在这个缓存里只建一次。
+    fn entry(&mut self, gateway: &GatewaySettings, index: usize, upstream: &str) -> Option<Value> {
+        let Self { relays, catalogs } = self;
+        member_catalog_entry(gateway, catalogs, relays, index, upstream)
+    }
+}
+
 /// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
+///
+/// 只解一个模型时用它；逐项求解一整份模型列表时用
+/// [`model_entry_catalog_caps_cached`]，免得每个模型都把成员目录重建一遍。
 pub fn model_entry_catalog_caps(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
 ) -> ModelEntryCatalogCaps {
-    let relays = route::binding_pool_relays(gateway, binding);
-    let mut cache = vec![None; relays.len()];
+    let mut cache = MemberCatalogCache::new(gateway, binding);
+    model_entry_catalog_caps_cached(&mut cache, gateway, binding, model)
+}
+
+/// 同 [`model_entry_catalog_caps`]，复用调用方的成员目录缓存。
+pub(crate) fn model_entry_catalog_caps_cached(
+    cache: &mut MemberCatalogCache<'_>,
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> ModelEntryCatalogCaps {
     let members = route::model_entry_members(gateway, binding, model);
     let member_fields: Vec<Map<String, Value>> = members
         .iter()
         .filter_map(|(relay, upstream)| {
-            let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
-            member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+            let index = cache.index_of(&relay.id)?;
+            cache.entry(gateway, index, upstream)
         })
         .map(|entry| catalog_ui_fields(&entry))
         .collect();
@@ -1199,10 +1243,8 @@ pub fn model_entry_catalog_caps(
             route::group_image_input_members(gateway, binding, group)
                 .iter()
                 .filter_map(|(relay, upstream)| {
-                    let index = relays
-                        .iter()
-                        .position(|candidate| candidate.id == relay.id)?;
-                    member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+                    let index = cache.index_of(&relay.id)?;
+                    cache.entry(gateway, index, upstream)
                 })
                 .map(|entry| catalog_ui_fields(&entry))
                 .collect();
