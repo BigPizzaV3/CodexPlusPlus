@@ -414,7 +414,7 @@
       "group": "chat",
       "control": "bool",
       "title": "历史轮次补载（实验）",
-      "description": "索引检查后补齐当前会话的历史消息和用时，默认关闭。",
+      "description": "索引检查后补齐当前会话的历史消息和用时，默认关闭。Codex 26.1201 起由原生分页加载，此项不再生效。",
       "surfaces": [
         "codex"
       ],

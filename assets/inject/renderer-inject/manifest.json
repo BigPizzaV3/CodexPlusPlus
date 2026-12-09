@@ -43,7 +43,7 @@
     {
       "name": "32-thread-goal.js",
       "description": "多窗口会话目标设置与修改转发到原生 owner",
-      "lines": 17
+      "lines": 33
     },
     {
       "name": "33-offline-auto-review.js",
@@ -148,7 +148,7 @@
     {
       "name": "85-history-turn-recovery.js",
       "description": "会话索引检查完成后的单次限量原生补载",
-      "lines": 305
+      "lines": 317
     },
     {
       "name": "85-turn-rewind-controller.js",
@@ -163,7 +163,7 @@
     {
       "name": "85-side-chat-save.js",
       "description": "本地旁支保存：主历史读取引用、原生缓存采集与普通会话恢复",
-      "lines": 345
+      "lines": 503
     },
     {
       "name": "85-weixin-desktop-sync.js",

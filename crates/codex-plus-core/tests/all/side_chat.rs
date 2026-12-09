@@ -208,6 +208,14 @@ fn large_local_save_uses_a_fixed_prefix_without_inheriting_the_sharing_limit() {
     assert!(snapshot.get("content").is_none());
     assert!(snapshot.to_string().len() < 1024, "主历史不经过页面传输");
     assert_eq!(snapshot["timestamps"], json!(["2026-10-21T10:00:00.000Z"]));
+    // 新版补采只要最新一行的时间，不传时间集合。
+    let latest = source_snapshot(
+        home.path(),
+        &json!({"host_id":"local","source_id":PARENT,"latest_timestamp":true}),
+    )
+    .unwrap();
+    assert_eq!(latest["latest_timestamp_ms"], json!(1_792_576_800_000_i64));
+    assert!(latest.get("timestamps").is_none());
 
     // 创建旁支后，主会话继续追加；保存仍只读取创建时固定的前缀。
     writeln!(

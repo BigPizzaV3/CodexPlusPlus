@@ -41,6 +41,24 @@ pub fn source_snapshot(home: &Path, payload: &Value) -> anyhow::Result<Value> {
     let mut rows = parse_rows(std::str::from_utf8(&bytes).context("会话文件不是有效的 UTF-8")?)?;
     trim_source_rows(&mut rows, &source_ref)?;
     let mut result = json!({"status":"ok", "source_id":source_id, "source_ref":source_ref});
+    // Codex 26.1201 起页面在旁支出现时补采，只需要知道主历史最新一行的时间（毫秒），不传整份时间集合。
+    // 任一行缺时间或解析失败都回 null，由页面按「无法确认」处理。
+    if payload["latest_timestamp"] == true {
+        let mut latest = None;
+        let mut complete = true;
+        for row in &rows {
+            match row["timestamp"].as_str().and_then(|value| {
+                time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+            }) {
+                Some(at) => latest = latest.max(Some(at)),
+                None => complete = false,
+            }
+        }
+        result["latest_timestamp_ms"] = match latest.filter(|_| complete) {
+            Some(at) => json!((at.unix_timestamp_nanos() / 1_000_000) as i64),
+            None => Value::Null,
+        };
+    }
     // 仅恢复旧旁支时需要时间校验，不把整份历史发给页面。
     if payload["check_timestamps"] == true {
         result["timestamps"] = json!(
