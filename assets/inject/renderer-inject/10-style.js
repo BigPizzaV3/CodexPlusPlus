@@ -2185,6 +2185,7 @@
       .codex-plus-settings .codex-plus-width-input,
       .codex-plus-settings .codex-plus-service-input { height: 28px; padding: 0 10px; }
       .codex-plus-settings .codex-plus-width-input { width: 60px; min-width: 48px; }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] { width: 96px; }
       .codex-plus-settings .codex-plus-daily-project-controls .codex-plus-daily-project-path { width: 220px; min-width: 140px; text-align: left; }
       .codex-plus-settings .codex-plus-action-button,
       .codex-plus-settings .codex-plus-issue-button { white-space: normal; overflow-wrap: anywhere; }

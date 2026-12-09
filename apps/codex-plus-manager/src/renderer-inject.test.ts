@@ -3878,8 +3878,12 @@ describe("Codex++ 设置页按设置项清单生成", () => {
       throw new Error("storage unavailable");
     });
     await page.load();
-    assert.match(page.sections(), /data-codex-plus-usage-storage/);
-    assert.match(page.sections(), /data-usage-index-bytes/);
+    const sections = page.sections();
+    assert.match(sections, /data-codex-plus-usage-storage/);
+    assert.match(sections, /data-usage-index-bytes/);
+    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*value="2048"/);
+    assert.match(sections, /name="usageHistoryPreciseDays"[^>]*min="1" max="365" value="60"/);
+    assert.doesNotMatch(sections, /usageExecutionDetailEnabled/);
     assert.equal(requests.length, 0);
     const bytes = { textContent: "" }, index = { textContent: "" }, directory = { textContent: "" };
     const nodes = new Map([
@@ -3957,7 +3961,12 @@ describe("Codex++ 设置页按设置项清单生成", () => {
         assert.match(row.control, /data-codex-plus-setting="[^"]+"|data-codex-backend-setting="[^"]+"/);
       }
       for (const input of item.codexInputs ?? []) {
-        assert.ok(row.control.includes(`aria-label="${input.label}"`), `${item.key} 缺少行内输入框 ${input.id}`);
+        if (item.key === "usageHistoryEnabled") {
+          assert.ok(html.includes(`for="codex-plus-${input.id}">${input.label}</label>`), `${input.id} 缺少可见标签`);
+          assert.ok(html.includes(`id="codex-plus-${input.id}" name="${input.id}"`), `${input.id} 缺少对应输入框`);
+        } else {
+          assert.ok(row.control.includes(`aria-label="${input.label}"`), `${item.key} 缺少行内输入框 ${input.id}`);
+        }
       }
     }
     // 第一组最前面固定是后端连接状态，它不是设置项。
