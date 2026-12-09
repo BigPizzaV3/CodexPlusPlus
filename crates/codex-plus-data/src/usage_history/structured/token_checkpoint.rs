@@ -363,6 +363,7 @@ mod store;
 mod tests;
 
 mod runtime;
+pub(in crate::usage_history) use store::archive::archive_cache_bytes;
 pub(super) use runtime::{ReadState, RefreshReaders, Runtime, read_execution_detail, recover_archive};
 pub(super) use store::{
     archive::ArchiveKey,

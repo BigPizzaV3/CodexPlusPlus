@@ -27,8 +27,8 @@ pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathB
 /// 设置页只统计当前实例的用量数据库；不打开数据库，也不创建目录。
 pub fn storage_info(home: &Path, settings_path: &Path) -> anyhow::Result<Value> {
     let directory = storage_dir(home, settings_path);
-    let mut index_bytes = 0;
-    let mut bytes = 0;
+    let mut index_bytes = structured::archive_cache_bytes(&directory)?;
+    let mut bytes = index_bytes;
     for database in [
         "usage-provider-cache.sqlite",
         "usage-summary.sqlite",
@@ -85,8 +85,8 @@ fn storage_info_reports_only_current_usage_database_files() {
         fs::write(directory.join(name), vec![0; size]).unwrap();
     }
     let reported = storage_info(&home, &settings).unwrap();
-    assert_eq!(reported["bytes"], 15472);
-    assert_eq!(reported["indexBytes"], 9216);
+    assert_eq!(reported["bytes"], 15600);
+    assert_eq!(reported["indexBytes"], 9344);
     assert_eq!(
         storage_info(&temp.path().join("other-home"), &settings).unwrap()["bytes"],
         0
