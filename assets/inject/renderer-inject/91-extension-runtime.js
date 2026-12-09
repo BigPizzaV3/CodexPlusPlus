@@ -32,6 +32,20 @@
   /** 中间件链名 → 中间件数组，按 order、再按注册先后排序。 */
   const codexPlusExtensionInterceptors = new Map();
   let codexPlusExtensionInterceptorSeq = 0;
+
+  /**
+   * `codex/exchange` 挂在页面里 app-server 请求客户端的 sendRequest 补丁上。Codex 26.1201 起（rspack 分块）
+   * 请求在宿主进程里发出、不经过页面，这条链不会再被调用；只有 RPC 层的 `codex/request` 还拦得到。
+   * 在新版上注册时给第三方拓展记一条错误，免得作者以为挂上了。内置的侧聊保存在新版另有补采路径，不提示。
+   */
+  function codexPlusWarnRetiredExchange(scriptKey) {
+    if (!scriptKey || String(scriptKey).startsWith("builtin:") || typeof codexRspackRuntime !== "function") return;
+    void Promise.resolve().then(() => codexRspackRuntime()).then((runtime) => {
+      if (!runtime) return;
+      codexPlusMarkExtensionFailure(scriptKey,
+        "codex/exchange 在 Codex 26.1201 及更新版本上不再生效（请求不经过页面），请改用 codex/request");
+    }).catch(() => {});
+  }
   /** 存活的拓展实例，供诊断查看。 */
   const codexPlusExtensionInstances = new Set();
 
@@ -1570,6 +1584,7 @@
         const chain = [...(codexPlusExtensionInterceptors.get(name) || []), item];
         chain.sort((left, right) => left.order - right.order || left.seq - right.seq);
         codexPlusExtensionInterceptors.set(name, chain);
+        if (name === "codex/exchange") codexPlusWarnRetiredExchange(scriptKey);
         return track(() => {
           const rest = (codexPlusExtensionInterceptors.get(name) || []).filter((entry) => entry !== item);
           if (rest.length) codexPlusExtensionInterceptors.set(name, rest);

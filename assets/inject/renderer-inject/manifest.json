@@ -133,7 +133,7 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 737
+      "lines": 744
     },
     {
       "name": "81-capacity-auto-retry.js",
@@ -183,12 +183,12 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1748
+      "lines": 1763
     },
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1139
+      "lines": 1195
     },
     {
       "name": "92-extension-host.js",
