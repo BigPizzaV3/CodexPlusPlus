@@ -426,7 +426,7 @@ impl<'de> Visitor<'de> for Columns<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FileState, index_budget::Budget};
+    use super::super::{FileState, Index, index_budget::Budget};
     use chrono::NaiveDate;
     use serde_json::json;
 
@@ -584,28 +584,32 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         let session = "00000000-0000-4000-8000-000000000001";
-        let at = "2026-01-02T12:00:00Z";
+        let at = chrono::Local::now() - chrono::Duration::minutes(5);
+        let timestamp = at.to_rfc3339();
         let big = "x".repeat(super::super::MAX_LINE + 64);
         let usage = json!({"input_tokens":10,"cached_input_tokens":0,"output_tokens":2});
         let rows = [
-            json!({"type":"session_meta","ordinal":0,"timestamp":at,"payload":{"id":session}}),
-            json!({"type":"turn_context","ordinal":1,"timestamp":at,"payload":{"turn_id":"a"}}),
+            json!({"type":"session_meta","ordinal":0,"timestamp":timestamp,"payload":{"id":session}}),
+            json!({"type":"turn_context","ordinal":1,"timestamp":timestamp,"payload":{"turn_id":"a"}}),
             json!({"large":big,"payload":{"response_id":"receipt-fixture","thread_id":session,
-                "turn_id":"a","usage":usage,"thread_token_usage":usage},"type":"token_usage_record","timestamp":at,"ordinal":2}),
+                "turn_id":"a","usage":usage,"thread_token_usage":usage},"type":"token_usage_record","timestamp":timestamp,"ordinal":2}),
             json!({"type":"event_msg","payload":{"large":big,"type":"token_count","info":{
-                "last_token_usage":usage,"total_token_usage":usage}},"timestamp":"2026-01-02T12:00:01Z","ordinal":3}),
+                "last_token_usage":usage,"total_token_usage":usage}},"timestamp":(at+chrono::Duration::seconds(1)).to_rfc3339(),"ordinal":3}),
         ];
         let lines: Vec<_> = rows.iter().map(|value| format!("{value}\n")).collect();
         let first = (lines[0].len() + lines[1].len()) as u64;
         let second = first + lines[2].len() as u64;
         let end = second + lines[3].len() as u64;
         let text = lines.concat();
-        let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let cutoff = at.date_naive();
         for compressed in [false, true] {
-            let path = root.join(if compressed {
-                "rollout.jsonl.zst"
+            let home = root.join(if compressed { "compressed" } else { "plain" });
+            let sessions = home.join("sessions");
+            std::fs::create_dir_all(&sessions)?;
+            let path = sessions.join(if compressed {
+                "rollout-fixture.jsonl.zst"
             } else {
-                "rollout.jsonl"
+                "rollout-fixture.jsonl"
             });
             if compressed {
                 std::fs::write(
@@ -627,9 +631,14 @@ mod tests {
                 }
             }
             assert!(complete);
-            assert_eq!(state.events.len(), 1);
+            assert_eq!(state.issues, 0);
+            // Both immediate pairing and the persisted terminal observer produce one resolved usage.
+            let mut index = Index::default();
+            index.files.insert(path, state);
+            let snapshot = index.update_with_request_log(&home, &home.join("requests.jsonl"));
+            assert_eq!(snapshot.events.len(), 1);
             assert_eq!(
-                state.events[0]
+                snapshot.events[0]
                     .native_response_id
                     .as_ref()
                     .unwrap()
@@ -637,12 +646,11 @@ mod tests {
                     .as_ref(),
                 "receipt-fixture"
             );
-            assert_eq!(state.events[0].total.total_tokens, 12);
+            assert_eq!(snapshot.events[0].total.total_tokens, 12);
             assert_eq!(
-                state.events[0].rollout_position,
+                snapshot.events[0].rollout_position,
                 Some((3, second, end - u64::from(compressed)))
             );
-            assert_eq!(state.issues, 0);
         }
         let path = root.join("rollout-malformed.jsonl");
         std::fs::write(
