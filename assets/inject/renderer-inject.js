@@ -4923,15 +4923,15 @@
         pointer-events: auto;
         -webkit-app-region: no-drag;
       }
-      /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，数值量自原生提示。 */
+      /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */
       .codex-plus-rail-tooltip-fallback {
         max-width: 320px;
-        padding: 5px 12px;
-        border: 1px solid var(--codex-plus-border, rgba(128, 128, 128, 0.16));
-        border-radius: 20px;
-        background: var(--color-surface-elevated-secondary, var(--codex-plus-bg-elevated, #2d2d2d));
-        box-shadow: var(--shadow-dropdown-overlay, 0 0 0 .5px var(--codex-plus-border, rgba(15, 23, 42, 0.12)), 0 8px 18px 0 rgba(15, 23, 42, 0.2));
-        color: var(--color-text-foreground, var(--codex-plus-text, #fff));
+        padding: var(--tooltip-padding-block, 5px) var(--tooltip-padding-inline, 12px);
+        border: 1px solid var(--tooltip-border-color, rgba(255, 255, 255, 0.12));
+        border-radius: var(--tooltip-border-radius, 20px);
+        background: var(--tooltip-background-color, #181818);
+        box-shadow: var(--tooltip-box-shadow, var(--shadow-dropdown-overlay, 0 8px 18px 0 rgba(0, 0, 0, 0.24)));
+        color: var(--tooltip-text-color, #ffffff);
         font-size: 13px;
         font-weight: 430;
         line-height: 18px;
@@ -15226,13 +15226,13 @@
   let codexPlusNativeTooltipClassCache;
 
   /**
-   * 原生提示的样式类名带构建哈希（如 _Tooltip_11i4f_2），每个版本都可能变，只能运行时找。
-   * 它独有一条 `[data-side="bottom"][data-default-side-offset="true"]` 变体，用来和
-   * 其它同名前缀的组件区分开。规则可能嵌在 @layer / @supports 里，要递归找。
+   * 原生提示的样式类名带构建哈希（旧版如 _Tooltip_11i4f_2，新版 rspack 如 Tooltip-BvnB3t），
+   * 每个版本都可能变，只能运行时找。它独有一条 `[data-side="bottom"][data-default-side-offset="true"]`
+   * （或无引号）变体，用来和其它同名前缀的组件区分开。规则可能嵌在 @layer / @supports 里，要递归找。
    */
   function codexPlusNativeTooltipClass(sheets = document.styleSheets) {
     if (codexPlusNativeTooltipClassCache !== undefined) return codexPlusNativeTooltipClassCache;
-    const signature = /^\.(_Tooltip_[\w-]+)\[data-side="bottom"\]\[data-default-side-offset="true"\]$/;
+    const signature = /^\.(_?Tooltip[_-][\w-]+)\[data-side=["']?bottom["']?\]\[data-default-side-offset=["']?true["']?\]$/;
     let found = "";
     const walk = (rules) => {
       for (const rule of rules || []) {
@@ -40190,8 +40190,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   // app-shared-*，导出名每次构建都变。旧逻辑只按块名和数字分块找，全部落空后报
   // 「版本不兼容」。改为按能力识别：遍历候选 ESM 块的全部导出，认「scope.get 出来的
   // 值带 forHost」的那一个。块名只做排序提示，不影响正确性。
-  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "chatg"];
-  const codexPlusAppServerModuleScanLimit = 16;
+  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "index-", "main-", "chatg"];
+  const codexPlusAppServerModuleScanLimit = 32;
+
+  function codexPlusFallbackNativeHostClient(hostId) {
+    if (typeof window === "undefined") return null;
+    const registry = window.__codexPlusNativeHostClients;
+    if (!(registry instanceof Map)) return null;
+    const entry = registry.get(hostId);
+    if (!entry || entry.getterBound) return null;
+    const client = entry.ref?.deref?.();
+    if (!client || client.disposed === true || typeof client.sendRequest !== "function") {
+      registry.delete(hostId);
+      return null;
+    }
+    if (typeof client.hostId === "string" && client.hostId !== hostId) return null;
+    return client;
+  }
 
   function codexPlusAppServerModuleRank(url) {
     const name = (url.split("/").pop() || "").toLowerCase();
@@ -40243,7 +40258,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         scope = codexPlusFindAppScope();
       }
     }
-    if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
+    if (!scope) {
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("Codex 界面还没准备好，稍后再试");
+    }
     const managerFrom = (atom) => {
       try {
         const manager = scope.get(atom);
@@ -40304,7 +40323,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         }
       }
     }
-    if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    if (!manager) {
+      // 原型补丁（70-model-catalog）已在首次请求时把存活的原生 AppServerClient 记入注册表：
+      // 旧版 Codex 若分块命名/数量变化导致扫不到 manager 原子，直接复用已捕获的原生客户端（issue #3577）。
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    }
     // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
     codexPlusLastAppScope = scope;
     const client = manager.forHost(hostId);
@@ -40335,7 +40360,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (state.pending || state.handle || Date.now() < state.retryAt) return state.pending;
     state.pending = (async () => {
       const client = await codexPlusAppServerClient("local");
-      if (!codexPerModelContextEnabled()) return;
+      if (!codexPerModelContextEnabled() || typeof client?.subscribe !== "function") return;
       const subscription = client.subscribe({
         type: "notification",
         key: { hostId: "local" },

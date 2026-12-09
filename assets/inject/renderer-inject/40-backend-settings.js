@@ -3542,13 +3542,13 @@
   let codexPlusNativeTooltipClassCache;
 
   /**
-   * 原生提示的样式类名带构建哈希（如 _Tooltip_11i4f_2），每个版本都可能变，只能运行时找。
-   * 它独有一条 `[data-side="bottom"][data-default-side-offset="true"]` 变体，用来和
-   * 其它同名前缀的组件区分开。规则可能嵌在 @layer / @supports 里，要递归找。
+   * 原生提示的样式类名带构建哈希（旧版如 _Tooltip_11i4f_2，新版 rspack 如 Tooltip-BvnB3t），
+   * 每个版本都可能变，只能运行时找。它独有一条 `[data-side="bottom"][data-default-side-offset="true"]`
+   * （或无引号）变体，用来和其它同名前缀的组件区分开。规则可能嵌在 @layer / @supports 里，要递归找。
    */
   function codexPlusNativeTooltipClass(sheets = document.styleSheets) {
     if (codexPlusNativeTooltipClassCache !== undefined) return codexPlusNativeTooltipClassCache;
-    const signature = /^\.(_Tooltip_[\w-]+)\[data-side="bottom"\]\[data-default-side-offset="true"\]$/;
+    const signature = /^\.(_?Tooltip[_-][\w-]+)\[data-side=["']?bottom["']?\]\[data-default-side-offset=["']?true["']?\]$/;
     let found = "";
     const walk = (rules) => {
       for (const rule of rules || []) {
