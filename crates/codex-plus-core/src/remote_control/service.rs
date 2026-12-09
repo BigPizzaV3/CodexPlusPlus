@@ -277,13 +277,16 @@ impl RemoteService {
     }
 
     pub async fn create_thread(&self, cwd: &str, name: &str) -> anyhow::Result<String> {
-        let cwd_path = Path::new(cwd);
-        if !cwd_path.is_absolute() || !cwd_path.is_dir() {
+        self.create_thread_in_project(Some(cwd), None, name).await
+    }
+
+    pub(crate) async fn create_thread_in_project(&self, cwd: Option<&str>, project_id: Option<&str>, name: &str) -> anyhow::Result<String> {
+        if cwd.is_some_and(|cwd| !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir()) {
             bail!("工作目录必须是本机已存在的绝对路径");
         }
         let sidecar = self.sidecar().await?;
         // 建完放锁就返回：第一条消息走后台执行，桌面不用切过去。
-        sidecar.create_thread(cwd, name).await
+        sidecar.create_thread(cwd, project_id, name).await
     }
 
     /// 发消息：会话正在跑就插话，否则开新一轮。

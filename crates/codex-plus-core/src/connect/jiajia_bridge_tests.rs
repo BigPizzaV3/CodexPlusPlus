@@ -235,7 +235,7 @@ impl Fixture {
             BridgeSettings { default_mode, push },
             Arc::new(move |event, detail| logs.lock().unwrap().push((event.to_string(), detail))),
         )
-        .with_focus(self.sessions.clone(), &self.dir.path().display().to_string(), self.outbound.clone())
+        .with_focus(self.sessions.clone(), &self.dir.path().display().to_string(), "", self.outbound.clone())
     }
 
     fn bridge(&self) -> JiajiaBridge {
