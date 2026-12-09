@@ -10,11 +10,11 @@ use std::sync::{
 
 pub(super) const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ROUND_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 5 * super::MAX_LINE;
 static PENDING_BYTES: AtomicUsize = AtomicUsize::new(0);
-const ZSTD_WINDOW_LOG: u32 = 23;
+pub(super) const ARCHIVE_WINDOW_LOG: u32 = 23;
 // 解压窗口外再给缓冲区和解码器留 1 MiB。
-pub(super) const CURSOR_BYTES: usize = (1 << ZSTD_WINDOW_LOG) + 1024 * 1024;
+pub(super) const CURSOR_BYTES: usize = (1 << ARCHIVE_WINDOW_LOG) + 1024 * 1024;
 pub(super) const LINE_OVERHEAD: usize = 4096;
 
 #[derive(Default)]
@@ -578,6 +578,7 @@ impl Meter {
         state.retained_charge = std::mem::size_of::<FileState>()
             + cursor_bytes
             + state.pending.capacity()
+            + state.oversized.as_ref().map_or(0, super::oversized::Spool::projected_bytes)
             + match &state.pending_response {
                 Some(super::PendingUsageReceipt::One { id, .. }) => id.len(),
                 _ => 0,
@@ -706,7 +707,7 @@ impl ReadCursor {
         };
         let input: Box<dyn BufRead + Send> = if compressed {
             let mut decoder = zstd::stream::read::Decoder::new(source)?;
-            decoder.window_log_max(ZSTD_WINDOW_LOG)?;
+            decoder.window_log_max(ARCHIVE_WINDOW_LOG)?;
             Box::new(BufReader::with_capacity(128 * 1024, decoder))
         } else {
             Box::new(BufReader::with_capacity(128 * 1024, source))

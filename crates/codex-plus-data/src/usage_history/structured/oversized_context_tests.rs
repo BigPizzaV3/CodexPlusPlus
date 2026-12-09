@@ -127,18 +127,13 @@ fn projection_preserves_large_identity_and_original_duplicate_semantics() -> any
             r#"{{"type":"{kind}","ordinal":5,"timestamp":"2026-01-02T12:00:00Z","payload":"#
         );
         let text = format!("{prefix}{payload}}}\n");
-        assert!(super::inspect(&text.as_bytes()[..text.len().min(1024)]).2);
-        let super::Projected::Line(line) = super::Spool::new(text.as_bytes(), true)?.finish(
+        let line = super::Spool::new(text.as_bytes(), true)?.finish(
             std::path::Path::new("unused"),
             text.len() as u64,
             None,
             "session",
-            "prior",
             |_| false,
-        )?
-        else {
-            panic!("context should reach the record parser")
-        };
+        )?;
         let projected: serde_json::Value = serde_json::from_slice(&line)?;
         assert_eq!(projected["payload"], expected);
         assert_eq!(projected["ordinal"], 5);

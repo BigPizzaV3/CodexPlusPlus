@@ -150,21 +150,10 @@ fn output_outcome(item: &Item<'_>) -> (Option<&'static str>, Option<String>) {
     {
         return (Some("failed"), None);
     }
-    let Some(raw) = item.output.map(RawValue::get).filter(|raw| *raw != "null") else {
+    let Some(output) = item.output.filter(|raw| raw.get() != "null") else {
         return (Some("unknown"), None);
     };
-    let projected = if raw.len() <= super::tool_receipts::MAX_JSON_TEXT_BYTES {
-        serde_json::from_str::<Value>(raw)
-            .ok()
-            .map(|value| super::tool_receipts::compact(&value, 0, false))
-    } else if raw.starts_with('"') {
-        super::oversized::raw_receipt(raw)
-    } else {
-        super::oversized::structured_output(raw, false)
-    };
-    let Some(projected) = projected else {
-        return (Some("completed"), None);
-    };
+    let projected = super::tool_receipts::execution_output(output);
     let (status, process) = outcome_from_metadata(&projected);
     (Some(status), process)
 }
