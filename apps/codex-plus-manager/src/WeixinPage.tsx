@@ -121,7 +121,7 @@ function SearchablePathPicker({
   );
 }
 
-type WorkDirSource = Pick<LocalSession, "id" | "title" | "cwd"> & { detail: string };
+type WorkDirSource = Pick<LocalSession, "id" | "title" | "cwd"> & { detail: string; projectId?: string };
 
 function SearchableWorkDirSourcePicker({
   projects,
@@ -139,10 +139,11 @@ function SearchableWorkDirSourcePicker({
   projectNotice: string;
 }) {
   const sources = useMemo<WorkDirSource[]>(() => [
-    ...projects.flatMap((project) => {
-      const cwd = project.roots?.find((root) => root.path.trim())?.path.trim();
-      return cwd ? [{ id: `project:${project.id}`, title: project.name || project.id, cwd, detail: t("项目") }] : [];
-    }),
+      ...projects.map((project) => ({
+        id: `project:${project.id}`, projectId: project.id, title: project.name || project.id,
+        cwd: project.roots?.find((root) => root.path.trim())?.path.trim() ?? "",
+        detail: t("项目"),
+      })),
     ...sessions.filter((session) => session.cwd.trim()).map((session) => ({
       id: `session:${session.id}`,
       title: session.title || t("未命名会话"),
@@ -653,9 +654,14 @@ export function WeixinConnectScreen({
           <SettingRow title={t("从已有项目或会话带入")}>
             <SearchableWorkDirSourcePicker
               onOpen={() => setImportProjectsRequested(true)}
-              onSelect={(session) => {
-                setSelectedSessionId(session?.id ?? "");
-                if (session?.cwd) onFormChange({ ...form, weixinConnectWorkDir: session.cwd });
+              onSelect={(source) => {
+                setSelectedSessionId(source?.id ?? "");
+                if (!source) return;
+                onFormChange({
+                  ...form,
+                  weixinConnectWorkDir: source.cwd || form.weixinConnectWorkDir,
+                  weixinConnectProjectId: source.projectId ?? form.weixinConnectProjectId,
+                });
               }}
               projectNotice={projectsError ? t("项目列表不可用，仍可选择会话。") : !projects ? t("正在读取项目…") : ""}
               projects={projectOptions}
