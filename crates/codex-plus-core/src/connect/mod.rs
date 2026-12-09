@@ -233,10 +233,10 @@ impl WeixinCodexPath {
         })
     }
 
-    /// 管理器保存过的工作目录（专注模式 /新会话 的默认项目）；没保存过时 None。
-    fn work_dir(&self) -> Option<String> {
+    /// 专注模式使用同一次保存的目录和项目归属；没保存过时用启动配置。
+    fn focus_workspace(&self) -> Option<(String, String)> {
         let saved = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        saved.1.as_ref().map(|defaults| defaults.work_dir.trim().to_string())
+        saved.1.as_ref().map(|defaults| (defaults.work_dir.trim().to_string(), defaults.project_id.clone()))
     }
 
     fn apply(&self, config: &mut AppServerConfig) -> bool {
@@ -349,7 +349,7 @@ async fn run_weixin_connect_with_jiajia(
         config.bridge_settings(),
         push_log,
     )
-    .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir, outbound.clone()));
+    .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir, &config.project_id, outbound.clone()));
     bridge.seed_tokens(&state.context_tokens);
     let _forwarder = AbortOnDrop(tokio::spawn(Arc::clone(&bridge).run_forwarder(Arc::clone(&stop))));
     let mut app_config = AppServerConfig {
