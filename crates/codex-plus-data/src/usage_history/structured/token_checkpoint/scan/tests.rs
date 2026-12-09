@@ -2346,9 +2346,7 @@ fn activity_checkpoint_restarts_polls_and_publishes_only_committed_receipts() {
         .query_row("SELECT count(*) FROM token_activity", [], |row| row.get(0))
         .unwrap();
     let expired = Store::read_response(&mut read, &query, &request, None, &names).unwrap();
-    // Keep the expired skill/MCP evidence for the subsequent daily-rollup migration.
-    // The existing exact query retention boundary still excludes those rows.
-    assert_eq!(count, 2);
+    assert_eq!(count, 0);
     assert_eq!(expired["activityRecords"], json!([]));
     assert_eq!(expired["days"], after["days"]);
 }
