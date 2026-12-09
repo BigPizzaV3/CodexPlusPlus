@@ -1176,6 +1176,12 @@ pub struct ModelEntryCatalogCaps {
 pub(crate) struct MemberCatalogCache<'a> {
     relays: Vec<&'a RelayProfile>,
     catalogs: Vec<Option<Vec<Value>>>,
+    /// 已经解出来的条目，键是 `(成员下标, 小写模型名)`。
+    ///
+    /// 除了省掉「同一个模型问两次」，这一层还覆盖 [`member_catalog_entry_from_profile`] 的
+    /// **回退分支**：模型不在成员已发布列表里时会 clone 一份只含该模型的 profile 再整份重建目录，
+    /// 那条分支不在 `catalogs` 里，不在此处记结果的话就是「每个未公布模型一次重建」。
+    entries: std::collections::HashMap<(usize, String), Option<Value>>,
 }
 
 impl<'a> MemberCatalogCache<'a> {
@@ -1184,6 +1190,7 @@ impl<'a> MemberCatalogCache<'a> {
         Self {
             catalogs: vec![None; relays.len()],
             relays,
+            entries: std::collections::HashMap::new(),
         }
     }
 
@@ -1193,8 +1200,14 @@ impl<'a> MemberCatalogCache<'a> {
 
     /// 池里第 `index` 家的成员目录条目；它的目录在这个缓存里只建一次。
     fn entry(&mut self, gateway: &GatewaySettings, index: usize, upstream: &str) -> Option<Value> {
-        let Self { relays, catalogs } = self;
-        member_catalog_entry(gateway, catalogs, relays, index, upstream)
+        let key = (index, upstream.to_ascii_lowercase());
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let Self { relays, catalogs, .. } = self;
+        let value = member_catalog_entry(gateway, catalogs, relays, index, upstream);
+        self.entries.insert(key, value.clone());
+        value
     }
 }
 
@@ -1311,6 +1324,10 @@ pub(crate) fn model_entry_catalog_caps_cached(
 }
 
 /// Agent 模型列表里一项的输入模态：与同一轮写入的网关目录 `input_modalities` 一致。
+///
+/// 这是**单模型**入口，每次调用都会新建一份成员目录缓存。逐项求解一整份模型列表时
+/// 请用 [`model_entry_catalog_caps_cached`] 并自己持有缓存，否则会退回「每个模型重建一遍」的
+/// 平方级开销（#3574）。
 pub fn model_entry_input_modalities(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
@@ -6089,5 +6106,48 @@ mod tests {
         ] {
             assert_eq!(pretty_model_name(raw), pretty, "{raw}");
         }
+    }
+
+    /// 未公布模型（限定名指向成员没声明的模型）走「单模型 profile 重建目录」的回退分支：
+    /// 同一条接线里重复问它，不该重复重建。没有这层缓存时那条分支是「每个未公布模型一次全量重建」，
+    /// 上游列表和成员已发布列表大面积不一致时同样是平方级开销（#3574）。
+    #[test]
+    fn member_catalog_cache_reuses_unpublished_fallback() {
+        use crate::gateway::store::AgentBinding;
+        use crate::settings::{RelayProfile, RelayProtocol};
+
+        let mut relay = RelayProfile {
+            id: "a".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: "https://gateway.test/v1".into(),
+            api_key: "sk-test".into(),
+            ..RelayProfile::default()
+        };
+        relay.model = "m0".into();
+        relay.model_list = "m0\nm1".into();
+        let mut gateway = GatewaySettings::default();
+        gateway
+            .providers
+            .push(serde_json::from_value(json!({ "relay": relay })).unwrap());
+        let binding = AgentBinding {
+            model: "m0".into(),
+            ..AgentBinding::default()
+        };
+
+        let mut cache = MemberCatalogCache::new(&gateway, &binding);
+        let index = cache.index_of("a").expect("成员要在池里");
+
+        let before = crate::aggregate_catalog::member_catalog_builds();
+        let first = cache.entry(&gateway, index, "unlisted-model");
+        let after_first = crate::aggregate_catalog::member_catalog_builds() - before;
+        let second = cache.entry(&gateway, index, "unlisted-model");
+        let after_second = crate::aggregate_catalog::member_catalog_builds() - before;
+
+        assert!(after_first >= 1, "未公布模型要先走一次回退重建");
+        assert_eq!(first, second, "同一个未公布模型两次结果要一致");
+        assert_eq!(
+            after_second, after_first,
+            "重复问同一个未公布模型不该再重建目录"
+        );
     }
 }
