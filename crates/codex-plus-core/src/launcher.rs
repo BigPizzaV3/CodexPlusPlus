@@ -7313,6 +7313,27 @@ async fn stop_main_instances_blocking_debug_launch(
     .map_err(|error| anyhow::anyhow!("结束已运行的 Codex 主进程时后台任务失败：{error}"))?
 }
 
+/// 包上下文兜底启动后等待调试端口 CDP 就绪的预算（纯函数，可单测）。
+///
+/// 宿主已确认端口可连接（`PORT_READY=1`）时不能把激活耗时从预算里扣掉：宿主等的
+/// 只是 TCP 可连接，CDP `/json` 返回 Codex 页面目标可能滞后数十秒（Electron 冷启动
+/// 时渲染进程要等 app://-/ 主页面），两者是不同的就绪判据。此时给满额预算，避免
+/// 宿主等待耗时较长把 CDP 等待窗口压缩到 15 秒仍不够，把「已经带端口起来了、只差
+/// CDP 就绪」的实例误判成启动失败（issue #3559）。
+#[cfg(windows)]
+fn packaged_context_ready_timeout(
+    activation_elapsed: std::time::Duration,
+    port_ready_in_host: Option<bool>,
+) -> std::time::Duration {
+    let floor = PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15));
+    if port_ready_in_host == Some(true) {
+        return PACKAGED_CONTEXT_READY_TIMEOUT.max(floor);
+    }
+    PACKAGED_CONTEXT_READY_TIMEOUT
+        .saturating_sub(activation_elapsed)
+        .max(floor)
+}
+
 /// 主实例的包上下文兜底启动（issue #2700）：AUMID 激活后进程秒退时，改用
 /// `Invoke-CommandInDesktopPackage` wrapper 带同一份参数拉起 exe，并等待调试端口就绪。
 ///
@@ -7384,11 +7405,10 @@ async fn launch_packaged_main_in_package_context(
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    // 宿主等完后仍保底至少 15 秒给 Electron 渲染出 app://-/ 主页面目标（#3504），
-    // 避免宿主耗时较长导致剩余 5 秒不足、误判失败而跳过整个注入流程。
-    let ready_timeout = PACKAGED_CONTEXT_READY_TIMEOUT
-        .saturating_sub(std::time::Duration::from_millis(activation.elapsed_ms))
-        .max(PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15)));
+    let ready_timeout = packaged_context_ready_timeout(
+        std::time::Duration::from_millis(activation.elapsed_ms),
+        activation.port_ready_in_host,
+    );
     let ready = tokio::task::spawn_blocking(move || {
         crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
     })
@@ -7451,7 +7471,7 @@ async fn launch_packaged_main_in_package_context(
         anyhow::bail!(
             "{prefix} {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
-            PACKAGED_CONTEXT_READY_TIMEOUT.as_secs(),
+            ready_timeout.as_secs(),
             match activation.port_ready_in_host {
                 Some(true) => "曾可连接",
                 Some(false) => "始终不可连接",
@@ -9110,6 +9130,35 @@ mod tests {
             !binding.owns(Some("original")),
             "实例替换后不能重新绑定旧 ID"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packaged_context_ready_timeout_gives_full_budget_when_host_confirmed_port() {
+        // 宿主确认端口可连接（PORT_READY=1）时不扣激活耗时：CDP 就绪与 TCP 可连接
+        // 是不同判据，等待窗口被压到 15 秒会把带端口启动的实例误判失败（issue #3559）。
+        let timeout = packaged_context_ready_timeout(
+            PACKAGED_CONTEXT_READY_TIMEOUT - std::time::Duration::from_secs(1),
+            Some(true),
+        );
+        assert_eq!(timeout, PACKAGED_CONTEXT_READY_TIMEOUT);
+
+        let long_host_wait = packaged_context_ready_timeout(
+            PACKAGED_CONTEXT_READY_TIMEOUT + std::time::Duration::from_secs(30),
+            Some(true),
+        );
+        assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_TIMEOUT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packaged_context_ready_timeout_still_subtracts_without_host_confirmation() {
+        let timeout =
+            packaged_context_ready_timeout(std::time::Duration::from_secs(20), Some(false));
+        assert_eq!(timeout, std::time::Duration::from_secs(15));
+
+        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None);
+        assert_eq!(unknown, std::time::Duration::from_secs(15));
     }
 
     #[test]
