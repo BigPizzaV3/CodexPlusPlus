@@ -1129,6 +1129,7 @@ mod tests {
     fn metered_event(id: [u8; 32], session: &str, turn: &str, now: DateTime<Local>) -> UsageEvent {
         UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id,
             original_id: id,
@@ -1399,6 +1400,7 @@ mod tests {
         let at = Local::now().timestamp_millis();
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [71; 32],
             original_id: [71; 32],
@@ -1679,6 +1681,7 @@ mod tests {
         };
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [7; 32],
             original_id: [7; 32],
@@ -1749,6 +1752,7 @@ mod tests {
         };
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [8; 32],
             original_id: [8; 32],
@@ -1853,6 +1857,7 @@ mod tests {
         };
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [9; 32],
             original_id: [9; 32],
@@ -1922,6 +1927,7 @@ mod tests {
         let at = Local::now().timestamp_millis();
         let mut event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [254; 32],
             original_id: [254; 32],
@@ -1968,6 +1974,7 @@ mod tests {
         let at = Local::now().timestamp_millis();
         let mut event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [253; 32],
             original_id: [253; 32],
@@ -2009,6 +2016,7 @@ mod tests {
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [98; 32],
             original_id: [98; 32],
@@ -2091,6 +2099,7 @@ mod tests {
         let at = Local::now().timestamp_millis();
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [255; 32],
             original_id: [255; 32],
@@ -2150,6 +2159,7 @@ mod tests {
         let at = Local::now().timestamp_millis();
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [10; 32],
             original_id: [10; 32],
@@ -2229,6 +2239,7 @@ mod tests {
         };
         let event = UsageEvent {
             native_response_id: None,
+            terminal_response: None,
             source_end: 0,
             id: [7; 32],
             original_id: [7; 32],
