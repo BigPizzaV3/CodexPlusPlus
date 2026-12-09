@@ -11,10 +11,11 @@ use super::{
 };
 use crate::usage_history::{
     Query, TOKEN_INDEX_DB,
-    structured::{Index, RequestEvidence, index_budget::MAX_RETAINED_BYTES, live_receipts},
+    structured::{Index, RequestEvidence, index_budget::MAX_RETAINED_BYTES, live_receipts, read_history_settings},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{Days, Local, NaiveDate};
+use codex_plus_core::settings::USAGE_HISTORY_MAX_PRECISE_DAYS;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,8 +30,6 @@ use std::sync::{
 use std::time::Duration;
 
 const HISTORICAL_CLASSIFICATION_WINDOWS_PER_ROUND: usize = 2;
-pub(super) const PRECISE_DAYS: u64 = 60;
-const STORAGE_BUDGET: u64 = 2048 * 1024 * 1024;
 
 struct RecentClassification {
     latest: i64,
@@ -155,7 +154,7 @@ impl Runtime {
         if self.store.is_none() {
             return Ok(None);
         }
-        let budget = STORAGE_BUDGET;
+        let budget = u64::from(read_history_settings(&self.settings)?.storage_mib) * 1024 * 1024;
         let used = working_index_bytes(&self.storage)?;
         if used == 0 || used >= budget {
             return Ok(None);
@@ -177,9 +176,23 @@ impl Runtime {
 
     fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> ReadState {
         let mut state = self.initial_state();
+        let limits = match read_history_settings(&self.settings).and_then(|limits| {
+            ensure!(limits.storage_mib > 0, "用量索引容量必须大于零");
+            ensure!(
+                (1..=USAGE_HISTORY_MAX_PRECISE_DAYS).contains(&limits.precise_days),
+                "用量明细保留天数超出范围"
+            );
+            Ok(limits)
+        }) {
+            Ok(limits) => limits,
+            Err(error) => {
+                state.storage_error = Some(format!("{error:#}"));
+                return state;
+            }
+        };
         let today = Local::now().date_naive();
-        state.retention_days = Some(PRECISE_DAYS);
-        let cutoff = today - Days::new(PRECISE_DAYS - 1);
+        state.retention_days = Some(limits.precise_days);
+        let cutoff = today - Days::new(limits.precise_days - 1);
         let proof_cutoff = today - chrono::Duration::days(super::super::RETENTION_DAYS - 1);
         // 明细保留期与证明缓存分开；缩短明细不迁移或裁剪已有供应商证明。
         let (_, evidence_available) = self.evidence.load_evidence(home, proof_cutoff, request_log);
@@ -191,7 +204,7 @@ impl Runtime {
         match self.refresh(
             home,
             cutoff,
-            STORAGE_BUDGET,
+            u64::from(limits.storage_mib) * 1024 * 1024,
             &mut state,
         ) {
             Ok(true) if evidence_available => {
@@ -799,7 +812,8 @@ pub(in super::super) fn recover_archive(
             .map_err(|error| format!("{error:#}")),
         );
         if needs_save {
-            let save = archive_cache_allowance(storage, STORAGE_BUDGET)
+            let save = read_history_settings(settings)
+                .and_then(|policy| archive_cache_allowance(storage, u64::from(policy.storage_mib) << 20))
                 .and_then(|cache_budget| recovered.save(&key, storage, cache_budget));
             if let Err(error) = save {
                 eprintln!("Usage archive cache write failed: {error:#}");
@@ -864,6 +878,61 @@ mod tests {
             .execute("UPDATE token_revision SET revision=revision+1", [])
             .unwrap();
         assert_eq!(read_revision(root.path()), 6246);
+    }
+
+    #[test]
+    fn storage_policy_applies_to_the_live_writer_without_rewinding_retained_history() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        let storage = root.path().join("index");
+        let log = root.path().join("requests.jsonl");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        let today = Local::now().date_naive();
+        let mut runtime = Runtime::new(storage.clone(), settings.clone());
+        let update = |runtime: &mut Runtime, mib: u64, days: u64| {
+            fs::write(
+                &settings,
+                json!({
+                    "usageHistoryEnabled": true,
+                    "usageHistoryStorageMiB": mib,
+                    "usageHistoryPreciseDays": days,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let state = runtime.update_with_request_log(&home, &log);
+            let request = json!({"period":"today","includeFingerprints":false});
+            let query = Query::parse(&request, today).unwrap();
+            assert!(state.storage_error.is_none(), "{:?}", state.storage_error);
+            let read = state.read(&storage, &query, &request, None, false);
+            assert_eq!(read["scan"]["retentionDays"], days);
+            let db = &runtime.store.as_ref().unwrap().db;
+            let page_size: u64 = db
+                .pragma_query_value(None, "page_size", |row| row.get(0))
+                .unwrap();
+            let pages: u64 = db
+                .pragma_query_value(None, "max_page_count", |row| row.get(0))
+                .unwrap();
+            let mode: u64 = db
+                .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+                .unwrap();
+            assert_eq!(pages, mib * 1024 * 1024 * 3 / 4 / page_size);
+            assert_eq!(mode, 2);
+            read["scan"]["preciseFrom"].clone()
+        };
+        assert_eq!(
+            update(&mut runtime, 2, 60),
+            (today - Days::new(59)).to_string()
+        );
+        assert_eq!(
+            update(&mut runtime, 3, 7),
+            (today - Days::new(6)).to_string()
+        );
+        assert_eq!(
+            update(&mut runtime, 3, 60),
+            (today - Days::new(6)).to_string()
+        );
     }
 
     #[test]

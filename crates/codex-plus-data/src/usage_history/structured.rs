@@ -2804,6 +2804,16 @@ struct HistorySettings {
     enabled: bool,
     #[serde(rename = "usageExecutionDetailEnabled", default)]
     execution_detail_enabled: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "codex_plus_core::settings::default_usage_history_storage_mib"
+    )]
+    storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "codex_plus_core::settings::default_usage_history_precise_days"
+    )]
+    precise_days: u64,
 }
 
 fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {

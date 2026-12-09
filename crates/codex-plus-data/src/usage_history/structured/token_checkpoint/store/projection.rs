@@ -2794,7 +2794,7 @@ impl Store {
                 "sourceIssues":all.coverage.map(|c| c.issues),
                 "storageBlocked":all.coverage.is_some_and(|c| c.maintenance_blocked),
                 "uncertainCountEvents":all.unresolved,
-                "retentionDays":super::super::runtime::PRECISE_DAYS,
+                "retentionDays":codex_plus_core::settings::default_usage_history_precise_days(),
                 "preciseFrom":(!cutoff.is_empty()).then_some(&cutoff),
             }
         });
