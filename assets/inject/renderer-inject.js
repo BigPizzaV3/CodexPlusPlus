@@ -8703,6 +8703,109 @@
     return "";
   }
 
+  // Codex 26.1201 起前端从 Vite 换成 rspack：分块名变成纯数字（assets/<id>.<hash>.js、
+  // assets/async/<id>.<hash>.js），每个分块只导出 __rspack_esm_ids / __webpack_modules__，
+  // 不再有具名导出，上面按前缀找 asset 全部落空。入口里的运行时脚本导出 __webpack_require__，
+  // 它的 c 是已初始化的模块缓存（id -> { id, exports }）。前缀找不到时改从这里取模块。
+  // 只读已初始化的缓存，从不调用 __webpack_require__ 去运行还没跑过的模块工厂：
+  // 那样会提前触发 Codex 自己的初始化副作用。
+  let codexRspackRuntimeFound = null;
+  async function codexRspackRuntime() {
+    if (codexRspackRuntimeFound) return codexRspackRuntimeFound;
+    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
+      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
+      try {
+        const runtime = (await import(src)).__webpack_require__;
+        if (runtime && typeof runtime.c === "object" && typeof runtime.m === "object") {
+          codexRspackRuntimeFound = runtime;
+          return runtime;
+        }
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  // 已初始化模块的 exports 列表。exports 上的导出是活绑定 getter，模块还在求值时读会落进暂时性死区，
+  // 由读取方逐个 try。
+  function codexRspackModuleExports(runtime) {
+    const list = [];
+    for (const record of Object.values(runtime?.c || {})) {
+      const exports = record?.exports;
+      if (exports && (typeof exports === "object" || typeof exports === "function")) list.push(exports);
+    }
+    return list;
+  }
+
+  // 已初始化、且工厂源码满足 test 的模块：[{ id, exports, source }]。源码只做识别，不执行。
+  function codexRspackModulesWithSource(runtime, test) {
+    const found = [];
+    for (const [id, record] of Object.entries(runtime?.c || {})) {
+      const factory = runtime.m?.[id];
+      if (typeof factory !== "function" || !record?.exports) continue;
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(factory);
+      } catch {
+        continue;
+      }
+      if (test(source)) found.push({ id, exports: record.exports, source });
+    }
+    return found;
+  }
+
+  // RPC stub（如 appHost）这类代理对任何属性都返回值，会冒充调用方要找的每一种能力；
+  // 有的连 Function.prototype.toString 都会抛错。用一个不存在的属性名试一下，有值就是代理，不放进模块袋。
+  function codexRspackLooksLikeRpcStub(value) {
+    try {
+      return value.__codexPlusRpcStubProbe__ !== undefined;
+    } catch {
+      return true;
+    }
+  }
+
+  // 「模块袋」：把全部已初始化模块的导出摊平成一个对象，代替旧版的 app-shared-* / app-initial-* 等大分块。
+  // 调用方本来就按形状 / 源码特征识别（导出名每次构建都会重排），所以只需要 Object.values 能遍历到同样的值。
+  // 同一个值被多个模块重新导出时只保留一份：有调用方要求候选唯一。
+  // 异步分块加载后缓存里的模块会变多，所以按模块数判断要不要重建。读到暂时性死区的导出（模块还在求值，
+  // 或求值失败后永远停在死区）时最多每 5 秒重建一次，不让每轮扫描都重新摊平几万个导出。
+  const codexRspackModuleBagCache = new WeakMap();
+  const codexRspackIncompleteBagTtlMs = 5000;
+  function codexRspackModuleBag(runtime) {
+    const size = Object.keys(runtime.c).length;
+    const cached = codexRspackModuleBagCache.get(runtime);
+    if (cached && cached.size === size
+        && (cached.complete || Date.now() - cached.at < codexRspackIncompleteBagTtlMs)) return cached.bag;
+    const bag = Object.create(null);
+    const seen = new Set();
+    let complete = true;
+    for (const [id, record] of Object.entries(runtime.c)) {
+      const exports = record?.exports;
+      if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
+      let keys = [];
+      try {
+        keys = Object.keys(exports);
+      } catch {
+        continue;
+      }
+      for (const key of keys) {
+        let value;
+        try {
+          value = exports[key];
+        } catch {
+          complete = false;
+          continue;
+        }
+        if (!value || (typeof value !== "object" && typeof value !== "function") || seen.has(value)) continue;
+        seen.add(value);
+        if (codexRspackLooksLikeRpcStub(value)) continue;
+        bag[`${id}:${key}`] = value;
+      }
+    }
+    codexRspackModuleBagCache.set(runtime, { size, complete, at: Date.now(), bag });
+    return bag;
+  }
+
   // issue #1960：失败必须被记住。之前失败只是把 promise 从 map 里删掉，
   // 于是任何调用方下一次重试都会重新走 codexAppAssetUrlFromScriptText()，
   // 把全部 app asset（实测 121 个）重新 fetch 一遍再跑三条正则。
@@ -8728,6 +8831,12 @@
   }
 
   async function loadCodexAppModule(namePart) {
+    // 旧版按前缀能直接找到 asset 时照旧；新版 rspack 上前缀全部落空，改用模块袋。
+    // 模块袋不进下面的 promise 缓存（异步分块加载后要能看到新模块），也不记失败。
+    if (!codexServiceTierModulePromises.has(namePart) && !codexAppAssetUrl(namePart)) {
+      const runtime = await codexRspackRuntime();
+      if (runtime) return codexRspackModuleBag(runtime);
+    }
     if (!codexServiceTierModulePromises.has(namePart)) {
       const failure = codexAppModuleFailures.get(namePart);
       if (failure
@@ -8841,6 +8950,10 @@
   }
 
   async function loadAppServerRequestCandidates() {
+    // rspack 版（26.1201+）的 AppServerRequestClient 类和实例都不导出，模块袋里找不到；
+    // 这里也不能拿整袋导出去试（下面会对每个带 get 的对象调用 get()）。
+    // 新版的请求补丁全靠启动器断点捕获类后挂在原型上（installCodexAppServerClientPrototypePatch）。
+    if (await codexRspackRuntime()) return { modules: [], candidates: [], sources: [], discovery: "rspack" };
     const { modules, sources } = await loadAppServerRequestModules();
     const candidates = [];
     const seen = new Set();
@@ -8946,15 +9059,7 @@
         errors.push(`${assetPrefix}: ${error?.message || String(error)}`);
       }
     }
-    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
-      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
-      const { __webpack_require__: runtime } = await import(src);
-      for (const { exports } of Object.values(runtime?.c || {})) {
-        if (!exports || !Object.hasOwn(exports, "appServices") || !Object.hasOwn(exports, "setAppServices")) continue;
-        const services = exports.appServices;
-        if (typeof services?.settings?.readAll === "function" && typeof services.settings.write === "function") return services;
-      }
-    }
+    // rspack 版（26.1201+）由上面的模块袋覆盖：宿主服务是 appServices 导出。
     throw new Error(`Codex 宿主服务不可用 (${errors.join("; ")})`);
   }
 
@@ -27649,6 +27754,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例；插件请求改写在原型补丁的 sendRequest 里一并处理。
+          pluginMarketplaceRequestPatchDisabled = true;
+          return;
+        }
         let patchedCount = 0;
         for (const candidate of candidates) {
           if (patchPluginMarketplaceRequestClient(candidate)) patchedCount += 1;
@@ -27919,8 +28029,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const values = Object.values(module || {});
     const getters = values.filter((value) => {
       if (typeof value !== "function") return false;
-      const source = Function.prototype.toString.call(value);
-      return source.includes("AppServerManager RPC is not connected") && /\.forHost\(/.test(source);
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(value);
+      } catch {
+        return false;
+      }
+      if (!/\.forHost\(/.test(source)) return false;
+      if (source.includes("AppServerManager RPC is not connected")) return true;
+      // 26.1201（rspack）：getter(scope, hostId) 先 forHost，失败时报 unavailable for hostId，返回跨进程 RPC stub。
+      // 模块袋里还有别的大函数带这句报错，按参数个数和体量收窄，避免盲调。
+      return value.length === 2 && source.length < 4000
+        && source.includes("AppServerManager RPC is unavailable for hostId:");
     });
     if (!getters.length) return null;
     for (const row of sessionRows(true)) {
@@ -29107,6 +29227,39 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }) || null;
   }
 
+  // 把宿主服务包成旧版状态 API 的调用形状：call(method, { params: { key, value } })。
+  // 宿主服务的成员是 RPC stub，返回的操作对象可能带 Symbol.dispose，用完释放。
+  function codexStateCallFromHostServices(host) {
+    const state = host?.applicationState;
+    const settings = host?.settings;
+    if (typeof state?.read !== "function" || typeof state?.write !== "function") return null;
+    const settle = async (operation) => {
+      try {
+        return await operation;
+      } finally {
+        try { operation?.[Symbol.dispose]?.(); } catch {}
+      }
+    };
+    return async (method, request) => {
+      const key = request?.params?.key;
+      const value = request?.params?.value;
+      switch (method) {
+        case "get-global-state":
+          return await settle(state.read(key));
+        case "set-global-state":
+          return await settle(state.write(key, value));
+        case "get-setting": {
+          const all = await settle(settings.readAll());
+          return { value: all?.values?.[key] };
+        }
+        case "set-setting":
+          return await settle(settings.write(key, value));
+        default:
+          throw new Error(`Codex 宿主服务不支持状态方法 ${method}`);
+      }
+    };
+  }
+
   async function codexStateApi() {
     codexStateApiPromise = codexStateApiPromise || (async () => {
       const errors = [];
@@ -29121,6 +29274,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         } catch (error) {
           errors.push(`${assetPrefix}: ${error?.message || String(error)}`);
         }
+      }
+      // rspack 版（26.1201+）不再有 get-global-state 状态函数，全局状态改由宿主服务
+      // applicationState 读写（原生同样是 read(key) -> { value }、write(key, value) -> { success }）。
+      try {
+        const call = codexStateCallFromHostServices(await codexHostServices());
+        if (call) return call;
+        errors.push("host services: applicationState unavailable");
+      } catch (error) {
+        errors.push(`host services: ${error?.message || String(error)}`);
       }
       throw new Error(`Codex 状态 API 不可用 (${errors.join("; ")})`);
     })();
@@ -31919,6 +32081,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例，由原型补丁接管；只停掉这一层，不算失败、不重试。
+          appServerModelRequestPatchDisabled = true;
+          sendCodexPlusDiagnostic("model_app_server_request_patch_skipped", { reason: "rspack_prototype_patch_only" });
+          return;
+        }
         if (modules.length === 0) {
           noteAppServerModelRequestPatchMiss("model_app_server_request_patch_skipped", {
             reason: "app_server_request_assets_missing",
@@ -36239,6 +36407,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const module = await loadOptionalCodexAppModule("app-initial-");
     if (!module) return null;
     const url = codexAppAssetUrl("app-initial-") || await codexAppAssetUrlFromScriptText("app-initial-");
+    // rspack 版（26.1201+）拿到的是模块袋，没有 app-initial 源码可解析；管理器也已挪到主进程，不在这里接管。
+    if (!url) return null;
     const parsed = new URL(url);
     if (parsed.protocol !== "app:" || parsed.hostname !== "-" || !/^\/assets\/app-initial-[^/]+\.js$/.test(parsed.pathname)) return null;
     const controller = new AbortController();
@@ -37669,33 +37839,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const hasKeys = (value) => value && typeof value === "object"
       && typeof value.APP_SERVER_PROJECT_ID_BY_LEGACY_PROJECT_ID_BY_HOST === "string"
       && typeof value.THREAD_PROJECT_ASSIGNMENTS === "string";
-    const legacy = Object.values(await loadOptionalCodexAppModule("app-shared-") || {});
-    const services = legacy.filter(hasCatalog);
-    const keys = legacy.filter(hasKeys);
-    const clients = legacy.filter((value) => typeof value === "function"
-      && Object.hasOwn(value, "prototype") && Object.hasOwn(value, "getInstance")
-      && typeof value.getInstance === "function"
-      && ["post", "sendRequest", "onFetchResponse", "cancelStream"]
-        .every((method) => typeof value.prototype?.[method] === "function"));
-    if (services.length === 1 && keys.length === 1 && clients.length === 1) {
-      return {
-        services: services[0], keys: keys[0], rspack: false,
-        readState: async (key) => {
-          const response = await clients[0].getInstance().post("vscode://codex/get-global-state", JSON.stringify({ key }));
-          if (!response?.body || !Object.hasOwn(response.body, "value")) throw Error("原生状态暂不可读");
-          return response.body.value;
-        },
-      };
-    }
-    // Rspack 的服务通过已初始化的模块缓存导出。不运行模块工厂，也不依赖哈希或压缩 ID。
-    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
-      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
-      const { __webpack_require__: runtime } = await import(src);
-      if (!runtime?.c) continue;
-      const modules = Object.values(runtime.c).map(({ exports }) => exports);
-      const hosts = modules.filter((module) => module && Object.hasOwn(module, "appServices")
-        && Object.hasOwn(module, "setAppServices") && hasCatalog(module.appServices));
-      if (hosts.length !== 1) continue;
+    // Rspack（26.1201+）的服务通过已初始化的模块缓存导出。不运行模块工厂，也不依赖哈希或压缩 ID。
+    // 先走这条：模块袋里也有旧版那几样形状，落进下面的旧分支会改用已失效的 vscode:// 状态接口。
+    const runtime = await codexRspackRuntime();
+    if (runtime) {
+      const hosts = codexRspackModuleExports(runtime).filter((module) => {
+        try {
+          return Object.hasOwn(module, "appServices") && Object.hasOwn(module, "setAppServices") && hasCatalog(module.appServices);
+        } catch {
+          return false;
+        }
+      });
+      if (hosts.length !== 1) throw Error("原生会话目录暂不可用");
       const services = hosts[0].appServices;
       const keys = {
         APP_SERVER_PROJECT_ID_BY_LEGACY_PROJECT_ID_BY_HOST: "app-server-project-id-by-legacy-project-id-by-host",
@@ -37712,6 +37867,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const state = await services.applicationState.read(key);
           if (!Object.hasOwn(state, "value")) throw Error("原生状态暂不可读");
           return state.value;
+        },
+      };
+    }
+    const legacy = Object.values(await loadOptionalCodexAppModule("app-shared-") || {});
+    const services = legacy.filter(hasCatalog);
+    const keys = legacy.filter(hasKeys);
+    const clients = legacy.filter((value) => typeof value === "function"
+      && Object.hasOwn(value, "prototype") && Object.hasOwn(value, "getInstance")
+      && typeof value.getInstance === "function"
+      && ["post", "sendRequest", "onFetchResponse", "cancelStream"]
+        .every((method) => typeof value.prototype?.[method] === "function"));
+    if (services.length === 1 && keys.length === 1 && clients.length === 1) {
+      return {
+        services: services[0], keys: keys[0], rspack: false,
+        readState: async (key) => {
+          const response = await clients[0].getInstance().post("vscode://codex/get-global-state", JSON.stringify({ key }));
+          if (!response?.body || !Object.hasOwn(response.body, "value")) throw Error("原生状态暂不可读");
+          return response.body.value;
         },
       };
     }
@@ -39895,7 +40068,33 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     };
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
-      // 优先按能力识别：遍历 ESM 块导出，认 scope.get 出来带 forHost 的值。
+      // rspack 版（26.1201+）和旧版 webpack 数字分块（2.6.2 及更早）：从运行时的已初始化模块缓存里，
+      // 只在工厂源码带 manager 报错文案的模块中找原子（不对任意导出盲调 scope.get）。
+      // 26.1201 的 manager 是跨进程 RPC stub，forHost 返回的客户端同样是 stub，下游按 stub 使用。
+      const runtime = await codexRspackRuntime();
+      const modules = runtime ? codexRspackModulesWithSource(runtime, (source) =>
+        source.includes("AppServerManager RPC is unavailable for hostId:") && source.includes(".forHost(")) : [];
+      for (const { exports } of modules) {
+        let values = [];
+        try {
+          values = Object.values(exports);
+        } catch {
+          continue;
+        }
+        for (const value of values) {
+          // 原子是对象；函数导出（如 V(scope, hostId)）交给 scope.get 可能被当成派生计算执行，跳过。
+          if (!value || typeof value !== "object") continue;
+          manager = managerFrom(value);
+          if (manager) {
+            codexPlusManagerAtom = value;
+            break;
+          }
+        }
+        if (manager) break;
+      }
+    }
+    if (!manager) {
+      // 旧版 ESM 分块：按能力识别，遍历候选块的导出，认 scope.get 出来带 forHost 的值。
       const found = await codexPlusFindManagerByCapability(scope, managerFrom);
       if (found.manager) {
         manager = found.manager;
@@ -39907,32 +40106,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         });
       }
     }
-    if (!manager) {
-      // 回退：旧版 webpack 数字分块（兼容 2.6.2 及更早）。
-      const entries = Array.from(document.scripts || []).map((script) => script.src)
-        .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
-      for (const url of entries) {
-        const runtime = (await import(url)).__webpack_require__;
-        if (!runtime?.c || !runtime?.m) continue;
-        for (const [key, factory] of Object.entries(runtime.m)) {
-          if (typeof factory !== "function" || !runtime.c[key]) continue;
-          const source = Function.prototype.toString.call(factory);
-          if (!source.includes("AppServerManager RPC is unavailable for hostId:") || !source.includes(".forHost(")) continue;
-          for (const value of Object.values(runtime.c[key].exports || {})) {
-            if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
-            manager = managerFrom(value);
-            if (manager) {
-              codexPlusManagerAtom = value;
-              break;
-            }
-          }
-          if (manager) break;
-        }
-        if (manager) break;
-      }
-    }
-    if (!manager) {
-      // 最后回退：只试 app-initial-（旧版 ESM 布局）。
+    if (!manager && !(await codexRspackRuntime())) {
+      // 最后回退：只试 app-initial-（旧版 ESM 布局）。rspack 版拿到的是整袋导出，不能逐个 scope.get。
       const module = await loadOptionalCodexAppModule("app-initial-");
       for (const value of Object.values(module || {})) {
         if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
@@ -44444,13 +44619,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     codexPlusDictation.nativeApiPromise = loadOptionalCodexAppModule("app-initial-").then((module) => {
       // 构建间压缩导出名会变化，只按能力识别函数；从不写 ESM namespace。
       const functions = Object.values(module || {}).filter((value) => typeof value === "function");
+      // 有的导出是代理，Function.prototype.toString 会抛错，按空源码处理。
+      const sourceOf = (fn) => {
+        try { return Function.prototype.toString.call(fn); } catch { return ""; }
+      };
       const append = functions.find((fn) => {
-        const source = String(fn);
-        return source.length < 3000 && source.includes(".composerId===") && source.includes(".appendPromptText")
+        const source = sourceOf(fn);
+        // 26.1201（rspack）把判断写成 composerId!==，两种都认。
+        return source.length < 3000 && (source.includes(".composerId===") || source.includes(".composerId!=="))
+          && source.includes(".appendPromptText")
           && source.includes(".isDictationInProgress") && source.includes("[readonly]") && source.includes(".focus()");
       });
       const context = functions.find((fn) => {
-        const source = String(fn);
+        const source = sourceOf(fn);
         return source.length < 3000 && source.includes("document.activeElement?.closest")
           && source.includes("[data-codex-composer-root]") && source.includes("composerId:") && source.includes("root:");
       });
@@ -52159,6 +52340,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const urls = codexAppAssetCandidateUrls().filter((url) => /\.js(\?|$)/.test(url));
       urls.sort((left, right) => Number(right.includes("app-shared")) - Number(left.includes("app-shared")));
       const found = {};
+      const classify = (exports) => {
+        if (!exports || (typeof exports !== "object" && typeof exports !== "function")) return;
+        try {
+          if (!found.react && typeof exports.createElement === "function" && typeof exports.useState === "function") found.react = exports;
+          else if (!found.reactDomClient && typeof exports.createRoot === "function") found.reactDomClient = exports;
+          else if (!found.reactDom && typeof exports.createPortal === "function" && typeof exports.flushSync === "function") found.reactDom = exports;
+          else if (!found.jsxRuntime && typeof exports.jsx === "function" && typeof exports.jsxs === "function") found.jsxRuntime = exports;
+        } catch {}
+      };
+      // rspack 版（26.1201+）：React 这些 CJS 依赖就在已初始化模块缓存里，exports 即模块本身。
+      const runtime = await codexRspackRuntime();
+      if (runtime) {
+        for (const exports of codexRspackModuleExports(runtime)) classify(exports);
+        if (found.react && found.reactDomClient && found.reactDom && found.jsxRuntime) return found;
+      }
       for (const url of urls) {
         let module;
         try {
@@ -52179,11 +52375,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           } catch {
             continue;
           }
-          if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
-          if (!found.react && typeof exports.createElement === "function" && typeof exports.useState === "function") found.react = exports;
-          else if (!found.reactDomClient && typeof exports.createRoot === "function") found.reactDomClient = exports;
-          else if (!found.reactDom && typeof exports.createPortal === "function" && typeof exports.flushSync === "function") found.reactDom = exports;
-          else if (!found.jsxRuntime && typeof exports.jsx === "function" && typeof exports.jsxs === "function") found.jsxRuntime = exports;
+          classify(exports);
         }
         if (found.react && found.reactDomClient && found.reactDom && found.jsxRuntime) return found;
       }
