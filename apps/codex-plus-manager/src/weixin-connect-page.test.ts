@@ -162,6 +162,13 @@ test("按键在 window 捕获阶段接，关页时移除并停掉轮询；不用
   assert.match(source, /class="codex-plus-menu-popover codex-plus-weixin-menu-popover"/);
 });
 
+test("管理器带入项目保留原生项目 ID，带入会话只改目录", async () => {
+  const source = await read("./WeixinPage.tsx");
+  assert.match(source, /id: `project:\$\{project\.id\}`, projectId: project\.id/);
+  assert.match(source, /weixinConnectWorkDir: source\.cwd \|\| (?:form|current)\.weixinConnectWorkDir,\s+weixinConnectProjectId: source\.projectId \?\? (?:form|current)\.weixinConnectProjectId/);
+  assert.doesNotMatch(source, /id: `session:\$\{session\.id\}`,\s+projectId:/);
+});
+
 test("样式：引用 Codex 变量、长文本省略号截断、行内控件可收缩", async () => {
   const style = await read("../../../assets/inject/renderer-inject/10-style.js");
   assert.match(style, /\.codex-plus-weixin-ellipsis \{ display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/);
