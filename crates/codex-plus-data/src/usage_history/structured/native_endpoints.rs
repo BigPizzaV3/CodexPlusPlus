@@ -4,6 +4,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use std::collections::BTreeSet;
 
 pub(super) const WINDOW_MS: i64 = 600_000;
+const MAX_NEGATIVE_LOOKUPS: usize = 100_000;
 
 pub(super) enum ScanCoverage<'a> {
     Complete,
@@ -945,7 +946,7 @@ impl Cache {
                     })
             }) && unknown_provider(&event.provider)
                 && now.saturating_sub(key.as_ref().unwrap().1) > WINDOW_MS
-                && self.negative.len() < MAX_EVENTS
+                && self.negative.len() < MAX_NEGATIVE_LOOKUPS
             {
                 self.negative.insert(event.id, Instant::now());
             }
@@ -1181,6 +1182,58 @@ mod tests {
             legacy_identity: None,
             context_conflicts: ContextConflicts::default(),
         }
+    }
+
+    #[test]
+    fn negative_lookup_cache_has_an_independent_admission_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let old = Local::now() - chrono::Duration::minutes(20);
+        let floor = old.timestamp_millis() - WINDOW_MS - 1;
+        let mut storage = provider_cache::ProviderCache::default();
+        storage.open(root.path(), old.date_naive()).unwrap();
+        storage
+            .capture_native("source", 0, &[], true, floor, "anchor")
+            .unwrap();
+        let log = Connection::open(root.path().join("logs_1.sqlite")).unwrap();
+        log.execute_batch("CREATE TABLE logs(id INTEGER PRIMARY KEY, ts, ts_nanos, feedback_log_body, thread_id, target)")
+            .unwrap();
+        drop(log);
+        let mut cache = Cache {
+            binding_since: floor,
+            ..Cache::default()
+        };
+        let inserted = Instant::now();
+        for n in 0..MAX_NEGATIVE_LOOKUPS - 1 {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            cache.negative.insert(id, inserted);
+        }
+        let mut events = [
+            metered_event([11; 32], "session", "first", old),
+            metered_event([12; 32], "session", "second", old),
+        ];
+        let attribute = |cache: &mut Cache, events: &mut [UsageEvent]| {
+            cache.attribute(
+                || log_paths(root.path()),
+                events,
+                &BTreeMap::new(),
+                floor,
+                &BTreeMap::new(),
+                &storage,
+                ScanCoverage::Complete,
+                None,
+            );
+        };
+        attribute(&mut cache, &mut events);
+        assert_eq!(cache.negative.len(), MAX_NEGATIVE_LOOKUPS);
+        assert!(cache.negative.contains_key(&events[0].id));
+        assert!(!cache.negative.contains_key(&events[1].id));
+        assert!(events.iter().all(|event| unknown_provider(&event.provider)));
+        *cache.negative.get_mut(&[0; 32]).unwrap() =
+            inserted - Duration::from_secs(301);
+        attribute(&mut cache, &mut events);
+        assert_eq!(cache.negative.len(), MAX_NEGATIVE_LOOKUPS);
+        assert!(cache.negative.contains_key(&events[1].id));
     }
 
     #[test]

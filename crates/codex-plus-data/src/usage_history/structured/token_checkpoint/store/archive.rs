@@ -63,6 +63,23 @@ pub(in crate::usage_history::structured) struct Recovered {
 }
 
 impl Recovered {
+    pub(in crate::usage_history::structured) fn heap_bytes(&self) -> usize {
+        use crate::usage_history::structured::index_budget::event_heap;
+
+        self.sources.capacity() * std::mem::size_of::<Source>()
+            + self
+                .sources
+                .iter()
+                .map(|source| source.path.capacity() + source.session.capacity())
+                .sum::<usize>()
+            + self.events.capacity() * std::mem::size_of::<UsageEvent>()
+            + self.events.iter().map(event_heap).sum::<usize>()
+            + self.evidence.as_ref().map_or(0, |evidence| match evidence {
+                Ok(overlay) => overlay.heap_bytes(),
+                Err(error) => error.capacity(),
+            })
+    }
+
     pub(in crate::usage_history::structured::token_checkpoint) fn reuse(
         &self,
         db: &Connection,
@@ -383,6 +400,58 @@ mod tests {
             count(&first, 1),
             count(&second, 2)
         )
+    }
+
+    #[test]
+    fn archive_result_cache_bounds_completed_replays_without_truncating_them() {
+        use crate::usage_history::structured::{
+            ArchiveSlot, MAX_ARCHIVE_RESULT_BYTES, MAX_ARCHIVE_RESULTS,
+        };
+
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let answer = |index| {
+            let first = day + chrono::Days::new(index);
+            let mut state = FileState::default();
+            for line in session_log(SESSION, first, "").lines() {
+                state.accept(line.as_bytes(), NaiveDate::MIN);
+            }
+            assert_eq!(state.events.len(), 2);
+            (
+                ArchiveKey {
+                    first,
+                    end: first.succ_opt().unwrap(),
+                    session: None,
+                },
+                Ok(Recovered {
+                    revision: 1,
+                    sources: Vec::new(),
+                    events: state.events,
+                    evidence: None,
+                }),
+            )
+        };
+
+        let mut slot = ArchiveSlot::default();
+        for index in 0..=MAX_ARCHIVE_RESULTS as u64 {
+            assert!(slot.publish(answer(index), MAX_ARCHIVE_RESULT_BYTES).is_none());
+        }
+        assert_eq!(slot.results.len(), MAX_ARCHIVE_RESULTS);
+        assert_eq!(slot.results[0].1.0.first, day.succ_opt().unwrap());
+        assert!(slot.results.iter().all(|(_, answer, _)| {
+            answer.1.as_ref().unwrap().events.len() == 2
+        }));
+
+        // 使用小预算验证真实事件的堆内存计量、淘汰以及超额结果的按次使用。
+        let limit = slot.results[0].2 + 256;
+        assert!(slot.results[0].2 > std::mem::size_of::<UsageEvent>() * 2);
+        assert!(slot.publish(answer(100), limit).is_none());
+        assert_eq!(slot.results.len(), 1);
+        let transient = slot
+            .publish(answer(101), 1)
+            .expect("oversized result must be returned to the caller");
+        assert_eq!(transient.0.first, day + chrono::Days::new(101));
+        assert_eq!(transient.1.as_ref().unwrap().events.len(), 2);
+        assert_eq!(slot.results[0].1.0.first, day + chrono::Days::new(100));
     }
 
     #[test]

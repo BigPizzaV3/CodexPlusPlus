@@ -2591,6 +2591,10 @@ struct Cache {
     archive: ArchiveSlot,
 }
 
+const MAX_ARCHIVE_RESULTS: usize = 16;
+// 单次回读本身使用 256 MiB 扫描预算，另给完成后的事件及供应商补证留出空间。
+const MAX_ARCHIVE_RESULT_BYTES: usize = 512 * 1024 * 1024;
+
 #[derive(Default)]
 struct ArchiveSlot {
     cancelled: Arc<AtomicBool>,
@@ -2598,19 +2602,39 @@ struct ArchiveSlot {
         token_checkpoint::ArchiveKey,
         std::thread::JoinHandle<token_checkpoint::ArchiveAnswer>,
     )>,
-    results: Vec<(Instant, Arc<token_checkpoint::ArchiveAnswer>)>,
+    results: Vec<(Instant, Arc<token_checkpoint::ArchiveAnswer>, usize)>,
 }
 
 impl ArchiveSlot {
-    fn publish(&mut self, answer: token_checkpoint::ArchiveAnswer) {
-        self.results.retain(|(_, prior)| {
+    fn publish(
+        &mut self,
+        answer: token_checkpoint::ArchiveAnswer,
+        byte_limit: usize,
+    ) -> Option<Arc<token_checkpoint::ArchiveAnswer>> {
+        self.results.retain(|(_, prior, _)| {
             prior.0 != answer.0 && !(answer.1.is_ok() && answer.0.contains(&prior.0))
         });
-        self.results.push((Instant::now(), Arc::new(answer)));
+        let bytes = std::mem::size_of::<token_checkpoint::ArchiveAnswer>()
+            + answer.0.session.as_ref().map_or(0, String::capacity)
+            + match &answer.1 {
+                Ok(recovered) => recovered.heap_bytes(),
+                Err(error) => error.capacity(),
+            };
+        let answer = Arc::new(answer);
+        if bytes > byte_limit {
+            // 超大结果依然可以供本次查询使用。
+            return Some(answer);
+        }
+        let mut total = bytes + self.results.iter().map(|(_, _, size)| size).sum::<usize>();
+        while self.results.len() >= MAX_ARCHIVE_RESULTS || total > byte_limit {
+            total -= self.results.remove(0).2;
+        }
+        self.results.push((Instant::now(), answer, bytes));
+        None
     }
 
     fn results(&mut self) -> Vec<Arc<token_checkpoint::ArchiveAnswer>> {
-        if self
+        let transient = if self
             .worker
             .as_ref()
             .is_some_and(|(_, worker)| worker.is_finished())
@@ -2619,13 +2643,19 @@ impl ArchiveSlot {
             let answer = worker
                 .join()
                 .unwrap_or_else(|_| (key, Err("archive worker panicked".into())));
-            self.publish(answer);
-        }
+            self.publish(answer, MAX_ARCHIVE_RESULT_BYTES)
+        } else {
+            None
+        };
         // 成功结果在读取时校验来源和证据；仅给失败回读保留重试间隔。
-        self.results.retain(|(at, answer)| {
+        self.results.retain(|(at, answer, _)| {
             answer.1.is_ok() || at.elapsed() < Duration::from_secs(15)
         });
-        self.results.iter().map(|(_, answer)| Arc::clone(answer)).collect()
+        self.results
+            .iter()
+            .map(|(_, answer, _)| Arc::clone(answer))
+            .chain(transient)
+            .collect()
     }
 }
 
@@ -2899,7 +2929,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         && let Ok(mut state) = cache.lock()
         && !state.archive.cancelled.load(Ordering::Relaxed)
         && state.archive.worker.is_none()
-        && !state.archive.results.iter().any(|(_, ready)| {
+        && !state.archive.results.iter().any(|(_, ready, _)| {
             ready.0 == key
                 && !archived.iter().any(|seen| Arc::ptr_eq(seen, ready))
         })
@@ -2921,7 +2951,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             Err(error) => {
                 let message = error.to_string();
                 response["archiveRecovery"] = json!({"status":"partial","message":message});
-                state.archive.publish((key, Err(message)));
+                let _ = state.archive.publish((key, Err(message)), MAX_ARCHIVE_RESULT_BYTES);
             }
         }
     }
