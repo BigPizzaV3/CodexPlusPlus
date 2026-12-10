@@ -14475,7 +14475,7 @@
                   </div>
                 </div>${catalogInputs.map(({ id, label, labelEn, hint, hintEn }) => {
       const capacity = id === "usageHistoryStorageMiB";
-      const value = codexPlusBackendSettings[id] ?? (capacity ? 2048 : 60);
+      const value = codexPlusBackendSettings[id] ?? (capacity ? 4096 : 60);
       const scale = capacity ? usageCapacityScale ?? (value >= 1024 ? 1024 : 1) : 1;
       const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true ? " disabled" : "";
       const unitLabel = escapeHtml(_codexPlusSettingsL("切换容量单位（MiB / GiB）", "Switch capacity unit (MiB / GiB)"));
