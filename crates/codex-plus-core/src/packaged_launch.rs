@@ -1414,6 +1414,7 @@ fn direct_launch_command_with_env(
     let mut command = Command::new(executable);
     command
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env(STATE_DIR_ENV, state_dir)

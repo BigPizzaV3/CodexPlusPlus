@@ -568,11 +568,15 @@ pub async fn handle_bridge_request(
         // Codex 页面里的「远程控制」页（46-remote-control-page.js）。不在拓展路由白名单里：能开关服务、管理设备。
         // 启停要等监听线程就绪，放到阻塞线程池里跑。
         "/remote-control" => {
-            let payload = payload.clone();
-            tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
+            if let Some(handler) = host_route(path) {
+                handler(payload.clone()).await
+            } else {
+                let payload = payload.clone();
+                tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+            }
         }
         // 同一页里的「钉钉与飞书通知」。不在拓展路由白名单里：能改机器人 Webhook、开关推送。
         "/remote-control/robots" => crate::remote_control::robots_bridge_route(&payload).await,
