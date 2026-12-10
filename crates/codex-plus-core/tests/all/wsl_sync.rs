@@ -336,9 +336,11 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// 测试里 Windows 侧 home 是一个 POSIX 临时目录，配置里的路径按它来写。
+/// Windows 侧 home 的路径统一按 `/` 分隔写进配置：TOML 基本字符串里 `\` 是转义符，
+/// 直接把 Windows 临时目录（`C:\Users\…`）内插进来会得到非法 TOML；产品侧
+/// `map_windows_path_to_wsl` 本来就先做 `normalize_slashes`，两种写法等价。
 fn windows_side_config(windows_home: &Path) -> String {
-    let home = windows_home.to_string_lossy();
+    let home = windows_home.to_string_lossy().replace('\\', "/");
     format!(
         r#"model = "deepseek-v4-pro"
 model_provider = "custom"

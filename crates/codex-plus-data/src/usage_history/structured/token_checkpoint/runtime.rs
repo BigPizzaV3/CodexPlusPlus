@@ -14,9 +14,11 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 type Committed = (u64, u64, Option<SourceStamp>, bool);
+type LiveStamp = (u64, Option<SystemTime>);
 
 struct Cursor {
     path: PathBuf,
@@ -79,6 +81,10 @@ pub(in super::super) struct Runtime {
     home: PathBuf,
     source_roots: [PathBuf; 2],
     active: Option<Cursor>,
+    history_pending: bool,
+    revisiting: Option<Cursor>,
+    live: BTreeMap<PathBuf, Option<LiveStamp>>,
+    last_revisited: Option<PathBuf>,
     projected: BTreeMap<PathBuf, i64>,
     days: Option<(NaiveDate, Option<NaiveDate>)>,
 }
@@ -92,6 +98,10 @@ impl Runtime {
             home: home.to_owned(),
             source_roots: [home.join("sessions"), home.join("archived_sessions")],
             active: None,
+            history_pending: false,
+            revisiting: None,
+            live: BTreeMap::new(),
+            last_revisited: None,
             projected: BTreeMap::new(),
             days: None,
         })
@@ -99,11 +109,12 @@ impl Runtime {
 
     pub(in super::super) fn refresh(
         &mut self,
-        mut paths: Vec<PathBuf>,
+        paths: Vec<PathBuf>,
         days: (NaiveDate, Option<NaiveDate>),
         files: &mut BTreeMap<PathBuf, FileState>,
         snapshot: &mut Snapshot,
     ) -> Result<HashSet<String>> {
+        let cold_start = self.days.is_none();
         if self.days != Some(days) {
             files.clear();
             self.projected.clear();
@@ -111,12 +122,19 @@ impl Runtime {
         }
         let existing: HashSet<_> = paths.iter().cloned().collect();
         let mut missing_sources = None;
-        if let Some(active) = &self.active {
-            if let Some(position) = paths.iter().position(|path| path == &active.path) {
-                paths[..=position].rotate_right(1);
-            } else {
-                self.active = None;
-            }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|cursor| !existing.contains(&cursor.path))
+        {
+            self.active = None;
+        }
+        if self
+            .revisiting
+            .as_ref()
+            .is_some_and(|cursor| !existing.contains(&cursor.path))
+        {
+            self.revisiting = None;
         }
         let (retained, unavailable_archives) = if let Some(to) = days.1.filter(|to| *to >= days.0) {
             self.store
@@ -126,27 +144,92 @@ impl Runtime {
         };
         snapshot.files += unavailable_archives;
         snapshot.errors += unavailable_archives;
-        paths.extend(retained.iter().cloned());
         files.retain(|path, _| existing.contains(path) || retained.contains(path));
         self.projected
             .retain(|path, _| existing.contains(path) || retained.contains(path));
 
+        self.live.retain(|path, _| existing.contains(path));
+        let mut live = Vec::new();
+        let mut history = Vec::new();
+        for path in paths.into_iter().chain(retained.iter().cloned()) {
+            let mut revisit = false;
+            if path.starts_with(&self.source_roots[0])
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+            {
+                let observed = fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| (m.len(), m.modified().ok()));
+                let previous = self.live.entry(path.clone()).or_insert(if cold_start {
+                    observed
+                } else {
+                    None
+                });
+                revisit = !cold_start && (previous.is_none() || *previous != observed);
+            }
+            if self
+                .revisiting
+                .as_ref()
+                .is_some_and(|cursor| cursor.path == path)
+                || revisit
+                    && !self
+                        .active
+                        .as_ref()
+                        .is_some_and(|cursor| cursor.path == path)
+            {
+                live.push(path);
+            } else {
+                history.push(path);
+            }
+        }
+        live.sort_unstable();
+        if let Some(last) = &self.last_revisited {
+            let next = live.partition_point(|path| path <= last);
+            live.rotate_left(next);
+        }
+        if let Some(cursor) = &self.revisiting {
+            let position = live.iter().position(|path| path == &cursor.path).unwrap();
+            live[..=position].rotate_right(1);
+        }
+        if let Some(cursor) = &self.active {
+            let position = history
+                .iter()
+                .position(|path| path == &cursor.path)
+                .unwrap();
+            history[..=position].rotate_right(1);
+        }
+
         let mut scan_budget = Budget::new(std::iter::empty()).token_only();
+        // 已知有历史积压时才保留份额，平时的追加仍可使用整轮预算。
+        let divisor = if self.history_pending && !history.is_empty() {
+            2
+        } else {
+            1
+        };
+        self.history_pending = false;
+        let mut live_bytes = scan_budget.read_left / divisor;
+        let mut live_source_bytes = scan_budget.source_left / divisor;
         let mut projection_budget = Budget::new(std::iter::empty());
         let mut previous = std::mem::take(files);
         let mut incomplete_sessions = HashSet::new();
-        for path in paths {
+        for (path, revisit) in live
+            .into_iter()
+            .map(|path| (path, true))
+            .chain(history.into_iter().map(|path| (path, false)))
+        {
             snapshot.files += 1;
             snapshot.compressed += usize::from(path.extension().is_some_and(|ext| ext == "zst"));
-            let mut cursor = if self
-                .active
-                .as_ref()
-                .is_some_and(|active| active.path == path)
-            {
-                self.active.take().unwrap()
+            let parked = if revisit {
+                &mut self.revisiting
+            } else {
+                &mut self.active
+            };
+            let mut cursor = if parked.as_ref().is_some_and(|cursor| cursor.path == path) {
+                parked.take().unwrap()
             } else {
                 Cursor::restore(&self.store, path.clone())?
             };
+            let occupied = parked.is_some();
             if cursor.revision.is_none() {
                 if missing_sources.is_none() {
                     let mut by_name = HashMap::<OsString, Vec<PathBuf>>::new();
@@ -195,15 +278,40 @@ impl Runtime {
             }
             let key = path.as_os_str().as_encoded_bytes();
             let generation = cursor.state.source_generation;
+            let committed_before = cursor.committed;
             cursor.state.bytes_read = 0;
+            let mut slot = scan_budget.checkpoint_slot(
+                self.active
+                    .iter()
+                    .chain(&self.revisiting)
+                    .map(|cursor| &cursor.state),
+            );
+            if occupied {
+                slot.read_left = 0;
+                slot.source_left = 0;
+            } else if revisit {
+                slot.read_left = slot.read_left.min(live_bytes);
+                slot.source_left = slot.source_left.min(live_source_bytes);
+                if slot.read_left != 0 && slot.source_left != 0 {
+                    self.last_revisited = Some(path.clone());
+                }
+            }
+            let allowance = (slot.read_left, slot.source_left);
             // 持久原始观察不随旧读取器的展示日期滚动淘汰。
             let read = if retained.contains(&path) {
                 Ok(true)
             } else {
                 cursor
                     .state
-                    .read_with_budget(&path, NaiveDate::MIN, &mut scan_budget)
+                    .read_with_budget(&path, NaiveDate::MIN, &mut slot)
             };
+            let consumed = (allowance.0 - slot.read_left, allowance.1 - slot.source_left);
+            scan_budget.read_left -= consumed.0;
+            scan_budget.source_left -= consumed.1;
+            if revisit {
+                live_bytes -= consumed.0;
+                live_source_bytes -= consumed.1;
+            }
             snapshot.bytes_read += cursor.state.bytes_read;
             snapshot.issues += cursor.state.issues;
             if !matches!(&read, Ok(true)) || cursor.state.issues != 0 {
@@ -237,6 +345,27 @@ impl Runtime {
                 continue;
             }
             cursor.commit(&mut self.store)?;
+            let waiting_for_append = cursor.state.reader.is_none()
+                && (!cursor.state.pending.is_empty() || cursor.state.skipping)
+                && cursor
+                    .state
+                    .stamp
+                    .is_some_and(|stamp| stamp.0 == cursor.state.offset);
+            if !revisit && !complete && !waiting_for_append {
+                self.history_pending = true;
+            }
+            if (complete || waiting_for_append)
+                && let Some(stamp) = cursor.state.stamp
+                && let Some(previous) = self.live.get_mut(&path)
+            {
+                *previous = Some((stamp.0, stamp.1));
+            } else if !revisit
+                && let Some((_, _, Some(stamp), _)) = committed_before
+                && let Some(previous) = self.live.get_mut(&path)
+            {
+                // 冷启动尚未读到已登记日志时，保留持久断点的时间，避免遗漏停机期间的追加。
+                *previous = Some((stamp.0, stamp.1));
+            }
             let revision = cursor.revision.filter(|_| {
                 cursor.committed.is_some_and(|(_, generation, _, _)| {
                     generation == cursor.state.source_generation
@@ -278,12 +407,24 @@ impl Runtime {
                     .mark_incomplete_scope(&path, &mut incomplete_sessions);
             }
             if cursor.state.reader.is_some() {
+                // 普通日志已提交的新前缀可以直接 seek；让下一轮的实时名额轮转。
+                if revisit
+                    && !cursor.state.skipping
+                    && cursor.committed.is_some_and(|(offset, _, _, _)| {
+                        offset > committed_before.map_or(0, |previous| previous.0)
+                    })
+                {
+                    continue;
+                }
                 Meter::new(&cursor.state).refresh(
                     &mut cursor.state,
                     crate::usage_history::structured::index_budget::CURSOR_BYTES,
                 );
-                scan_budget.replace(Usage::default(), Usage::of(&cursor.state));
-                self.active = Some(cursor);
+                if revisit {
+                    self.revisiting = Some(cursor);
+                } else {
+                    self.active = Some(cursor);
+                }
             }
         }
         // 本模式不采集工具元数据，活动查询由旧读取器处理。
