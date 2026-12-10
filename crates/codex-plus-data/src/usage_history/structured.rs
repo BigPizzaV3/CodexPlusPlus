@@ -29,6 +29,7 @@ mod tool_receipts;
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 64_000;
 const MAX_EVENTS: usize = 500_000;
+const MAX_TERMINAL_RECEIPTS: usize = MAX_EVENTS * 2;
 // 单行缓冲不限制文件大小；长行走流式投影。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const LEGACY_LINE_LIMIT: usize = 1024 * 1024;
@@ -2514,6 +2515,7 @@ struct FileState {
     expired_count: Option<((u64, u64, u64), Tokens)>,
     token_day_span: Option<TokenDaySpan>,
     events: Vec<UsageEvent>,
+    terminal_receipt_count: usize,
     calls: HashMap<String, Call>,
     exec_skills: HashMap<String, ExecSkill>,
     exec_polls: HashMap<String, String>,
@@ -4214,6 +4216,10 @@ impl Index {
 }
 
 impl FileState {
+    fn metered_events(&self) -> usize {
+        self.events.len() - self.terminal_receipt_count
+    }
+
     #[cfg(test)]
     fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
         // 只记录缺口关联到的会话或原始来源；无标识的文件不能撤下其他会话的旧证明。
@@ -4234,8 +4240,10 @@ impl FileState {
 
     fn expire_observations(&mut self, cutoff: NaiveDate) {
         let events_before = self.events.len();
+        self.terminal_receipt_count = 0;
         self.events.retain(|event| {
             if event.date >= cutoff {
+                self.terminal_receipt_count += usize::from(event.terminal_response.is_some());
                 return true;
             }
             if event.terminal_response.is_none()
@@ -4780,6 +4788,7 @@ impl FileState {
                         (ordinal, self.offset.saturating_sub(line_bytes), self.offset)
                     });
                     self.events.push(receipt);
+                    self.terminal_receipt_count += 1;
                 }
             }
             return;

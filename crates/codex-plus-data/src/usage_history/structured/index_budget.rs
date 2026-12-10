@@ -1,5 +1,5 @@
 //! 全部 FileState 共用的保守配额；宁可返回 partial，也不丢弃未接收行或累计基线。
-use super::{FileState, MAX_ACTIVITY, MAX_EVENTS};
+use super::{FileState, MAX_ACTIVITY, MAX_EVENTS, MAX_TERMINAL_RECEIPTS};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Deref;
@@ -93,6 +93,7 @@ impl Drop for PendingLine {
 #[derive(Default, Clone, Copy)]
 pub(super) struct Usage {
     events: usize,
+    terminal_receipts: usize,
     activity: usize,
     bytes: usize,
     readers: usize,
@@ -101,7 +102,8 @@ pub(super) struct Usage {
 impl Usage {
     pub(super) fn of(state: &FileState) -> Self {
         Self {
-            events: state.events.len(),
+            events: state.metered_events(),
+            terminal_receipts: state.terminal_receipt_count,
             activity: state.tools.len()
                 + state.calls.len()
                 + state.exec_skills.len()
@@ -120,6 +122,7 @@ pub(super) struct Budget {
     reader_limit: usize,
     memory_limit: usize,
     pub(super) event_limit: usize,
+    terminal_receipt_limit: usize,
     pub(super) activity_limit: usize,
 }
 
@@ -132,6 +135,7 @@ impl Budget {
             reader_limit: 1,
             memory_limit: MAX_RETAINED_BYTES,
             event_limit: MAX_EVENTS,
+            terminal_receipt_limit: MAX_TERMINAL_RECEIPTS,
             activity_limit: MAX_ACTIVITY,
         };
         for state in states {
@@ -154,6 +158,11 @@ impl Budget {
 
     pub(super) fn replace(&mut self, before: Usage, after: Usage) {
         self.used.events = self.used.events.saturating_sub(before.events) + after.events;
+        self.used.terminal_receipts = self
+            .used
+            .terminal_receipts
+            .saturating_sub(before.terminal_receipts)
+            + after.terminal_receipts;
         self.used.activity = self.used.activity.saturating_sub(before.activity) + after.activity;
         self.used.bytes = self.used.bytes.saturating_sub(before.bytes) + after.bytes;
         self.used.readers = self.used.readers.saturating_sub(before.readers) + after.readers;
@@ -285,8 +294,19 @@ impl Budget {
     }
 
     pub(super) fn event_blocked(&self, state: &FileState, line: &[u8]) -> bool {
-        self.used.events.saturating_add(state.events.len()) >= self.event_limit
-            && may_record_event(line)
+        let events_full =
+            self.used.events.saturating_add(state.metered_events()) >= self.event_limit;
+        let receipts_full = self
+            .used
+            .terminal_receipts
+            .saturating_add(state.terminal_receipt_count)
+            >= self.terminal_receipt_limit;
+        (events_full || receipts_full)
+            && match observation_kind(line) {
+                Some(ObservationKind::Token) => events_full,
+                Some(ObservationKind::Terminal) => receipts_full,
+                None => false,
+            }
     }
 }
 
@@ -328,8 +348,14 @@ fn skips_tool_before_parsing(line: &[u8]) -> bool {
     })
 }
 
-// 不复制 token 字段的解析规则；有歧义时保守等待事件配额。
-fn may_record_event(line: &[u8]) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum ObservationKind {
+    Token,
+    Terminal,
+}
+
+// 不复制 token 字段的解析规则；有歧义时等待对应的记录配额。
+fn observation_kind(line: &[u8]) -> Option<ObservationKind> {
     #[derive(serde::Deserialize)]
     struct EventKind<'a> {
         #[serde(rename = "type")]
@@ -340,26 +366,25 @@ fn may_record_event(line: &[u8]) -> bool {
         #[serde(borrow)]
         info: &'a serde_json::value::RawValue,
     }
-    let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) else {
-        return false;
-    };
+    let envelope = serde_json::from_slice::<AcceptEnvelope<'_>>(line).ok()?;
     if envelope.kind == "token_usage_record" {
-        return true;
+        return Some(ObservationKind::Terminal);
     }
     if !matches!(envelope.kind, "event_msg" | "turn_context") {
-        return false;
+        return None;
     }
     let Ok(event) = serde_json::from_str::<EventKind<'_>>(envelope.payload.get()) else {
         // event_msg 本身会以相同的借用式 type 解析提前拒绝；turn_context 则会解析为 Value。
-        return envelope.kind != "event_msg";
+        return (envelope.kind != "event_msg").then_some(ObservationKind::Token);
     };
     if event.kind != Some("token_count") {
-        return false;
+        return None;
     }
-    match serde_json::from_str::<TokenInfo<'_>>(envelope.payload.get()) {
+    let records_token = match serde_json::from_str::<TokenInfo<'_>>(envelope.payload.get()) {
         Ok(token) => token.info.get().trim() != "null",
         Err(_) => true,
-    }
+    };
+    records_token.then_some(ObservationKind::Token)
 }
 
 // 正文由 accept 的借用 RawValue 路径丢弃，不为它申请 Value 解析空间。
@@ -880,7 +905,10 @@ mod tests {
         let small = record.to_string();
         record["payload"]["extra"] = json!(vec![0u8; 128 * 1024]);
         let large = record.to_string();
-        assert!(may_record_event(large.as_bytes()));
+        assert_eq!(
+            observation_kind(large.as_bytes()),
+            Some(ObservationKind::Terminal)
+        );
         assert_eq!(
             parse_reserve(large.as_bytes(), false) - parse_reserve(small.as_bytes(), false),
             2 * (large.len() - small.len())
@@ -947,7 +975,10 @@ mod tests {
             json!({"type":"turn_context","payload":{"type":42}}),
             json!({"type":"turn_context","payload":{"type":"token_count","info":{}}}),
         ] {
-            assert!(may_record_event(row.to_string().as_bytes()));
+            assert_eq!(
+                observation_kind(row.to_string().as_bytes()),
+                Some(ObservationKind::Token)
+            );
         }
         for row in [
             json!({"type":"event_msg","payload":{"type":"token_count","info":null}}),
@@ -956,7 +987,7 @@ mod tests {
             json!({"type":"turn_context","payload":{"model":"test"}}),
             json!({"type":"response_item","payload":{"type":"function_call"}}),
         ] {
-            assert!(!may_record_event(row.to_string().as_bytes()));
+            assert_eq!(observation_kind(row.to_string().as_bytes()), None);
         }
     }
 
@@ -1205,6 +1236,63 @@ mod tests {
                     .unwrap()
             );
             assert_events(&state, 1..=1);
+        }
+    }
+
+    #[test]
+    fn terminal_receipts_have_an_independent_observation_quota() {
+        for compressed in [false, true] {
+            for receipt_first in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let timestamp = Local::now().to_rfc3339();
+                let receipt = |total: u64| {
+                    json!({"type":"token_usage_record","timestamp":timestamp,
+                        "payload":{"thread_id":SESSION,"turn_id":"turn-a","response_id":format!("response-{total}"),
+                            "usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":0},
+                            "thread_token_usage":{"input_tokens":total,"cached_input_tokens":0,"output_tokens":0}}})
+                };
+                let mut rows = vec![
+                    json!({"type":"session_meta","payload":{"id":SESSION}}),
+                    json!({"type":"turn_context","timestamp":timestamp,"payload":{"turn_id":"turn-a","model":"fixture"}}),
+                ];
+                for n in 1..=2 {
+                    if receipt_first {
+                        rows.push(receipt(n));
+                        rows.push(token_row(n, &timestamp));
+                    } else {
+                        rows.push(token_row(n, &timestamp));
+                        rows.push(receipt(n));
+                    }
+                }
+                rows.push(receipt(3));
+                let text = rows
+                    .iter()
+                    .map(|row| format!("{row}\n"))
+                    .collect::<String>();
+                let path = fixture(temp.path(), "terminal-quota", compressed, &text);
+                let mut state = FileState::default();
+                let mut budget = Budget::new(std::iter::empty());
+                budget.event_limit = 2;
+                budget.terminal_receipt_limit = 2;
+                assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
+                assert_eq!(state.metered_events(), 2);
+                assert_eq!(state.terminal_receipt_count, 2);
+                assert_eq!(state.previous.unwrap().total_tokens, 2);
+                assert_eq!(state.issues, 0);
+                budget.terminal_receipt_limit = 3;
+                assert!(state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
+                assert_eq!(state.metered_events(), 2);
+                assert_eq!(state.terminal_receipt_count, 3);
+                assert_eq!(state.issues, 0);
+                let usage = Usage::of(&state);
+                budget.replace(Usage::default(), usage);
+                assert_eq!(budget.used.events, 2);
+                assert_eq!(budget.used.terminal_receipts, 3);
+                state.expire_observations(Local::now().date_naive().succ_opt().unwrap());
+                budget.replace(usage, Usage::of(&state));
+                assert_eq!(budget.used.events, 0);
+                assert_eq!(budget.used.terminal_receipts, 0);
+            }
         }
     }
 

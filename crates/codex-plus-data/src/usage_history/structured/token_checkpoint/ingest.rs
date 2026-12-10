@@ -190,6 +190,7 @@ impl SourceReader {
             budget.read_left += reserved;
             let (complete, _) = result?;
             probe.events.clear();
+            probe.terminal_receipt_count = 0;
             probe.tools.clear();
             anyhow::ensure!(!complete || probe.committed_offset() >= end,
                 "source ended before its saved identity-check prefix");
@@ -378,6 +379,7 @@ impl SourceReader {
         self.offset = self.state.committed_offset();
         self.committed_complete = complete;
         self.state.events = Vec::new();
+        self.state.terminal_receipt_count = 0;
         self.state.tools = Vec::new();
         self.state.executions.as_mut().unwrap().rows = Vec::new();
         if !complete && self.has_open_reader() {
