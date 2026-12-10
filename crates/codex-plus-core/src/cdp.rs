@@ -119,8 +119,9 @@ fn response_contains_codex_target(response: &[u8], debug_port: u16) -> bool {
     };
     targets.iter().any(|target| {
         is_injectable_page_target(target)
-            // 主窗口标题会随产品名称或页面状态变化；与注入目标选择保持一致。
-            && (is_primary_codex_page_target(target) || is_exact_codex_app_main_target(target))
+            // 主窗口标题会随产品名称或页面状态变化（ChatGPT 26.1201+ 标题为 ChatGPT 且 URL 可能带 query）；
+            // 与注入目标选择保持一致，但仍排除 avatar-overlay / quick-chat 副窗（#3559）。
+            && (is_primary_codex_page_target(target) || is_primary_codex_app_main_target(target))
             && target
                 .url
                 .trim()
@@ -336,9 +337,10 @@ pub fn pick_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
 }
 
 pub fn pick_injectable_codex_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
-    let priorities: [fn(&CdpTarget) -> bool; 4] = [
+    let priorities: [fn(&CdpTarget) -> bool; 5] = [
         is_exact_codex_app_main_target,
         is_primary_codex_app_target,
+        is_primary_codex_app_main_target,
         is_chatgpt_desktop_page_target,
         is_supported_codex_page_target,
     ];
@@ -386,6 +388,14 @@ pub fn is_primary_codex_page_target(target: &CdpTarget) -> bool {
 
 fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
     target.url.trim().eq_ignore_ascii_case("app://-/index.html")
+}
+
+/// 属于 Codex / ChatGPT 桌面端主页面（`app://-/index.html`，允许带 query/hash），
+/// 且不是悬浮头像或快聊预热副窗；不依赖窗口标题包含 "Codex"（26.1201+ 标题为 "ChatGPT"，#3559）。
+fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
+    is_codex_app_page_target(target)
+        && !is_avatar_overlay_page_target(target)
+        && !is_quick_chat_page_target(target)
 }
 
 fn is_primary_codex_app_target(target: &CdpTarget) -> bool {
@@ -535,16 +545,25 @@ mod endpoint_tests {
 
     #[test]
     fn response_parser_accepts_app_main_independently_of_window_title() {
-        for title in ["ChatGPT", ""] {
-            let body = target_body(title, "app://-/index.html");
+        for (title, url) in [
+            ("ChatGPT", "app://-/index.html"),
+            ("", "app://-/index.html"),
+            ("ChatGPT", "app://-/index.html?hostId=local"),
+            ("ChatGPT", "app://-/index.html?initialRoute=%2F"),
+            ("", "app://-/index.html#/thread/abc"),
+        ] {
+            let body = target_body(title, url);
             let targets = serde_json::from_str::<Vec<CdpTarget>>(&body).unwrap();
-            assert!(pick_injectable_codex_page_target(&targets).is_ok());
+            assert!(pick_injectable_codex_page_target(&targets).is_ok(), "should pick {title:?} {url}");
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                 body.len()
             );
 
-            assert!(response_contains_codex_target(response.as_bytes(), 9229));
+            assert!(
+                response_contains_codex_target(response.as_bytes(), 9229),
+                "should accept {title:?} {url}"
+            );
         }
     }
 

@@ -6994,6 +6994,10 @@ async fn launch_packaged_multi_instance(
 /// 包上下文兜底启动后等待调试端口就绪的上限。超过即报错，不再进入 90 秒注入预算。
 #[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 宿主已确认 `PORT_READY=1` 时，Electron 渲染主页面冷启动在慢机上可达 35–45 秒（#3559），给 60 秒宽限。
+#[cfg_attr(not(windows), allow(dead_code))]
+const PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// AUMID 激活后的观察：直到调试端口就绪、确认激活进程秒退、或验证窗口耗尽（issue #2700）。
 ///
@@ -7330,36 +7334,58 @@ fn packaged_context_ready_timeout(
 ) -> std::time::Duration {
     let floor = PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15));
     if port_ready_in_host == Some(true) {
-        return PACKAGED_CONTEXT_READY_TIMEOUT.max(floor);
+        return PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT.max(floor);
     }
     PACKAGED_CONTEXT_READY_TIMEOUT
         .saturating_sub(activation_elapsed)
         .max(floor)
 }
 
-/// 超时后做一次轻量脱敏 `/json` 探查摘要（只记 target type 与不含 query/fragment 的 URL 前缀），
-/// 便于排查 `PORT_READY=1` 但 CDP 页面仍未就绪的环境差异（issue #3559）。
+/// 解析超时后的 `/json` 目标列表：若已存在可注入的 Codex / ChatGPT 主页面且 WebSocket 合法，
+/// 仍认定就绪（避免压线超时或探针差异造成假失败，#3559）；同时生成脱敏诊断摘要。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn packaged_context_cdp_probe_outcome(
+    targets: &[crate::cdp::CdpTarget],
+    debug_port: u16,
+) -> (bool, serde_json::Value) {
+    let recovered = crate::cdp::pick_injectable_codex_page_target(targets)
+        .ok()
+        .and_then(|target| target.web_socket_debugger_url)
+        .is_some_and(|url| crate::cdp::validate_cdp_websocket_url(&url, debug_port).is_ok());
+    let items: Vec<serde_json::Value> = targets
+        .iter()
+        .take(8)
+        .map(|target| {
+            let parsed = reqwest::Url::parse(target.url.trim()).ok();
+            let sanitized_url = parsed
+                .as_ref()
+                .map(|url| format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path()))
+                .unwrap_or_else(|| target.url.split('?').next().unwrap_or("").to_string());
+            let has_query = parsed.as_ref().is_some_and(|url| url.query().is_some());
+            serde_json::json!({
+                "type": target.target_type,
+                "url": sanitized_url,
+                "has_query": has_query,
+                "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
+            })
+        })
+        .collect();
+    (
+        recovered,
+        serde_json::json!({ "ok": true, "matched": recovered, "targets": items }),
+    )
+}
+
+/// 超时后做一次轻量脱敏 `/json` 探查（只记 target type、是否含 query 与不含 query/fragment 的 URL 前缀），
+/// 若已发现合法可注入页面则直接回收为就绪（issue #3559）。
 #[cfg(windows)]
-async fn packaged_context_timeout_cdp_summary(debug_port: u16) -> serde_json::Value {
+async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
     match crate::cdp::list_targets(debug_port).await {
-        Ok(targets) => {
-            let items: Vec<serde_json::Value> = targets
-                .into_iter()
-                .take(8)
-                .map(|target| {
-                    let sanitized_url = reqwest::Url::parse(target.url.trim())
-                        .map(|url| format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path()))
-                        .unwrap_or_else(|_| target.url.split('?').next().unwrap_or("").to_string());
-                    serde_json::json!({
-                        "type": target.target_type,
-                        "url": sanitized_url,
-                        "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
-                    })
-                })
-                .collect();
-            serde_json::json!({ "ok": true, "targets": items })
-        }
-        Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+        Ok(targets) => packaged_context_cdp_probe_outcome(&targets, debug_port),
+        Err(error) => (
+            false,
+            serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+        ),
     }
 }
 
@@ -7438,7 +7464,7 @@ async fn launch_packaged_main_in_package_context(
         std::time::Duration::from_millis(activation.elapsed_ms),
         activation.port_ready_in_host,
     );
-    let ready = tokio::task::spawn_blocking(move || {
+    let mut ready = tokio::task::spawn_blocking(move || {
         crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
     })
     .await
@@ -7446,7 +7472,11 @@ async fn launch_packaged_main_in_package_context(
     let cdp_probe_after_timeout = if ready {
         None
     } else {
-        Some(packaged_context_timeout_cdp_summary(debug_port).await)
+        let (recovered, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
+        if recovered {
+            ready = true;
+        }
+        Some(summary)
     };
     let discovered_pid = if ready {
         tokio::task::spawn_blocking(move || {
@@ -8009,7 +8039,10 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
         .web_socket_debugger_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
-    let scripts = injection_document_scripts(helper_port);
+    let mut scripts = injection_document_scripts(helper_port);
+    // 与 `apps/codex-plus-launcher` 对齐：core 侧重注入也挂上用户脚本启动器，
+    // 避免页面重注入后缺失 `__codexPlusUserScriptsBootstrap` 导致热重载报错（#3559）。
+    scripts.push(crate::user_scripts::BOOTSTRAP_SCRIPT.to_string());
     let ctx = crate::routes::BridgeContext::core(Arc::new(crate::routes::CoreRuntimeService::new(
         debug_port,
         StatusStore::default(),
@@ -9191,19 +9224,34 @@ mod tests {
 
     #[test]
     fn packaged_context_ready_timeout_gives_full_budget_when_host_confirmed_port() {
-        // 宿主确认端口可连接（PORT_READY=1）时不扣激活耗时：CDP 就绪与 TCP 可连接
-        // 是不同判据，等待窗口被压到 15 秒会把带端口启动的实例误判失败（issue #3559）。
+        // 宿主确认端口可连接（PORT_READY=1）时不扣激活耗时且给足 60 秒渲染宽限：
+        // CDP 页面就绪与 TCP 可连接是不同判据，慢机冷启动可能超过 30 秒（issue #3559）。
         let timeout = packaged_context_ready_timeout(
             PACKAGED_CONTEXT_READY_TIMEOUT - std::time::Duration::from_secs(1),
             Some(true),
         );
-        assert_eq!(timeout, PACKAGED_CONTEXT_READY_TIMEOUT);
+        assert_eq!(timeout, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
 
         let long_host_wait = packaged_context_ready_timeout(
             PACKAGED_CONTEXT_READY_TIMEOUT + std::time::Duration::from_secs(30),
             Some(true),
         );
-        assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_TIMEOUT);
+        assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
+    }
+
+    #[test]
+    fn packaged_context_cdp_probe_recovers_when_injectable_target_is_present() {
+        let targets = vec![crate::cdp::CdpTarget {
+            id: "main".to_string(),
+            target_type: "page".to_string(),
+            title: "ChatGPT".to_string(),
+            url: "app://-/index.html?hostId=local".to_string(),
+            web_socket_debugger_url: Some("ws://127.0.0.1:9229/devtools/page/main".to_string()),
+        }];
+        let (recovered, summary) = packaged_context_cdp_probe_outcome(&targets, 9229);
+        assert!(recovered);
+        assert_eq!(summary["matched"], true);
+        assert_eq!(summary["targets"][0]["has_query"], true);
     }
 
     #[test]
