@@ -1844,6 +1844,9 @@ export function App() {
           body: selected.releaseSummary ?? "",
           asset_name: selected.assetName,
           asset_url: selected.assetUrl,
+          asset_sha256: selected.assetSha256 ?? null,
+          checksums_url: selected.checksumsUrl ?? null,
+          prerelease: selected.prerelease === true,
         }
       : null;
 

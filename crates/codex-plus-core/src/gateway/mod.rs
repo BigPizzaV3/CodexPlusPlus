@@ -56,6 +56,7 @@ pub mod probe;
 pub mod provider_headers;
 pub mod quota;
 pub mod quota_history;
+pub mod quota_value;
 pub mod redaction;
 pub mod reset_credits;
 pub mod restore;

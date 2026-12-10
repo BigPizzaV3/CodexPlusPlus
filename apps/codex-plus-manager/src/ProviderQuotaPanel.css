@@ -85,3 +85,7 @@
   :root .shell .gw-pool-detail .gw-reset-row > .gw-detail-actions,
   :root .shell .gw-pool-detail .gw-quota-detail-row > .gw-detail-actions { grid-column: 2; grid-row: 1; flex-wrap: wrap; }
 }
+.gw-quota-value { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.gw-quota-value em { font-style: normal; font-size: 10px; line-height: 1.4; padding: 1px 6px; border-radius: 999px; border: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); }
+.gw-quota-value em[data-confidence="high"] { color: hsl(var(--success, 142 71% 35%)); border-color: hsl(var(--success, 142 71% 35%) / 0.35); background: hsl(var(--success, 142 71% 35%) / 0.08); }
+.gw-quota-value em[data-confidence="low"] { color: hsl(var(--warning, 38 92% 42%)); border-color: hsl(var(--warning, 38 92% 42%) / 0.35); background: hsl(var(--warning, 38 92% 42%) / 0.08); }

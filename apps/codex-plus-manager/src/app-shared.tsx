@@ -77,6 +77,8 @@ export const defaultSettings: BackendSettings = {
   updateAutoCheck: true,
   updateAutoDownload: true,
   updateSkippedVersion: "",
+  updateChannel: "",
+  updateDownloadMirror: "",
   ccsDbPath: "",
   providerSyncSavedProviders: [],
   providerSyncManualProviders: [],

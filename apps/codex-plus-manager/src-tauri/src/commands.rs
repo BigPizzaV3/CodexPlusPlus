@@ -9502,9 +9502,31 @@ pub fn skip_update_version(version: String) -> CommandResult<SettingsPayload> {
     }
 }
 
+fn configured_update_channel() -> codex_plus_core::update::UpdateChannel {
+    SettingsStore::default()
+        .load()
+        .map(|settings| codex_plus_core::update::UpdateChannel::parse(&settings.update_channel))
+        .unwrap_or_default()
+}
+
+fn configured_update_download_options() -> codex_plus_core::update::UpdateDownloadOptions {
+    let download_mirror = SettingsStore::default()
+        .load()
+        .ok()
+        .map(|settings| settings.update_download_mirror.trim().to_string())
+        .filter(|value| !value.is_empty());
+    codex_plus_core::update::UpdateDownloadOptions { download_mirror }
+}
+
 #[tauri::command]
 pub async fn check_update() -> CommandResult<Value> {
-    match codex_plus_core::update::check_for_update(codex_plus_core::version::VERSION).await {
+    let channel = configured_update_channel();
+    match codex_plus_core::update::check_for_update_with_channel(
+        codex_plus_core::version::VERSION,
+        channel,
+    )
+    .await
+    {
         Ok(update) => {
             let status = if update.update_available {
                 "ok"
@@ -9514,7 +9536,11 @@ pub async fn check_update() -> CommandResult<Value> {
             CommandResult {
                 status: status.to_string(),
                 message: if update.update_available {
-                    "发现可用更新。".to_string()
+                    if update.prerelease {
+                        "发现可用预发布更新（Beta）。".to_string()
+                    } else {
+                        "发现可用更新。".to_string()
+                    }
                 } else {
                     "当前已是最新版本。".to_string()
                 },
@@ -9524,6 +9550,10 @@ pub async fn check_update() -> CommandResult<Value> {
                     "releaseSummary": update.release_summary,
                     "assetName": update.asset_name,
                     "assetUrl": update.asset_url,
+                    "assetSha256": update.asset_sha256,
+                    "checksumsUrl": update.checksums_url,
+                    "prerelease": update.prerelease,
+                    "channel": update.channel,
                     "updateAvailable": update.update_available,
                     // 安装包是否已经在后台下好：界面据此显示「安装」而不是「下载并安装」。
                     "downloaded": update.update_available && update_already_downloaded(&update),
@@ -9539,6 +9569,10 @@ pub async fn check_update() -> CommandResult<Value> {
                 "releaseSummary": "",
                 "assetName": Value::Null,
                 "assetUrl": Value::Null,
+                "assetSha256": Value::Null,
+                "checksumsUrl": Value::Null,
+                "prerelease": false,
+                "channel": channel.as_str(),
                 "updateAvailable": false,
                 "progress": 0
             }),
@@ -9557,6 +9591,9 @@ fn update_already_downloaded(update: &codex_plus_core::update::UpdateCheck) -> b
         body: String::new(),
         asset_name: update.asset_name.clone(),
         asset_url: update.asset_url.clone(),
+        asset_sha256: update.asset_sha256.clone(),
+        checksums_url: update.checksums_url.clone(),
+        prerelease: update.prerelease,
     };
     codex_plus_core::update::downloaded_installer(&release, &update_download_dir()).is_some()
 }
@@ -9575,13 +9612,19 @@ pub async fn download_update(
         );
     };
     let emitter = app.clone();
-    match codex_plus_core::update::download_update_with_progress(&release, &update_download_dir(), move |progress| {
-        let _ = emitter.emit("update-download-progress", progress);
-    })
+    let options = configured_update_download_options();
+    match codex_plus_core::update::download_update_with_options(
+        &release,
+        &update_download_dir(),
+        &options,
+        move |progress| {
+            let _ = emitter.emit("update-download-progress", progress);
+        },
+    )
     .await
     {
         Ok(path) => ok(
-            &format!("新版本 {} 已下载，点「安装」即可更新。", release.version),
+            &format!("新版本 {} 已下载并完成校验，点「安装」即可更新。", release.version),
             json!({
                 "downloaded": true,
                 "latestVersion": release.version,
@@ -9658,9 +9701,11 @@ where
         );
     };
     let download_dir = update_download_dir();
-    match codex_plus_core::update::perform_update_with_progress(
+    let options = configured_update_download_options();
+    match codex_plus_core::update::perform_update_with_options(
         &release,
         &download_dir,
+        &options,
         &mut on_progress,
     )
     .await

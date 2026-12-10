@@ -103,6 +103,10 @@ export type BackendSettings = WhaleBalanceSettings & {
   updateAutoDownload?: boolean;
   /** 更新提示里「跳过此版本」记下的版本（#1272）。 */
   updateSkippedVersion?: string;
+  /** 更新通道（#3461）：空串 / stable 只接收正式稳定版；beta 接收预发布尝鲜版。 */
+  updateChannel?: string;
+  /** 可选的安装包下载源前缀或 {url} 模板（#3567）；校验和始终对照 GitHub 官方 SHA256SUMS.txt。 */
+  updateDownloadMirror?: string;
   ccsDbPath: string;
   providerSyncSavedProviders: string[];
   providerSyncManualProviders: string[];
@@ -832,6 +836,10 @@ export type UpdateResult = CommandResult<{
   releaseSummary?: string;
   assetName?: string | null;
   assetUrl?: string | null;
+  assetSha256?: string | null;
+  checksumsUrl?: string | null;
+  prerelease?: boolean;
+  channel?: string;
   updateAvailable?: boolean;
   /** 安装包已经在后台下好（「有可用更新时自动下载」），点「安装」直接安装。 */
   downloaded?: boolean;

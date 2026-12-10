@@ -836,6 +836,14 @@ jobs:
             }
           }
           const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+          // 从本轮刚生成的 SHA256SUMS.txt 读取权威摘要写入 latest.json，客户端无需多发一次请求即可校验安装包（#3567）。
+          const checksums = new Map();
+          if (fs.existsSync("SHA256SUMS.txt")) {
+            for (const line of fs.readFileSync("SHA256SUMS.txt", "utf8").split(/\r?\n/)) {
+              const match = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+              if (match) checksums.set(match[2].trim(), match[1].toLowerCase());
+            }
+          }
           // arm64 附件排在最后：2.9.0 之前的客户端不分架构，取第一个 setup.exe；
           // 按字母序 arm64 会排在 x64 前面，x64 机器会拿到 arm64 安装包（安装包的架构检查会直接中止），自动更新就失败了。
           const isArm64 = (name) => /-arm64[-.]/i.test(name);
@@ -843,9 +851,14 @@ jobs:
             .map((asset) => asset.name)
             .filter((name) => name !== "latest.json")
             .sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))
-            .map((name) => ({ name, url: `${baseUrl}/${encodeURIComponent(name)}` }));
+            .map((name) => ({
+              name,
+              url: `${baseUrl}/${encodeURIComponent(name)}`,
+              ...(checksums.has(name) ? { sha256: checksums.get(name) } : {}),
+            }));
           const payload = {
             version: `v${version}`,
+            prerelease: version.includes("-"),
             // 草稿的 release.url 是临时 untagged 地址，静态元数据必须使用正式 tag 链接。
             url: `https://github.com/${repo}/releases/tag/${tag}`,
             body: release.body || "",
@@ -873,17 +886,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 只有版本最新时才标 Latest：补发的旧版本不能抢走 Latest，
-          # 否则「检查更新」读 releases/latest/download/latest.json 会回退到旧版。
-          published=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName -q '.[].tagName')
-          newest=$(printf '%s\n' "$TAG" $published | sed 's/^[vV]//' | sort -V | tail -n 1)
-          if [ "$newest" = "${TAG#[vV]}" ]; then
-            latest=true
+          # 带预发布后缀（如 v2.10.0-beta.1 / v2.10.0-rc.1）的 tag 发布为 Pre-release，
+          # 绝不抢占稳定通道的 Latest，供开启「预发布通道」的用户尝鲜（#3461）。
+          version_core="${TAG#[vV]}"
+          if [[ "$version_core" == *-* ]]; then
+            echo "::notice::$TAG 为预发布版本，以 Pre-release 发布（不更新稳定版 Latest）"
+            gh release edit "$TAG" --draft=false --prerelease --latest=false --verify-tag --repo "$REPO"
           else
-            latest=false
-            echo "::notice::已有更新的 v$newest，$TAG 发布但不标 Latest"
+            # 只有版本最新时才标 Latest：补发的旧版本不能抢走 Latest，
+            # 否则「检查更新」读 releases/latest/download/latest.json 会回退到旧版。
+            published=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName -q '.[].tagName')
+            newest=$(printf '%s\n' "$TAG" $published | sed 's/^[vV]//' | sort -V | tail -n 1)
+            if [ "$newest" = "$version_core" ]; then
+              latest=true
+            else
+              latest=false
+              echo "::notice::已有更新的 v$newest，$TAG 发布但不标 Latest"
+            fi
+            gh release edit "$TAG" --draft=false --prerelease=false --latest="$latest" --verify-tag --repo "$REPO"
           fi
-          gh release edit "$TAG" --draft=false --latest="$latest" --verify-tag --repo "$REPO"
 
       - name: Refresh site
         # 官网只列已发布的版本，发布后重跑一次官网部署把新版本放上去。
