@@ -2819,7 +2819,12 @@ struct HistorySettings {
 fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {
     let file = File::open(settings)?;
     anyhow::ensure!(file.metadata()?.is_file(), "用量设置路径不是文件");
-    Ok(serde_json::from_reader(BufReader::new(file))?)
+    let mut limits: HistorySettings = serde_json::from_reader(BufReader::new(file))?;
+    limits.storage_mib = limits.storage_mib.clamp(
+        codex_plus_core::settings::USAGE_HISTORY_MIN_STORAGE_MIB,
+        codex_plus_core::settings::USAGE_HISTORY_MAX_STORAGE_MIB,
+    );
+    Ok(limits)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {

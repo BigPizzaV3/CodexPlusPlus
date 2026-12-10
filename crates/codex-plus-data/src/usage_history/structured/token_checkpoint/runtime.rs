@@ -177,7 +177,6 @@ impl Runtime {
     fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> ReadState {
         let mut state = self.initial_state();
         let limits = match read_history_settings(&self.settings).and_then(|limits| {
-            ensure!(limits.storage_mib > 0, "用量索引容量必须大于零");
             ensure!(
                 (1..=USAGE_HISTORY_MAX_PRECISE_DAYS).contains(&limits.precise_days),
                 "用量明细保留天数超出范围"
@@ -917,20 +916,20 @@ mod tests {
             let mode: u64 = db
                 .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
                 .unwrap();
-            assert_eq!(pages, mib * 1024 * 1024 * 3 / 4 / page_size);
+            assert_eq!(pages, mib.clamp(64, 65_536) * 1024 * 1024 * 3 / 4 / page_size);
             assert_eq!(mode, 2);
             read["scan"]["preciseFrom"].clone()
         };
         assert_eq!(
-            update(&mut runtime, 2, 60),
+            update(&mut runtime, 1, 60),
             (today - Days::new(59)).to_string()
         );
         assert_eq!(
-            update(&mut runtime, 3, 7),
+            update(&mut runtime, 128, 7),
             (today - Days::new(6)).to_string()
         );
         assert_eq!(
-            update(&mut runtime, 3, 60),
+            update(&mut runtime, 65_537, 60),
             (today - Days::new(6)).to_string()
         );
     }
