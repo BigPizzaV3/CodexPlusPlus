@@ -1423,6 +1423,8 @@ fn exclusive_terminal_usage_repairs_only_its_paired_delta_with_a_mixed_prefix() 
         let mut reader = SourceReader::restore(&store, &rollout).unwrap();
         assert!(reader.step(&mut store, cutoff, &mut Budget::new(std::iter::empty()),
             &BTreeMap::new(), 1 << 20).unwrap());
+        assert_eq!(reader.state.terminal_receipt_count, 0);
+        assert_eq!(reader.state.metered_events(), 0);
         let receipts: usize = store.db.query_row(
             "SELECT count(*) FROM token_observations WHERE is_terminal = 1",
             [], |row| row.get(0)).unwrap();
@@ -1447,6 +1449,25 @@ fn exclusive_terminal_usage_repairs_only_its_paired_delta_with_a_mixed_prefix() 
     assert!(paired[0] == native[0]);
     assert_eq!(paired[1].total, native[1].total);
     assert_eq!(paired[1].delta, crate::usage_history::Tokens::new(337_751, 211_072, 357));
+    let store = Store::open(Connection::open(&database).unwrap()).unwrap();
+    let raw_receipt = store.observations(&rollout).unwrap().into_iter()
+        .find(|event| event.terminal_response.as_deref() == Some("chat-final"))
+        .unwrap();
+    drop(store);
+    for event_is_invalid in [true, false] {
+        let mut target = native[1].clone();
+        let mut evidence = raw_receipt.clone();
+        if event_is_invalid {
+            target.timestamp = "invalid".into();
+        } else {
+            evidence.timestamp = "invalid".into();
+        }
+        assert!(!super::super::terminal_receipts::apply_receipt_counts(&mut target, &evidence));
+        assert_eq!(target.delta, native[1].delta);
+    }
+    let mut inconsistent = native[1].clone();
+    inconsistent.delta.total_tokens += 1;
+    assert!(!super::super::terminal_receipts::apply_receipt_counts(&mut inconsistent, &raw_receipt));
     assert!(step().1 == paired);
     append(&[receipt(4, "competing-final", last, cumulative)]);
     let (receipts, withdrawn) = step();
