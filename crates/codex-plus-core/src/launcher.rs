@@ -1870,6 +1870,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             let child = Command::new(executable)
                 .args(&command[1..])
                 .envs(no_proxy_env)
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1893,10 +1894,6 @@ impl LaunchHooks for DefaultLaunchHooks {
             .stderr(Stdio::null())
             // 兼容服务与额外启动开关的环境变量随进程环境带给桌面。
             .envs(launch_extra_env.iter().map(|(k, v)| (*k, v.as_str())));
-        if isolated_multi_instance {
-            // 多开 worker 的标准输入是管理器的私有回复管道。
-            child_command.stdin(Stdio::null());
-        }
         if let Some(user_data_dir) = multi_instance_user_data_dir_from_args(&launch_extra_args) {
             child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
         } else if isolated_multi_instance {
