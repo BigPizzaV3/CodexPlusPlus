@@ -418,7 +418,7 @@ impl Store {
             .iter()
             .filter_map(|path| rollout_id(path))
             .collect::<HashSet<_>>();
-        let mut catalog = None;
+        let mut catalogs = None;
         while let Some(row) = rows.next()? {
             let source = row.get_ref(0)?.as_blob()?;
             let Ok(filename) = std::str::from_utf8(&source[prefix.len()..]) else {
@@ -436,23 +436,40 @@ impl Store {
                 Err(error) => return Err(error.into()),
                 Ok(_) => continue,
             }
-            if catalog.is_none() {
-                let db_path = codex_plus_core::codex_sqlite::codex_session_db_path_from_home(home);
-                if !db_path.try_exists()? {
-                    break;
+            if catalogs.is_none() {
+                let mut databases = Vec::new();
+                for db_path in codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home)
+                {
+                    if !db_path.try_exists()? {
+                        continue;
+                    }
+                    let db =
+                        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    db.busy_timeout(BUSY_TIMEOUT)?;
+                    if db
+                        .prepare(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'",
+                        )?
+                        .exists([])?
+                    {
+                        databases.push(db);
+                    }
                 }
-                let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                db.busy_timeout(BUSY_TIMEOUT)?;
-                catalog = Some(db);
+                catalogs = Some(databases);
             }
             // 原生目录仍明确登记同一归档时才使用已提交的观察；删除或任何已发现的副本优先。
-            let db = catalog.as_ref().unwrap();
-            let mut lookup = db.prepare_cached(
-                "SELECT rollout_path FROM threads WHERE id = ?1 AND archived = 1",
-            )?;
-            let recorded: Option<String> = lookup
-                .query_row([id.to_string()], |r| r.get(0))
-                .optional()?;
+            // 按原生目录优先顺序识别线程，已移回的线程不能被旧目录中的归档记录覆盖。
+            let mut recorded: Option<String> = None;
+            let id = id.to_string();
+            for db in catalogs.as_ref().unwrap() {
+                let mut lookup = db.prepare_cached(
+                    "SELECT CASE WHEN archived = 1 THEN rollout_path END FROM threads WHERE id = ?1",
+                )?;
+                if let Some(archived_path) = lookup.query_row([&id], |r| r.get(0)).optional()? {
+                    recorded = archived_path;
+                    break;
+                }
+            }
             if recorded
                 .as_deref()
                 .and_then(|name| Path::new(name).file_name())
