@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 mod argument_reader;
 mod output;
 use argument_reader::{JsonStringContents, skip_delimiters};
@@ -15,15 +16,24 @@ pub(super) fn structured_output(text: &str, skill: bool) -> io::Result<Value> {
 }
 
 pub(super) struct Spool {
+    compressed: bool,
     decompressed: Option<File>,
+    reserved: u64,
+    projected: Option<Vec<u8>>,
     pub(super) bytes: u64,
     pub(super) complete: bool,
 }
 
+const MAX_COMPRESSED_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+static COMPRESSED_SPOOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
 impl Spool {
     pub(super) fn new(prefix: &[u8], compressed: bool) -> io::Result<Self> {
         let mut spool = Self {
+            compressed,
             decompressed: compressed.then(tempfile::tempfile).transpose()?,
+            reserved: 0,
+            projected: None,
             bytes: 0,
             complete: false,
         };
@@ -33,11 +43,39 @@ impl Spool {
 
     pub(super) fn extend(&mut self, bytes: &[u8]) -> io::Result<()> {
         if let Some(file) = &mut self.decompressed {
-            file.write_all(bytes)?;
+            let added = bytes.len() as u64;
+            if COMPRESSED_SPOOL_BYTES
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(added)
+                        .filter(|total| *total <= MAX_COMPRESSED_SPOOL_BYTES)
+                })
+                .is_ok()
+            {
+                self.reserved += added;
+                file.write_all(bytes)?;
+            } else {
+                // 保留物理范围，在需要投影时重读压缩源，不丢弃整条计量记录。
+                self.release_spool();
+            }
         }
         self.bytes += bytes.len() as u64;
         self.complete = bytes.last() == Some(&b'\n');
         Ok(())
+    }
+
+    fn release_spool(&mut self) {
+        self.decompressed = None;
+        COMPRESSED_SPOOL_BYTES.fetch_sub(self.reserved, Ordering::AcqRel);
+        self.reserved = 0;
+    }
+
+    pub(super) fn defer(&mut self, line: Vec<u8>) {
+        self.projected = Some(line);
+        self.complete = true;
+    }
+
+    pub(super) fn projected_bytes(&self) -> usize {
+        self.projected.as_ref().map_or(0, Vec::capacity)
     }
 
     pub(super) fn finish(
@@ -48,8 +86,12 @@ impl Spool {
         session: &str,
         skill_output: impl Fn(&str) -> bool,
     ) -> io::Result<Vec<u8>> {
+        if let Some(line) = self.projected.take() {
+            return Ok(line);
+        }
         let mut original;
-        let file = if let Some(file) = &mut self.decompressed {
+        let mut replay;
+        let file: &mut dyn output::ReceiptSource = if let Some(file) = &mut self.decompressed {
             file.rewind()?;
             file
         } else {
@@ -58,27 +100,51 @@ impl Spool {
                 &original,
             )?) != identity
                 || std::fs::canonicalize(path)? != path
-                || original.metadata()?.len() < end
+                || (!self.compressed && original.metadata()?.len() < end)
             {
                 return Err(io::Error::other(
                     "rollout changed while reading a large record",
                 ));
             }
-            original.seek(SeekFrom::Start(end - self.bytes))?;
-            &mut original
+            if self.compressed {
+                replay = ArchiveReplay::new(original)?;
+                replay.seek(SeekFrom::Start(end - self.bytes))?;
+                &mut replay
+            } else {
+                original.seek(SeekFrom::Start(end - self.bytes))?;
+                &mut original
+            }
         };
+        let line = Self::project_record(file, self.bytes, session, skill_output)?;
+        self.release_spool();
+        Ok(line)
+    }
+
+    fn project_record(
+        mut file: &mut dyn output::ReceiptSource,
+        bytes: u64,
+        session: &str,
+        skill_output: impl Fn(&str) -> bool,
+    ) -> io::Result<Vec<u8>> {
         let start = file.stream_position()?;
         let prefix = FieldPrefix::default();
-        let mut input = BufReader::new((&mut *file).take(self.bytes));
+        let mut input = BufReader::new((&mut *file).take(bytes));
         let mut json = serde_json::Deserializer::from_reader(PrefixReader(&mut input, &prefix));
-        let mut record = match Columns::Envelope(session, &prefix)
-            .deserialize(&mut json)
-            .and_then(|value| {
-                json.end()?;
-                Ok(value)
-            }) {
+        let mut record = match (Columns {
+            prefix: &prefix,
+            kind: Column::Envelope(session),
+        })
+        .deserialize(&mut json)
+        .and_then(|value| {
+            json.end()?;
+            Ok(value)
+        }) {
             Ok(record) => record,
-            Err(error) if error.is_io() => return Err(error.into()),
+            Err(error)
+                if error.is_io() && error.io_error_kind() != Some(io::ErrorKind::InvalidData) =>
+            {
+                return Err(error.into());
+            }
             // 交给普通行的语法错误处理，保留同样的诊断和序号行为。
             Err(_) => return Ok(b"!\n".to_vec()),
         };
@@ -99,7 +165,11 @@ impl Spool {
                 .as_str()
                 .or_else(|| record["payload"]["id"].as_str())
                 .is_some_and(skill_output);
-            record["payload"]["output"] = output::project(file, start + offset, length, skill)?;
+            match output::project(&mut file, start + offset, length, skill) {
+                Ok(value) => record["payload"]["output"] = value,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => return Err(error),
+            }
         }
         if tool
             && !record["payload"]["type"]
@@ -114,7 +184,7 @@ impl Spool {
                 && let Some((offset, length)) = prefix.arguments.get().or(prefix.input.get())
             {
                 file.seek(SeekFrom::Start(start + offset))?;
-                let mut field = BufReader::new(file.take(length));
+                let mut field = BufReader::new((&mut *file).take(length));
                 skip_delimiters(&mut field, true)?;
                 let mut decoded;
                 let field: &mut dyn BufRead = if field.fill_buf()?.first() == Some(&b'"') {
@@ -126,16 +196,25 @@ impl Spool {
                 };
                 skip_delimiters(field, false)?;
                 if field.fill_buf()?.first() == Some(&b'{') {
-                    match serde_json::from_reader::<_, super::tool_receipts::ArgumentFields>(field)
-                    {
+                    match super::tool_receipts::ArgumentFields::read(field) {
                         Ok(fields) => payload["arguments"] = fields.0,
-                        Err(error) if error.is_io() => return Err(error.into()),
+                        Err(error)
+                            if error.is_io()
+                                && error.io_error_kind() != Some(io::ErrorKind::InvalidData) =>
+                        {
+                            return Err(error.into());
+                        }
                         Err(_) => {}
                     }
                 } else if !poll && field.fill_buf()?.first() != Some(&b'[') {
-                    let mut command = String::new();
-                    field.read_to_string(&mut command)?;
-                    payload["arguments"] = Value::String(command);
+                    let mut command = Vec::new();
+                    let limit = super::tool_receipts::MAX_COMMAND_BYTES;
+                    field.take(limit as u64 + 1).read_to_end(&mut command)?;
+                    if command.len() <= limit
+                        && let Ok(command) = String::from_utf8(command)
+                    {
+                        payload["arguments"] = Value::String(command);
+                    }
                 }
             }
             // Leave malformed identifiers/labels for the ordinary item's rejection path.
@@ -160,21 +239,110 @@ impl Spool {
     }
 }
 
+impl Drop for Spool {
+    fn drop(&mut self) {
+        self.release_spool();
+    }
+}
+
+// 临时盘配额不足时仍能按解压后的位置读取原归档。
+struct ArchiveReplay {
+    decoder: Option<zstd::stream::read::Decoder<'static, BufReader<File>>>,
+    position: u64,
+}
+
+impl ArchiveReplay {
+    fn new(file: File) -> io::Result<Self> {
+        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        decoder.window_log_max(super::index_budget::ARCHIVE_WINDOW_LOG)?;
+        Ok(Self {
+            decoder: Some(decoder),
+            position: 0,
+        })
+    }
+}
+
+impl Read for ArchiveReplay {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.decoder.as_mut().unwrap().read(bytes)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for ArchiveReplay {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let target = match position {
+            SeekFrom::Start(target) => target,
+            SeekFrom::Current(0) => return Ok(self.position),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        if target < self.position {
+            let mut file = self.decoder.take().unwrap().finish().into_inner();
+            file.rewind()?;
+            *self = Self::new(file)?;
+        }
+        let remaining = target - self.position;
+        io::copy(&mut (&mut *self).take(remaining), &mut io::sink())?;
+        if self.position != target {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(target)
+    }
+}
+
 // 第一遍记录工具字段的原始范围，知道工具类型后再读取对应的分类元数据。
+const MAX_METADATA_FIELD_BYTES: usize = 64 * 1024;
+
 #[derive(Default)]
-struct FieldPrefix {
+pub(super) struct FieldPrefix {
     offset: Cell<u64>,
     first: Cell<Option<u8>>,
     probe: Cell<bool>,
     arguments: Cell<Option<(u64, u64)>>,
     input: Cell<Option<(u64, u64)>>,
     output: Cell<Option<(u64, u64)>>,
+    materialize_until: Cell<Option<u64>>,
 }
 
-struct PrefixReader<'a, R>(&'a mut R, &'a FieldPrefix);
+impl FieldPrefix {
+    pub(super) fn stream_values(&self) {
+        self.materialize_until.set(None);
+    }
+
+    pub(super) fn bounded<T, E>(
+        &self,
+        bytes: u64,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let end = self.offset.get().saturating_add(bytes);
+        let previous = self.materialize_until.get();
+        self.materialize_until
+            .set(Some(previous.map_or(end, |limit| limit.min(end))));
+        let result = read();
+        self.materialize_until.set(previous);
+        result
+    }
+}
+
+pub(super) struct PrefixReader<'a, R>(pub(super) &'a mut R, pub(super) &'a FieldPrefix);
 
 impl<R: Read> Read for PrefixReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let buf = if let Some(limit) = self.1.materialize_until.get() {
+            let length = buf
+                .len()
+                .min(limit.saturating_sub(self.1.offset.get()) as usize);
+            if length == 0 && !buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "usage metadata field exceeds its byte budget",
+                ));
+            }
+            &mut buf[..length]
+        } else {
+            buf
+        };
         let count = self.0.read(buf)?;
         self.1.offset.set(self.1.offset.get() + count as u64);
         if self.1.probe.get() && self.1.first.get().is_none() {
@@ -202,9 +370,9 @@ pub(super) fn tool_kind(kind: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Columns<'a> {
-    Envelope(&'a str, &'a FieldPrefix),
-    Payload(&'a str, &'a FieldPrefix),
+enum Column<'a> {
+    Envelope(&'a str),
+    Payload(&'a str),
     Info,
     Counts,
     HistoryBase,
@@ -213,7 +381,6 @@ enum Columns<'a> {
     ThreadSpawn,
     ThreadSettings,
     Bool,
-    Error,
     Text,
     Kind,
     Timestamp,
@@ -222,10 +389,25 @@ enum Columns<'a> {
     Number,
 }
 
+#[derive(Clone, Copy)]
+struct Columns<'a> {
+    prefix: &'a FieldPrefix,
+    kind: Column<'a>,
+}
+
+impl<'a> Columns<'a> {
+    fn child(self, kind: Column<'a>) -> Self {
+        Self { kind, ..self }
+    }
+}
+
 impl<'de> DeserializeSeed<'de> for Columns<'_> {
     type Value = Value;
     fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
-        de.deserialize_any(self)
+        self.prefix
+            .bounded(MAX_METADATA_FIELD_BYTES as u64 * 8, || {
+                de.deserialize_any(self)
+            })
     }
 }
 
@@ -241,38 +423,28 @@ impl<'de> Visitor<'de> for Columns<'_> {
         Ok(Value::Bool(b))
     }
     fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
-            Value::from(n)
-        })
+        Ok(Value::from(n))
     }
     fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
-            Value::from(n)
-        })
+        Ok(Value::from(n))
     }
     fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
-            Value::from(value)
-        })
+        Ok(Value::from(value))
     }
-    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
-        Ok(match self {
-            Self::Kind => Value::from(s),
-            Self::Timestamp => match chrono::DateTime::parse_from_rfc3339(s) {
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Value, E> {
+        if s.len() > MAX_METADATA_FIELD_BYTES {
+            return Err(E::custom("usage metadata field exceeds its byte budget"));
+        }
+        Ok(match self.kind {
+            Column::Kind => Value::from(s),
+            Column::Timestamp => match chrono::DateTime::parse_from_rfc3339(s) {
                 Ok(time) => Value::from(time.to_rfc3339()),
                 Err(_) => Value::from(""),
             },
-            Self::Id(expected) if s == expected => Value::from(s),
-            Self::Text => Value::from(s),
-            Self::Bool | Self::Number => Value::from(""),
-            Self::Error => Value::Bool(true),
-            Self::Source => Value::from(if s.to_ascii_lowercase().contains("subagent") {
+            Column::Id(expected) if s == expected => Value::from(s),
+            Column::Text => Value::from(s),
+            Column::Bool | Column::Number => Value::from(""),
+            Column::Source => Value::from(if s.to_ascii_lowercase().contains("subagent") {
                 "subagent"
             } else {
                 ""
@@ -281,41 +453,42 @@ impl<'de> Visitor<'de> for Columns<'_> {
         })
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        self.prefix.stream_values();
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(if matches!(self, Self::Error) {
-            Value::Bool(true)
-        } else {
-            Value::Array(Vec::new())
-        })
+        Ok(Value::Array(Vec::new()))
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        use Column::*;
+        // Objects and arrays are streamed; only keys and scalar metadata need
+        // materialization space in the JSON parser.
+        self.prefix.stream_values();
         if !matches!(
-            self,
-            Self::Envelope(..)
-                | Self::Payload(..)
-                | Self::Info
-                | Self::Counts
-                | Self::HistoryBase
-                | Self::Source
-                | Self::Subagent
-                | Self::ThreadSpawn
-                | Self::ThreadSettings
+            self.kind,
+            Envelope(..)
+                | Payload(..)
+                | Info
+                | Counts
+                | HistoryBase
+                | Source
+                | Subagent
+                | ThreadSpawn
+                | ThreadSettings
         ) {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            return Ok(if matches!(self, Self::Error) {
-                Value::Bool(true)
-            } else {
-                Value::Object(Default::default())
-            });
+            return Ok(Value::Object(Default::default()));
         }
         let mut fields = serde_json::Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let field = (self, key.as_str());
+        while let Some(key) = self
+            .prefix
+            .bounded(MAX_METADATA_FIELD_BYTES as u64, || map.next_key::<String>())?
+        {
+            let field = (self.kind, key.as_str());
             let value = match field {
-                (Self::Envelope(session, prefix), "payload") => {
-                    map.next_value_seed(Self::Payload(session, prefix))?
+                (Envelope(session), "payload") => {
+                    map.next_value_seed(self.child(Payload(session)))?
                 }
-                (Self::Payload(_, prefix), "arguments" | "input" | "output") => {
+                (Payload(_), "arguments" | "input" | "output") => {
+                    let prefix = self.prefix;
                     let start = prefix.offset.get();
                     prefix.first.set(None);
                     prefix.probe.set(true);
@@ -330,62 +503,61 @@ impl<'de> Visitor<'de> for Columns<'_> {
                     }
                     Value::Null
                 }
-                (Self::Payload(..), "isError") => map.next_value_seed(Self::Bool)?,
-                (Self::Payload(..), "error") => map.next_value_seed(Self::Error)?,
-                (Self::Payload(..), "info") => map.next_value_seed(Self::Info)?,
-                (Self::Payload(..), "rate_limits") => map.next_value_seed(Self::RateLimits)?,
-                (Self::Payload(..), "usage" | "thread_token_usage")
-                | (Self::Info, "total_token_usage" | "last_token_usage") => {
-                    map.next_value_seed(Self::Counts)?
+                (Payload(..), "isError") => map.next_value_seed(self.child(Bool))?,
+                (Payload(..), "error") => {
+                    self.prefix.first.set(None);
+                    self.prefix.probe.set(true);
+                    map.next_value::<IgnoredAny>()?;
+                    self.prefix.probe.set(false);
+                    Value::Bool(!matches!(self.prefix.first.get(), Some(b'n' | b'f')))
                 }
-                (Self::Envelope(..) | Self::Payload(..), "type") => {
-                    map.next_value_seed(Self::Kind)?
+                (Payload(..), "info") => map.next_value_seed(self.child(Info))?,
+                (Payload(..), "rate_limits") => map.next_value_seed(self.child(RateLimits))?,
+                (Payload(..), "usage" | "thread_token_usage")
+                | (Info, "total_token_usage" | "last_token_usage") => {
+                    map.next_value_seed(self.child(Counts))?
                 }
-                (Self::Envelope(..), "timestamp") => map.next_value_seed(Self::Timestamp)?,
-                (Self::Payload(session, _), "thread_id") => {
-                    map.next_value_seed(Self::Id(session))?
-                }
-                (Self::Payload(..), "history_base") => map.next_value_seed(Self::HistoryBase)?,
-                (Self::Payload(..), "source") => map.next_value_seed(Self::Source)?,
-                (Self::Source, "subagent") => map.next_value_seed(Self::Subagent)?,
-                (Self::Subagent, "thread_spawn") => map.next_value_seed(Self::ThreadSpawn)?,
-                (Self::Payload(..), "thread_settings") => {
-                    map.next_value_seed(Self::ThreadSettings)?
+                (Envelope(..) | Payload(..), "type") => map.next_value_seed(self.child(Kind))?,
+                (Envelope(..), "timestamp") => map.next_value_seed(self.child(Timestamp))?,
+                (Payload(session), "thread_id") => map.next_value_seed(self.child(Id(session)))?,
+                (Payload(..), "history_base") => map.next_value_seed(self.child(HistoryBase))?,
+                (Payload(..), "source") => map.next_value_seed(self.child(Source))?,
+                (Source, "subagent") => map.next_value_seed(self.child(Subagent))?,
+                (Subagent, "thread_spawn") => map.next_value_seed(self.child(ThreadSpawn))?,
+                (Payload(..), "thread_settings") => {
+                    map.next_value_seed(self.child(ThreadSettings))?
                 }
                 (
-                    Self::Payload(..),
+                    Payload(..),
                     "id" | "session_id" | "forked_from_id" | "turn_id" | "call_id" | "name"
                     | "namespace",
                 )
-                | (Self::Payload(..) | Self::ThreadSpawn, "parent_thread_id")
+                | (Payload(..) | ThreadSpawn, "parent_thread_id")
+                | (Payload(..) | ThreadSettings, "model_provider" | "modelProvider" | "model")
+                | (HistoryBase, "thread_id") => map.next_value_seed(self.child(Text))?,
+                (Payload(..), "response_id") => map.next_value_seed(self.child(Text))?,
+                (Envelope(..), "ordinal")
+                | (Payload(..), "subagent_history_start_ordinal")
+                | (HistoryBase, "end_ordinal_exclusive" | "end_byte_offset")
                 | (
-                    Self::Payload(..) | Self::ThreadSettings,
-                    "model_provider" | "modelProvider" | "model",
-                )
-                | (Self::HistoryBase, "thread_id") => map.next_value_seed(Self::Text)?,
-                (Self::Payload(..), "response_id") => map.next_value_seed(Self::Text)?,
-                (Self::Envelope(..), "ordinal")
-                | (Self::Payload(..), "subagent_history_start_ordinal")
-                | (Self::HistoryBase, "end_ordinal_exclusive" | "end_byte_offset")
-                | (
-                    Self::Counts,
+                    Counts,
                     "input_tokens"
                     | "output_tokens"
                     | "cached_input_tokens"
                     | "cache_write_input_tokens"
                     | "reasoning_output_tokens"
                     | "total_tokens",
-                ) => map.next_value_seed(Self::Number)?,
+                ) => map.next_value_seed(self.child(Number))?,
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                     continue;
                 }
             };
             if fields.contains_key(&key) {
-                if matches!(self, Self::Envelope(..)) {
+                if matches!(self.kind, Envelope(..)) {
                     return Err(serde::de::Error::custom("duplicate envelope field"));
                 }
-                if matches!(self, Self::Payload(..)) {
+                if matches!(self.kind, Payload(..)) {
                     if matches!(
                         key.as_str(),
                         "type" | "id" | "call_id" | "name" | "namespace" | "arguments" | "output"
@@ -429,6 +601,94 @@ mod tests {
     use super::super::{FileState, Index, index_budget::Budget};
     use chrono::NaiveDate;
     use serde_json::json;
+
+    #[test]
+    fn finished_projection_can_wait_without_reopening_the_source() -> anyhow::Result<()> {
+        let row = format!(
+            "{}\n",
+            json!({"type":"event_msg","ordinal":1,"payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":10,"output_tokens":2}
+            }}})
+        );
+        let mut spool = super::Spool::new(row.as_bytes(), true)?;
+        let line = spool.finish(
+            std::path::Path::new("unused"),
+            row.len() as u64,
+            None,
+            "",
+            |_| false,
+        )?;
+        assert!(spool.decompressed.is_none());
+        assert_eq!(spool.reserved, 0);
+        spool.defer(line.clone());
+        assert!(spool.projected_bytes() >= line.len());
+        assert_eq!(
+            spool.finish(
+                std::path::Path::new("still-unused"),
+                row.len() as u64,
+                None,
+                "",
+                |_| false
+            )?,
+            line
+        );
+        assert_eq!(spool.projected_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_replay_preserves_projection_when_tempfile_storage_is_released() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("rollout-fixture.jsonl.zst");
+        let start = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":"fixture"}})
+        );
+        let body = "quoted \"output\"\n".repeat(9_000);
+        let rows = [
+            format!(
+                "{}\n",
+                json!({"type":"response_item","payload":{
+                    "type":"function_call_output","call_id":"skill",
+                    "output":json!({"body":body,"exit_code":0,"content":[
+                        {"text":"name: fixture\n# Skill","type":"text"}
+                    ]}).to_string()
+                }})
+            ),
+            format!(
+                "{}\n",
+                json!({"type":"event_msg","payload":{
+                    "padding":body,"type":"token_count","info":{
+                        "total_token_usage":{"input_tokens":10,"output_tokens":2}
+                    }
+                }})
+            ),
+        ];
+        let text = start.clone() + &rows.concat();
+        std::fs::write(&path, zstd::stream::encode_all(text.as_bytes(), 1)?)?;
+        let identity = Some(codex_plus_core::codex_sqlite::opened_file_identity(
+            &std::fs::File::open(&path)?,
+        )?);
+        let mut end = start.len() as u64;
+        for row in rows {
+            end += row.len() as u64;
+            let expected = super::Spool::new(row.as_bytes(), true)?.finish(
+                &path,
+                end,
+                identity,
+                "fixture",
+                |_| true,
+            )?;
+            let mut replay = super::Spool::new(row.as_bytes(), true)?;
+            replay.release_spool();
+            assert_eq!(
+                replay.finish(&path, end, identity, "fixture", |_| true)?,
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn projection_keeps_context_and_tool_classification_fields() -> anyhow::Result<()> {

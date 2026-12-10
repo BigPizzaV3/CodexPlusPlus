@@ -1,7 +1,16 @@
 //! 只保留执行状态和技能加载证据，不把工具正文转发给扩展。
 use super::*;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 pub(super) const MAX_JSON_TEXT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_COMMAND_BYTES: usize = 1024 * 1024;
+const MAX_SKILL_DEPTH: usize = 12;
+const MAX_TOOL_USES: usize = 512;
+const MAX_ARGUMENT_NODES: usize = 4096;
+const MAX_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMMAND_ARGS: usize = 2048;
+const MAX_SKILL_NAMES: usize = 512;
+const MAX_SKILL_NAME_BYTES: usize = 256;
 
 struct RawPrefix<'a, const N: usize>(Vec<&'a RawValue>);
 
@@ -33,60 +42,198 @@ impl<'de, const N: usize> Deserialize<'de> for RawPrefix<'de, N> {
 // 只解析分类所用的字段，不复制未知参数中的正文或稠密数组。
 pub(super) struct ArgumentFields(pub(super) Value);
 
-impl<'de> Deserialize<'de> for ArgumentFields {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        use serde::de::{IgnoredAny, MapAccess, Visitor};
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = ArgumentFields;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("tool arguments")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut fields = serde_json::Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    let value = match key.as_str() {
-                        "cmd" | "command" | "path" | "file_path" | "resource" | "code"
-                        | "js_code" => {
-                            // Command arrays are also emitted by shell tools.
-                            map.next_value::<Value>()?
-                        }
-                        "session_id" => map.next_value::<Value>()?,
-                        "tool_uses" => {
-                            #[derive(Deserialize)]
-                            struct Subcall {
-                                recipient_name: Option<String>,
-                                parameters: Option<ArgumentFields>,
-                            }
-                            Value::Array(
-                                map.next_value::<Vec<Subcall>>()?
-                                    .into_iter()
-                                    .filter_map(|call| {
-                                        Some(json!({
-                                            "recipient_name":call.recipient_name?,
-                                            "parameters":call.parameters?.0
-                                        }))
-                                    })
-                                    .collect(),
-                            )
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                            if !matches!(
-                                key.as_str(),
-                                "offset" | "limit" | "start_line" | "end_line"
-                            ) {
-                                fields.insert("_extra".into(), Value::Null);
-                            }
-                            continue;
-                        }
-                    };
-                    fields.insert(key, value);
+struct ArgumentBudget {
+    bytes_left: usize,
+    calls_left: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentKind {
+    Fields,
+    ToolUses,
+    Subcall,
+    Command,
+    CommandPart,
+    Recipient,
+    Session,
+}
+
+struct ArgumentSeed<'a> {
+    kind: ArgumentKind,
+    depth: usize,
+    prefix: &'a oversized::FieldPrefix,
+    budget: &'a mut ArgumentBudget,
+}
+
+impl ArgumentSeed<'_> {
+    fn child(&mut self, kind: ArgumentKind) -> ArgumentSeed<'_> {
+        ArgumentSeed {
+            kind,
+            depth: self.depth + usize::from(kind == ArgumentKind::Fields),
+            prefix: self.prefix,
+            budget: self.budget,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ArgumentSeed<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        // Limit the parser's temporary decoded string as well as the retained fields.
+        self.prefix
+            .bounded(8 * MAX_COMMAND_BYTES as u64, || de.deserialize_any(self))
+    }
+}
+
+impl<'de> Visitor<'de> for ArgumentSeed<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tool argument metadata")
+    }
+    fn visit_str<E>(self, text: &str) -> Result<Value, E> {
+        let limit = match self.kind {
+            ArgumentKind::Command | ArgumentKind::CommandPart => MAX_COMMAND_BYTES,
+            ArgumentKind::Recipient => 64 * 1024,
+            _ => return Ok(Value::Null),
+        };
+        if text.len() <= limit && text.len() <= self.budget.bytes_left {
+            self.budget.bytes_left -= text.len();
+            Ok(Value::from(text))
+        } else {
+            Ok(Value::Null)
+        }
+    }
+    fn visit_u64<E>(self, number: u64) -> Result<Value, E> {
+        Ok(if self.kind == ArgumentKind::Session {
+            Value::from(number)
+        } else {
+            Value::Null
+        })
+    }
+    fn visit_i64<E>(self, number: i64) -> Result<Value, E> {
+        Ok(if self.kind == ArgumentKind::Session {
+            Value::from(number)
+        } else {
+            Value::Null
+        })
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Value, M::Error> {
+        if !matches!(self.kind, ArgumentKind::Fields | ArgumentKind::Subcall) {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(Value::Null);
+        }
+        self.prefix.stream_values();
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = self
+            .prefix
+            .bounded(64 * 1024, || map.next_key::<String>())?
+        {
+            let kind = match (self.kind, key.as_str()) {
+                (
+                    ArgumentKind::Fields,
+                    "cmd" | "command" | "path" | "file_path" | "resource" | "code" | "js_code",
+                ) => Some(ArgumentKind::Command),
+                (ArgumentKind::Fields, "session_id") => Some(ArgumentKind::Session),
+                (ArgumentKind::Fields, "tool_uses") if self.depth < MAX_SKILL_DEPTH => {
+                    Some(ArgumentKind::ToolUses)
                 }
-                Ok(ArgumentFields(Value::Object(fields)))
+                (ArgumentKind::Subcall, "recipient_name") => Some(ArgumentKind::Recipient),
+                (ArgumentKind::Subcall, "parameters") => Some(ArgumentKind::Fields),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                fields.insert(key, map.next_value_seed(self.child(kind))?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+                if self.kind == ArgumentKind::Fields
+                    && !matches!(key.as_str(), "offset" | "limit" | "start_line" | "end_line")
+                {
+                    fields.insert("_extra".into(), Value::Null);
+                }
             }
         }
-        de.deserialize_map(Fields)
+        Ok(Value::Object(fields))
+    }
+    fn visit_seq<S: SeqAccess<'de>>(mut self, mut seq: S) -> Result<Value, S::Error> {
+        let mut items = Vec::new();
+        match self.kind {
+            ArgumentKind::ToolUses => {
+                self.prefix.stream_values();
+                while items.len() < MAX_TOOL_USES && self.budget.calls_left > 0 {
+                    self.budget.calls_left -= 1;
+                    let Some(item) = seq.next_element_seed(self.child(ArgumentKind::Subcall))?
+                    else {
+                        return Ok(Value::Array(items));
+                    };
+                    items.push(item);
+                }
+            }
+            ArgumentKind::Command => {
+                let mut remaining = MAX_COMMAND_BYTES;
+                let mut invalid = false;
+                while items.len() < MAX_COMMAND_ARGS {
+                    let Some(item) =
+                        seq.next_element_seed(self.child(ArgumentKind::CommandPart))?
+                    else {
+                        return Ok(if invalid {
+                            Value::Null
+                        } else {
+                            Value::Array(items)
+                        });
+                    };
+                    let Some(length) = item.as_str().map(|s| s.len() + 1) else {
+                        invalid = true;
+                        continue;
+                    };
+                    if length > remaining {
+                        invalid = true;
+                        break;
+                    }
+                    remaining -= length;
+                    items.push(item);
+                }
+                if invalid || seq.next_element::<IgnoredAny>()?.is_some() {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    return Ok(Value::Null);
+                }
+                return Ok(Value::Array(items));
+            }
+            _ => {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(Value::Null);
+            }
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Value::Array(items))
+    }
+}
+
+impl ArgumentFields {
+    pub(super) fn read(mut input: impl std::io::Read) -> serde_json::Result<Self> {
+        let prefix = oversized::FieldPrefix::default();
+        let mut de =
+            serde_json::Deserializer::from_reader(oversized::PrefixReader(&mut input, &prefix));
+        let value = ArgumentSeed {
+            kind: ArgumentKind::Fields,
+            depth: 0,
+            prefix: &prefix,
+            budget: &mut ArgumentBudget {
+                bytes_left: MAX_ARGUMENT_BYTES,
+                calls_left: MAX_ARGUMENT_NODES,
+            },
+        }
+        .deserialize(&mut de)?;
+        de.end()?;
+        Ok(Self(value))
     }
 }
 
@@ -121,7 +268,7 @@ pub(super) fn call(payload: &Value) -> Value {
     let parsed = raw
         .trim_start()
         .starts_with('{')
-        .then(|| serde_json::from_str::<ArgumentFields>(raw).ok())
+        .then(|| ArgumentFields::read(raw.as_bytes()).ok())
         .flatten();
     let args = parsed.as_ref().map_or(arguments, |parsed| &parsed.0);
     let fallback = if raw.trim_start().starts_with(['{', '[']) {
@@ -130,7 +277,8 @@ pub(super) fn call(payload: &Value) -> Value {
         raw
     };
     let mut names = std::collections::BTreeSet::new();
-    let starts_with_read = skill_names(name, args, fallback, &mut names);
+    let mut nodes_left = MAX_ARGUMENT_NODES;
+    let starts_with_read = skill_names(name, args, fallback, &mut names, 0, &mut nodes_left);
     result.insert(
         "arguments".into(),
         json!({
@@ -167,6 +315,7 @@ fn single_read(name: &str, args: &Value, fallback: &str) -> bool {
                 ]
                 .contains(&key.as_str())
             }) && paths.len() == 1
+                && paths[0].len() <= MAX_COMMAND_BYTES
                 && (paths[0].to_ascii_lowercase().ends_with("/skill.md")
                     || paths[0].to_ascii_lowercase().ends_with("\\skill.md"))
         });
@@ -175,7 +324,9 @@ fn single_read(name: &str, args: &Value, fallback: &str) -> bool {
         .as_str()
         .or_else(|| args["command"].as_str())
         .unwrap_or(fallback);
-    if command.chars().any(|c| "`$;\r\n&<>(){}*?[]".contains(c)) {
+    if command.len() > MAX_COMMAND_BYTES
+        || command.chars().any(|c| "`$;\r\n&<>(){}*?[]".contains(c))
+    {
         return false;
     }
     let mut tokens = Vec::new();
@@ -198,6 +349,9 @@ fn single_read(name: &str, args: &Value, fallback: &str) -> bool {
             }
         } else {
             token.push(ch);
+        }
+        if tokens.len() > MAX_COMMAND_ARGS {
+            return false;
         }
     }
     if quote.is_some() || tokens.is_empty() {
@@ -265,16 +419,27 @@ fn skill_names(
     args: &Value,
     fallback: &str,
     names: &mut std::collections::BTreeSet<String>,
+    depth: usize,
+    nodes_left: &mut usize,
 ) -> bool {
+    if depth > MAX_SKILL_DEPTH || *nodes_left == 0 || names.len() >= MAX_SKILL_NAMES {
+        return false;
+    }
+    *nodes_left -= 1;
     if name.ends_with("parallel") {
         if let Some(calls) = args["tool_uses"].as_array() {
-            for call in calls {
+            for call in calls.iter().take(MAX_TOOL_USES) {
                 skill_names(
                     call["recipient_name"].as_str().unwrap_or(""),
                     &call["parameters"],
                     "",
                     names,
+                    depth + 1,
+                    nodes_left,
                 );
+                if *nodes_left == 0 || names.len() >= MAX_SKILL_NAMES {
+                    break;
+                }
             }
         }
         return false;
@@ -293,8 +458,14 @@ fn skill_names(
     .find(|value| value.is_string() || value.is_array());
     let argv;
     let command = if let Some(parts) = selected.and_then(Value::as_array) {
+        if parts.len() > MAX_COMMAND_ARGS {
+            return false;
+        }
         let mut joined = String::new();
         for part in parts.iter().filter_map(Value::as_str) {
+            if joined.len() + part.len() + 1 > MAX_COMMAND_BYTES {
+                return false;
+            }
             joined.push_str(part);
             joined.push(' ');
         }
@@ -318,7 +489,8 @@ fn skill_names(
     ]
     .iter()
     .any(|part| command.contains(part));
-    if shell && !read
+    if command.len() > MAX_COMMAND_BYTES
+        || shell && !read
         || !may_read_skill(name)
         || command
             .split([';', '\n'])
@@ -334,11 +506,15 @@ fn skill_names(
         {
             if let Some(name) = parent.rsplit('/').next().filter(|name| {
                 !name.is_empty()
+                    && name.len() <= MAX_SKILL_NAME_BYTES
                     && name
                         .chars()
                         .all(|c| c.is_alphanumeric() || "._-:".contains(c))
             }) {
                 names.insert(name.to_owned());
+                if names.len() >= MAX_SKILL_NAMES {
+                    break;
+                }
             }
         }
     }
@@ -718,6 +894,36 @@ mod tests {
             call["arguments"]["skillNames"].as_array().unwrap().len(),
             80
         );
+    }
+
+    #[test]
+    fn argument_projection_bounds_retained_commands_and_parallel_calls() -> anyhow::Result<()> {
+        let oversized = json!({
+            "cmd": "x".repeat(MAX_COMMAND_BYTES + 1),
+            "session_id": 42,
+            "unrelated": "ordinary fixture"
+        });
+        let projected = ArgumentFields::read(oversized.to_string().as_bytes())?.0;
+        assert!(projected["cmd"].is_null());
+        assert_eq!(projected["session_id"], 42);
+        let calls: Vec<_> = (0..MAX_TOOL_USES + 2)
+            .map(|id| {
+                json!({"recipient_name":"functions.read_file",
+                "parameters":{"path":format!("/skills/fixture-{id}/SKILL.md")}})
+            })
+            .collect();
+        let projected = call(&json!({
+            "name":"multi_tool_use.parallel",
+            "arguments":json!({"tool_uses":calls}).to_string()
+        }));
+        assert_eq!(
+            projected["arguments"]["skillNames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_TOOL_USES
+        );
+        Ok(())
     }
 
     #[test]

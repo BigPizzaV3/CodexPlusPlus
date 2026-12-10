@@ -21,7 +21,7 @@ struct ProjectionBudget {
 // Values may precede their type or contain an entire document. Locate first, then read
 // just the fields that the receipt format allows to contribute evidence.
 type Span = (u64, u64);
-pub(super) enum Fields {
+pub(in crate::usage_history::structured) enum Fields {
     Object(BTreeMap<String, Span>),
     Array(Vec<Span>),
 }
@@ -33,7 +33,9 @@ impl<'de> Visitor<'de> for &FieldPrefix {
     }
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Fields, M::Error> {
         let mut fields = std::collections::BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = self.bounded(super::MAX_METADATA_FIELD_BYTES as u64, || {
+            map.next_key::<String>()
+        })? {
             let start = self.offset.get();
             map.next_value::<IgnoredAny>()?;
             if matches!(
@@ -74,7 +76,7 @@ impl<'de> Visitor<'de> for &FieldPrefix {
     }
 }
 
-trait ReceiptSource: Read + Seek {}
+pub(super) trait ReceiptSource: Read + Seek {}
 impl<R: Read + Seek> ReceiptSource for R {}
 
 // JSON strings may themselves contain structured results. Revisit their encoded
