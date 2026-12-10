@@ -2706,7 +2706,7 @@ pub const fn default_usage_history_precise_days() -> u64 {
 }
 
 pub const fn default_usage_history_storage_mib() -> u32 {
-    2048
+    4096
 }
 
 pub fn default_helper_max_request_body_mib() -> u32 {
@@ -4822,7 +4822,7 @@ mod tests {
         fs::write(&path, br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
         let store = SettingsStore::new(path);
         let defaults = store.load().unwrap();
-        assert_eq!(defaults.usage_history_storage_mib, 2048);
+        assert_eq!(defaults.usage_history_storage_mib, 4096);
         assert_eq!(defaults.usage_history_precise_days, 60);
 
         store
