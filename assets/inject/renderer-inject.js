@@ -7280,15 +7280,21 @@
         transition: background-color .14s ease, border-color .14s ease, color .14s ease;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill {
+        flex: 0 1 auto;
         width: auto;
         min-width: 0;
         height: 24px;
         padding: 0 9px;
         gap: 4px;
-        font-size: 11.5px;
+        font-family: inherit;
+        font-size: 12px;
         font-weight: 550;
-        line-height: 1;
+        line-height: 16px;
         white-space: nowrap;
+      }
+      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill > span {
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill svg {
         width: 13px;
