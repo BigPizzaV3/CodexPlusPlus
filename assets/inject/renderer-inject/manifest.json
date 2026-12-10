@@ -113,7 +113,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2155
+      "lines": 2166
     },
     {
       "name": "62-plugin-market-adapter.js",

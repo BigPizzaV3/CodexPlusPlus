@@ -946,16 +946,33 @@ test("during an active turn even atBottom entries are left to native scrolling",
 });
 
 test("starting a new turn clears leftover restore timers of a short previous turn", () => {
-  const { context, scroller, flushTimers } = fixture(reading);
+  const { context, scroller, scrollListeners, timers, flushTimers } = fixture(reading);
   context.codexPlusBackendSettingsLoaded = true;
   context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
   context.syncThreadScrollState();
   flushTimers();
   assert.equal(scroller.scrollTop, reading.top);
+  // 短回合已结束、用户滚到别处，导航捕获又排了一轮带 forceRestore 的 syncTimers。
   scroller.scrollTop = 500;
+  context.scheduleThreadScrollSyncAttempts(true);
+  assert.ok(timers.size > 0, "navigation capture must have queued delayed sync timers");
+  const revisionBefore = context.window.__codexThreadScrollSyncRevision;
   context.clearThreadScrollRestoreForTurnStart(sessionId);
+  assert.ok((context.window.__codexThreadScrollSyncRevision ?? 0) > (revisionBefore ?? 0),
+    "turn start must invalidate queued sync timers via the revision counter");
+  assert.equal(timers.size, 0, "turn start must clear both restore timers and queued sync timers");
+  assert.equal(context.threadScrollRuntime().restoreLock, null);
+  context.markThreadScrollTurnActive(sessionId);
   flushTimers();
-  assert.equal(scroller.scrollTop, 500, "stale restore timers must not yank the page back during the new turn");
+  assert.equal(scroller.scrollTop, 500, "cancelled timers must never fire during the new turn");
+  // 用户停留的位置已在 turn 期间保存，completed 后恢复的也是这个位置，而不是旧位置。
+  scroller.scrollTop = 500;
+  for (const listener of scrollListeners) listener();
+  flushTimers();
+  context.clearThreadScrollTurnActive(sessionId);
+  context.syncThreadScrollState(true);
+  flushTimers();
+  assert.equal(scroller.scrollTop, 500, "turn/completed must not yank the page back to the old position");
 });
 
 test("shouldBlockThreadScrollIntoView lets native scrollIntoView follow streaming output", () => {
@@ -964,8 +981,11 @@ test("shouldBlockThreadScrollIntoView lets native scrollIntoView follow streamin
   context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
   context.syncThreadScrollState();
   flushTimers();
-  const child = { getBoundingClientRect: () => ({ top: 900, bottom: 1400 }) };
+  const child = { getBoundingClientRect: () => ({ top: 17800, bottom: 17900 }) };
   scroller.contains = (node: unknown) => node === scroller || node === child;
+  // 恢复锁仍在、当前无 turn：靠近底部的 scrollIntoView 必须被拦截。
+  assert.equal(context.shouldBlockThreadScrollIntoView(child), true,
+    "an element near the bottom is blocked from yanking the reader while no turn is active");
   context.markThreadScrollTurnActive(sessionId);
   assert.equal(context.shouldBlockThreadScrollIntoView(child), false, "streaming output relies on native scrollIntoView");
   context.clearThreadScrollTurnActive(sessionId);
