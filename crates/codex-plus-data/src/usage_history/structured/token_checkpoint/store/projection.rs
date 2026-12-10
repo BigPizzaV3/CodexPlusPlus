@@ -625,7 +625,7 @@ fn correct_sealed_counters(
     let mut claims = read.prepare_cached(
         "SELECT 1 FROM token_observations INDEXED BY token_terminal_claim
          WHERE session_id = (SELECT id FROM token_sessions WHERE session = ?1)
-           AND json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text'
+           AND is_terminal = 1
            AND json_extract(CAST(payload AS TEXT), '$.turn') = ?2
            AND CAST(payload AS TEXT) -> '$.total.i' = ?3
            AND CAST(payload AS TEXT) -> '$.total.o' = ?4
@@ -984,7 +984,7 @@ impl Store {
         let mut events = Vec::with_capacity(state.events.len());
         let mut receipt = read.prepare_cached(
             "SELECT 1 FROM token_observations INDEXED BY token_terminal_claim
-             WHERE session_id = ?1 AND json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text'
+             WHERE session_id = ?1 AND is_terminal = 1
              AND json_extract(CAST(payload AS TEXT), '$.turn') = ?2
              AND CAST(payload AS TEXT) -> '$.total.i' = ?3
              AND CAST(payload AS TEXT) -> '$.total.o' = ?4 LIMIT 1",
@@ -1101,7 +1101,7 @@ impl Store {
                  JOIN token_observations o ON o.source_id = s.id AND o.revision = l.revision
                  JOIN token_sessions owner ON owner.id = o.session_id
                  WHERE s.source = ?1 AND s.revision = ?2 AND l.cutoff <= ?3
-                 AND json_type(CAST(o.payload AS TEXT), '$.terminal_response') IS NULL
+                 AND o.is_terminal = 0
                  AND NOT EXISTS (
                     SELECT 1 FROM token_source_links
                     WHERE source_id != s.id AND link IN (SELECT value FROM json_each(?4))
@@ -1131,7 +1131,7 @@ impl Store {
                         read.prepare_cached("SELECT 1 FROM token_collisions WHERE id = ?1")?;
                     let mut prior_receipt = read.prepare_cached(
                         "SELECT 1 FROM token_observations WHERE event_id = ?1
-                         AND json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text'
+                         AND is_terminal = 1
                          LIMIT 1",
                     )?;
                     for event in &state.events {
@@ -1921,7 +1921,7 @@ impl Store {
                 "SELECT event_id, payload, source_id, revision, position
                  FROM token_observations INDEXED BY token_terminal_claim
                  WHERE session_id = (SELECT id FROM token_sessions WHERE session = ?1)
-                   AND json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text'
+                   AND is_terminal = 1
                    AND json_extract(CAST(payload AS TEXT), '$.turn') = ?2
                    AND CAST(payload AS TEXT) -> '$.total.i' = ?3 AND CAST(payload AS TEXT) -> '$.total.o' = ?4
                  LIMIT 2",
@@ -2208,7 +2208,7 @@ impl Store {
                            SELECT o.revision, o.position FROM token_linear_sources l
                            JOIN token_observations o ON o.source_id = l.source_id AND o.revision = l.revision
                            WHERE l.source_id = ?1
-                           AND json_type(CAST(o.payload AS TEXT), '$.terminal_response') IS NULL
+                           AND o.is_terminal = 0
                            ORDER BY o.position DESC LIMIT 1
                        ) tail
                        UNION ALL
