@@ -576,8 +576,8 @@
           "id": "usageHistoryStorageMiB",
           "label": "用量索引容量",
           "labelEn": "Usage index capacity",
-          "hint": "64–65,536 MiB，默认 2,048 MiB。空间不足时优先淘汰可重建的归档回放缓存，再回收旧工具日汇总，仍不足则暂停写入；原会话不受影响。",
-          "hintEn": "64–65,536 MiB, default 2,048 MiB. When space runs short, rebuildable archive caches are evicted first, followed by old daily tool summaries. If still full, writes pause without affecting original sessions."
+          "hint": "64 MiB 至 64 GiB，默认 2 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收旧工具日汇总，仍不足则暂停写入；原会话不受影响。",
+          "hintEn": "64 MiB to 64 GiB, default 2 GiB. When space runs short, rebuildable archive caches are evicted first, followed by old daily tool summaries. If still full, writes pause without affecting original sessions."
         },
         {
           "id": "usageHistoryPreciseDays",

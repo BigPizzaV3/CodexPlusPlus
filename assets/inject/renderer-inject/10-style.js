@@ -2185,7 +2185,15 @@
       .codex-plus-settings .codex-plus-width-input,
       .codex-plus-settings .codex-plus-service-input { height: 28px; padding: 0 10px; }
       .codex-plus-settings .codex-plus-width-input { width: 60px; min-width: 48px; }
-      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] { width: 96px; }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] {
+        width: 96px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        appearance: textfield;
+      }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"]::-webkit-inner-spin-button { appearance: none; }
+      .codex-plus-settings .codex-plus-usage-unit { width: 52px; padding-inline: 6px; }
+      .codex-plus-settings .codex-plus-usage-unit:disabled { opacity: .55; cursor: default; }
       .codex-plus-settings .codex-plus-daily-project-controls .codex-plus-daily-project-path { width: 220px; min-width: 140px; text-align: left; }
       .codex-plus-settings .codex-plus-action-button,
       .codex-plus-settings .codex-plus-issue-button { white-space: normal; overflow-wrap: anywhere; }

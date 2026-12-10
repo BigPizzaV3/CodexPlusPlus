@@ -183,7 +183,10 @@
       const saving = input.dataset.saving === "true";
       const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true || saving;
       if (input.disabled !== disabled) input.disabled = disabled;
-      const value = String(codexPlusBackendSettings[input.name] ?? input.defaultValue);
+      const unit = input.parentElement.querySelector("[data-codex-plus-usage-unit]");
+      if (unit && unit.disabled !== disabled) unit.disabled = disabled;
+      const stored = codexPlusBackendSettings[input.name];
+      const value = stored == null ? input.defaultValue : usagePolicyDisplay(stored, Number(input.dataset.usageScale));
       if (!saving && document.activeElement !== input && input.value !== value) input.value = value;
     });
     document.querySelectorAll(".codex-plus-toggle[data-codex-backend-setting]").forEach((button) => {
@@ -2290,6 +2293,9 @@
   // 没有设置项的内置拓展（清单顶层 builtins）经 /user-scripts/set-script-enabled 启停。
   // 这里不写任何一份设置文案：拿不到清单时只显示原因与重试，绝不退回写死的副本。
   let codexPlusSettingsCatalog = null;
+  const usageCapacityMinMiB = 64;
+  const usageCapacityMaxMiB = 65536;
+  let usageCapacityScale = null;
   // idle / loading / failed / ok。idle 与 loading 渲染相同的“正在读取”。
   let codexPlusSettingsCatalogStatus = { status: "idle", message: "" };
   let codexPlusSettingsCatalogRequest = null;
@@ -2716,9 +2722,11 @@
         || result.indexBytes < 0 || result.bytes < result.indexBytes || typeof result.directory !== "string") {
         throw new Error(result.message || _codexPlusSettingsL("未取得用量库存储信息", "Failed to fetch usage DB storage info"));
       }
-      const formatBytes = (bytes) => bytes < 1024 ** 2
-        ? `${bytes.toLocaleString()} B`
-        : `${(bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
+      const formatBytes = (bytes) => {
+        const scale = bytes >= 1024 ** 3 ? 1024 ** 3 : bytes >= 1024 ** 2 ? 1024 ** 2 : 1;
+        const unit = scale === 1 ? "B" : scale === 1024 ** 2 ? "MiB" : "GiB";
+        return `${(bytes / scale).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+      };
       size.textContent = formatBytes(result.bytes);
       index.textContent = _codexPlusSettingsL(`（索引 ${formatBytes(result.indexBytes)}）`, ` (index: ${formatBytes(result.indexBytes)})`);
       const shortDir = result.directory
@@ -2734,6 +2742,11 @@
     } finally {
       delete details.dataset.loading;
     }
+  }
+
+  function usagePolicyDisplay(value, scale) {
+    // 四位小数足以无损往返整数 MiB，避免单位切换改写设置。
+    return scale === 1 ? String(value) : String(Number((value / scale).toFixed(4)));
   }
 
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
@@ -2764,7 +2777,9 @@
                 </div>${catalogInputs.map(({ id, label, labelEn, hint, hintEn }) => {
       const capacity = id === "usageHistoryStorageMiB";
       const value = codexPlusBackendSettings[id] ?? (capacity ? 2048 : 60);
+      const scale = capacity ? usageCapacityScale ?? (value >= 1024 ? 1024 : 1) : 1;
       const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true ? " disabled" : "";
+      const unitLabel = escapeHtml(_codexPlusSettingsL("切换容量单位（MiB / GiB）", "Switch capacity unit (MiB / GiB)"));
       return `
                 <div class="codex-plus-row">
                   <div>
@@ -2772,8 +2787,10 @@
                     <div class="codex-plus-row-description" id="codex-plus-${id}-help">${escapeHtml(_codexPlusSettingsL(hint, hintEn))}</div>
                   </div>
                   <div class="codex-plus-inline-number">
-                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy type="number" inputmode="numeric" required min="${capacity ? 64 : 1}" max="${capacity ? 65536 : 365}" value="${value}" aria-describedby="codex-plus-${id}-help"${disabled}>
-                    <span class="codex-plus-inline-number-unit">${capacity ? "MiB" : _codexPlusSettingsL("天", "d")}</span>
+                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy data-usage-scale="${scale}" type="number" inputmode="${scale === 1 ? "numeric" : "decimal"}" required min="${capacity ? usageCapacityMinMiB / scale : 1}" max="${capacity ? usageCapacityMaxMiB / scale : 365}" step="${scale === 1 ? "1" : "any"}" value="${usagePolicyDisplay(value, scale)}" aria-describedby="codex-plus-${id}-help"${disabled}>
+                    ${capacity
+                      ? `<button type="button" class="codex-plus-action-button codex-plus-usage-unit" data-codex-plus-usage-unit title="${unitLabel}" aria-label="${unitLabel}"${disabled}>${scale === 1 ? "MiB" : "GiB"}</button>`
+                      : `<span class="codex-plus-inline-number-unit">${_codexPlusSettingsL("天", "d")}</span>`}
                   </div>
                 </div>`;
     }).join("")}` : "";
@@ -3043,21 +3060,22 @@
       if (policy) {
         if (policy.disabled) return;
         const key = policy.name;
-        const previous = codexPlusBackendSettings[key] ?? Number(policy.defaultValue);
-        const value = policy.valueAsNumber;
+        const scale = Number(policy.dataset.usageScale);
+        const previous = codexPlusBackendSettings[key] ?? Math.round(Number(policy.defaultValue) * scale);
         if (!policy.reportValidity()) {
-          policy.value = String(previous);
+          policy.value = usagePolicyDisplay(previous, scale);
           return;
         }
+        const value = Math.round(policy.valueAsNumber * scale);
         if (previous === value) return;
         policy.dataset.saving = "true";
-        policy.disabled = true;
+        syncCodexPlusBackendToggleButtons();
         void postJson("/settings/set", { [key]: value }).then((saved) => {
           if (saved[key] !== value) throw new Error(saved.message || _codexPlusSettingsL("设置未保存", "Setting was not saved"));
           codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
           emitCodexPlusSettingsChanged(key, value, true);
         }).catch((error) => {
-          policy.value = String(previous);
+          policy.value = usagePolicyDisplay(previous, scale);
           showToast(_codexPlusSettingsL(`保存用量设置失败：${error.message}`, `Could not save usage setting: ${error.message}`), { type: "error" });
         }).finally(() => {
           delete policy.dataset.saving;
@@ -3086,6 +3104,21 @@
     }, true);
     overlay.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const usageUnit = target?.closest("[data-codex-plus-usage-unit]");
+      if (usageUnit) {
+        const policy = usageUnit.parentElement.querySelector("[data-codex-plus-usage-policy]");
+        const scale = Number(policy.dataset.usageScale);
+        const value = codexPlusBackendSettings[policy.name] ?? Math.round(Number(policy.defaultValue) * scale);
+        const next = usageCapacityScale = scale === 1 ? 1024 : 1;
+        policy.dataset.usageScale = String(next);
+        policy.min = String(usageCapacityMinMiB / next);
+        policy.max = String(usageCapacityMaxMiB / next);
+        policy.step = next === 1 ? "1" : "any";
+        policy.inputMode = next === 1 ? "numeric" : "decimal";
+        policy.defaultValue = policy.value = usagePolicyDisplay(value, next);
+        usageUnit.textContent = next === 1 ? "MiB" : "GiB";
+        return;
+      }
       // 拓展注册的菜单项。放在最前面是因为它的判定完全基于自己的 data 属性，
       // 与下面那些内置分支不会重叠；万一将来重叠，也应当由拓展优先拿到。
       if (handleCodexPlusExtensionMenuClick(target)) return;

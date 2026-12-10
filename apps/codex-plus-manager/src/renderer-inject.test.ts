@@ -1341,7 +1341,8 @@ return (loaded) => { codexPlusBackendSettingsLoaded = loaded; renderCodexPlusMen
     const refresh = new Function("document", "codexPlusBackendSettings", "syncStepwisePanel", "runScanStep", "syncCodexPlusTypingEffects", "renderCodexPlusMenu", "scan", "syncCodexPlusSettingsCatalogDescriptions",
       `${renderer.slice(start, end)}\nreturn refreshCodexPlusBackendToggles;`,
     )(
-      { querySelectorAll: () => [button] }, settings, () => {}, () => {}, () => {},
+      { querySelectorAll: (selector: string) => selector.startsWith(".codex-plus-toggle") ? [button] : [] },
+      settings, () => {}, () => {}, () => {},
       () => { menuRefreshes += 1; }, () => {}, () => {},
     ) as () => void;
     refresh();
@@ -3874,16 +3875,17 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const page = await settingsCatalogRuntime(async (path) => {
       if (path === "/settings/catalog") return catalog;
       requests.push(path);
-      if (requests.length === 1) return { status: "ok", bytes: 1572864, indexBytes: 1048576, directory: "example/usage-history" };
+      if (requests.length === 1) return { status: "ok", bytes: 2.5 * 1024 ** 3, indexBytes: 1572864, directory: "example/usage-history" };
       throw new Error("storage unavailable");
     });
     await page.load();
     const sections = page.sections();
     assert.match(sections, /data-codex-plus-usage-storage/);
     assert.match(sections, /data-usage-index-bytes/);
-    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*min="64" max="65536" value="2048"/);
+    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*min="0\.0625" max="64" step="any" value="2"/);
+    assert.match(sections, /data-codex-plus-usage-unit[^>]*>GiB</);
     assert.match(sections, /优先淘汰可重建的归档回放缓存/);
-    assert.match(sections, /name="usageHistoryPreciseDays"[^>]*min="1" max="365" value="60"/);
+    assert.match(sections, /name="usageHistoryPreciseDays"[^>]*min="1" max="365" step="1" value="60"/);
     assert.doesNotMatch(sections, /usageExecutionDetailEnabled/);
     assert.equal(requests.length, 0);
     const bytes = { textContent: "" }, index = { textContent: "" }, directory = { textContent: "" };
@@ -3897,8 +3899,8 @@ describe("Codex++ 设置页按设置项清单生成", () => {
       querySelector: (selector: string) => nodes.get(selector),
     };
     await page.loadUsageStorage(details);
-    assert.equal(bytes.textContent, `${(1.5).toLocaleString()} MiB`);
-    assert.equal(index.textContent, "（索引 1 MiB）");
+    assert.equal(bytes.textContent, `${(2.5).toLocaleString()} GiB`);
+    assert.equal(index.textContent, `（索引 ${(1.5).toLocaleString()} MiB）`);
     assert.equal(directory.textContent, "example/usage-history");
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, "读取失败");
