@@ -51,6 +51,8 @@ function setup(notifyThread, extra = {}) {
         get: (_, key) => key === "prototype" ? NativeClient.prototype : () => {},
       }),
     }),
+    codexRspackRuntime: async () => null,
+    codexRspackModuleExports: (runtime) => Object.values(runtime?.c || {}).map((record) => record?.exports).filter(Boolean),
     getCodexGlobalState: () => assert.fail("Do not use the ambiguous state-function matcher"),
   });
   const reinject = () => vm.runInContext(`(() => { ${source}\nwindow.syncWeixinDesktopThreads = syncWeixinDesktopThreads; })()`, context);
@@ -435,15 +437,23 @@ test("assembled Weixin extension refreshes through Rspack and retries from the h
     return {
       __webpack_require__: Object.assign(() => assert.fail("must not run module factories"), {
         c: { host: { exports: { appServices, setAppServices() {} } } },
+        m: {},
       }),
     };
   };
   assert.ok(assembled.includes(source.trim()), "the distributed renderer contains the current synchronization code");
   assert.match(assembled, /id: "weixin-desktop-sync"[^}]+apply: codexPlusWeixinDesktopSyncExtension/);
+  const rspackStart = assembled.indexOf("  let codexRspackRuntimeFound = null;");
+  const rspackExportsStart = assembled.indexOf("  function codexRspackModuleExports(", rspackStart);
+  const rspackEnd = assembled.indexOf("\n  }", rspackExportsStart) + "\n  }".length;
+  assert.ok(rspackStart >= 0 && rspackExportsStart > rspackStart && rspackEnd > rspackExportsStart,
+    "the distributed renderer contains the rspack runtime helpers");
+  const rspackHelpers = assembled.slice(rspackStart, rspackEnd).replace("await import(src)", "await importWebpackEntry(src)");
   const start = assembled.indexOf("  function codexPlusWeixinDesktopSyncExtension(");
   const end = assembled.indexOf("\n  }", start) + "\n  }".length;
   vm.runInContext(`let codexPlusWeixinSyncHeartbeat = null;
-    ${source.replace("await import(src)", "await importWebpackEntry(src)")}
+    ${rspackHelpers}
+    ${source}
     ${assembled.slice(start, end)}
     window.install = codexPlusWeixinDesktopSyncExtension;
     window.heartbeat = () => codexPlusWeixinSyncHeartbeat?.();`, context);
