@@ -661,7 +661,7 @@ impl Store {
                 partial = true;
                 break;
             }
-            if shell && let Some((started, id)) = exec_receipt(&output) {
+            if shell && let Some((started, id)) = output.as_str().and_then(exec_receipt) {
                 if started {
                     let observed = id.parse::<u64>().ok().map(|id| id.to_string());
                     if process.is_some() && process != observed {

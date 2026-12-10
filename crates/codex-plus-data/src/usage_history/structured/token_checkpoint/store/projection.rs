@@ -2332,26 +2332,13 @@ impl Store {
             }
             Ok(())
         };
-        let count: usize = read.query_row("SELECT count(*) FROM token_resolved", [], |r| r.get(0))?;
-        if timestamps.len() >= count {
-            // 一元 + 阻止 SQLite 将密集核验重新规划成时间索引逐点回表。
-            let times = serde_json::to_string(timestamps)?;
-            let mut statement = read.prepare_cached(
-                "SELECT event_id, json_extract(CAST(payload AS TEXT), '$.legacy_identity.id')
-                 FROM token_resolved
-                 WHERE day >= (SELECT precise_from FROM token_revision)
-                 AND +timestamp_ms IN (SELECT value FROM json_each(?1))",
-            )?;
-            return visit_rows(statement.query([times])?);
-        }
         let mut statement = read.prepare_cached(
             "SELECT event_id, json_extract(CAST(payload AS TEXT), '$.legacy_identity.id')
              FROM token_resolved
-             WHERE timestamp_ms = ?1 AND day >= (SELECT precise_from FROM token_revision)",
+             WHERE timestamp_ms IN (SELECT value FROM json_each(?1))
+               AND day >= (SELECT precise_from FROM token_revision)",
         )?;
-        for timestamp in timestamps {
-            visit_rows(statement.query([timestamp])?)?;
-        }
+        visit_rows(statement.query([serde_json::to_string(timestamps)?])?)?;
         Ok(())
     }
 
@@ -2363,14 +2350,14 @@ impl Store {
         let mut statement = read.prepare_cached(
             "SELECT r.event_id, s.session, r.payload FROM token_resolved r
              JOIN token_sessions s ON s.id = r.session_id
-             WHERE r.timestamp_ms = ?1 AND r.day >= (SELECT precise_from FROM token_revision)",
+             WHERE r.timestamp_ms IN (SELECT value FROM json_each(?1))
+               AND r.day >= (SELECT precise_from FROM token_revision)
+             ORDER BY r.timestamp_ms",
         )?;
-        for timestamp in timestamps {
-            let mut rows = statement.query([timestamp])?;
-            while let Some(row) = rows.next()? {
-                let event: Observation = serde_json::from_slice(row.get_ref(2)?.as_blob()?)?;
-                visit(event.into_event(row.get_ref(0)?.as_blob()?.try_into()?, row.get(1)?)?);
-            }
+        let mut rows = statement.query([serde_json::to_string(timestamps)?])?;
+        while let Some(row) = rows.next()? {
+            let event: Observation = serde_json::from_slice(row.get_ref(2)?.as_blob()?)?;
+            visit(event.into_event(row.get_ref(0)?.as_blob()?.try_into()?, row.get(1)?)?);
         }
         Ok(())
     }
@@ -2380,47 +2367,26 @@ impl Store {
         affected: BTreeMap<NaiveDate, HashSet<String>>,
         overlay: &EvidenceOverlay,
     ) -> Result<BTreeMap<NaiveDate, HashMap<String, Vec<DayGroup>>>> {
+        let mut statement = read.prepare_cached(
+            "SELECT r.event_id, r.payload FROM token_resolved r
+             JOIN token_sessions s ON s.id = r.session_id
+             WHERE s.session = ?1 AND r.day = ?2 AND r.day >= (SELECT precise_from FROM token_revision)",
+        )?;
         let mut days = BTreeMap::new();
         for (day, sessions) in affected {
-            let midnight = |day: NaiveDate| {
-                Local
-                    .from_local_datetime(&day.and_time(NaiveTime::MIN))
-                    .earliest()
-                    .map(|at| at.timestamp_millis())
-                    .context("historical date has no local midnight")
-            };
-            let end = day.succ_opt().context("historical date overflow")?;
-            let query = Query::parse(&json!({"from":day.to_string(),"to":day.to_string()}), day)
-                .expect("historical day query");
-            let mut groups = HashMap::<String, Groups>::new();
-            Self::visit_committed(
-                read,
-                midnight(day)?,
-                midnight(end)?,
-                Some(&query),
-                false,
-                |mut event| {
-                    if sessions.contains(&event.session) {
-                        overlay.apply(&mut event);
-                        let key = group_key(&event);
-                        let totals = DayTotals::from_event(&event);
-                        groups
-                            .entry(event.session)
-                            .or_default()
-                            .entry(key)
-                            .or_default()
-                            .merge(totals);
-                    }
-                    Ok(())
-                },
-            )?;
-            let grouped = sessions
-                .into_iter()
-                .map(|session| {
-                    let values = groups.remove(&session).map(day_groups).unwrap_or_default();
-                    (session, values)
-                })
-                .collect();
+            let date = day.to_string();
+            let mut grouped = HashMap::new();
+            for session in sessions {
+                let mut groups = Groups::default();
+                let mut rows = statement.query(params![session, date])?;
+                while let Some(row) = rows.next()? {
+                    let entry: Observation = serde_json::from_slice(row.get_ref(1)?.as_blob()?)?;
+                    let mut event = entry.into_event(row.get_ref(0)?.as_blob()?.try_into()?, session.clone())?;
+                    overlay.apply(&mut event);
+                    groups.entry(group_key(&event)).or_default().merge(DayTotals::from_event(&event));
+                }
+                grouped.insert(session, day_groups(groups));
+            }
             days.insert(day, grouped);
         }
         Ok(days)

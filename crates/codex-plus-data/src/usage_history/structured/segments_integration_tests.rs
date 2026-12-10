@@ -97,6 +97,9 @@ impl SegmentFixture {
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         let mut state = FileState::default();
         let mut budget = index_budget::Budget::new(std::iter::empty());
+        assert!(!state.read_with_budget(&file, cutoff, &mut budget).unwrap());
+        assert!(state.events.is_empty());
+        let mut budget = index_budget::Budget::new(std::iter::empty());
         assert!(state.read_with_budget(&file, cutoff, &mut budget).unwrap());
         (file, state)
     }

@@ -435,6 +435,8 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     let mut state = FileState::default();
     let mut budget = index_budget::Budget::new(std::iter::empty());
     assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+    let mut budget = index_budget::Budget::new(std::iter::empty());
+    assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
     assert!(state.skipping);
     assert!(state.reader.is_none());
     assert_eq!(state.pending.capacity(), 0);

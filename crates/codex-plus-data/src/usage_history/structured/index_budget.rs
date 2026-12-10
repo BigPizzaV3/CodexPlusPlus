@@ -28,22 +28,25 @@ impl PendingLine {
         self.bytes.capacity()
     }
 
-    pub(super) fn try_extend(&mut self, part: &[u8]) -> bool {
-        let Some(length) = self.bytes.len().checked_add(part.len()) else {
+    pub(super) fn try_extend(&mut self, part: &[u8], limit: usize) -> bool {
+        let length = self.bytes.len() + part.len();
+        if length > limit {
             return false;
-        };
+        }
         if length <= self.bytes.capacity() {
             self.bytes.extend_from_slice(part);
             return true;
         }
-        if !Self::reserve(length) {
+        // 按倍数扩容，避免每个读块都复制整个待处理行。
+        let capacity = length.max(self.bytes.capacity() * 2).min(limit);
+        if !Self::reserve(capacity) {
             return false;
         }
         let mut pending = Self {
             bytes: Vec::new(),
-            reserved: length,
+            reserved: capacity,
         };
-        if pending.bytes.try_reserve_exact(length).is_err() {
+        if pending.bytes.try_reserve_exact(capacity).is_err() {
             return false;
         }
         let capacity = pending.bytes.capacity();
@@ -182,9 +185,9 @@ impl Budget {
         self.read_limit(state) > 0
     }
 
-    pub(super) fn can_buffer(&self, state: &FileState, length: usize) -> bool {
-        length.saturating_sub(state.pending.capacity())
-            <= self.memory_left(state).saturating_sub(LINE_OVERHEAD)
+    pub(super) fn buffer_limit(&self, state: &FileState) -> usize {
+        (state.pending.capacity() + self.memory_left(state).saturating_sub(LINE_OVERHEAD))
+            .min(super::MAX_LINE)
     }
 
     pub(super) fn can_accept_activity(&self, state: &FileState) -> bool {
@@ -874,11 +877,13 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let path = fixture(temp.path(), "ignored-oversized", compressed, &text);
             let mut state = FileState::default();
-            assert!(
+            let mut read = || {
                 state
                     .read_with_budget(&path, cutoff(), &mut Budget::new(std::iter::empty()))
                     .unwrap()
-            );
+            };
+            assert!(!read());
+            assert!(read());
             assert!(!state.activity_truncated);
             assert_eq!(state.issues, 0);
             assert_eq!(state.events.len(), 2);
@@ -1554,6 +1559,7 @@ mod tests {
         let mut state = FileState::default();
         let mut budget = Budget::new(std::iter::empty());
         budget.read_left = (text.len() + super::super::MAX_LINE + 8) as u64;
+        budget.source_left = budget.read_left;
         assert!(
             !state
                 .read_with_budget(&path, cutoff(), &mut budget)
@@ -1673,10 +1679,11 @@ mod tests {
         state.events.shrink_to_fit();
         assert!(
             state.pending.try_extend(
-                &json!({"type":"event_msg", "timestamp":timestamp,
+                json!({"type":"event_msg", "timestamp":timestamp,
             "payload":{"type":"item_completed"}})
                 .to_string()
-                .into_bytes()
+                .as_bytes(),
+                super::super::MAX_LINE,
             )
         );
         Meter::new(&state).refresh(&mut state, 0);
@@ -1688,9 +1695,25 @@ mod tests {
         assert!(
             state
                 .pending
-                .try_extend(token_row(2, &timestamp).to_string().as_bytes())
+                .try_extend(token_row(2, &timestamp).to_string().as_bytes(), super::super::MAX_LINE)
         );
         assert!(!budget.accept_line(&state, &state.pending));
         assert!(!budget.can_skip_activity_line(&state, &state.pending));
+    }
+
+    #[test]
+    fn pending_line_grows_geometrically_without_exceeding_its_limit() {
+        let mut line = PendingLine::default();
+        let chunk = [b'x'; 8192];
+        let limit = chunk.len() * 256;
+        let mut allocations = 0;
+        for _ in 0..256 {
+            let previous = line.capacity();
+            assert!(line.try_extend(&chunk, limit));
+            allocations += usize::from(line.capacity() != previous);
+        }
+        assert_eq!(line.len(), limit);
+        assert!(allocations <= 9);
+        assert!(!line.try_extend(b"\n", limit));
     }
 }
