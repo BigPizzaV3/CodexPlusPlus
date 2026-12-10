@@ -2205,6 +2205,7 @@ struct FileState {
     reader: Option<index_budget::ReadCursor>,
     retained_charge: usize,
     pending: index_budget::PendingLine,
+    oversized: Option<oversized::Spool>,
     skipping: bool,
     skip_activity: bool,
     activity_truncated: bool,
@@ -4106,7 +4107,7 @@ impl FileState {
         };
         meter.refresh(self, cursor_bytes);
         if self.stamp == Some(stamp) && self.reader.is_none() && !self.resume_pending {
-            return Ok(self.pending.is_empty() && !self.skipping);
+            return Ok(self.committed_offset() == self.offset && !self.skipping);
         }
         if self.stamp.is_some_and(|old| {
             old != stamp
@@ -4166,8 +4167,10 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if self.pending.last() == Some(&b'\n') {
-                    if !self.accept_pending_line(cutoff, budget, &mut meter) {
+                if self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|spool| spool.complete)
+                {
+                    if !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)? {
                         return Ok(false);
                     }
                 }
@@ -4177,15 +4180,21 @@ impl FileState {
                 let bytes = input.fill_buf()?;
                 if bytes.is_empty() {
                     if compressed {
+                        if let Some(spool) = &mut self.oversized {
+                            spool.complete = true;
+                            continue;
+                        }
                         if !self.pending.is_empty()
-                            && !self.accept_pending_line(cutoff, budget, &mut meter)
+                            && !self
+                                .accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
                         {
                             return Ok(false);
                         }
                         self.skipping = false;
                     }
-                    waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
-                    return Ok(self.pending.is_empty() && !self.skipping);
+                    let complete = self.committed_offset() == self.offset && !self.skipping;
+                    waiting_for_append = !compressed && !complete;
+                    return Ok(complete);
                 }
                 let length = bytes
                     .iter()
@@ -4197,19 +4206,28 @@ impl FileState {
                 }
                 let part = &bytes[..length];
                 let complete = part.last() == Some(&b'\n');
-                if !self.skipping {
-                    if self.pending.len() + part.len() <= MAX_LINE {
-                        if !self.pending.try_extend(part) {
-                            return Ok(false);
-                        }
+                if let Some(spool) = &mut self.oversized {
+                    spool.extend(part)?;
+                } else if !self.skipping
+                    && (self.pending.len() + part.len() > MAX_LINE
+                        || !self.pending.try_extend(part))
+                {
+                    if self
+                        .pending
+                        .iter()
+                        .chain(part)
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_none_or(|b| *b == b'{')
+                    {
+                        let mut spool = oversized::Spool::new(&self.pending, compressed)?;
+                        spool.extend(part)?;
+                        self.oversized = Some(spool);
                     } else {
-                        let affects_usage = oversized::may_affect_usage(&self.pending);
-                        self.issues += usize::from(affects_usage);
-                        self.activity_truncated |= !affects_usage;
+                        self.issues += 1;
                         self.pending_response = None;
-                        self.pending.clear();
                         self.skipping = true;
                     }
+                    self.pending.clear();
                 }
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
@@ -4259,21 +4277,64 @@ impl FileState {
 
     fn accept_pending_line(
         &mut self,
+        path: &Path,
+        compressed: bool,
         cutoff: NaiveDate,
         budget: &index_budget::Budget,
         meter: &mut index_budget::Meter,
-    ) -> bool {
-        let accepted = budget.accept_line(self);
-        let skip_for_memory = !accepted && budget.can_skip_activity_line(self);
-        if !accepted && !skip_for_memory {
-            if !budget.line_exceeds_budget(self) {
-                return false;
+    ) -> io::Result<bool> {
+        if self.oversized.is_none() && !budget.accept_line(self, &self.pending) {
+            if budget.event_blocked(self, &self.pending) {
+                return Ok(false);
             }
-            // 即使空索引也无法容纳的行不能无限重试；标记不完整并继续后续记录。
-            self.pending_response = None;
-            self.pending.clear();
-            self.issues += 1;
+            if self.pending.len() > index_budget::LINE_OVERHEAD
+                || budget.line_exceeds_budget(self, &self.pending)
+            {
+                // 先去掉正文开销，再按保留元数据重新申请索引配额。
+                self.oversized = Some(oversized::Spool::new(&self.pending, compressed)?);
+                self.pending.clear();
+            } else if !budget.can_skip_activity_line(self, &self.pending) {
+                return Ok(false);
+            }
+        }
+        if let Some(spool) = &mut self.oversized {
+            let physical_bytes = spool.bytes;
+            let skill_output = |id: &str| {
+                self.exec_polls.contains_key(id)
+                    || self.calls.get(id).is_some_and(|call| {
+                        call.payload["arguments"]["skillNames"]
+                            .as_array()
+                            .is_some_and(|names| !names.is_empty())
+                    })
+            };
+            let line = spool.finish(
+                path,
+                self.offset,
+                self.stamp.unwrap().2,
+                &self.session,
+                skill_output,
+            )?;
+            // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
+            meter.refresh(self, index_budget::CURSOR_BYTES);
+            let accepted = budget.accept_line(self, &line);
+            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &line);
+            if !accepted && !skip_for_memory {
+                if !budget.line_exceeds_budget(self, &line) {
+                    self.oversized.as_mut().unwrap().defer(line);
+                    meter.refresh(self, index_budget::CURSOR_BYTES);
+                    return Ok(false);
+                }
+                self.pending_response = None;
+                self.issues += 1;
+            } else {
+                self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
+                self.skip_executions = !budget.can_accept_execution(self);
+                self.accept_record(&line, cutoff, physical_bytes, true);
+            }
+            self.oversized = None;
         } else {
+            let accepted = budget.accept_line(self, &self.pending);
+            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &self.pending);
             let line = std::mem::take(&mut self.pending);
             self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
             self.skip_executions = !budget.can_accept_execution(self);
@@ -4281,10 +4342,22 @@ impl FileState {
         }
         self.skipping = false;
         meter.refresh(self, index_budget::CURSOR_BYTES);
-        true
+        Ok(true)
+    }
+
+    fn committed_offset(&self) -> u64 {
+        self.offset
+            - self
+                .oversized
+                .as_ref()
+                .map_or(self.pending.len() as u64, |spool| spool.bytes)
     }
 
     fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
+        self.accept_record(line, cutoff, line.len() as u64, false);
+    }
+
+    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64, projected: bool) {
         if self.identity_conflict {
             return;
         }
@@ -4381,13 +4454,8 @@ impl FileState {
                     self.issues += 1;
                     return;
                 }
-                receipt.rollout_position = ordinal.map(|ordinal| {
-                    (
-                        ordinal,
-                        self.offset.saturating_sub(line.len() as u64),
-                        self.offset,
-                    )
-                });
+                receipt.rollout_position =
+                    ordinal.map(|ordinal| (ordinal, self.offset.saturating_sub(line_bytes), self.offset));
                 self.events.push(receipt);
                 self.terminal_receipt_count += 1;
             }
@@ -4423,11 +4491,12 @@ impl FileState {
                 .timestamp
                 .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
             {
-                let position = execution_detail::Position::at_end(self.offset, line.len());
-                let recent = at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
+                let position = execution_detail::Position::at_end(self.offset, line_bytes);
+                let recent =
+                    at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
                 let at = at.timestamp_millis();
                 if item.is_output() || item.is_poll() {
-                    executions::accept_receipt(self, &item, at, now, position);
+                    executions::accept_receipt(self, &item, at, now, position, projected);
                 } else if recent {
                     if !self.skip_executions
                         && let Some(call) = executions::Observation::capture(
@@ -4598,7 +4667,7 @@ impl FileState {
                 }
                 if self.execution_header.is_none() {
                     self.execution_header =
-                        execution_detail::Position::at_end(self.offset, line.len());
+                        execution_detail::Position::at_end(self.offset, line_bytes);
                 }
                 self.session = id;
                 self.role = role.into();
@@ -4731,7 +4800,7 @@ impl FileState {
         }
         if envelope.kind == "response_item" && date >= cutoff {
             if !inherited {
-                self.accept_tool(payload, timestamp, date);
+                self.accept_tool(payload, timestamp, date, projected);
             }
             return;
         }
@@ -4767,13 +4836,8 @@ impl FileState {
         let delta = total.usage_delta(self.previous, last);
         self.previous = Some(total);
         self.previous_cache_accounting = cumulative;
-        let rollout_position = ordinal.map(|ordinal| {
-            (
-                ordinal,
-                self.offset.saturating_sub(line.len() as u64),
-                self.offset,
-            )
-        });
+        let rollout_position =
+            ordinal.map(|ordinal| (ordinal, self.offset.saturating_sub(line_bytes), self.offset));
         if date < cutoff {
             if let Some(position) = rollout_position {
                 self.expired_count = Some((position, total));
@@ -4900,7 +4964,7 @@ impl FileState {
         });
     }
 
-    fn accept_tool(&mut self, mut payload: Value, timestamp: String, date: NaiveDate) {
+    fn accept_tool(&mut self, mut payload: Value, timestamp: String, date: NaiveDate, projected: bool) {
         let Some(id) = payload["call_id"]
             .as_str()
             .or_else(|| payload["id"].as_str())
@@ -4941,7 +5005,9 @@ impl FileState {
             if !mcp && !tool_receipts::may_read_skill(name) {
                 return;
             }
-            payload = tool_receipts::call(&payload);
+            if !projected {
+                payload = tool_receipts::call(&payload);
+            }
             if let Some(observation) = self.execution_calls.last_mut() {
                 observation.classify_skill(&id, &timestamp, &payload);
             }
@@ -5043,7 +5109,9 @@ impl FileState {
                     .insert(session, ExecSkill { call, evidence });
                 return;
             }
-            payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
+            if !projected {
+                payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
+            }
             let id = call.payload["call_id"]
                 .as_str()
                 .or_else(|| call.payload["id"].as_str())
