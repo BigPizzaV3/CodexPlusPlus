@@ -1333,10 +1333,9 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn find_codex_processes() -> Vec<u32> {
-    let processes: Vec<_> = crate::windows_integration::enumerate_processes()
-        .into_iter()
-        .filter(|process| crate::app_paths::is_supported_app_executable_name(&process.exe_file))
-        .collect();
+    let processes = crate::windows_integration::enumerate_processes_matching(
+        crate::app_paths::is_supported_app_executable_name,
+    );
     find_codex_processes_from_snapshot(&processes)
 }
 

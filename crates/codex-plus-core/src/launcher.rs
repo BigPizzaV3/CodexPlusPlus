@@ -1220,6 +1220,11 @@ where
     }
 }
 
+/// 供 launcher 激活已有实例等路径复用：按设置对齐 `~/.codex` 并确保兼容服务在线（#3618）。
+pub async fn ensure_chatgpt_compat_reconciled(home: &Path, settings: &BackendSettings) {
+    reconcile_chatgpt_compat(home, settings).await;
+}
+
 /// 按开关对齐兼容服务：写入 / 还原 `~/.codex`，起 / 停本地服务。只记日志，不返回错误。
 async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
     // 当前供应商用不了本地账号：设置也退回「不登录」，不再每次启动都试着写、再被拒。
@@ -1851,12 +1856,11 @@ impl LaunchHooks for DefaultLaunchHooks {
                 }
             };
             let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
-            // 兼容服务的后端地址和证书用 `open --env` 传给 Codex；必须放在 `--args` 之前，
-            // 之后的内容会原样变成 Codex 的命令行参数。
-            let env_args: Vec<String> = launch_extra_env
-                .iter()
-                .flat_map(|(key, value)| ["--env".to_string(), format!("{key}={value}")])
-                .collect();
+            let no_proxy_env = crate::proxy::codex_launch_no_proxy_env();
+            // 兼容服务的后端地址/证书与回环直连 NO_PROXY 都必须用 `open --env` 传给目标 `.app`
+            // （macOS LaunchServices 不会把 `open` 进程自身环境透传给拉起的应用，#3618）；
+            // `--env` 必须放在 `--args` 之前，之后的内容会原样变成 Codex 的命令行参数。
+            let env_args = macos_open_env_args(&launch_extra_env, &no_proxy_env);
             if let Some(index) = command.iter().position(|part| part == "--args") {
                 command.splice(index..index, env_args);
             }
@@ -1865,8 +1869,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                 .ok_or_else(|| anyhow::anyhow!("macOS open command is empty"))?;
             let child = Command::new(executable)
                 .args(&command[1..])
-                // `open` 会把自身环境带给新启动的应用：回环地址不走系统代理（issue #3131）。
-                .envs(crate::proxy::codex_launch_no_proxy_env())
+                .envs(no_proxy_env)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -8336,6 +8339,27 @@ pub fn build_macos_open_command(
     command
 }
 
+/// 组装传给 macOS `open --env` 的环境变量参数（#3618）：
+/// 兼容服务与回环直连 `NO_PROXY` / `no_proxy` 都要走 `--env`，避免系统代理拦截 `localhost:8000`。
+pub(crate) fn macos_open_env_args(
+    launch_extra_env: &[(&str, String)],
+    no_proxy_env: &[(&str, String)],
+) -> Vec<String> {
+    let mut args = Vec::with_capacity((launch_extra_env.len() + no_proxy_env.len()) * 2);
+    for (key, value) in launch_extra_env {
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    for (key, value) in no_proxy_env {
+        if launch_extra_env.iter().any(|(existing, _)| existing == key) {
+            continue;
+        }
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args
+}
+
 pub fn build_macos_cleanup_command(
     app_dir: &Path,
     policy: MacosCleanupPolicy,
@@ -11408,6 +11432,29 @@ mod injection_budget_tests {
             "{} 次尝试只应记少量日志，实际 {} 条",
             outcome.attempts,
             logged.len()
+        );
+    }
+
+    #[test]
+    fn macos_open_env_args_passes_no_proxy_and_compat_env_before_args() {
+        let extra = vec![
+            ("CODEX_API_BASE_URL", "https://localhost:8000/backend-api".to_string()),
+        ];
+        let no_proxy = vec![
+            ("NO_PROXY", "localhost,127.0.0.1,::1".to_string()),
+            ("no_proxy", "localhost,127.0.0.1,::1".to_string()),
+        ];
+        let env_args = super::macos_open_env_args(&extra, &no_proxy);
+        assert_eq!(
+            env_args,
+            vec![
+                "--env",
+                "CODEX_API_BASE_URL=https://localhost:8000/backend-api",
+                "--env",
+                "NO_PROXY=localhost,127.0.0.1,::1",
+                "--env",
+                "no_proxy=localhost,127.0.0.1,::1",
+            ]
         );
     }
 }
