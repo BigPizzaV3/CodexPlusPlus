@@ -122,6 +122,22 @@ test("source capture failure keeps native creation working and blocks an inaccur
   await assert.rejects(api.source(conversation(), api.state.entries.get("side")), /source unavailable/);
 });
 
+test("slow or hung source capture times out instead of blocking native thread/fork (#3615)", async () => {
+  const { api, context } = harness({ post: () => new Promise(() => {}) });
+  let cleared = false;
+  context.setTimeout = (fn: () => void) => { queueMicrotask(fn); return 42; };
+  context.clearTimeout = () => { cleared = true; };
+  let sends = 0;
+  const result = await api.send({ hostId: "local" }, "thread/fork", { threadId: "parent", ephemeral: true }, async () => {
+    sends += 1;
+    return { thread: { id: "side" } };
+  });
+  assert.equal(result.thread.id, "side");
+  assert.equal(sends, 1, "采源超时后必须放行原生旁支创建");
+  assert.equal(cleared, true);
+  await assert.rejects(api.source(conversation(), api.state.entries.get("side")), /超时/);
+});
+
 test("does not capture remote forks or ordinary provider requests", async () => {
   const { api, calls } = harness();
   let sends = 0;
@@ -373,4 +389,129 @@ test("failed or mismatched project assignment retains the side and reuses the sa
     assert.match(calls.at(-1).toast[0], /project service unavailable|项目归属校验失败|无法登记项目归属/);
     assert.ok(api.state.entries.has("side"));
   }
+});
+
+// ---- Codex 26.1201+（rspack）：管理器在 RPC 另一侧 ----
+
+function rpcStub(conversations: Record<string, any>, extra: Record<string, any> = {}) {
+  const calls: string[] = [];
+  const stub: any = {
+    getConversation: async (id: string) => { calls.push(`getConversation:${id}`); return conversations[id] ?? null; },
+    getThreadExecutionState: async () => ({ inProgress: false }),
+    sendRequest: async (method: string) => {
+      calls.push(method);
+      if (method === "thread/read") return { thread: { id: "saved", ephemeral: false, path: "/saved.jsonl",
+        turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }] } };
+      return {};
+    },
+    setThreadTitle: async (id: string, title: string) => { calls.push(`title:${id}:${title}`); },
+    refreshRecentConversations: async () => { calls.push("refreshRecentConversations"); return 1; },
+    getForkTitleEntries: async () => [
+      { conversationId: "parent", forkedFromId: null, title: "需求讨论" },
+      { conversationId: "parent", forkedFromId: null, title: "需求讨论" },
+    ],
+    ...extra,
+  };
+  return { stub, calls };
+}
+
+function membershipStore(initial: { assignments: Record<string, any>; projectlessThreadIds: string[] }) {
+  const writes: any[] = [];
+  return {
+    writes, value: initial,
+    store: {
+      readMemberships: async () => JSON.parse(JSON.stringify(initial)),
+      setAssignment: async ({ threadId, assignment }: any) => { writes.push(["assignment", threadId]); initial.assignments[threadId] = assignment; },
+      setProjectless: async ({ threadId, projectless }: any) => {
+        writes.push(["projectless", threadId]);
+        if (projectless) initial.projectlessThreadIds.push(threadId);
+      },
+    },
+  };
+}
+
+test("rspack: turns read the bare turnHistory snapshot the RPC manager returns", () => {
+  const { api } = harness();
+  const c: any = { ...conversation(), turns: undefined };
+  c.turnHistory = { isComplete: true, generation: 0, entitiesByKey: { k1: { turnId: "t1", status: "completed", items: [] }, k0: { turnId: "t0", status: "completed", items: [] } },
+    islands: [{ entries: [{ value: "k0" }, { value: "k1" }] }] };
+  assert.equal(JSON.stringify(api.turns(c).map((t: any) => t.turnId)), '["t0","t1"]');
+  c.turnHistory.isComplete = false;
+  assert.throws(() => api.turns(c), /完整加载/);
+});
+
+test("rspack: the native V(scope, host) getter is found by its RPC marker and must be unique", () => {
+  const { api, context } = harness();
+  // 用 20-menu.js 里真实的工厂源码筛选函数。
+  const menu = readFileSync(new URL("../../../assets/inject/renderer-inject/20-menu.js", import.meta.url), "utf8");
+  const from = menu.indexOf("  function codexRspackModulesWithSource(");
+  vm.runInContext(menu.slice(from, menu.indexOf("  // RPC stub（如 appHost）", from)), context);
+  const marker = "AppServerManager RPC is unavailable for hostId:";
+  const factory = new Function("e", "t", "n", `/* ${marker} */`);
+  const getter = new Function("scope", "host", `return scope.forHost(host); /* ${marker} */`);
+  const big = new Function("scope", "host", `return scope.forHost(host); /* ${marker} ${"x".repeat(5000)} */`);
+  const rt: any = { c: { a: { exports: { V: getter, big, other: () => 1 } }, z: { exports: { V: getter } } }, m: { a: factory, z: () => {} } };
+  assert.equal(api.rpcGetter(rt), getter, "只认千把字的小函数，带 .forHost( 和标记");
+  api.state.rpcGetter = null;
+  rt.c.b = { exports: { W: new Function("s", "h", `return s.forHost(h); /* ${marker} */`) } }; rt.m.b = factory;
+  assert.equal(api.rpcGetter(rt), null, "候选不唯一时不猜");
+});
+
+test("rspack: a new side captures the parent at once and rejects a parent that changed after the fork", async () => {
+  for (const [latest, ok] of [[2500, true], [3000, false], [null, false]] as const) {
+    const posts: any[] = [];
+    const { api } = harness({ post: async (path, body) => {
+      posts.push({ path, body });
+      return { status: "ok", source_id: "parent", source_ref: { byte_length: 10, sha256: "pinned" }, latest_timestamp_ms: latest };
+    } });
+    api.capture({ ...conversation(), createdAt: 2000 });
+    api.capture({ ...conversation(), createdAt: 2000 });
+    const entry = api.state.entries.get("side");
+    await entry.capture;
+    assert.equal(posts.length, 1, "同一旁支只采一次");
+    assert.equal(JSON.stringify(posts[0].body), '{"host_id":"local","source_id":"parent","latest_timestamp":true}');
+    if (ok) {
+      assert.equal(JSON.stringify(entry.source.source_ref), '{"byte_length":10,"sha256":"pinned"}');
+      assert.equal(entry.source.latest_timestamp_ms, undefined);
+    } else {
+      assert.equal(entry.source, undefined);
+      await assert.rejects(api.source(conversation(), entry), /主历史已有变化/);
+    }
+  }
+});
+
+test("rspack: save awaits the RPC manager, copies project membership and refreshes natively", async () => {
+  for (const parentMembership of [
+    { assignments: { parent: { projectKind: "local", projectId: "p1" } }, projectlessThreadIds: [] as string[] },
+    { assignments: {}, projectlessThreadIds: ["parent"] },
+  ]) {
+    const { api, context, calls: toasts } = harness({ post: async () => ({ status: "ok", session_id: "saved", path: "/saved.jsonl" }) });
+    context.refreshRecentConversationsForHost = async () => assert.fail("26.1201 上旧的刷新入口不存在");
+    const members = membershipStore(parentMembership);
+    context.codexHostServices = async () => ({ threadProjectAssignments: members.store });
+    const { stub, calls } = rpcStub({ side: conversation(), parent: { id: "parent", title: "需求讨论" } });
+    const manager = api.rpcManager(stub);
+    api.state.manager = new WeakRef(manager);
+    api.state.entries.set("side", { source: { source_id: "parent", source_ref: { byte_length: 10, sha256: "pinned" } } });
+    await api.save("side");
+    assert.match(toasts.at(-1).toast[0], /^已保存为普通会话「需求讨论 \(2\)」/);
+    assert.ok(calls.includes("thread/resume") && calls.includes("thread/read"));
+    assert.ok(calls.includes("title:saved:需求讨论 (2)"));
+    assert.ok(calls.includes("refreshRecentConversations"));
+    const saved = members.value;
+    if (parentMembership.projectlessThreadIds.length) assert.ok(saved.projectlessThreadIds.includes("saved"));
+    else assert.equal(JSON.stringify(saved.assignments.saved), '{"projectKind":"local","projectId":"p1"}');
+  }
+});
+
+test("rspack: a membership that does not read back retains the side", async () => {
+  const { api, context, calls: toasts } = harness({ post: async () => ({ status: "ok", session_id: "saved", path: "/saved.jsonl" }) });
+  const members = membershipStore({ assignments: { parent: { projectKind: "local", projectId: "p1" } }, projectlessThreadIds: [] });
+  members.store.setAssignment = async () => {};
+  context.codexHostServices = async () => ({ threadProjectAssignments: members.store });
+  const { stub } = rpcStub({ side: conversation(), parent: { id: "parent", title: "需求讨论" } });
+  api.state.manager = new WeakRef(api.rpcManager(stub));
+  api.state.entries.set("side", { source: { source_id: "parent", source_ref: { byte_length: 10, sha256: "pinned" } } });
+  await api.save("side");
+  assert.equal(toasts.at(-1).toast[0], "新会话的项目归属校验失败，原旁支已保留");
 });

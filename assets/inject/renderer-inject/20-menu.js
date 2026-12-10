@@ -149,6 +149,109 @@
     return "";
   }
 
+  // Codex 26.1201 起前端从 Vite 换成 rspack：分块名变成纯数字（assets/<id>.<hash>.js、
+  // assets/async/<id>.<hash>.js），每个分块只导出 __rspack_esm_ids / __webpack_modules__，
+  // 不再有具名导出，上面按前缀找 asset 全部落空。入口里的运行时脚本导出 __webpack_require__，
+  // 它的 c 是已初始化的模块缓存（id -> { id, exports }）。前缀找不到时改从这里取模块。
+  // 只读已初始化的缓存，从不调用 __webpack_require__ 去运行还没跑过的模块工厂：
+  // 那样会提前触发 Codex 自己的初始化副作用。
+  let codexRspackRuntimeFound = null;
+  async function codexRspackRuntime() {
+    if (codexRspackRuntimeFound) return codexRspackRuntimeFound;
+    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
+      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
+      try {
+        const runtime = (await import(src)).__webpack_require__;
+        if (runtime && typeof runtime.c === "object" && typeof runtime.m === "object") {
+          codexRspackRuntimeFound = runtime;
+          return runtime;
+        }
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  // 已初始化模块的 exports 列表。exports 上的导出是活绑定 getter，模块还在求值时读会落进暂时性死区，
+  // 由读取方逐个 try。
+  function codexRspackModuleExports(runtime) {
+    const list = [];
+    for (const record of Object.values(runtime?.c || {})) {
+      const exports = record?.exports;
+      if (exports && (typeof exports === "object" || typeof exports === "function")) list.push(exports);
+    }
+    return list;
+  }
+
+  // 已初始化、且工厂源码满足 test 的模块：[{ id, exports, source }]。源码只做识别，不执行。
+  function codexRspackModulesWithSource(runtime, test) {
+    const found = [];
+    for (const [id, record] of Object.entries(runtime?.c || {})) {
+      const factory = runtime.m?.[id];
+      if (typeof factory !== "function" || !record?.exports) continue;
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(factory);
+      } catch {
+        continue;
+      }
+      if (test(source)) found.push({ id, exports: record.exports, source });
+    }
+    return found;
+  }
+
+  // RPC stub（如 appHost）这类代理对任何属性都返回值，会冒充调用方要找的每一种能力；
+  // 有的连 Function.prototype.toString 都会抛错。用一个不存在的属性名试一下，有值就是代理，不放进模块袋。
+  function codexRspackLooksLikeRpcStub(value) {
+    try {
+      return value.__codexPlusRpcStubProbe__ !== undefined;
+    } catch {
+      return true;
+    }
+  }
+
+  // 「模块袋」：把全部已初始化模块的导出摊平成一个对象，代替旧版的 app-shared-* / app-initial-* 等大分块。
+  // 调用方本来就按形状 / 源码特征识别（导出名每次构建都会重排），所以只需要 Object.values 能遍历到同样的值。
+  // 同一个值被多个模块重新导出时只保留一份：有调用方要求候选唯一。
+  // 异步分块加载后缓存里的模块会变多，所以按模块数判断要不要重建。读到暂时性死区的导出（模块还在求值，
+  // 或求值失败后永远停在死区）时最多每 5 秒重建一次，不让每轮扫描都重新摊平几万个导出。
+  const codexRspackModuleBagCache = new WeakMap();
+  const codexRspackIncompleteBagTtlMs = 5000;
+  function codexRspackModuleBag(runtime) {
+    const size = Object.keys(runtime.c).length;
+    const cached = codexRspackModuleBagCache.get(runtime);
+    if (cached && cached.size === size
+        && (cached.complete || Date.now() - cached.at < codexRspackIncompleteBagTtlMs)) return cached.bag;
+    const bag = Object.create(null);
+    const seen = new Set();
+    let complete = true;
+    for (const [id, record] of Object.entries(runtime.c)) {
+      const exports = record?.exports;
+      if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
+      let keys = [];
+      try {
+        keys = Object.keys(exports);
+      } catch {
+        continue;
+      }
+      for (const key of keys) {
+        let value;
+        try {
+          value = exports[key];
+        } catch {
+          complete = false;
+          continue;
+        }
+        if (!value || (typeof value !== "object" && typeof value !== "function") || seen.has(value)) continue;
+        seen.add(value);
+        if (codexRspackLooksLikeRpcStub(value)) continue;
+        bag[`${id}:${key}`] = value;
+      }
+    }
+    codexRspackModuleBagCache.set(runtime, { size, complete, at: Date.now(), bag });
+    return bag;
+  }
+
   // issue #1960：失败必须被记住。之前失败只是把 promise 从 map 里删掉，
   // 于是任何调用方下一次重试都会重新走 codexAppAssetUrlFromScriptText()，
   // 把全部 app asset（实测 121 个）重新 fetch 一遍再跑三条正则。
@@ -174,6 +277,12 @@
   }
 
   async function loadCodexAppModule(namePart) {
+    // 旧版按前缀能直接找到 asset 时照旧；新版 rspack 上前缀全部落空，改用模块袋。
+    // 模块袋不进下面的 promise 缓存（异步分块加载后要能看到新模块），也不记失败。
+    if (!codexServiceTierModulePromises.has(namePart) && !codexAppAssetUrl(namePart)) {
+      const runtime = await codexRspackRuntime();
+      if (runtime) return codexRspackModuleBag(runtime);
+    }
     if (!codexServiceTierModulePromises.has(namePart)) {
       const failure = codexAppModuleFailures.get(namePart);
       if (failure
@@ -287,6 +396,10 @@
   }
 
   async function loadAppServerRequestCandidates() {
+    // rspack 版（26.1201+）的 AppServerRequestClient 类和实例都不导出，模块袋里找不到；
+    // 这里也不能拿整袋导出去试（下面会对每个带 get 的对象调用 get()）。
+    // 新版的请求补丁全靠启动器断点捕获类后挂在原型上（installCodexAppServerClientPrototypePatch）。
+    if (await codexRspackRuntime()) return { modules: [], candidates: [], sources: [], discovery: "rspack" };
     const { modules, sources } = await loadAppServerRequestModules();
     const candidates = [];
     const seen = new Set();
@@ -392,15 +505,7 @@
         errors.push(`${assetPrefix}: ${error?.message || String(error)}`);
       }
     }
-    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
-      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
-      const { __webpack_require__: runtime } = await import(src);
-      for (const { exports } of Object.values(runtime?.c || {})) {
-        if (!exports || !Object.hasOwn(exports, "appServices") || !Object.hasOwn(exports, "setAppServices")) continue;
-        const services = exports.appServices;
-        if (typeof services?.settings?.readAll === "function" && typeof services.settings.write === "function") return services;
-      }
-    }
+    // rspack 版（26.1201+）由上面的模块袋覆盖：宿主服务是 appServices 导出。
     throw new Error(`Codex 宿主服务不可用 (${errors.join("; ")})`);
   }
 

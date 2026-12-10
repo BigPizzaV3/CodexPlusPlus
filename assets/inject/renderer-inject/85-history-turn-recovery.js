@@ -47,10 +47,21 @@
       && typeof signal.resolve === "function" && typeof signal.read === "function" ? signal : null;
   }
 
+  // Codex 26.1201 起（rspack）会话管理器挪到 RPC 另一侧：渲染进程里没有带 `Missing default AppServerManager`
+  // 守卫的 raw manager family，也拿不到 pagination.itemPagination / updateConversationState；
+  // 轮次条目改由原生分页加载（historyMode: "paginated"），RPC 快照里的轮次连 itemsPagination 都没有。
+  // 这里明确停用并报告原因，不再按旧接口去找（也不碰页面）。
+  // 旧版能按前缀找到 app-initial，同步短路，不多等一拍（导航取消依赖同步读取目标会话）。
+  function historyTurnRecoveryMaybeRspack() {
+    return typeof codexRspackRuntime === "function" && !codexAppAssetUrl("app-initial-");
+  }
+
   async function discoverHistoryTurnRecoveryApi() {
     const module = await loadOptionalCodexAppModule("app-initial-");
     if (!module) return null;
     const url = codexAppAssetUrl("app-initial-") || await codexAppAssetUrlFromScriptText("app-initial-");
+    // rspack 版（26.1201+）拿到的是模块袋，没有 app-initial 源码可解析；管理器也已挪到主进程，不在这里接管。
+    if (!url) return null;
     const parsed = new URL(url);
     if (parsed.protocol !== "app:" || parsed.hostname !== "-" || !/^\/assets\/app-initial-[^/]+\.js$/.test(parsed.pathname)) return null;
     const controller = new AbortController();
@@ -219,6 +230,9 @@
     ledger.flight = state;
     const deadline = Date.now() + 12000;
     try {
+      if (historyTurnRecoveryMaybeRspack() && await codexRspackRuntime().catch(() => null)) {
+        return { ...result, status: "unavailable", reason: "native_history_paginated" };
+      }
       const target = historyTurnRecoveryTarget();
       if (!target) return { ...result, reason: document.hidden ? "window_hidden"
         : /[?&]initialRoute=/.test(window.location.search) ? "unsupported_window" : "no_local_thread" };

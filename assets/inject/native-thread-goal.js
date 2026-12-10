@@ -99,7 +99,8 @@
       if (typeof value !== "function") continue;
       try {
         const source = Function.prototype.toString.call(value);
-        if (source.includes(".getConversation(") && source.includes(".find(")
+        // 原生 getter 是几百字符的小函数；rspack 版（26.1201+）的模块袋里有整类定义也带这些片段，按体量排除。
+        if (source.length < 2000 && source.includes(".getConversation(") && source.includes(".find(")
             && source.includes(".get(") && source.includes("return null")) getters.add(value);
       } catch {}
     }

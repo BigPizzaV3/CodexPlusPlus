@@ -562,6 +562,11 @@
     const patch = async () => {
       try {
         const { modules, candidates, sources, discovery } = await loadAppServerRequestCandidates();
+        if (discovery === "rspack") {
+          // rspack 版没有可打补丁的导出实例；插件请求改写在原型补丁的 sendRequest 里一并处理。
+          pluginMarketplaceRequestPatchDisabled = true;
+          return;
+        }
         let patchedCount = 0;
         for (const candidate of candidates) {
           if (patchPluginMarketplaceRequestClient(candidate)) patchedCount += 1;
@@ -832,8 +837,18 @@
     const values = Object.values(module || {});
     const getters = values.filter((value) => {
       if (typeof value !== "function") return false;
-      const source = Function.prototype.toString.call(value);
-      return source.includes("AppServerManager RPC is not connected") && /\.forHost\(/.test(source);
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(value);
+      } catch {
+        return false;
+      }
+      if (!/\.forHost\(/.test(source)) return false;
+      if (source.includes("AppServerManager RPC is not connected")) return true;
+      // 26.1201（rspack）：getter(scope, hostId) 先 forHost，失败时报 unavailable for hostId，返回跨进程 RPC stub。
+      // 模块袋里还有别的大函数带这句报错，按参数个数和体量收窄，避免盲调。
+      return value.length === 2 && source.length < 4000
+        && source.includes("AppServerManager RPC is unavailable for hostId:");
     });
     if (!getters.length) return null;
     for (const row of sessionRows(true)) {
@@ -2020,6 +2035,39 @@
     }) || null;
   }
 
+  // 把宿主服务包成旧版状态 API 的调用形状：call(method, { params: { key, value } })。
+  // 宿主服务的成员是 RPC stub，返回的操作对象可能带 Symbol.dispose，用完释放。
+  function codexStateCallFromHostServices(host) {
+    const state = host?.applicationState;
+    const settings = host?.settings;
+    if (typeof state?.read !== "function" || typeof state?.write !== "function") return null;
+    const settle = async (operation) => {
+      try {
+        return await operation;
+      } finally {
+        try { operation?.[Symbol.dispose]?.(); } catch {}
+      }
+    };
+    return async (method, request) => {
+      const key = request?.params?.key;
+      const value = request?.params?.value;
+      switch (method) {
+        case "get-global-state":
+          return await settle(state.read(key));
+        case "set-global-state":
+          return await settle(state.write(key, value));
+        case "get-setting": {
+          const all = await settle(settings.readAll());
+          return { value: all?.values?.[key] };
+        }
+        case "set-setting":
+          return await settle(settings.write(key, value));
+        default:
+          throw new Error(`Codex 宿主服务不支持状态方法 ${method}`);
+      }
+    };
+  }
+
   async function codexStateApi() {
     codexStateApiPromise = codexStateApiPromise || (async () => {
       const errors = [];
@@ -2034,6 +2082,15 @@
         } catch (error) {
           errors.push(`${assetPrefix}: ${error?.message || String(error)}`);
         }
+      }
+      // rspack 版（26.1201+）不再有 get-global-state 状态函数，全局状态改由宿主服务
+      // applicationState 读写（原生同样是 read(key) -> { value }、write(key, value) -> { success }）。
+      try {
+        const call = codexStateCallFromHostServices(await codexHostServices());
+        if (call) return call;
+        errors.push("host services: applicationState unavailable");
+      } catch (error) {
+        errors.push(`host services: ${error?.message || String(error)}`);
       }
       throw new Error(`Codex 状态 API 不可用 (${errors.join("; ")})`);
     })();

@@ -6989,7 +6989,7 @@ async fn launch_packaged_multi_instance(
 }
 
 /// 包上下文兜底启动后等待调试端口就绪的上限。超过即报错，不再进入 90 秒注入预算。
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// AUMID 激活后的观察：直到调试端口就绪、确认激活进程秒退、或验证窗口耗尽（issue #2700）。
@@ -7029,7 +7029,7 @@ async fn verify_packaged_activation(
 }
 
 /// 宿主已经等过端口时，`wait_for_instance_ready` 至少再等这么久（判 CDP 页面是否就绪）。
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 与 Codex 主程序同名的进程 PID（仅诊断用：判断 Codex 是「没起来 / 起来又退了」
@@ -7313,6 +7313,53 @@ async fn stop_main_instances_blocking_debug_launch(
     .map_err(|error| anyhow::anyhow!("结束已运行的 Codex 主进程时后台任务失败：{error}"))?
 }
 
+/// 包上下文兜底启动后等待调试端口 CDP 就绪的预算（纯函数，全平台可单测）。
+///
+/// 宿主已确认端口可连接（`PORT_READY=1`）时不能把激活耗时从预算里扣掉：宿主等的
+/// 只是 TCP 可连接，CDP `/json` 返回 Codex 页面目标可能滞后数十秒（Electron 冷启动
+/// 时渲染进程要等 `app://-/` 主页面），两者是不同的就绪判据。此时给满额预算，避免
+/// 宿主等待耗时较长把 CDP 等待窗口压缩，把「已经带端口起来了、只差 CDP 就绪」的实例
+/// 误判成启动失败（issue #3559）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn packaged_context_ready_timeout(
+    activation_elapsed: std::time::Duration,
+    port_ready_in_host: Option<bool>,
+) -> std::time::Duration {
+    let floor = PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15));
+    if port_ready_in_host == Some(true) {
+        return PACKAGED_CONTEXT_READY_TIMEOUT.max(floor);
+    }
+    PACKAGED_CONTEXT_READY_TIMEOUT
+        .saturating_sub(activation_elapsed)
+        .max(floor)
+}
+
+/// 超时后做一次轻量脱敏 `/json` 探查摘要（只记 target type 与不含 query/fragment 的 URL 前缀），
+/// 便于排查 `PORT_READY=1` 但 CDP 页面仍未就绪的环境差异（issue #3559）。
+#[cfg(windows)]
+async fn packaged_context_timeout_cdp_summary(debug_port: u16) -> serde_json::Value {
+    match crate::cdp::list_targets(debug_port).await {
+        Ok(targets) => {
+            let items: Vec<serde_json::Value> = targets
+                .into_iter()
+                .take(8)
+                .map(|target| {
+                    let sanitized_url = reqwest::Url::parse(target.url.trim())
+                        .map(|url| format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path()))
+                        .unwrap_or_else(|_| target.url.split('?').next().unwrap_or("").to_string());
+                    serde_json::json!({
+                        "type": target.target_type,
+                        "url": sanitized_url,
+                        "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
+                    })
+                })
+                .collect();
+            serde_json::json!({ "ok": true, "targets": items })
+        }
+        Err(error) => serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+    }
+}
+
 /// 主实例的包上下文兜底启动（issue #2700）：AUMID 激活后进程秒退时，改用
 /// `Invoke-CommandInDesktopPackage` wrapper 带同一份参数拉起 exe，并等待调试端口就绪。
 ///
@@ -7384,16 +7431,20 @@ async fn launch_packaged_main_in_package_context(
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    // 宿主等完后仍保底至少 15 秒给 Electron 渲染出 app://-/ 主页面目标（#3504），
-    // 避免宿主耗时较长导致剩余 5 秒不足、误判失败而跳过整个注入流程。
-    let ready_timeout = PACKAGED_CONTEXT_READY_TIMEOUT
-        .saturating_sub(std::time::Duration::from_millis(activation.elapsed_ms))
-        .max(PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15)));
+    let ready_timeout = packaged_context_ready_timeout(
+        std::time::Duration::from_millis(activation.elapsed_ms),
+        activation.port_ready_in_host,
+    );
     let ready = tokio::task::spawn_blocking(move || {
         crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
     })
     .await
     .unwrap_or(false);
+    let cdp_probe_after_timeout = if ready {
+        None
+    } else {
+        Some(packaged_context_timeout_cdp_summary(debug_port).await)
+    };
     let discovered_pid = if ready {
         tokio::task::spawn_blocking(move || {
             crate::windows_integration::loopback_listener_process_ids(debug_port)
@@ -7440,6 +7491,8 @@ async fn launch_packaged_main_in_package_context(
             "codex_pids_seen_in_host": activation.seen_process_ids,
             "codex_pids_new_in_host": codex_pids_new_in_host,
             "wrapper_trace": wrapper_trace,
+            "ready_timeout_secs": ready_timeout.as_secs(),
+            "cdp_probe_after_timeout": cdp_probe_after_timeout,
         }),
     );
     if !ready {
@@ -7451,7 +7504,7 @@ async fn launch_packaged_main_in_package_context(
         anyhow::bail!(
             "{prefix} {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
-            PACKAGED_CONTEXT_READY_TIMEOUT.as_secs(),
+            ready_timeout.as_secs(),
             match activation.port_ready_in_host {
                 Some(true) => "曾可连接",
                 Some(false) => "始终不可连接",
@@ -9110,6 +9163,33 @@ mod tests {
             !binding.owns(Some("original")),
             "实例替换后不能重新绑定旧 ID"
         );
+    }
+
+    #[test]
+    fn packaged_context_ready_timeout_gives_full_budget_when_host_confirmed_port() {
+        // 宿主确认端口可连接（PORT_READY=1）时不扣激活耗时：CDP 就绪与 TCP 可连接
+        // 是不同判据，等待窗口被压到 15 秒会把带端口启动的实例误判失败（issue #3559）。
+        let timeout = packaged_context_ready_timeout(
+            PACKAGED_CONTEXT_READY_TIMEOUT - std::time::Duration::from_secs(1),
+            Some(true),
+        );
+        assert_eq!(timeout, PACKAGED_CONTEXT_READY_TIMEOUT);
+
+        let long_host_wait = packaged_context_ready_timeout(
+            PACKAGED_CONTEXT_READY_TIMEOUT + std::time::Duration::from_secs(30),
+            Some(true),
+        );
+        assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_TIMEOUT);
+    }
+
+    #[test]
+    fn packaged_context_ready_timeout_still_subtracts_without_host_confirmation() {
+        let timeout =
+            packaged_context_ready_timeout(std::time::Duration::from_secs(20), Some(false));
+        assert_eq!(timeout, std::time::Duration::from_secs(15));
+
+        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None);
+        assert_eq!(unknown, std::time::Duration::from_secs(15));
     }
 
     #[test]

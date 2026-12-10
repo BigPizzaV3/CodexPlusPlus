@@ -44,6 +44,8 @@ fn valid_reason(reason: &str) -> bool {
             | "no_local_thread"
             | "thread_not_mounted"
             | "native_api_unavailable"
+            // Codex 26.1201+：管理器挪到 RPC 另一侧、轮次条目由原生分页加载，前端补载明确停用。
+            | "native_history_paginated"
             | "runtime_unavailable"
             | "native_state_unavailable"
             | "thread_busy"
@@ -340,6 +342,11 @@ mod tests {
         assert!(!unexpected.is_valid());
         unexpected.reason = Some("window_hidden".into());
         assert!(unexpected.is_valid());
+        let retired: RecoveryReport = serde_json::from_value(json!({
+            "status":"unavailable", "loadedPages":0, "reason":"native_history_paginated",
+        }))
+        .unwrap();
+        assert!(retired.is_valid());
     }
 
     fn saved_report(checked_at_ms: i64, request_id: &str) -> FrontendRecoveryReport {
