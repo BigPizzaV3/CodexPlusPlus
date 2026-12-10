@@ -66,6 +66,40 @@ fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<Op
     }
 }
 
+fn read_evidence_document<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
+    let stamp = |metadata: &fs::Metadata, identity| {
+        (metadata.len(), metadata.modified().ok(), identity)
+    };
+    let path_stamp = |metadata: &fs::Metadata| -> anyhow::Result<_> {
+        anyhow::ensure!(metadata.is_file(), "evidence type");
+        let identity = observed_file_identity(path, metadata)?
+            .ok_or_else(|| anyhow::anyhow!("evidence file identity unavailable"))?;
+        Ok(stamp(metadata, identity))
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let before = path_stamp(&metadata)?;
+    let file = File::open(path)?;
+    let opened_stamp = || -> io::Result<_> {
+        Ok(stamp(
+            &file.metadata()?,
+            codex_plus_core::codex_sqlite::opened_file_identity(&file)?,
+        ))
+    };
+    anyhow::ensure!(opened_stamp()? == before, "evidence replaced");
+    let mut input = BufReader::new(&file).take(before.0);
+    let document = serde_json::from_reader(&mut input)?;
+    anyhow::ensure!(
+        input.limit() == 0
+            && opened_stamp()? == before
+            && path_stamp(&fs::symlink_metadata(path)?)? == before,
+        "evidence changed"
+    );
+    Ok(Some(document))
+}
+
 #[derive(Clone, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 struct RequestEvidence {
@@ -2783,26 +2817,9 @@ impl Index {
                 records: Vec<LegacyProviderEvidence>,
             }
             let path = settings.with_file_name("usage-provider-evidence.json");
-            let metadata = match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(json!({"status":"absent"}));
-                }
-                other => other?,
+            let Some(document) = read_evidence_document::<Document>(&path)? else {
+                return Ok(json!({"status":"absent"}));
             };
-            anyhow::ensure!(metadata.is_file(), "evidence type");
-            let stamp = |m: &fs::Metadata| (m.len(), m.modified().ok(), file_identity(m));
-            let file = File::open(&path)?;
-            anyhow::ensure!(
-                stamp(&file.metadata()?) == stamp(&metadata),
-                "evidence replaced"
-            );
-            let mut input = BufReader::new(file).take(metadata.len());
-            let document: Document = serde_json::from_reader(&mut input)?;
-            anyhow::ensure!(
-                input.limit() == 0
-                    && stamp(&fs::symlink_metadata(&path)?) == stamp(&metadata),
-                "evidence changed"
-            );
             anyhow::ensure!(document.version == 1, "evidence version");
             let mut records = HashMap::new();
             let mut invalid = 0usize;
