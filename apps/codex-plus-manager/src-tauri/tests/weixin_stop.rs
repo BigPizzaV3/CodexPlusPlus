@@ -50,8 +50,16 @@ fn stops_connection_when_settings_cannot_be_saved() {
         .await
         .expect("微信长轮询没有连接到模拟网关");
 
-        std::fs::create_dir(state.join("settings.json.tmp")).unwrap();
+        // 原子写临时文件按 pid/seq 命名；将状态目录指向普通文件可在各平台稳定触发保存失败。
+        let blocked_state = temp.path().join("blocked-state");
+        std::fs::write(&blocked_state, b"not a directory").unwrap();
+        unsafe {
+            std::env::set_var("CODEX_PLUS_STATE_DIR", &blocked_state);
+        }
         let stopped = weixin_connect_stop().await;
+        unsafe {
+            std::env::set_var("CODEX_PLUS_STATE_DIR", &state);
+        }
         assert_eq!(stopped.status, "failed");
         tokio::time::timeout(Duration::from_secs(5), async {
             while weixin_connect_status().payload.state != "stopped" {
