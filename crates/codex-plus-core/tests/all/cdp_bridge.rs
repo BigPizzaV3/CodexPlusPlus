@@ -3099,7 +3099,7 @@ fn injection_script_guards_temporary_new_thread_ids_before_delete() {
     assert!(script.contains("function uncreatedSessionActionFromRow(row)"));
     // 会话切换后历史容器上的 conversation id 也会变，观察器要跟着重扫（#3126 的阅读位置对齐）。
     assert!(script.contains(
-        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"href\", \"data-above-composer-conversation-id\"]"
+        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"href\", \"data-above-composer-conversation-id\", \"data-rail-home-visit\", \"data-app-shell-active-page\"]"
     ));
 
     let cases = run_session_ref_contract_harness();
