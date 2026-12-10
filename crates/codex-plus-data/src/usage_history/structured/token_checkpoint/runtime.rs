@@ -346,7 +346,7 @@ impl Runtime {
             }
             cursor.commit(&mut self.store)?;
             let waiting_for_append = cursor.state.reader.is_none()
-                && (!cursor.state.pending.is_empty() || cursor.state.skipping)
+                && (cursor.state.committed_offset() != cursor.state.offset || cursor.state.skipping)
                 && cursor
                     .state
                     .stamp

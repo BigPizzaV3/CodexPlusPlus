@@ -4286,10 +4286,14 @@ impl FileState {
                 &self.session,
                 skill_output,
             )?;
+            // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
+            meter.refresh(self, index_budget::CURSOR_BYTES);
             let accepted = budget.accept_line(self, &line);
             let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &line);
             if !accepted && !skip_for_memory {
                 if !budget.line_exceeds_budget(self, &line) {
+                    self.oversized.as_mut().unwrap().defer(line);
+                    meter.refresh(self, index_budget::CURSOR_BYTES);
                     return Ok(false);
                 }
                 self.pending_response = None;

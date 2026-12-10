@@ -17,6 +17,7 @@ const MAX_PENDING_BYTES: usize = 5 * super::MAX_LINE;
 static PENDING_BYTES: AtomicUsize = AtomicUsize::new(0);
 // 解压窗口限制为 2 MiB，另给输入/输出缓冲及解码器管理结构留出余量。
 pub(super) const CURSOR_BYTES: usize = 3 * 1024 * 1024;
+pub(super) const ARCHIVE_WINDOW_LOG: u32 = 21;
 pub(super) const LINE_OVERHEAD: usize = 4096;
 
 #[derive(Default)]
@@ -612,6 +613,10 @@ impl Meter {
             + state.execution_detail_bytes;
         state.retained_charge = std::mem::size_of::<FileState>()
             + cursor_bytes
+            + state
+                .oversized
+                .as_ref()
+                .map_or(0, super::oversized::Spool::projected_bytes)
             + match &state.pending_response {
                 Some(super::PendingUsageReceipt::One { id, .. }) => id.len(),
                 _ => 0,
@@ -735,7 +740,7 @@ impl ReadCursor {
         };
         let input: Box<dyn BufRead + Send> = if compressed {
             let mut decoder = zstd::stream::read::Decoder::new(source)?;
-            decoder.window_log_max(21)?;
+            decoder.window_log_max(ARCHIVE_WINDOW_LOG)?;
             Box::new(BufReader::with_capacity(128 * 1024, decoder))
         } else {
             Box::new(BufReader::with_capacity(128 * 1024, source))
@@ -876,7 +881,10 @@ mod tests {
             loop {
                 rounds += 1;
                 let mut budget = pressured_budget(MAX_ACTIVITY);
-                if state.read_with_budget(&path, cutoff(), &mut budget).unwrap() {
+                if state
+                    .read_with_budget(&path, cutoff(), &mut budget)
+                    .unwrap()
+                {
                     break;
                 }
                 assert!(rounds < 8, "compressed={compressed}");
@@ -934,15 +942,26 @@ mod tests {
                 "type":"function_call_output","call_id":"skill",
                 "output":format!("Chunk ID: fixture\nProcess exited with code 0\nOutput:\n{body}\nname: fixture\n# Skill")
             }});
-            let text = format!("{}{call}\n{output}\n{}\n", rollout(SESSION,1..=1,false), token_row(2,&timestamp));
+            let text = format!(
+                "{}{call}\n{output}\n{}\n",
+                rollout(SESSION, 1..=1, false),
+                token_row(2, &timestamp)
+            );
             let path = fixture(temp.path(), "skill-project", compressed, &text);
             let mut state = FileState::default();
-            assert!(state.read_with_budget(&path,cutoff(),&mut pressured_budget(MAX_ACTIVITY)).unwrap());
-            assert_events(&state,1..=2);
+            assert!(
+                state
+                    .read_with_budget(&path, cutoff(), &mut pressured_budget(MAX_ACTIVITY))
+                    .unwrap()
+            );
+            assert_events(&state, 1..=2);
             assert!(!state.activity_truncated);
             assert!(!state.execution_truncated);
-            assert_eq!(state.tools.len(),1);
-            assert_eq!(state.tools[0].call.payload["arguments"]["skillNames"],json!(["fixture"]));
+            assert_eq!(state.tools.len(), 1);
+            assert_eq!(
+                state.tools[0].call.payload["arguments"]["skillNames"],
+                json!(["fixture"])
+            );
             assert!(state.execution_calls[0].completed());
             assert!(!state.tools[0].output.to_string().contains(&body));
         }
@@ -1240,7 +1259,10 @@ mod tests {
                         .unwrap(),
                     "compressed={compressed}, case={case}"
                 );
-                assert!(!state.activity_truncated, "compressed={compressed}, case={case}");
+                assert!(
+                    !state.activity_truncated,
+                    "compressed={compressed}, case={case}"
+                );
                 assert_eq!(state.execution_truncated, case == "invalid_call_id");
                 assert!(state.reader.is_none());
                 assert!(state.pending.is_empty());
@@ -1628,9 +1650,17 @@ mod tests {
         writeln!(file, "{}", &header.to_string()[1..]).unwrap();
         drop(file);
         budget.source_left = 0;
-        assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
+        assert!(
+            !state
+                .read_with_budget(&path, cutoff(), &mut budget)
+                .unwrap()
+        );
         assert_eq!(state.offset, 1);
-        assert!(state.read_with_budget(&path, cutoff(), &mut Budget::new(std::iter::empty())).unwrap());
+        assert!(
+            state
+                .read_with_budget(&path, cutoff(), &mut Budget::new(std::iter::empty()))
+                .unwrap()
+        );
         assert_eq!(state.session, SESSION);
     }
 
@@ -1648,7 +1678,11 @@ mod tests {
         let mut budget = Budget::new(std::iter::empty());
         budget.read_left = (text.len() + super::super::MAX_LINE + 8) as u64;
         budget.source_left = budget.read_left;
-        assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
+        assert!(
+            !state
+                .read_with_budget(&path, cutoff(), &mut budget)
+                .unwrap()
+        );
         assert_eq!(state.events.len(), 6);
         assert!(state.skipping);
         assert_eq!(state.issues, 1);
