@@ -460,7 +460,7 @@ fn value_parse_reserve(line: &[u8]) -> usize {
     reserve
 }
 
-fn value_heap(value: &serde_json::Value) -> usize {
+pub(super) fn value_heap(value: &serde_json::Value) -> usize {
     use serde_json::Value;
     match value {
         Value::String(text) => text.capacity(),
@@ -483,7 +483,7 @@ fn call_heap(call: &super::Call) -> usize {
     call.timestamp.capacity() + call.session.capacity() + value_heap(&call.payload)
 }
 
-fn event_heap(event: &super::UsageEvent) -> usize {
+pub(super) fn event_heap(event: &super::UsageEvent) -> usize {
     [
         &event.session,
         &event.turn,
@@ -500,6 +500,7 @@ fn event_heap(event: &super::UsageEvent) -> usize {
             .as_ref()
             .map_or(0, |proof| proof.id.len())
         + event.terminal_response.as_ref().map_or(0, |response| response.len())
+        + event.provider_source.as_ref().map_or(0, String::capacity)
         + event.legacy_identity.as_ref().map_or(0, |id| {
             std::mem::size_of::<super::LegacyIdentity>()
                 + id.session.capacity()

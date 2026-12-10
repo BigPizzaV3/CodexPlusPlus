@@ -87,6 +87,30 @@ impl EvidenceVerifier {
 }
 
 impl EvidenceOverlay {
+    pub(super) fn heap_bytes(&self) -> usize {
+        use crate::usage_history::structured::index_budget::value_heap;
+        use std::mem::size_of;
+
+        self.settings.capacity()
+            + self.changes.capacity() * (size_of::<([u8; 32], EventClassification)>() + 32)
+            + self
+                .changes
+                .values()
+                .map(|change| {
+                    change.model.capacity()
+                        + change.provider.capacity()
+                        + change.provider_source.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>()
+            + self
+                .provider_names
+                .iter()
+                .map(|(id, name)| 128 + id.capacity() + name.capacity())
+                .sum::<usize>()
+            + value_heap(&self.legacy_status)
+            + value_heap(&self.supplier_status)
+    }
+
     fn from_archived_events(
         verifier: &Mutex<EvidenceVerifier>,
         settings: &Path,
