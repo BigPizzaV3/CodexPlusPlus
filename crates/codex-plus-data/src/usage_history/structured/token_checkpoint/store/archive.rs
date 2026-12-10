@@ -8,15 +8,17 @@ use crate::usage_history::structured::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, params};
+use serde::ser::{SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const ARCHIVE_CACHE: &str = "usage-token-archive-v1.json";
 const ARCHIVE_CACHE_DIR: &str = "usage-token-archives-v1";
 const MAX_ARCHIVE_CACHES: usize = 128;
+const ARCHIVE_CACHE_HEADER: &[u8] = b"2\n";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::usage_history::structured) struct ArchiveKey {
@@ -193,23 +195,23 @@ impl Recovered {
         if cache_budget == 0 {
             return Ok(());
         }
-        let cached = CachedArchive {
-            first: key.first.to_string(),
-            end: key.end.to_string(),
-            session: key.session.clone(),
-            sources: self.sources.clone(),
-            events: self
-                .events
-                .iter()
-                .map(|event| (event.id, event.session.clone(), Observation::capture(event)))
-                .collect(),
-        };
         let directory = storage.join(ARCHIVE_CACHE_DIR);
         std::fs::create_dir_all(&directory)?;
         let path = directory.join(key.cache_name());
         codex_plus_core::settings::atomic_write_with(&path, |file| {
             let mut output = BufWriter::new(file);
-            serde_json::to_writer(&mut output, &cached)?;
+            output.write_all(ARCHIVE_CACHE_HEADER)?;
+            serde_json::to_writer(
+                &mut output,
+                &(key.first.to_string(), key.end.to_string(), &key.session, &self.sources),
+            )?;
+            output.write_all(b"\n")?;
+            let mut serializer = serde_json::Serializer::new(&mut output);
+            let mut events = serializer.serialize_seq(Some(self.events.len()))?;
+            for event in &self.events {
+                events.serialize_element(&(event.id, &event.session, Observation::capture(event)))?;
+            }
+            events.end()?;
             output.flush()
         })?;
         if fs::metadata(&path)?.len() > cache_budget {
@@ -257,39 +259,38 @@ impl Recovered {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let cached: CachedArchive = serde_json::from_reader(BufReader::new(file))?;
-        let key = ArchiveKey {
-            first: cached.first.parse()?,
-            end: cached.end.parse()?,
-            session: cached.session,
-        };
-        let read = db.unchecked_transaction()?;
-        let revision = read.query_row("SELECT revision FROM token_revision", [], |row| row.get(0))?;
-        // 数据库重建后版本号可能相同，冷加载总是重新核对已提交游标。
-        let same_sources = cached.sources == key.committed_sources(&read)?;
-        let mut recovered = Self {
-            revision,
-            sources: cached.sources,
-            events: Vec::new(),
-            evidence: None,
-        };
-        let current = same_sources && recovered.is_current(&read, revision, &key)?;
-        read.commit()?;
-        if !current {
-            // 回放副本可重新生成，确认失效后避免其他区间查询反复解析大文件。
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        let mut input = BufReader::new(file);
+        if input.fill_buf()?.starts_with(ARCHIVE_CACHE_HEADER) {
+            input.consume(ARCHIVE_CACHE_HEADER.len());
+            let mut header = String::new();
+            input.read_line(&mut header)?;
+            let (first, end, session, sources): (String, String, Option<String>, Vec<Source>) =
+                serde_json::from_str(&header)?;
+            let key = ArchiveKey { first: first.parse()?, end: end.parse()?, session };
+            let read = db.unchecked_transaction()?;
+            let revision = read.query_row("SELECT revision FROM token_revision", [], |row| row.get(0))?;
+            let mut recovered = Self { revision, sources, events: Vec::new(), evidence: None };
+            // 冷加载先核对已提交游标和源文件，再解码事件正文。
+            let current = recovered.sources == key.committed_sources(&read)?
+                && recovered.is_current(&read, revision, &key)?;
+            read.commit()?;
+            if current {
+                let events: Vec<([u8; 32], String, Observation)> = serde_json::from_reader(input)?;
+                recovered.events = events
+                    .into_iter()
+                    .map(|(id, session, observation)| observation.into_event(id, session))
+                    .collect::<Result<_>>()?;
+                return Ok(Some((key, recovered)));
             }
-            return Ok(None);
         }
-        recovered.events = cached
-            .events
-            .into_iter()
-            .map(|(id, session, observation)| observation.into_event(id, session))
-            .collect::<Result<_>>()?;
-        Ok(Some((key, recovered)))
+        // 旧格式或来源已变化：只淘汰可重建的副本。
+        drop(input);
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(None)
     }
 
     pub(in crate::usage_history::structured::token_checkpoint) fn reuse(
@@ -363,15 +364,6 @@ struct Source {
     offset: u64,
     stamp: SourceStamp,
     session: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CachedArchive {
-    first: String,
-    end: String,
-    session: Option<String>,
-    sources: Vec<Source>,
-    events: Vec<([u8; 32], String, Observation)>,
 }
 
 pub(in crate::usage_history::structured::token_checkpoint) struct Replay {
@@ -727,6 +719,12 @@ mod tests {
         assert!(archive_cache_bytes(&storage)? > 0);
 
         fs::write(&original, format!("{log}\n"))?;
+        let path = storage.join(ARCHIVE_CACHE_DIR).join(key.cache_name());
+        let cached = fs::read_to_string(&path)?;
+        let (_, body) = cached.split_once('\n').unwrap();
+        let (header, _) = body.split_once('\n').unwrap();
+        fs::write(&path, format!("2\n{header}\ninvalid event payload"))?;
+        assert!(Recovered::load_file(&store.db, &path)?.is_none());
         assert!(Recovered::load_for(&store.db, &storage, &key)?.is_none());
         assert_eq!(archive_cache_bytes(&storage)?, 0);
         assert!(original.is_file());
