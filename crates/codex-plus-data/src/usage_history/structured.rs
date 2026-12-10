@@ -32,6 +32,8 @@ const MAX_EVENTS: usize = 500_000;
 const MAX_TERMINAL_RECEIPTS: usize = MAX_EVENTS * 2;
 // 单行缓冲不限制文件大小；长行走流式投影。
 const MAX_LINE: usize = 16 * 1024 * 1024;
+const PROJECTED_ROLLOUT_KINDS: &[&str] =
+    &["session_meta", "turn_context", "event_msg", "response_item", "token_usage_record"];
 const LEGACY_LINE_LIMIT: usize = 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2495,7 +2497,6 @@ struct FileState {
     identity_probe: Option<bool>,
     replay_tool_activity: bool,
     skipping: bool,
-    skipped_ordinal: Option<u64>,
     nul_padding_end: Option<u64>,
     skip_activity: bool,
     activity_truncated: bool,
@@ -4469,8 +4470,6 @@ impl FileState {
                     }
                     if compressed && self.skipping {
                         self.skipping = false;
-                        let ordinal = self.skipped_ordinal.take();
-                        self.observe_rollout_position(ordinal);
                     }
                     let complete = self.committed_offset() == self.offset && !self.skipping;
                     waiting_for_append = !compressed && !complete;
@@ -4489,41 +4488,28 @@ impl FileState {
                 let pending_capacity = self.pending.capacity();
                 if let Some(spool) = &mut self.oversized {
                     spool.extend(part)?;
-                } else if !self.skipping {
-                    if self.pending.len() + part.len() <= MAX_LINE {
-                        if !budget.can_buffer(self, self.pending.len() + part.len())
-                            || !self.pending.try_extend(part)
-                        {
-                            let mut spool = oversized::Spool::new(&self.pending, compressed)?;
-                            spool.extend(part)?;
-                            self.pending.clear();
-                            self.oversized = Some(spool);
-                        }
+                } else if !self.skipping && !self.pending.try_extend(part, budget.buffer_limit(self)) {
+                    if self.pending.iter().chain(part)
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_none_or(|b| *b == b'{')
+                    {
+                        let mut spool = oversized::Spool::new(&self.pending, compressed)?;
+                        spool.extend(part)?;
+                        self.oversized = Some(spool);
                     } else {
-                        if self.pending.iter().chain(part)
-                            .find(|b| !b.is_ascii_whitespace())
-                            .is_none_or(|b| *b == b'{')
-                        {
-                            let mut spool = oversized::Spool::new(&self.pending, compressed)?;
-                            spool.extend(part)?;
-                            self.oversized = Some(spool);
-                        } else {
-                            self.issues += 1;
-                            self.pending_response = None;
-                            self.skipping = true;
-                        }
-                        self.pending.clear();
+                        self.issues += 1;
+                        self.pending_response = None;
+                        self.skipping = true;
                     }
+                    self.pending.clear();
                 }
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
                 budget.charge_read(length);
                 self.retained_charge =
                     self.retained_charge.saturating_sub(pending_capacity) + self.pending.capacity();
-                if complete && self.skipping {
+                if complete {
                     self.skipping = false;
-                    let ordinal = self.skipped_ordinal.take();
-                    self.observe_rollout_position(ordinal);
                 }
                 input.consume(length);
             }
@@ -4796,10 +4782,7 @@ impl FileState {
         if matches!(envelope.kind, "session_meta" | "turn_context") {
             self.pending_response = None;
         }
-        if !matches!(
-            envelope.kind,
-            "session_meta" | "turn_context" | "event_msg" | "response_item"
-        ) {
+        if !PROJECTED_ROLLOUT_KINDS.contains(&envelope.kind) {
             return;
         }
         // 忽略消息/推理正文，而不是把多 MB 的文本分配成 Value。
@@ -5351,7 +5334,7 @@ impl FileState {
                 && call.payload["name"].as_str().is_some_and(|name| {
                     name.contains("exec") || name.contains("shell") || name.contains("terminal")
                 });
-            let receipt = exec_receipt(&payload["output"]);
+            let receipt = payload["output"].as_str().and_then(exec_receipt);
             let failed = payload["isError"] == true
                 || payload["error"].is_object()
                 || payload["error"].is_string()
@@ -5417,9 +5400,8 @@ impl FileState {
 }
 
 // 只识别执行器回执头，正文里的示例不能建立后台会话关联。
-fn exec_receipt(value: &Value) -> Option<(bool, String)> {
-    let text = value.as_str()?.trim();
-    for line in text.lines() {
+fn exec_receipt(text: &str) -> Option<(bool, String)> {
+    for line in text.trim().lines() {
         let line = line.trim_end();
         if [
             "Chunk ID:",

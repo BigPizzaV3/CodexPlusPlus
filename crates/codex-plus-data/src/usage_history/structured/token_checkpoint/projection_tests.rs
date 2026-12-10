@@ -2790,15 +2790,14 @@ fn oversized_non_usage_lines_preserve_physical_prefix_across_batches() {
         let mut reader = SourceReader::restore(&store, &parent_path).unwrap();
         let mut budget = Budget::new(std::iter::empty());
         budget.read_left = initial.offset + crate::usage_history::structured::MAX_LINE as u64 + 1;
+        budget.source_left = budget.read_left;
         assert!(
             !reader
                 .step(&mut store, cutoff, &mut budget, &BTreeMap::new(), 8192)
                 .unwrap()
         );
-        assert!(
-            store.checkpoint(&parent_path).unwrap().is_none(),
-            "the skipped row must not commit before its newline"
-        );
+        let (_, checkpoint) = store.checkpoint(&parent_path).unwrap().unwrap();
+        assert_eq!(checkpoint.offset, initial.offset, "only complete rows may commit");
         assert!(
             reader
                 .step(

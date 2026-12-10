@@ -159,15 +159,13 @@ fn output_outcome(item: &Item<'_>) -> (Option<&'static str>, Option<String>) {
 }
 
 pub(super) fn outcome_from_metadata(value: &Value) -> (&'static str, Option<String>) {
-    if let Some((running, id)) = super::exec_receipt(value) {
+    if let Some(text) = value.as_str()
+        && let Some((running, id)) = super::exec_receipt(text)
+    {
         if running {
             return ("running", id.parse::<u64>().ok().map(|id| id.to_string()));
         }
-        let success = value
-            .as_str()
-            .unwrap()
-            .lines()
-            .any(|line| line == "Process exited with code 0");
+        let success = text.lines().any(|line| line == "Process exited with code 0");
         return (if success { "success" } else { "failed" }, None);
     }
     if value["isError"] == true
