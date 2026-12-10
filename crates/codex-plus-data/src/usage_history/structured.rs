@@ -27,7 +27,6 @@ mod tool_receipts;
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
-const MAX_FILES: usize = 4096;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -2780,10 +2779,6 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
                     pending.push(entry.path());
                 }
             } else if kind.is_file() && log_file(&entry.path()) {
-                if files.len() >= MAX_FILES {
-                    *errors += 1;
-                    continue;
-                }
                 match fs::canonicalize(entry.path()) {
                     Ok(path) if path.starts_with(home) => {
                         // 修改时间只用于冷启动排序；读取时仍校验路径和文件身份。
@@ -2804,6 +2799,24 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
     }
     files.sort_unstable();
     files.into_iter().map(|(_, path)| path).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_preserves_sources_after_the_old_file_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(root.path()).unwrap();
+    for directory in ["sessions", "archived_sessions"] {
+        let directory = home.join(directory);
+        fs::create_dir(&directory).unwrap();
+        for index in 0..2050 {
+            File::create(directory.join(format!("rollout-{index}.jsonl"))).unwrap();
+        }
+    }
+    let mut errors = 0;
+    let sources = discover(&home, true, &mut errors);
+    assert_eq!(sources.len(), 4100);
+    assert_eq!(errors, 0);
 }
 
 impl Index {
