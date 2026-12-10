@@ -517,6 +517,8 @@
   const codexThreadScrollRestoreWindowMs = 3200;
   const codexThreadScrollRestoreDelaysMs = [0, 80, 220, 500, 1000, 1800, 2800];
   const codexThreadScrollUserIntentWindowMs = 1200;
+  // 模型回答期间不与原生输出滚动对抗：最后一次流式增量后的宽限期，超过即认为本轮已结束（issue #3611）。
+  const codexThreadScrollStreamGraceMs = 12000;
   const codexThreadScrollProgrammaticGuardVersion = "dispatcher:3";
   const codexThreadScrollRouteHooksVersion = "dispatcher:3";
   const codexThreadScrollListenerVersion = "6";
@@ -28421,6 +28423,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         resumeSessionId: "",
         userScrollIntentUntil: 0,
         userCancelledRestoreSessionId: "",
+        turnActiveUntil: 0,
       };
     }
     return window.__codexThreadScrollRuntime;
@@ -28459,6 +28462,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   function userScrollIntentActive() {
     return finiteNonNegativeNumber(threadScrollRuntime().userScrollIntentUntil) > Date.now();
+  }
+
+  function markThreadScrollTurnActive() {
+    threadScrollRuntime().turnActiveUntil = Date.now() + codexThreadScrollStreamGraceMs;
+  }
+
+  function clearThreadScrollTurnActive() {
+    threadScrollRuntime().turnActiveUntil = 0;
+  }
+
+  function threadScrollTurnActive() {
+    return finiteNonNegativeNumber(threadScrollRuntime().turnActiveUntil) > Date.now();
   }
 
   function threadScrollRestoreCancelledForSession(sessionId = threadScrollRuntime().activeSessionId) {
@@ -28581,6 +28596,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const runtime = threadScrollRuntime();
     const lock = currentThreadScrollRestoreLock();
     if (!lock || !threadScrollRestoreEnabled()) return false;
+    // 模型回答期间放行原生“跟随输出滚到底部”，避免恢复定位与流式输出互相拉扯（issue #3611）。
+    if (threadScrollTurnActive()) return false;
     const guardScroller = threadScrollGuardScroller(scroller);
     if (runtime.applyingRestore || !guardScroller) return false;
     const targetTop = threadScrollTargetTop(guardScroller, lock);
@@ -28611,6 +28628,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const runtime = threadScrollRuntime();
     const lock = currentThreadScrollRestoreLock();
     if (runtime.applyingRestore || !lock || !element) return false;
+    // 模型回答期间不拦截原生的 scrollIntoView（流式输出依赖它跟随新内容，issue #3611）。
+    if (threadScrollTurnActive()) return false;
     const activeScroller = threadScrollGuardScroller(runtime.activeScroller) || threadScrollGuardScroller(currentThreadScroller());
     if (!activeScroller || element === activeScroller || !activeScroller.contains?.(element)) return false;
     if (threadScrollIsReversed(activeScroller) && shouldBlockThreadScrollAutobottom(activeScroller, 0)) return true;
@@ -28772,6 +28791,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const lock = activeThreadScrollRestoreLock(key);
     const entry = lock || readThreadScrollEntries()[key];
     if (!entry) return;
+    // 模型正在回答时不回拉到旧阅读位置：非“在底部”的恢复与流式输出互相拉扯会让对话区上下跳动（issue #3611）。
+    if (threadScrollTurnActive() && entry.atBottom !== true) return;
     const scroller = currentThreadScroller();
     if (!scroller) return;
     bindThreadScrollListener(scroller);
@@ -51951,6 +51972,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     ctx.onScan(() => scheduleThreadScrollSync());
     let enabled = threadScrollRestoreEnabled();
     let disabled = codexPlusBackendSettingsLoaded && codexPlusBackendSettings.codexAppThreadScrollRestore === false;
+    // 记录流式输出窗口：turn/started 与每个增量刷新宽限期，turn/completed 立即结束。
+    ctx.on("codex/turn/started", () => markThreadScrollTurnActive());
+    ctx.on("codex/item/agentMessage/delta", () => markThreadScrollTurnActive());
+    ctx.on("codex/turn/completed", () => clearThreadScrollTurnActive());
     const onSettings = () => {
       const nextEnabled = threadScrollRestoreEnabled();
       if (enabled && !nextEnabled) {

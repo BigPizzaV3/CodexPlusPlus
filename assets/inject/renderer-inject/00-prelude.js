@@ -517,6 +517,8 @@
   const codexThreadScrollRestoreWindowMs = 3200;
   const codexThreadScrollRestoreDelaysMs = [0, 80, 220, 500, 1000, 1800, 2800];
   const codexThreadScrollUserIntentWindowMs = 1200;
+  // 模型回答期间不与原生输出滚动对抗：最后一次流式增量后的宽限期，超过即认为本轮已结束（issue #3611）。
+  const codexThreadScrollStreamGraceMs = 12000;
   const codexThreadScrollProgrammaticGuardVersion = "dispatcher:3";
   const codexThreadScrollRouteHooksVersion = "dispatcher:3";
   const codexThreadScrollListenerVersion = "6";
