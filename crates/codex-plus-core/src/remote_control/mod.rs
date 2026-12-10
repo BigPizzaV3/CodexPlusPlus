@@ -223,8 +223,8 @@ impl ListenOptions {
 struct Running {
     options: ListenOptions,
     port: u16,
-    /// 局域网入口实际是否在听（端口被占时只有本机入口）。
-    lan_listening: bool,
+    /// 局域网入口实际监听的端口。
+    lan_port: Option<u16>,
     stop: tokio::sync::oneshot::Sender<()>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -412,6 +412,17 @@ pub fn start(port: u16, token: &str) -> anyhow::Result<()> {
     start_with(ListenOptions { port, token: token.to_string(), lan: None })
 }
 
+async fn bind_preferred_listener(host: &str, port: u16) -> std::io::Result<(tokio::net::TcpListener, u16)> {
+    let listener = match tokio::net::TcpListener::bind((host, port)).await {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            tokio::net::TcpListener::bind((host, 0)).await?
+        }
+        result => result?,
+    };
+    let actual_port = listener.local_addr()?.port();
+    Ok((listener, actual_port))
+}
+
 /// 按给定参数启动服务；参数没变时什么也不做。
 pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
     let mut hosts = hosts().lock().unwrap_or_else(|e| e.into_inner());
@@ -419,13 +430,13 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
     // 参数没变、且局域网入口（若要）确实在听时不用重启；上次端口被占就再试一次。
     if hosts.web
         .as_ref()
-        .is_some_and(|running| running.options.same_as(&options) && (options.lan.is_none() || running.lan_listening))
+        .is_some_and(|running| running.options.same_as(&options) && (options.lan.is_none() || running.lan_port.is_some()))
     {
         return Ok(());
     }
     hosts.stop_web();
     hosts.stop_focus();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<(u16, bool)>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<(u16, Option<u16>)>>();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let thread_options = options.clone();
     let focus_calls = hosts.focus_calls.clone();
@@ -446,24 +457,18 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
             };
             let result = runtime.block_on(async move {
                 let preferred_port = options.port;
-                let listener = match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port)).await {
-                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                        tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
-                    }
-                    result => result,
-                };
-                let (listener, port) = match listener.and_then(|listener| Ok((listener.local_addr()?.port(), listener))) {
-                    Ok((port, listener)) => (listener, port),
+                let (listener, port) = match bind_preferred_listener("127.0.0.1", preferred_port).await {
+                    Ok(result) => result,
                     Err(error) => {
                         let _ = ready_tx.send(Err(anyhow::anyhow!("无法启动本机远程控制监听（首选端口 {preferred_port}）：{error}")));
                         return Ok(());
                     }
                 };
                 let lan_listener = match &options.lan {
-                    Some(lan) => match tokio::net::TcpListener::bind(("0.0.0.0", lan.port)).await {
-                        Ok(listener) => {
+                    Some(lan) => match bind_preferred_listener("0.0.0.0", lan.port).await {
+                        Ok((listener, port)) => {
                             set_lan_error(None);
-                            Some((listener, tokio_rustls::TlsAcceptor::from(lan.tls.clone()), lan.port))
+                            Some((listener, tokio_rustls::TlsAcceptor::from(lan.tls.clone()), port))
                         }
                         Err(error) => {
                             set_lan_error(Some(format!("监听局域网端口 {} 失败：{error}", lan.port)));
@@ -484,7 +489,7 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
                     port,
                     scope: server::Scope::Loopback,
                 });
-                let _ = ready_tx.send(Ok((port, lan_listener.is_some())));
+                let _ = ready_tx.send(Ok((port, lan_listener.as_ref().map(|(_, _, port)| *port))));
                 let mut local_connections = tokio::task::JoinSet::new();
                 let mut lan_connections = tokio::task::JoinSet::new();
                 let lan_task = async {
@@ -523,13 +528,17 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
         })
         .context("无法创建远程控制线程")?;
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok((port, lan_listening))) => {
-            let lan_port = options.lan.as_ref().filter(|_| lan_listening).map(|lan| lan.port);
+        Ok(Ok((port, lan_port))) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_control.started",
-                json!({ "port": port, "preferredPort": options.port, "lanPort": lan_port }),
+                json!({
+                    "port": port,
+                    "preferredPort": options.port,
+                    "lanPort": lan_port,
+                    "preferredLanPort": options.lan.as_ref().map(|lan| lan.port),
+                }),
             );
-            hosts.web = Some(Running { options, port, lan_listening, stop: stop_tx, thread });
+            hosts.web = Some(Running { options, port, lan_port, stop: stop_tx, thread });
             set_last_error(None);
             Ok(())
         }
@@ -573,8 +582,7 @@ pub fn running_lan_port() -> Option<u16> {
         .unwrap_or_else(|e| e.into_inner())
         .web
         .as_ref()
-        .filter(|running| running.lan_listening)
-        .and_then(|running| running.options.lan.as_ref().map(|lan| lan.port))
+        .and_then(|running| running.lan_port)
 }
 
 /// 按状态文件组装监听参数；局域网打开时准备好证书。
@@ -809,7 +817,7 @@ pub fn status() -> Value {
         "lan": {
             "enabled": state.lan_enabled,
             "running": lan_port.is_some(),
-            "port": state.lan_port,
+            "port": lan_port.unwrap_or(state.lan_port),
             "addresses": addresses,
             "fingerprint": fingerprint,
             "error": if state.lan_enabled && state.enabled { lan_error } else { None },
