@@ -383,8 +383,6 @@ pub struct BridgeState {
     pub focus: BTreeMap<String, focus::FocusState>,
     /// 专注模式：联系人最近一次 /会话 列出的编号（/进入 N 用）。
     pub session_lists: BTreeMap<String, focus::SessionList>,
-    /// 专注模式：联系人上次专注 / 新开会话用的项目目录（/新会话 不写项目时用）。
-    pub last_projects: BTreeMap<String, String>,
 }
 
 // ---------- 加加的接口 ----------
@@ -581,8 +579,9 @@ pub struct JiajiaBridge {
     port: Arc<dyn JiajiaPort>,
     /// 专注模式用的会话操作（远程控制的会话），测试里换成假的。
     sessions: Arc<dyn focus::SessionPort>,
-    /// 微信连接配置的工作目录（/新会话 没写项目、也没用过项目时用）。
+    /// 微信连接启动时配置的目录和新会话项目。
     work_dir: String,
+    project_id: String,
     outbound: super::outbound::OutboundPolicy,
     client: WeixinClient,
     path: PathBuf,
@@ -609,6 +608,7 @@ impl JiajiaBridge {
             port,
             sessions: Arc::new(focus::LiveSessions),
             work_dir: String::new(),
+            project_id: String::new(),
             outbound: super::outbound::OutboundPolicy::new(false, "", ""),
             client,
             path,
@@ -632,10 +632,11 @@ impl JiajiaBridge {
         }
     }
 
-    /// 专注模式用的会话操作和默认工作目录。
-    pub fn with_focus(mut self, sessions: Arc<dyn focus::SessionPort>, work_dir: &str, outbound: super::outbound::OutboundPolicy) -> Self {
+    /// 专注模式用的会话操作和默认工作区。
+    pub fn with_focus(mut self, sessions: Arc<dyn focus::SessionPort>, work_dir: &str, project_id: &str, outbound: super::outbound::OutboundPolicy) -> Self {
         self.sessions = sessions;
         self.work_dir = work_dir.trim().to_string();
+        self.project_id = project_id.to_string();
         self.outbound = outbound;
         self
     }
