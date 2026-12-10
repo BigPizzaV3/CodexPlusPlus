@@ -143,6 +143,22 @@ pub struct RelayProfile {
     /// 避免撑爆上游请求体上限（413）。默认关闭，行为与旧版一致。
     #[serde(rename = "imageCompress", default)]
     pub image_compress: bool,
+    /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
+    /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
+    #[serde(
+        rename = "zstdRequestCompression",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）：空串沿用本地服务全局压缩模型；`"self"` / `"off"` 表示强制跟随当前主模型；
+    /// 填具体模型名（可带 `<供应商 id>/` 前缀）则优先用该模型承接本供应商的上下文压缩请求。
+    #[serde(
+        rename = "compactionModel",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub compaction_model: String,
     #[serde(
         rename = "userAgent",
         default,
@@ -485,6 +501,8 @@ impl Default for RelayProfile {
             vlm_model: String::new(),
             vlm_base_url: String::new(),
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -686,6 +704,14 @@ impl RelayProfile {
     /// （官方登录、聚合模式不在此处理）。压缩在图片处理为 send-as-is 时进行。
     pub fn compresses_large_images(&self) -> bool {
         self.image_compress
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
+    /// 是否在转发给上游前以 Zstd（Level 3）无损压缩 HTTP JSON 请求体（#3578）；
+    /// 默认关闭，仅对经本地代理/网关发往第三方上游的 HTTP 请求生效。
+    pub fn compresses_zstd_request_body(&self) -> bool {
+        self.zstd_request_compression
             && self.relay_mode != RelayMode::Aggregate
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
@@ -2096,6 +2122,8 @@ impl BackendSettings {
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
                 image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
                 user_agent: String::new(),
                 sub2api_enabled: false,
                 sub2api_multiplier: String::new(),
@@ -2178,6 +2206,8 @@ impl BackendSettings {
             vlm_model: String::new(),
             vlm_base_url: String::new(),
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -2270,6 +2300,7 @@ impl BackendSettings {
             || self.active_relay_profile().strips_responses_image_detail()
             || self.active_relay_profile().strips_responses_output_encrypted_content()
             || self.active_relay_profile().compresses_large_images()
+            || self.active_relay_profile().compresses_zstd_request_body()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -4192,6 +4223,8 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripResponsesImageDetail",
     "stripResponsesOutputEncryptedContent",
     "imageCompress",
+    "zstdRequestCompression",
+    "compactionModel",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",

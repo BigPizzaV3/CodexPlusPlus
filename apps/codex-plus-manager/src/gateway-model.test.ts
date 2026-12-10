@@ -513,8 +513,10 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     stripResponsesImageDetail: false,
     stripResponsesOutputEncryptedContent: false,
     imageCompress: false,
+    zstdRequestCompression: false,
     disableToolSearch: false,
     multiAgent: "",
+    compactionModel: "",
     customHeaders: [],
   });
   // #228：「移除托管生图工具」从池条目读回、原样提交。
@@ -530,6 +532,13 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], imageCompress: true }).imageCompress, true);
   assert.equal(providerInput({ ...editing, imageCompress: true }).imageCompress, true);
   assert.equal(providerInput({ ...editing, imageCompress: false }).imageCompress, false);
+  // #3578：上游 Zstd 请求体压缩开关从池条目读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], zstdRequestCompression: true }).zstdRequestCompression, true);
+  assert.equal(providerInput({ ...editing, zstdRequestCompression: true }).zstdRequestCompression, true);
+  assert.equal(providerInput({ ...editing, zstdRequestCompression: false }).zstdRequestCompression, false);
+  // #3575：供应商专属压缩模型从池条目读回、去空白提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], compactionModel: " gpt-5-mini " }).compactionModel, "gpt-5-mini");
+  assert.equal(providerInput({ ...editing, compactionModel: " self " }).compactionModel, "self");
   // #2868：「不发送 tool_search」从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], disableToolSearch: true }).disableToolSearch, true);
   assert.equal(providerInput({ ...editing, disableToolSearch: true }).disableToolSearch, true);

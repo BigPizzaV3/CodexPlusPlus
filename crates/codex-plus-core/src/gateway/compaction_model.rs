@@ -90,11 +90,50 @@ pub enum Decision {
     Fallback { model: String, reason: Fallback },
 }
 
-/// 绑定里设的压缩模型（去掉窗口后缀）；空串是跟随当前模型。
+/// 供应商级压缩模型设为此值（或 `off`）时，显式禁用全局压缩模型对这家供应商的改写，
+/// 始终跟随当前主模型压缩（#3575）。
+pub const PROVIDER_COMPACTION_SELF: &str = "self";
+
+/// 绑定里设的全局压缩模型（去掉窗口后缀）；空串是跟随当前模型。
 pub fn configured_model(binding: &AgentBinding) -> Option<String> {
     let (model, _) = crate::model_suffix::parse_model_suffix(binding.compaction_model.trim());
     let model = model.trim();
     (!model.is_empty()).then(|| model.to_string())
+}
+
+/// 决定这次请求实际采用的压缩模型：主供应商自己配置了 `compactionModel` 时优先用它，
+/// 否则沿用绑定里的全局 `compactionModel`（#3575）。
+/// 返回 `None` 表示本次不改派（未配置，或主供应商显式配置为跟随当前主模型）。
+fn effective_configured_model(binding: &AgentBinding, main_plan: &RoutePlan) -> Option<String> {
+    let primary = main_plan
+        .candidates
+        .first()
+        .or_else(|| main_plan.waiting.first().map(|item| &item.candidate));
+    if let Some(candidate) = primary {
+        let raw = candidate.relay.compaction_model.trim();
+        if !raw.is_empty() {
+            if raw.eq_ignore_ascii_case(PROVIDER_COMPACTION_SELF)
+                || raw.eq_ignore_ascii_case("off")
+            {
+                return None;
+            }
+            let (model, _) = crate::model_suffix::parse_model_suffix(raw);
+            let model = model.trim();
+            if !model.is_empty() {
+                // 不带 `<供应商>/` 前缀且主供应商自己就提供该模型时，优先钉在本供应商，
+                // 避免落到池里别家同名模型上触发跨供应商不兼容。
+                if !model.contains('/')
+                    && route::relay_models(&candidate.relay)
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(model))
+                {
+                    return Some(format!("{}/{model}", candidate.relay.id));
+                }
+                return Some(model.to_string());
+            }
+        }
+    }
+    configured_model(binding)
 }
 
 /// 这次请求要不要、能不能改发到压缩模型。`main_plan` 是按原模型解析出的路由。
@@ -112,7 +151,7 @@ pub fn decide(
     let Some(binding) = gateway.active_binding(agent) else {
         return Decision::NotApplicable;
     };
-    let Some(model) = configured_model(binding) else {
+    let Some(model) = effective_configured_model(binding, main_plan) else {
         return Decision::NotApplicable;
     };
     let Some(kind) = compaction_kind(request, request_path) else {
@@ -328,5 +367,71 @@ mod tests {
             fallback_reason(Fallback::Window, "cheap/flash"),
             "compaction_fallback:window:cheap/flash"
         );
+    }
+
+    #[test]
+    fn provider_compaction_model_overrides_global_and_supports_self_opt_out() {
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::RelayProfile;
+
+        let mut primary = RelayProfile::default();
+        primary.id = "group-a".into();
+        primary.name = "Group A".into();
+        primary.protocol = RelayProtocol::Responses;
+        primary.base_url = "https://relay.example/v1".into();
+        primary.api_key = "sk-a".into();
+        primary.model = "gpt-5".into();
+        primary.model_list = "gpt-5\ngpt-5-mini".into();
+        primary.compaction_model = "gpt-5-mini".into();
+
+        let mut secondary = RelayProfile::default();
+        secondary.id = "group-b".into();
+        secondary.name = "Group B".into();
+        secondary.protocol = RelayProtocol::ChatCompletions;
+        secondary.base_url = "https://relay.example/v1".into();
+        secondary.api_key = "sk-b".into();
+        secondary.model = "gpt-5-mini".into();
+        secondary.model_list = "gpt-5-mini\ncheap-chat".into();
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(primary, ""));
+        gateway.providers.push(GatewayProvider::new(secondary, ""));
+        let mut binding = AgentBinding::default();
+        binding.enabled = true;
+        binding.token = "cpx-gw-test".into();
+        binding.compaction_model = "group-b/cheap-chat".into();
+        gateway.bindings.insert("codex".into(), binding);
+
+        let req = json!({
+            "model": "group-a/gpt-5",
+            "input": [{"type": "compaction_trigger"}]
+        });
+        let main_plan = route::resolve_plan(&gateway, &ToolId::Codex, "group-a/gpt-5", None).unwrap();
+
+        // 供应商专属 compaction_model 优先于全局，且不带前缀时自动绑定本供应商（不撞到 group-b 同名模型）。
+        match decide(&gateway, &ToolId::Codex, &req, "/responses", &main_plan, None) {
+            Decision::Use(route) => {
+                assert_eq!(route.model, "group-a/gpt-5-mini");
+                assert_eq!(route.plan.candidates.len(), 1);
+                assert_eq!(route.plan.candidates[0].relay.id, "group-a");
+            }
+            other => panic!("expected Use(group-a/gpt-5-mini), got {other:?}"),
+        }
+
+        // 供应商设为 "self" 时禁用全局压缩模型改派，直接跟随主模型。
+        gateway.providers[0].relay.compaction_model = "self".into();
+        let main_plan_self = route::resolve_plan(&gateway, &ToolId::Codex, "group-a/gpt-5", None).unwrap();
+        assert!(matches!(
+            decide(&gateway, &ToolId::Codex, &req, "/responses", &main_plan_self, None),
+            Decision::NotApplicable
+        ));
+
+        // 供应商留空时回落全局（group-b 是 ChatCompletions，支持跨供应商明文摘要）。
+        gateway.providers[0].relay.compaction_model.clear();
+        let main_plan_global = route::resolve_plan(&gateway, &ToolId::Codex, "group-a/gpt-5", None).unwrap();
+        match decide(&gateway, &ToolId::Codex, &req, "/responses", &main_plan_global, None) {
+            Decision::Use(route) => assert_eq!(route.model, "group-b/cheap-chat"),
+            other => panic!("expected Use(group-b/cheap-chat), got {other:?}"),
+        }
     }
 }

@@ -20,6 +20,7 @@ export type RelayModelRouteProfile = {
   stripResponsesImageDetail?: boolean;
   stripResponsesOutputEncryptedContent?: boolean;
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
   pureApiImageGeneration?: boolean;
   modelMetadata?: string;
   modelRoutes?: RelayModelRoute[];
@@ -152,6 +153,15 @@ export function imageCompressEnabled(
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
 }
 
+/** 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前以 Zstd 无损压缩；聚合与官方直连不处理。 */
+export function zstdRequestCompressionEnabled(
+  profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "zstdRequestCompression">,
+): boolean {
+  return profile.zstdRequestCompression === true
+    && profile.relayMode !== "aggregate"
+    && (profile.relayMode !== "official" || profile.officialMixApiKey);
+}
+
 /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求要经本地代理转给供应商。 */
 export function pureApiImageGenerationEnabled(
   profile: Pick<RelayModelRouteProfile, "relayMode" | "pureApiImageGeneration">,
@@ -176,6 +186,7 @@ export function settingsRequireLocalHelper(settings: RelayModelRouteSettings): b
     || stripResponsesImageDetailEnabled(active)
     || stripResponsesOutputEncryptedContentEnabled(active)
     || imageCompressEnabled(active)
+    || zstdRequestCompressionEnabled(active)
     || pureApiImageGenerationEnabled(active)
     || normalizeRelayModelRoutes(active.modelRoutes).some(
       (route) => Boolean(route.model.trim() && route.targetRelayId.trim()),
