@@ -4916,15 +4916,17 @@
         height: calc(100vh / var(--codex-plus-zoom, 1) - var(--codex-plus-page-top, 0px) - var(--codex-plus-page-bottom, 0px));
         border-radius: var(--codex-plus-page-radius, 0px) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius, 0px);
         overflow: hidden;
-        /*
-         * 功能页是覆盖在 Codex 内容区上的基础层，不能压过原生侧栏/顶部栏
-         * 的 tooltip 和 menu；原生弹出层在页面打开时由下方规则提升。
-         */
-        z-index: 2147482000;
+        /* 功能页属于内容层，浮层和原生侧栏仍按宿主自身的叠层绘制。 */
+        z-index: 1;
         display: block;
         background: var(--codex-plus-bg-primary, #fff);
         pointer-events: auto;
         -webkit-app-region: no-drag;
+      }
+      .${codexPlusPageClass}[data-codex-plus-workspace-page] {
+        position: absolute;
+        width: auto;
+        height: auto;
       }
       /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */
       .codex-plus-rail-tooltip-fallback {
@@ -4941,29 +4943,14 @@
         letter-spacing: -0.15px;
         white-space: nowrap;
       }
-      ${codexPlusIsWindowsPlatform ? "" : `
-      html[data-codex-plus-page-open] div:has(> [data-radix-popper-content-wrapper], > [role="tooltip"], > [role="menu"]):not(.${codexPlusPageClass} *) {
-        z-index: 2147483645 !important;
-      }
-      `}
-      html[data-codex-plus-page-open] [data-radix-popper-content-wrapper]:not(.${codexPlusPageClass} *),
-      html[data-codex-plus-page-open] [role="tooltip"]:not(.${codexPlusPageClass} *),
-      html[data-codex-plus-page-open] [role="menu"]:not(.${codexPlusPageClass} *),
-      html[data-codex-plus-page-open] [class*="ApplicationMenuTopBar"],
-      html[data-codex-plus-page-open] .app-header-tint {
-        z-index: 2147483645 !important;
-      }
       /*
        * 新外壳下页面从窗口顶边铺起（positionCodexPlusPage 量到标题栏叠在原生面板上时打 inset 标记）：
-       * 原生标题栏本身透明、只有按钮接收点击，抬到页面之上就和原生面板上一样浮着；
+       * 原生标题栏本身透明，按宿主原有叠层浮在工作区内容上；
        * 只比页面高一级，仍在我们的弹窗、提示之下。
        * 页面内容让出标题栏的高度；让出的那条不能再声明 no-drag，否则会盖掉标题栏的拖动区，
        * 页面开着时就拖不动窗口了，所以 no-drag 只给内容区里的元素。
        * 清掉要写 initial：Chromium 把写出来的 none 也算成 no-drag，只有 initial / unset 才真是「不声明」。
        */
-      html[data-codex-plus-page-open] [data-app-shell-titlebar] {
-        z-index: 2147482001 !important;
-      }
       .${codexPlusPageClass}[data-codex-plus-titlebar="inset"],
       .${codexPlusPageClass}[data-codex-plus-titlebar="inset"] > .codex-plus-modal-content {
         -webkit-app-region: initial;
@@ -5752,12 +5739,17 @@
         flex-basis: var(--codex-plus-native-sidebar-width) !important;
         background: transparent !important;
       }
-      html:has(.${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]) :is([data-sidebar-navigation-root], [data-app-shell-active-page]) {
+      html[data-codex-plus-page-open] [data-app-shell-active-page="true"] {
         visibility: hidden !important;
       }
-      /* 标题栏（侧栏开关、前进后退）挂在原生页面里面，单独放出来。 */
-      html:has(.${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]) [data-app-shell-titlebar] {
-        visibility: visible !important;
+      html[data-codex-plus-page-sidebar="open"] aside.app-shell-left-panel {
+        pointer-events: none;
+      }
+      html[data-codex-plus-page-sidebar="open"] aside.app-shell-left-panel nav[data-app-navigation-rail] {
+        pointer-events: auto;
+      }
+      html[data-codex-plus-page-sidebar="open"] [data-sidebar-navigation-root] {
+        visibility: hidden !important;
       }
       /*
        * 侧栏收起时原生侧栏是悬浮的：内容铺满，鼠标停在图标栏入口（或窗口左边缘）上才浮出一张圆角卡片，移开就收起。
@@ -5798,7 +5790,7 @@
        */
       .codex-plus-rail-peek {
         position: fixed;
-        z-index: 2147482003;
+        z-index: 40;
         box-sizing: border-box;
         display: flex;
         overflow: hidden;
@@ -5826,10 +5818,6 @@
         flex: 1 1 auto !important;
         border-right: 0 !important;
         background: transparent !important;
-      }
-      /* 页面开着时鼠标停在原生入口上，原生悬浮侧栏（带 popover 底色的那张卡）要浮在页面之上，和在原生页面上一样。 */
-      html[data-codex-plus-page-open]:has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
-        z-index: 2147482002 !important;
       }
       /*
        * 梦皮（Dream Skin）壁纸模式（#3152）：原生设置页在梦皮下是一层半透明遮罩叠在壁纸上，
@@ -7557,26 +7545,6 @@
     document.documentElement.appendChild(style);
   }
 
-  function syncCodexPlusPagePopupStyle(open) {
-    const id = `${styleId}-page-popups`;
-    const existing = document.getElementById(id);
-    if (!codexPlusIsWindowsPlatform || !open) {
-      existing?.remove();
-      return;
-    }
-    if (existing) return;
-    // Windows 仅在管理页打开时提升原生弹层的直接定位容器。即使根条件不命中，
-    // 常驻的 :has() 仍会增加聊天 DOM 变化时的样式失效开销。
-    const style = document.createElement("style");
-    style.id = id;
-    style.setAttribute("data-codex-plus-ext", "page-popup-style");
-    style.textContent = `
-      html[data-codex-plus-page-open] div:has(> [data-radix-popper-content-wrapper], > [role="tooltip"], > [role="menu"]):not(.${codexPlusPageClass} *) {
-        z-index: 2147483645 !important;
-      }
-    `;
-    document.documentElement.appendChild(style);
-  }
 
   function defaultCodexPlusSettings() {
     // capacityAutoRetry* 必须写成字面量：多个测试（agent-pet、
@@ -13260,10 +13228,11 @@
     refreshCodexPlusPageNav(normalized);
   }
 
-  /** 两个 rail 入口各自对应一个页面，激活态要分别判断，不能只看页面开着没有。 */
+  /** 入口的选中态统一以挂载页面的路由为准。 */
   function codexPlusActiveEntry() {
     const overlay = document.querySelector(`.${codexPlusPageClass}`);
     if (!overlay) return null;
+    if (overlay.dataset.codexPlusRoute) return overlay.dataset.codexPlusRoute;
     const tab = overlay.querySelector(".codex-plus-modal-content")?.dataset?.codexPlusActiveTab;
     if (tab === codexPlusExtensionsTab) return "extensions";
     if (tab === codexPlusSponsorTab) return "sponsor";
@@ -13275,6 +13244,14 @@
   }
 
   function setCodexPlusSidebarNavActive(active, entry = "home") {
+    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
+      if (active && entry.startsWith("ext:")) return;
+      node.removeAttribute("data-codex-plus-ext-rail-active");
+      const button = node.querySelector("button") || node;
+      button.dataset.active = "false";
+      button.removeAttribute("data-selected");
+      button.removeAttribute("aria-current");
+    });
     const nav = document.getElementById(codexPlusSidebarNavId);
     const button = nav?.querySelector("button");
     if (button) {
@@ -13304,9 +13281,8 @@
   }
 
   /**
-   * 我们的页面是叠加在 Codex 上的，Codex 不知道，所以它自己那个 destination
-   * 的选中态会一直留着，表现为 rail 上同时亮两个。页面打开时给根节点打标记，
-   * 由 CSS 把原生选中项压成未选中；关掉即移除标记，原生状态自动恢复。
+   * 自定义页面借用原生插件路由，原生插件入口仍会被选中。
+   * 挂载自定义页面时压制原生入口的选中样式，卸载时恢复。
    *
    * 未选中的颜色取自当前主题下真实的未选中项，避免把深浅色写死。
    */
@@ -13314,9 +13290,11 @@
     const root = document.documentElement;
     if (!root) return;
     const open = Boolean(document.querySelector(`.${codexPlusPageClass}`));
-    syncCodexPlusPagePopupStyle(open);
+    // 清除旧版重复注入时遗留的原生弹层提层样式。
+    document.getElementById(`${styleId}-page-popups`)?.remove();
     if (!open) {
       root.removeAttribute("data-codex-plus-page-open");
+      root.removeAttribute("data-codex-plus-page-sidebar");
       root.style.removeProperty("--codex-plus-rail-dim");
       return;
     }
@@ -13334,7 +13312,15 @@
     const main = document.querySelector("main");
     const rail = document.querySelector(codexPlusRailSelector);
     const railRect = rail?.getBoundingClientRect?.();
+    const workspace = document.querySelector("[data-app-shell-workspace]");
+    const workspaceRect = workspace?.getBoundingClientRect();
     const zoom = codexPlusWindowZoom();
+    if (workspace && overlay.parentElement !== workspace) {
+      workspace.appendChild(overlay);
+      overlay.dataset.codexPlusWorkspacePage = "true";
+      // 工作区本身已经缩放；页面不应再套第二层 zoom。
+      overlay.style.removeProperty("zoom");
+    }
     const pageSurface = document.querySelector('[class*="_PageSurface_"], [class^="PageSurface-"], [class*=" PageSurface-"]');
     // 26.1117 起的外壳没有 _PageSurface_：原生内容面板 [data-app-shell-surface-backing] 从窗口顶边铺起，
     // 顶部那条标题栏（侧栏开关、前进后退，可拖动窗口）是透明地叠在面板与侧栏上的。
@@ -13360,7 +13346,7 @@
       : (rect && rect.width > 0 ? Math.max(0, rect.right) : 0);
     // 量出来的是视觉坐标，而 overlay 在缩放空间里布局，所以统一折算成布局坐标。
     // CSS 的 calc(100vw / zoom - left) 用的也是这个空间的量，两边才配得上。
-    const layoutLeft = zoom === 1 ? left : left / zoom;
+    const layoutLeft = (left - (workspaceRect?.left || 0)) / zoom;
     overlay.style.setProperty("--codex-plus-page-left", `${layoutLeft}px`);
     overlay.style.left = `${layoutLeft}px`;
     // 旧外壳：官方顶部有一条 header（返回/前进/隐藏侧边栏），图标栏与侧边栏都从它的下沿开始。
@@ -13371,10 +13357,10 @@
       : railRect && railRect.height > 0
         ? Math.max(0, railRect.top)
         : (rect && rect.height > 0 ? Math.max(0, rect.top) : 0);
-    const layoutTop = zoom === 1 ? top : top / zoom;
+    const layoutTop = (Math.max(top, workspaceRect?.top || 0) - (workspaceRect?.top || 0)) / zoom;
     overlay.style.setProperty("--codex-plus-page-top", `${layoutTop}px`);
     overlay.style.top = `${layoutTop}px`;
-    const insetTop = underTitlebar ? Math.max(0, titlebarRect.bottom - top) : 0;
+    const insetTop = underTitlebar ? Math.max(0, titlebarRect.bottom - Math.max(top, workspaceRect?.top || 0)) : 0;
     overlay.style.setProperty("--codex-plus-page-inset-top", `${zoom === 1 ? insetTop : insetTop / zoom}px`);
     if (underTitlebar) overlay.dataset.codexPlusTitlebar = "inset";
     else delete overlay.dataset.codexPlusTitlebar;
@@ -13385,8 +13371,8 @@
     const rowRect = row?.getBoundingClientRect?.();
     const rightGutter = rowRect && rowRect.width > 0 ? Math.max(0, window.innerWidth - rowRect.right) : 0;
     const bottomGutter = rowRect && rowRect.height > 0 ? Math.max(0, window.innerHeight - rowRect.bottom) : 0;
-    const layoutRight = zoom === 1 ? rightGutter : rightGutter / zoom;
-    const layoutBottom = zoom === 1 ? bottomGutter : bottomGutter / zoom;
+    const layoutRight = Math.max(0, rightGutter - (workspaceRect ? window.innerWidth - workspaceRect.right : 0)) / zoom;
+    const layoutBottom = Math.max(0, bottomGutter - (workspaceRect ? window.innerHeight - workspaceRect.bottom : 0)) / zoom;
     overlay.style.setProperty("--codex-plus-page-right", `${layoutRight}px`);
     overlay.style.setProperty("--codex-plus-page-bottom", `${layoutBottom}px`);
     overlay.style.right = `${layoutRight}px`;
@@ -13432,6 +13418,8 @@
     // 有图标栏时看 backing 是否从图标栏右边开始；没有图标栏的降级外壳不参与覆盖，
     // 原生宽侧栏里的功能菜单必须保留，Codex++ 左栏改在页面内部正常排版。
     const sidebarOpen = underTitlebar && hasNavigationRail && backingRect.left > left + 1;
+    if (sidebarOpen) document.documentElement.setAttribute("data-codex-plus-page-sidebar", "open");
+    else document.documentElement.removeAttribute("data-codex-plus-page-sidebar");
     // 侧栏展开时原生面板从侧栏右边起：记下侧栏宽度，CSS 让有左栏的页面照原生「左灰右黑带圆角」画。
     if (sidebarOpen) {
       overlay.dataset.codexPlusSidebar = "open";
@@ -13497,8 +13485,23 @@
     window.__codexPlusPageResizeHandler = reposition;
     window.addEventListener("resize", reposition);
     positionCodexPlusPage(overlay);
-    syncCodexPlusPageBackButton();
     installCodexPlusNavPeek();
+  }
+
+  /**
+   * 所有内置和第三方整页必须由这里挂载；页面是工作区内容，不是全局弹窗。
+   * 不要给页面或原生菜单另设全局 z-index，也不要在页面中声明 aria-modal。
+   */
+  function mountCodexPlusPage(overlay, entry) {
+    overlay.dataset.codexPlusRoute = entry;
+    markCodexPlusExtensionNode(overlay, overlay.getAttribute("data-codex-plus-ext") || "builtin-page");
+    const workspace = document.querySelector("[data-app-shell-workspace]");
+    if (workspace) {
+      overlay.dataset.codexPlusWorkspacePage = "true";
+      overlay.style.removeProperty("zoom");
+    }
+    (workspace || document.body).appendChild(overlay);
+    observeCodexPlusPageLayout(overlay);
   }
 
   /**
@@ -14194,7 +14197,7 @@
     const item = codexPlusRegistry.settingsSections.get(mount.getAttribute("data-codex-plus-settings-section-mount"));
     if (!item) return;
     const outcome = runCodexPlusExtensionCallback(item.scriptKey, "settingsSection.render", () =>
-      item.render({ container: mount, close: () => closeCodexPlusPage(), script: item.scriptKey }));
+      item.render({ container: mount, close: returnFromCodexPlusPage, script: item.scriptKey }));
     if (outcome.ok && typeof outcome.value === "function") mount.__codexPlusSectionCleanup = outcome.value;
     if (!outcome.ok) {
       mount.innerHTML = `
@@ -14646,6 +14649,7 @@
   function openCodexPlusModal(options = {}) {
     const pageMode = options.page === true;
     const initialTab = codexPlusModalTab(options.tab);
+    if (pageMode && navigateCodexPlusPage(initialTab)) return;
     closeCodexPlusPage();
     document.querySelectorAll(".codex-plus-modal-overlay").forEach((node) => node.remove());
     document.querySelectorAll(`.${codexPlusPageClass}, [data-codex-plus-dialog="true"]`).forEach((node) => node.remove());
@@ -14658,7 +14662,7 @@
     applyCodexPlusZoom(overlay);
     // 下拉箭头与勾选图标使用已安装的 Lucide ChevronDown / Check（ISC）路径。
     overlay.innerHTML = `
-      <div class="codex-plus-modal-content" role="dialog" aria-modal="true" aria-label="Codex++">
+      <div class="codex-plus-modal-content" ${pageMode ? 'role="region"' : 'role="dialog" aria-modal="true"'} aria-label="Codex++">
         <div class="codex-plus-modal-header">
           <div class="codex-plus-modal-title"><span class="codex-plus-backend-indicator" data-codex-backend-indicator="true" data-status="checking"></span><span data-codex-plus-version="true">Codex++ ${codexPlusVersion}</span></div>
           ${pageMode ? "" : `<button type="button" class="codex-plus-modal-close" aria-label="关闭">×</button>`}
@@ -15014,12 +15018,11 @@
     // 图标加载完成/失败处理：load 和 error 都不冒泡，只能捕获阶段委托。
     overlay.addEventListener("load", handleExtensionIconLoad, true);
     overlay.addEventListener("error", handleExtensionIconError, true);
-    document.body.appendChild(overlay);
     if (pageMode) {
-      observeCodexPlusPageLayout(overlay);
+      mountCodexPlusPage(overlay, initialTab);
       // 必须在 selectCodexPlusTab 之前建好两栏，否则刷新左面板时找不到容器。
       installCodexPlusPageLayout(overlay, initialTab);
-    }
+    } else document.body.appendChild(overlay);
     if (!codexPlusAdsLoaded) fetchCodexPlusAds();
     selectCodexPlusTab(initialTab);
     // 必须在 selectCodexPlusTab 之后：激活态要靠 data-codex-plus-active-tab
@@ -15050,22 +15053,67 @@
     openCodexPlusModal({ page: true, tab: codexPlusSponsorTab });
   }
 
-  function closeCodexPlusPage() {
-    clearTimeout(window.__codexPlusPageNavigationCloseTimer);
-    window.__codexPlusPageNavigationCloseTimer = null;
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = null;
-    window.__codexPlusPageLayoutObserver?.disconnect();
-    window.__codexPlusPageLayoutObserver = null;
-    window.__codexPlusPageLayoutTargets = null;
-    window.__codexPlusEmbeddedSectionObserver?.disconnect();
-    window.__codexPlusEmbeddedSectionObserver = null;
-    // typeof 守卫：测试会把关页函数单独切出来执行。
-    if (typeof unmountCodexPlusSettingsSections === "function") unmountCodexPlusSettingsSections();
-    document.querySelectorAll(`.${codexPlusPageClass}`).forEach((node) => node.remove());
-    if (typeof unmountCodexPlusSettingsPanel === "function") unmountCodexPlusSettingsPanel();
-    setCodexPlusSidebarNavActive(false);
-    restoreCodexPlusPageBackButton();
+  // Codex 使用内存路由而非浏览器 URL；活动页标记提供已提交的 location key，
+  // 通过它匹配 React 路由上下文，避免读到被保留的旧页面。
+  function codexPlusNativePageLocation() {
+    const page = document.querySelector('[data-app-shell-active-page="true"][data-rail-home-visit]');
+    if (!page) return null;
+    const key = Object.keys(page).find((name) => name.startsWith("__reactFiber$"));
+    for (let fiber = page[key]; fiber; fiber = fiber.return) {
+      for (const current of [fiber, fiber.alternate]) {
+        const location = current?.memoizedProps?.value?.location;
+        if (location?.key === page.dataset.railHomeVisit && typeof location.pathname === "string") return location;
+      }
+    }
+    return null;
+  }
+
+  function codexPlusPageRoute(location) {
+    return location?.pathname === "/plugins"
+      ? new URLSearchParams(location.search).get("codexPlusPage") : null;
+  }
+
+  function navigateCodexPlusPage(entry) {
+    const location = codexPlusNativePageLocation();
+    if (!location || codexPlusPageRoute(location) === entry) return false;
+    // 路由由原生管理；不能 pushState 或自行修改返回/前进按钮。
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "navigate-to-route", path: `/plugins?codexPlusPage=${encodeURIComponent(entry)}` },
+      source: window, origin: window.location.origin,
+    }));
+    return true;
+  }
+
+  function syncCodexPlusPageRoute(location) {
+    const entry = codexPlusPageRoute(location);
+    const overlay = document.querySelector(`.${codexPlusPageClass}`);
+    if (overlay?.dataset.codexPlusRoute === entry) return;
+    if (!entry) {
+      if (overlay) closeCodexPlusPage();
+      return;
+    }
+    switch (entry) {
+      case "home": openCodexPlusPage(); break;
+      case "extensions": openCodexPlusModal({ page: true, tab: codexPlusExtensionsTab }); break;
+      case "sponsor": openCodexPlusSponsor(); break;
+      case "tasks": openCodexPlusTaskBoardPage(); break;
+      case "provider": openCodexPlusProviderPage(); break;
+      case "remote": openCodexPlusRemoteControlPage(); break;
+      case "weixin": openCodexPlusWeixinConnectPage(); break;
+      default:
+        if (entry.startsWith("ext:") && openCodexPlusExtensionPage(entry.slice(4))) break;
+        if (overlay) closeCodexPlusPage();
+    }
+  }
+
+  function returnFromCodexPlusPage() {
+    if (!codexPlusPageRoute(codexPlusNativePageLocation())) {
+      closeCodexPlusPage();
+      return;
+    }
+    window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "navigate-back" }, source: window, origin: window.location.origin,
+    }));
   }
 
   function codexPlusNativeBackButton() {
@@ -15113,6 +15161,7 @@
   }
 
   function closeCodexPlusPageAfterNativeNavigation() {
+    if (codexPlusNativePageLocation()) return;
     const page = document.querySelector(`.${codexPlusPageClass}`);
     if (!page) return;
     clearTimeout(window.__codexPlusPageNavigationCloseTimer);
@@ -15127,6 +15176,14 @@
   }
 
   function installCodexPlusPageNavigationCloseHandler() {
+    const location = codexPlusNativePageLocation();
+    if (location) {
+      restoreCodexPlusPageBackButton();
+      window.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
+      document.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
+      syncCodexPlusPageRoute(location);
+      return;
+    }
     syncCodexPlusPageBackButton();
     document.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
     window.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
@@ -23277,6 +23334,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function openCodexPlusProviderPage() {
+    if (navigateCodexPlusPage("provider")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const overlay = document.createElement("div");
@@ -23290,22 +23348,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     overlay.addEventListener("input", codexPlusProviderHandleInput);
     overlay.addEventListener("change", codexPlusProviderHandleChange);
     overlay.addEventListener("click", (event) => { void codexPlusProviderHandleClick(event); });
-    document.body.appendChild(overlay);
+    mountCodexPlusPage(overlay, "provider");
     // 最左边保留 Codex++ 的分组栏：这一页是在 Codex++ 页面里面打开的（40-backend-settings.js）。
     installCodexPlusEmbeddedNav(overlay);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
     setCodexPlusSidebarNavActive(true, "provider");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     const state = codexPlusProviderPageState;
     clearInterval(state.pollTimer);
     state.pollTimer = setInterval(codexPlusProviderPoll, 5000);
@@ -24625,6 +24671,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   };
 
   function openCodexPlusRemoteControlPage() {
+    if (navigateCodexPlusPage("remote")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const overlay = document.createElement("div");
@@ -24638,23 +24685,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       <span class="codex-plus-remote-copy-status" data-codex-remote-copy-status role="status"></span></div>`;
     overlay.addEventListener("click", (event) => { void codexPlusRemoteHandleClick(event); });
     overlay.addEventListener("input", codexPlusRemoteHandleInput);
-    document.body.appendChild(overlay);
+    mountCodexPlusPage(overlay, "remote");
     // 最左边保留 Codex++ 的分组栏：这一页是在 Codex++ 页面里面打开的（40-backend-settings.js）。
     // 这一页的分组挂在 Codex++ 左栏「远程控制」下面，右边只显示选中的一组。
     installCodexPlusEmbeddedNav(overlay, codexPlusRemoteSectionNav);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
     setCodexPlusSidebarNavActive(true, "remote");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     const state = codexPlusRemotePageState;
     clearInterval(state.pollTimer);
     clearInterval(state.tickTimer);
@@ -25332,6 +25367,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   };
 
   function openCodexPlusWeixinConnectPage() {
+    if (navigateCodexPlusPage("weixin")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const overlay = document.createElement("div");
@@ -25349,23 +25385,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const panel = document.querySelector("[data-codex-weixin-panel]");
       if (panel && codexPlusWeixinPageState.renderPending && !codexPlusWeixinEditing(panel)) renderCodexPlusWeixinPage();
     }, 0));
-    document.body.appendChild(overlay);
+    mountCodexPlusPage(overlay, "weixin");
     // 最左边保留 Codex++ 的分组栏：这一页是在 Codex++ 页面里面打开的（40-backend-settings.js）。
     // 这一页的分组挂在 Codex++ 左栏「微信连接」下面，右边只显示选中的一组。
     installCodexPlusEmbeddedNav(overlay, codexPlusWeixinSectionNav);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
     setCodexPlusSidebarNavActive(true, "weixin");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     const state = codexPlusWeixinPageState;
     clearInterval(state.pollTimer);
     state.pollTimer = setInterval(codexPlusWeixinPoll, 2500);
@@ -27065,6 +27089,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function openCodexPlusTaskBoardPage() {
+    if (navigateCodexPlusPage("tasks")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const state = codexPlusTaskBoardState;
@@ -27109,20 +27134,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     });
     codexPlusTaskInstallDrag(overlay);
     overlay.addEventListener("pointerdown", () => { state.pointerDown = true; }, true);
-    document.body.appendChild(overlay);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
+    mountCodexPlusPage(overlay, "tasks");
     setCodexPlusSidebarNavActive(true, "tasks");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     // 松开（或拖拽结束、被取消）之后再补画：放到 setTimeout 里，排在这次 click 之后。
     window.removeEventListener("pointerup", state.onRelease, true);
     window.removeEventListener("pointercancel", state.onRelease, true);
@@ -43193,6 +43206,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function openCodexPlusExtensionPage(id) {
     const definition = codexPlusRegistry.pages.get(id);
     if (!definition) return false;
+    if (navigateCodexPlusPage(`ext:${id}`)) return true;
     openCodexPlusModalForExtension(id, definition);
     return true;
   }
@@ -43216,7 +43230,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 必须在写 innerHTML 之前设好缩放，否则内部 calc 会先按 1 算一遍（见内置实现注释）。
     applyCodexPlusZoom(overlay);
     overlay.innerHTML = `
-      <div class="codex-plus-modal-content" role="dialog" aria-modal="true" aria-label="${escapeHtml(definition.title || "拓展页面")}">
+      <div class="codex-plus-modal-content" role="region" aria-label="${escapeHtml(definition.title || "拓展页面")}">
         <div class="codex-plus-modal-header">
           <div class="codex-plus-modal-title"><span class="codex-plus-backend-indicator" data-codex-backend-indicator="true" data-status="checking"></span><span>${escapeHtml(definition.title || "拓展页面")}</span></div>
         </div>
@@ -43225,30 +43239,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         </div>
       </div>
     `;
-    document.body.appendChild(overlay);
-    observeCodexPlusPageLayout(overlay);
-    // 拓展入口不在内置的三个 id 里，setCodexPlusSidebarNavActive 认不出来，
-    // 所以自己点亮该入口，再调一次 sync 让原生选中态被压下去。
+    mountCodexPlusPage(overlay, `ext:${id}`);
+    // 第三方入口由注册表提供，按页面路由点亮。
     setCodexPlusExtensionNavActive(id);
-    // 与内置页面一致：点图标栏上的任何原生按钮就关掉这个覆盖层。
-    //
-    // 注意必须连拓展自己的入口一起排除：拓展入口 id 是动态生成的，不在那三个内置
-    // id 里，若只排除内置项，点自己的入口会被当成「点了原生按钮」，页面刚打开就
-    // 被这条监听关掉。
-    window.__codexPlusExtensionRailClickCleanup?.();
-    window.__codexPlusExtensionRailClickCleanup = null;
-    const rail = document.querySelector(codexPlusRailSelector);
-    if (rail) {
-      const onRailClick = (event) => {
-        const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-        if (target?.closest(`#${codexPlusRailNavId}, #${codexPlusRailProviderId}, #${codexPlusRailExtensionsId}, #${codexPlusRailSponsorId}, #${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;
-        if (target?.closest(`[${codexPlusExtensionConstants.extensionAttribute}]`)) return;
-        if (target?.closest("button, a")) closeCodexPlusPageAfterNativeNavigation();
-      };
-      rail.addEventListener("click", onRailClick, true);
-      window.__codexPlusExtensionRailClickCleanup = () => rail.removeEventListener("click", onRailClick, true);
-    }
-
     const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
       ? CSS.escape(String(id))
       : String(id).replace(/["\\]/g, "\\$&");
@@ -43256,20 +43249,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!panel) return;
     // 拓展的 render 每次打开都重新调用，禁止缓存 DOM——见 91 顶部的生命周期约定。
     const outcome = runCodexPlusExtensionCallback(definition.scriptKey, "page.render", () =>
-      definition.render({ container: panel, close: () => closeCodexPlusPage(), script: definition.scriptKey }));
+      definition.render({ container: panel, close: returnFromCodexPlusPage, script: definition.scriptKey }));
     if (!outcome.ok) {
       panel.innerHTML = `<div class="codex-plus-row"><div><div class="codex-plus-row-title">拓展页面加载失败</div><div class="codex-plus-row-description">${escapeHtml(definition.scriptKey || "")}：${escapeHtml(outcome.error)}</div></div></div>`;
       panel.dataset.extensionError = "true";
     }
-    definition.onCleanup && runCodexPlusExtensionCallback(definition.scriptKey, "page.onCleanup", () => {
-      window.__codexPlusExtensionPageCleanup = definition.onCleanup;
-    });
+    if (definition.onCleanup) window.__codexPlusExtensionPageCleanup = () =>
+      runCodexPlusExtensionCallback(definition.scriptKey, "page.onCleanup", definition.onCleanup);
   }
 
   /**
    * 点亮某个拓展的图标栏入口。
    *
-   * 内置的 setCodexPlusSidebarNavActive 只认三个固定 id，拓展入口的 id 是动态的，
+   * 内置的 setCodexPlusSidebarNavActive 只认固定 id，拓展入口的 id 是动态的，
    * 所以这里单独处理：先把内置项全部置为未选中，再点亮目标，最后统一压原生选中态。
    */
   function setCodexPlusExtensionNavActive(pageId) {
@@ -43277,13 +43269,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const entry = codexPlusExtensionItems(codexPlusRegistry.navEntries)
       .find((item) => item.pageId === pageId);
     const elementId = entry ? `codex-plus-ext-rail-${entry.id.replace(/[^\w-]/g, "_")}` : "";
-    // 先清掉所有拓展入口的选中态，避免两个页面之间切换时残留。
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button?.removeAttribute("data-selected");
-      button?.removeAttribute("aria-current");
-    });
     if (!elementId) return;
     const wrapper = document.getElementById(elementId);
     if (!wrapper) return;
@@ -43304,28 +43289,27 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const cleanup = window.__codexPlusExtensionPageCleanup;
     window.__codexPlusExtensionPageCleanup = null;
     if (typeof cleanup === "function") {
-      try {
-        cleanup();
-      } catch {}
+      cleanup();
     }
     const railCleanup = window.__codexPlusExtensionRailClickCleanup;
     window.__codexPlusExtensionRailClickCleanup = null;
     if (typeof railCleanup === "function") {
-      try {
-        railCleanup();
-      } catch {}
+      railCleanup();
     }
     window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
     window.__codexPlusPageResizeHandler = null;
     window.__codexPlusPageLayoutObserver?.disconnect();
     window.__codexPlusPageLayoutObserver = null;
     window.__codexPlusPageLayoutTargets = null;
+    window.__codexPlusEmbeddedSectionObserver?.disconnect();
+    window.__codexPlusEmbeddedSectionObserver = null;
     if (typeof codexPlusActiveSelectMenuClose === "function") codexPlusActiveSelectMenuClose(false);
     if (typeof closeCodexPlusExtConfigMenu === "function") closeCodexPlusExtConfigMenu(false);
     if (typeof closeCodexPlusServiceMenu === "function") closeCodexPlusServiceMenu(false);
     // 设置页里画着的拓展分区先收掉，让拓展的清理函数跑（40-backend-settings.js）。
     if (typeof unmountCodexPlusSettingsSections === "function") unmountCodexPlusSettingsSections();
     document.querySelectorAll(`.${codexPlusPageClass}`).forEach((node) => node.remove());
+    if (typeof unmountCodexPlusSettingsPanel === "function") unmountCodexPlusSettingsPanel();
     setCodexPlusSidebarNavActive(false);
     restoreCodexPlusPageBackButton();
   }
@@ -54328,6 +54312,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   window.addEventListener("resize", window.__codexPlusResizeHandler);
   window.__codexSessionDeleteObserver?.disconnect();
   window.__codexSessionDeleteObserver = new MutationObserver((mutations) => {
+    if (mutations.some(({ attributeName }) => attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page")) {
+      runScanStep(installCodexPlusPageNavigationCloseHandler);
+    }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
@@ -54348,7 +54335,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // persisted UUID without replacing the DOM node. Re-scan those rows so the
       // action button and its delete reference are rebuilt from the canonical ID.
       attributes: true,
-      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-rail-home-visit", "data-app-shell-active-page"],
     });
   };
   startSessionDeleteObserver();

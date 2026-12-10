@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../../../assets/inject/renderer-inject/40-backend-settings.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
 const functions = [
   "codexPlusNativeBackButton", "restoreCodexPlusPageBackButton",
   "syncCodexPlusPageBackButton", "installCodexPlusPageNavigationCloseHandler",
@@ -72,6 +72,7 @@ function harness(disabled = false, label = "返回") {
       context.window.__codexPlusPageNavigationCloseTimer = null;
       vm.runInContext("restoreCodexPlusPageBackButton()", context);
     },
+    codexPlusNativePageLocation: () => null,
   });
   vm.runInContext(functions, context);
   const install = () => vm.runInContext("installCodexPlusPageNavigationCloseHandler()", context);
@@ -138,10 +139,9 @@ test("missing Back, unrelated clicks and thread navigation keep their existing b
   assert.deepEqual(h.counts(), { closes: 0, navigations: 1 });
 });
 
-test("all page implementations restore Back on close and synchronize it on opening", () => {
-  const extension = readFileSync(new URL("../../../assets/inject/renderer-inject/92-extension-host.js", import.meta.url), "utf8");
-  assert.match(extension.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)?.[0] ?? "", /restoreCodexPlusPageBackButton\(\)/);
-  assert.match(source.match(/^  function observeCodexPlusPageLayout\([^]*?^  \}/m)?.[0] ?? "", /syncCodexPlusPageBackButton\(\)/);
+test("there is one close implementation, including legacy Back restoration", () => {
+  assert.equal([...source.matchAll(/^  function closeCodexPlusPage\(/gm)].length, 1);
+  assert.match(source.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)?.[0] ?? "", /restoreCodexPlusPageBackButton\(\)/);
 });
 
 test("native navigation keeps its new Back state after deferred page close and intervening scans", () => {
@@ -204,9 +204,8 @@ test("localized Back is identified by its native unmirrored arrow", () => {
   }
 });
 
-test("both actual close implementations cancel timers before reopening", () => {
-  const extension = readFileSync(new URL("../../../assets/inject/renderer-inject/92-extension-host.js", import.meta.url), "utf8");
-  for (const implementation of [source, extension]) {
+test("the shared close implementation cancels timers before reopening", () => {
+  for (const implementation of [source]) {
     const h = harness(true);
     const queryAll = h.context.document.querySelectorAll;
     h.context.document.querySelectorAll = (selector: string) => selector === ".page"
@@ -223,4 +222,55 @@ test("both actual close implementations cancel timers before reopening", () => {
     assert.ok(h.context.document.querySelector(".page"));
     assert.equal(h.button.getAttribute("disabled"), null);
   }
+});
+
+test("the active native memory route is the single source of truth for pages", () => {
+  const extract = (name: string) => source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"))![0];
+  let overlay: { dataset: { codexPlusRoute: string } } | null = null;
+  let sequence = 0;
+  let location = { pathname: "/", search: "", key: "initial" };
+  const render = (entry: string) => { overlay = { dataset: { codexPlusRoute: entry } }; };
+  const messages: { type: string; path?: string }[] = [];
+  const marker = {
+    dataset: { railHomeVisit: location.key },
+    "__reactFiber$test": { return: { memoizedProps: { value: { location } } } },
+  };
+  const context = vm.createContext({
+    URLSearchParams, MessageEvent: class { data: unknown; constructor(_: string, init: { data: unknown }) { this.data = init.data; } },
+    window: { location: { origin: "app://-" }, dispatchEvent(event: MessageEvent) { messages.push(event.data); },
+      removeEventListener() {} },
+    document: { querySelector: (selector: string) => selector === ".page" ? overlay : marker, removeEventListener() {} },
+    codexPlusPageClass: "page",
+    closeCodexPlusPage: () => { overlay = null; },
+    restoreCodexPlusPageBackButton: () => {},
+    openCodexPlusPage: () => render("home"), openCodexPlusTaskBoardPage: () => render("tasks"),
+    codexPlusExtensionsTab: "extensions", openCodexPlusModal: () => render("extensions"),
+    openCodexPlusExtensionPage: (id: string) => { render(`ext:${id}`); return true; },
+  });
+  const currentEntry = () => overlay?.dataset.codexPlusRoute ?? null;
+  vm.runInContext(["codexPlusNativePageLocation", "codexPlusPageRoute", "navigateCodexPlusPage",
+    "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler", "returnFromCodexPlusPage"].map(extract).join("\n"), context);
+  const commit = (path: string) => {
+    const url = new URL(path, "https://example.com");
+    location = { pathname: url.pathname, search: url.search, key: `visit-${++sequence}` };
+    marker.dataset.railHomeVisit = location.key;
+    marker["__reactFiber$test"].return.memoizedProps.value.location = location;
+    vm.runInContext("installCodexPlusPageNavigationCloseHandler()", context);
+  };
+  for (const entry of ["home", "tasks", "extensions", "ext:example"]) {
+    assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), true);
+    assert.equal(messages.at(-1)?.type, "navigate-to-route");
+    commit(messages.at(-1)!.path!);
+    assert.equal(currentEntry(), entry);
+    assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), false);
+  }
+  for (const path of ["/plugins?codexPlusPage=tasks", "/", "/plugins?codexPlusPage=home", "/plugins"]) {
+    commit(path);
+    assert.equal(currentEntry(), new URL(path, "https://example.com").searchParams.get("codexPlusPage"));
+  }
+  commit("/plugins?codexPlusPage=tasks");
+  vm.runInContext("returnFromCodexPlusPage()", context);
+  assert.equal(messages.at(-1)?.type, "navigate-back");
+  assert.match(source, /runScanStep\(installCodexPlusPageNavigationCloseHandler\)/);
+  assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page"\]/);
 });
