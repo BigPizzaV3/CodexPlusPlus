@@ -121,25 +121,46 @@ function SearchablePathPicker({
   );
 }
 
-function SearchableSessionPicker({
+type WorkDirSource = Pick<LocalSession, "id" | "title" | "cwd"> & { detail: string; projectId?: string };
+
+function SearchableWorkDirSourcePicker({
+  projects,
   sessions,
   selectedId,
+  onOpen,
   onSelect,
+  projectNotice,
 }: {
+  projects: WeixinConnectProjects["projects"];
   sessions: LocalSession[];
   selectedId: string;
-  onSelect: (session: LocalSession | null) => void;
+  onOpen: () => void;
+  onSelect: (source: WorkDirSource | null) => void;
+  projectNotice: string;
 }) {
-  const selected = sessions.find((session) => session.id === selectedId) ?? null;
+  const sources = useMemo<WorkDirSource[]>(() => [
+      ...projects.map((project) => ({
+        id: `project:${project.id}`, projectId: project.id, title: project.name || project.id,
+        cwd: project.roots?.find((root) => root.path.trim())?.path.trim() ?? "",
+        detail: t("项目"),
+      })),
+    ...sessions.filter((session) => session.cwd.trim()).map((session) => ({
+      id: `session:${session.id}`,
+      title: session.title || t("未命名会话"),
+      cwd: session.cwd.trim(),
+      detail: `${t("会话")} · ${formatTime(session.updatedAtMs ?? 0)} · ${session.modelProvider || t("provider 未记录")}`,
+    })),
+  ], [projects, sessions]);
+  const selected = sources.find((source) => source.id === selectedId) ?? null;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(-1);
-  const filteredSessions = useMemo(() => {
+  const filteredSources = useMemo(() => {
     const normalized = query.trim().toLowerCase();
-    return sessions
-      .filter((session) => !normalized || [session.title, session.cwd, session.id, session.modelProvider].some((value) => value.toLowerCase().includes(normalized)))
+    return sources
+      .filter((source) => !normalized || [source.title, source.cwd, source.id, source.detail].some((value) => value.toLowerCase().includes(normalized)))
       .slice(0, 30);
-  }, [query, sessions]);
+  }, [query, sources]);
   const { rootRef, menuRef, menuStyle } = usePopoverLayer({ open, onOpenChange: setOpen, maxHeight: 280 });
 
   useEffect(() => {
@@ -157,34 +178,37 @@ function SearchableSessionPicker({
         <Input
           aria-autocomplete="list"
           aria-expanded={open}
-          aria-label={t("已有会话")}
+          aria-label={t("从已有项目或会话带入")}
           className="h-10"
           onChange={(event) => {
             setQuery(event.target.value);
             if (selectedId) onSelect(null);
             setOpen(true);
           }}
-          onFocus={() => setOpen(true)}
+          onFocus={() => {
+            onOpen();
+            setOpen(true);
+          }}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               setOpen(false);
             } else if (event.key === "ArrowDown") {
               event.preventDefault();
-              if (!open) { setOpen(true); setActiveIndex(filteredSessions.length ? 0 : -1); }
-              else if (filteredSessions.length) setActiveIndex((current) => (current + 1) % filteredSessions.length);
+              if (!open) { setOpen(true); setActiveIndex(filteredSources.length ? 0 : -1); }
+              else if (filteredSources.length) setActiveIndex((current) => (current + 1) % filteredSources.length);
             } else if (event.key === "ArrowUp") {
               event.preventDefault();
-              if (!open) { setOpen(true); setActiveIndex(filteredSessions.length - 1); }
-              else if (filteredSessions.length) setActiveIndex((current) => (current <= 0 ? filteredSessions.length - 1 : current - 1));
-            } else if (event.key === "Enter" && open && activeIndex >= 0 && filteredSessions[activeIndex]) {
+              if (!open) { setOpen(true); setActiveIndex(filteredSources.length - 1); }
+              else if (filteredSources.length) setActiveIndex((current) => (current <= 0 ? filteredSources.length - 1 : current - 1));
+            } else if (event.key === "Enter" && open && activeIndex >= 0 && filteredSources[activeIndex]) {
               event.preventDefault();
-              const chosen = filteredSessions[activeIndex];
+              const chosen = filteredSources[activeIndex];
               onSelect(chosen);
               setQuery(chosen.title || chosen.id);
               setOpen(false);
             }
           }}
-          placeholder={sessions.length ? t("搜索已有会话") : t("暂无可用的本地会话")}
+          placeholder={t("搜索项目或会话")}
           role="combobox"
           value={query}
         />
@@ -192,27 +216,28 @@ function SearchableSessionPicker({
       </div>
       {open ? createPortal(
         <div className="weixin-search-menu weixin-search-menu-portal weixin-session-menu" ref={menuRef} role="listbox" style={menuStyle}>
-          {filteredSessions.length ? filteredSessions.map((session, index) => (
+          {projectNotice && <div className="weixin-search-empty" role="status">{projectNotice}</div>}
+          {filteredSources.length ? filteredSources.map((source, index) => (
             <button
-              aria-selected={session.id === selectedId}
+              aria-selected={source.id === selectedId}
               className="weixin-search-option weixin-session-option"
               data-active={index === activeIndex || undefined}
-              key={session.id}
+              key={source.id}
               onClick={() => {
-                onSelect(session);
-                setQuery(session.title || session.id);
+                onSelect(source);
+                setQuery(source.title || source.id);
                 setOpen(false);
               }}
               onMouseEnter={() => setActiveIndex(index)}
               role="option"
               type="button"
             >
-              <strong>{session.title || t("未命名会话")}</strong>
-              <span>{session.cwd || t("未记录项目路径")}</span>
-              <small>{formatTime(session.updatedAtMs ?? 0)} · {session.modelProvider || t("provider 未记录")}</small>
+              <strong>{source.title}</strong>
+              <span>{source.cwd}</span>
+              <small>{source.detail}</small>
             </button>
-          )) : (
-            <div className="weixin-search-empty">{t("没有匹配的本地会话。")}</div>
+          )) : !projectNotice && (
+            <div className="weixin-search-empty">{t("没有匹配的项目或会话。")}</div>
           )}
         </div>,
         document.body,
@@ -262,6 +287,7 @@ export function WeixinConnectScreen({
   const [projectsError, setProjectsError] = useState("");
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectsRevision, setProjectsRevision] = useState(0);
+  const [importProjectsRequested, setImportProjectsRequested] = useState(false);
   const [resetPeerId, setResetPeerId] = useState("");
   const [resetPending, setResetPending] = useState(false);
   const [resetMessage, setResetMessage] = useState("");
@@ -338,13 +364,13 @@ export function WeixinConnectScreen({
   }, [catalogRevision]);
 
   const projectCodexPath = form.weixinConnectCodexPath.trim();
-  const projectWorkDir = form.weixinConnectWorkDir.trim();
+  const shouldLoadProjects = importProjectsRequested || projectsRevision > 0 || Boolean(form.weixinConnectProjectId);
   useEffect(() => {
     let disposed = false;
     let inFlight = false;
     setProjects(null);
     setProjectsError("");
-    if (!projectsRevision && !form.weixinConnectProjectId) {
+    if (!shouldLoadProjects) {
       setProjectsLoading(false);
       return;
     }
@@ -355,7 +381,7 @@ export function WeixinConnectScreen({
       try {
         const result = await invoke<WeixinConnectProjects>("weixin_connect_projects", {
           codexPath: projectCodexPath,
-          workDir: projectWorkDir,
+          workDir: "",
         });
         if (disposed) return;
         if (!Array.isArray(result.projects)) throw new Error(t("读取项目列表失败。"));
@@ -368,13 +394,13 @@ export function WeixinConnectScreen({
         if (!disposed) setProjectsLoading(false);
       }
     };
-    // 输入目录或 CLI 路径时稍等，避免每个按键都启动一次项目查询。
+    // 输入 CLI 路径时稍等，避免每个按键都启动一次项目查询。
     const initialTimer = window.setTimeout(() => void refresh(), 350);
     return () => {
       disposed = true;
       window.clearTimeout(initialTimer);
     };
-  }, [projectCodexPath, projectWorkDir, projectsRevision]);
+  }, [projectCodexPath, projectsRevision, shouldLoadProjects]);
 
   const models = catalog?.models ?? [];
   const inheritedModel = catalog?.model || catalog?.default_model || "";
@@ -609,7 +635,7 @@ export function WeixinConnectScreen({
               value={form.weixinConnectAllowFrom}
             />
           </SettingRow>
-          <SettingRow description={t("新会话在这个目录里工作；也可以从已有会话带入它的目录。")} title={t("工作目录")}>
+          <SettingRow description={t("新会话在这个目录里工作。")} title={t("工作目录")}>
             <div className="weixin-path-row">
               <SearchablePathPicker
                 onChange={(value) => {
@@ -625,12 +651,20 @@ export function WeixinConnectScreen({
               </button>
             </div>
           </SettingRow>
-          <SettingRow title={t("从已有会话带入")}>
-            <SearchableSessionPicker
-              onSelect={(session) => {
-                setSelectedSessionId(session?.id ?? "");
-                if (session?.cwd) onFormChange({ ...form, weixinConnectWorkDir: session.cwd });
+          <SettingRow title={t("从已有项目或会话带入")}>
+            <SearchableWorkDirSourcePicker
+              onOpen={() => setImportProjectsRequested(true)}
+              onSelect={(source) => {
+                setSelectedSessionId(source?.id ?? "");
+                if (!source) return;
+                onFormChange({
+                  ...form,
+                  weixinConnectWorkDir: source.cwd || form.weixinConnectWorkDir,
+                  weixinConnectProjectId: source.projectId ?? form.weixinConnectProjectId,
+                });
               }}
+              projectNotice={projectsError ? t("项目列表不可用，仍可选择会话。") : !projects ? t("正在读取项目…") : ""}
+              projects={projectOptions}
               selectedId={selectedSessionId}
               sessions={sessions}
             />
