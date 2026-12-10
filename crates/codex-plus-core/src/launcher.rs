@@ -1557,14 +1557,14 @@ impl LaunchHooks for DefaultLaunchHooks {
         &self,
         app_dir: &Path,
         debug_port: u16,
-        _settings: &BackendSettings,
+        settings: &BackendSettings,
         extra_args: &[String],
         instance: &LaunchInstance,
     ) -> anyhow::Result<CodexLaunch> {
         // 远程控制开着时补上桌面镜像要的开关：Codex 窗口在后台、被挡住时照常出画面，不降帧。
         let mut launch_extra_args = crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args));
         // 兼容服务开着时，让窗口信任它的自签证书（只认这一张，不关闭证书校验）。
-        launch_extra_args.extend(chatgpt_compat_launch_args(_settings));
+        launch_extra_args.extend(chatgpt_compat_launch_args(settings));
         let isolated_multi_instance =
             std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1");
         // 打包版（MSIX/Store）上的多开必须另走一条路。
@@ -1578,7 +1578,7 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
-        let launch_extra_env = codex_launch_env(_settings);
+        let launch_extra_env = codex_launch_env(settings);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
@@ -1593,14 +1593,27 @@ impl LaunchHooks for DefaultLaunchHooks {
             {
                 Ok(Some(launch)) => {
                     // 包上下文激活只说明 wrapper 已启动，Electron 的 CDP 可能还没就绪。
-                    // 纯 API 模式不经过注入等待；直接返回会过早进入退出探测，
-                    // 冷启动超过 10 秒就会误关仍被窗口使用的 helper / 协议代理。
-                    // 等待失败直接报错，不能再走按路径启动而产生第二个隔离实例。
-                    wait_for_packaged_multi_instance_ready(
-                        launch.debug_port().unwrap_or(debug_port),
-                        PACKAGED_CONTEXT_READY_TIMEOUT,
-                    )
-                    .await?;
+                    // 纯代理模式没有后续注入等待，需先等真实页面目标；增强模式沿用注入预算。
+                    // CDP 超时后仍返回已启动实例交给退出监控，不能按路径兜底再启动第二个实例。
+                    if !settings.enhancements_enabled {
+                        let actual_port = launch.debug_port().unwrap_or(debug_port);
+                        if let Err(error) = wait_for_packaged_multi_instance_ready(
+                            actual_port,
+                            PACKAGED_MULTI_INSTANCE_READY_TIMEOUT,
+                        )
+                        .await
+                        {
+                            // 超时不能阻止外层记录 launch：wrapper 可能仍在继续启动，
+                            // 而在此处返回错误会先关闭 helper，却没有已启动实例可供清理。
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "launcher.packaged_multi_instance_ready_timeout",
+                                serde_json::json!({
+                                    "debug_port": actual_port,
+                                    "message": format!("{error:#}"),
+                                }),
+                            );
+                        }
+                    }
                     return Ok(launch);
                 }
                 Ok(None) => {}
@@ -7046,13 +7059,16 @@ async fn launch_packaged_multi_instance(
     }
 }
 
-/// 包上下文兜底启动后等待调试端口就绪的上限。超过即报错，不再进入 90 秒注入预算。
+/// 主实例包上下文启动后等待调试端口就绪的上限。
 #[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// 宿主已确认 `PORT_READY=1` 时，Electron 渲染主页面冷启动在慢机上可达 35–45 秒（#3559），给 60 秒宽限。
 #[cfg_attr(not(windows), allow(dead_code))]
 const PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
+
+/// 纯协议代理模式的多开等待预算。增强模式沿用既有注入预算，不经过这段额外等待。
+const PACKAGED_MULTI_INSTANCE_READY_TIMEOUT: std::time::Duration = INJECTION_TOTAL_BUDGET;
 
 async fn wait_for_packaged_multi_instance_ready(
     debug_port: u16,
