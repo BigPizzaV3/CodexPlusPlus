@@ -541,6 +541,7 @@ export const EN_PLAIN: Record<string, string> = {
   "权限": "Permissions",
   "新会话在这个目录里工作。": "New sessions work in this folder.",
   "从已有项目或会话带入": "From an existing project or session",
+  "项目": "Project",
   "搜索项目或会话": "Search projects or sessions",
   "没有匹配的项目或会话。": "No matching projects or sessions.",
   "正在读取项目…": "Loading projects…",
