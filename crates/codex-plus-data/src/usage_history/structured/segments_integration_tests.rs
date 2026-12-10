@@ -21,7 +21,7 @@ impl SegmentFixture {
         let log = root.path().join("requests.jsonl");
         fs::write(
             &settings,
-            br#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+            br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
         )
         .unwrap();
         fs::write(&log, b"").unwrap();

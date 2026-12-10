@@ -1832,7 +1832,6 @@
     "工具检索": "Tool Search",
     "工具清单与结果按增量下发，减少整包重传。": "Stream tool lists and results incrementally to reduce full payload resends.",
     "工具调用前": "Before tool call",
-    "工具调用原文与图片": "Tool call content and images",
     "工具调用后": "After tool call",
     "工具调用管线": "Tool call pipeline",
     "工具调用视图需要 render({ container, call })": "Tool call view requires render({ container, call })",

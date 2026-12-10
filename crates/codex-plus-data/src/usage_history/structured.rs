@@ -2415,7 +2415,8 @@ fn read_usage_permissions(settings: &Path) -> anyhow::Result<UsagePermissions> {
 }
 
 fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    Ok(read_usage_permissions(settings)?.usage_history_enabled)
+    let grants = read_usage_permissions(settings)?;
+    Ok(grants.usage_history_enabled && grants.usage_execution_detail_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {

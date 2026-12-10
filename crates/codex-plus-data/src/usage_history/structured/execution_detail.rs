@@ -1,6 +1,6 @@
 //! 从工具列表快照定位单个调用，按需回读正文，不在索引内保留正文或图片。
 use super::executions::{Item, MAX_CALL_ID_BYTES, Observation};
-use super::{MAX_LINE, Snapshot, homes, log_file, read_usage_permissions};
+use super::{MAX_LINE, Snapshot, homes, log_file, read_history_enabled};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use codex_plus_core::codex_sqlite::opened_file_identity;
@@ -85,13 +85,9 @@ struct Request<'a> {
 }
 
 fn permission_error(settings: &Path) -> Option<Value> {
-    match read_usage_permissions(settings) {
-        Ok(p) if p.usage_history_enabled && p.usage_execution_detail_enabled => None,
-        Ok(p) if p.usage_history_enabled => Some(json!({
-            "status":"unavailable","enabled":false,"permission":"execution-detail",
-            "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
-        })),
-        Ok(_) => Some(json!({
+    match read_history_enabled(settings) {
+        Ok(true) => None,
+        Ok(false) => Some(json!({
             "status":"unavailable","enabled":false,"permission":"history",
             "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
         })),

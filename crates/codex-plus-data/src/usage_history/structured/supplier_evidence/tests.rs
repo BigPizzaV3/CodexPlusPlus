@@ -498,7 +498,7 @@ fn synthetic_reader_replay_preserves_v1_proofs_counts_and_revokes_v2() {
     fs::create_dir_all(home.join("sessions")).unwrap();
     let home = fs::canonicalize(home).unwrap();
     let path = directory.path().join("settings.json");
-    fs::write(&path, r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#).unwrap();
+    fs::write(&path, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#).unwrap();
     let request_log = directory.path().join("requests.jsonl");
     fs::write(&request_log, "").unwrap();
     let timestamp = (Local::now() - Days::seconds(60)).to_rfc3339();
