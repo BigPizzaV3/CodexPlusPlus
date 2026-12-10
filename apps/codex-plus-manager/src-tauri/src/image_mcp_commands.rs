@@ -93,7 +93,7 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
     for agent in &MODEL_AGENTS {
         agent_models.insert(
             agent.as_str().to_string(),
-            Value::String(gateway.image_model_for(agent).to_string()),
+            Value::String(with_ext.image_model_for(agent).to_string()),
         );
     }
     let auto_choice = codex_plus_core::gateway::images::auto_choice(&with_ext)
@@ -105,9 +105,9 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
         "staleAgents": stale,
         "gatewayReady": ready,
         "imageModels": models,
-        "outputDir": image_mcp::configured_output_dir(&gateway).to_string_lossy(),
+        "outputDir": image_mcp::configured_output_dir(&with_ext).to_string_lossy(),
         "defaultOutputDir": image_mcp::default_output_dir().to_string_lossy(),
-        "config": gateway.image_config,
+        "config": with_ext.image_config,
         "imageOptions": options,
         "agentModels": agent_models,
         "autoChoice": auto_choice,
