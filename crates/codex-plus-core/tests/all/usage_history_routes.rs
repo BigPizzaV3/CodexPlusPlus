@@ -101,7 +101,7 @@ impl BridgeDataService for MockData {
         Ok(json!({"status":"ok","echo":payload}))
     }
     async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
-        Ok(json!({"status":"ok","directory":"usage-history/example","bytes":50}))
+        Ok(json!({"status":"ok","directory":"usage-history/example","bytes":50,"indexBytes":20}))
     }
     async fn clear_usage_history(&self) {
         self.clears.fetch_add(1, Ordering::SeqCst);
@@ -151,7 +151,7 @@ async fn storage_info_can_be_viewed_while_recording_is_off_without_querying_hist
     let result = handle_bridge_request(ctx, "/settings/usage-history-storage", json!({})).await;
     assert_eq!(
         result,
-        json!({"status":"ok","directory":"usage-history/example","bytes":50})
+        json!({"status":"ok","directory":"usage-history/example","bytes":50,"indexBytes":20})
     );
     assert!(data.queries.lock().unwrap().is_empty());
     assert!(data.archive_queries.lock().unwrap().is_empty());

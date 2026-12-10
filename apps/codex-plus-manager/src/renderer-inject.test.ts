@@ -3874,22 +3874,30 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const page = await settingsCatalogRuntime(async (path) => {
       if (path === "/settings/catalog") return catalog;
       requests.push(path);
-      if (requests.length === 1) return { status: "ok", bytes: 1572864, directory: "example/usage-history" };
+      if (requests.length === 1) return { status: "ok", bytes: 1572864, indexBytes: 1048576, directory: "example/usage-history" };
       throw new Error("storage unavailable");
     });
     await page.load();
     assert.match(page.sections(), /data-codex-plus-usage-storage/);
+    assert.match(page.sections(), /data-usage-index-bytes/);
     assert.equal(requests.length, 0);
-    const bytes = { textContent: "" }, directory = { textContent: "" };
+    const bytes = { textContent: "" }, index = { textContent: "" }, directory = { textContent: "" };
+    const nodes = new Map([
+      ["[data-usage-storage-bytes]", bytes],
+      ["[data-usage-index-bytes]", index],
+      ["[data-usage-storage-directory]", directory],
+    ]);
     const details = {
       dataset: {},
-      querySelector: (selector: string) => selector === "[data-usage-storage-bytes]" ? bytes : directory,
+      querySelector: (selector: string) => nodes.get(selector),
     };
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, `${(1.5).toLocaleString()} MiB`);
+    assert.equal(index.textContent, "（索引 1 MiB）");
     assert.equal(directory.textContent, "example/usage-history");
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, "读取失败");
+    assert.equal(index.textContent, "");
     assert.equal(directory.textContent, "storage unavailable");
     assert.deepEqual(details.dataset, {});
     assert.deepEqual(requests, ["/settings/usage-history-storage", "/settings/usage-history-storage"]);
