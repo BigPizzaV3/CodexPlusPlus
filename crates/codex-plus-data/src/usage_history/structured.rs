@@ -21,12 +21,14 @@ mod provider_cache;
 mod provider_capture;
 mod segments;
 mod supplier_evidence;
+mod terminal_receipts;
 mod token_checkpoint;
 mod tool_receipts;
 
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
+const MAX_TERMINAL_RECEIPTS: usize = 2 * MAX_EVENTS;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -1850,6 +1852,7 @@ struct NativeResponseIdentity {
 struct UsageEvent {
     source_end: u64,
     native_response_id: Option<NativeResponseIdentity>,
+    terminal_response: Option<Box<str>>,
     id: [u8; 32],
     original_id: [u8; 32],
     session: String,
@@ -2219,6 +2222,7 @@ struct FileState {
     rollout_out_of_order: bool,
     expired_count: Option<((u64, u64, u64), Tokens)>,
     events: Vec<UsageEvent>,
+    terminal_receipt_count: usize,
     calls: HashMap<String, Call>,
     exec_skills: HashMap<String, ExecSkill>,
     exec_polls: HashMap<String, String>,
@@ -3208,6 +3212,7 @@ impl Index {
             .values()
             .filter(|state| !state.identity_conflict && !state.session.is_empty())
             .flat_map(|state| &state.events)
+            .filter(|event| event.terminal_response.is_none())
         {
             let family = turns
                 .entry(event.original_id)
@@ -3246,7 +3251,12 @@ impl Index {
                 false
             }
         };
-        for event in self.files.values_mut().flat_map(|state| &mut state.events) {
+        for event in self
+            .files
+            .values_mut()
+            .flat_map(|state| &mut state.events)
+            .filter(|event| event.terminal_response.is_none())
+        {
             let original = event.original_id;
             event.id = if self.collision_families.contains(&original) && !event.turn.is_empty() {
                 let mut digest = Sha256::new();
@@ -3298,12 +3308,13 @@ impl Index {
                 }
             }
             for event in &state.events {
-                if event.date
-                    < if snapshot.token_reader {
-                        projection_start
-                    } else {
-                        cutoff
-                    }
+                if event.terminal_response.is_some()
+                    || event.date
+                        < if snapshot.token_reader {
+                            projection_start
+                        } else {
+                            cutoff
+                        }
                 {
                     continue;
                 }
@@ -3670,6 +3681,13 @@ impl Index {
         snapshot.count_cache_available = cache_available && count_cache_has_room;
         snapshot.unobserved_count_conflicts =
             self.native_evidence.unobserved_count_conflicts(&seen);
+        terminal_receipts::reconcile(
+            self.files
+                .values()
+                .filter(|state| !state.identity_conflict)
+                .flat_map(|state| &state.events),
+            &mut snapshot.events,
+        );
         snapshot.events.retain(|event| {
             event.delta.total_tokens > 0
                 || event.count_uncertain
@@ -3922,6 +3940,10 @@ impl Index {
 }
 
 impl FileState {
+    fn metered_events(&self) -> usize {
+        self.events.len() - self.terminal_receipt_count
+    }
+
     fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
         // 只记录缺口关联到的会话或原始来源；无标识的文件不能撤下其他会话的旧证明。
         sessions.extend(segments::rollout_id(path).map(|rollout| rollout.to_string()));
@@ -4025,11 +4047,17 @@ impl FileState {
         };
         let compressed = path.extension().is_some_and(|ext| ext == "zst");
         let events_before = self.events.len();
+        self.terminal_receipt_count = 0;
         self.events.retain(|event| {
-            if event.date >= cutoff {
+            if event.date >= cutoff
+                || event.terminal_response.is_some()
+                    && event.date.succ_opt().is_some_and(|day| day >= cutoff)
+            {
+                self.terminal_receipt_count += usize::from(event.terminal_response.is_some());
                 return true;
             }
-            if let Some(position) = event.rollout_position
+            if event.terminal_response.is_none()
+                && let Some(position) = event.rollout_position
                 && self
                     .expired_count
                     .is_none_or(|(previous, _)| position > previous)
@@ -4288,49 +4316,82 @@ impl FileState {
         }
         let inherited = self.history_boundary.contains(ordinal);
         if envelope.kind == "token_usage_record" {
-            #[derive(Deserialize)]
-            struct Receipt<'a> {
-                thread_id: &'a str,
-                turn_id: &'a str,
-                response_id: &'a str,
-                usage: Value,
-                thread_token_usage: Value,
+            if inherited {
+                self.pending_response = Some(PendingUsageReceipt::Unusable);
+                return;
             }
-            // 只为下一条累计用量保留证据，不从回执新增消费或改变累计基线。
+            let payload = terminal_receipts::fields(envelope.payload.get()).and_then(|fields| {
+                fields
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|value| (key, value)))
+                    .map(|(key, value)| {
+                        serde_json::from_str(value.get()).map(|value| (key.to_owned(), value))
+                    })
+                    .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
+                    .map(Value::Object)
+            });
+            let (Ok(payload), Some(time)) = (
+                payload,
+                envelope
+                    .timestamp
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok()),
+            ) else {
+                self.pending_response = Some(PendingUsageReceipt::Unusable);
+                return;
+            };
+            // 保留现有相邻回执的供应商证明，同时保存独立计量观察用于迟到补证。
             let parsed = (|| {
-                if self.pending_response.is_some() || inherited {
+                if self.pending_response.is_some() {
                     return None;
                 }
-                let receipt: Receipt<'_> = serde_json::from_str(envelope.payload.get()).ok()?;
-                if receipt.thread_id != self.session
+                if payload["thread_id"] != self.session
                     || self.turn.is_empty()
-                    || receipt.turn_id != self.turn
-                    || receipt.response_id.is_empty()
-                    || !receipt
-                        .response_id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_graphic())
+                    || payload["turn_id"] != self.turn
                 {
                     return None;
                 }
-                let at = DateTime::parse_from_rfc3339(envelope.timestamp?)
-                    .ok()?
-                    .timestamp_millis();
-                let usage = Tokens::parse(&receipt.usage)?;
+                let id = payload["response_id"]
+                    .as_str()
+                    .filter(|id| terminal_receipts::valid_response_id(id))?;
+                let usage = Tokens::parse(&payload["usage"])?;
                 let usage = usage.normalize_cache_input(
-                    CacheAccounting::parse(&receipt.usage, usage),
+                    CacheAccounting::parse(&payload["usage"], usage),
                     None,
                     None,
                 );
-                let total = Tokens::parse(&receipt.thread_token_usage)?;
+                let total = Tokens::parse(&payload["thread_token_usage"])?;
                 Some(PendingUsageReceipt::One {
-                    id: receipt.response_id.into(),
-                    at,
+                    id: id.into(),
+                    at: time.timestamp_millis(),
                     usage,
                     total,
                 })
             })();
             self.pending_response = Some(parsed.unwrap_or(PendingUsageReceipt::Unusable));
+            let date = time.with_timezone(&Local).date_naive();
+            if (date >= cutoff || date.succ_opt().is_some_and(|day| day >= cutoff))
+                && (self.history_boundary.parent.is_none() || ordinal.is_some())
+                && let Some(mut receipt) = terminal_receipts::parse(
+                    self,
+                    &payload,
+                    time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    date,
+                )
+            {
+                if self.terminal_receipt_count >= MAX_TERMINAL_RECEIPTS {
+                    self.issues += 1;
+                    return;
+                }
+                receipt.rollout_position = ordinal.map(|ordinal| {
+                    (
+                        ordinal,
+                        self.offset.saturating_sub(line.len() as u64),
+                        self.offset,
+                    )
+                });
+                self.events.push(receipt);
+                self.terminal_receipt_count += 1;
+            }
             return;
         }
         if matches!(envelope.kind, "session_meta" | "turn_context") {
@@ -4720,7 +4781,7 @@ impl FileState {
             }
             return;
         }
-        if self.events.len() >= MAX_EVENTS {
+        if self.metered_events() >= MAX_EVENTS {
             self.issues += 1;
             return;
         }
@@ -4812,6 +4873,7 @@ impl FileState {
                         .then_some(at),
                 })
             }),
+            terminal_response: None,
             id,
             original_id: id,
             session: owner,
