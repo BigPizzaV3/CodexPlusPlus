@@ -200,8 +200,11 @@ test("Codex 远程控制页的钉钉与飞书通知：经 /remote-control/robots
   const core = await read("../../../crates/codex-plus-core/src/remote_control/mod.rs");
   const robots = await read("../../../crates/codex-plus-core/src/remote_control/chat_notifications.rs");
   const commands = await read("../src-tauri/src/remote_control_commands.rs");
+  const worker = await read("../src-tauri/src/remote_control_worker.rs");
   assert.match(pageSource, /postJson\("\/remote-control\/robots", \{ action, provider, update \}\)/);
-  assert.match(routes, /"\/remote-control\/robots" => crate::remote_control::robots_bridge_route\(&payload\)\.await,/);
+  assert.match(routes, /"\/remote-control\/robots" => \{\s*if let Some\(handler\) = host_route\(path\) \{\s*handler\(payload\.clone\(\)\)\.await\s*\} else \{\s*crate::remote_control::robots_bridge_route\(&payload\)\.await/);
+  assert.match(worker, /\("\/remote-control\/robots", Route::Robots\)/);
+  assert.match(worker, /Route::Robots => tauri::async_runtime::block_on\(\s*codex_plus_core::remote_control::robots_bridge_route\(payload\)/);
   assert.ok(!extensionApi.includes(`"/remote-control/robots"`), "不开放给拓展");
   assert.match(core, /pub async fn robots_bridge_route[\s\S]*?if !HOSTED\.load/, "bridge 不在管理器进程里时不放行");
   assert.match(core, /chat_notifications::dispatch\(action, provider, update\)\.await/);
