@@ -134,12 +134,13 @@ fn compatible(known: Tokens, received: Tokens) -> bool {
 }
 
 fn close_in_time(a: &UsageEvent, b: &UsageEvent) -> bool {
-    let at = |event: &UsageEvent| {
-        DateTime::parse_from_rfc3339(&event.timestamp)
-            .expect("parsed usage timestamp")
-            .timestamp_millis()
+    let (Ok(a), Ok(b)) = (
+        DateTime::parse_from_rfc3339(&a.timestamp),
+        DateTime::parse_from_rfc3339(&b.timestamp),
+    ) else {
+        return false;
     };
-    at(a).abs_diff(at(b)) <= DELAYED_REQUEST_MATCH_WINDOW_MS as u64
+    a.timestamp_millis().abs_diff(b.timestamp_millis()) <= DELAYED_REQUEST_MATCH_WINDOW_MS as u64
 }
 
 pub(super) fn reconcile<'a>(
@@ -194,7 +195,7 @@ pub(super) fn reconcile<'a>(
                 .or_insert(Some(i));
         }
     }
-    // 原始观察仅补正唯一配对的累计记录，不增加消费或累计基线。
+    // 原始观察仅补正唯一配对的累计记录，不另生成消费事件或累计基线。
     // 独立入账需要完整会话投影，不能在局部日期窗口里推断。
     let pairs: Vec<_> = claims
         .into_iter()
@@ -213,12 +214,20 @@ pub(super) fn apply_receipt_counts(event: &mut UsageEvent, receipt: &UsageEvent)
     if !receipt.delta.cached_known {
         return false;
     }
+    // 已归一的末次用量、累计输入输出和终态都一致时，
+    // 差量恰好漏计的缓存输入可由该次回执补全；累计水位仍用原始计数。
     let omitted_cache = !event.delta.cached_known
+        && receipt.delta.cached_input_tokens > 0
         && event
             .delta
             .input_tokens
             .checked_add(receipt.delta.cached_input_tokens)
             == Some(receipt.delta.input_tokens)
+        && event
+            .delta
+            .total_tokens
+            .checked_add(receipt.delta.cached_input_tokens)
+            == Some(receipt.delta.total_tokens)
         && event.delta.output_tokens == receipt.delta.output_tokens
         && event
             .delta
