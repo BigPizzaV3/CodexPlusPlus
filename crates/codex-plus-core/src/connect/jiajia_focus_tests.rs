@@ -17,10 +17,12 @@ struct SessionsState {
     off: bool,
     busy: bool,
     threads: Vec<ThreadSummary>,
+    projects: Vec<Value>,
     views: HashMap<String, Value>,
     /// (会话, 文字, 附件)
     sent: Vec<(String, String, Vec<Attachment>)>,
     created: Vec<(String, String)>,
+    created_projects: Vec<Option<String>>,
     responded: Vec<(String, Value, Value)>,
 }
 
@@ -71,6 +73,10 @@ impl SessionPort for MockSessions {
         Ok(self.lock().threads.clone())
     }
 
+    async fn list_projects(&self) -> anyhow::Result<Vec<Value>> {
+        Ok(self.lock().projects.clone())
+    }
+
     async fn thread_view(&self, thread_id: &str) -> anyhow::Result<Option<Value>> {
         Ok(self.lock().views.get(thread_id).cloned())
     }
@@ -84,9 +90,15 @@ impl SessionPort for MockSessions {
         Ok(false)
     }
 
-    async fn create_thread(&self, cwd: &str, title: &str) -> anyhow::Result<String> {
-        let id = format!("c0ffee{:02x}-0000-4000-8000-000000000000", self.lock().created.len());
-        self.lock().created.push((cwd.into(), title.into()));
+    async fn create_thread(&self, cwd: Option<&str>, project: Option<&Value>, title: &str) -> anyhow::Result<String> {
+        let cwd = cwd.unwrap_or_default();
+        let id = {
+            let mut state = self.lock();
+            let id = format!("c0ffee{:02x}-0000-4000-8000-000000000000", state.created.len());
+            state.created.push((cwd.into(), title.into()));
+            state.created_projects.push(project.map(|project| project["id"].as_str().unwrap().to_string()));
+            id
+        };
         self.add(&id, title, cwd, "空闲", view(&id, title, cwd, "idle", json!([]), json!([])));
         Ok(id)
     }
@@ -283,15 +295,10 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
 }
 
 #[tokio::test]
-async fn new_session_picks_the_project_and_enters_focus() {
+async fn new_session_picks_explicit_directory_without_assigning_a_project() {
     let fixture = Fixture::new().await;
     let cwd = fixture.add_login_thread();
     let bridge = fixture.bridge();
-
-    say(&bridge, "me", "/新会话").await;
-    assert!(fixture.last_text().starts_with("用法：/新会话"));
-    say(&bridge, "me", "/新会话 CodexPlusPlus").await;
-    assert!(fixture.last_text().starts_with("用法：/新会话"), "只写了项目没写任务");
 
     say(&bridge, "me", "/新会话 codexplusplus 修一下登录页").await;
     let text = fixture.last_text();
@@ -300,11 +307,11 @@ async fn new_session_picks_the_project_and_enters_focus() {
     assert_eq!(created, [(cwd.clone(), "修一下登录页".to_string())]);
     let new_id = bridge.state().focus["me"].thread_id.clone();
     assert_eq!(fixture.sessions.sent(), [(new_id.clone(), "修一下登录页".to_string(), 0)]);
-    assert_eq!(bridge.state().last_projects["me"], cwd);
+    assert_eq!(fixture.sessions.lock().created_projects, [None]);
 
-    // 不写项目：用上次的项目。
+    // 不写项目：不继承上一个会话的目录。
     say(&bridge, "me", "/new 再写个测试").await;
-    assert_eq!(fixture.sessions.lock().created.last().unwrap(), &(cwd.clone(), "再写个测试".to_string()));
+    assert_eq!(fixture.sessions.lock().created.last().unwrap(), &(fixture.dir.path().display().to_string(), "再写个测试".to_string()));
 
     // 没用过项目：退回微信连接配置的工作目录。
     let fresh = Fixture::new().await;
@@ -312,6 +319,72 @@ async fn new_session_picks_the_project_and_enters_focus() {
     say(&bridge, "me", "/新会话 随便干点啥").await;
     assert_eq!(fresh.sessions.lock().created, [(fresh.dir.path().display().to_string(), "随便干点啥".to_string())]);
     assert!(fresh.last_text().contains("新开「随便干点啥」"));
+}
+
+#[tokio::test]
+async fn new_session_assigns_the_selected_native_project_even_without_a_configured_directory() {
+    let fixture = Fixture::new().await;
+    let cwd = fixture.dir.path().display().to_string();
+    fixture.sessions.lock().projects.push(json!({
+        "id": "project-id", "name": "Codex Test", "roots": [{"path": ""}, {"path": "  "}, {"path": cwd}],
+    }));
+    fixture.settings.set_defaults(crate::connect::SessionDefaults {
+        model: String::new(), reasoning_effort: String::new(), project_id: "project-id".into(),
+        work_dir: String::new(), sandbox: "read-only".into(), default_mode: "jiajia".into(), push_to_weixin: false,
+    });
+    let bridge = fixture.bridge();
+
+    say(&bridge, "me", "/new").await;
+    assert!(fixture.last_text().contains("在 Codex Test 新开空白会话"));
+    say(&bridge, "me", "/new codex test").await;
+    assert!(fixture.last_text().contains("在 Codex Test 新开空白会话"));
+    assert!(fixture.sessions.sent().is_empty());
+    say(&bridge, "me", "/new Codex Test 修登录").await;
+    assert_eq!(fixture.sessions.sent(), [(bridge.state().focus["me"].thread_id.clone(), "修登录".into(), 0)]);
+    let state = fixture.sessions.lock();
+    assert_eq!(state.created_projects, vec![Some("project-id".into()); 3]);
+    assert!(state.created.iter().all(|(dir, _)| dir == &cwd));
+}
+
+#[tokio::test]
+async fn new_session_keeps_project_assignment_when_all_roots_are_blank() {
+    let fixture = Fixture::new().await;
+    fixture.sessions.lock().projects.push(json!({
+        "id": "rootless", "name": "Rootless", "roots": [{"path": ""}, {"path": "  "}],
+    }));
+    let bridge = fixture.bridge();
+
+    assert_eq!(say(&bridge, "me", "/new Rootless").await, Inbound::Handled);
+    assert!(fixture.last_text().contains("在 Rootless 新开空白会话"));
+    let state = fixture.sessions.lock();
+    assert_eq!(state.created_projects, [Some("rootless".into())]);
+    assert!(state.created[0].0.is_empty());
+    assert!(state.sent.is_empty());
+}
+
+#[tokio::test]
+async fn bare_new_switches_focus_to_a_fresh_chat_without_sending_a_turn() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    fixture.settings.set_defaults(crate::connect::SessionDefaults {
+        model: String::new(), reasoning_effort: String::new(), project_id: String::new(),
+        work_dir: String::new(), sandbox: "read-only".into(), default_mode: "jiajia".into(), push_to_weixin: false,
+    });
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/focus 11111111").await;
+
+    assert_eq!(say(&bridge, "me", "/new").await, Inbound::Handled);
+    assert!(fixture.last_text().contains("新开空白会话"));
+    let new_id = bridge.state().focus["me"].thread_id.clone();
+    assert_ne!(new_id, T1);
+    assert_eq!(fixture.sessions.lock().created, [(String::new(), "微信新会话".to_string())]);
+    assert_eq!(fixture.sessions.lock().created_projects, [None]);
+    assert!(fixture.sessions.thread_view(T1).await.unwrap().is_some());
+    assert!(fixture.sessions.sent().is_empty());
+    assert!(fixture.jiajia.sent().is_empty());
+
+    say(&bridge, "me", "这是一条新消息").await;
+    assert_eq!(fixture.sessions.sent(), [(new_id, "这是一条新消息".to_string(), 0)]);
 }
 
 #[tokio::test]
