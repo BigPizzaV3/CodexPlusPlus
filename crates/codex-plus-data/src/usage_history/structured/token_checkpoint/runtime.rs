@@ -1103,7 +1103,7 @@ mod tests {
             format!("{}\n{turn}\n{count}\n", head(session)),
         )
         .unwrap();
-        for i in 1..74 {
+        for i in 1..super::super::scan::SOURCES_PER_ROUND + 10 {
             fs::write(
                 sources.join(format!("rollout-{i:03}.jsonl")),
                 format!("{}\n", head(other)),

@@ -3152,7 +3152,14 @@ fn read_evidence_document<T: serde::de::DeserializeOwned>(
     };
     anyhow::ensure!(opened_stamp()? == before, "evidence replaced");
     let mut input = BufReader::new(&file).take(before.0);
-    let document = serde_json::from_reader(&mut input)?;
+    // 在既有内存预算内使用 slice 解析，避免逐字节反序列化；更大文件仍能流式读取。
+    let document = if before.0 <= index_budget::MAX_RETAINED_BYTES as u64 / 2 {
+        let mut contents = Vec::with_capacity(before.0 as usize);
+        input.read_to_end(&mut contents)?;
+        serde_json::from_slice(&contents)?
+    } else {
+        serde_json::from_reader(&mut input)?
+    };
     anyhow::ensure!(
         input.limit() == 0 && opened_stamp()? == before && FileState::source_stamp(path)? == before,
         "evidence changed"
@@ -3244,6 +3251,7 @@ impl LegacyEvidenceCache {
         };
         let mut records = HashMap::new();
         let mut invalid = 0usize;
+        let mut encoded = Vec::new();
         for record in document.records {
             let text = &record.event_id;
             if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -3255,13 +3263,6 @@ impl LegacyEvidenceCache {
                 let start = index * 2;
                 *byte = u8::from_str_radix(&text[start..start + 2], 16).unwrap();
             }
-            let signature = LegacyEvidenceSignature {
-                digest: Sha256::digest(serde_json::to_vec(&record)?).into(),
-                inferred: matches!(
-                    record.source.as_str(),
-                    "model-namespace" | "session-context-inferred"
-                ),
-            };
             let valid = [
                 &record.session,
                 &record.timestamp,
@@ -3301,18 +3302,29 @@ impl LegacyEvidenceCache {
                     .input
                     .checked_add(record.output)
                     .is_some_and(|n| n > 0)
-                && !records.contains_key(&id)
-                && self
-                    .signatures
-                    .get(&id)
-                    .is_none_or(|previous| {
-                        previous.is_some_and(|saved| {
-                            saved.digest == signature.digest
-                                || (saved.inferred && record.is_direct())
-                        })
-                    });
-            self.signatures
-                .insert(id, valid.then_some(signature));
+                && !records.contains_key(&id);
+            let signature = if valid {
+                encoded.clear();
+                serde_json::to_writer(&mut encoded, &record)?;
+                Some(LegacyEvidenceSignature {
+                    digest: Sha256::digest(&encoded).into(),
+                    inferred: matches!(
+                        record.source.as_str(),
+                        "model-namespace" | "session-context-inferred"
+                    ),
+                })
+            } else {
+                None
+            }
+            .filter(|signature| {
+                self.signatures.get(&id).is_none_or(|previous| {
+                    previous.is_some_and(|saved| {
+                        saved.digest == signature.digest || (saved.inferred && record.is_direct())
+                    })
+                })
+            });
+            let valid = signature.is_some();
+            self.signatures.insert(id, signature);
             invalid += usize::from(!valid);
             records.insert(id, valid.then_some(record));
         }

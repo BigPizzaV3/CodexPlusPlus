@@ -11,7 +11,8 @@ use chrono::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-const SOURCES_PER_ROUND: usize = 64;
+// 已封存来源通常只核对检查点，增加轮次份额不会放大逐批读取预算。
+pub(super) const SOURCES_PER_ROUND: usize = 256;
 pub(super) const RECLAIM_BATCH: u32 = 256;
 
 #[derive(Clone, Copy)]

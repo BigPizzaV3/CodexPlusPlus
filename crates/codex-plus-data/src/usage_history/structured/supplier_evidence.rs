@@ -297,7 +297,7 @@ impl Cache {
 
 #[derive(Default)]
 pub(super) struct Matches {
-    records: HashMap<String, Option<SupplierRecord>>,
+    records: HashMap<[u8; 32], Option<SupplierRecord>>,
     upstream_counts: HashMap<String, usize>,
     request_counts: HashMap<String, usize>,
     invalid: usize,
@@ -307,7 +307,7 @@ pub(super) struct Matches {
     mismatches: usize,
     model_conflicts: usize,
     model_details: Vec<Value>,
-    matched: HashSet<String>,
+    matched: HashSet<[u8; 32]>,
 }
 
 impl Matches {
@@ -336,6 +336,10 @@ impl Cache {
                 invalid += 1;
                 continue;
             }
+            let mut event = [0; 32];
+            for (index, byte) in event.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).unwrap();
+            }
             *upstream_counts
                 .entry(record.supplier_evidence.upstream.id.clone())
                 .or_insert(0usize) += 1;
@@ -344,7 +348,7 @@ impl Cache {
                 .or_insert(0usize) += 1;
             let signature: [u8; 32] = Sha256::digest(serde_json::to_vec(&record)?).into();
             let valid = record.valid()
-                && !records.contains_key(id)
+                && !records.contains_key(&event)
                 && self
                     .signatures
                     .get(id)
@@ -364,7 +368,7 @@ impl Cache {
                 );
             }
             invalid += usize::from(!valid);
-            records.insert(id.clone(), valid.then_some(record));
+            records.insert(event, valid.then_some(record));
         }
         Ok(Matches {
             records,
@@ -384,10 +388,10 @@ impl Matches {
         duplicates: &HashSet<[u8; 32]>,
         names: &mut BTreeMap<String, String>,
     ) {
-        let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let Some(Some(record)) = self.records.get(&id) else {
+        let Some(Some(record)) = self.records.get(&event.id) else {
             return;
         };
+        let id = record.event.event_id.as_str();
         let upstream = &record.supplier_evidence.upstream;
         if self.upstream_counts.get(&upstream.id) != Some(&1)
             || self.request_counts.get(&upstream.request_key()) != Some(&1)
@@ -395,12 +399,12 @@ impl Matches {
                 .upstream_owners
                 .get(&upstream.id)
                 .and_then(Option::as_deref)
-                != Some(id.as_str())
+                != Some(id)
             || cache
                 .request_owners
                 .get(&upstream.request_key())
                 .and_then(Option::as_deref)
-                != Some(id.as_str())
+                != Some(id)
             || duplicates.contains(&event.id)
             || event.context_conflicts.any()
             || event.count_uncertain
@@ -415,7 +419,7 @@ impl Matches {
             self.mismatches += 1;
             return;
         }
-        self.matched.insert(id.clone());
+        self.matched.insert(event.id);
         let supplier = &record.supplier_evidence;
         let inferred = matches!(
             event.provider_source.as_deref(),
@@ -450,7 +454,7 @@ impl Matches {
         json!({
             "status":"ok","appliedEvents":self.applied,"unchangedEvents":self.unchanged,
             "invalid":self.invalid,"conflictedEvents":self.conflicts,"signatureMismatches":self.mismatches,
-            "unmatchedRecords":self.records.values().flatten().filter(|record| !self.matched.contains(&record.event.event_id)).count(),
+            "unmatchedRecords":self.records.iter().filter(|(id, record)| record.is_some() && !self.matched.contains(*id)).count(),
             "modelConflictEvents":self.model_conflicts,"modelEvidence":self.model_details,
             "modelEvidenceTruncated":self.model_conflicts > MAX_MODEL_DETAILS
         })
