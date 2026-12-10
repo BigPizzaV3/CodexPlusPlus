@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
+import { displayWeixinWorkDir } from "./weixin-work-dir-display.ts";
 
 /**
  * Codex 左侧图标栏的「微信连接」页（45-weixin-connect-page.js）：经 bridge 路由 `/weixin-connect`
@@ -13,19 +14,38 @@ const shardPath = "../../../assets/inject/renderer-inject/45-weixin-connect-page
 
 type PageState = Record<string, any>;
 
-/** 分片顶层只有常量和函数声明：补上它依赖的工具函数，直接求值拿出渲染函数。 */
+/** 从实际拼装产物取出微信分片，补上它依赖的页面工具。 */
 async function loadShard() {
-  const source = await read(shardPath);
+  const manifest = JSON.parse(await read("../../../assets/inject/renderer-inject/manifest.json"));
+  const fragments: Array<{ name: string; lines: number }> = manifest.fragments;
+  const index = fragments.findIndex((fragment) => fragment.name === "45-weixin-connect-page.js");
+  const start = fragments.slice(0, index).reduce((sum, fragment) => sum + fragment.lines, 0);
+  const renderer = await read("../../../assets/inject/renderer-inject.js");
+  const source = renderer.split("\n").slice(start, start + fragments[index].lines).join("\n");
   const stubs = `
     const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
     const codexPlusMenuIcons = { chevron: "<svg data-chevron></svg>", check: "<svg data-check></svg>" };
     const postJson = async () => ({ status: "failed" });
+    class Element {
+      constructor(value) { this.value = value; }
+      closest() { return this; }
+      getAttribute() { return "weixinConnectWorkDir"; }
+    }
     const codexPlusSectionGroupHtml = (id, html) => \`<div class="codex-plus-settings-group" data-codex-plus-section-group="\${id}">\${html}</div>\`;
   `;
-  return new Function(`${stubs}\n${source}\nreturn { codexPlusWeixinPageHtml, codexPlusWeixinPageState, codexPlusWeixinProjectPatch };`)() as {
+  return new Function(`${stubs}\n${source}
+    function changeWorkDir(value) {
+      let saved;
+      codexPlusWeixinSave = (patch) => { saved = patch; };
+      codexPlusWeixinHandleChange({ target: new Element(value) });
+      return saved;
+    }
+    return { codexPlusWeixinPageHtml, codexPlusWeixinPageState, codexPlusWeixinProjectPatch, changeWorkDir };
+  `)() as {
     codexPlusWeixinPageHtml: (state: PageState) => string;
     codexPlusWeixinPageState: PageState;
     codexPlusWeixinProjectPatch: (id: string) => PageState;
+    changeWorkDir: (value: string) => PageState | undefined;
   };
 }
 
@@ -69,6 +89,32 @@ const baseState = (patch: PageState = {}): PageState => ({
     weixinFocusEnabled: false,
   },
   ...patch,
+});
+
+test("微信工作目录只在显示时隐藏 Windows 扩展前缀，未编辑不保存", async () => {
+  const { codexPlusWeixinPageHtml, codexPlusWeixinPageState, changeWorkDir } = await loadShard();
+  for (const [raw, display] of [
+    ["", ""],
+    ["D:\\work", "D:\\work"],
+    ["\\\\?\\D:\\", "D:\\"],
+    ["\\\\?\\D:\\work with spaces", "D:\\work with spaces"],
+    ["\\\\?\\unc\\server\\share\\work", "\\\\server\\share\\work"],
+    ["\\\\?\\Volume{abc}\\work", "\\\\?\\Volume{abc}\\work"],
+    ["\\\\.\\COM1", "\\\\.\\COM1"],
+    ["/home/me/path?name", "/home/me/path?name"],
+  ]) {
+    const state = baseState();
+    state.data.settings.weixinConnectWorkDir = raw;
+    codexPlusWeixinPageState.data = state.data;
+    assert.equal(displayWeixinWorkDir(raw), display);
+    const input = codexPlusWeixinPageHtml(state).match(/<input[^>]*data-codex-weixin-field="weixinConnectWorkDir"[^>]*>/)?.[0];
+    assert.ok(input);
+    assert.ok(input.includes(`value="${display}"`));
+    assert.ok(input.includes(`title="${display}"`));
+    assert.equal(changeWorkDir(display), undefined);
+    assert.equal(codexPlusWeixinPageState.data.settings.weixinConnectWorkDir, raw);
+  }
+  assert.deepEqual(changeWorkDir("D:\\another directory"), { weixinConnectWorkDir: "D:\\another directory" });
 });
 
 test("路由不开放给拓展；routes.rs 有专门的分支，管理器没跑时照实提示", async () => {

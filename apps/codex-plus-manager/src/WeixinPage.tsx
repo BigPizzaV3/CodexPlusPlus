@@ -11,6 +11,7 @@ import { groupDisplayName } from "./gateway-model";
 import { remoteControlRequest, type RemoteControlStatus } from "./RemoteControlPage";
 import { Menu, MenuItem } from "./ManagementPages";
 import { usePopoverLayer } from "./use-popover-layer";
+import { displayWeixinWorkDir } from "./weixin-work-dir-display";
 import { t, tf } from "@/i18n";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
 import type { BackendSettings, LocalSession, WeixinConnectStatusResult, WeixinQrResult } from "./app-types";
@@ -44,11 +45,14 @@ function SearchablePathPicker({
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
+  const displayValue = displayWeixinWorkDir(value);
   const filteredOptions = useMemo(() => {
-    const query = value.trim().toLowerCase();
-    return options.filter((option) => !query || option.toLowerCase().includes(query)).slice(0, 30);
-  }, [options, value]);
+    const query = displayValue.trim().toLowerCase();
+    return options.map((path) => ({ path, label: displayWeixinWorkDir(path) }))
+      .filter(({ label }) => !query || label.toLowerCase().includes(query)).slice(0, 30);
+  }, [options, displayValue]);
   // 外点关闭/滚动跟随/多开约束统一交给 usePopoverLayer；菜单 portal 出去，不被滚动区裁掉。
   const { rootRef, menuRef, menuStyle } = usePopoverLayer({ open, onOpenChange: setOpen, maxHeight: 280 });
 
@@ -64,8 +68,12 @@ function SearchablePathPicker({
           aria-autocomplete="list"
           aria-expanded={open}
           aria-label={placeholder}
+          autoCapitalize="none"
+          autoCorrect="off"
           className="h-10"
+          onBlur={() => setEditing(false)}
           onChange={(event) => {
+            setEditing(true);
             onChange(event.target.value);
             setOpen(true);
           }}
@@ -83,33 +91,38 @@ function SearchablePathPicker({
               else if (filteredOptions.length) setActiveIndex((current) => (current <= 0 ? filteredOptions.length - 1 : current - 1));
             } else if (event.key === "Enter" && open && activeIndex >= 0 && filteredOptions[activeIndex]) {
               event.preventDefault();
-              onChange(filteredOptions[activeIndex]);
+              onChange(filteredOptions[activeIndex].path);
+              setEditing(false);
               setOpen(false);
             }
           }}
           placeholder={placeholder}
           role="combobox"
-          value={value}
+          spellCheck={false}
+          title={displayValue || undefined}
+          value={editing ? value : displayValue}
         />
         <ChevronDown className={`weixin-search-input-chevron h-4 w-4${open ? " is-open" : ""}`} />
       </div>
       {open ? createPortal(
         <div className="weixin-search-menu weixin-search-menu-portal" ref={menuRef} role="listbox" style={menuStyle}>
-          {filteredOptions.length ? filteredOptions.map((option, index) => (
+          {filteredOptions.length ? filteredOptions.map(({ path, label }, index) => (
             <button
-              aria-selected={option === value}
+              aria-selected={path === value}
               className="weixin-search-option"
               data-active={index === activeIndex || undefined}
-              key={option}
+              key={path}
               onClick={() => {
-                onChange(option);
+                onChange(path);
+                setEditing(false);
                 setOpen(false);
               }}
               onMouseEnter={() => setActiveIndex(index)}
               role="option"
+              title={label}
               type="button"
             >
-              <span>{option}</span>
+              <span>{label}</span>
             </button>
           )) : (
             <div className="weixin-search-empty">{t("没有匹配的已有目录，可继续直接输入。")}</div>
@@ -158,7 +171,7 @@ function SearchableWorkDirSourcePicker({
   const filteredSources = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return sources
-      .filter((source) => !normalized || [source.title, source.cwd, source.id, source.detail].some((value) => value.toLowerCase().includes(normalized)))
+      .filter((source) => !normalized || [source.title, displayWeixinWorkDir(source.cwd), source.id, source.detail].some((value) => value.toLowerCase().includes(normalized)))
       .slice(0, 30);
   }, [query, sources]);
   const { rootRef, menuRef, menuStyle } = usePopoverLayer({ open, onOpenChange: setOpen, maxHeight: 280 });
@@ -233,7 +246,7 @@ function SearchableWorkDirSourcePicker({
               type="button"
             >
               <strong>{source.title}</strong>
-              <span>{source.cwd}</span>
+              <span title={displayWeixinWorkDir(source.cwd)}>{displayWeixinWorkDir(source.cwd)}</span>
               <small>{source.detail}</small>
             </button>
           )) : !projectNotice && (
