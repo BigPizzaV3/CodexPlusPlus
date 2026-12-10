@@ -6,6 +6,7 @@ import "./flow-provider-colors.css";
  */
 import { useEffect, useState } from "react";
 import { keepIfSame } from "./use-polling";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "./i18n";
 import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountName, relativeTime, type GatewayPayload } from "./gateway-model";
@@ -24,28 +25,54 @@ export function useRequestFlow(intervalMs: number, limit = 30, includeThreadTitl
 
   useEffect(() => {
     let cancelled = false;
+    let running = false;
     let timer: number | undefined;
-    const tick = async () => {
-      if (document.visibilityState === "visible") {
-        try {
-          const result = await invoke<{ status?: string; entries?: FlowEntry[] }>("load_request_flow", includeThreadTitles ? { limit, includeThreadTitles } : { limit });
-          if (cancelled) return;
-          if (result.status === "failed") { setFailed(true); return; }
-          const next = result.entries ?? [];
-          // 列表没变（没有新请求、状态也没动）就沿用旧数组，总览不用每 1.5 秒整页重渲染。
-          setEntries((previous) => keepIfSame(previous, next));
-          setLoaded(true);
-          setFailed(false);
-        } catch {
-          if (!cancelled) setFailed(true);
-        }
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
       }
-      if (!cancelled) timer = window.setTimeout(() => void tick(), intervalMs);
     };
-    void tick();
+    const schedule = () => {
+      clearTimer();
+      if (cancelled || !isWindowVisible()) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void tick();
+      }, intervalMs);
+    };
+    const tick = async () => {
+      if (cancelled || running || !isWindowVisible()) return;
+      running = true;
+      try {
+        const result = await invoke<{ status?: string; entries?: FlowEntry[] }>("load_request_flow", includeThreadTitles ? { limit, includeThreadTitles } : { limit });
+        if (cancelled) return;
+        if (result.status === "failed") { setFailed(true); return; }
+        const next = result.entries ?? [];
+        // 列表没变（没有新请求、状态也没动）就沿用旧数组，总览不用每 1.5 秒整页重渲染。
+        setEntries((previous) => keepIfSame(previous, next));
+        setLoaded(true);
+        setFailed(false);
+      } catch {
+        if (!cancelled) setFailed(true);
+      } finally {
+        running = false;
+        if (!cancelled) schedule();
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        clearTimer();
+        void tick();
+      } else {
+        clearTimer();
+      }
+    });
+    if (isWindowVisible()) void tick();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      clearTimer();
+      unsubscribe();
     };
   }, [intervalMs, limit, includeThreadTitles]);
 

@@ -23,6 +23,7 @@ import { UsageTabs, onOpenRequestLog, type RequestLogFocus } from "./UsageTabs";
 import { LocalServiceTabs } from "./LocalServiceTabs";
 import { agentTabGroups, pageVisibleForTool } from "./page-groups";
 import { keepIfSame, usePolling } from "./use-polling";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { useStableCallbacks } from "./use-stable-callbacks";
 import { isRouteAlias, resolveRouteAlias } from "./route-aliases";
 import { CodexLaunchButton, type CodexLaunchState } from "./CodexLaunchButton";
@@ -3303,20 +3304,48 @@ export function App() {
   const isManagementScreen = route === "relay" || route === "multiLaunch" || route === "sessions" || route === "context" || route === "skills";
   const codexAppRunning = overview?.runtime_health?.codex_app?.status === "running";
   // Codex 可能在它自己的窗口里被退出，既不经过 Codex++ 也不触发窗口聚焦（#2778）。
-  // 窗口可见时每 5 秒只查一次进程是否还在，和当前显示不一致再完整刷新概览。
+  // 窗口可见时每 5 秒只查一次进程是否还在，和当前显示不一致再完整刷新概览；隐藏到托盘时彻底停掉定时器（#3623）。
   useEffect(() => {
     let disposed = false;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const probe = () => {
+      if (disposed || !isWindowVisible()) return;
       void invoke<boolean | null>("codex_app_running")
         .then((running) => {
           if (!disposed && typeof running === "boolean" && running !== codexAppRunning) void refreshOverview(true);
         })
-        .catch(() => undefined);
-    }, codexRunningPollMs);
+        .catch(() => undefined)
+        .finally(() => {
+          if (!disposed) schedule();
+        });
+    };
+    const schedule = () => {
+      clearTimer();
+      if (disposed || !isWindowVisible()) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        probe();
+      }, codexRunningPollMs);
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        clearTimer();
+        probe();
+      } else {
+        clearTimer();
+      }
+    });
+    schedule();
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      clearTimer();
+      unsubscribe();
     };
   }, [codexAppRunning]);
   /**

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility.ts";
 
 export type PollingOptions = {
   /** 关掉时不轮询（例如页面不在前台、开关没开）。 */
@@ -8,8 +9,8 @@ export type PollingOptions = {
 };
 
 /**
- * 按间隔静默轮询：上一轮跑完才排下一轮，窗口不可见（最小化、藏到托盘）时跳过，
- * 重新可见时立刻补一轮。任务抛错只吞掉，保留上一轮的数据。
+ * 按间隔静默轮询：上一轮跑完才排下一轮，窗口不可见（最小化、藏到托盘）时彻底停掉定时器，
+ * 重新可见时立刻补一轮并恢复调度。任务抛错只吞掉，保留上一轮的数据。
  */
 export function usePolling(task: () => unknown, intervalMs: number, { enabled = true, immediate = true }: PollingOptions = {}) {
   const taskRef = useRef(task);
@@ -19,8 +20,22 @@ export function usePolling(task: () => unknown, intervalMs: number, { enabled = 
     let cancelled = false;
     let running = false;
     let timer: number | undefined;
-    const run = async () => {
-      if (running || cancelled || document.visibilityState !== "visible") return;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const schedule = () => {
+      clearTimer();
+      if (cancelled || !isWindowVisible()) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void runAndSchedule();
+      }, intervalMs);
+    };
+    const runAndSchedule = async () => {
+      if (running || cancelled || !isWindowVisible()) return;
       running = true;
       try {
         await taskRef.current();
@@ -28,24 +43,25 @@ export function usePolling(task: () => unknown, intervalMs: number, { enabled = 
         // 静默轮询：失败时等下一轮。
       } finally {
         running = false;
+        if (!cancelled) schedule();
       }
     };
-    const schedule = () => {
-      timer = window.setTimeout(async () => {
-        await run();
-        if (!cancelled) schedule();
-      }, intervalMs);
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") void run();
-    };
-    if (immediate) void run();
-    schedule();
-    document.addEventListener("visibilitychange", onVisibility);
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        clearTimer();
+        void runAndSchedule();
+      } else {
+        clearTimer();
+      }
+    });
+    if (isWindowVisible()) {
+      if (immediate) void runAndSchedule();
+      else schedule();
+    }
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      clearTimer();
+      unsubscribe();
     };
   }, [enabled, intervalMs, immediate]);
 }

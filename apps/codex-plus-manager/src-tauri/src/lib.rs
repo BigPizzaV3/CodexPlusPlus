@@ -50,6 +50,8 @@ const TRAY_MENU_QUIT: &str = "tray_quit_app";
 const MANAGER_NAVIGATION_EVENT: &str = "manager-navigation-requested";
 /// 网页链接存下待确认的供应商导入 / 一键换肤后通知界面读取。
 const PENDING_IMPORT_CHANGED_EVENT: &str = "manager-pending-import-changed";
+/// 主窗口 / 托盘面板隐藏或显示时通知前端暂停或恢复轮询（#3623）。
+pub(crate) const WINDOW_VISIBILITY_EVENT: &str = "codex-plus-window-visibility";
 
 pub(crate) fn app_is_exiting() -> bool {
     APP_EXITING.load(Ordering::SeqCst)
@@ -1189,6 +1191,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             // 同步框架状态，否则后续 hide() 会被当作重复操作而跳过。
             #[cfg(windows)]
             let _ = focus_event_window.show();
+            sync_webview_visibility(&focus_event_window, true);
             let _ = focus_event_window.emit(MANAGER_NAVIGATION_EVENT, ());
         }
         WindowEvent::Destroyed => {
@@ -1207,6 +1210,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             #[cfg(windows)]
             let _ = close_event_window.show();
             let _ = close_event_window.hide();
+            sync_webview_visibility(&close_event_window, false);
             set_manager_activation_policy(&close_event_app, false);
             // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
             lightweight::schedule_release(&close_event_app);
@@ -1227,8 +1231,26 @@ fn manager_hide_to_tray<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) {
     let app_handle = window.app_handle();
     lightweight::remember_geometry(&window);
     let _ = window.hide();
+    sync_webview_visibility(&window, false);
     set_manager_activation_policy(&app_handle, false);
     lightweight::schedule_release(app_handle);
+}
+
+/// 同步底层 WebView 的可见状态并通知前端（#3623）：
+/// Tauri v2 的 `WebviewWindow::hide()` 在 Windows 上只调 Win32 `ShowWindow(SW_HIDE)`，
+/// 不会调 `ICoreWebView2Controller::SetIsVisible(FALSE)`，导致 WebView2 隐藏到托盘后
+/// `document.visibilityState` 长期保持 `"visible"`、前端轮询继续唤醒主进程。
+pub(crate) fn sync_webview_visibility<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    visible: bool,
+) {
+    let webview: &tauri::Webview<R> = window.as_ref();
+    if visible {
+        let _ = webview.show();
+    } else {
+        let _ = webview.hide();
+    }
+    let _ = window.emit(WINDOW_VISIBILITY_EVENT, visible);
 }
 
 #[tauri::command]
@@ -1274,6 +1296,7 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     };
     set_manager_activation_policy(app_handle, true);
     let _ = window.unminimize();
+    sync_webview_visibility(&window, true);
     let _ = window.show();
     if created && lightweight::was_maximized() {
         let _ = window.maximize();

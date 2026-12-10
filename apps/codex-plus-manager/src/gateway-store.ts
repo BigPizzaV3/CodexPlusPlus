@@ -6,6 +6,7 @@
 import { createContext, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { rememberAgentNames, type GatewayPayload, type GatewayResult } from "./gateway-model";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 
 export type GatewayState = { payload: GatewayPayload | null; error: string | null };
 
@@ -97,11 +98,13 @@ export function refreshGateway(): Promise<GatewayResult> {
   return promise;
 }
 
+let stopVisibility: (() => void) | null = null;
+
 function visible(): boolean {
-  return typeof document === "undefined" || document.visibilityState === "visible";
+  return isWindowVisible();
 }
 
-/** 按最短间隔排下一轮；没人用或窗口不可见时不排（重新可见时由 visibilitychange 补一轮）。 */
+/** 按最短间隔排下一轮；没人用或窗口不可见时不排（重新可见时补一轮）。 */
 function schedule() {
   clearTimeout(timer);
   timer = undefined;
@@ -119,8 +122,8 @@ function poll() {
     .finally(schedule);
 }
 
-function onVisibilityChange() {
-  if (visible()) poll();
+function onVisibilityChange(isVisible: boolean) {
+  if (isVisible) poll();
   else schedule();
 }
 
@@ -130,13 +133,16 @@ function onVisibilityChange() {
  */
 export function watchGateway(intervalMs: number): () => void {
   const id = ++nextSubscriber;
-  if (!intervals.size && typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+  if (!intervals.size) stopVisibility = subscribeWindowVisibility(onVisibilityChange);
   intervals.set(id, intervalMs);
   if (state.payload === null || Date.now() - lastStarted >= intervalMs) poll();
   else schedule();
   return () => {
     intervals.delete(id);
-    if (!intervals.size && typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+    if (!intervals.size && stopVisibility) {
+      stopVisibility();
+      stopVisibility = null;
+    }
     schedule();
   };
 }

@@ -68,6 +68,7 @@ import { APP_LOGO_URL, AutoTag, Avatar, AgentIcon, ModelViewGlyph } from "./gate
 import { HubTopology } from "./HubOverview";
 import type { HubLink } from "./hub-overview-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { busyLinks, liveFlowRoutes, flowColumns, flowStatus } from "./request-flow-model";
 import {
   activeRelayItem,
@@ -247,10 +248,33 @@ export function TrayPanel() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void loadTab(tab);
-    }, REFRESH_MS[tab]);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const startTimer = () => {
+      if (timer === undefined && isWindowVisible()) {
+        timer = window.setInterval(() => {
+          if (isWindowVisible()) void loadTab(tab);
+        }, REFRESH_MS[tab]);
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        void loadTab(tab);
+        startTimer();
+      } else {
+        clearTimer();
+      }
+    });
+    startTimer();
+    return () => {
+      clearTimer();
+      unsubscribe();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
