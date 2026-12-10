@@ -1591,7 +1591,18 @@ impl LaunchHooks for DefaultLaunchHooks {
             )
             .await
             {
-                Ok(Some(launch)) => return Ok(launch),
+                Ok(Some(launch)) => {
+                    // 包上下文激活只说明 wrapper 已启动，Electron 的 CDP 可能还没就绪。
+                    // 纯 API 模式不经过注入等待；直接返回会过早进入退出探测，
+                    // 冷启动超过 10 秒就会误关仍被窗口使用的 helper / 协议代理。
+                    // 等待失败直接报错，不能再走按路径启动而产生第二个隔离实例。
+                    wait_for_packaged_multi_instance_ready(
+                        launch.debug_port().unwrap_or(debug_port),
+                        PACKAGED_CONTEXT_READY_TIMEOUT,
+                    )
+                    .await?;
+                    return Ok(launch);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -7043,6 +7054,21 @@ const PACKAGED_CONTEXT_READY_TIMEOUT: std::time::Duration = std::time::Duration:
 const PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
 
+async fn wait_for_packaged_multi_instance_ready(
+    debug_port: u16,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    let ready = tokio::task::spawn_blocking(move || {
+        crate::packaged_launch::wait_for_instance_ready(debug_port, timeout)
+    })
+    .await
+    .context("等待多开 Codex 的 CDP 就绪任务失败")?;
+    if !ready {
+        anyhow::bail!("多开 Codex 在启动等待期限内未就绪（CDP 端口 {debug_port}）");
+    }
+    Ok(())
+}
+
 /// AUMID 激活后的观察：直到调试端口就绪、确认激活进程秒退、或验证窗口耗尽（issue #2700）。
 ///
 /// 判定逻辑在 `packaged_launch::AumidActivationWatch`（纯函数，有单测）；这里只负责采样。
@@ -9091,6 +9117,57 @@ mod tests {
                 Ok(())
             })
         })
+    }
+
+    #[tokio::test]
+    async fn packaged_multi_instance_waits_for_delayed_cdp_before_reporting_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let target = serde_json::json!([{
+                "id": "isolated-codex", "type": "page", "title": "ChatGPT",
+                "url": "app://-/index.html",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/1")
+            }])
+            .to_string();
+            // 端口已监听但还没有页面时也不能标记就绪。
+            for body in ["[]".to_string(), target] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                socket.read(&mut request).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let result = wait_for_packaged_multi_instance_ready(port, std::time::Duration::from_secs(5))
+            .await;
+        if result.is_err() {
+            server.abort();
+        }
+        result.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn packaged_multi_instance_does_not_report_ready_without_a_cdp_target() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(
+            wait_for_packaged_multi_instance_ready(port, std::time::Duration::ZERO)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
