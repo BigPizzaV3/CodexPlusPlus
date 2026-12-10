@@ -755,6 +755,7 @@ export const EN_PLAIN: Record<string, string> = {
   "允许局域网访问": "Allow LAN access",
   "同一 Wi-Fi 或同一 Tailscale 网络里的设备经 HTTPS 访问，只有配对过的设备能用。": "Devices on the same Wi-Fi or Tailscale network connect over HTTPS. Only paired devices can use it.",
   "访问地址": "Addresses",
+  "局域网监听未启动，请关闭后重新开启。": "The LAN listener is not running. Turn LAN access off and on again.",
   "局域网": "LAN",
   "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "No usable network address found. Check that this computer is on Wi-Fi.",
   "证书指纹": "Certificate fingerprint",

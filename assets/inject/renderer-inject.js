@@ -1816,6 +1816,7 @@
     "尚未配置机器人": "Robot not configured",
     "就绪": "Ready",
     "局域网": "LAN",
+    "局域网监听未启动，请关闭后重新开启。": "The LAN listener is not running. Turn LAN access off and on again.",
     "屏蔽模型切换提示": "Suppress Model Switch Notice",
     "嵌套审批上下文": "Nested Approval Context",
     "工作区依赖": "Workspace Dependencies",
@@ -3322,6 +3323,7 @@
     "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。": "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\"."
   };
   const codexPlusInjectEnPatterns = [
+    [/^复制地址 (.+)$/, "Copy address $1"],
     [/^拓展项 id 已被占用：(.+)$/, "Extension item ID is already in use: $1"],
     [/^每个脚本最多注册 (\d+) 项$/, "Each script can register at most $1 items"],
     [/^拓展项总数已达上限 (\d+)$/, "Total extension items reached the limit ($1)"],
@@ -6348,7 +6350,10 @@
       .codex-plus-remote-robot-input { width: 280px; max-width: 100%; min-width: 0; }
       .codex-plus-remote-page .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); }
       .codex-plus-remote-url, .codex-plus-remote-fingerprint, .codex-plus-remote-address code { font-family: var(--codex-plus-font-mono, ui-monospace, Menlo, monospace); font-size: 12px; overflow-wrap: anywhere; }
-      .codex-plus-remote-address { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+      .codex-plus-remote-address { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 2px; }
+      .codex-plus-remote-address code { min-width: 0; }
+      .codex-plus-remote-address .codex-plus-action-button { min-height: 28px; min-width: 68px; padding: 0 8px; }
+      .codex-plus-remote-copy-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
       .codex-plus-remote-segmented, .codex-plus-provider-segmented { display: inline-flex; border: 1px solid var(--codex-plus-border); border-radius: 8px; overflow: hidden; }
       .codex-plus-remote-segmented button, .codex-plus-provider-segmented button { min-height: 30px; padding: 0 10px; border: 0; border-left: 1px solid var(--codex-plus-border);
         background: transparent; color: var(--codex-plus-text-secondary); font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
@@ -24021,7 +24026,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     error: "",
     notice: "",
     pairRole: "message",
-    copied: false,
+    copied: "",
+    copyTimer: null,
     pollTimer: null,
     tickTimer: null,
     deviceCount: null,
@@ -24251,7 +24257,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         ${codexPlusRemoteRow("允许微信专注操作桌面会话", "远程控制关闭时，仅在此项开启后，已扫码绑定的微信用户仍可进入桌面会话、发消息和处理审批。不会开启网页访问。",
           codexPlusRemoteToggle("setWeixinFocus", Boolean(data.weixinFocusEnabled), "允许微信专注操作桌面会话"))}
         ${url ? codexPlusRemoteRow("本机访问链接", `<code class="codex-plus-remote-url">${escapeHtml(url.replace(/#token=.*/, "#token=…"))}</code><br>链接里带着访问令牌，拿到链接就能操控 Codex，不要发给别人。`,
-          `<button type="button" class="codex-plus-action-button" data-codex-remote-action="copy">${state.copied ? "已复制" : "复制"}</button>
+          `<button type="button" class="codex-plus-action-button" data-codex-remote-action="copy">${state.copied === url ? "已复制" : "复制"}</button>
            <button type="button" class="codex-plus-action-button" data-codex-remote-action="openBrowser">在浏览器打开</button>`) : ""}
         ${data.enabled ? codexPlusRemoteRow("更换令牌", "之前打开的本机页面会立刻失效；已配对的手机不受影响。",
           `<button type="button" class="codex-plus-action-button" data-codex-remote-action="resetToken" ${busy ? "disabled" : ""}>更换</button>`) : ""}
@@ -24267,12 +24273,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           `${lan.running ? `<span class="codex-plus-provider-badge" data-tone="active">端口 ${Number(lan.port)}</span>` : ""}${codexPlusRemoteToggle(lan.enabled ? "disableLan" : "enableLan", Boolean(lan.enabled), "允许局域网访问")}`)}
         ${lan.running ? `
           ${codexPlusRemoteRow("访问地址", addresses.length
-            ? addresses.map((item) => `<span class="codex-plus-remote-address"><code>${escapeHtml(item.url)}</code><span class="codex-plus-provider-badge">${item.kind === "tailscale" ? "Tailscale" : "局域网"}</span></span>`).join("")
+            ? addresses.map((item) => `<span class="codex-plus-remote-address"><code>${escapeHtml(item.url)}</code><span class="codex-plus-provider-badge">${item.kind === "tailscale" ? "Tailscale" : "局域网"}</span><button type="button" class="codex-plus-action-button" data-codex-remote-action="copyAddress" data-codex-remote-address="${escapeHtml(item.url)}"${state.copied === item.url ? "" : ` aria-label="复制地址 ${escapeHtml(item.url)}"`}>${state.copied === item.url ? "已复制" : "复制"}</button></span>`).join("")
             : "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。")}
           ${lan.fingerprint ? codexPlusRemoteRow("证书指纹", `<code class="codex-plus-remote-fingerprint">${escapeHtml(lan.fingerprint)}</code><br>证书是这台电脑自己签的，手机第一次打开会提示不受信任。可以在浏览器的证书详情里核对这串指纹，一致再继续访问。`) : ""}
           ${codexPlusRemoteRow("添加设备", "选好权限后生成一次性配对码（5 分钟内有效），用手机相机扫码打开，确认后即配对完成。",
             `${codexPlusRemoteRoleSwitch(state.pairRole)}<button type="button" class="codex-plus-action-button" data-codex-remote-action="startPairing" ${busy ? "disabled" : ""}>${data.pairing ? "重新生成" : "生成配对码"}</button>`)}
-          ${renderCodexPlusRemotePairing(data.pairing)}` : ""}`}
+          ${renderCodexPlusRemotePairing(data.pairing)}` : lan.enabled && !busy ? codexPlusRemoteRow("访问地址", "局域网监听未启动，请关闭后重新开启。") : ""}`}
       </div>
     </section>`;
     const deviceList = devices.length ? `<section class="codex-plus-settings-section" aria-label="已配对设备">
@@ -24295,6 +24301,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 轮询重绘时正在填机器人 Webhook / 密钥：草稿在 robotEdit 里，重绘后把焦点和光标放回去。
     const active = document.activeElement;
     const field = active instanceof Element && panel.contains(active) ? active.getAttribute("data-codex-remote-robot-field") : null;
+    const copyAddress = active instanceof Element && panel.contains(active) ? active.getAttribute("data-codex-remote-address") : null;
     const selection = field ? [active.selectionStart, active.selectionEnd] : null;
     const scroll = panel.closest(".codex-plus-modal-body")?.scrollTop || 0;
     panel.innerHTML = `${banner}${codexPlusSectionGroupHtml("remote", main)}${codexPlusSectionGroupHtml("devices", `${phones}${deviceList}`)}${codexPlusSectionGroupHtml("notify", codexPlusRemoteRobotSection(data))}${codexPlusSectionGroupHtml("help", help)}`;
@@ -24306,6 +24313,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       try {
         next.setSelectionRange(...selection);
       } catch {}
+    }
+    if (copyAddress) {
+      Array.from(panel.querySelectorAll("[data-codex-remote-address]")).find((button) => button.getAttribute("data-codex-remote-address") === copyAddress)?.focus({ preventScroll: true });
     }
   }
 
@@ -24378,17 +24388,31 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       case "reload":
         await codexPlusRemoteRun("status", {}, "load");
         return;
-      case "copy": {
-        if (!state.data?.url) return;
+      case "copy":
+      case "copyAddress": {
+        const url = action === "copyAddress"
+          ? state.data?.lan?.running && state.data.lan.addresses.find((item) => item.url === button.getAttribute("data-codex-remote-address"))?.url
+          : state.data?.url;
+        if (!url) return;
+        const announcement = button.closest(".codex-plus-remote-page").querySelector("[data-codex-remote-copy-status]");
         try {
-          await navigator.clipboard.writeText(state.data.url);
-          state.copied = true;
-          renderCodexPlusRemotePage();
-          setTimeout(() => { state.copied = false; renderCodexPlusRemotePage(); }, 1500);
+          await navigator.clipboard.writeText(url);
         } catch (error) {
           state.error = `复制失败：${error?.message || error}`;
           renderCodexPlusRemotePage();
+          return;
         }
+        if (!announcement.isConnected) return;
+        clearTimeout(state.copyTimer);
+        state.error = "";
+        state.copied = url;
+        announcement.textContent = "已复制";
+        renderCodexPlusRemotePage();
+        state.copyTimer = setTimeout(() => {
+          state.copied = "";
+          announcement.textContent = "";
+          renderCodexPlusRemotePage();
+        }, 1500);
         return;
       }
       case "openBrowser":
@@ -24498,7 +24522,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     applyCodexPlusTheme(overlay);
     applyCodexPlusZoom(overlay);
     overlay.innerHTML = `<div class="codex-plus-modal-content" role="region" aria-label="远程控制" data-codex-plus-active-tab="${codexPlusRemoteControlTab}">
-      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-plus-settings-paged="true" data-codex-remote-panel="true"></div></div></div>`;
+      <div class="codex-plus-modal-body"><div class="codex-plus-panel codex-plus-settings" data-codex-plus-settings-paged="true" data-codex-remote-panel="true"></div></div>
+      <span class="codex-plus-remote-copy-status" data-codex-remote-copy-status role="status"></span></div>`;
     overlay.addEventListener("click", (event) => { void codexPlusRemoteHandleClick(event); });
     overlay.addEventListener("input", codexPlusRemoteHandleInput);
     document.body.appendChild(overlay);
@@ -24529,12 +24554,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     window.__codexPlusExtensionPageCleanup = () => {
       clearInterval(state.pollTimer);
       clearInterval(state.tickTimer);
+      clearTimeout(state.copyTimer);
       state.pollTimer = null;
       state.tickTimer = null;
       state.robotEdit = null;
       window.removeEventListener("keydown", codexPlusRemoteCaptureKeydown, true);
     };
-    Object.assign(state, { error: "", notice: "", copied: false, deviceCount: null, robotError: "", robotEdit: null });
+    Object.assign(state, { error: "", notice: "", copied: "", deviceCount: null, robotError: "", robotEdit: null });
     renderCodexPlusRemotePage();
     void codexPlusRemoteRun("status", {}, "load");
     void codexPlusRemoteLoadRobots();
