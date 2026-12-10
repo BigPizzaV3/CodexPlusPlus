@@ -244,3 +244,57 @@ test("请求状态条：同一会话两次请求之间保留占位，输入框�
   threadId = "t2";
   assert.equal(at(61_500, [{ threadId: "t1", phase: "generating" }]), "收起");
 });
+
+test("请求状态条固定单行高度且流式更新原地改文案，不再每秒拆建 DOM（#3611）", () => {
+  const source = packageSource("proxy-request-status", ["status.js"]);
+  assert.match(source, /flex-wrap:nowrap;.*height:17px;.*overflow:hidden/);
+  let replaceCount = 0;
+  let appendCount = 0;
+  const makeNode = () => {
+    const node: any = {
+      dataset: {}, isConnected: false, nextElementSibling: null, parentElement: null,
+      textContent: "", hidden: false, title: "",
+      setAttribute: () => undefined,
+      replaceChildren: () => { replaceCount += 1; },
+      append: () => { appendCount += 1; },
+      appendChild: () => undefined,
+      remove: () => { node.isConnected = false; },
+    };
+    return node;
+  };
+  const composerRoot: any = {
+    parentElement: {},
+    getAttribute: (name: string) => (name === "data-composer-placement" ? "thread" : null),
+    querySelector: () => ({ getAttribute: () => "t1" }),
+    insertAdjacentElement: (_where: string, node: any) => { node.isConnected = true; node.nextElementSibling = composerRoot; },
+  };
+  const card = {
+    isConnected: true,
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+    closest: (selector: string) => (selector === "[data-codex-composer-root]" ? composerRoot : null),
+    querySelector: () => ({}),
+  };
+  const document = {
+    hidden: false,
+    documentElement: { lang: "zh-CN" },
+    head: { appendChild: () => undefined },
+    getElementById: () => null,
+    createElement: makeNode,
+    querySelectorAll: (selector: string) => (selector.includes("data-composer-surface-variant") ? [card] : []),
+    querySelector: () => null,
+  };
+  const window = { setInterval: () => 1, clearInterval: () => undefined, setTimeout: () => 1, clearTimeout: () => undefined };
+  const api = new Function("document", "window", `${source}\nreturn { state: codexPlusProxyStatusState, render: codexPlusProxyStatusRender };`)(document, window) as {
+    state: { running: boolean; requests: unknown[]; nowMs: number; node: any };
+    render(): void;
+  };
+  api.state.running = true;
+  for (let sec = 1; sec <= 5; sec += 1) {
+    api.state.nowMs = 1_000 + sec * 1_000;
+    api.state.requests = [{ threadId: "t1", phase: "generating", model: "gpt-6.2", startedAtMs: 1_000, estimatedOutputTokens: sec * 100 }];
+    api.render();
+  }
+  assert.equal(replaceCount, 1, "首次渲染建一次子节点，后续流式跳秒不应再 replaceChildren");
+  assert.equal(appendCount, 1);
+  assert.match(api.state.node._codexPlusParts.metaNode.textContent, /~500 tok/);
+});

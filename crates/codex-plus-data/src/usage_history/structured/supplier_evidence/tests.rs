@@ -120,6 +120,35 @@ fn positive_preserves_native_and_exposes_model_conflict() {
 }
 
 #[test]
+fn prepared_supplier_matches_keep_deferred_and_duplicate_events_unclassified() {
+    let directory = sandbox();
+    let first = event(1);
+    let second = event(2);
+    let third = event(3);
+    let path = settings(
+        directory.path(),
+        vec![row(&first, 1), row(&second, 2), row(&third, 3)],
+    );
+    let mut snapshot = Snapshot {
+        events: vec![first.clone(), second.clone(), second.clone(), third.clone()],
+        ..Snapshot::default()
+    };
+    let mut cache = Cache::default();
+    cache.apply_document(
+        read_document(&path),
+        &mut snapshot,
+        &HashSet::from([third.id]),
+    );
+    assert_eq!(snapshot.events[0].provider, "supplier-test");
+    assert!(snapshot.events[1] == second);
+    assert!(snapshot.events[2] == second);
+    assert!(snapshot.events[3] == third);
+    assert_eq!(snapshot.supplier_evidence["appliedEvents"], 1);
+    assert_eq!(snapshot.supplier_evidence["conflictedEvents"], 2);
+    assert_eq!(snapshot.supplier_evidence["unmatchedRecords"], 2);
+}
+
+#[test]
 fn native_signature_fields_and_uncertain_flags_are_strict() {
     let original = event(1);
     let mut variants = Vec::new();
@@ -596,7 +625,7 @@ fn synthetic_reader_replay_preserves_v1_proofs_counts_and_revokes_v2() {
     let before = opened.metadata().unwrap();
     assert_eq!(
         observed_file_identity(&evidence, &before).unwrap(),
-        identity
+        Some(identity)
     );
     let bytes = fs::read(&evidence).unwrap();
     fs::rename(&evidence, evidence.with_extension("old")).unwrap();
@@ -612,7 +641,7 @@ fn synthetic_reader_replay_preserves_v1_proofs_counts_and_revokes_v2() {
     assert_eq!(replaced.modified().unwrap(), before.modified().unwrap());
     assert_ne!(
         observed_file_identity(&evidence, &replaced).unwrap(),
-        identity
+        Some(identity)
     );
     assert_eq!(
         codex_plus_core::codex_sqlite::opened_file_identity(&opened).unwrap(),

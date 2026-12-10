@@ -315,6 +315,30 @@ async fn new_session_picks_the_project_and_enters_focus() {
 }
 
 #[tokio::test]
+async fn help_is_handled_locally_and_lists_commands_available_to_the_sender() {
+    let fixture = Fixture::new().await;
+    fixture.add_login_thread();
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/进入 11111111").await;
+
+    assert_eq!(say(&bridge, "me", " ／HELP ").await, Inbound::Handled);
+    let help = fixture.last_text();
+    for command in ["/help", "/status", "/direct", "/reset", "/reset-session",
+        "/reset-attachments", "/jiajia", "/sessions", "/focus", "/switch", "/new", "/exit"] {
+        assert!(help.contains(command), "{command}: {help}");
+    }
+    assert_eq!(bridge.state().focus["me"].thread_id, T1);
+    assert!(fixture.sessions.sent().is_empty());
+    assert!(fixture.jiajia.sent().is_empty());
+
+    assert_eq!(say(&bridge, "friend", "/帮助").await, Inbound::Handled);
+    let help = fixture.last_text();
+    assert!(help.contains("/reset"));
+    assert!(!help.contains("/focus"));
+    assert!(!help.contains("/jiajia"));
+}
+
+#[tokio::test]
 async fn status_reports_the_current_focus() {
     let fixture = Fixture::new().await;
     fixture.add_login_thread();

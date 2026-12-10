@@ -58,7 +58,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 3765
+      "lines": 3770
     },
     {
       "name": "41-extension-detail.js",
@@ -163,7 +163,7 @@
     {
       "name": "85-side-chat-save.js",
       "description": "本地旁支保存：主历史读取引用、原生缓存采集与普通会话恢复",
-      "lines": 503
+      "lines": 522
     },
     {
       "name": "85-weixin-desktop-sync.js",

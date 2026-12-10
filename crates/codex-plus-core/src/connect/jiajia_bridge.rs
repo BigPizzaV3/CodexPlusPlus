@@ -108,6 +108,7 @@ pub fn owner_peer(linked_user_id: &str, allow_from: &str) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Help,
     Jiajia,
     Direct,
     Status,
@@ -125,6 +126,8 @@ pub enum Command {
 
 /// 命令字 → 是否带参数。中文命令带数字参数时可以不加空格（`/进入3`）。
 const COMMANDS: &[(&str, bool)] = &[
+    ("帮助", false),
+    ("help", false),
     ("加加", false),
     ("jiajia", false),
     ("直连", false),
@@ -143,7 +146,7 @@ const COMMANDS: &[(&str, bool)] = &[
     ("exit", false),
 ];
 
-/// `/加加` `/直连` `/状态` `/会话` `/进入 N` `/切换 N` `/新会话 [项目] 任务` `/退出`
+/// `/help` `/加加` `/直连` `/状态` `/会话` `/进入 N` `/切换 N` `/新会话 [项目] 任务` `/退出`
 /// （也认英文 `/jiajia` `/direct` `/status` `/sessions` `/focus` `/switch` `/new` `/exit` 和全角斜杠）。命令不发给模型。
 /// 不带参数的命令后面跟了别的字就不算命令（「/加加 帮我看看」照常当消息）。
 pub fn parse_command(text: &str) -> Option<Command> {
@@ -165,6 +168,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         }
         let arg = arg.to_string();
         return Some(match *word {
+            "帮助" | "help" => Command::Help,
             "加加" | "jiajia" => Command::Jiajia,
             "直连" | "direct" => Command::Direct,
             "状态" | "status" => Command::Status,
@@ -778,6 +782,28 @@ impl JiajiaBridge {
 
     async fn run_command(&self, peer: &str, command: Command) -> String {
         match command {
+            Command::Help => {
+                let mut help = String::from(
+                    "微信命令\n\
+                     /help（/帮助）：查看命令说明。\n\
+                     /status（/状态）：查看当前模式与连接状态。\n\
+                     /direct（/直连）：将默认模式切为直连。\n\
+                     /reset（/reset-session）：清除直连会话的模型和推理强度覆盖值，下一条直连消息新开会话；保留原历史。\n\
+                     /reset-attachments：在已允许回传的工作区内，下次直连时新开带附件工具的会话。",
+                );
+                if self.is_owner(peer) {
+                    help.push_str(
+                        "\n\n仅扫码绑定的本人可用\n\
+                         /jiajia（/加加）：将默认模式切为加加。\n\
+                         /sessions（/会话）：列出最近的会话。\n\
+                         /focus 编号（/进入 编号）：专注到指定会话。\n\
+                         /switch 编号（/切换 编号）：切到另一个会话。\n\
+                         /new（/新会话）：创建并专注到新会话，可带上项目与任务。\n\
+                         /exit（/退出）：退出专注，回到原来的模式。",
+                    );
+                }
+                help
+            }
             Command::Jiajia => {
                 if !self.is_owner(peer) {
                     return if self.owner.is_none() {
@@ -846,7 +872,7 @@ impl JiajiaBridge {
                 lines.push(format!("还有 {} 条推送没送达，你发消息时会补发", inner.state.pending.len()));
             }
         }
-        lines.push(if self.is_owner(peer) { "命令：/加加 /直连 /状态 /会话 /进入 编号 /新会话 任务 /退出".to_string() } else { "命令：/加加 /直连 /状态".to_string() });
+        lines.push(if self.is_owner(peer) { "命令：/help /加加 /直连 /状态 /会话 /进入 编号 /新会话 任务 /退出".to_string() } else { "命令：/help /直连 /状态".to_string() });
         lines.join("\n")
     }
 
