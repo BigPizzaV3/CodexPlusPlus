@@ -47,6 +47,14 @@ function harness() {
         },
       };
       if (name === "./gateway-model") return { rememberAgentNames: () => {} };
+      if (name === "./window-visibility") return {
+        isWindowVisible: () => document.visibilityState === "visible",
+        subscribeWindowVisibility: (listener: (visible: boolean) => void) => {
+          const wrapped = () => listener(document.visibilityState === "visible");
+          visibility.add(wrapped);
+          return () => visibility.delete(wrapped);
+        },
+      };
       if (name === "react") return {
         createContext: () => ({}),
         useEffect: () => {},

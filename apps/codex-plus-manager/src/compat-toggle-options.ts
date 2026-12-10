@@ -4,10 +4,10 @@
  * 后端对 Responses 与 Chat Completions 都生效（压缩发生在协议转换之后，Chat 形态的
  * `image_url.url` 同样会处理），两种协议都显示。Anthropic Messages / Gemini 的上游图片形态
  * （`source.data` / `inlineData`）暂不压缩，不显示。 */
-export type CompatToggleKey = "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "imageCompress" | "disableToolSearch";
+export type CompatToggleKey = "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "imageCompress" | "zstdRequestCompression" | "disableToolSearch";
 
 /** 开关适用的上游协议（RelayProtocol 的子集）。 */
-export type CompatToggleProtocol = "responses" | "chatCompletions";
+export type CompatToggleProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "gemini";
 
 export type CompatToggleOption = {
   key: CompatToggleKey;
@@ -54,6 +54,14 @@ export const COMPAT_TOGGLE_OPTIONS: CompatToggleOption[] = [
     directNote: "请求改走本地代理。",
     fieldClass: "relay-field-image-compress",
     protocols: ["responses", "chatCompletions"],
+  },
+  {
+    key: "zstdRequestCompression",
+    title: "上游 Zstd 请求体压缩",
+    description: "转发 HTTP JSON 请求体到上游前以 Zstd（Level 3）无损压缩并附带 Content-Encoding: zstd，可减少长上下文上传流量与耗时；仅对支持 Zstd 的上游（如 Sub2API）开启。遇上游返回 415 不支持时自动回退未压缩重发，不影响 SSE 流式响应与 WebSocket。",
+    directNote: "请求改走本地代理。",
+    fieldClass: "relay-field-zstd-request-compression",
+    protocols: ["responses", "chatCompletions", "anthropicMessages", "gemini"],
   },
   {
     key: "disableToolSearch",

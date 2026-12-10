@@ -741,7 +741,6 @@
     "工具检索": "Tool Search",
     "工具清单与结果按增量下发，减少整包重传。": "Stream tool lists and results incrementally to reduce full payload resends.",
     "工具调用前": "Before tool call",
-    "工具调用原文与图片": "Tool call content and images",
     "工具调用后": "After tool call",
     "工具调用管线": "Tool call pipeline",
     "工具调用视图需要 render({ container, call })": "Tool call view requires render({ container, call })",
@@ -1707,6 +1706,10 @@
     "；同一个对话固定用一个，它答不了才换。": "; a conversation stays pinned to one account and only switches if it fails to respond."
   },
   "patterns": [
+    [
+      "^复制地址 (.+)$",
+      "Copy address $1"
+    ],
     [
       "^拓展项 id 已被占用：(.+)$",
       "Extension item ID is already in use: $1"

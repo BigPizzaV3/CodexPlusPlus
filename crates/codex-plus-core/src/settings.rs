@@ -143,6 +143,22 @@ pub struct RelayProfile {
     /// 避免撑爆上游请求体上限（413）。默认关闭，行为与旧版一致。
     #[serde(rename = "imageCompress", default)]
     pub image_compress: bool,
+    /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
+    /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
+    #[serde(
+        rename = "zstdRequestCompression",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）：空串沿用本地服务全局压缩模型；`"self"` / `"off"` 表示强制跟随当前主模型；
+    /// 填具体模型名（可带 `<供应商 id>/` 前缀）则优先用该模型承接本供应商的上下文压缩请求。
+    #[serde(
+        rename = "compactionModel",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub compaction_model: String,
     #[serde(
         rename = "userAgent",
         default,
@@ -485,6 +501,8 @@ impl Default for RelayProfile {
             vlm_model: String::new(),
             vlm_base_url: String::new(),
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -686,6 +704,14 @@ impl RelayProfile {
     /// （官方登录、聚合模式不在此处理）。压缩在图片处理为 send-as-is 时进行。
     pub fn compresses_large_images(&self) -> bool {
         self.image_compress
+            && self.relay_mode != RelayMode::Aggregate
+            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+    }
+
+    /// 是否在转发给上游前以 Zstd（Level 3）无损压缩 HTTP JSON 请求体（#3578）；
+    /// 默认关闭，仅对经本地代理/网关发往第三方上游的 HTTP 请求生效。
+    pub fn compresses_zstd_request_body(&self) -> bool {
+        self.zstd_request_compression
             && self.relay_mode != RelayMode::Aggregate
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
@@ -1024,6 +1050,7 @@ pub const AGENT_PET_KIND_WHALE_WIDGET: &str = "whaleWidget";
 /// 旧版「Codex 用量挂件」开关；已并入 `agentPet`（类型选大肥鱼），只在迁移时读取，保存时不再写出。
 /// 余额相关的 `codexAppWhaleBalance*` 仍是大肥鱼的配置，照常保留。
 const LEGACY_PET_WIDGET_KEY: &str = "codexAppWhaleWidgetEnabled";
+const USAGE_DETAIL_CONSENT_KEY: &str = "usageExecutionDetailEnabled";
 const LEGACY_PET_WIDGET_KEYS: [&str; 1] = [LEGACY_PET_WIDGET_KEY];
 
 /// Agent 桌宠设置。反序列化是宽松的：任一字段类型不对只回落该字段默认值，
@@ -1418,12 +1445,12 @@ pub struct BackendSettings {
     // 默认开启：纯展示层状态栏，不改变 Codex 的请求内容与本地数据，误开没有副作用。
     #[serde(rename = "codexAppUsageStatusLine", default = "default_true")]
     pub codex_app_usage_status_line: bool,
-    /// 本机用量历史默认关闭，仅显式开启后允许只读查询。
+    /// 本机用量历史默认关闭，开启后也允许按需回读工具内容。
     #[serde(rename = "usageHistoryEnabled", default)]
     pub usage_history_enabled: bool,
-    /// 旧的元数据授权不会自动允许读取工具输入、输出或图片。
-    #[serde(rename = "usageExecutionDetailEnabled", default)]
-    pub usage_execution_detail_enabled: bool,
+    // 仅用于核对磁盘上的原文授权，不是第二个对外开关。
+    #[serde(rename = "usageExecutionDetailEnabled", default, skip_serializing)]
+    pub usage_execution_detail_consent: bool,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
@@ -1919,7 +1946,7 @@ impl Default for BackendSettings {
             codex_app_markdown_export: true,
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
-            usage_execution_detail_enabled: false,
+            usage_execution_detail_consent: false,
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
             claude_app_auto_takeover: false,
@@ -2095,6 +2122,8 @@ impl BackendSettings {
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
                 image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
                 user_agent: String::new(),
                 sub2api_enabled: false,
                 sub2api_multiplier: String::new(),
@@ -2177,6 +2206,8 @@ impl BackendSettings {
             vlm_model: String::new(),
             vlm_base_url: String::new(),
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -2269,6 +2300,7 @@ impl BackendSettings {
             || self.active_relay_profile().strips_responses_image_detail()
             || self.active_relay_profile().strips_responses_output_encrypted_content()
             || self.active_relay_profile().compresses_large_images()
+            || self.active_relay_profile().compresses_zstd_request_body()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -2982,12 +3014,14 @@ impl SettingsStore {
     }
 
     fn parse_contents(&self, contents: &str) -> anyhow::Result<BackendSettings> {
-        serde_json::from_str(contents).with_context(|| {
+        let mut settings: BackendSettings = serde_json::from_str(contents).with_context(|| {
             format!(
                 "settings {} 解析失败，拒绝退回默认设置以免覆盖用户配置",
                 self.path.display()
             )
-        })
+        })?;
+        settings.usage_history_enabled &= settings.usage_execution_detail_consent;
+        Ok(settings)
     }
 
     pub(crate) fn usage_history_enabled(&self) -> anyhow::Result<bool> {
@@ -3109,7 +3143,14 @@ impl SettingsStore {
         serialize_settings_bounded(settings)?;
         let mut settings = normalize_settings_config_sections(settings.clone());
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
+        // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
+        settings.usage_history_enabled &= raw.get("usageHistoryEnabled") == Some(&Value::Bool(true))
+            && raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
         let mut next = settings_to_object(&settings);
+        next.insert(
+            USAGE_DETAIL_CONSENT_KEY.into(),
+            Value::Bool(settings.usage_history_enabled),
+        );
         next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
         preserve_unknown_settings_fields(&mut next, &raw)?;
@@ -3189,8 +3230,20 @@ impl SettingsStore {
             raw.remove(key);
         }
         merge_known_setting_fields(&mut raw, &payload);
+        if let Some(enabled) = payload.get("usageHistoryEnabled").and_then(Value::as_bool) {
+            raw.insert(USAGE_DETAIL_CONSENT_KEY.into(), Value::Bool(enabled));
+        }
         serialize_settings_bounded(&raw)?;
-        let candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
+        raw.insert(
+            "usageHistoryEnabled".into(),
+            Value::Bool(candidate.usage_history_enabled),
+        );
+        raw.insert(
+            USAGE_DETAIL_CONSENT_KEY.into(),
+            Value::Bool(candidate.usage_history_enabled),
+        );
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
         let mut settings = normalize_settings_config_sections(
             candidate,
@@ -3531,7 +3584,6 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppMarkdownExport");
     merge_bool_setting(target, source, "codexAppUsageStatusLine");
     merge_bool_setting(target, source, "usageHistoryEnabled");
-    merge_bool_setting(target, source, "usageExecutionDetailEnabled");
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
@@ -4171,6 +4223,8 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "stripResponsesImageDetail",
     "stripResponsesOutputEncryptedContent",
     "imageCompress",
+    "zstdRequestCompression",
+    "compactionModel",
     "disableToolSearch",
     "pureApiImageGeneration",
     "autoReviewModel",
@@ -4620,11 +4674,14 @@ fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
+    static NEXT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
     let mut temp_path = path.to_path_buf();
     let extension = path.extension().and_then(|value| value.to_str());
     temp_path.set_extension(match extension {
-        Some(extension) => format!("{extension}.tmp"),
-        None => "tmp".to_string(),
+        Some(extension) => format!("{extension}.{pid}.{seq}.tmp"),
+        None => format!("{pid}.{seq}.tmp"),
     });
     temp_path
 }
@@ -4640,13 +4697,54 @@ mod tests {
         let path = dir.path().join("settings.json");
         let store = SettingsStore::new(path.clone());
         assert!(!store.usage_history_enabled().unwrap());
-        fs::write(&path, br#"{"usageHistoryEnabled":true}"#).unwrap();
+        fs::write(
+            &path,
+            br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#,
+        )
+        .unwrap();
         assert!(store.usage_history_enabled().unwrap());
         fs::write(&path, br#"{"usageHistoryEnabled":false}"#).unwrap();
         assert!(!store.usage_history_enabled().unwrap());
         fs::write(&path, br#"{"usageHistoryEnabled":true,"relayProfiles":42}"#).unwrap();
         assert!(store.usage_history_enabled().is_err());
         assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn usage_history_metadata_only_requires_explicit_consent_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+
+        for legacy in [
+            json!({"usageHistoryEnabled": true, "otherSetting": 7}),
+            json!({
+                "usageHistoryEnabled": true,
+                "usageExecutionDetailEnabled": false,
+                "otherSetting": 7,
+            }),
+        ] {
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert!(!store.usage_history_enabled().unwrap());
+            let mut form = store.load().unwrap();
+            assert!(!form.usage_history_enabled);
+            form.usage_history_enabled = true;
+            store.save(&form).unwrap();
+            assert!(!store.usage_history_enabled().unwrap());
+            assert!(!store.update(json!({"usageExecutionDetailEnabled": true})).unwrap().usage_history_enabled);
+            assert_eq!(store.load_raw_object().unwrap()["otherSetting"], 7);
+        }
+
+        assert!(store.update(json!({"usageHistoryEnabled": true})).unwrap().usage_history_enabled);
+        assert!(store.usage_history_enabled().unwrap());
+        let granted = store.load().unwrap();
+        assert!(granted.usage_history_enabled);
+        assert!(serde_json::to_value(&granted).unwrap().get(USAGE_DETAIL_CONSENT_KEY).is_none());
+        store.save(&granted).unwrap();
+        assert!(store.usage_history_enabled().unwrap());
+        store.update(json!({"usageHistoryEnabled": false})).unwrap();
+        assert!(!store.usage_history_enabled().unwrap());
+        assert_eq!(store.load_raw_object().unwrap()[USAGE_DETAIL_CONSENT_KEY], false);
     }
 
     #[test]

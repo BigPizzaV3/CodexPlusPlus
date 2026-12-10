@@ -142,8 +142,10 @@ export function ProviderFormDialog({
     + Number(draft.stripResponsesImageDetail === true)
     + Number(draft.stripResponsesOutputEncryptedContent === true)
     + Number(draft.imageCompress === true)
+    + Number(draft.zstdRequestCompression === true)
     + Number(draft.disableToolSearch === true)
-    + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2");
+    + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2")
+    + Number(Boolean(draft.compactionModel?.trim()));
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
 
   // 弹窗外壳：Esc 走全局栈（「从上游获取」的勾选列表开着时 Esc 先收起列表）；改过再关先确认，
@@ -514,70 +516,106 @@ export function ProviderFormDialog({
             ) : null}
           </section>
 
-          {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
-            <section className="pf-section pf-advanced-section">
-              {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
-                <details
-                  className="pf-fold"
-                  onToggle={(event) => setCompatOpen(event.currentTarget.open)}
-                  open={compatOpen ?? compatEnabledCount > 0}
-                >
-                  <summary>
-                    <ChevronDown aria-hidden="true" className="pf-fold-chevron" />
-                    <strong>{t("兼容选项")}</strong>
-                    {compatEnabledCount ? <em>{compatEnabledCount}</em> : null}
-                    <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
-                  </summary>
-                  <div className="pf-fold-body pf-compat-list">
-                    {draft.protocol === "responses" || draft.protocol === "chatCompletions" ? (
-                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
+          <section className="pf-section pf-advanced-section">
+            <details
+              className="pf-fold"
+              onToggle={(event) => setCompatOpen(event.currentTarget.open)}
+              open={compatOpen ?? compatEnabledCount > 0}
+            >
+              <summary>
+                <ChevronDown aria-hidden="true" className="pf-fold-chevron" />
+                <strong>{t("兼容选项")}</strong>
+                {compatEnabledCount ? <em>{compatEnabledCount}</em> : null}
+                <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
+              </summary>
+              <div className="pf-fold-body pf-compat-list">
+                <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
+                {!subscriptionEditing ? (
+                      <>
+                        <div className="pf-field">
+                          <span>{t("Multi Agent 协议")}</span>
+                          <AppSelect
+                            ariaLabel={t("Multi Agent 协议")}
+                            onChange={(value) => update({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
+                            options={[
+                              { value: "auto", label: t("自动（推荐）") },
+                              { value: "v1", label: t("v1（经典，转 Chat / 不兼容加密子代理的中转适用）") },
+                              { value: "v2", label: t("v2（新版，需上游支持加密载荷）") },
+                            ]}
+                            size="sm"
+                            value={draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "auto"}
+                          />
+                          <p className="pf-hint">
+                            {t("子代理协议默认版本；聚合多成员组会自动收敛为 v1，选 v1 时自动压下 [features] multi_agent_v2（重启 Codex 新会话生效）")}
+                          </p>
+                        </div>
+                        <div className="pf-field">
+                          <span>{t("专属压缩模型")}</span>
+                          {(() => {
+                            const current = (draft.compactionModel ?? "").trim();
+                            const presetValues = new Set(["", "self", ...models]);
+                            const selectValue = presetValues.has(current) ? current : "__custom__";
+                            return (
+                              <>
+                                <AppSelect
+                                  ariaLabel={t("专属压缩模型")}
+                                  onChange={(value) => {
+                                    if (value === "__custom__") {
+                                      if (presetValues.has(current)) update({ compactionModel: "" });
+                                      return;
+                                    }
+                                    update({ compactionModel: value });
+                                  }}
+                                  options={[
+                                    { value: "", label: t("沿用全局压缩模型（默认）") },
+                                    { value: "self", label: t("跟随当前主模型（不切换）") },
+                                    ...models.map((m) => ({ value: m, label: m })),
+                                    ...(!presetValues.has(current) ? [{ value: "__custom__", label: tf("自定义：{0}", [current]) }] : []),
+                                  ]}
+                                  size="sm"
+                                  value={selectValue}
+                                />
+                                <Input
+                                  aria-label={t("自定义专属压缩模型")}
+                                  className="pf-mono"
+                                  onChange={(event) => update({ compactionModel: event.currentTarget.value })}
+                                  placeholder={t("可选：留空沿用全局，填本家模型名或 <供应商ID>/<模型>")}
+                                  value={draft.compactionModel ?? ""}
+                                />
+                              </>
+                            );
+                          })()}
+                          <p className="pf-hint">
+                            {t("优先于本地服务全局压缩模型；填本家模型名自动绑定本供应商，填 self 表示始终使用主模型本身。")}
+                          </p>
+                        </div>
+                      </>
                     ) : null}
-                    {!subscriptionEditing ? (
-                      <div className="pf-field">
-                        <span>{t("Multi Agent 协议")}</span>
-                        <AppSelect
-                          ariaLabel={t("Multi Agent 协议")}
-                          onChange={(value) => update({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
-                          options={[
-                            { value: "auto", label: t("自动（推荐）") },
-                            { value: "v1", label: t("v1（经典，转 Chat / 不兼容加密子代理的中转适用）") },
-                            { value: "v2", label: t("v2（新版，需上游支持加密载荷）") },
-                          ]}
-                          size="sm"
-                          value={draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "auto"}
-                        />
-                        <p className="pf-hint">
-                          {t("子代理协议默认版本；聚合多成员组会自动收敛为 v1，选 v1 时自动压下 [features] multi_agent_v2（重启 Codex 新会话生效）")}
-                        </p>
-                      </div>
-                    ) : null}
+              </div>
+            </details>
+            {/* 自定义请求头（#3075）：和直连模式「高级兼容选项」里的同一套编辑行与规则；订阅账号的请求头由 Codex++ 自己定，不开放。 */}
+            {!subscriptionEditing ? (
+              <details
+                className="pf-fold"
+                onToggle={(event) => setHeadersOpen(event.currentTarget.open)}
+                open={headersOpen ?? (headerCount > 0 || focusHeaders)}
+                ref={headersRef}
+              >
+                <summary>
+                  <ChevronDown aria-hidden="true" className="pf-fold-chevron" />
+                  <strong>{t("自定义请求头")}</strong>
+                  {headerCount ? <em>{headerCount}</em> : null}
+                  <small>{headerCount ? tf("已配置 {0} 项", [headerCount]) : t("按需附加鉴权或租户请求头")}</small>
+                </summary>
+                <div className="pf-fold-body">
+                  <div className="relay-custom-headers">
+                    <RelayHeaderRows onChange={(customHeaders) => update({ customHeaders })} rows={draft.customHeaders ?? []} />
                   </div>
-                </details>
-              ) : null}
-              {/* 自定义请求头（#3075）：和直连模式「高级兼容选项」里的同一套编辑行与规则；订阅账号的请求头由 Codex++ 自己定，不开放。 */}
-              {!subscriptionEditing ? (
-                <details
-                  className="pf-fold"
-                  onToggle={(event) => setHeadersOpen(event.currentTarget.open)}
-                  open={headersOpen ?? (headerCount > 0 || focusHeaders)}
-                  ref={headersRef}
-                >
-                  <summary>
-                    <ChevronDown aria-hidden="true" className="pf-fold-chevron" />
-                    <strong>{t("自定义请求头")}</strong>
-                    {headerCount ? <em>{headerCount}</em> : null}
-                    <small>{headerCount ? tf("已配置 {0} 项", [headerCount]) : t("按需附加鉴权或租户请求头")}</small>
-                  </summary>
-                  <div className="pf-fold-body">
-                    <div className="relay-custom-headers">
-                      <RelayHeaderRows onChange={(customHeaders) => update({ customHeaders })} rows={draft.customHeaders ?? []} />
-                    </div>
-                    <p className="pf-hint">{t("测试连接、获取模型和实际请求都会带上。Host、Content-Length 等传输头不能覆盖；配置 Authorization 时以它为准，不再注入 API Key。")}</p>
-                  </div>
-                </details>
-              ) : null}
-            </section>
-          ) : null}
+                  <p className="pf-hint">{t("测试连接、获取模型和实际请求都会带上。Host、Content-Length 等传输头不能覆盖；配置 Authorization 时以它为准，不再注入 API Key。")}</p>
+                </div>
+              </details>
+            ) : null}
+          </section>
           {subscriptionEditing ? (
             <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} onRefreshQuota={onRefreshQuota} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}

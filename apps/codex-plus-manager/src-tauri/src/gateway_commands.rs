@@ -79,6 +79,10 @@ pub struct GatewayPoolEntry {
     pub strip_responses_output_encrypted_content: bool,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
     pub image_compress: bool,
+    /// 上游 Zstd 请求体压缩（#3578）。
+    pub zstd_request_compression: bool,
+    /// 供应商专属压缩模型（#3575）。
+    pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
     /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
@@ -256,13 +260,42 @@ pub struct GatewayPayload {
 
 const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok];
 
+const INSTALLED_GENERIC_AGENTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 缓存通用 Agent 的本机安装探测结果，避免每轮 `load_gateway` 轮询反复扫描整条 PATH（#3623）。
+fn cached_installed_generic_agents() -> Vec<&'static str> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Vec<&'static str>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((captured_at, ids)) = guard.as_ref()
+        && captured_at.elapsed() < INSTALLED_GENERIC_AGENTS_TTL
+    {
+        return ids.clone();
+    }
+    let env = codex_plus_core::gateway::agents::AgentEnv::current();
+    let ids: Vec<&'static str> = codex_plus_core::gateway::agents::all()
+        .iter()
+        .filter(|spec| codex_plus_core::gateway::agents::installed(spec, &env))
+        .map(|spec| spec.id)
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), ids.clone()));
+    }
+    ids
+}
+
 /// 界面上列出的 Agent：三个内置的，加上本机装了（或已经接入过）的通用 Agent。
 fn listed_agents(gateway: &GatewaySettings) -> Vec<ToolId> {
-    let env = codex_plus_core::gateway::agents::AgentEnv::current();
+    let installed_ids = cached_installed_generic_agents();
     let mut agents = GATEWAY_AGENTS.to_vec();
     for spec in codex_plus_core::gateway::agents::all() {
-        let connected = gateway.bindings.get(spec.id).is_some_and(|binding| binding.enabled);
-        if connected || codex_plus_core::gateway::agents::installed(spec, &env) {
+        let connected = gateway
+            .bindings
+            .get(spec.id)
+            .is_some_and(|binding| binding.enabled);
+        if connected || installed_ids.contains(&spec.id) {
             agents.push(ToolId::Unknown(spec.id.to_string()));
         }
     }
@@ -326,6 +359,8 @@ fn pool_entry(
         strip_responses_image_detail: relay.strip_responses_image_detail,
         strip_responses_output_encrypted_content: relay.strip_responses_output_encrypted_content,
         image_compress: relay.image_compress,
+        zstd_request_compression: relay.zstd_request_compression,
+        compaction_model: relay.compaction_model.clone(),
         disable_tool_search: relay.disable_tool_search,
         multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
@@ -397,8 +432,12 @@ fn default_model_view(
 
 /// 路由页的 Agent 列表：已接入的在前，其余保持「Agent 接入」里的顺序；Claude Desktop 完整功能模式
 /// 的内部绑定不单列（它和 Claude Desktop 共用一份路由组）。成员的可用性按带拓展供应商的运行视图算。
-fn agent_group_views(gateway: &GatewaySettings, runtime: &GatewaySettings) -> Vec<AgentGroupsView> {
-    let mut views: Vec<AgentGroupsView> = listed_agents(gateway)
+fn agent_group_views(
+    gateway: &GatewaySettings,
+    runtime: &GatewaySettings,
+    visible_agents: &[ToolId],
+) -> Vec<AgentGroupsView> {
+    let mut views: Vec<AgentGroupsView> = visible_agents
         .iter()
         .filter(|agent| codex_plus_core::gateway::store::group_owner(agent.as_str()) == agent.as_str())
         .map(|agent| {
@@ -493,7 +532,8 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
     let drift_ctx = ApplyContext::default_paths(port);
     let helper_running = codex_plus_core::resident_helper::resident_helper_port().is_some();
     let activity = activity::snapshot();
-    let agents = listed_agents(&gateway)
+    let visible_agents = listed_agents(&gateway);
+    let agents = visible_agents
         .iter()
         .map(|agent| {
             let binding = gateway.binding(agent);
@@ -575,7 +615,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         })
         .unwrap_or_default();
     let groups = gateway.groups.clone();
-    let agent_groups = agent_group_views(&gateway, &runtime_gateway);
+    let agent_groups = agent_group_views(&gateway, &runtime_gateway, &visible_agents);
     let auto_groups = codex_plus_core::gateway::route::auto_groups(&gateway)
         .into_iter()
         .map(|group| {
@@ -2715,6 +2755,8 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,

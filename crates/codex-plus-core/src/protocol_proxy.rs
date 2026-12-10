@@ -7589,6 +7589,56 @@ async fn upstream_request_parts(
     ))
 }
 
+/// 上游 Zstd 请求体压缩等级（#3578）：与原版 Codex 一致使用 Level 3，兼顾压缩率与低延迟。
+pub(crate) const UPSTREAM_ZSTD_COMPRESSION_LEVEL: i32 = 3;
+
+/// 把 JSON 请求体挂到上游 HTTP 请求上；按供应商开关决定是否做 Zstd 无损压缩（#3578）。
+/// 返回 `(builder, did_compress)`；仅当实际发出了 `Content-Encoding: zstd` 时第二项为 true。
+pub(crate) fn attach_upstream_json_body(
+    builder: reqwest::RequestBuilder,
+    upstream_body: &Value,
+    use_zstd: bool,
+    relay_name: &str,
+    endpoint: &str,
+) -> (reqwest::RequestBuilder, bool) {
+    if !use_zstd || is_local_protocol_proxy_base_url(endpoint) {
+        return (builder.json(upstream_body), false);
+    }
+    let Ok(raw) = serde_json::to_vec(upstream_body) else {
+        return (builder.json(upstream_body), false);
+    };
+    let Ok(compressed) = zstd::stream::encode_all(
+        std::io::Cursor::new(&raw),
+        UPSTREAM_ZSTD_COMPRESSION_LEVEL,
+    ) else {
+        return (builder.json(upstream_body), false);
+    };
+    let raw_bytes = raw.len();
+    let compressed_bytes = compressed.len();
+    let ratio_percent = if raw_bytes > 0 {
+        ((compressed_bytes as f64 / raw_bytes as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "protocol_proxy.zstd_compressed",
+        json!({
+            "relayName": crate::gateway::accounts::mask_account_name(relay_name),
+            "rawBytes": raw_bytes,
+            "compressedBytes": compressed_bytes,
+            "ratioPercent": ratio_percent,
+            "level": UPSTREAM_ZSTD_COMPRESSION_LEVEL,
+        }),
+    );
+    (
+        builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_ENCODING, "zstd")
+            .body(compressed),
+        true,
+    )
+}
+
 async fn send_responses_upstream_request(
     relay: &crate::settings::RelayProfile,
     endpoint: &str,
@@ -7601,11 +7651,33 @@ async fn send_responses_upstream_request(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     header_timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
-    let builder = build_responses_upstream_request(
+    let want_zstd = relay.compresses_zstd_request_body();
+    let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
+        want_zstd,
     )?;
-    send_upstream_request_with_header_timeout(builder, header_timeout).await
+    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
+    // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
+    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.zstd_fallback",
+            json!({
+                "relayId": relay.id,
+                "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                "status": 415,
+            }),
+        );
+        drop(response);
+        let (fallback_builder, _) = build_responses_upstream_request_with_zstd(
+            relay, endpoint, upstream_body, wire_api, is_stream,
+            original_user_agent, beta_features, session_headers, official_credential,
+            false,
+        )?;
+        return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
+    }
+    Ok(response)
 }
 
 fn build_responses_upstream_request(
@@ -7619,6 +7691,26 @@ fn build_responses_upstream_request(
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
+    build_responses_upstream_request_with_zstd(
+        relay, endpoint, upstream_body, wire_api, is_stream,
+        original_user_agent, beta_features, session_headers, official_credential,
+        false,
+    )
+    .map(|(builder, _)| builder)
+}
+
+fn build_responses_upstream_request_with_zstd(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    official_credential: Option<&crate::official_login::OfficialCredential>,
+    allow_zstd: bool,
+) -> anyhow::Result<(reqwest::RequestBuilder, bool)> {
     // 伪装 Claude Code 时 UA 必须换成官方 CLI 的值，否则网关按 UA 判定客户端。
     let user_agent = if relay.protocol == crate::settings::RelayProtocol::AnthropicMessages
         && relay.anthropic_impersonate_claude_code
@@ -7627,13 +7719,14 @@ fn build_responses_upstream_request(
     } else {
         effective_user_agent(&relay.user_agent, original_user_agent)
     };
-    let mut builder = upstream_request_builder(
+    let (mut builder, compressed) = upstream_request_builder_with_zstd(
         crate::http_client::proxied_client_for_relay(&user_agent, &relay)?,
         endpoint,
         relay,
         is_stream,
         upstream_body,
         official_credential,
+        allow_zstd,
     );
     builder = with_client_session_headers(builder, relay, session_headers);
     // 转给 Codex++ 自己的本机网关时打上标记：这一层已经跑过拓展的网关中间件，网关那层不再跑一遍。
@@ -7687,7 +7780,7 @@ fn build_responses_upstream_request(
             );
         }
     }
-    Ok(builder)
+    Ok((builder, compressed))
 }
 
 /// Codex 的客户端身份头（#2783）：供应商显式配了同名头时以供应商为准，避免发出两个同名头。
@@ -7730,6 +7823,27 @@ fn upstream_request_builder(
     upstream_body: &Value,
     official_credential: Option<&crate::official_login::OfficialCredential>,
 ) -> reqwest::RequestBuilder {
+    upstream_request_builder_with_zstd(
+        client,
+        endpoint,
+        relay,
+        is_stream,
+        upstream_body,
+        official_credential,
+        false,
+    )
+    .0
+}
+
+fn upstream_request_builder_with_zstd(
+    client: reqwest::Client,
+    endpoint: &str,
+    relay: &crate::settings::RelayProfile,
+    is_stream: bool,
+    upstream_body: &Value,
+    official_credential: Option<&crate::official_login::OfficialCredential>,
+    allow_zstd: bool,
+) -> (reqwest::RequestBuilder, bool) {
     let mut builder = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
@@ -7749,7 +7863,7 @@ fn upstream_request_builder(
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CACHE_CONTROL, "no-cache");
     }
-    builder.json(upstream_body)
+    attach_upstream_json_body(builder, upstream_body, allow_zstd, &relay.name, endpoint)
 }
 
 fn validate_upstream(relay: &crate::settings::RelayProfile) -> anyhow::Result<()> {
@@ -13805,6 +13919,124 @@ mod relay_custom_header_tests {
         )
         .build()
         .unwrap()
+    }
+
+    #[test]
+    fn attach_upstream_json_body_compresses_with_zstd_when_enabled() {
+        let payload = serde_json::json!({
+            "model": "gpt-5",
+            "input": "hello ".repeat(200),
+        });
+        let client = reqwest::Client::new();
+
+        // 默认关闭：不带 Content-Encoding，发送原始 JSON。
+        let (plain_builder, did_compress) = attach_upstream_json_body(
+            client.post("https://upstream.example/v1/responses"),
+            &payload,
+            false,
+            "plain",
+            "https://upstream.example/v1/responses",
+        );
+        assert!(!did_compress);
+        let plain_req = plain_builder.build().unwrap();
+        assert!(plain_req.headers().get(reqwest::header::CONTENT_ENCODING).is_none());
+
+        // 开启：带 Content-Encoding: zstd，请求体可无损解压回原 JSON 且显著变小。
+        let (zstd_builder, did_compress) = attach_upstream_json_body(
+            client.post("https://upstream.example/v1/responses"),
+            &payload,
+            true,
+            "sub2api",
+            "https://upstream.example/v1/responses",
+        );
+        assert!(did_compress);
+        let zstd_req = zstd_builder.build().unwrap();
+        assert_eq!(
+            zstd_req
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        assert_eq!(
+            zstd_req
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body_bytes = zstd_req.body().and_then(|b| b.as_bytes()).unwrap();
+        let raw_bytes = serde_json::to_vec(&payload).unwrap();
+        assert!(body_bytes.len() < raw_bytes.len());
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(body_bytes)).unwrap();
+        let decoded_json: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(decoded_json, payload);
+    }
+
+    #[tokio::test]
+    async fn send_responses_upstream_request_zstd_and_415_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).await.unwrap();
+                let raw = &buf[..n];
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+                let body = raw[split + 4..].to_vec();
+                let has_zstd = headers.contains("content-encoding: zstd");
+                seen.push((has_zstd, body));
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let mut relay = crate::settings::RelayProfile::default();
+        relay.id = "sub2api".into();
+        relay.name = "Sub2API".into();
+        relay.relay_mode = crate::settings::RelayMode::PureApi;
+        relay.base_url = format!("http://{addr}/v1");
+        relay.api_key = "sk-test".into();
+        relay.zstd_request_compression = true;
+
+        let payload = serde_json::json!({ "model": "gpt-5", "input": "compress-me" });
+        let response = send_responses_upstream_request(
+            &relay,
+            &format!("http://{addr}/v1/responses"),
+            &payload,
+            UpstreamWireApi::Responses,
+            false,
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        // 第一次带 zstd 且可无损解压回原 JSON。
+        assert!(seen[0].0);
+        let decoded = zstd::stream::decode_all(std::io::Cursor::new(&seen[0].1)).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), payload);
+        // 收到 415 后自动回退未压缩 JSON 重发一次并成功。
+        assert!(!seen[1].0);
+        assert_eq!(serde_json::from_slice::<Value>(&seen[1].1).unwrap(), payload);
     }
 
     #[test]

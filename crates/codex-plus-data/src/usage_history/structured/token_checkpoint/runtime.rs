@@ -71,6 +71,7 @@ impl Cursor {
             self.committed = Some(committed);
             // 不用已提交的所有观察占住下一批读取的内存配额。
             state.events = Vec::new();
+            state.terminal_receipt_count = 0;
         }
         Ok(())
     }
@@ -346,7 +347,7 @@ impl Runtime {
             }
             cursor.commit(&mut self.store)?;
             let waiting_for_append = cursor.state.reader.is_none()
-                && (!cursor.state.pending.is_empty() || cursor.state.skipping)
+                && (cursor.state.committed_offset() != cursor.state.offset || cursor.state.skipping)
                 && cursor
                     .state
                     .stamp
@@ -377,8 +378,12 @@ impl Runtime {
                 if self.projected.get(&path) == Some(&revision) {
                     previous.remove(&path).map(|state| (revision, state))
                 } else {
-                    self.store
-                        .projection_source(key, days, projection_budget.remaining_events())?
+                    self.store.projection_source(
+                        key,
+                        days,
+                        projection_budget.remaining_events(),
+                        projection_budget.remaining_terminal_receipts(),
+                    )?
                 }
             } else {
                 None

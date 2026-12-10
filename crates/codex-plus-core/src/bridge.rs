@@ -1153,6 +1153,38 @@ fn paused_hit_fingerprint(message: &Value) -> Option<[u8; 32]> {
         .then(|| breakpoint_fingerprint(first))
 }
 
+fn is_cdp_connection_closed_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(ws) = cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+            match ws {
+                tokio_tungstenite::tungstenite::Error::ConnectionClosed
+                | tokio_tungstenite::tungstenite::Error::AlreadyClosed => return true,
+                tokio_tungstenite::tungstenite::Error::Protocol(
+                    tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ) => return true,
+                tokio_tungstenite::tungstenite::Error::Io(io)
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let text = cause.to_string();
+        if text.contains("Connection reset without closing handshake")
+            || text.contains("Trying to work with closed connection")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn capture_app_server_client_at_location<S>(
     session: &mut CdpSession<S>,
     generation: &BridgeGeneration,
@@ -1169,6 +1201,7 @@ where
     <S as futures_util::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = CaptureDebuggerState::default();
+    let mut peer_closed = false;
     let result: anyhow::Result<bool> = async {
         if !enable_app_server_client_capture_debugger(
             session, generation, APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT,
@@ -1195,7 +1228,18 @@ where
                 _ = wait_for_stale_bridge_generation(generation) => break,
             };
             let Ok(message) = message else { break; };
-            let Some(message) = message? else { break; };
+            let message = match message {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) if is_cdp_connection_closed_error(&error) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             if !capture_owns_pause(&message, state.breakpoint_id.as_deref())
                 || !session.current_pause_is_owned(state.breakpoint_id.as_deref()) { continue; }
             let evaluation: anyhow::Result<()> = async {
@@ -1228,6 +1272,11 @@ where
         }
         Ok(captured_once)
     }.await;
+    // 页面/应用关闭导致 CDP WebSocket 已断开时，对端会话已自动释放，不再往关闭的连接发
+    // `Debugger.removeBreakpoint`/`Debugger.disable`，避免误报 `capture_failed`（#3619）。
+    if peer_closed {
+        return result;
+    }
     let cleanup = tokio::time::timeout(
         cleanup_timeout,
         cleanup_capture_debugger(
@@ -3038,5 +3087,53 @@ mod websocket_size_tests {
         assert!(publish_bridge_generation(&next));
         assert!(try_claim_capture_generation(next.id));
         release_bridge_generation(&next);
+    }
+
+    #[tokio::test]
+    async fn capture_session_exits_cleanly_when_peer_resets_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = format!("ws://{address}/devtools/page/capture-peer-reset");
+        let generation = next_bridge_generation(&target);
+        assert!(publish_bridge_generation(&generation));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let reply = match method {
+                    "Debugger.enable" => json!({ "id": id, "result": { "debuggerId": "dbg-1" } }),
+                    "Debugger.setBreakpointByUrl" => {
+                        json!({ "id": id, "result": { "breakpointId": "bp-1" } })
+                    }
+                    other => panic!("对端断开后不应继续发送清理命令: {other}"),
+                };
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                if method == "Debugger.setBreakpointByUrl" {
+                    // 模拟页面/应用直接退出，未经 closing handshake 断开 TCP 连接。
+                    drop(socket);
+                    break;
+                }
+            }
+        });
+        let socket = connect_cdp_websocket(&target).await.unwrap();
+        let mut session = CdpSession::new(socket);
+        let result = capture_app_server_client_at_location(
+            &mut session,
+            &generation,
+            ("app-bundle".to_string(), 1, 24),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        )
+        .await;
+        server.await.unwrap();
+        release_bridge_generation(&generation);
+        assert_eq!(result.unwrap(), false);
     }
 }

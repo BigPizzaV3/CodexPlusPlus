@@ -1128,6 +1128,13 @@ async fn activate_existing_codex_app(options: &LaunchOptions) -> anyhow::Result<
     // 于是「切换登录方式后 model_provider 没跟着切换」「历史会话没被自动修复」，
     // 只有管理工具的「重启」才生效（issue #2080）。失败不阻断激活，只记日志。
     run_activation_provider_sync(&hooks, &settings).await;
+    if settings.chatgpt_compat_enabled {
+        codex_plus_core::launcher::ensure_chatgpt_compat_reconciled(
+            &codex_plus_core::relay_config::default_codex_home_dir(),
+            &settings,
+        )
+        .await;
+    }
     if let Err(error) = codex_plus_core::relay_config::ensure_managed_session_provider_in_home(
         &codex_plus_core::relay_config::default_codex_home_dir(),
         &settings,

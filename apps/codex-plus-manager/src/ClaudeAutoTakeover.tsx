@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { Plug } from "lucide-react";
 import { CxBadge, CxRow, CxStatusIcon } from "./cx-layout";
 import { Switch } from "./gateway-ui";
@@ -106,15 +107,36 @@ export function ClaudeAutoTakeoverRow({
 
   useEffect(() => {
     let cancelled = false;
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
     const load = () => void invoke<ClaudeAutoTakeoverResult>(CLAUDE_AUTO_TAKEOVER_COMMANDS.load)
       .then((result) => { if (!cancelled) setState(result); })
       .catch(() => {});
     load();
     if (!enabled) return () => { cancelled = true; };
-    const timer = window.setInterval(load, POLL_MS);
+    const startTimer = () => {
+      if (timer === undefined && isWindowVisible()) {
+        timer = window.setInterval(() => { if (isWindowVisible()) load(); }, POLL_MS);
+      }
+    };
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (visible) {
+        load();
+        startTimer();
+      } else {
+        clearTimer();
+      }
+    });
+    startTimer();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      clearTimer();
+      unsubscribe();
     };
   }, [enabled]);
 

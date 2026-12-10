@@ -23,6 +23,20 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Debug)]
+struct RpcFailure {
+    code: i64,
+    text: String,
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for RpcFailure {}
+
 pub struct Sidecar {
     child: std::sync::Mutex<Option<Child>>,
     stdin: Mutex<ChildStdin>,
@@ -133,7 +147,10 @@ impl Sidecar {
         };
         if let Some(error) = message.get("error") {
             let text = error.get("message").and_then(Value::as_str).unwrap_or("未知错误");
-            bail!("{method} 失败：{text}");
+            return Err(RpcFailure {
+                code: error["code"].as_i64().unwrap_or_default(),
+                text: format!("{method} 失败：{text}"),
+            }.into());
         }
         Ok(message.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -147,8 +164,38 @@ impl Sidecar {
     }
 
     pub async fn read_thread(&self, thread_id: &str) -> anyhow::Result<Value> {
-        let result = self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": true })).await?;
+        let result = match self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": true })).await {
+            Err(error) if error.downcast_ref::<RpcFailure>().is_some_and(|error|
+                error.code == -32600 && error.text.contains("includeTurns is unavailable before first user message")) =>
+            {
+                self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": false })).await?
+            }
+            result => result?,
+        };
         Ok(result.get("thread").cloned().unwrap_or(Value::Null))
+    }
+
+    pub(crate) async fn list_projects(&self) -> anyhow::Result<Vec<Value>> {
+        let mut projects = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let response = match self.call("project/list", json!({ "cursor": cursor, "limit": 100 })).await {
+                Err(error) if cursor.is_null() && error.downcast_ref::<RpcFailure>().is_some_and(|error|
+                    error.code == -32601 || (error.code == -32600 && error.text.contains("unknown variant `project/list`"))) =>
+                {
+                    // 较早的 CLI 没有项目目录；依然可按历史会话的目录新建。
+                    return Ok(projects);
+                }
+                result => result?,
+            };
+            projects.extend(response["data"].as_array().context("项目列表响应缺少 data")?.iter().cloned());
+            let next = response["nextCursor"].clone();
+            if next.is_null() {
+                return Ok(projects);
+            }
+            anyhow::ensure!(next != cursor && projects.len() <= 10_000, "项目列表分页异常");
+            cursor = next;
+        }
     }
 
     pub async fn is_loaded(&self, thread_id: &str) -> anyhow::Result<bool> {
@@ -172,13 +219,24 @@ impl Sidecar {
     }
 
     /// 新建会话并落盘（`thread/name/set` 会写出 rollout，且不往历史塞假消息），最后放掉写锁。
-    pub async fn create_thread(&self, cwd: &str, name: &str) -> anyhow::Result<String> {
-        let started = self.call("thread/start", json!({ "cwd": cwd })).await?;
+    pub async fn create_thread(&self, cwd: Option<&str>, project_id: Option<&str>, name: &str) -> anyhow::Result<String> {
+        let mut params = json!({});
+        if let Some(cwd) = cwd {
+            params["cwd"] = json!(cwd);
+        }
+        if let Some(project_id) = project_id {
+            params["projectId"] = json!(project_id);
+        }
+        let started = self.call("thread/start", params).await?;
         let thread_id = started
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .context("thread/start 没有返回会话 ID")?
             .to_string();
+        if project_id.is_some() && started["thread"]["projectId"].as_str() != project_id {
+            self.release(&thread_id).await.context("原生 Codex 未确认新会话的项目归属，且无法释放会话")?;
+            bail!("原生 Codex 未确认新会话的项目归属");
+        }
         self.call("thread/name/set", json!({ "threadId": thread_id, "name": name })).await?;
         self.release(&thread_id).await?;
         Ok(thread_id)

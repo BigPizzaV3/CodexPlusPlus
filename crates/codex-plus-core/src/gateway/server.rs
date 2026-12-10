@@ -416,11 +416,12 @@ async fn handle_images(
                 continue;
             }
         };
-        let request = crate::gateway::images::prepare_request_body(
+        let request = crate::gateway::images::prepare_request_body_with_config(
             body,
             content_type,
             &relay,
             target.model.as_deref(),
+            &gateway.image_config,
         );
         log.entry.attempts += 1;
         log.entry.relay_id = target.relay.id.clone();
