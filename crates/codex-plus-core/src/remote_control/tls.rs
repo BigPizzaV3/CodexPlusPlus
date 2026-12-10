@@ -4,7 +4,9 @@
 //! 有效期 800 天（iOS 拒绝超过 825 天的服务器证书），快到期或出现证书没覆盖的新地址时重签，
 //! 重签时保留旧证书里的地址，免得在家 / 公司两个网络之间来回换证书。
 
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr};
+#[cfg(not(windows))]
+use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -50,8 +52,81 @@ pub fn tls_path() -> std::path::PathBuf {
     super::state_path().with_file_name(TLS_FILE)
 }
 
-/// 本机可被手机访问的地址：主网卡的局域网地址、Tailscale 地址（100.64.0.0/10）。
+/// 本机可被手机访问的地址：局域网地址、Tailscale 地址（100.64.0.0/10）。
+#[cfg(windows)]
+pub fn local_addresses() -> Vec<IpAddr> {
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfEntry2, GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, IpDadStatePreferred};
+
+    // 路由探测可能全部走代理 TUN；直接读取 Windows 分配给网卡的 IPv4 地址。
+    let mut table = std::ptr::null_mut();
+    let result = unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) };
+    if result == ERROR_NOT_FOUND {
+        return Vec::new();
+    }
+    if result != NO_ERROR || table.is_null() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "remote_control.address_discovery_failed",
+            serde_json::json!({ "error": result.0, "nullTable": table.is_null() }),
+        );
+        return Vec::new();
+    }
+    let mut addresses = Vec::new();
+    // 系统返回的表以 NumEntries 说明尾随数组长度，复制地址后释放原始分配。
+    unsafe {
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*table).NumEntries as usize,
+        );
+        for row in rows {
+            if row.DadState != IpDadStatePreferred || row.SkipAsSource.0 != 0 {
+                continue;
+            }
+            let ip = IpAddr::V4(Ipv4Addr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()));
+            if !usable(ip) || addresses.contains(&ip) {
+                continue;
+            }
+            let mut interface = MIB_IF_ROW2 { InterfaceLuid: row.InterfaceLuid, ..Default::default() };
+            let result = GetIfEntry2(&mut interface);
+            if result != NO_ERROR {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_control.address_discovery_failed",
+                    serde_json::json!({ "error": result.0, "interfaceIndex": row.InterfaceIndex }),
+                );
+                continue;
+            }
+            if usable_windows_interface(&interface, &ip) {
+                addresses.push(ip);
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    addresses
+}
+
+#[cfg(windows)]
+fn usable_windows_interface(
+    interface: &windows::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2, ip: &IpAddr,
+) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::{IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL};
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    // Tailscale 固定使用此接口 GUID；不能仅凭 CGNAT 地址识别 Tailscale。
+    const TAILSCALE_INTERFACE_GUID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x37217669_42da_4657_a55b_0d995d328250);
+    // netioapi.h：HardwareInterface 是该位域的第 0 位。
+    let hardware = interface.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+    interface.OperStatus == IfOperStatusUp
+        && interface.Type != IF_TYPE_SOFTWARE_LOOPBACK
+        && ((hardware && interface.Type != IF_TYPE_TUNNEL)
+            || (interface.InterfaceGuid == TAILSCALE_INTERFACE_GUID && is_tailscale(ip)))
+}
+
 /// 用 UDP connect 问系统路由表选哪个源地址，不会真的发包。
+#[cfg(not(windows))]
 pub fn local_addresses() -> Vec<IpAddr> {
     let mut addresses = Vec::new();
     for probe in ["192.168.0.1:9", "10.0.0.1:9", "8.8.8.8:9", "100.100.100.100:9"] {
@@ -64,6 +139,7 @@ pub fn local_addresses() -> Vec<IpAddr> {
     addresses
 }
 
+#[cfg(not(windows))]
 fn source_address_for(target: &str) -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect(target).ok()?;
@@ -72,8 +148,57 @@ fn source_address_for(target: &str) -> Option<IpAddr> {
 
 fn usable(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !(a == 198 && (b == 18 || b == 19))
+        }
         IpAddr::V6(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_address_filter_excludes_tun_range_without_excluding_lan_or_tailscale() {
+        for address in ["198.18.0.1", "198.19.255.254", "127.0.0.1", "169.254.1.1"] {
+            assert!(!usable(address.parse().unwrap()), "{address}");
+        }
+        for address in ["10.0.0.2", "192.168.1.2", "100.64.0.2"] {
+            assert!(usable(address.parse().unwrap()), "{address}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lan_filter_requires_an_up_physical_interface_or_tailscale() {
+        use windows::Win32::NetworkManagement::IpHelper::{
+            IF_TYPE_ETHERNET_CSMACD, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
+        };
+        use windows::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusUp};
+
+        let lan = "192.168.1.2".parse().unwrap();
+        let tailnet = "100.64.0.2".parse().unwrap();
+        let mut interface =
+            MIB_IF_ROW2 { OperStatus: IfOperStatusUp, Type: IF_TYPE_ETHERNET_CSMACD, ..Default::default() };
+        assert!(!usable_windows_interface(&interface, &lan));
+        assert!(!usable_windows_interface(&interface, &tailnet));
+
+        interface.InterfaceAndOperStatusFlags._bitfield = 1;
+        assert!(usable_windows_interface(&interface, &lan));
+        interface.OperStatus = IfOperStatusDown;
+        assert!(!usable_windows_interface(&interface, &lan));
+
+        interface.OperStatus = IfOperStatusUp;
+        interface.Type = IF_TYPE_TUNNEL;
+        assert!(!usable_windows_interface(&interface, &lan));
+        interface.InterfaceAndOperStatusFlags._bitfield = 0;
+        interface.InterfaceGuid = windows::core::GUID::from_u128(0x37217669_42da_4657_a55b_0d995d328250);
+        assert!(usable_windows_interface(&interface, &tailnet));
+        assert!(!usable_windows_interface(&interface, &lan));
+        interface.Type = IF_TYPE_SOFTWARE_LOOPBACK;
+        assert!(!usable_windows_interface(&interface, &tailnet));
     }
 }
 
