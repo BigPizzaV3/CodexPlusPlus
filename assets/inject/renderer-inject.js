@@ -28428,7 +28428,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         resumeSessionId: "",
         userScrollIntentUntil: 0,
         userCancelledRestoreSessionId: "",
-        turnActiveUntil: 0,
+        turnActive: Object.create(null),
       };
     }
     return window.__codexThreadScrollRuntime;
@@ -28469,16 +28469,42 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return finiteNonNegativeNumber(threadScrollRuntime().userScrollIntentUntil) > Date.now();
   }
 
-  function markThreadScrollTurnActive() {
-    threadScrollRuntime().turnActiveUntil = Date.now() + codexThreadScrollStreamGraceMs;
+  function codexEventThreadKey(params) {
+    const raw = params?.threadId ?? params?.conversationId ?? params?.thread_id ?? params?.conversation_id;
+    return typeof raw === "string" || typeof raw === "number" ? validThreadScrollSessionKey(String(raw)) : "";
   }
 
-  function clearThreadScrollTurnActive() {
-    threadScrollRuntime().turnActiveUntil = 0;
+  function markThreadScrollTurnActive(key) {
+    const k = validThreadScrollSessionKey(key) || currentThreadScrollSessionId();
+    if (!k) return;
+    const runtime = threadScrollRuntime();
+    runtime.turnActive = runtime.turnActive || Object.create(null);
+    runtime.turnActive[k] = Date.now() + codexThreadScrollStreamGraceMs;
   }
 
-  function threadScrollTurnActive() {
-    return finiteNonNegativeNumber(threadScrollRuntime().turnActiveUntil) > Date.now();
+  function clearThreadScrollTurnActive(key) {
+    const k = validThreadScrollSessionKey(key) || currentThreadScrollSessionId();
+    if (!k) return;
+    const runtime = threadScrollRuntime();
+    if (runtime.turnActive) runtime.turnActive[k] = 0;
+  }
+
+  function threadScrollTurnActive(key) {
+    const k = validThreadScrollSessionKey(key) || currentThreadScrollSessionId();
+    const expiry = k ? threadScrollRuntime().turnActive?.[k] : 0;
+    return finiteNonNegativeNumber(expiry) > Date.now();
+  }
+
+  // 新 turn 开始时清掉该会话残留的恢复定时器与恢复锁：短回合内结束的上一轮回复
+  // 可能还挂着未触发的延迟恢复，若不清会在新 turn 中途把页面拽回旧位置。
+  function clearThreadScrollRestoreForTurnStart(key) {
+    const k = validThreadScrollSessionKey(key);
+    if (!k) return;
+    if (window.__codexThreadScrollRestoreTimersKey === k) {
+      window.__codexThreadScrollRestoreRevision = (window.__codexThreadScrollRestoreRevision || 0) + 1;
+      clearThreadScrollRestoreTimers();
+    }
+    if (threadScrollRuntime().restoreLock?.sessionId === k) clearThreadScrollRestoreLock();
   }
 
   function threadScrollRestoreCancelledForSession(sessionId = threadScrollRuntime().activeSessionId) {
@@ -28796,8 +28822,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const lock = activeThreadScrollRestoreLock(key);
     const entry = lock || readThreadScrollEntries()[key];
     if (!entry) return;
-    // 模型正在回答时不回拉到旧阅读位置：非“在底部”的恢复与流式输出互相拉扯会让对话区上下跳动（issue #3611）。
-    if (threadScrollTurnActive() && entry.atBottom !== true) return;
+    // 模型正在回答期间对该会话彻底放手（含 atBottom 旧格式记录）：
+    // 无论记录是否“在底部”，插件都不与原生流式输出滚动抢控制权（issue #3611）。
+    if (threadScrollTurnActive(key)) return;
     const scroller = currentThreadScroller();
     if (!scroller) return;
     bindThreadScrollListener(scroller);
@@ -28830,6 +28857,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     startThreadScrollRestoreLock(key, entry);
     const restoreRevision = (window.__codexThreadScrollRestoreRevision || 0) + 1;
     window.__codexThreadScrollRestoreRevision = restoreRevision;
+    window.__codexThreadScrollRestoreTimersKey = key;
     window.__codexThreadScrollRestoreTimers = codexThreadScrollRestoreDelaysMs.map((delay) => setTimeout(() => {
       if (window.__codexThreadScrollRestoreRevision !== restoreRevision) return;
       restoreThreadScrollPosition(key);
@@ -51996,10 +52024,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     ctx.onScan(() => scheduleThreadScrollSync());
     let enabled = threadScrollRestoreEnabled();
     let disabled = codexPlusBackendSettingsLoaded && codexPlusBackendSettings.codexAppThreadScrollRestore === false;
-    // 记录流式输出窗口：turn/started 与每个增量刷新宽限期，turn/completed 立即结束。
-    ctx.on("codex/turn/started", () => markThreadScrollTurnActive());
-    ctx.on("codex/item/agentMessage/delta", () => markThreadScrollTurnActive());
-    ctx.on("codex/turn/completed", () => clearThreadScrollTurnActive());
+    // 按会话（threadId/conversationId）记录流式输出窗口，避免多对话串台：
+    // turn/started 与每个增量/条目事件刷新宽限期，item/started、item/completed、error
+    // 覆盖推理与工具调用阶段（可能远超 12 秒无 agentMessage/delta），turn/completed 立即结束。
+    // 新 turn 开始时清除该会话残留的恢复定时器与恢复锁，防止短回合后残留定时器拽回旧位置。
+    const markTurnActive = (params) => markThreadScrollTurnActive(codexEventThreadKey(params));
+    ctx.on("codex/turn/started", (params) => {
+      const key = codexEventThreadKey(params);
+      clearThreadScrollRestoreForTurnStart(key);
+      markThreadScrollTurnActive(key);
+    });
+    ctx.on("codex/item/started", markTurnActive);
+    ctx.on("codex/item/agentMessage/delta", markTurnActive);
+    ctx.on("codex/item/completed", markTurnActive);
+    ctx.on("codex/error", markTurnActive);
+    ctx.on("codex/turn/completed", (params) => clearThreadScrollTurnActive(codexEventThreadKey(params)));
     const onSettings = () => {
       const nextEnabled = threadScrollRestoreEnabled();
       if (enabled && !nextEnabled) {
