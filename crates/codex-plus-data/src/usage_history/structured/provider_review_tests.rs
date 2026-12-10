@@ -458,6 +458,149 @@ fn successful_request_without_usage_still_competes_after_rotation() {
 }
 
 #[test]
+fn retained_session_context_survives_reopening_without_the_request_log() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let aliases = BTreeMap::from([("session-alias".to_owned(), SESSION.to_owned())]);
+    let mut before = request(at - 300_000);
+    before.thread_id = "session-alias".into();
+    let mut after = request(at + 360_000);
+    after.id = "request-b".into();
+    after.relay_id = "supplier-b".into();
+    after.relay_name = "Supplier B".into();
+    let mut unrelated = request(at);
+    unrelated.id = "unrelated-request".into();
+    unrelated.thread_id = "unrelated-session".into();
+    unrelated.relay_id = "supplier-c".into();
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    disk.capture_proxy(&[before, after, unrelated])?;
+    drop(disk);
+
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    assert!(
+        disk.captured_proxy(SESSION, at - 120_000, at + 120_000)?
+            .rows
+            .is_empty()
+    );
+    assert!(
+        disk.captured_proxy("session-alias", at - 120_000, at + 120_000)?
+            .rows
+            .is_empty()
+    );
+    for (offset, session, provider, name) in [
+        (0, "session-alias", "supplier-a", "Supplier A"),
+        (330_000, SESSION, "supplier-b", "Supplier B"),
+    ] {
+        let mut original = event(at + offset);
+        original.session = session.into();
+        // 不匹配的用量不能建立精确证明。
+        original.delta = Tokens::new(111, 20, 12);
+        original.total = original.delta;
+        let mut events = [original.clone()];
+        let mut cache = RequestEvidenceCache::default();
+        let mut names = BTreeMap::new();
+        cache.refresh(&root.path().join("missing-request-log.jsonl"));
+        cache.supplement_captured(&events, &aliases, &disk);
+        assert_eq!(cache.records.len() + cache.context_records.len(), 2);
+        if offset == 0 {
+            assert!(cache.records.is_empty());
+        }
+        let stats = cache.attribute_with_cache(&mut events, &mut names, &aliases, &disk);
+        assert_eq!(stats["recoveredEvents"], 0);
+        assert!(cache.verified.is_empty());
+        assert!(events[0] == original);
+
+        assert_eq!(cache.infer_providers(&mut events, &mut names, &aliases), 1);
+        assert_eq!(events[0].provider, provider);
+        assert_eq!(names[provider], name);
+        assert_eq!(
+            events[0].provider_source.as_deref(),
+            Some(SESSION_PROVIDER_INFERENCE)
+        );
+        events[0].provider.clear();
+        events[0].provider_source = None;
+        assert!(events[0] == original);
+        assert!(cache.verified.is_empty());
+    }
+
+    // 事后收到精确请求时，直接证明仍先于推断。
+    let mut exact = request(at);
+    exact.id = "exact-request".into();
+    exact.relay_id = "supplier-d".into();
+    disk.capture_proxy(&[exact])?;
+    let mut cache = RequestEvidenceCache::default();
+    let mut events = [event(at)];
+    let mut names = BTreeMap::new();
+    cache.supplement_captured(&events, &aliases, &disk);
+    assert_eq!(
+        cache.attribute_with_cache(&mut events, &mut names, &aliases, &disk)["recoveredEvents"],
+        1
+    );
+    assert_eq!(cache.infer_providers(&mut events, &mut names, &aliases), 0);
+    assert_eq!(events[0].provider, "supplier-d");
+    assert_eq!(
+        events[0].provider_source.as_deref(),
+        Some("request-log-exact")
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_context_keeps_competing_neighbors_and_terminal_boundaries() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    let mut first = request(at - 300_000);
+    first.final_response_id = Some("native-response".into());
+    first.final_response_evidence = Some("final-response-supplier-v1".into());
+    first.usage.as_mut().unwrap().cached_tokens = None;
+    first.usage.as_mut().unwrap().cached_tokens_known = Some(false);
+    let mut other = first.clone();
+    other.id = "competing-request".into();
+    other.relay_id = "supplier-b".into();
+    other.final_response_id = Some("other-response".into());
+    disk.capture_proxy(&[first, other])?;
+
+    let original = event(at);
+    let mut events = [original.clone()];
+    let mut cache = RequestEvidenceCache::default();
+    cache.supplement_captured(&events, &BTreeMap::new(), &disk);
+    assert!(cache.records.is_empty());
+    assert_eq!(cache.context_records.len(), 2);
+    cache.attribute_with_cache(&mut events, &mut BTreeMap::new(), &BTreeMap::new(), &disk);
+    assert_eq!(
+        cache.infer_providers(&mut events, &mut BTreeMap::new(), &BTreeMap::new()),
+        0
+    );
+    assert!(events[0] == original);
+
+    // 窗口外唯一的同 ID 请求也仅用于上下文，不能新增直接证明。
+    cache.context_records.retain(|request| {
+        request.final_response_id.as_deref() == Some("native-response")
+    });
+    let mut terminal = original;
+    terminal.native_response_id = Some(NativeResponseIdentity {
+        id: "native-response".into(),
+        full_counts: true,
+        delayed_at: None,
+    });
+    events[0] = terminal.clone();
+    cache.attribute_with_cache(&mut events, &mut BTreeMap::new(), &BTreeMap::new(), &disk);
+    assert_eq!(
+        cache.infer_providers(&mut events, &mut BTreeMap::new(), &BTreeMap::new()),
+        0
+    );
+    assert!(events[0] == terminal);
+    assert!(cache.verified.is_empty());
+    Ok(())
+}
+
+#[test]
 fn physical_append_window_covers_only_complete_ordered_rows() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("request-log.jsonl");

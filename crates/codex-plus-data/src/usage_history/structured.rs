@@ -486,6 +486,7 @@ struct RequestEvidenceCache {
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     records: Vec<RequestEvidence>,
+    context_records: Vec<RequestEvidence>,
     replay_window: Option<(i64, i64)>,
     captured_start: Option<usize>,
     captured_complete: Option<HashSet<[u8; 32]>>,
@@ -611,6 +612,7 @@ impl RequestEvidenceCache {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
+        self.context_records.clear();
         if self.path != path {
             // 首次绑定日志路径时保留刚恢复的事务快照；切换日志来源仍清空旧缓存。
             let verified = if self.path.as_os_str().is_empty() {
@@ -736,6 +738,7 @@ impl RequestEvidenceCache {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
+        self.context_records.clear();
         self.captured_complete = Some(HashSet::new());
         self.legacy_uncovered.clear();
         self.captured_coverage_error = None;
@@ -812,7 +815,8 @@ impl RequestEvidenceCache {
             let mut complete = true;
             let mut floor = 0;
             for source in sources {
-                match cache.captured_proxy(&source, since, until) {
+                // 窗口外最近的请求供后续上下文推断，精确归属仍使用原匹配窗口。
+                match cache.captured_proxy_context(&source, since, until, true) {
                     Ok(batch) => {
                         complete &= batch.complete;
                         floor = floor.max(batch.floor);
@@ -829,16 +833,23 @@ impl RequestEvidenceCache {
             // 整组别名都要覆盖匹配窗口，才能确认请求唯一。
             rows.retain(|row| row.timestamp_ms >= floor);
             for row in rows {
+                let context_only = !(since..=until).contains(&row.timestamp_ms);
                 if let Some(&index) = observed.get(&row.id)
                     && let Some(merged) = self.records[index].merge_observation(&row)
                 {
-                    if let std::borrow::Cow::Owned(merged) = merged {
+                    if !context_only
+                        && let std::borrow::Cow::Owned(merged) = merged
+                    {
                         self.records[index] = merged;
                     }
                     continue;
                 }
-                observed.insert(row.id.clone(), self.records.len());
-                self.records.push(row);
+                if context_only {
+                    self.context_records.push(row);
+                } else {
+                    observed.insert(row.id.clone(), self.records.len());
+                    self.records.push(row);
+                }
                 recovered += 1;
             }
             for (at, id) in events {
@@ -869,6 +880,7 @@ impl RequestEvidenceCache {
         let checked = cache.rejected_proxy_ids(
             self.records
                 .iter()
+                .chain(&self.context_records)
                 .chain(self.verified.values().map(|saved| &saved.request)),
         );
         self.captured_id_check_error = self.captured_coverage_error.clone();
@@ -1674,6 +1686,7 @@ impl RequestEvidenceCache {
         let gateway_response_ids: HashSet<_> = self
             .records
             .iter()
+            .chain(&self.context_records)
             .chain(self.verified.values().map(|saved| &saved.request))
             .filter_map(|request| request.final_response_id.as_deref())
             .collect();
@@ -1686,7 +1699,7 @@ impl RequestEvidenceCache {
                 .map(str::to_owned)
                 .collect::<HashSet<_>>()
         };
-        for request in &self.records {
+        for request in self.records.iter().chain(&self.context_records) {
             if !seen.insert(&request.id) {
                 rejected.insert(request.id.clone());
             }
