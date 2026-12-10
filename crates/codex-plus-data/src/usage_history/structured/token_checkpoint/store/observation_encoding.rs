@@ -123,7 +123,9 @@ mod tests {
                 _ => (),
             }
             store.db.execute(
-                "INSERT INTO token_observations VALUES(1,7,?1,1,x'12',?2)",
+                "INSERT INTO token_observations
+                    (source_id,revision,position,session_id,event_id,payload)
+                 VALUES(1,7,?1,1,x'12',?2)",
                 params![n, serde_json::to_vec(&value)?],
             )?;
         }

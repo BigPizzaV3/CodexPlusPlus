@@ -642,7 +642,8 @@ fn legacy_encoding_yields_to_growing_live_source_with_a_backlog() -> anyhow::Res
         "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<768)
          INSERT INTO token_observations
          SELECT o.source_id,o.revision,o.position+n.i,o.session_id,o.event_id,
-                CAST(json_set(CAST(o.payload AS TEXT),'$.legacy_identity',NULL) AS BLOB)
+                CAST(json_set(CAST(o.payload AS TEXT),'$.legacy_identity',NULL) AS BLOB),
+                o.is_terminal
          FROM token_observations o JOIN token_sessions s ON s.id=o.session_id CROSS JOIN n
          WHERE s.session=?1",
         [FIRST],

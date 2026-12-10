@@ -66,6 +66,8 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(matches!(version, 0..=2), "unsupported usage index version {version}");
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS token_revision (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -105,20 +107,13 @@ impl Store {
                 session_id INTEGER NOT NULL REFERENCES token_sessions(id),
                 event_id BLOB NOT NULL,
                 payload BLOB NOT NULL,
+                is_terminal INTEGER NOT NULL DEFAULT 0 CHECK (is_terminal IN (0, 1)),
                 PRIMARY KEY (source_id, revision, position)
              ) WITHOUT ROWID, STRICT;
              CREATE TABLE IF NOT EXISTS token_observation_encoding (
                 source_id INTEGER PRIMARY KEY REFERENCES token_sources(id) ON DELETE CASCADE,
                 revision INTEGER NOT NULL, position INTEGER NOT NULL
              ) STRICT;
-             CREATE INDEX IF NOT EXISTS token_terminal_response_identity
-                ON token_observations(event_id)
-                WHERE json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text';
-             CREATE INDEX IF NOT EXISTS token_terminal_claim
-                ON token_observations(session_id,
-                   json_extract(CAST(payload AS TEXT), '$.turn'),
-                   CAST(payload AS TEXT) -> '$.total.i', CAST(payload AS TEXT) -> '$.total.o')
-                WHERE json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text';
              CREATE TABLE IF NOT EXISTS token_source_links (
                 source_id INTEGER NOT NULL REFERENCES token_sources(id),
                 link TEXT NOT NULL,
@@ -222,7 +217,7 @@ impl Store {
                 SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM token_sources)
                     THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) END;",
         )?;
-        if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+        if version == 0 {
             // 已标记截断的旧来源需要重查活动，保留原检查点格式供旧版读取。
             tx.execute(
                 "UPDATE token_sources SET checkpoint=CAST(json_remove(checkpoint,
@@ -230,8 +225,38 @@ impl Store {
                  AND json_extract(checkpoint, '$.large_tools_checked') = 1",
                 [super::super::LEGACY_LINE_LIMIT],
             )?;
-            tx.pragma_update(None, "user_version", 1)?;
         }
+        if version < 2 {
+            // 已使用旧持久索引的用户升级后保留原始回执和累计记录。
+            let has_column: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('token_observations')
+                    WHERE name = 'is_terminal')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_column {
+                tx.execute_batch(
+                    "ALTER TABLE token_observations ADD COLUMN is_terminal INTEGER NOT NULL DEFAULT 0
+                       CHECK (is_terminal IN (0, 1));
+                     UPDATE token_observations SET is_terminal = 1
+                       WHERE json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text';",
+                )?;
+            }
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS token_terminal_response_identity;
+                 DROP INDEX IF EXISTS token_terminal_claim;",
+            )?;
+            tx.pragma_update(None, "user_version", 2)?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS token_terminal_response_identity
+                ON token_observations(event_id) WHERE is_terminal = 1;
+             CREATE INDEX IF NOT EXISTS token_terminal_claim
+                ON token_observations(session_id,
+                   json_extract(CAST(payload AS TEXT), '$.turn'),
+                   CAST(payload AS TEXT) -> '$.total.i', CAST(payload AS TEXT) -> '$.total.o')
+                WHERE is_terminal = 1;",
+        )?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -505,7 +530,8 @@ impl Store {
                 tx.prepare("INSERT OR IGNORE INTO token_sessions (session) VALUES (?1)")?;
             let mut insert = tx.prepare(
                 "INSERT INTO token_observations
-                 SELECT ?1, ?2, ?3, id, ?5, ?6 FROM token_sessions WHERE session = ?4",
+                    (source_id, revision, position, session_id, event_id, payload, is_terminal)
+                 SELECT ?1, ?2, ?3, id, ?5, ?6, ?7 FROM token_sessions WHERE session = ?4",
             )?;
             for (index, event) in state.events.iter().enumerate() {
                 add_session.execute([&event.session])?;
@@ -516,6 +542,7 @@ impl Store {
                     event.session,
                     event.id.as_slice(),
                     serde_json::to_vec(&Observation::capture(event))?,
+                    event.terminal_response.is_some(),
                 ])?;
             }
         }

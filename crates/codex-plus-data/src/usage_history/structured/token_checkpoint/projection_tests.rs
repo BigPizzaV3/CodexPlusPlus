@@ -1333,6 +1333,70 @@ fn oversized_unfinished_meter_reopens_at_its_start_and_publishes_only_once() -> 
 }
 
 #[test]
+fn persistent_index_migrates_terminal_observations_without_recounting() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().canonicalize()?.join("rollout-migration.jsonl");
+    let database = root.path().join("usage-token-index.sqlite");
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let counter = count(3, 3, 1, true);
+    let usage = &counter["payload"]["info"]["last_token_usage"];
+    let receipt = json!({"type":"token_usage_record","ordinal":2,
+        "timestamp":"2026-01-02T12:00:02Z","payload":{"thread_id":PARENT,
+        "turn_id":"turn","response_id":"migration-receipt","usage":usage,
+        "thread_token_usage":usage}});
+    let state = parse(
+        &source,
+        &[
+            header(PARENT, 0),
+            json!({"type":"turn_context","ordinal":1,"timestamp":"2026-01-02T12:00:01Z",
+                "payload":{"turn_id":"turn","model":"fixture"}}),
+            receipt,
+            counter,
+        ],
+        cutoff,
+    );
+    let mut store = Store::open(Connection::open(&database)?)?;
+    let prepared = store.prepare(new_source(&source, &state), cutoff, BTreeMap::new(), 1 << 20)?;
+    store.publish(prepared)?;
+    let raw = store.observations(&source)?;
+    let resolved = read(&mut store.db, i64::MIN, i64::MAX);
+    assert_eq!(raw.len(), 2);
+    assert_eq!(resolved.1.len(), 1);
+    assert_eq!(resolved.1[0].delta.total_tokens, 110);
+    // 复原旧版本的表和索引，验证从已发布的真实回执与累计记录迁移。
+    store.db.execute_batch(
+        "DROP INDEX token_terminal_response_identity;
+         DROP INDEX token_terminal_claim;
+         ALTER TABLE token_observations DROP COLUMN is_terminal;
+         CREATE INDEX token_terminal_response_identity ON token_observations(event_id)
+            WHERE json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text';
+         CREATE INDEX token_terminal_claim ON token_observations(session_id,
+            json_extract(CAST(payload AS TEXT), '$.turn'),
+            CAST(payload AS TEXT) -> '$.total.i', CAST(payload AS TEXT) -> '$.total.o')
+            WHERE json_type(CAST(payload AS TEXT), '$.terminal_response') = 'text';
+         PRAGMA user_version = 1;",
+    )?;
+    drop(store);
+    for _ in 0..2 {
+        let mut store = Store::open(Connection::open(&database)?)?;
+        let version: i64 = store.db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 2);
+        for index in ["token_terminal_response_identity", "token_terminal_claim"] {
+            let count: usize = store.db.query_row(
+                &format!("SELECT count(*) FROM token_observations INDEXED BY {index}
+                    WHERE is_terminal = 1"),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 1);
+        }
+        assert!(store.observations(&source)? == raw);
+        assert!(read(&mut store.db, i64::MIN, i64::MAX) == resolved);
+    }
+    Ok(())
+}
+
+#[test]
 fn exclusive_terminal_usage_repairs_only_its_paired_delta_with_a_mixed_prefix() {
     for cumulative_cache in [420_908_928, 408_736_256] {
     let root = tempfile::tempdir().unwrap();
@@ -1360,7 +1424,7 @@ fn exclusive_terminal_usage_repairs_only_its_paired_delta_with_a_mixed_prefix() 
         assert!(reader.step(&mut store, cutoff, &mut Budget::new(std::iter::empty()),
             &BTreeMap::new(), 1 << 20).unwrap());
         let receipts: usize = store.db.query_row(
-            "SELECT count(*) FROM token_observations WHERE json_type(CAST(payload AS TEXT),'$.terminal_response')='text'",
+            "SELECT count(*) FROM token_observations WHERE is_terminal = 1",
             [], |row| row.get(0)).unwrap();
         (receipts, read(&mut store.db, i64::MIN, i64::MAX).1)
     };
