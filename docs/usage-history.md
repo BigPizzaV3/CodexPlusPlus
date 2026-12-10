@@ -73,7 +73,7 @@ Skill/MCP 名称与时间轴仍可读到配置的逐笔明细边界，默认 60 
 `scan.retentionDays` 为保留设置，`scan.preciseFrom` 为已提交的逐笔保留边界
 （尚未提交时为 `null`）。保留期不等于覆盖范围，查询完整性以 `coverage` 为准。
 通过 `usageHistoryPreciseDays` 可调为 1 至 365 个本地日期；延长后不自动恢复已汇总的明细。
-索引工作预算 `usageHistoryStorageMiB` 默认 2048 MiB，可在 64 至 65536 MiB 之间调整，是上限而非预分配空间，
+索引工作预算 `usageHistoryStorageMiB` 默认 4096 MiB，可在 64 至 65536 MiB 之间调整，是上限而非预分配空间，
 包含主库、WAL、SQLite 辅助文件和按需生成的归档回放缓存。回放缓存最多使用
 预算的四分之一，空间不足时优先淘汰较早写入的回放副本，可从原会话重新构建。
 每个 Home 的内存回放缓存最多保留 16 项、估算占用 512 MiB；单个超额结果仍可用于当前查询。
