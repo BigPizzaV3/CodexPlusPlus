@@ -768,6 +768,13 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       return { ...gateway, pool: [...gateway.pool] } as T;
     }
     case "load_gateway_quota_history": return quotaHistory(String(args.id ?? "")) as T;
+    case "load_gateway_quota_value": return {
+      providerId: String(args.id ?? ""),
+      windows: [
+        { windowMinutes: 300, usedPercent: 28, deltaPercent: 20, observedCostUsd: 4.8, equivalentFullUsd: 24, remainingUsd: 17.28, requestCount: 8, unpricedRequests: 0, confidence: "high", basis: "interval", fromMs: Date.now() - 7_200_000, toMs: Date.now(), note: "基于本机同区间实测百分比增量与 API 基准价推算" },
+        { windowMinutes: 10080, usedPercent: 42, deltaPercent: 18, observedCostUsd: 21.6, equivalentFullUsd: 120, remainingUsd: 69.6, requestCount: 34, unpricedRequests: 0, confidence: "high", basis: "interval", fromMs: Date.now() - 172_800_000, toMs: Date.now(), note: "基于本机同区间实测百分比增量与 API 基准价推算" },
+      ],
+    } as T;
     case "get_native_auth_state":
     case "set_codex_login_identity": return ok(nativeAuthState) as T;
     case "start_gateway_subscription_login": return ok({ start: { message: "", state: {} } }) as T;

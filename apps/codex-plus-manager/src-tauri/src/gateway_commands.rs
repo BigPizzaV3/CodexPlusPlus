@@ -4625,3 +4625,21 @@ pub async fn load_gateway_quota_history(
         _ => Err("quota_history_unavailable".to_string()),
     }
 }
+
+#[tauri::command]
+pub async fn load_gateway_quota_value(
+    id: String,
+) -> Result<codex_plus_core::gateway::quota_value::QuotaValueSummary, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .provider(&id)
+            .ok_or_else(|| anyhow::anyhow!("missing provider"))?;
+        codex_plus_core::gateway::quota_value::compute_for_provider(provider)
+    })
+    .await;
+    match result {
+        Ok(Ok(summary)) => Ok(summary),
+        _ => Err("quota_value_unavailable".to_string()),
+    }
+}

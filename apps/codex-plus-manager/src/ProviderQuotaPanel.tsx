@@ -68,11 +68,51 @@ function useQuotaHistory(entry: GatewayPoolEntry) {
   return loaded?.id === entry.id ? loaded : undefined;
 }
 
+type WindowQuotaValue = {
+  windowMinutes: number | null;
+  usedPercent: number;
+  deltaPercent: number;
+  observedCostUsd: number;
+  equivalentFullUsd: number;
+  remainingUsd: number;
+  requestCount: number;
+  unpricedRequests: number;
+  confidence: "high" | "medium" | "low";
+  basis: "interval" | "cycle";
+  fromMs: number;
+  toMs: number;
+  note: string;
+};
+
+type QuotaValueSummary = {
+  providerId: string;
+  windows: WindowQuotaValue[];
+};
+
+function useQuotaValue(entry: GatewayPoolEntry): WindowQuotaValue[] {
+  const [loaded, setLoaded] = useState<{ id: string; data: WindowQuotaValue[] }>();
+  useEffect(() => {
+    let active = true;
+    const id = entry.id;
+    invoke<QuotaValueSummary>("load_gateway_quota_value", { id }).then(
+      summary => { if (active) setLoaded({ id, data: summary?.windows ?? [] }); },
+      () => { if (active) setLoaded({ id, data: [] }); },
+    );
+    return () => { active = false; };
+  }, [entry.id, entry.quota?.updatedAtMs]);
+  return loaded?.id === entry.id ? loaded.data : [];
+}
+
+function formatUsd(value: number): string {
+  return value >= 100 ? `$${value.toFixed(0)}` : `$${value.toFixed(2)}`;
+}
+
 function QuotaCard({ entry, now, busy, refresh }: {
   entry: GatewayPoolEntry; now: number; busy?: string | null; refresh?: (entry: GatewayPoolEntry) => void;
 }) {
   const quota = entry.quota;
   const state = useQuotaHistory(entry);
+  const values = useQuotaValue(entry);
   const history = state?.data ?? [];
   const windows = new Map<number | null, QuotaWindow>();
   for (const point of [...history].sort((a, b) => a.observedAtMs - b.observedAtMs)) windows.set(point.windowMinutes, point);
@@ -86,11 +126,11 @@ function QuotaCard({ entry, now, busy, refresh }: {
     </div>
     {state?.data === null && <p className="gw-quota-card-note">{t("无法读取本地额度历史")}</p>}
     {!windows.size && <p className="gw-quota-card-note">{state ? t("等待首次额度采样") : t("读取中…")}</p>}
-    {windows.size > 0 && <QuotaChart entry={entry} windows={[...windows.values()]} history={history} now={now} />}
+    {windows.size > 0 && <QuotaChart entry={entry} windows={[...windows.values()]} history={history} values={values} now={now} />}
   </article>;
 }
 
-function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; now: number }) {
+function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; values: WindowQuotaValue[]; now: number }) {
   const [selected, setSelected] = useState<number | "all">("all");
   const [page, setPage] = useState<"trend" | "calendar">("trend");
   const [showRecent, setShowRecent] = useState(false);
@@ -160,12 +200,32 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   };
   return <div className="gw-quota-trend">
     <div className="gw-quota-meters">
-      {series.map(({ key, tone, name, last, pace, fresh }) => <div className="gw-quota-meter" data-series={key} data-tone={tone} key={key}>
-        <div><span><i />{name}</span><strong>{last && fresh ? tf("剩余 {0}%", [percent(100 - last.usedPercent)]) : t(last ? "待刷新" : "未知")}</strong></div>
-        <div className="gw-account-progress" aria-hidden="true"><i style={{ width: `${last && fresh ? 100 - last.usedPercent : 0}%` }} /></div>
-        <small>{last?.resetsAtMs ? `${t("重置")} ${quotaDate(last.resetsAtMs)}` : t("未提供重置时间")}
-          {pace != null && ` · ${Math.abs(pace) < 1 ? t("接近匀速基线") : tf(pace > 0 ? "比匀速基线多用 {0} 个百分点" : "比匀速基线少用 {0} 个百分点", [percent(Math.abs(pace))])}`}</small>
-      </div>)}
+      {series.map(({ key, tone, name, last, pace, fresh, minutes }) => {
+        const estimate = values.find(item => (item.windowMinutes ?? -1) === (minutes ?? -1));
+        const confidenceLabel = estimate
+          ? estimate.confidence === "high" ? t("高置信") : estimate.confidence === "medium" ? t("参考") : t("样本较少")
+          : "";
+        const estimateTip = estimate
+          ? tf("区间消耗 {0}% · 本机实测约 {1}（{2} 笔请求）· {3}", [
+              percent(estimate.deltaPercent),
+              formatUsd(estimate.observedCostUsd),
+              String(estimate.requestCount),
+              t(estimate.note),
+            ])
+          : undefined;
+        return <div className="gw-quota-meter" data-series={key} data-tone={tone} key={key}>
+          <div><span><i />{name}</span><strong>{last && fresh ? tf("剩余 {0}%", [percent(100 - last.usedPercent)]) : t(last ? "待刷新" : "未知")}</strong></div>
+          <div className="gw-account-progress" aria-hidden="true"><i style={{ width: `${last && fresh ? 100 - last.usedPercent : 0}%` }} /></div>
+          <small>{last?.resetsAtMs ? `${t("重置")} ${quotaDate(last.resetsAtMs)}` : t("未提供重置时间")}
+            {pace != null && ` · ${Math.abs(pace) < 1 ? t("接近匀速基线") : tf(pace > 0 ? "比匀速基线多用 {0} 个百分点" : "比匀速基线少用 {0} 个百分点", [percent(Math.abs(pace))])}`}</small>
+          {estimate ? (
+            <small className="gw-quota-value" title={estimateTip}>
+              <span>{tf("100% 约 {0} · 剩余约 {1}", [formatUsd(estimate.equivalentFullUsd), formatUsd(estimate.remainingUsd)])}</span>
+              <em data-confidence={estimate.confidence}>{confidenceLabel}</em>
+            </small>
+          ) : null}
+        </div>;
+      })}
     </div>
     <div className="gw-quota-view-controls">
       {series.length > 1 ? <div className="mg-segmented" role="group" aria-label={t("额度窗口")}>

@@ -1420,6 +1420,17 @@ pub struct BackendSettings {
     /// 出现更高版本时重新提示；手动检查不受影响。空串表示没有跳过。
     #[serde(rename = "updateSkippedVersion", default)]
     pub update_skipped_version: String,
+    /// 更新通道（#3461）：空串或 `"stable"` 只接收正式稳定版；`"beta"` 同时接收预发布（Beta / RC）版本。
+    #[serde(rename = "updateChannel", default, skip_serializing_if = "String::is_empty")]
+    pub update_channel: String,
+    /// 可选的安装包下载镜像源（#3567）：支持 `https://` 加速前缀或含 `{url}` 占位符模板；
+    /// 仅用于下载安装包，哈希始终对照 GitHub 官方 `SHA256SUMS.txt` 校验。空串表示 GitHub 官方直连。
+    #[serde(
+        rename = "updateDownloadMirror",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub update_download_mirror: String,
     #[serde(rename = "codexAppStandaloneQuotaUnlock", default)]
     pub codex_app_standalone_quota_unlock: bool,
     /// 纯 API 供应商下启动前把详情模式写回 Codex 视图，避开 Work 视图要求 ChatGPT 账号（#2632）。
@@ -1935,6 +1946,8 @@ impl Default for BackendSettings {
             update_auto_check: true,
             update_auto_download: true,
             update_skipped_version: String::new(),
+            update_channel: String::new(),
+            update_download_mirror: String::new(),
             codex_app_standalone_quota_unlock: false,
             codex_app_disable_work_view: false,
             codex_app_skip_cloud_session: false,
@@ -3492,6 +3505,22 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     if let Some(value) = source.get("updateSkippedVersion").and_then(Value::as_str) {
         target.insert(
             "updateSkippedVersion".to_string(),
+            Value::String(value.trim().to_string()),
+        );
+    }
+    if let Some(value) = source.get("updateChannel").and_then(Value::as_str) {
+        let normalized = match value.trim().to_ascii_lowercase().as_str() {
+            "beta" | "prerelease" => "beta",
+            _ => "",
+        };
+        target.insert(
+            "updateChannel".to_string(),
+            Value::String(normalized.to_string()),
+        );
+    }
+    if let Some(value) = source.get("updateDownloadMirror").and_then(Value::as_str) {
+        target.insert(
+            "updateDownloadMirror".to_string(),
             Value::String(value.trim().to_string()),
         );
     }

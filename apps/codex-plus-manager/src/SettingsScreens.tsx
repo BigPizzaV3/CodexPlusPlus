@@ -577,7 +577,7 @@ export function AboutScreen({
                   : t("尚未检查更新");
               return (
                 <CxRow
-                  badges={latest ? <CxBadge tone="ok">{ready ? tf("{0} 已下载", [latest]) : tf("有新版本 {0}", [latest])}</CxBadge> : null}
+                  badges={latest ? <><CxBadge tone="ok">{ready ? tf("{0} 已下载", [latest]) : tf("有新版本 {0}", [latest])}</CxBadge>{update?.prerelease ? <CxBadge tone="warn">Beta</CxBadge> : null}</> : null}
                   detail={<>{detail}{latest && update?.assetName ? ` · ${update.assetName}` : ""}</>}
                   icon={<img alt="" src={APP_LOGO_URL} />}
                   title={`Codex++ ${version}`}
@@ -607,6 +607,34 @@ export function AboutScreen({
               tooltip={t("检查到新版本后，在后台下载安装包并校验，下好后这里和侧栏会提示「安装」。不会自动安装，也不会重启 Codex++。")}
             >
               <Switch label={t("有可用更新时自动下载")} on={form.updateAutoDownload !== false} onToggle={() => onFormChange({ ...form, updateAutoDownload: form.updateAutoDownload === false })} />
+            </CxRow>
+            <CxRow
+              detail={t("稳定通道仅推送正式版本；预发布通道可提前体验 Beta / RC 测试版")}
+              title={t("更新通道")}
+            >
+              <AppSelect
+                ariaLabel={t("更新通道")}
+                onChange={(value) => onFormChange({ ...form, updateChannel: value === "beta" ? "beta" : "" })}
+                options={[
+                  { value: "stable", label: t("稳定通道（推荐）") },
+                  { value: "beta", label: t("预发布通道（Beta）") },
+                ]}
+                size="sm"
+                value={form.updateChannel === "beta" ? "beta" : "stable"}
+              />
+            </CxRow>
+            <CxRow
+              detail={t("留空使用 GitHub 官方直连；填 https:// 镜像前缀或含 {url} 模板可加速下载。安装包始终对照官方 SHA256SUMS.txt 校验，不通过将拒绝安装")}
+              title={t("安装包下载源（可选）")}
+            >
+              <Input
+                aria-label={t("安装包下载源（可选）")}
+                className="cx-set-input"
+                onChange={(event) => onFormChange({ ...form, updateDownloadMirror: event.currentTarget.value })}
+                placeholder="https://gh-proxy.com/"
+                spellCheck={false}
+                value={form.updateDownloadMirror ?? ""}
+              />
             </CxRow>
             {update?.updateAvailable && update.releaseSummary ? (
               <details className="app-update-notes cx-set-disclosure">
