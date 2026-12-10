@@ -326,7 +326,7 @@ async fn new_session_assigns_the_selected_native_project_even_without_a_configur
     let fixture = Fixture::new().await;
     let cwd = fixture.dir.path().display().to_string();
     fixture.sessions.lock().projects.push(json!({
-        "id": "project-id", "name": "Codex Test", "roots": [{"path": cwd}],
+        "id": "project-id", "name": "Codex Test", "roots": [{"path": ""}, {"path": "  "}, {"path": cwd}],
     }));
     fixture.settings.set_defaults(crate::connect::SessionDefaults {
         model: String::new(), reasoning_effort: String::new(), project_id: "project-id".into(),
@@ -344,6 +344,22 @@ async fn new_session_assigns_the_selected_native_project_even_without_a_configur
     let state = fixture.sessions.lock();
     assert_eq!(state.created_projects, vec![Some("project-id".into()); 3]);
     assert!(state.created.iter().all(|(dir, _)| dir == &cwd));
+}
+
+#[tokio::test]
+async fn new_session_keeps_project_assignment_when_all_roots_are_blank() {
+    let fixture = Fixture::new().await;
+    fixture.sessions.lock().projects.push(json!({
+        "id": "rootless", "name": "Rootless", "roots": [{"path": ""}, {"path": "  "}],
+    }));
+    let bridge = fixture.bridge();
+
+    assert_eq!(say(&bridge, "me", "/new Rootless").await, Inbound::Handled);
+    assert!(fixture.last_text().contains("在 Rootless 新开空白会话"));
+    let state = fixture.sessions.lock();
+    assert_eq!(state.created_projects, [Some("rootless".into())]);
+    assert!(state.created[0].0.is_empty());
+    assert!(state.sent.is_empty());
 }
 
 #[tokio::test]

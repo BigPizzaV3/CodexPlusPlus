@@ -315,15 +315,17 @@ impl SessionPort for LiveSessions {
     }
 
     async fn create_thread(&self, cwd: Option<&str>, project: Option<&Value>, title: &str) -> anyhow::Result<String> {
-        let (cwd, project, title) = (cwd.map(str::to_owned), project.cloned(), title.to_string());
+        let (cwd, mut project, title) = (cwd.map(str::to_owned), project.cloned(), title.to_string());
         crate::remote_control::with_weixin_focus(move |service| async move {
             let project_id = project.as_ref().map(|project| {
                 project["id"].as_str().ok_or_else(|| anyhow::anyhow!("微信项目缺少 ID"))
             }).transpose()?;
             let thread_id = service.create_thread_in_project(cwd.as_deref(), project_id, &title).await?;
             // 无根目录项目的归属已由 app-server 保存；旧桌面同步记录只接受有根目录的项目。
-            let desktop_project = project.as_ref().filter(|project| {
-                project["roots"].as_array().is_some_and(|roots| !roots.is_empty())
+            let desktop_project = project.as_mut().and_then(|project| {
+                let roots = project["roots"].as_array_mut()?;
+                roots.retain(|root| project_root_path(root).is_some());
+                (!roots.is_empty()).then_some(&*project)
             });
             if let Err(error) = crate::connect::desktop_sync::record(&thread_id, desktop_project) {
                 eprintln!("无法通知桌面刷新微信会话：{error:#}");
@@ -347,6 +349,10 @@ impl SessionPort for LiveSessions {
 }
 
 // ---------- 纯函数 ----------
+
+fn project_root_path(root: &Value) -> Option<&str> {
+    root["path"].as_str().filter(|path| !path.trim().is_empty())
+}
 
 fn phase_label(phase: Phase) -> &'static str {
     match phase {
@@ -735,7 +741,12 @@ impl JiajiaBridge {
                 (project, (!configured_dir.is_empty()).then_some(configured_dir), text.to_string())
             }
         };
-        let cwd = cwd.or_else(|| project.and_then(|project| project["roots"][0]["path"].as_str()).map(str::to_owned));
+        let cwd = cwd.or_else(|| {
+            project
+                .and_then(|project| project["roots"].as_array())
+                .and_then(|roots| roots.iter().find_map(project_root_path))
+                .map(str::to_owned)
+        });
         let blank = task.is_empty();
         let title = if blank { "微信新会话".to_string() } else { clip(&task, 20) };
         let thread_id = match self.sessions.create_thread(cwd.as_deref(), project, &title).await {
