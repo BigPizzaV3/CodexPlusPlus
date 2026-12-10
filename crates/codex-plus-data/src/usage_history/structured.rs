@@ -27,7 +27,6 @@ mod tool_receipts;
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
-const MAX_FILES: usize = 4096;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -64,6 +63,40 @@ fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<Op
         let _ = path;
         Ok(file_identity(metadata))
     }
+}
+
+fn read_evidence_document<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
+    let stamp = |metadata: &fs::Metadata, identity| {
+        (metadata.len(), metadata.modified().ok(), identity)
+    };
+    let path_stamp = |metadata: &fs::Metadata| -> anyhow::Result<_> {
+        anyhow::ensure!(metadata.is_file(), "evidence type");
+        let identity = observed_file_identity(path, metadata)?
+            .ok_or_else(|| anyhow::anyhow!("evidence file identity unavailable"))?;
+        Ok(stamp(metadata, identity))
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let before = path_stamp(&metadata)?;
+    let file = File::open(path)?;
+    let opened_stamp = || -> io::Result<_> {
+        Ok(stamp(
+            &file.metadata()?,
+            codex_plus_core::codex_sqlite::opened_file_identity(&file)?,
+        ))
+    };
+    anyhow::ensure!(opened_stamp()? == before, "evidence replaced");
+    let mut input = BufReader::new(&file).take(before.0);
+    let document = serde_json::from_reader(&mut input)?;
+    anyhow::ensure!(
+        input.limit() == 0
+            && opened_stamp()? == before
+            && path_stamp(&fs::symlink_metadata(path)?)? == before,
+        "evidence changed"
+    );
+    Ok(Some(document))
 }
 
 #[derive(Clone, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -453,6 +486,7 @@ struct RequestEvidenceCache {
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     records: Vec<RequestEvidence>,
+    context_records: Vec<RequestEvidence>,
     replay_window: Option<(i64, i64)>,
     captured_start: Option<usize>,
     captured_complete: Option<HashSet<[u8; 32]>>,
@@ -578,6 +612,7 @@ impl RequestEvidenceCache {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
+        self.context_records.clear();
         if self.path != path {
             // 首次绑定日志路径时保留刚恢复的事务快照；切换日志来源仍清空旧缓存。
             let verified = if self.path.as_os_str().is_empty() {
@@ -703,6 +738,7 @@ impl RequestEvidenceCache {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
+        self.context_records.clear();
         self.captured_complete = Some(HashSet::new());
         self.legacy_uncovered.clear();
         self.captured_coverage_error = None;
@@ -779,7 +815,8 @@ impl RequestEvidenceCache {
             let mut complete = true;
             let mut floor = 0;
             for source in sources {
-                match cache.captured_proxy(&source, since, until) {
+                // 窗口外最近的请求供后续上下文推断，精确归属仍使用原匹配窗口。
+                match cache.captured_proxy_context(&source, since, until, true) {
                     Ok(batch) => {
                         complete &= batch.complete;
                         floor = floor.max(batch.floor);
@@ -796,16 +833,23 @@ impl RequestEvidenceCache {
             // 整组别名都要覆盖匹配窗口，才能确认请求唯一。
             rows.retain(|row| row.timestamp_ms >= floor);
             for row in rows {
+                let context_only = !(since..=until).contains(&row.timestamp_ms);
                 if let Some(&index) = observed.get(&row.id)
                     && let Some(merged) = self.records[index].merge_observation(&row)
                 {
-                    if let std::borrow::Cow::Owned(merged) = merged {
+                    if !context_only
+                        && let std::borrow::Cow::Owned(merged) = merged
+                    {
                         self.records[index] = merged;
                     }
                     continue;
                 }
-                observed.insert(row.id.clone(), self.records.len());
-                self.records.push(row);
+                if context_only {
+                    self.context_records.push(row);
+                } else {
+                    observed.insert(row.id.clone(), self.records.len());
+                    self.records.push(row);
+                }
                 recovered += 1;
             }
             for (at, id) in events {
@@ -836,6 +880,7 @@ impl RequestEvidenceCache {
         let checked = cache.rejected_proxy_ids(
             self.records
                 .iter()
+                .chain(&self.context_records)
                 .chain(self.verified.values().map(|saved| &saved.request)),
         );
         self.captured_id_check_error = self.captured_coverage_error.clone();
@@ -1641,6 +1686,7 @@ impl RequestEvidenceCache {
         let gateway_response_ids: HashSet<_> = self
             .records
             .iter()
+            .chain(&self.context_records)
             .chain(self.verified.values().map(|saved| &saved.request))
             .filter_map(|request| request.final_response_id.as_deref())
             .collect();
@@ -1653,7 +1699,7 @@ impl RequestEvidenceCache {
                 .map(str::to_owned)
                 .collect::<HashSet<_>>()
         };
-        for request in &self.records {
+        for request in self.records.iter().chain(&self.context_records) {
             if !seen.insert(&request.id) {
                 rejected.insert(request.id.clone());
             }
@@ -2746,10 +2792,6 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
                     pending.push(entry.path());
                 }
             } else if kind.is_file() && log_file(&entry.path()) {
-                if files.len() >= MAX_FILES {
-                    *errors += 1;
-                    continue;
-                }
                 match fs::canonicalize(entry.path()) {
                     Ok(path) if path.starts_with(home) => {
                         // 修改时间只用于冷启动排序；读取时仍校验路径和文件身份。
@@ -2772,6 +2814,24 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
+#[cfg(test)]
+#[test]
+fn discovery_preserves_sources_after_the_old_file_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(root.path()).unwrap();
+    for directory in ["sessions", "archived_sessions"] {
+        let directory = home.join(directory);
+        fs::create_dir(&directory).unwrap();
+        for index in 0..2050 {
+            File::create(directory.join(format!("rollout-{index}.jsonl"))).unwrap();
+        }
+    }
+    let mut errors = 0;
+    let sources = discover(&home, true, &mut errors);
+    assert_eq!(sources.len(), 4100);
+    assert_eq!(errors, 0);
+}
+
 impl Index {
     fn supplement_legacy_evidence(&mut self, settings: &Path, snapshot: &mut Snapshot) {
         // 每轮只读重建补证；不写入请求缓存，删除文件即可撤销，改写身份本轮索引内不再信任。
@@ -2783,26 +2843,9 @@ impl Index {
                 records: Vec<LegacyProviderEvidence>,
             }
             let path = settings.with_file_name("usage-provider-evidence.json");
-            let metadata = match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(json!({"status":"absent"}));
-                }
-                other => other?,
+            let Some(document) = read_evidence_document::<Document>(&path)? else {
+                return Ok(json!({"status":"absent"}));
             };
-            anyhow::ensure!(metadata.is_file(), "evidence type");
-            let stamp = |m: &fs::Metadata| (m.len(), m.modified().ok(), file_identity(m));
-            let file = File::open(&path)?;
-            anyhow::ensure!(
-                stamp(&file.metadata()?) == stamp(&metadata),
-                "evidence replaced"
-            );
-            let mut input = BufReader::new(file).take(metadata.len());
-            let document: Document = serde_json::from_reader(&mut input)?;
-            anyhow::ensure!(
-                input.limit() == 0
-                    && stamp(&fs::symlink_metadata(&path)?) == stamp(&metadata),
-                "evidence changed"
-            );
             anyhow::ensure!(document.version == 1, "evidence version");
             let mut records = HashMap::new();
             let mut invalid = 0usize;

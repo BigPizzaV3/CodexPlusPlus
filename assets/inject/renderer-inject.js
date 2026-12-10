@@ -14386,16 +14386,20 @@
 
   async function loadCodexPlusUsageStorage(details) {
     const size = details.querySelector("[data-usage-storage-bytes]");
+    const index = details.querySelector("[data-usage-index-bytes]");
     const path = details.querySelector("[data-usage-storage-directory]");
     details.dataset.loading = "true";
     try {
       const result = await postJson("/settings/usage-history-storage", {});
-      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || result.bytes < 0 || typeof result.directory !== "string") {
+      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || !Number.isSafeInteger(result.indexBytes)
+        || result.indexBytes < 0 || result.bytes < result.indexBytes || typeof result.directory !== "string") {
         throw new Error(result.message || _codexPlusSettingsL("未取得用量库存储信息", "Failed to fetch usage DB storage info"));
       }
-      size.textContent = result.bytes < 1024 ** 2
-        ? `${result.bytes.toLocaleString()} B`
-        : `${(result.bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
+      const formatBytes = (bytes) => bytes < 1024 ** 2
+        ? `${bytes.toLocaleString()} B`
+        : `${(bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
+      size.textContent = formatBytes(result.bytes);
+      index.textContent = _codexPlusSettingsL(`（索引 ${formatBytes(result.indexBytes)}）`, ` (index: ${formatBytes(result.indexBytes)})`);
       const shortDir = result.directory
         .replace(/^\/Users\/[^/]+(?=\/|$)/, "~")
         .replace(/^\/home\/[^/]+(?=\/|$)/, "~")
@@ -14404,6 +14408,7 @@
       path.title = result.directory;
     } catch (error) {
       size.textContent = _codexPlusSettingsL("读取失败", "Failed to load");
+      index.textContent = "";
       path.textContent = error.message;
     } finally {
       delete details.dataset.loading;
@@ -14431,7 +14436,7 @@
     const storage = item.key === "usageHistoryEnabled" ? `
                 <div class="codex-plus-row" data-codex-plus-usage-storage>
                   <div role="status">
-                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span></div>
+                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span><span data-usage-index-bytes></span></div>
                     <div class="codex-plus-row-description">${escapeHtml(_codexPlusSettingsL("保存目录", "Save directory"))} <span data-usage-storage-directory></span></div>
                   </div>
                 </div>` : "";
@@ -37504,8 +37509,26 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return codexPlusSettings().sideChatSave === true && !globalThis.__codexPlusBuiltinInactive?.has("side-chat-save");
   }
 
-  async function sideChatSource(sourceId, boundary = {}) {
-    const result = await postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+  const sideChatSourceForkTimeoutMs = 3000;
+
+  async function sideChatSource(sourceId, boundary = {}, timeoutMs = 0) {
+    const request = postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+    let result;
+    if (timeoutMs > 0 && typeof setTimeout === "function") {
+      let timer = null;
+      try {
+        result = await Promise.race([
+          request,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Error("读取主会话历史超时")), timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+      }
+    } else {
+      result = await request;
+    }
     if (result?.status !== "ok" || (!result.source_ref && typeof result.content !== "string")) {
       throw Error(result?.message || "无法读取主会话历史");
     }
@@ -37535,9 +37558,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!sideChatSaveEnabled() || method !== "thread/fork" || params?.ephemeral !== true) return send();
     let source, error;
     try {
+      // 给分叉前的采源加时间上限：主会话极大或磁盘繁忙时不能卡住原生 thread/fork（#3615）。
       source = await sideChatSource(params.threadId, {
         last_turn_id: params.lastTurnId, before_turn_id: params.beforeTurnId,
-      });
+      }, sideChatSourceForkTimeoutMs);
     } catch (reason) {
       // 采集失败不阻止原生旁支创建；保存时明确报错，不用最新主历史冒充原副本。
       error = reason.message;

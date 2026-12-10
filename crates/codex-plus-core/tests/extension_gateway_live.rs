@@ -362,23 +362,30 @@ export default (error) => error.status === 404 ? { kind: "fallback", model: "goo
     assert_eq!(count_posts("sk-default"), default_count + 1);
     assert_eq!(count_posts("sk-late"), 1);
 
-    // 常驻 helper 停止期间改了拓展开关，重新启动后也要追上最新目录。
+    // 常驻 helper 重启时只记录拓展基线，不静默改写 Agent 目录配置；
+    // 但请求路径仍实时拦截已停用拓展模型，后续运行期再变更时正常刷新目录。
     codex_plus_core::resident_helper::stop_resident_helper();
     runtime.set_user_script_enabled("user:live".into(), false).await.unwrap();
     codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
-    wait_for_catalog_model(&catalog_path, "found-a", false).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let catalog_after_restart: Value = serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    assert!(
+        catalog_after_restart["models"].as_array().unwrap().iter().any(|entry| entry["slug"] == "found-a"),
+        "常驻 helper 启动时不应静默改写 Agent 模型目录"
+    );
     let response = client.post(&url).bearer_auth(token).json(&request("found-a")).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 400);
     assert_eq!(count_posts("sk-default"), default_count + 1);
     assert_eq!(count_posts("sk-found"), 2);
 
-    codex_plus_core::resident_helper::stop_resident_helper();
     runtime.set_user_script_enabled("user:live".into(), true).await.unwrap();
-    codex_plus_core::resident_helper::ensure_resident_helper(port).unwrap();
-    wait_for_catalog_model(&catalog_path, "found-a", true).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let response = client.post(&url).bearer_auth(token).json(&request("found-a")).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(count_posts("sk-found"), 3);
+
+    runtime.set_user_script_enabled("user:live".into(), false).await.unwrap();
+    wait_for_catalog_model(&catalog_path, "found-a", false).await;
     codex_plus_core::resident_helper::stop_resident_helper();
 }
 

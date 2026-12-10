@@ -59,6 +59,14 @@ fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
         r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
+    fs::create_dir(home.join("sqlite")).unwrap();
+    let preferred_db = Connection::open(home.join("sqlite").join("codex-dev.db")).unwrap();
+    preferred_db
+        .execute(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT)",
+            [],
+        )
+        .unwrap();
     let db = Connection::open(home.join("state_5.sqlite")).unwrap();
     db.execute(
         "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT)",
@@ -112,6 +120,20 @@ fn exact_old_range_is_rebuilt_from_committed_archives_after_reopen() {
     assert_eq!(narrower["days"][0]["recordCount"], 1);
     assert_eq!(narrower["days"][0]["usage"]["totalTokens"], 5);
     assert_eq!(read(json!({"tokenSnapshot":true}))["days"], json!([]));
+
+    preferred_db
+        .execute(
+            "INSERT INTO threads VALUES (?1, 0, ?2)",
+            (SESSION, archive.to_str().unwrap()),
+        )
+        .unwrap();
+    super::super::clear(&home);
+    assert_eq!(read(scope.clone())["days"], json!([]));
+    preferred_db
+        .execute("DELETE FROM threads WHERE id=?1", [SESSION])
+        .unwrap();
+    super::super::clear(&home);
+    assert_eq!(read(scope.clone())["days"], expected["days"]);
 
     db.execute("DELETE FROM threads WHERE id=?1", [SESSION])
         .unwrap();
@@ -502,10 +524,37 @@ fn additive_payload_fields_do_not_change_counts_or_pending_evidence() {
                 .timestamp_millis(),
         ),
     });
+    event.provider_source = Some(REQUEST_SUPPLIER_PROOF.into());
+    event.legacy_identity = Some(Box::new(LegacyIdentity {
+        id: event.original_id,
+        session: event.session.clone(),
+        role: event.role.clone(),
+    }));
     let mut observation = serde_json::to_value(Observation::capture(event)).unwrap();
+    assert!(observation.get("provider_source").is_some());
+    assert!(observation.get("legacy_identity").is_some());
     observation["future_metadata"] = json!({"present":true});
     let decoded: Observation = serde_json::from_value(observation).unwrap();
     let restored = decoded
+        .into_event(
+            event.id,
+            event.original_id,
+            event.session.clone(),
+            event.source_end,
+        )
+        .unwrap();
+    assert!(restored == *event);
+
+    // Earlier payloads encoded missing optional evidence explicitly as null.
+    event.provider_source = None;
+    event.legacy_identity = None;
+    let mut observation = serde_json::to_value(Observation::capture(event)).unwrap();
+    assert!(observation.get("provider_source").is_none());
+    assert!(observation.get("legacy_identity").is_none());
+    observation["provider_source"] = Value::Null;
+    observation["legacy_identity"] = Value::Null;
+    let restored = serde_json::from_value::<Observation>(observation)
+        .unwrap()
         .into_event(
             event.id,
             event.original_id,
@@ -937,6 +986,167 @@ fn archive_move_resumes_partial_checkpoint_and_advances_its_revision() {
     );
     assert!(files[&archive].events == expected.events);
     assert!(store.observations(archive_key).unwrap() == expected.events);
+}
+
+#[test]
+fn sqlite_live_appends_rotate_while_the_archive_advances() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(fixture.path()).unwrap();
+    let sessions = home.join("sessions");
+    let archives = home.join("archived_sessions");
+    fs::create_dir(&sessions).unwrap();
+    fs::create_dir(&archives).unwrap();
+    let a = sessions.join("rollout-a.jsonl");
+    let b = sessions.join("rollout-b.jsonl");
+    let new = sessions.join("rollout-new.jsonl");
+    let archive = archives.join("rollout-history.jsonl.zst");
+    let rows = |session| {
+        source_rows()
+            .into_iter()
+            .map(|row| String::from_utf8(row).unwrap().replace(SESSION, session))
+            .collect::<Vec<_>>()
+    };
+    let rows_a = rows(SESSION);
+    let rows_b = rows("00000000-0000-4000-8000-000000000011");
+    let rows_new = rows("00000000-0000-4000-8000-000000000012");
+    let rows_archive = rows("00000000-0000-4000-8000-000000000013");
+    fs::write(&a, rows_a[..3].concat()).unwrap();
+    fs::write(&b, rows_b[..3].concat()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut paths = vec![a.clone(), b.clone()];
+    let mut files = BTreeMap::new();
+    let mut runtime = Runtime::open(&home, &home).unwrap();
+    let store = store::Store::open(&home.join(TOKEN_SNAPSHOT_DB)).unwrap();
+    let refresh = |runtime: &mut Runtime, files: &mut _, paths: &Vec<_>| {
+        let mut snapshot = Snapshot::default();
+        runtime
+            .refresh(paths.clone(), (cutoff, None), files, &mut snapshot)
+            .unwrap();
+        assert_eq!(snapshot.issues, 0);
+        assert!(snapshot.bytes_read <= Budget::new(std::iter::empty()).read_left);
+        snapshot
+    };
+    let state = |path: &Path| {
+        store
+            .checkpoint(path.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    let observations = |path: &Path| {
+        store
+            .observations(path.as_os_str().as_encoded_bytes())
+            .unwrap()
+    };
+    assert_eq!(refresh(&mut runtime, &mut files, &paths).errors, 0);
+    assert_eq!(observations(&a).len(), 1);
+    assert_eq!(observations(&b).len(), 1);
+
+    let filler = format!(
+        "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
+        "x".repeat(65_536)
+    );
+    let round_bytes = Budget::new(std::iter::empty()).read_left as usize;
+    let archive_lines = 6 * round_bytes / filler.len();
+    let mut compressed =
+        zstd::stream::write::Encoder::new(fs::File::create(&archive).unwrap(), 1).unwrap();
+    compressed
+        .write_all(rows_archive[..3].concat().as_bytes())
+        .unwrap();
+    for _ in 0..archive_lines {
+        compressed.write_all(filler.as_bytes()).unwrap();
+    }
+    compressed
+        .write_all(rows_archive[3..].concat().as_bytes())
+        .unwrap();
+    compressed.finish().unwrap();
+    let archive_size = (rows_archive.concat().len() + archive_lines * filler.len()) as u64;
+    paths.insert(0, archive.clone());
+    assert!(refresh(&mut runtime, &mut files, &paths).errors > 0);
+    let mut archive_offset = state(&archive).offset;
+    assert!(archive_offset < archive_size);
+
+    // A has a multi-round append, including a single physical line larger than one live share.
+    let mut writer = OpenOptions::new().append(true).open(&a).unwrap();
+    for _ in 0..round_bytes / filler.len() {
+        writer.write_all(filler.as_bytes()).unwrap();
+    }
+    writeln!(
+        writer,
+        "{{\"type\":\"ignored\",\"payload\":\"{}\"}}",
+        "y".repeat((round_bytes / 2 + filler.len()).min(super::super::MAX_LINE - 128))
+    )
+    .unwrap();
+    writer.write_all(rows_a[3..].concat().as_bytes()).unwrap();
+    drop(writer);
+    OpenOptions::new()
+        .append(true)
+        .open(&b)
+        .unwrap()
+        .write_all(rows_b[3..].concat().as_bytes())
+        .unwrap();
+    fs::write(&new, rows_new.concat()).unwrap();
+    paths.push(new.clone());
+    assert!(refresh(&mut runtime, &mut files, &paths).errors > 0);
+    assert!(state(&a).offset > rows_a[..3].concat().len() as u64);
+    assert!(state(&archive).offset > archive_offset);
+    archive_offset = state(&archive).offset;
+
+    assert!(refresh(&mut runtime, &mut files, &paths).errors > 0);
+    assert_eq!(state(&b).offset, fs::metadata(&b).unwrap().len());
+    assert_eq!(state(&new).offset, fs::metadata(&new).unwrap().len());
+    assert_eq!(files[&b].events.len(), 5);
+    assert_eq!(files[&new].events.len(), 5);
+    assert!(state(&archive).offset > archive_offset);
+    assert!(state(&a).resume_pending);
+    assert!(state(&archive).resume_pending);
+
+    let mut complete = false;
+    for _ in 0..20 {
+        if refresh(&mut runtime, &mut files, &paths).errors == 0 {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete, "both scan lanes must eventually finish");
+    assert_eq!(state(&archive).offset, archive_size);
+    for path in &paths {
+        assert!(!state(path).resume_pending);
+        let events = observations(path);
+        assert_eq!(events.len(), 5);
+        assert!(events == files[path].events);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.total.total_tokens)
+                .collect::<Vec<_>>(),
+            [58, 168, 168, 5, 8],
+        );
+    }
+    drop(runtime);
+    let mut reopened = Runtime::open(&home, &home).unwrap();
+    let snapshot = refresh(&mut reopened, &mut files, &paths);
+    assert_eq!((snapshot.errors, snapshot.bytes_read), (0, 0));
+    for path in &paths {
+        assert!(files[path].events == observations(path));
+    }
+
+    // 无历史积压时，实时追加无需被限制在半轮预算。
+    let mut writer = OpenOptions::new().append(true).open(&b).unwrap();
+    for _ in 0..(round_bytes * 3 / 4) / filler.len() {
+        writer.write_all(filler.as_bytes()).unwrap();
+    }
+    let mut last: Value = serde_json::from_str(&rows_b[8]).unwrap();
+    last["ordinal"] = json!(9);
+    last["timestamp"] = json!("2026-01-02T12:09:00Z");
+    last["payload"]["info"]["total_token_usage"]["input_tokens"] = json!(7);
+    last["payload"]["info"]["total_token_usage"]["output_tokens"] = json!(4);
+    writeln!(writer, "{last}").unwrap();
+    drop(writer);
+    let snapshot = refresh(&mut reopened, &mut files, &paths);
+    assert_eq!(snapshot.errors, 0);
+    assert!(snapshot.bytes_read > (round_bytes / 2) as u64);
+    assert_eq!(observations(&b).len(), 6);
 }
 
 #[test]
