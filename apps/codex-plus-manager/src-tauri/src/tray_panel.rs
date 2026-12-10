@@ -139,10 +139,12 @@ fn hide_window<R: Runtime>(window: &tauri::WebviewWindow<R>) {
         HideAction::Nothing => {}
         HideAction::Hide => {
             let _ = window.hide();
+            crate::sync_webview_visibility(window, false);
         }
         HideAction::SyncThenHide => {
             let _ = window.show();
             let _ = window.hide();
+            crate::sync_webview_visibility(window, false);
         }
     }
 }
@@ -173,6 +175,7 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, anchor: PhysicalPosition<f64>) {
         return;
     }
     place(&window, anchor);
+    crate::sync_webview_visibility(&window, true);
     let _ = window.show();
     round_corners(app, &window);
     let _ = window.set_focus();

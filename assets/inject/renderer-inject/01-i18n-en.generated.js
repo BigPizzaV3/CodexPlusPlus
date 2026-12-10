@@ -929,6 +929,7 @@
     "尚未配置机器人": "Robot not configured",
     "就绪": "Ready",
     "局域网": "LAN",
+    "局域网监听未启动，请关闭后重新开启。": "The LAN listener is not running. Turn LAN access off and on again.",
     "屏蔽模型切换提示": "Suppress Model Switch Notice",
     "嵌套审批上下文": "Nested Approval Context",
     "工作区依赖": "Workspace Dependencies",
@@ -945,7 +946,6 @@
     "工具检索": "Tool Search",
     "工具清单与结果按增量下发，减少整包重传。": "Stream tool lists and results incrementally to reduce full payload resends.",
     "工具调用前": "Before tool call",
-    "工具调用原文与图片": "Tool call content and images",
     "工具调用后": "After tool call",
     "工具调用管线": "Tool call pipeline",
     "工具调用视图需要 render({ container, call })": "Tool call view requires render({ container, call })",
@@ -2436,6 +2436,7 @@
     "现在的供应商要用真实登录，虚拟账号用不了，Codex 登录身份已退回「不登录」。": "The current provider needs a real sign-in, so the virtual account can't be used; Codex sign-in identity is back to \"Not signed in\"."
   };
   const codexPlusInjectEnPatterns = [
+    [/^复制地址 (.+)$/, "Copy address $1"],
     [/^拓展项 id 已被占用：(.+)$/, "Extension item ID is already in use: $1"],
     [/^每个脚本最多注册 (\d+) 项$/, "Each script can register at most $1 items"],
     [/^拓展项总数已达上限 (\d+)$/, "Total extension items reached the limit ($1)"],

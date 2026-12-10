@@ -521,7 +521,7 @@ mod backend_recovery_tests {
         let gateway = json!({"id":"gateway-b","name":"Gateway B","baseUrl":"https://b.example/v1"});
         fs::write(
             &settings,
-            json!({"padding":padding,"usageHistoryEnabled":true,"relayProfiles":[relay]})
+            json!({"padding":padding,"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[relay]})
                 .to_string(),
         )
         .unwrap();

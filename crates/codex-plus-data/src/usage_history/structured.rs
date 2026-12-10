@@ -21,12 +21,14 @@ mod provider_cache;
 mod provider_capture;
 mod segments;
 mod supplier_evidence;
+mod terminal_receipts;
 mod token_checkpoint;
 mod tool_receipts;
 
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
+const MAX_TERMINAL_RECEIPTS: usize = 2 * MAX_EVENTS;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -1850,6 +1852,7 @@ struct NativeResponseIdentity {
 struct UsageEvent {
     source_end: u64,
     native_response_id: Option<NativeResponseIdentity>,
+    terminal_response: Option<Box<str>>,
     id: [u8; 32],
     original_id: [u8; 32],
     session: String,
@@ -2202,6 +2205,7 @@ struct FileState {
     reader: Option<index_budget::ReadCursor>,
     retained_charge: usize,
     pending: index_budget::PendingLine,
+    oversized: Option<oversized::Spool>,
     skipping: bool,
     skip_activity: bool,
     activity_truncated: bool,
@@ -2219,6 +2223,7 @@ struct FileState {
     rollout_out_of_order: bool,
     expired_count: Option<((u64, u64, u64), Tokens)>,
     events: Vec<UsageEvent>,
+    terminal_receipt_count: usize,
     calls: HashMap<String, Call>,
     exec_skills: HashMap<String, ExecSkill>,
     exec_polls: HashMap<String, String>,
@@ -2415,7 +2420,8 @@ fn read_usage_permissions(settings: &Path) -> anyhow::Result<UsagePermissions> {
 }
 
 fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    Ok(read_usage_permissions(settings)?.usage_history_enabled)
+    let grants = read_usage_permissions(settings)?;
+    Ok(grants.usage_history_enabled && grants.usage_execution_detail_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
@@ -3207,6 +3213,7 @@ impl Index {
             .values()
             .filter(|state| !state.identity_conflict && !state.session.is_empty())
             .flat_map(|state| &state.events)
+            .filter(|event| event.terminal_response.is_none())
         {
             let family = turns
                 .entry(event.original_id)
@@ -3245,7 +3252,12 @@ impl Index {
                 false
             }
         };
-        for event in self.files.values_mut().flat_map(|state| &mut state.events) {
+        for event in self
+            .files
+            .values_mut()
+            .flat_map(|state| &mut state.events)
+            .filter(|event| event.terminal_response.is_none())
+        {
             let original = event.original_id;
             event.id = if self.collision_families.contains(&original) && !event.turn.is_empty() {
                 let mut digest = Sha256::new();
@@ -3297,12 +3309,13 @@ impl Index {
                 }
             }
             for event in &state.events {
-                if event.date
-                    < if snapshot.token_reader {
-                        projection_start
-                    } else {
-                        cutoff
-                    }
+                if event.terminal_response.is_some()
+                    || event.date
+                        < if snapshot.token_reader {
+                            projection_start
+                        } else {
+                            cutoff
+                        }
                 {
                     continue;
                 }
@@ -3669,6 +3682,13 @@ impl Index {
         snapshot.count_cache_available = cache_available && count_cache_has_room;
         snapshot.unobserved_count_conflicts =
             self.native_evidence.unobserved_count_conflicts(&seen);
+        terminal_receipts::reconcile(
+            self.files
+                .values()
+                .filter(|state| !state.identity_conflict)
+                .flat_map(|state| &state.events),
+            &mut snapshot.events,
+        );
         snapshot.events.retain(|event| {
             event.delta.total_tokens > 0
                 || event.count_uncertain
@@ -3921,6 +3941,10 @@ impl Index {
 }
 
 impl FileState {
+    fn metered_events(&self) -> usize {
+        self.events.len() - self.terminal_receipt_count
+    }
+
     fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
         // 只记录缺口关联到的会话或原始来源；无标识的文件不能撤下其他会话的旧证明。
         sessions.extend(segments::rollout_id(path).map(|rollout| rollout.to_string()));
@@ -4024,11 +4048,17 @@ impl FileState {
         };
         let compressed = path.extension().is_some_and(|ext| ext == "zst");
         let events_before = self.events.len();
+        self.terminal_receipt_count = 0;
         self.events.retain(|event| {
-            if event.date >= cutoff {
+            if event.date >= cutoff
+                || event.terminal_response.is_some()
+                    && event.date.succ_opt().is_some_and(|day| day >= cutoff)
+            {
+                self.terminal_receipt_count += usize::from(event.terminal_response.is_some());
                 return true;
             }
-            if let Some(position) = event.rollout_position
+            if event.terminal_response.is_none()
+                && let Some(position) = event.rollout_position
                 && self
                     .expired_count
                     .is_none_or(|(previous, _)| position > previous)
@@ -4078,7 +4108,7 @@ impl FileState {
         };
         meter.refresh(self, cursor_bytes);
         if self.stamp == Some(stamp) && self.reader.is_none() && !self.resume_pending {
-            return Ok(self.pending.is_empty() && !self.skipping);
+            return Ok(self.committed_offset() == self.offset && !self.skipping);
         }
         if self.stamp.is_some_and(|old| {
             old != stamp
@@ -4138,8 +4168,10 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if self.pending.last() == Some(&b'\n') {
-                    if !self.accept_pending_line(cutoff, budget, &mut meter) {
+                if self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|spool| spool.complete)
+                {
+                    if !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)? {
                         return Ok(false);
                     }
                 }
@@ -4149,15 +4181,21 @@ impl FileState {
                 let bytes = input.fill_buf()?;
                 if bytes.is_empty() {
                     if compressed {
+                        if let Some(spool) = &mut self.oversized {
+                            spool.complete = true;
+                            continue;
+                        }
                         if !self.pending.is_empty()
-                            && !self.accept_pending_line(cutoff, budget, &mut meter)
+                            && !self
+                                .accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
                         {
                             return Ok(false);
                         }
                         self.skipping = false;
                     }
-                    waiting_for_append = !compressed && (!self.pending.is_empty() || self.skipping);
-                    return Ok(self.pending.is_empty() && !self.skipping);
+                    let complete = self.committed_offset() == self.offset && !self.skipping;
+                    waiting_for_append = !compressed && !complete;
+                    return Ok(complete);
                 }
                 let length = bytes
                     .iter()
@@ -4169,19 +4207,28 @@ impl FileState {
                 }
                 let part = &bytes[..length];
                 let complete = part.last() == Some(&b'\n');
-                if !self.skipping {
-                    if self.pending.len() + part.len() <= MAX_LINE {
-                        if !self.pending.try_extend(part) {
-                            return Ok(false);
-                        }
+                if let Some(spool) = &mut self.oversized {
+                    spool.extend(part)?;
+                } else if !self.skipping
+                    && (self.pending.len() + part.len() > MAX_LINE
+                        || !self.pending.try_extend(part))
+                {
+                    if self
+                        .pending
+                        .iter()
+                        .chain(part)
+                        .find(|b| !b.is_ascii_whitespace())
+                        .is_none_or(|b| *b == b'{')
+                    {
+                        let mut spool = oversized::Spool::new(&self.pending, compressed)?;
+                        spool.extend(part)?;
+                        self.oversized = Some(spool);
                     } else {
-                        let affects_usage = oversized::may_affect_usage(&self.pending);
-                        self.issues += usize::from(affects_usage);
-                        self.activity_truncated |= !affects_usage;
+                        self.issues += 1;
                         self.pending_response = None;
-                        self.pending.clear();
                         self.skipping = true;
                     }
+                    self.pending.clear();
                 }
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
@@ -4231,21 +4278,64 @@ impl FileState {
 
     fn accept_pending_line(
         &mut self,
+        path: &Path,
+        compressed: bool,
         cutoff: NaiveDate,
         budget: &index_budget::Budget,
         meter: &mut index_budget::Meter,
-    ) -> bool {
-        let accepted = budget.accept_line(self);
-        let skip_for_memory = !accepted && budget.can_skip_activity_line(self);
-        if !accepted && !skip_for_memory {
-            if !budget.line_exceeds_budget(self) {
-                return false;
+    ) -> io::Result<bool> {
+        if self.oversized.is_none() && !budget.accept_line(self, &self.pending) {
+            if budget.event_blocked(self, &self.pending) {
+                return Ok(false);
             }
-            // 即使空索引也无法容纳的行不能无限重试；标记不完整并继续后续记录。
-            self.pending_response = None;
-            self.pending.clear();
-            self.issues += 1;
+            if self.pending.len() > index_budget::LINE_OVERHEAD
+                || budget.line_exceeds_budget(self, &self.pending)
+            {
+                // 先去掉正文开销，再按保留元数据重新申请索引配额。
+                self.oversized = Some(oversized::Spool::new(&self.pending, compressed)?);
+                self.pending.clear();
+            } else if !budget.can_skip_activity_line(self, &self.pending) {
+                return Ok(false);
+            }
+        }
+        if let Some(spool) = &mut self.oversized {
+            let physical_bytes = spool.bytes;
+            let skill_output = |id: &str| {
+                self.exec_polls.contains_key(id)
+                    || self.calls.get(id).is_some_and(|call| {
+                        call.payload["arguments"]["skillNames"]
+                            .as_array()
+                            .is_some_and(|names| !names.is_empty())
+                    })
+            };
+            let line = spool.finish(
+                path,
+                self.offset,
+                self.stamp.unwrap().2,
+                &self.session,
+                skill_output,
+            )?;
+            // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
+            meter.refresh(self, index_budget::CURSOR_BYTES);
+            let accepted = budget.accept_line(self, &line);
+            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &line);
+            if !accepted && !skip_for_memory {
+                if !budget.line_exceeds_budget(self, &line) {
+                    self.oversized.as_mut().unwrap().defer(line);
+                    meter.refresh(self, index_budget::CURSOR_BYTES);
+                    return Ok(false);
+                }
+                self.pending_response = None;
+                self.issues += 1;
+            } else {
+                self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
+                self.skip_executions = !budget.can_accept_execution(self);
+                self.accept_record(&line, cutoff, physical_bytes, true);
+            }
+            self.oversized = None;
         } else {
+            let accepted = budget.accept_line(self, &self.pending);
+            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &self.pending);
             let line = std::mem::take(&mut self.pending);
             self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
             self.skip_executions = !budget.can_accept_execution(self);
@@ -4253,10 +4343,22 @@ impl FileState {
         }
         self.skipping = false;
         meter.refresh(self, index_budget::CURSOR_BYTES);
-        true
+        Ok(true)
+    }
+
+    fn committed_offset(&self) -> u64 {
+        self.offset
+            - self
+                .oversized
+                .as_ref()
+                .map_or(self.pending.len() as u64, |spool| spool.bytes)
     }
 
     fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
+        self.accept_record(line, cutoff, line.len() as u64, false);
+    }
+
+    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64, projected: bool) {
         if self.identity_conflict {
             return;
         }
@@ -4287,49 +4389,77 @@ impl FileState {
         }
         let inherited = self.history_boundary.contains(ordinal);
         if envelope.kind == "token_usage_record" {
-            #[derive(Deserialize)]
-            struct Receipt<'a> {
-                thread_id: &'a str,
-                turn_id: &'a str,
-                response_id: &'a str,
-                usage: Value,
-                thread_token_usage: Value,
+            if inherited {
+                self.pending_response = Some(PendingUsageReceipt::Unusable);
+                return;
             }
-            // 只为下一条累计用量保留证据，不从回执新增消费或改变累计基线。
+            let payload = terminal_receipts::fields(envelope.payload.get()).and_then(|fields| {
+                fields
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|value| (key, value)))
+                    .map(|(key, value)| {
+                        serde_json::from_str(value.get()).map(|value| (key.to_owned(), value))
+                    })
+                    .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
+                    .map(Value::Object)
+            });
+            let (Ok(payload), Some(time)) = (
+                payload,
+                envelope
+                    .timestamp
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok()),
+            ) else {
+                self.pending_response = Some(PendingUsageReceipt::Unusable);
+                return;
+            };
+            // 保留现有相邻回执的供应商证明，同时保存独立计量观察用于迟到补证。
             let parsed = (|| {
-                if self.pending_response.is_some() || inherited {
+                if self.pending_response.is_some() {
                     return None;
                 }
-                let receipt: Receipt<'_> = serde_json::from_str(envelope.payload.get()).ok()?;
-                if receipt.thread_id != self.session
+                if payload["thread_id"] != self.session
                     || self.turn.is_empty()
-                    || receipt.turn_id != self.turn
-                    || receipt.response_id.is_empty()
-                    || !receipt
-                        .response_id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_graphic())
+                    || payload["turn_id"] != self.turn
                 {
                     return None;
                 }
-                let at = DateTime::parse_from_rfc3339(envelope.timestamp?)
-                    .ok()?
-                    .timestamp_millis();
-                let usage = Tokens::parse(&receipt.usage)?;
+                let id = payload["response_id"]
+                    .as_str()
+                    .filter(|id| terminal_receipts::valid_response_id(id))?;
+                let usage = Tokens::parse(&payload["usage"])?;
                 let usage = usage.normalize_cache_input(
-                    CacheAccounting::parse(&receipt.usage, usage),
+                    CacheAccounting::parse(&payload["usage"], usage),
                     None,
                     None,
                 );
-                let total = Tokens::parse(&receipt.thread_token_usage)?;
+                let total = Tokens::parse(&payload["thread_token_usage"])?;
                 Some(PendingUsageReceipt::One {
-                    id: receipt.response_id.into(),
-                    at,
+                    id: id.into(),
+                    at: time.timestamp_millis(),
                     usage,
                     total,
                 })
             })();
             self.pending_response = Some(parsed.unwrap_or(PendingUsageReceipt::Unusable));
+            let date = time.with_timezone(&Local).date_naive();
+            if (date >= cutoff || date.succ_opt().is_some_and(|day| day >= cutoff))
+                && (self.history_boundary.parent.is_none() || ordinal.is_some())
+                && let Some(mut receipt) = terminal_receipts::parse(
+                    self,
+                    &payload,
+                    time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    date,
+                )
+            {
+                if self.terminal_receipt_count >= MAX_TERMINAL_RECEIPTS {
+                    self.issues += 1;
+                    return;
+                }
+                receipt.rollout_position =
+                    ordinal.map(|ordinal| (ordinal, self.offset.saturating_sub(line_bytes), self.offset));
+                self.events.push(receipt);
+                self.terminal_receipt_count += 1;
+            }
             return;
         }
         if matches!(envelope.kind, "session_meta" | "turn_context") {
@@ -4362,11 +4492,12 @@ impl FileState {
                 .timestamp
                 .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
             {
-                let position = execution_detail::Position::at_end(self.offset, line.len());
-                let recent = at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
+                let position = execution_detail::Position::at_end(self.offset, line_bytes);
+                let recent =
+                    at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
                 let at = at.timestamp_millis();
                 if item.is_output() || item.is_poll() {
-                    executions::accept_receipt(self, &item, at, now, position);
+                    executions::accept_receipt(self, &item, at, now, position, projected);
                 } else if recent {
                     if !self.skip_executions
                         && let Some(call) = executions::Observation::capture(
@@ -4537,7 +4668,7 @@ impl FileState {
                 }
                 if self.execution_header.is_none() {
                     self.execution_header =
-                        execution_detail::Position::at_end(self.offset, line.len());
+                        execution_detail::Position::at_end(self.offset, line_bytes);
                 }
                 self.session = id;
                 self.role = role.into();
@@ -4670,7 +4801,7 @@ impl FileState {
         }
         if envelope.kind == "response_item" && date >= cutoff {
             if !inherited {
-                self.accept_tool(payload, timestamp, date);
+                self.accept_tool(payload, timestamp, date, projected);
             }
             return;
         }
@@ -4706,20 +4837,15 @@ impl FileState {
         let delta = total.usage_delta(self.previous, last);
         self.previous = Some(total);
         self.previous_cache_accounting = cumulative;
-        let rollout_position = ordinal.map(|ordinal| {
-            (
-                ordinal,
-                self.offset.saturating_sub(line.len() as u64),
-                self.offset,
-            )
-        });
+        let rollout_position =
+            ordinal.map(|ordinal| (ordinal, self.offset.saturating_sub(line_bytes), self.offset));
         if date < cutoff {
             if let Some(position) = rollout_position {
                 self.expired_count = Some((position, total));
             }
             return;
         }
-        if self.events.len() >= MAX_EVENTS {
+        if self.metered_events() >= MAX_EVENTS {
             self.issues += 1;
             return;
         }
@@ -4811,6 +4937,7 @@ impl FileState {
                         .then_some(at),
                 })
             }),
+            terminal_response: None,
             id,
             original_id: id,
             session: owner,
@@ -4838,7 +4965,7 @@ impl FileState {
         });
     }
 
-    fn accept_tool(&mut self, mut payload: Value, timestamp: String, date: NaiveDate) {
+    fn accept_tool(&mut self, mut payload: Value, timestamp: String, date: NaiveDate, projected: bool) {
         let Some(id) = payload["call_id"]
             .as_str()
             .or_else(|| payload["id"].as_str())
@@ -4879,7 +5006,9 @@ impl FileState {
             if !mcp && !tool_receipts::may_read_skill(name) {
                 return;
             }
-            payload = tool_receipts::call(&payload);
+            if !projected {
+                payload = tool_receipts::call(&payload);
+            }
             if let Some(observation) = self.execution_calls.last_mut() {
                 observation.classify_skill(&id, &timestamp, &payload);
             }
@@ -4981,7 +5110,9 @@ impl FileState {
                     .insert(session, ExecSkill { call, evidence });
                 return;
             }
-            payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
+            if !projected {
+                payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
+            }
             let id = call.payload["call_id"]
                 .as_str()
                 .or_else(|| call.payload["id"].as_str())

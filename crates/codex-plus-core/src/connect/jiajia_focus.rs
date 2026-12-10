@@ -3,7 +3,7 @@
 //! 会话就是桌面那套会话：列、读、发、新开都走远程控制的 [`RemoteService`]（会话在桌面开着就跟随桌面，
 //! 没开就侧车后台执行），所以手机上专注过的会话回到电脑侧栏里能接着用。对远程控制的调用隔着 [`SessionPort`]，测试里换成假的。
 //!
-//! - `/会话` 列最近的会话（带编号，按联系人记住 30 分钟）；`/进入 N`、`/切换 N` 钉住；`/新会话 [项目] 任务` 新开并钉住；`/退出` 回到原来的模式。
+//! - `/会话` 列最近的会话（带编号，按联系人记住 30 分钟）；`/进入 N`、`/切换 N` 钉住；`/新会话 [项目] [任务]` 新开并钉住；`/退出` 回到原来的模式。
 //! - 专注中本人的文字（和附件）直接发给会话：正在跑就是插话，和远程控制一致。
 //! - 后台转发任务定时看一眼钉住的会话：每一轮结束把最后一条 Codex 回复（附一行执行摘要）发回微信；
 //!   只转进入专注之后结束的轮次（按轮次 ID 记着，重启也不重发）。审批请求以文字卡片发出，不带编号，回个数字就能答。
@@ -229,12 +229,14 @@ pub trait SessionPort: Send + Sync {
     fn check_access(&self) -> anyhow::Result<()>;
     /// 最近的会话（最近更新的在前）。
     async fn list_threads(&self) -> anyhow::Result<Vec<ThreadSummary>>;
+    /// 原生 Codex 项目（与会话里的工作目录不同）。
+    async fn list_projects(&self) -> anyhow::Result<Vec<Value>>;
     /// 会话视图（结构同远程控制网页用的那份）；会话已经不存在时 `Ok(None)`。
     async fn thread_view(&self, thread_id: &str) -> anyhow::Result<Option<Value>>;
     /// 以本人身份发消息（可带附件）：正在跑就插话。返回 true 表示是插话。
     async fn send(&self, thread_id: &str, text: &str, attachments: &[Attachment]) -> anyhow::Result<bool>;
-    /// 在目录里新建会话，返回会话 ID。
-    async fn create_thread(&self, cwd: &str, title: &str) -> anyhow::Result<String>;
+    /// 新建会话，可不指定目录或项目，返回会话 ID。
+    async fn create_thread(&self, cwd: Option<&str>, project: Option<&Value>, title: &str) -> anyhow::Result<String>;
     /// 回复该会话仍在等待的审批；已处理则返回 false。
     async fn respond(&self, thread_id: &str, request_id: &Value, body: &Value) -> anyhow::Result<bool>;
 }
@@ -283,6 +285,12 @@ impl SessionPort for LiveSessions {
         .await
     }
 
+    async fn list_projects(&self) -> anyhow::Result<Vec<Value>> {
+        crate::remote_control::with_weixin_focus(|service| async move {
+            service.sidecar().await?.list_projects().await
+        }).await
+    }
+
     async fn thread_view(&self, thread_id: &str) -> anyhow::Result<Option<Value>> {
         let thread_id = thread_id.to_string();
         crate::remote_control::with_weixin_focus(move |service| async move {
@@ -306,9 +314,24 @@ impl SessionPort for LiveSessions {
         .await
     }
 
-    async fn create_thread(&self, cwd: &str, title: &str) -> anyhow::Result<String> {
-        let (cwd, title) = (cwd.to_string(), title.to_string());
-        crate::remote_control::with_weixin_focus(move |service| async move { service.create_thread(&cwd, &title).await }).await
+    async fn create_thread(&self, cwd: Option<&str>, project: Option<&Value>, title: &str) -> anyhow::Result<String> {
+        let (cwd, mut project, title) = (cwd.map(str::to_owned), project.cloned(), title.to_string());
+        crate::remote_control::with_weixin_focus(move |service| async move {
+            let project_id = project.as_ref().map(|project| {
+                project["id"].as_str().ok_or_else(|| anyhow::anyhow!("微信项目缺少 ID"))
+            }).transpose()?;
+            let thread_id = service.create_thread_in_project(cwd.as_deref(), project_id, &title).await?;
+            // 无根目录项目的归属已由 app-server 保存；旧桌面同步记录只接受有根目录的项目。
+            let desktop_project = project.as_mut().and_then(|project| {
+                let roots = project["roots"].as_array_mut()?;
+                roots.retain(|root| project_root_path(root).is_some());
+                (!roots.is_empty()).then_some(&*project)
+            });
+            if let Err(error) = crate::connect::desktop_sync::record(&thread_id, desktop_project) {
+                eprintln!("无法通知桌面刷新微信会话：{error:#}");
+            }
+            Ok(thread_id)
+        }).await
     }
 
     async fn respond(&self, thread_id: &str, request_id: &Value, body: &Value) -> anyhow::Result<bool> {
@@ -326,6 +349,10 @@ impl SessionPort for LiveSessions {
 }
 
 // ---------- 纯函数 ----------
+
+fn project_root_path(root: &Value) -> Option<&str> {
+    root["path"].as_str().filter(|path| !path.trim().is_empty())
+}
 
 fn phase_label(phase: Phase) -> &'static str {
     match phase {
@@ -544,7 +571,7 @@ impl JiajiaBridge {
         };
         let threads: Vec<ThreadSummary> = threads.into_iter().take(LIST_LIMIT).collect();
         if threads.is_empty() {
-            return "还没有会话。发「/新会话 项目 任务」新开一个。".into();
+            return "还没有会话。发 /新会话 新开一个。".into();
         }
         let now = now_ms();
         let current = self.focus_of(peer).map(|focus| focus.thread_id);
@@ -632,9 +659,6 @@ impl JiajiaBridge {
             if previous.as_ref().is_some_and(|previous| previous.thread_id != thread_id) {
                 inner.focus_exports.clear();
             }
-            if !snapshot.cwd.is_empty() {
-                inner.state.last_projects.insert(peer.to_string(), snapshot.cwd.clone());
-            }
             inner.focus_polled_at = 0;
             inner.focus_busy = snapshot.phase != Phase::Idle;
             self.save(&inner.state);
@@ -671,24 +695,61 @@ impl JiajiaBridge {
         }
     }
 
-    /// `/新会话 [项目] 任务`：第一个词能对上项目就当项目，否则整句都是任务、项目用上次的（再退回微信连接的工作目录）。
+    /// `/新会话` 新开空白会话；项目名或目录后的文字才作为首条任务。
     async fn new_session(&self, peer: &str, text: &str) -> String {
-        const USAGE: &str = "用法：/新会话 [项目] 任务，例如「/新会话 CodexPlusPlus 修一下登录页」。项目可以省略（用上次的）。";
         let text = text.trim();
-        if text.is_empty() {
-            return USAGE.into();
-        }
-        let threads = self.sessions.list_threads().await.unwrap_or_default();
-        let (cwd, task) = match pick_project(&threads, text) {
-            Some((_, task)) if task.is_empty() => return USAGE.into(),
-            Some((cwd, task)) => (Some(cwd), task),
-            None => (self.default_project(peer), text.to_string()),
+        let (configured_dir, configured_id) = self.settings.focus_workspace()
+            .unwrap_or_else(|| (self.work_dir.clone(), self.project_id.clone()));
+        let projects = if text.is_empty() && configured_id.is_empty() {
+            Vec::new()
+        } else {
+            match self.sessions.list_projects().await {
+                Ok(projects) => projects,
+                Err(error) => return format!("没读到项目列表：{}", clip(&format!("{error:#}"), 160)),
+            }
         };
-        let Some(cwd) = cwd else {
-            return "不知道在哪个项目里开：在任务前写上项目名，如「/新会话 项目名 任务」（/会话 里能看到项目名）。".into();
+        let mut named = projects.iter().filter_map(|project| {
+            let name = project["name"].as_str().filter(|name| !name.is_empty())?;
+            let prefix = text.get(..name.len())?;
+            let rest = &text[name.len()..];
+            (prefix.eq_ignore_ascii_case(name) && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+                .then_some((name, project, rest.trim()))
+        }).collect::<Vec<_>>();
+        named.sort_unstable_by_key(|(name, _, _)| std::cmp::Reverse(name.len()));
+        let (project, cwd, task) = if let Some((name, project, task)) = named.first().copied() {
+            if named.get(1).is_some_and(|(other, _, _)| other.len() == name.len()) {
+                return "有多个同名项目，请在微信连接的「新会话项目」里选择。".into();
+            }
+            (Some(project), None, task.to_string())
+        } else {
+            let directory_input = if text.is_empty() {
+                None
+            } else {
+                let threads = match self.sessions.list_threads().await {
+                    Ok(threads) => threads,
+                    Err(error) => return format!("没读到会话列表：{}", clip(&format!("{error:#}"), 160)),
+                };
+                pick_project(&threads, text)
+            };
+            if let Some((cwd, task)) = directory_input {
+                (None, Some(cwd), task)
+            } else {
+                let project = projects.iter().find(|project| project["id"].as_str() == Some(configured_id.as_str()));
+                if project.is_none() && !configured_id.is_empty() {
+                    return "所选新会话项目不可用，请在微信连接里重新选择或清空。".into();
+                }
+                (project, (!configured_dir.is_empty()).then_some(configured_dir), text.to_string())
+            }
         };
-        let title = clip(&task, 20);
-        let thread_id = match self.sessions.create_thread(&cwd, &title).await {
+        let cwd = cwd.or_else(|| {
+            project
+                .and_then(|project| project["roots"].as_array())
+                .and_then(|roots| roots.iter().find_map(project_root_path))
+                .map(str::to_owned)
+        });
+        let blank = task.is_empty();
+        let title = if blank { "微信新会话".to_string() } else { clip(&task, 20) };
+        let thread_id = match self.sessions.create_thread(cwd.as_deref(), project, &title).await {
             Ok(thread_id) => thread_id,
             Err(error) => return format!("没建成会话：{}", clip(&format!("{error:#}"), 160)),
         };
@@ -697,31 +758,30 @@ impl JiajiaBridge {
             inner.focus_exports.clear();
             inner.state.focus.insert(
                 peer.to_string(),
-                FocusState { thread_id: thread_id.clone(), title: title.clone(), cwd: cwd.clone(), since: now_ms(), ..Default::default() },
+                FocusState { thread_id: thread_id.clone(), title: title.clone(), cwd: cwd.clone().unwrap_or_default(), since: now_ms(), ..Default::default() },
             );
-            inner.state.last_projects.insert(peer.to_string(), cwd.clone());
             inner.focus_polled_at = 0;
-            inner.focus_busy = true;
-            inner.focus_sent_at = now_ms();
+            inner.focus_busy = !blank;
+            inner.focus_sent_at = if blank { 0 } else { now_ms() };
             self.save(&inner.state);
         }
         let back = self.back_label(peer);
-        let project = project_name(&cwd);
+        let location = match (project, cwd) {
+            (Some(project), _) => format!("在 {} ", project["name"].as_str().unwrap_or_default()),
+            (None, Some(cwd)) => format!("在 {} ", project_name(&cwd)),
+            (None, None) => String::new(),
+        };
+        if blank {
+            return format!("已{location}新开空白会话，之后的消息直接发给它；/退出 回到{back}");
+        }
         let token = self.inner().tokens.get(peer).map(|info| info.token.clone());
         match self.send_focus_turn(peer, token.as_deref(), &thread_id, &task, &[]).await {
-            Ok(_) => format!("已在 {project} 新开「{title}」并发出任务，之后的消息直接发给它；/退出 回到{back}"),
+            Ok(_) => format!("已{location}新开「{title}」并发出任务，之后的消息直接发给它；/退出 回到{back}"),
             Err(error) => format!(
-                "已在 {project} 新开「{title}」并进入，但任务没发出去：{}。直接再发一次就行；/退出 回到{back}",
+                "已{location}新开「{title}」并进入，但任务没发出去：{}。直接再发一次就行；/退出 回到{back}",
                 clip(&format!("{error:#}"), 160)
             ),
         }
-    }
-
-    /// 上次专注 / 新开时用的项目，再退回微信连接配置的工作目录（都得是本机存在的目录）。
-    fn default_project(&self, peer: &str) -> Option<String> {
-        let last = self.inner().state.last_projects.get(peer).cloned();
-        let configured = self.settings.work_dir().filter(|dir| !dir.is_empty()).unwrap_or_else(|| self.work_dir.clone());
-        [last, Some(configured)].into_iter().flatten().find(|dir| !dir.is_empty() && Path::new(dir).is_dir())
     }
 
     /// `/状态` 里的一行。

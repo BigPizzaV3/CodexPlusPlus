@@ -57,7 +57,7 @@ describe("manager popover layer contract", () => {
   });
 
   it("搜索型下拉同样走 portal 弹层，不再各自维护外点监听", () => {
-    for (const name of ["SearchablePathPicker", "SearchableSessionPicker"]) {
+    for (const name of ["SearchablePathPicker", "SearchableWorkDirSourcePicker"]) {
       const source = componentSource(name);
       assert.match(source, /usePopoverLayer\(\{ open, onOpenChange: setOpen/, name);
       assert.match(source, /weixin-search-menu weixin-search-menu-portal/, name);

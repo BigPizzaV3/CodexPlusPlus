@@ -134,8 +134,8 @@ test("the row sits in the Claude card footer on home and in the full-mode launch
   const accountPanel = screen.slice(screen.indexOf('{...settingsPanel("account")}'), screen.indexOf('{...settingsPanel("environment")}'));
   assert.ok(accountPanel.length > 0, "Desktop 增强页要有「账号与会话」页签");
   assert.match(accountPanel, /\{claudeLaunch === "full" \? <ClaudeAutoTakeoverRow \/> : null\}/, "Desktop 增强页只在完整功能模式下显示");
-  // 只在可见时轮询：组件挂着才起定时器，开关开着才轮询。
-  assert.match(componentSource, /if \(!enabled\) return[\s\S]*?window\.setInterval\(load, POLL_MS\)/);
+  // 只在可见时轮询：组件挂着才起定时器，开关开着且窗口可见才轮询。
+  assert.match(componentSource, /if \(!enabled\) return[\s\S]*?isWindowVisible\(\)[\s\S]*?window\.setInterval/);
 });
 
 test("supervisor lifecycle hooks are wired like the Codex one", () => {

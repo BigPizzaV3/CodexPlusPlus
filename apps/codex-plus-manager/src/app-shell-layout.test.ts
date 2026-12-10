@@ -782,7 +782,7 @@ test("侧栏一级分组标题比子项醒目，快速跳转的快捷键按平�
 test("Codex 在它自己的窗口里退出后，侧栏 / 顶栏的运行状态能跟上（#2778）", () => {
   const entry = functionSource("App");
   assert.match(entry, /invoke<boolean \| null>\("codex_app_running"\)/);
-  assert.match(entry, /if \(document\.visibilityState !== "visible"\) return;/);
+  assert.match(entry, /!isWindowVisible\(\)/);
   assert.match(entry, /running !== codexAppRunning\) void refreshOverview\(true\)/);
   assert.match(text, /const codexRunningPollMs = 5_000;/);
 });

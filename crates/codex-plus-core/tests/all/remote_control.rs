@@ -595,6 +595,58 @@ fn occupied_loopback_port_uses_a_system_assigned_port_without_changing_settings(
     assert_eq!(remote::status()["port"], preferred);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn occupied_preferred_ports_advertise_the_actual_https_listener() {
+    use codex_plus_core::remote_control as remote;
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let occupied_local = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied_lan = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let preferred_local = occupied_local.local_addr().unwrap().port();
+    let preferred_lan = occupied_lan.local_addr().unwrap().port();
+    remote::update_state(|state| {
+        state.port = preferred_local;
+        state.lan_port = preferred_lan;
+        state.lan_enabled = true;
+    }).unwrap();
+
+    let status = tokio::task::block_in_place(|| remote::set_enabled(true).unwrap());
+    let actual_local = remote::running_port().unwrap();
+    let actual_lan = remote::running_lan_port().unwrap();
+    assert_ne!(actual_local, preferred_local);
+    assert_ne!(actual_lan, preferred_lan);
+    assert_ne!(actual_local, actual_lan);
+    assert_eq!(status["port"], actual_local);
+    assert_eq!(status["lan"]["running"], true);
+    assert_eq!(status["lan"]["port"], actual_lan);
+    assert!(status["lan"]["error"].is_null());
+    for address in status["lan"]["addresses"].as_array().unwrap() {
+        let url = reqwest::Url::parse(address["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.port(), Some(actual_lan));
+        assert!(url.fragment().is_none());
+    }
+    let paired_status = remote::start_pairing("view").unwrap();
+    for link in paired_status["pairing"]["links"].as_array().unwrap() {
+        assert_eq!(reqwest::Url::parse(link["url"].as_str().unwrap()).unwrap().port(), Some(actual_lan));
+    }
+    let saved = remote::load_state_from(&temp.dir.path().join("remote-control.json"));
+    assert_eq!(saved.port, preferred_local);
+    assert_eq!(saved.lan_port, preferred_lan);
+
+    let client = reqwest::Client::builder().danger_accept_invalid_certs(true).no_proxy().build().unwrap();
+    let page = client.get(format!("https://127.0.0.1:{actual_lan}/")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let denied = client.get(format!("https://127.0.0.1:{actual_lan}/api/me")).bearer_auth(&saved.token).send().await.unwrap();
+    assert_eq!(denied.status(), 401, "回退端口仍然只允许配对设备访问");
+
+    let disabled = tokio::task::block_in_place(|| remote::set_enabled(false).unwrap());
+    assert_eq!(disabled["lan"]["running"], false);
+    assert_eq!(disabled["lan"]["port"], preferred_lan);
+    assert!(disabled["lan"]["addresses"].as_array().unwrap().is_empty());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", actual_lan)).is_err());
+}
+
 #[test]
 fn permission_mode_is_derived_like_the_desktop_presets() {
     use codex_plus_core::remote_control::follower::{PERMISSION_PRESETS, permission_mode_of};

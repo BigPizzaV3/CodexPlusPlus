@@ -447,6 +447,7 @@ pub(super) fn accept_receipt(
     at: i64,
     now: i64,
     position: Option<Position>,
+    projected: bool,
 ) {
     let Some(id) = item.call_id() else {
         return;
@@ -508,9 +509,14 @@ pub(super) fn accept_receipt(
     {
         return;
     }
-    let output = item
-        .output
-        .map_or(Value::Null, tool_receipts::execution_output);
+    let output = item.output.map_or(Value::Null, |raw| {
+        if projected {
+            // The long-line reader has already extracted the receipt metadata.
+            serde_json::from_str(raw.get()).expect("valid projected receipt")
+        } else {
+            tool_receipts::execution_output(raw)
+        }
+    });
     let completion = Completion::from_metadata(
         &output,
         output.is_null(),
@@ -1315,6 +1321,7 @@ mod tests {
                 now,
                 now,
                 None,
+                false,
             );
         }
         let before = state.execution_poll_bytes;
@@ -1324,6 +1331,7 @@ mod tests {
             now,
             now,
             None,
+            false,
         );
         assert_eq!(state.execution_polls.len(), MAX_PENDING_POLLS);
         assert_eq!(state.execution_poll_bytes, before);
@@ -1335,6 +1343,7 @@ mod tests {
             now,
             now,
             None,
+            false,
         );
         assert_eq!(state.execution_calls[0].completion.status, Status::Success);
         assert_eq!(state.execution_calls[0].completion.duration, Some(10));
@@ -1356,6 +1365,7 @@ mod tests {
             now,
             now,
             None,
+            false,
         );
         assert!(state.execution_polls.is_empty());
     }

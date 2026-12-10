@@ -2198,6 +2198,8 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             strip_responses_image_detail: false,
             strip_responses_output_encrypted_content: false,
             image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),

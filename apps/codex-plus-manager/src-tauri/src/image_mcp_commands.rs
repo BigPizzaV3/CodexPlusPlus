@@ -6,17 +6,58 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
+use codex_plus_core::gateway::images::ImageGenerationConfig;
 use codex_plus_core::gateway::store::GatewayStore;
 use codex_plus_core::image_mcp;
 use codex_plus_core::tools::ToolId;
 use serde_json::{Value, json};
 
-/// 生图 MCP 能写进的 Agent：Codex 自带生图，不需要。
+/// 生图 MCP 能写进的 Agent：Codex 自带生图，不需要写 MCP 条目（但可以在生图设置里一起指定模型）。
 const AGENTS: [ToolId; 2] = [ToolId::Claude, ToolId::Grok];
+/// 生图设置面板里统一管理的 Agent 列表（含 Codex 原生生图与 MCP 接入的 Claude / Grok）。
+const MODEL_AGENTS: [ToolId; 3] = [ToolId::Codex, ToolId::Claude, ToolId::Grok];
 
 #[tauri::command]
-pub async fn image_mcp_request(bodies: Option<BTreeMap<String, String>>) -> Result<Value, String> {
-    status(bodies.unwrap_or_default()).map_err(|error| format!("{error:#}"))
+pub async fn image_mcp_request(
+    action: Option<String>,
+    bodies: Option<BTreeMap<String, String>>,
+    config: Option<ImageGenerationConfig>,
+    agent_models: Option<BTreeMap<String, String>>,
+) -> Result<Value, String> {
+    let bodies = bodies.unwrap_or_default();
+    match action.as_deref().unwrap_or("status") {
+        "save" => save(bodies, config, agent_models).map_err(|error| format!("{error:#}")),
+        _ => status(bodies).map_err(|error| format!("{error:#}")),
+    }
+}
+
+fn save(
+    bodies: BTreeMap<String, String>,
+    config: Option<ImageGenerationConfig>,
+    agent_models: Option<BTreeMap<String, String>>,
+) -> anyhow::Result<Value> {
+    let store = GatewayStore::default();
+    store.update(|gateway| {
+        if let Some(next_config) = config.clone() {
+            gateway.image_config = next_config.normalized();
+        }
+        if let Some(models) = &agent_models {
+            for agent in &MODEL_AGENTS {
+                if let Some(raw) = models.get(agent.as_str()) {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        gateway.image_models.remove(agent.as_str());
+                    } else {
+                        gateway
+                            .image_models
+                            .insert(agent.as_str().to_string(), trimmed.to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    status(bodies)
 }
 
 fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
@@ -40,18 +81,35 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
         .collect();
     let gateway = GatewayStore::default().load().unwrap_or_default();
     let ready = gateway.bindings.values().any(|binding| binding.enabled && !binding.token.trim().is_empty());
+    let with_ext = gateway.with_extension_providers();
+    let options = codex_plus_core::gateway::images::options(&with_ext);
     let mut models: Vec<String> = Vec::new();
-    for option in codex_plus_core::gateway::images::options(&gateway.with_extension_providers()) {
+    for option in &options {
         if !models.contains(&option.model) {
-            models.push(option.model);
+            models.push(option.model.clone());
         }
     }
+    let mut agent_models = serde_json::Map::new();
+    for agent in &MODEL_AGENTS {
+        agent_models.insert(
+            agent.as_str().to_string(),
+            Value::String(with_ext.image_model_for(agent).to_string()),
+        );
+    }
+    let auto_choice = codex_plus_core::gateway::images::auto_choice(&with_ext)
+        .map(|choice| format!("{} / {}", choice.provider_name, choice.model))
+        .unwrap_or_default();
     Ok(json!({
         "serverId": image_mcp::SERVER_ID,
         "tomlBodies": entries,
         "staleAgents": stale,
         "gatewayReady": ready,
         "imageModels": models,
-        "outputDir": image_mcp::default_output_dir().to_string_lossy(),
+        "outputDir": image_mcp::configured_output_dir(&with_ext).to_string_lossy(),
+        "defaultOutputDir": image_mcp::default_output_dir().to_string_lossy(),
+        "config": with_ext.image_config,
+        "imageOptions": options,
+        "agentModels": agent_models,
+        "autoChoice": auto_choice,
     }))
 }

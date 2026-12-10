@@ -293,6 +293,8 @@ export type RelayProfile = {
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG，默认关闭。 */
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
+  compactionModel?: string;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
   disableToolSearch?: boolean;
   /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求经本地代理发给本供应商，默认关闭。 */

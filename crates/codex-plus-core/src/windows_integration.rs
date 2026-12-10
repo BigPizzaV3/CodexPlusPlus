@@ -356,6 +356,16 @@ pub fn delete_current_user_key(subkey: &str) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
+    enumerate_processes_matching(|_| true)
+}
+
+/// 枚举 Windows 进程，但只对进程文件名命中 `match_exe` 的条目调用 `OpenProcess` /
+/// `QueryFullProcessImageNameW`（#3623：高频检查单个应用是否在跑时，避免扫全系统 200+ 进程路径）。
+#[cfg(windows)]
+pub fn enumerate_processes_matching<F>(match_exe: F) -> Vec<WindowsProcessInfo>
+where
+    F: Fn(&str) -> bool,
+{
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return Vec::new();
     };
@@ -372,13 +382,16 @@ pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
         return Vec::new();
     }
     loop {
-        let process_id = entry.th32ProcessID;
-        processes.push(WindowsProcessInfo {
-            process_id,
-            parent_process_id: entry.th32ParentProcessID,
-            exe_file: nul_terminated_wide_to_string(&entry.szExeFile),
-            executable_path: query_process_image_path(process_id),
-        });
+        let exe_file = nul_terminated_wide_to_string(&entry.szExeFile);
+        if match_exe(&exe_file) {
+            let process_id = entry.th32ProcessID;
+            processes.push(WindowsProcessInfo {
+                process_id,
+                parent_process_id: entry.th32ParentProcessID,
+                exe_file,
+                executable_path: query_process_image_path(process_id),
+            });
+        }
         if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
             break;
         }

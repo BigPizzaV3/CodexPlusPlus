@@ -202,6 +202,7 @@ fn model_hint(gateway: &GatewaySettings, agent: &ToolId) -> String {
 pub struct GenerateArgs {
     pub prompt: String,
     pub size: Option<String>,
+    pub aspect_ratio: Option<String>,
     pub model: Option<String>,
     pub n: u64,
     /// 保存目录；None 时用服务的默认目录。相对路径按 MCP 进程的工作目录（Agent 的项目目录）解析。
@@ -223,7 +224,10 @@ pub fn parse_generate_args(arguments: &Value) -> anyhow::Result<GenerateArgs> {
         bail!("参数必须是对象");
     };
     for key in object.keys() {
-        if !matches!(key.as_str(), "prompt" | "size" | "model" | "n" | "output_dir" | "file_name") {
+        if !matches!(
+            key.as_str(),
+            "prompt" | "size" | "aspect_ratio" | "model" | "n" | "output_dir" | "file_name"
+        ) {
             bail!("不认识的参数：{key}");
         }
     }
@@ -234,6 +238,13 @@ pub fn parse_generate_args(arguments: &Value) -> anyhow::Result<GenerateArgs> {
         ensure!(
             size.len() <= 32 && size.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b':')),
             "size 写成 宽x高（如 1024x1024）或 1K / 2K / 4K"
+        );
+    }
+    let aspect_ratio = optional_text(arguments, "aspect_ratio")?;
+    if let Some(ratio) = &aspect_ratio {
+        ensure!(
+            ratio.len() <= 16 && ratio.bytes().all(|byte| byte.is_ascii_digit() || byte == b':'),
+            "aspect_ratio 写成 宽:高（如 1:1、16:9、9:16）"
         );
     }
     let model = optional_text(arguments, "model")?;
@@ -251,7 +262,7 @@ pub fn parse_generate_args(arguments: &Value) -> anyhow::Result<GenerateArgs> {
     let file_name = optional_text(arguments, "file_name")?
         .map(|name| sanitize_file_stem(&name))
         .filter(|name| !name.is_empty());
-    Ok(GenerateArgs { prompt, size, model, n, output_dir, file_name })
+    Ok(GenerateArgs { prompt, size, aspect_ratio, model, n, output_dir, file_name })
 }
 
 /// 发给本地服务的请求体（OpenAI Images 格式）。
@@ -262,6 +273,9 @@ pub fn request_body(args: &GenerateArgs) -> Value {
     });
     if let Some(size) = &args.size {
         body["size"] = json!(size);
+    }
+    if let Some(aspect_ratio) = &args.aspect_ratio {
+        body["aspect_ratio"] = json!(aspect_ratio);
     }
     if args.n > 1 {
         body["n"] = json!(args.n);
@@ -437,6 +451,25 @@ pub fn default_output_dir() -> PathBuf {
         .join("Codex++")
 }
 
+/// 解析生图设置的保存目录（#3620）：配置了自定义路径（支持 `~` 前缀）则用自定义目录，否则用默认目录。
+pub fn configured_output_dir(gateway: &GatewaySettings) -> PathBuf {
+    let raw = gateway.image_config.output_dir.trim();
+    if raw.is_empty() {
+        return default_output_dir();
+    }
+    if raw == "~" {
+        return crate::user_dirs::BaseDirs::new()
+            .map(|dirs| dirs.home_dir().to_path_buf())
+            .unwrap_or_else(default_output_dir);
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+            return dirs.home_dir().join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
 // ---------------------------------------------------------------------------
 // MCP 服务
 // ---------------------------------------------------------------------------
@@ -507,7 +540,18 @@ impl ImageMcpServer {
         }
     }
 
+    fn effective_default_dir(&self) -> PathBuf {
+        match &self.source {
+            EndpointSource::Fixed(_) => self.default_dir.clone(),
+            EndpointSource::Gateway(_) => {
+                let gateway = GatewayStore::default().load().unwrap_or_default();
+                configured_output_dir(&gateway)
+            }
+        }
+    }
+
     pub fn tool_definitions(&self) -> Vec<Value> {
+        let default_dir = self.effective_default_dir();
         let hint = match &self.source {
             EndpointSource::Fixed(_) => String::new(),
             EndpointSource::Gateway(agent) => {
@@ -521,13 +565,14 @@ impl ImageMcpServer {
             "title": "生成图片（Codex++）",
             "description": format!(
                 "用 Codex++ 本地服务里配置的生图模型，根据文字描述生成图片。图片保存为本机文件，返回文件路径和预览。默认保存到 {}；用户要把图放进项目时用 output_dir 指定目录。{hint}",
-                self.default_dir.display()
+                default_dir.display()
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "要画什么：主体、风格、构图、颜色、文字内容等，越具体越好。" },
-                    "size": { "type": "string", "description": "可选：尺寸，写成 宽x高（如 1024x1024、1536x1024、1024x1536）或 1K / 2K / 4K。不写由模型决定。" },
+                    "size": { "type": "string", "description": "可选：尺寸，写成 宽x高（如 1024x1024、1536x1024、1024x1536）或 1K / 2K / 4K。不写使用 Codex++ 生图默认设置或由模型决定。" },
+                    "aspect_ratio": { "type": "string", "description": "可选：画面比例，写成 宽:高（如 1:1、16:9、9:16、4:3、3:4）。" },
                     "model": { "type": "string", "description": "可选：生图模型名。不写用 Codex++ 里为这个 Agent 选的生图模型。" },
                     "n": { "type": "integer", "minimum": 1, "maximum": MAX_IMAGES, "description": "可选：生成几张，默认 1。" },
                     "output_dir": { "type": "string", "description": "可选：保存目录。绝对路径，或相对当前工作目录的路径；不存在会自动创建。" },
@@ -600,7 +645,7 @@ impl ImageMcpServer {
         let dir = match &args.output_dir {
             Some(dir) if dir.is_absolute() => dir.clone(),
             Some(dir) => self.cwd.join(dir),
-            None => self.default_dir.clone(),
+            None => self.effective_default_dir(),
         };
         let paths = save_images(&images, &dir, args.file_name.as_deref())?;
         let mut text = format!("已生成 {} 张图片，保存在：", images.len());
