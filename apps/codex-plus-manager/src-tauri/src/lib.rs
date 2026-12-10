@@ -21,6 +21,7 @@ pub mod install;
 mod lightweight;
 mod provider_lookup_commands;
 mod remote_control_commands;
+mod remote_control_worker;
 mod runtime_health;
 mod skill_backup_usage;
 mod tray_panel;

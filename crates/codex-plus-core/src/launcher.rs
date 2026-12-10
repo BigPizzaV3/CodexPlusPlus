@@ -1870,6 +1870,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             let child = Command::new(executable)
                 .args(&command[1..])
                 .envs(no_proxy_env)
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
