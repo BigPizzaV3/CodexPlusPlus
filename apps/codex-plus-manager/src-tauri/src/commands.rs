@@ -1833,8 +1833,8 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             codex_plus_core::paths::STATE_DIR_ENV,
             worker_state_dir.as_os_str(),
         )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -1842,7 +1842,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
         command.creation_flags(codex_plus_core::windows_create_no_window());
     }
     // 回执按 generation 过滤，保留旧结果也不会混淆新启动。
-    let child = match command.spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             return failed(
@@ -1853,6 +1853,7 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
     };
     let pid = child.id();
     let worker_birth_id = codex_plus_core::multi_worker::worker_birth_id(&child);
+    crate::remote_control_worker::serve(&mut child);
     // 后台回收直接子进程，自然退出和崩溃都不会留下僵尸；不阻塞启动或停止 worker。
     let _ = reap_multi_worker(child);
     let instance = CodexMultiInstance {
@@ -2826,6 +2827,7 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         // 多开实例自带 --user-data-dir，与主实例的单实例锁无关，绝不结束主 Codex。
         replace_blocking_main_instance: false,
     };
+    crate::remote_control_worker::register_route();
     let receipt = match codex_plus_launcher::start_with_receipt(launch_options) {
         Ok(receipt) => receipt,
         Err(error) => {
