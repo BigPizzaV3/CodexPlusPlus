@@ -2772,7 +2772,7 @@
                     <div class="codex-plus-row-description" id="codex-plus-${id}-help">${escapeHtml(_codexPlusSettingsL(hint, hintEn))}</div>
                   </div>
                   <div class="codex-plus-inline-number">
-                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy type="number" inputmode="numeric" required min="1" max="${capacity ? 4294967295 : 365}" value="${value}" aria-describedby="codex-plus-${id}-help"${disabled}>
+                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy type="number" inputmode="numeric" required min="${capacity ? 64 : 1}" max="${capacity ? 65536 : 365}" value="${value}" aria-describedby="codex-plus-${id}-help"${disabled}>
                     <span class="codex-plus-inline-number-unit">${capacity ? "MiB" : _codexPlusSettingsL("天", "d")}</span>
                   </div>
                 </div>`;

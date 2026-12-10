@@ -3881,7 +3881,8 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const sections = page.sections();
     assert.match(sections, /data-codex-plus-usage-storage/);
     assert.match(sections, /data-usage-index-bytes/);
-    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*value="2048"/);
+    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*min="64" max="65536" value="2048"/);
+    assert.match(sections, /优先淘汰可重建的归档回放缓存/);
     assert.match(sections, /name="usageHistoryPreciseDays"[^>]*min="1" max="365" value="60"/);
     assert.doesNotMatch(sections, /usageExecutionDetailEnabled/);
     assert.equal(requests.length, 0);
