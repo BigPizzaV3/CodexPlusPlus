@@ -122,6 +122,22 @@ test("source capture failure keeps native creation working and blocks an inaccur
   await assert.rejects(api.source(conversation(), api.state.entries.get("side")), /source unavailable/);
 });
 
+test("slow or hung source capture times out instead of blocking native thread/fork (#3615)", async () => {
+  const { api, context } = harness({ post: () => new Promise(() => {}) });
+  let cleared = false;
+  context.setTimeout = (fn: () => void) => { queueMicrotask(fn); return 42; };
+  context.clearTimeout = () => { cleared = true; };
+  let sends = 0;
+  const result = await api.send({ hostId: "local" }, "thread/fork", { threadId: "parent", ephemeral: true }, async () => {
+    sends += 1;
+    return { thread: { id: "side" } };
+  });
+  assert.equal(result.thread.id, "side");
+  assert.equal(sends, 1, "采源超时后必须放行原生旁支创建");
+  assert.equal(cleared, true);
+  await assert.rejects(api.source(conversation(), api.state.entries.get("side")), /超时/);
+});
+
 test("does not capture remote forks or ordinary provider requests", async () => {
   const { api, calls } = harness();
   let sends = 0;

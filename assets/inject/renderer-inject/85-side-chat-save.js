@@ -9,8 +9,26 @@
     return codexPlusSettings().sideChatSave === true && !globalThis.__codexPlusBuiltinInactive?.has("side-chat-save");
   }
 
-  async function sideChatSource(sourceId, boundary = {}) {
-    const result = await postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+  const sideChatSourceForkTimeoutMs = 3000;
+
+  async function sideChatSource(sourceId, boundary = {}, timeoutMs = 0) {
+    const request = postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+    let result;
+    if (timeoutMs > 0 && typeof setTimeout === "function") {
+      let timer = null;
+      try {
+        result = await Promise.race([
+          request,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Error("读取主会话历史超时")), timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+      }
+    } else {
+      result = await request;
+    }
     if (result?.status !== "ok" || (!result.source_ref && typeof result.content !== "string")) {
       throw Error(result?.message || "无法读取主会话历史");
     }
@@ -40,9 +58,10 @@
     if (!sideChatSaveEnabled() || method !== "thread/fork" || params?.ephemeral !== true) return send();
     let source, error;
     try {
+      // 给分叉前的采源加时间上限：主会话极大或磁盘繁忙时不能卡住原生 thread/fork（#3615）。
       source = await sideChatSource(params.threadId, {
         last_turn_id: params.lastTurnId, before_turn_id: params.beforeTurnId,
-      });
+      }, sideChatSourceForkTimeoutMs);
     } catch (reason) {
       // 采集失败不阻止原生旁支创建；保存时明确报错，不用最新主历史冒充原副本。
       error = reason.message;

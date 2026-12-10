@@ -121,16 +121,17 @@
     style.id = codexPlusProxyStatusStyleId;
     style.dataset.codexPlusExt = codexPlusProxyStatusOwner;
     style.textContent = `
-      #${codexPlusProxyStatusId}{display:flex;align-items:center;justify-content:flex-end;gap:8px;box-sizing:border-box;width:100%;margin:0 0 6px;padding:0 12px;font-size:12px;line-height:17px;color:var(--color-token-text-secondary,rgba(205,205,215,.95));color:color-mix(in srgb,var(--color-token-text-primary,#dfdfdf) 82%,transparent);user-select:none;cursor:default}
+      #${codexPlusProxyStatusId}{display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:8px;box-sizing:border-box;width:100%;height:17px;margin:0 0 6px;padding:0 12px;overflow:hidden;font-size:12px;line-height:17px;color:var(--color-token-text-secondary,rgba(205,205,215,.95));color:color-mix(in srgb,var(--color-token-text-primary,#dfdfdf) 82%,transparent);user-select:none;cursor:default}
       #${codexPlusProxyStatusId}[data-hidden="true"]{display:none}
       #${codexPlusProxyStatusId}[data-idle="true"]{visibility:hidden}
       #${codexPlusProxyStatusId} .codex-plus-proxy-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;background:#f59e0b;box-shadow:0 0 0 0 rgba(245,158,11,.35);animation:codex-plus-proxy-pulse 1.4s ease-out infinite}
       #${codexPlusProxyStatusId}[data-phase="retrying"] .codex-plus-proxy-dot{background:#f97316}
       #${codexPlusProxyStatusId}[data-phase="generating"] .codex-plus-proxy-dot{background:#22c55e}
       #${codexPlusProxyStatusId}[data-phase="waiting"] .codex-plus-proxy-dot{background:#60a5fa}
-      #${codexPlusProxyStatusId} .codex-plus-proxy-phase{font-weight:500;white-space:nowrap}
-      #${codexPlusProxyStatusId} .codex-plus-proxy-meta{opacity:.65;white-space:nowrap;font-variant-numeric:tabular-nums}
-      #${codexPlusProxyStatusId} .codex-plus-proxy-error{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f87171;opacity:.85}
+      #${codexPlusProxyStatusId} .codex-plus-proxy-phase{flex:0 0 auto;font-weight:500;white-space:nowrap}
+      #${codexPlusProxyStatusId} .codex-plus-proxy-meta{min-width:0;overflow:hidden;text-overflow:ellipsis;opacity:.65;white-space:nowrap;font-variant-numeric:tabular-nums}
+      #${codexPlusProxyStatusId} .codex-plus-proxy-error{flex:0 1 auto;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f87171;opacity:.85}
+      #${codexPlusProxyStatusId} [hidden]{display:none}
       @keyframes codex-plus-proxy-pulse{0%{box-shadow:0 0 0 0 rgba(245,158,11,.35)}70%{box-shadow:0 0 0 5px rgba(245,158,11,0)}100%{box-shadow:0 0 0 0 rgba(245,158,11,0)}}
     `;
     document.head?.appendChild(style);
@@ -266,26 +267,31 @@
     if (node.dataset.idle) delete node.dataset.idle;
     node.dataset.phase = phase || "requesting";
     node.setAttribute("aria-label", text.aria);
-    node.replaceChildren();
-    const dot = document.createElement("span");
-    dot.className = "codex-plus-proxy-dot";
-    const phaseNode = document.createElement("span");
-    phaseNode.className = "codex-plus-proxy-phase";
-    phaseNode.textContent = label;
-    node.append(dot, phaseNode);
-    if (meta.length) {
+    // 原地复用固定子节点、只改文本与显隐，避免流式输出期间每秒 replaceChildren 拆建 DOM 触发重排跳动（#3611）。
+    let parts = node._codexPlusParts;
+    if (!parts) {
+      const dot = document.createElement("span");
+      dot.className = "codex-plus-proxy-dot";
+      const phaseNode = document.createElement("span");
+      phaseNode.className = "codex-plus-proxy-phase";
       const metaNode = document.createElement("span");
       metaNode.className = "codex-plus-proxy-meta";
-      metaNode.textContent = meta.join(" · ");
-      node.appendChild(metaNode);
-    }
-    if (lastError) {
       const errorNode = document.createElement("span");
       errorNode.className = "codex-plus-proxy-error";
-      errorNode.textContent = `${text.lastError} ${lastError}`;
-      errorNode.title = lastErrorMessage || lastErrorCode;
-      node.appendChild(errorNode);
+      node.replaceChildren();
+      node.append(dot, phaseNode, metaNode, errorNode);
+      parts = { dot, phaseNode, metaNode, errorNode };
+      node._codexPlusParts = parts;
     }
+    if (parts.phaseNode.textContent !== label) parts.phaseNode.textContent = label;
+    const metaText = meta.join(" · ");
+    parts.metaNode.hidden = !metaText;
+    if (parts.metaNode.textContent !== metaText) parts.metaNode.textContent = metaText;
+    const errorText = lastError ? `${text.lastError} ${lastError}` : "";
+    parts.errorNode.hidden = !errorText;
+    if (parts.errorNode.textContent !== errorText) parts.errorNode.textContent = errorText;
+    const errorTitle = lastError ? (lastErrorMessage || lastErrorCode) : "";
+    if (parts.errorNode.title !== errorTitle) parts.errorNode.title = errorTitle;
   }
 
   /**
