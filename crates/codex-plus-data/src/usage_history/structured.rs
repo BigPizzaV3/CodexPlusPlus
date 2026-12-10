@@ -28,6 +28,7 @@ mod tool_receipts;
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
+const MAX_TERMINAL_RECEIPTS: usize = 2 * MAX_EVENTS;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -2221,6 +2222,7 @@ struct FileState {
     rollout_out_of_order: bool,
     expired_count: Option<((u64, u64, u64), Tokens)>,
     events: Vec<UsageEvent>,
+    terminal_receipt_count: usize,
     calls: HashMap<String, Call>,
     exec_skills: HashMap<String, ExecSkill>,
     exec_polls: HashMap<String, String>,
@@ -3937,6 +3939,10 @@ impl Index {
 }
 
 impl FileState {
+    fn metered_events(&self) -> usize {
+        self.events.len() - self.terminal_receipt_count
+    }
+
     fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
         // 只记录缺口关联到的会话或原始来源；无标识的文件不能撤下其他会话的旧证明。
         sessions.extend(segments::rollout_id(path).map(|rollout| rollout.to_string()));
@@ -4040,11 +4046,13 @@ impl FileState {
         };
         let compressed = path.extension().is_some_and(|ext| ext == "zst");
         let events_before = self.events.len();
+        self.terminal_receipt_count = 0;
         self.events.retain(|event| {
             if event.date >= cutoff
                 || event.terminal_response.is_some()
                     && event.date.succ_opt().is_some_and(|day| day >= cutoff)
             {
+                self.terminal_receipt_count += usize::from(event.terminal_response.is_some());
                 return true;
             }
             if event.terminal_response.is_none()
@@ -4369,7 +4377,7 @@ impl FileState {
                     date,
                 )
             {
-                if self.events.len() >= MAX_EVENTS {
+                if self.terminal_receipt_count >= MAX_TERMINAL_RECEIPTS {
                     self.issues += 1;
                     return;
                 }
@@ -4381,6 +4389,7 @@ impl FileState {
                     )
                 });
                 self.events.push(receipt);
+                self.terminal_receipt_count += 1;
             }
             return;
         }
@@ -4771,7 +4780,7 @@ impl FileState {
             }
             return;
         }
-        if self.events.len() >= MAX_EVENTS {
+        if self.metered_events() >= MAX_EVENTS {
             self.issues += 1;
             return;
         }
