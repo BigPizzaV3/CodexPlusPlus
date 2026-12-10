@@ -48,7 +48,8 @@ function fixture(entry?: Entry) {
     codexThreadScrollKey: "codexThreadScroll", codexThreadScrollVersion: "1",
     codexThreadScrollMaxEntries: 120, codexThreadScrollSaveThrottleMs: 120,
     codexThreadScrollRestoreWindowMs: 3200, codexThreadScrollRestoreDelaysMs: [0, 80, 220],
-    codexThreadScrollUserIntentWindowMs: 1200, codexThreadScrollListenerVersion: "6",
+    codexThreadScrollUserIntentWindowMs: 1200, codexThreadScrollStreamGraceMs: 12000,
+    codexThreadScrollListenerVersion: "6",
     codexThreadScrollAnchorBlocks: "p, pre, li, h1, h2, h3, h4, h5, h6, table, blockquote",
     sessionKey: (id: string) => id,
     currentSessionRef: () => ({ session_id: currentSessionId }),
@@ -67,12 +68,15 @@ function fixture(entry?: Entry) {
   const names = [
     "finiteNonNegativeNumber", "finiteScrollNumber", "validThreadScrollSessionKey",
     "normalizedCodexThreadUuid", "currentThreadScrollSessionId",
+    "markThreadScrollTurnActive", "clearThreadScrollTurnActive", "threadScrollTurnActive",
+    "codexEventThreadKey", "clearThreadScrollRestoreForTurnStart", "scrollerViewportTop",
     "readThreadScrollEntries", "writeThreadScrollEntries", "threadScrollRuntime",
     "clearThreadScrollRestoreTimers", "clearThreadScrollSyncTimers", "clearThreadScrollRestoreLock",
     "cancelThreadScrollRestoreForUserIntent", "userScrollIntentActive", "threadScrollRestoreCancelledForSession",
     "activeThreadScrollRestoreLock", "currentThreadScrollRestoreLock", "threadScrollIsReversed", "threadScrollRange",
     "startThreadScrollRestoreLock", "prepareThreadScrollRestoreLock", "threadScrollTargetTop",
     "threadScrollNearBottom", "threadScrollGuardScroller", "shouldBlockThreadScrollAutobottom",
+    "shouldBlockThreadScrollIntoView",
     "bindThreadScrollListener", "saveThreadScrollPositionNow", "scheduleThreadScrollSave",
     "restoreThreadScrollAfterProgrammaticScroll",
     "restoreThreadScrollPosition", "scheduleThreadScrollRestore", "syncThreadScrollState",
@@ -859,3 +863,162 @@ test("a user scroll before settings load is not overwritten by late restoration"
   assert.equal(scroller.scrollTop, 1500);
   assert.equal(scrollListeners.size, 1);
 });
+
+test("an in-flight turn stops mid-answer restoration from fighting native output scrolling (#3611)", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.markThreadScrollTurnActive();
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(context.threadScrollTurnActive(), true);
+  assert.notEqual(scroller.scrollTop, reading.top, "reading position must not be yanked while the model is streaming");
+});
+
+test("turn completion re-enables restoration of the saved reading position", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.markThreadScrollTurnActive();
+  context.clearThreadScrollTurnActive();
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(context.threadScrollTurnActive(), false);
+  assert.equal(scroller.scrollTop, reading.top);
+});
+
+test("an in-flight turn keeps native bottom-follow unblocked", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  context.markThreadScrollTurnActive();
+  const bottomTop = scroller.scrollHeight - scroller.clientHeight;
+  assert.equal(context.shouldBlockThreadScrollAutobottom(scroller, bottomTop), false, "streaming must never be blocked");
+  assert.equal(context.threadScrollTurnActive(), true);
+});
+
+test("turn activity is isolated per threadId so background turns do not free the foreground thread", () => {
+  const { context, scroller, setSessionId, flushTimers } = fixture(reading);
+  const background = "thread-98765432";
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  context.markThreadScrollTurnActive(background);
+  assert.equal(context.threadScrollTurnActive(background), true);
+  assert.equal(context.threadScrollTurnActive(sessionId), false, "background turn must not leak into the foreground thread");
+  setSessionId(background);
+  assert.equal(context.threadScrollTurnActive(), true, "current-session lookup follows the active thread");
+  setSessionId(sessionId);
+  scroller.scrollTop = reading.top - 300;
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(scroller.scrollTop, reading.top, "foreground restoration still works while a background turn streams");
+  context.clearThreadScrollTurnActive(sessionId);
+  assert.equal(context.threadScrollTurnActive(sessionId), false);
+  assert.equal(context.threadScrollTurnActive(background), true, "clearing one thread must not clear the other");
+});
+
+test("legacy entries without atBottom fall back to bottom proximity like threadScrollTargetTop", () => {
+  const { context, scroller } = fixture({ top: 5000, scrollHeight: 6000, clientHeight: 1000, at: 1 });
+  scroller.scrollHeight = 6000;
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  assert.equal(scroller.scrollTop, 5000, "at-bottom entries without the atBottom field still restore to the bottom");
+});
+
+test("during an active turn even atBottom entries are left to native scrolling", () => {
+  const { context, scroller, flushTimers } = fixture({ top: 5000, scrollHeight: 6000, clientHeight: 1000, at: 1, atBottom: true });
+  scroller.scrollHeight = 6000;
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(scroller.scrollTop, 5000);
+  context.markThreadScrollTurnActive(sessionId);
+  scroller.scrollTop = 1000;
+  context.scheduleThreadScrollRestore(sessionId);
+  flushTimers();
+  assert.equal(scroller.scrollTop, 1000, "the plugin must not keep scrollTo-ing against native output scrolling");
+});
+
+test("starting a new turn clears leftover restore timers of a short previous turn", () => {
+  const { context, scroller, scrollListeners, timers, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(scroller.scrollTop, reading.top);
+  // 短回合已结束、用户滚到别处，导航捕获又排了一轮带 forceRestore 的 syncTimers。
+  scroller.scrollTop = 500;
+  context.scheduleThreadScrollSyncAttempts(true);
+  assert.ok(timers.size > 0, "navigation capture must have queued delayed sync timers");
+  const revisionBefore = context.window.__codexThreadScrollSyncRevision;
+  context.clearThreadScrollRestoreForTurnStart(sessionId);
+  assert.ok((context.window.__codexThreadScrollSyncRevision ?? 0) > (revisionBefore ?? 0),
+    "turn start must invalidate queued sync timers via the revision counter");
+  assert.equal(timers.size, 0, "turn start must clear both restore timers and queued sync timers");
+  assert.equal(context.threadScrollRuntime().restoreLock, null);
+  context.markThreadScrollTurnActive(sessionId);
+  flushTimers();
+  assert.equal(scroller.scrollTop, 500, "cancelled timers must never fire during the new turn");
+  // 用户停留的位置已在 turn 期间保存，completed 后恢复的也是这个位置，而不是旧位置。
+  scroller.scrollTop = 500;
+  for (const listener of scrollListeners) listener();
+  flushTimers();
+  context.clearThreadScrollTurnActive(sessionId);
+  context.syncThreadScrollState(true);
+  flushTimers();
+  assert.equal(scroller.scrollTop, 500, "turn/completed must not yank the page back to the old position");
+});
+
+test("shouldBlockThreadScrollIntoView lets native scrollIntoView follow streaming output", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  const child = { getBoundingClientRect: () => ({ top: 17800, bottom: 17900 }) };
+  scroller.contains = (node: unknown) => node === scroller || node === child;
+  // 恢复锁仍在、当前无 turn：靠近底部的 scrollIntoView 必须被拦截。
+  assert.equal(context.shouldBlockThreadScrollIntoView(child), true,
+    "an element near the bottom is blocked from yanking the reader while no turn is active");
+  context.markThreadScrollTurnActive(sessionId);
+  assert.equal(context.shouldBlockThreadScrollIntoView(child), false, "streaming output relies on native scrollIntoView");
+  context.clearThreadScrollTurnActive(sessionId);
+  context.cancelThreadScrollRestoreForUserIntent(sessionId);
+  assert.equal(context.shouldBlockThreadScrollIntoView(child), false);
+});
+
+test("event bridge wiring keys turn activity by threadId and clears stale restore state on turn start", () => {
+  const { context } = fixture(reading);
+  const start = renderer.indexOf("// 按会话（threadId/conversationId）记录流式输出窗口");
+  const end = renderer.indexOf("codex/turn/completed", start);
+  assert.ok(start >= 0 && end > start, "wiring block must exist in the bundle");
+  const wiring = renderer.slice(start, renderer.indexOf("\n", end) + 1);
+  const handlers = new Map<string, (params: unknown) => void>();
+  const wired = vm.runInContext(`
+    (function (ctx) {
+      ${wiring}
+      return ctx;
+    })
+  `, context);
+  wired({ on: (event: string, handler: (params: unknown) => void) => { handlers.set(event, handler); } });
+  assert.deepEqual([...handlers.keys()], [
+    "codex/turn/started", "codex/item/started", "codex/item/agentMessage/delta",
+    "codex/item/completed", "codex/error", "codex/turn/completed",
+  ]);
+  handlers.get("codex/turn/started")!({ threadId: sessionId });
+  assert.equal(context.threadScrollTurnActive(sessionId), true);
+  handlers.get("codex/item/started")!({ threadId: sessionId });
+  handlers.get("codex/error")!({ threadId: sessionId });
+  assert.equal(context.threadScrollTurnActive(sessionId), true, "tool/reasoning events keep the grace window alive");
+  handlers.get("codex/turn/completed")!({ threadId: sessionId });
+  assert.equal(context.threadScrollTurnActive(sessionId), false);
+  handlers.get("codex/turn/started")!({ conversationId: sessionId });
+  assert.equal(context.threadScrollTurnActive("thread-98765432"), false, "other threads stay untouched");
+});
+

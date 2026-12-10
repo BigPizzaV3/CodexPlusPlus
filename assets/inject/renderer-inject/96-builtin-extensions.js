@@ -287,6 +287,21 @@
     ctx.onScan(() => scheduleThreadScrollSync());
     let enabled = threadScrollRestoreEnabled();
     let disabled = codexPlusBackendSettingsLoaded && codexPlusBackendSettings.codexAppThreadScrollRestore === false;
+    // 按会话（threadId/conversationId）记录流式输出窗口，避免多对话串台：
+    // turn/started 与每个增量/条目事件刷新宽限期，item/started、item/completed、error
+    // 覆盖推理与工具调用阶段（可能远超 12 秒无 agentMessage/delta），turn/completed 立即结束。
+    // 新 turn 开始时清除该会话残留的恢复定时器与恢复锁，防止短回合后残留定时器拽回旧位置。
+    const markTurnActive = (params) => markThreadScrollTurnActive(codexEventThreadKey(params));
+    ctx.on("codex/turn/started", (params) => {
+      const key = codexEventThreadKey(params);
+      clearThreadScrollRestoreForTurnStart(key);
+      markThreadScrollTurnActive(key);
+    });
+    ctx.on("codex/item/started", markTurnActive);
+    ctx.on("codex/item/agentMessage/delta", markTurnActive);
+    ctx.on("codex/item/completed", markTurnActive);
+    ctx.on("codex/error", markTurnActive);
+    ctx.on("codex/turn/completed", (params) => clearThreadScrollTurnActive(codexEventThreadKey(params)));
     const onSettings = () => {
       const nextEnabled = threadScrollRestoreEnabled();
       if (enabled && !nextEnabled) {
