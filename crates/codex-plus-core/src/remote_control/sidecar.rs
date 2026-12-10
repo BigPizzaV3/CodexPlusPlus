@@ -233,12 +233,12 @@ impl Sidecar {
             .and_then(Value::as_str)
             .context("thread/start 没有返回会话 ID")?
             .to_string();
+        if project_id.is_some() && started["thread"]["projectId"].as_str() != project_id {
+            self.release(&thread_id).await.context("原生 Codex 未确认新会话的项目归属，且无法释放会话")?;
+            bail!("原生 Codex 未确认新会话的项目归属");
+        }
         self.call("thread/name/set", json!({ "threadId": thread_id, "name": name })).await?;
         self.release(&thread_id).await?;
-        anyhow::ensure!(
-            project_id.is_none() || started["thread"]["projectId"].as_str() == project_id,
-            "原生 Codex 未确认新会话的项目归属"
-        );
         Ok(thread_id)
     }
 
