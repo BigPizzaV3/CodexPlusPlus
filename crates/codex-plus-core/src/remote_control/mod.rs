@@ -531,7 +531,12 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
         Ok(Ok((port, lan_port))) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_control.started",
-                json!({ "port": port, "preferredPort": options.port, "lanPort": lan_port }),
+                json!({
+                    "port": port,
+                    "preferredPort": options.port,
+                    "lanPort": lan_port,
+                    "preferredLanPort": options.lan.as_ref().map(|lan| lan.port),
+                }),
             );
             hosts.web = Some(Running { options, port, lan_port, stop: stop_tx, thread });
             set_last_error(None);
