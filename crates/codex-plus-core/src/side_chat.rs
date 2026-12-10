@@ -29,6 +29,64 @@ fn local_only(payload: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 轻量行视图：只解析时间戳与分叉边界用到的三个小字段，跳过庞大的消息正文与工具输出，
+/// 避免几小时的长主会话在开侧聊时把整份 JSONL 反序列化成几十 MB 的 `serde_json::Value` 树（#3615）。
+#[derive(serde::Deserialize)]
+struct SnapshotRow {
+    timestamp: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    payload: Option<SnapshotPayload>,
+}
+
+#[derive(serde::Deserialize)]
+struct SnapshotPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    turn_id: Option<String>,
+}
+
+fn parse_snapshot_rows(content: &str) -> anyhow::Result<Vec<SnapshotRow>> {
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).context("主会话包含不完整的历史记录，请稍后重试"))
+        .collect()
+}
+
+fn trim_snapshot_rows(rows: &mut Vec<SnapshotRow>, boundary: &Value) -> anyhow::Result<()> {
+    let last = boundary.get("last_turn_id").and_then(Value::as_str);
+    let before = boundary.get("before_turn_id").and_then(Value::as_str);
+    if last.is_some() && before.is_some() {
+        bail!("不能同时指定两个分叉边界");
+    }
+    if let Some(boundary) = last.or(before) {
+        let start = rows
+            .iter()
+            .position(|r| {
+                r.kind.as_deref() == Some("event_msg")
+                    && r.payload.as_ref().and_then(|p| p.kind.as_deref()) == Some("task_started")
+                    && r.payload.as_ref().and_then(|p| p.turn_id.as_deref()) == Some(boundary)
+            })
+            .context("找不到主会话的分叉边界")?;
+        let end = if before.is_some() {
+            start
+        } else {
+            rows.iter()
+                .enumerate()
+                .skip(start + 1)
+                .find(|(_, r)| {
+                    r.kind.as_deref() == Some("event_msg")
+                        && r.payload.as_ref().and_then(|p| p.kind.as_deref())
+                            == Some("task_started")
+                })
+                .map_or(rows.len(), |(index, _)| index)
+        };
+        rows.truncate(end);
+    }
+    Ok(())
+}
+
 /// 在创建旁支前固定主历史的截止位置与校验值；全文留在本地，不经过页面往返。
 pub fn source_snapshot(home: &Path, payload: &Value) -> anyhow::Result<Value> {
     local_only(payload)?;
@@ -38,14 +96,34 @@ pub fn source_snapshot(home: &Path, payload: &Value) -> anyhow::Result<Value> {
         "byte_length": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes)),
         "last_turn_id": payload.get("last_turn_id"), "before_turn_id": payload.get("before_turn_id"),
     });
-    let mut rows = parse_rows(std::str::from_utf8(&bytes).context("会话文件不是有效的 UTF-8")?)?;
-    trim_source_rows(&mut rows, &source_ref)?;
+    let mut rows =
+        parse_snapshot_rows(std::str::from_utf8(&bytes).context("会话文件不是有效的 UTF-8")?)?;
+    trim_snapshot_rows(&mut rows, &source_ref)?;
     let mut result = json!({"status":"ok", "source_id":source_id, "source_ref":source_ref});
+    // Codex 26.1201 起页面在旁支出现时补采，只需要知道主历史最新一行的时间（毫秒），不传整份时间集合。
+    // 任一行缺时间或解析失败都回 null，由页面按「无法确认」处理。
+    if payload["latest_timestamp"] == true {
+        let mut latest = None;
+        let mut complete = true;
+        for row in &rows {
+            match row.timestamp.as_deref().and_then(|value| {
+                time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            }) {
+                Some(at) => latest = latest.max(Some(at)),
+                None => complete = false,
+            }
+        }
+        result["latest_timestamp_ms"] = match latest.filter(|_| complete) {
+            Some(at) => json!((at.unix_timestamp_nanos() / 1_000_000) as i64),
+            None => Value::Null,
+        };
+    }
     // 仅恢复旧旁支时需要时间校验，不把整份历史发给页面。
     if payload["check_timestamps"] == true {
         result["timestamps"] = json!(
             rows.iter()
-                .map(|row| row["timestamp"].as_str())
+                .map(|row| row.timestamp.as_deref())
                 .collect::<HashSet<_>>()
         );
     }

@@ -32,6 +32,20 @@
   /** 中间件链名 → 中间件数组，按 order、再按注册先后排序。 */
   const codexPlusExtensionInterceptors = new Map();
   let codexPlusExtensionInterceptorSeq = 0;
+
+  /**
+   * `codex/exchange` 挂在页面里 app-server 请求客户端的 sendRequest 补丁上。Codex 26.1201 起（rspack 分块）
+   * 请求在宿主进程里发出、不经过页面，这条链不会再被调用；只有 RPC 层的 `codex/request` 还拦得到。
+   * 在新版上注册时给第三方拓展记一条错误，免得作者以为挂上了。内置的侧聊保存在新版另有补采路径，不提示。
+   */
+  function codexPlusWarnRetiredExchange(scriptKey) {
+    if (!scriptKey || String(scriptKey).startsWith("builtin:") || typeof codexRspackRuntime !== "function") return;
+    void Promise.resolve().then(() => codexRspackRuntime()).then((runtime) => {
+      if (!runtime) return;
+      codexPlusMarkExtensionFailure(scriptKey,
+        "codex/exchange 在 Codex 26.1201 及更新版本上不再生效（请求不经过页面），请改用 codex/request");
+    }).catch(() => {});
+  }
   /** 存活的拓展实例，供诊断查看。 */
   const codexPlusExtensionInstances = new Set();
 
@@ -271,8 +285,23 @@
   // app-shared-*，导出名每次构建都变。旧逻辑只按块名和数字分块找，全部落空后报
   // 「版本不兼容」。改为按能力识别：遍历候选 ESM 块的全部导出，认「scope.get 出来的
   // 值带 forHost」的那一个。块名只做排序提示，不影响正确性。
-  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "chatg"];
-  const codexPlusAppServerModuleScanLimit = 16;
+  const codexPlusAppServerModuleHints = ["app-shared-", "app-initial-", "app-main-", "app-primary-", "index.client-", "index-", "main-", "chatg"];
+  const codexPlusAppServerModuleScanLimit = 32;
+
+  function codexPlusFallbackNativeHostClient(hostId) {
+    if (typeof window === "undefined") return null;
+    const registry = window.__codexPlusNativeHostClients;
+    if (!(registry instanceof Map)) return null;
+    const entry = registry.get(hostId);
+    if (!entry || entry.getterBound) return null;
+    const client = entry.ref?.deref?.();
+    if (!client || client.disposed === true || typeof client.sendRequest !== "function") {
+      registry.delete(hostId);
+      return null;
+    }
+    if (typeof client.hostId === "string" && client.hostId !== hostId) return null;
+    return client;
+  }
 
   function codexPlusAppServerModuleRank(url) {
     const name = (url.split("/").pop() || "").toLowerCase();
@@ -324,7 +353,11 @@
         scope = codexPlusFindAppScope();
       }
     }
-    if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
+    if (!scope) {
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("Codex 界面还没准备好，稍后再试");
+    }
     const managerFrom = (atom) => {
       try {
         const manager = scope.get(atom);
@@ -335,7 +368,33 @@
     };
     let manager = codexPlusManagerAtom ? managerFrom(codexPlusManagerAtom) : null;
     if (!manager) {
-      // 优先按能力识别：遍历 ESM 块导出，认 scope.get 出来带 forHost 的值。
+      // rspack 版（26.1201+）和旧版 webpack 数字分块（2.6.2 及更早）：从运行时的已初始化模块缓存里，
+      // 只在工厂源码带 manager 报错文案的模块中找原子（不对任意导出盲调 scope.get）。
+      // 26.1201 的 manager 是跨进程 RPC stub，forHost 返回的客户端同样是 stub，下游按 stub 使用。
+      const runtime = await codexRspackRuntime();
+      const modules = runtime ? codexRspackModulesWithSource(runtime, (source) =>
+        source.includes("AppServerManager RPC is unavailable for hostId:") && source.includes(".forHost(")) : [];
+      for (const { exports } of modules) {
+        let values = [];
+        try {
+          values = Object.values(exports);
+        } catch {
+          continue;
+        }
+        for (const value of values) {
+          // 原子是对象；函数导出（如 V(scope, hostId)）交给 scope.get 可能被当成派生计算执行，跳过。
+          if (!value || typeof value !== "object") continue;
+          manager = managerFrom(value);
+          if (manager) {
+            codexPlusManagerAtom = value;
+            break;
+          }
+        }
+        if (manager) break;
+      }
+    }
+    if (!manager) {
+      // 旧版 ESM 分块：按能力识别，遍历候选块的导出，认 scope.get 出来带 forHost 的值。
       const found = await codexPlusFindManagerByCapability(scope, managerFrom);
       if (found.manager) {
         manager = found.manager;
@@ -347,32 +406,8 @@
         });
       }
     }
-    if (!manager) {
-      // 回退：旧版 webpack 数字分块（兼容 2.6.2 及更早）。
-      const entries = Array.from(document.scripts || []).map((script) => script.src)
-        .filter((url) => /\/assets\/\d+\.[a-f\d]+\.js$/.test(url));
-      for (const url of entries) {
-        const runtime = (await import(url)).__webpack_require__;
-        if (!runtime?.c || !runtime?.m) continue;
-        for (const [key, factory] of Object.entries(runtime.m)) {
-          if (typeof factory !== "function" || !runtime.c[key]) continue;
-          const source = Function.prototype.toString.call(factory);
-          if (!source.includes("AppServerManager RPC is unavailable for hostId:") || !source.includes(".forHost(")) continue;
-          for (const value of Object.values(runtime.c[key].exports || {})) {
-            if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
-            manager = managerFrom(value);
-            if (manager) {
-              codexPlusManagerAtom = value;
-              break;
-            }
-          }
-          if (manager) break;
-        }
-        if (manager) break;
-      }
-    }
-    if (!manager) {
-      // 最后回退：只试 app-initial-（旧版 ESM 布局）。
+    if (!manager && !(await codexRspackRuntime())) {
+      // 最后回退：只试 app-initial-（旧版 ESM 布局）。rspack 版拿到的是整袋导出，不能逐个 scope.get。
       const module = await loadOptionalCodexAppModule("app-initial-");
       for (const value of Object.values(module || {})) {
         if (!value || (typeof value !== "object" && typeof value !== "function")) continue;
@@ -383,7 +418,13 @@
         }
       }
     }
-    if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    if (!manager) {
+      // 原型补丁（70-model-catalog）已在首次请求时把存活的原生 AppServerClient 记入注册表：
+      // 旧版 Codex 若分块命名/数量变化导致扫不到 manager 原子，直接复用已捕获的原生客户端（issue #3577）。
+      const fallback = codexPlusFallbackNativeHostClient(hostId);
+      if (fallback) return fallback;
+      throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    }
     // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
     codexPlusLastAppScope = scope;
     const client = manager.forHost(hostId);
@@ -414,7 +455,7 @@
     if (state.pending || state.handle || Date.now() < state.retryAt) return state.pending;
     state.pending = (async () => {
       const client = await codexPlusAppServerClient("local");
-      if (!codexPerModelContextEnabled()) return;
+      if (!codexPerModelContextEnabled() || typeof client?.subscribe !== "function") return;
       const subscription = client.subscribe({
         type: "notification",
         key: { hostId: "local" },
@@ -1543,6 +1584,7 @@
         const chain = [...(codexPlusExtensionInterceptors.get(name) || []), item];
         chain.sort((left, right) => left.order - right.order || left.seq - right.seq);
         codexPlusExtensionInterceptors.set(name, chain);
+        if (name === "codex/exchange") codexPlusWarnRetiredExchange(scriptKey);
         return track(() => {
           const rest = (codexPlusExtensionInterceptors.get(name) || []).filter((entry) => entry !== item);
           if (rest.length) codexPlusExtensionInterceptors.set(name, rest);

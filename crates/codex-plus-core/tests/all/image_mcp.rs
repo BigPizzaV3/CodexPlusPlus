@@ -101,9 +101,13 @@ fn entry_points_at_this_program_state_dir_and_agent() {
 #[test]
 fn launch_arguments_are_validated() {
     let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
-    let parsed = image_mcp::parse_args(&args(&["--agent", "grok", "--state-dir", "/tmp/state"])).unwrap();
+    // 必须是真正的绝对路径：Windows 上 `/tmp/state` 没有盘符，`Path::is_absolute()` 为假。
+    let state = std::env::temp_dir().join("cpx-state");
+    let state_text = state.to_string_lossy().into_owned();
+    let argv = args(&["--agent", "grok", "--state-dir", state_text.as_str()]);
+    let parsed = image_mcp::parse_args(&argv).unwrap();
     assert_eq!(parsed.agent, ToolId::Grok);
-    assert_eq!(parsed.state_dir, PathBuf::from("/tmp/state"));
+    assert_eq!(parsed.state_dir, state);
     assert_eq!(image_mcp::parse_args(&[]).unwrap().agent, ToolId::Claude);
     for bad in [
         &["--state-dir"][..],

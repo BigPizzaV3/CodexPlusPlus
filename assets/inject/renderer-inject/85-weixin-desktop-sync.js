@@ -55,33 +55,18 @@
     const hasKeys = (value) => value && typeof value === "object"
       && typeof value.APP_SERVER_PROJECT_ID_BY_LEGACY_PROJECT_ID_BY_HOST === "string"
       && typeof value.THREAD_PROJECT_ASSIGNMENTS === "string";
-    const legacy = Object.values(await loadOptionalCodexAppModule("app-shared-") || {});
-    const services = legacy.filter(hasCatalog);
-    const keys = legacy.filter(hasKeys);
-    const clients = legacy.filter((value) => typeof value === "function"
-      && Object.hasOwn(value, "prototype") && Object.hasOwn(value, "getInstance")
-      && typeof value.getInstance === "function"
-      && ["post", "sendRequest", "onFetchResponse", "cancelStream"]
-        .every((method) => typeof value.prototype?.[method] === "function"));
-    if (services.length === 1 && keys.length === 1 && clients.length === 1) {
-      return {
-        services: services[0], keys: keys[0], rspack: false,
-        readState: async (key) => {
-          const response = await clients[0].getInstance().post("vscode://codex/get-global-state", JSON.stringify({ key }));
-          if (!response?.body || !Object.hasOwn(response.body, "value")) throw Error("原生状态暂不可读");
-          return response.body.value;
-        },
-      };
-    }
-    // Rspack 的服务通过已初始化的模块缓存导出。不运行模块工厂，也不依赖哈希或压缩 ID。
-    for (const { src } of document.querySelectorAll('script[type="module"][src]')) {
-      if (!/^app:\/\/-\/assets\/\d+\.[a-f\d]+\.js$/.test(src)) continue;
-      const { __webpack_require__: runtime } = await import(src);
-      if (!runtime?.c) continue;
-      const modules = Object.values(runtime.c).map(({ exports }) => exports);
-      const hosts = modules.filter((module) => module && Object.hasOwn(module, "appServices")
-        && Object.hasOwn(module, "setAppServices") && hasCatalog(module.appServices));
-      if (hosts.length !== 1) continue;
+    // Rspack（26.1201+）的服务通过已初始化的模块缓存导出。不运行模块工厂，也不依赖哈希或压缩 ID。
+    // 先走这条：模块袋里也有旧版那几样形状，落进下面的旧分支会改用已失效的 vscode:// 状态接口。
+    const runtime = await codexRspackRuntime();
+    if (runtime) {
+      const hosts = codexRspackModuleExports(runtime).filter((module) => {
+        try {
+          return Object.hasOwn(module, "appServices") && Object.hasOwn(module, "setAppServices") && hasCatalog(module.appServices);
+        } catch {
+          return false;
+        }
+      });
+      if (hosts.length !== 1) throw Error("原生会话目录暂不可用");
       const services = hosts[0].appServices;
       const keys = {
         APP_SERVER_PROJECT_ID_BY_LEGACY_PROJECT_ID_BY_HOST: "app-server-project-id-by-legacy-project-id-by-host",
@@ -98,6 +83,24 @@
           const state = await services.applicationState.read(key);
           if (!Object.hasOwn(state, "value")) throw Error("原生状态暂不可读");
           return state.value;
+        },
+      };
+    }
+    const legacy = Object.values(await loadOptionalCodexAppModule("app-shared-") || {});
+    const services = legacy.filter(hasCatalog);
+    const keys = legacy.filter(hasKeys);
+    const clients = legacy.filter((value) => typeof value === "function"
+      && Object.hasOwn(value, "prototype") && Object.hasOwn(value, "getInstance")
+      && typeof value.getInstance === "function"
+      && ["post", "sendRequest", "onFetchResponse", "cancelStream"]
+        .every((method) => typeof value.prototype?.[method] === "function"));
+    if (services.length === 1 && keys.length === 1 && clients.length === 1) {
+      return {
+        services: services[0], keys: keys[0], rspack: false,
+        readState: async (key) => {
+          const response = await clients[0].getInstance().post("vscode://codex/get-global-state", JSON.stringify({ key }));
+          if (!response?.body || !Object.hasOwn(response.body, "value")) throw Error("原生状态暂不可读");
+          return response.body.value;
         },
       };
     }

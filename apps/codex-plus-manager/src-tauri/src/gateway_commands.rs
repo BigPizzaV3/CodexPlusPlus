@@ -970,10 +970,13 @@ fn respond<T>(
 }
 
 /// 共享供应商或路由组变了：开着的 Agent 重写配置，让它的模型列表跟上。重写失败只记日志。
+///
+/// 走合并版：模型多时单轮较慢，一次保存又会连带好几处触发，重叠的请求直接并进
+/// 正在跑的那一轮，不再各自占一个阻塞线程（#3599）。
 fn refresh_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     notify_settings_changed();
     if result.is_ok()
-        && let Err(error) = apply::refresh_enabled(&context())
+        && let Err(error) = apply::refresh_enabled_coalesced(&context())
     {
         let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
             "gateway.refresh_agents_failed",
@@ -4285,7 +4288,8 @@ pub fn start_from_saved_state() {
         return;
     };
     let ctx = ApplyContext::default_paths(port);
-    let result = if gateway.restore_on_exit || gateway.restored_at_exit {
+    // 启动默认不改写 Agent 配置：仅在上次退出/更新前实际还原过直连时接回，其余情况只在端口变化时更新。
+    let result = if gateway.restored_at_exit {
         apply::reapply_enabled(&ctx)
     } else {
         apply::reapply_if_port_changed(&ctx)
@@ -4299,7 +4303,7 @@ pub fn start_from_saved_state() {
     }
 }
 
-/// 管理器退出时：用户要求的话（默认开）把走网关的 Agent 恢复成直连。
+/// 管理器退出时：用户要求的话（默认关）把走网关的 Agent 恢复成直连。
 pub fn restore_for_exit() {
     let settings = SettingsStore::default().load().unwrap_or_default();
     if let Err(error) = apply::restore_all_for_exit(&context(), &settings, false) {

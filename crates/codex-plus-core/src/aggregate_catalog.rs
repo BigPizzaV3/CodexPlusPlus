@@ -1124,7 +1124,22 @@ fn official_fast_defaults() -> &'static Map<String, Value> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 测试用：本线程已经建了几次成员目录。用来守住「一份模型列表里一个成员只建一次」，
+    /// 也就是接线不再按模型数把目录整份重建（#3574）。
+    static MEMBER_CATALOG_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 测试用：本线程到目前为止建了几次成员目录。
+#[cfg(test)]
+pub(crate) fn member_catalog_builds() -> usize {
+    MEMBER_CATALOG_BUILDS.with(|count| count.get())
+}
+
 pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Value> {
+    #[cfg(test)]
+    MEMBER_CATALOG_BUILDS.with(|count| count.set(count.get() + 1));
     let entries = profile_catalog_entries(profile)?;
     if entries.is_empty() {
         return Ok(json!({ "models": [] }));

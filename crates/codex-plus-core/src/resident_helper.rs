@@ -137,7 +137,8 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                 let mut scripts_revision = revision();
                 let mut models_revision = crate::gateway::store::discovered_models_revision();
                 let _ = ready_tx.send(Ok(()));
-                // 首次扫描也刷新，以追上 helper 停止期间发生的拓展变化。
+                // 启动时先记录拓展基线，不主动改写 Agent 配置；
+                // 仅在运行期拓展脚本或发现模型实际变化时再刷新已接入且未漂移的 Agent。
                 let mut providers = None;
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 tokio::pin!(stop_rx);
@@ -152,9 +153,11 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                                 let result = tokio::task::spawn_blocking(move || {
                                     let current = crate::gateway::store::GatewaySettings::default()
                                         .with_extension_providers().providers;
-                                    if previous.as_ref() != Some(&current) {
+                                    if let Some(prev) = previous.as_ref()
+                                        && prev != &current
+                                    {
                                         let context = crate::gateway::apply::ApplyContext::default_paths(port);
-                                        crate::gateway::apply::refresh_enabled(&context)?;
+                                        crate::gateway::apply::refresh_enabled_coalesced(&context)?;
                                     }
                                     anyhow::Ok(current)
                                 }).await;

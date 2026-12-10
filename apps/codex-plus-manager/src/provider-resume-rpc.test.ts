@@ -663,18 +663,28 @@ describe("provider preparation", () => {
     const source = fragment("91-extension-runtime.js");
     const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
       source.indexOf("  /** 把 append")).replaceAll("await import(url)", "await importModule(url)");
+    const menu = fragment("20-menu.js");
+    const modulesWithSource = new Function(`${menu.slice(menu.indexOf("  function codexRspackModulesWithSource("),
+      menu.indexOf("  // RPC stub"))}\nreturn codexRspackModulesWithSource;`)();
     const atom = {};
     const manager = { forHost: (hostId: string) => ({ hostId }) };
+    // getter 函数导出（26.1201 的 V(scope, hostId)）不能交给 scope.get，否则会被当成派生计算执行。
+    const getter = () => assert.fail("function exports must not be passed to scope.get");
+    const runtime = { m: { fixture: function () {
+      throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
+    } }, c: { fixture: { exports: { getter, atom } } } };
     const discover = new Function("codexPlusFindAppScope", "document", "importModule",
       "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "codexRspackRuntime", "codexRspackModulesWithSource",
       `let codexPlusManagerAtom = null; ${body}\nreturn codexPlusAppServerClient;`)(
-      () => ({ get: (candidate: unknown) => candidate === atom ? manager : null }),
-      { scripts: [{ src: "https://fixture/assets/123.abc123.js" }] },
-      async () => ({ __webpack_require__: { m: { fixture: function () {
-        throw new Error("AppServerManager RPC is unavailable for hostId: .forHost(");
-      } }, c: { fixture: { exports: { atom } } } } }),
+      () => ({ get: (candidate: unknown) => {
+        if (typeof candidate === "function") candidate();
+        return candidate === atom ? manager : null;
+      } }),
+      { scripts: [] },
+      async () => assert.fail("rspack chunks must resolve before scanning ESM assets"),
       () => { assert.fail("numeric chunks must resolve before the legacy fallback"); },
-      () => [], () => {});
+      () => [], () => {}, async () => runtime, modulesWithSource);
     assert.deepEqual(await discover("local"), { hostId: "local" });
   });
 

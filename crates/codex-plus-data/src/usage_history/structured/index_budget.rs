@@ -123,6 +123,7 @@ pub(super) struct Budget {
     used: Usage,
     pub(super) read_left: u64,
     pub(super) source_left: u64,
+    reader_limit: usize,
     memory_limit: usize,
     execution_limit: usize,
     event_limit: usize,
@@ -135,6 +136,7 @@ impl Budget {
             used: Usage::default(),
             read_left: MAX_ROUND_BYTES,
             source_left: MAX_ROUND_BYTES,
+            reader_limit: 1,
             memory_limit: MAX_RETAINED_BYTES,
             execution_limit: MAX_EXECUTION_BYTES,
             event_limit: MAX_EVENTS,
@@ -144,6 +146,15 @@ impl Budget {
             budget.replace(Usage::default(), Usage::of(state));
         }
         budget
+    }
+
+    pub(super) fn checkpoint_slot<'a>(&self, parked: impl Iterator<Item = &'a FileState>) -> Self {
+        let mut slot = Self::new(parked).token_only();
+        // 暂停的历史读取器仍计入内存，另一名额用于实时追加。
+        slot.reader_limit = 2;
+        slot.read_left = self.read_left;
+        slot.source_left = self.source_left;
+        slot
     }
 
     pub(super) fn replace(&mut self, before: Usage, after: Usage) {
@@ -226,7 +237,7 @@ impl Budget {
     }
 
     pub(super) fn can_open(&self, state: &FileState) -> bool {
-        self.used.readers == 0
+        self.used.readers < self.reader_limit
             && self.can_read(state)
             && self.source_left > 0
             && self.memory_left(state) > CURSOR_BYTES + LINE_OVERHEAD

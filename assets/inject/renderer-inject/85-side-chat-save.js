@@ -9,8 +9,26 @@
     return codexPlusSettings().sideChatSave === true && !globalThis.__codexPlusBuiltinInactive?.has("side-chat-save");
   }
 
-  async function sideChatSource(sourceId, boundary = {}) {
-    const result = await postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+  const sideChatSourceForkTimeoutMs = 3000;
+
+  async function sideChatSource(sourceId, boundary = {}, timeoutMs = 0) {
+    const request = postJson("/side-chat/source", { host_id: "local", source_id: sourceId, ...boundary });
+    let result;
+    if (timeoutMs > 0 && typeof setTimeout === "function") {
+      let timer = null;
+      try {
+        result = await Promise.race([
+          request,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Error("读取主会话历史超时")), timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+      }
+    } else {
+      result = await request;
+    }
     if (result?.status !== "ok" || (!result.source_ref && typeof result.content !== "string")) {
       throw Error(result?.message || "无法读取主会话历史");
     }
@@ -40,9 +58,10 @@
     if (!sideChatSaveEnabled() || method !== "thread/fork" || params?.ephemeral !== true) return send();
     let source, error;
     try {
+      // 给分叉前的采源加时间上限：主会话极大或磁盘繁忙时不能卡住原生 thread/fork（#3615）。
       source = await sideChatSource(params.threadId, {
         last_turn_id: params.lastTurnId, before_turn_id: params.beforeTurnId,
-      });
+      }, sideChatSourceForkTimeoutMs);
     } catch (reason) {
       // 采集失败不阻止原生旁支创建；保存时明确报错，不用最新主历史冒充原副本。
       error = reason.message;
@@ -55,13 +74,15 @@
 
   function sideChatTurns(conversation) {
     const history = conversation.turnHistory;
-    if (history?.kind === "canonical" && history.history.isComplete !== true) {
+    // 旧版包一层 { kind: "canonical", history }；26.1201 起 RPC 快照里 turnHistory 直接就是历史对象。
+    const canonical = history?.kind === "canonical" ? history.history
+      : Array.isArray(history?.islands) && history.entitiesByKey ? history : null;
+    if (canonical && canonical.isComplete !== true) {
       throw Error("旁支历史尚未完整加载，暂不能保存");
     }
     if (conversation.turnsPagination?.hasLoadedOldest === false) {
       throw Error("旁支历史尚未完整加载，暂不能保存");
     }
-    const canonical = history?.kind === "canonical" ? history.history : null;
     const cached = canonical
       ? canonical.islands.flatMap(island => island.entries.map(entry => canonical.entitiesByKey[entry.value]).filter(Boolean))
       : [];
@@ -82,9 +103,106 @@
     return turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items }));
   }
 
+  // Codex 26.1201 起（rspack）会话管理器挪到 RPC 另一侧：没有 getForHostId 注册表，渲染进程里拿不到本地 manager。
+  // 改用原生取管理器的入口 V(scope, hostId)（与原生 setThreadGoal 等调用同一个），返回跨进程 RPC stub，
+  // 方法都要 await，hostId 也不是字符串。这里包成一个和旧 manager 同名方法的适配器，保存流程两边共用。
+  function sideChatRpcGetter(runtime) {
+    if (sideChatSaveState.rpcGetter) return sideChatSaveState.rpcGetter;
+    const marker = "AppServerManager RPC is unavailable for hostId:";
+    const candidates = new Set();
+    for (const { exports } of codexRspackModulesWithSource(runtime, source => source.includes(marker))) {
+      let keys = [];
+      try { keys = Object.keys(exports); } catch { continue; }
+      for (const key of keys) {
+        let value, text = "";
+        try { value = exports[key]; } catch { continue; }
+        if (typeof value !== "function") continue;
+        try { text = Function.prototype.toString.call(value); } catch { continue; }
+        // 原生 getter 是千把字的小函数；同模块里的 manager 工厂、类定义体量大得多。
+        if (text.length < 4000 && text.includes(".forHost(") && text.includes(marker)) candidates.add(value);
+      }
+    }
+    if (candidates.size !== 1) return null;
+    sideChatSaveState.rpcGetter = candidates.values().next().value;
+    return sideChatSaveState.rpcGetter;
+  }
+
+  function sideChatAppScope() {
+    const cached = sideChatSaveState.scope?.deref();
+    if (cached) return cached;
+    const stack = [window.__codexRoot?._internalRoot?.current], seen = new Set();
+    while (stack.length && seen.size < 50000) {
+      const fiber = stack.pop();
+      if (!fiber || seen.has(fiber)) continue;
+      seen.add(fiber);
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
+      for (let hook = fiber.memoizedState, count = 0; hook && count++ < 2000; hook = hook.next) {
+        const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
+        if (typeof scope?.get === "function" && scope.scope?.__scopeBrand === "AppScope") {
+          sideChatSaveState.scope = new WeakRef(scope);
+          return scope;
+        }
+      }
+    }
+    return null;
+  }
+
+  function sideChatRpcManager(stub) {
+    // 项目归属走宿主服务 threadProjectAssignments（原生 fork 登记归属用的同一个）；
+    // 归属是 { assignment, projectless } 成员关系，项目会话和「此计算机」会话都要照搬。
+    const memberships = async () => {
+      const host = await codexHostServices();
+      const store = Object.hasOwn(host, "threadProjectAssignments") ? host.threadProjectAssignments : null;
+      if (!store) throw Error("当前 Codex 版本无法登记项目归属，原旁支已保留");
+      return store;
+    };
+    const readMembership = async (store, id) => {
+      const value = await store.readMemberships();
+      if (!value || typeof value.assignments !== "object" || !Array.isArray(value.projectlessThreadIds)) {
+        throw Error("当前 Codex 版本无法读取项目归属，原旁支已保留");
+      }
+      return { assignment: value.assignments[id] ?? null, projectless: value.projectlessThreadIds.includes(id) };
+    };
+    return {
+      rpc: true,
+      getConversation: id => stub.getConversation(id),
+      getThreadExecutionState: id => stub.getThreadExecutionState(id),
+      sendRequest: (method, params) => stub.sendRequest(method, params),
+      setThreadTitle: (id, title) => stub.setThreadTitle(id, title),
+      refreshRecentConversations: () => stub.refreshRecentConversations(),
+      // 分叉命名只用到 id / forkedFromId / title；原生也是用这份清单给分叉编号。
+      async getRecentConversations() {
+        const entries = await stub.getForkTitleEntries();
+        return [...new Map((Array.isArray(entries) ? entries : [])
+          .map(entry => [entry.conversationId, { id: entry.conversationId, forkedFromId: entry.forkedFromId, title: entry.title }]))
+          .values()];
+      },
+      getThreadProjectAssignment: async id => readMembership(await memberships(), id),
+      async saveThreadMembership(id, membership) {
+        const store = await memberships();
+        if (membership.assignment) await store.setAssignment({ threadId: id, assignment: membership.assignment });
+        if (membership.projectless) await store.setProjectless({ threadId: id, projectless: true });
+        const actual = await readMembership(store, id);
+        if (actual.projectless !== membership.projectless
+          || actual.assignment?.projectKind !== membership.assignment?.projectKind
+          || actual.assignment?.projectId !== membership.assignment?.projectId) {
+          throw Error("新会话的项目归属校验失败，原旁支已保留");
+        }
+      },
+    };
+  }
+
   async function sideChatManager() {
     const cached = sideChatSaveState.manager?.deref();
     if (cached && cached.requestClient?.disposed !== true) return cached;
+    const runtime = typeof codexRspackRuntime === "function" ? await codexRspackRuntime() : null;
+    if (runtime) {
+      const getter = sideChatRpcGetter(runtime), scope = getter && sideChatAppScope();
+      if (!scope) throw Error("当前 Codex 版本的旁支接口尚未就绪");
+      // stub 断线后会换新的，每次现取；V 和 scope 可以缓存。
+      return sideChatRpcManager(getter(scope, "local"));
+    }
     if (sideChatSaveState.resolving) return sideChatSaveState.resolving;
     sideChatSaveState.resolving = (async () => {
       const module = await loadOptionalCodexAppModule("app-shared-");
@@ -117,7 +235,42 @@
     return sideChatSaveState.resolving;
   }
 
+  // 26.1201 起请求不再经过渲染进程，codex/exchange 看不到原生 thread/fork，只能在旁支标签出现时补采。
+  // 原生旁支分叉不带轮次边界（复制分叉那一刻的整份主历史），所以这里不截轮次，固定此刻的主历史长度和校验值，
+  // 再要求每一行都不晚于旁支创建时间（createdAt 按秒取整，放宽到同一秒内）：主会话之后的新内容会让采集失败，
+  // 保存时明确报错，不用更新过的主历史冒充原副本。
+  function captureSideChatSource(conversation) {
+    const id = conversation.id;
+    if (sideChatSaveState.entries.has(id)) return;
+    const entry = {};
+    sideChatSaveState.entries.set(id, entry);
+    // 旁支关闭的通知同样看不到，只按数量淘汰最早且不在保存中的记录。
+    for (const [key, value] of sideChatSaveState.entries) {
+      if (sideChatSaveState.entries.size <= 64) break;
+      if (key !== id && !value.busy) sideChatSaveState.entries.delete(key);
+    }
+    entry.capture = (async () => {
+      try {
+        if (!conversation.forkedFromId || !Number.isFinite(conversation.createdAt)) {
+          throw Error("这条旁支缺少主会话信息，无法保存");
+        }
+        const source = await sideChatSource(conversation.forkedFromId, { latest_timestamp: true });
+        const latest = source.latest_timestamp_ms;
+        if (!Number.isFinite(latest) || latest >= conversation.createdAt + 1000) {
+          throw Error("旁支创建后主历史已有变化，无法准确恢复原分叉位置；原旁支未改动");
+        }
+        delete source.latest_timestamp_ms;
+        entry.source = source;
+      } catch (error) {
+        entry.error = error.message || "无法读取主会话历史";
+      } finally {
+        delete entry.capture;
+      }
+    })();
+  }
+
   async function sideChatSavedSource(conversation, entry) {
+    if (entry.capture) await entry.capture;
     // 旧版大小限制导致的采集失败，可以按旧旁支的时间校验重新读取。
     if (/^(会话文件超过分享大小限制|主会话历史超过 16 MiB 上限)$/.test(entry.error || "")) delete entry.error;
     if (entry.error) throw Error(entry.error);
@@ -160,6 +313,7 @@
 
   async function assignSavedSideChat(manager, id, assignment) {
     if (assignment == null) return;
+    if (manager.rpc) return manager.saveThreadMembership(id, assignment);
     // 原生 fork 同时登记项目归属；cwd 和显示名称都不能替代项目 ID。
     if (typeof manager.runtimeSettings?.saveThreadProjectAssignment === "function") {
       await manager.runtimeSettings.saveThreadProjectAssignment({ threadId: id, assignment });
@@ -239,7 +393,8 @@
     try {
       if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
       const manager = await sideChatManager();
-      const conversation = manager.getConversation(id);
+      // 旧版 manager 同步返回；26.1201 的 RPC 适配器返回 Promise，统一 await。
+      const conversation = await manager.getConversation(id);
       const turns = JSON.parse(JSON.stringify(sideChatSaveReady(conversation)));
       const fingerprint = JSON.stringify(turns);
       const source = await sideChatSavedSource(conversation, entry);
@@ -249,7 +404,8 @@
         entry.saveId = crypto.randomUUID();
         entry.savedAt = new Date().toISOString();
         entry.written = null;
-        entry.savedName = sideChatForkTitle(manager.getConversation(source.source_id), manager.getRecentConversations());
+        entry.savedName = sideChatForkTitle(await manager.getConversation(source.source_id),
+          await manager.getRecentConversations());
       }
       if (!entry.written) {
         const result = await postJson("/side-chat/save", {
@@ -269,11 +425,14 @@
       await assignSavedSideChat(manager, target.session_id, assignment);
       const savedName = entry.savedName;
       if (savedName) await manager.setThreadTitle(target.session_id, savedName);
-      await refreshRecentConversationsForHost();
+      if (manager.rpc) await manager.refreshRecentConversations();
+      else await refreshRecentConversationsForHost();
       const opened = await openSavedSideChat(target.session_id);
       // 保存期间若用户又发了一条消息，只保留当前副本，不关闭有新增内容的原旁支。
       let unchanged = false;
-      try { unchanged = JSON.stringify(sideChatSaveReady(manager.getConversation(id))) === fingerprint; } catch {}
+      try { unchanged = JSON.stringify(sideChatSaveReady(await manager.getConversation(id))) === fingerprint; } catch {}
+      // 26.1201 起旁支标签属于主会话页面，打开新会话后标签已不在 DOM 里，这里找不到也就不关：
+      // 原旁支留在主会话里，由用户自己关（原生关闭会先弹「将被删除」确认）。
       if (opened && unchanged) {
         const tab = sideChatTabs().find(tab => tab.getAttribute("data-tab-id") === `sidechat:${id}`);
         const close = [...tab?.querySelectorAll('button[aria-label]') || []]
@@ -295,14 +454,28 @@
       document.querySelectorAll(sideChatSaveSelector).forEach(button => button.remove());
       return;
     }
-    if (!tabs.length || sideChatSaveState.scanning) return;
+    if (!tabs.length) return;
+    if (sideChatSaveState.scanning) {
+      sideChatSaveState.rescan = true;
+      return;
+    }
+    // RPC 版每读一次会话都要跨进程，流式回复期间页面扫描很密：同一时间只跑一轮，至少隔 500ms，
+    // 期间来的扫描合并成结束后的一轮补扫，保证最后一次状态变化之后一定会再刷新一次。
+    // 旧版 manager 是本地对象，不限速。
+    const wait = sideChatSaveState.lastScanRpc ? Math.max(0, sideChatSaveState.lastScanAt + 500 - Date.now()) : 0;
     sideChatSaveState.scanning = true;
-    void sideChatManager().then(manager => {
+    sideChatSaveState.rescan = false;
+    const delay = wait ? new Promise(resolve => setTimeout(resolve, wait)) : Promise.resolve();
+    void delay.then(sideChatManager).then(async manager => {
+      sideChatSaveState.lastScanAt = Date.now();
+      sideChatSaveState.lastScanRpc = manager.rpc === true;
       if (!sideChatSaveEnabled()) return;
       for (const tab of sideChatTabs()) {
         const id = tab.getAttribute("data-tab-id").slice(9);
-        const conversation = manager.getConversation(id);
+        let conversation = null;
+        try { conversation = await manager.getConversation(id); } catch {}
         if (conversation?.sideConversation !== true || conversation.hostId !== "local") continue;
+        if (manager.rpc && conversation.ephemeral === true) captureSideChatSource(conversation);
         let button = tab.querySelector(sideChatSaveSelector);
         if (!button) {
           button = document.createElement("button");
@@ -335,11 +508,15 @@
         button.removeAttribute("title");
         if (button.dataset.codexActionLabel !== reason) button.dataset.codexActionLabel = reason;
       }
-    }).catch(() => {}).finally(() => { sideChatSaveState.scanning = false; });
+    }).catch(() => {}).finally(() => {
+      sideChatSaveState.scanning = false;
+      if (sideChatSaveState.rescan) refreshSideChatSaveButtons();
+    });
   }
 
   if (window.__CODEX_PLUS_TEST_SIDE_CHAT__) {
     window.__codexPlusSideChatTest = { send: sendCodexSideChatNativeRequest, turns: sideChatTurns,
       ready: sideChatSaveReady, source: sideChatSavedSource, verify: verifySavedSideChat, title: sideChatForkTitle,
-      save: saveSideChat, refresh: refreshSideChatSaveButtons, tabs: sideChatTabs, state: sideChatSaveState };
+      save: saveSideChat, refresh: refreshSideChatSaveButtons, tabs: sideChatTabs, state: sideChatSaveState,
+      capture: captureSideChatSource, rpcManager: sideChatRpcManager, rpcGetter: sideChatRpcGetter };
   }

@@ -2233,7 +2233,7 @@ function marketplacePatchRuntime(renderer: string, patchSucceeds: boolean): Mark
 }
 
 /** 取出共用的 module loader，用假时钟驱动它的失败冷却。 */
-function moduleLoaderRuntime(renderer: string) {
+function moduleLoaderRuntime(renderer: string, rspackRuntime: unknown = null) {
   const start = renderer.indexOf("  // issue #1960：失败必须被记住。");
   const end = renderer.indexOf("\n  async function loadOptionalCodexAppModule(", start);
   assert.ok(start >= 0 && end > start, "loadCodexAppModule not found in renderer-inject.js");
@@ -2249,6 +2249,8 @@ function moduleLoaderRuntime(renderer: string) {
     "codexAppAssetUrl",
     "codexAppAssetUrlFromScriptText",
     "Date",
+    "codexRspackRuntime",
+    "codexRspackModuleBag",
     `${source}\nreturn loadCodexAppModule;`,
   );
   const load = factory(
@@ -2263,6 +2265,8 @@ function moduleLoaderRuntime(renderer: string) {
       return "";
     },
     { now: () => clock },
+    async () => rspackRuntime,
+    (runtime: { bag: unknown }) => runtime.bag,
   ) as (namePart: string) => Promise<unknown>;
 
   const attempt = async (namePart = "vscode-api-") => {
@@ -2272,7 +2276,7 @@ function moduleLoaderRuntime(renderer: string) {
       /* 预期失败 */
     }
   };
-  return { attempt, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
+  return { attempt, load, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
 }
 
 describe("renderer injection codex app module loader", () => {
@@ -2310,6 +2314,17 @@ describe("renderer injection codex app module loader", () => {
 
     // 两个前缀各自试了一次；第三次命中 vscode-api- 自己的冷却。
     assert.equal(loader.sweeps(), 2);
+  });
+
+  // Codex 26.1201 换成 rspack：前缀全部落空时改用运行时模块缓存拼成的模块袋，
+  // 不再扫 asset 文本，也不记失败（异步分块加载后要能看到新模块）。
+  it("falls back to the rspack module bag without sweeping assets or recording failures", async () => {
+    const bag = { "TL6G:O1": { dispatchMessage() {}, subscribe() {} } };
+    const loader = moduleLoaderRuntime(await readFile(rendererPath, "utf8"), { bag });
+
+    for (let i = 0; i < 5; i += 1) assert.equal(await loader.load("app-shared-"), bag);
+    assert.equal(await loader.load("setting-storage-"), bag);
+    assert.equal(loader.sweeps(), 0);
   });
 });
 
@@ -3859,22 +3874,30 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const page = await settingsCatalogRuntime(async (path) => {
       if (path === "/settings/catalog") return catalog;
       requests.push(path);
-      if (requests.length === 1) return { status: "ok", bytes: 1572864, directory: "example/usage-history" };
+      if (requests.length === 1) return { status: "ok", bytes: 1572864, indexBytes: 1048576, directory: "example/usage-history" };
       throw new Error("storage unavailable");
     });
     await page.load();
     assert.match(page.sections(), /data-codex-plus-usage-storage/);
+    assert.match(page.sections(), /data-usage-index-bytes/);
     assert.equal(requests.length, 0);
-    const bytes = { textContent: "" }, directory = { textContent: "" };
+    const bytes = { textContent: "" }, index = { textContent: "" }, directory = { textContent: "" };
+    const nodes = new Map([
+      ["[data-usage-storage-bytes]", bytes],
+      ["[data-usage-index-bytes]", index],
+      ["[data-usage-storage-directory]", directory],
+    ]);
     const details = {
       dataset: {},
-      querySelector: (selector: string) => selector === "[data-usage-storage-bytes]" ? bytes : directory,
+      querySelector: (selector: string) => nodes.get(selector),
     };
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, `${(1.5).toLocaleString()} MiB`);
+    assert.equal(index.textContent, "（索引 1 MiB）");
     assert.equal(directory.textContent, "example/usage-history");
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, "读取失败");
+    assert.equal(index.textContent, "");
     assert.equal(directory.textContent, "storage unavailable");
     assert.deepEqual(details.dataset, {});
     assert.deepEqual(requests, ["/settings/usage-history-storage", "/settings/usage-history-storage"]);
@@ -5141,7 +5164,7 @@ describe("图标栏按钮的悬浮提示", () => {
     return new Function("document", `${text.slice(start, end)}\nreturn codexPlusNativeTooltipClass;`)({ styleSheets: [] }) as (sheets: unknown[]) => string;
   }
 
-  it("按独有的变体规则找出原生提示样式类，规则嵌在分组里也能找到", async () => {
+  it("按独有的变体规则找出原生提示样式类，兼容旧版 _Tooltip_ 与新版 Tooltip- 及无引号属性", async () => {
     const find = await finder();
     const sheets = [
       { get cssRules(): never { throw new Error("跨域样式表不可读"); } },
@@ -5151,6 +5174,16 @@ describe("图标栏按钮的悬浮提示", () => {
       ] }] },
     ];
     assert.equal(find(sheets), "_Tooltip_11i4f_2");
+
+    // 新版 Codex（rspack，#3573）类名去掉前导下划线并用短横线连接，且属性选择器无引号。
+    const findRspack = await finder();
+    const rspackSheets = [
+      { cssRules: [
+        { selectorText: ".Tooltip-BvnB3t" },
+        { selectorText: ".Tooltip-BvnB3t[data-side=bottom][data-default-side-offset=true]" },
+      ] },
+    ];
+    assert.equal(findRspack(rspackSheets), "Tooltip-BvnB3t");
   });
 
   it("找不到时返回空串（走兜底样式），且不缓存失败结果", async () => {
@@ -5161,7 +5194,7 @@ describe("图标栏按钮的悬浮提示", () => {
     assert.equal(find([]), "_Tooltip_ab_9");
   });
 
-  it("按钮不用 title（会弹系统提示），改挂自绘提示；兜底样式与提升层级齐全", async () => {
+  it("按钮不用 title（会弹系统提示），改挂自绘提示；兜底样式复用原生 tooltip 令牌与提升层级齐全", async () => {
     const text = await source();
     const create = text.slice(text.indexOf("  function createCodexPlusRailButton("), text.indexOf("  const codexPlusRailTooltipDelayMs"));
     assert.doesNotMatch(create, /setAttribute\("title"/);
@@ -5169,6 +5202,8 @@ describe("图标栏按钮的悬浮提示", () => {
     assert.match(text, /markCodexPlusExtensionNode\(wrapper, "builtin-rail-tooltip"\)/, "提示节点必须带拓展标记，否则触发扫描自喂循环");
     const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
     assert.match(style, /\.codex-plus-rail-tooltip-fallback \{/);
+    assert.match(style, /--tooltip-background-color/);
+    assert.match(style, /--tooltip-text-color/);
   });
 });
 
@@ -5687,6 +5722,44 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.equal(env.waits.length, 1);
     assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
     assert.notEqual(env.state().last, staleScope);
+  });
+
+  it("扫不到 manager 原子时回退复用已登记的原生客户端（#3577）", async () => {
+    const source = await readFile(
+      new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
+    );
+    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+      source.indexOf("  function installCodexThreadContextObserver"))
+      .replaceAll("await import(url)", "await importModule(url)");
+    const nativeClient = { hostId: "local", disposed: false, sendRequest: async () => ({ ok: true }) };
+    const win = {
+      __codexPlusNativeHostClients: new Map([
+        ["local", { hostId: "local", getterBound: false, ref: { deref: () => nativeClient } }],
+      ]),
+    };
+    const scope = { get: () => null };
+    const getClient = new Function(
+      "window", "codexPlusFindAppScope", "codexPlusInjectionStillCurrent", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "codexRspackRuntime", "codexRspackModulesWithSource", "setTimeout",
+      `let codexPlusLastAppScope = null;
+       let codexPlusManagerAtom = null;
+       ${body}
+       return codexPlusAppServerClient;`,
+    )(
+      win,
+      () => scope,
+      () => true,
+      { scripts: [] },
+      async () => ({}),
+      async () => null,
+      () => [],
+      () => {},
+      async () => null,
+      () => [],
+      (fn: () => void) => { fn(); return 0; },
+    ) as (hostId?: string) => Promise<unknown>;
+    assert.equal(await getClient("local"), nativeClient);
   });
 });
 
