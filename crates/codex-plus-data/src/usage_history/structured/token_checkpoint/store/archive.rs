@@ -266,19 +266,24 @@ impl Recovered {
         let read = db.unchecked_transaction()?;
         let revision = read.query_row("SELECT revision FROM token_revision", [], |row| row.get(0))?;
         // 数据库重建后版本号可能相同，冷加载总是重新核对已提交游标。
-        if cached.sources != key.committed_sources(&read)? {
-            return Ok(None);
-        }
+        let same_sources = cached.sources == key.committed_sources(&read)?;
         let mut recovered = Self {
             revision,
             sources: cached.sources,
             events: Vec::new(),
             evidence: None,
         };
-        if !recovered.is_current(&read, revision, &key)? {
+        let current = same_sources && recovered.is_current(&read, revision, &key)?;
+        read.commit()?;
+        if !current {
+            // 回放副本可重新生成，确认失效后避免其他区间查询反复解析大文件。
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
             return Ok(None);
         }
-        read.commit()?;
         recovered.events = cached
             .events
             .into_iter()
@@ -692,6 +697,41 @@ mod tests {
         assert_eq!(transient.0.first, day + chrono::Days::new(101));
         assert_eq!(transient.1.as_ref().unwrap().events.len(), 2);
         assert_eq!(slot.results[0].1.0.first, day + chrono::Days::new(100));
+    }
+
+    #[test]
+    fn stale_archive_cache_is_removed_before_the_next_covered_query() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let archived = home.join("archived_sessions");
+        fs::create_dir(&archived)?;
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let original = archived.join("rollout-cached.jsonl");
+        let log = session_log(SESSION, day, "");
+        fs::write(&original, &log)?;
+        let storage = home.join("index");
+        let mut store = Store::open(Connection::open_in_memory()?)?;
+        assert!(Scan::default()
+            .round(&mut store, &home, day, &BTreeMap::new(), 1 << 20)
+            .complete);
+        let key = ArchiveKey {
+            first: day,
+            end: day.succ_opt().unwrap(),
+            session: None,
+        };
+        let mut replay = key.replay(&store.db, &home, BTreeMap::new())?;
+        assert!(replay.step()?);
+        let recovered = replay.finish(&store.db)?;
+        recovered.save(&key, &storage, 16 << 20)?;
+        assert!(Recovered::load_for(&store.db, &storage, &key)?.is_some());
+        assert!(archive_cache_bytes(&storage)? > 0);
+
+        fs::write(&original, format!("{log}\n"))?;
+        assert!(Recovered::load_for(&store.db, &storage, &key)?.is_none());
+        assert_eq!(archive_cache_bytes(&storage)?, 0);
+        assert!(original.is_file());
+        assert!(Recovered::load_for(&store.db, &storage, &key)?.is_none());
+        Ok(())
     }
 
     #[test]
