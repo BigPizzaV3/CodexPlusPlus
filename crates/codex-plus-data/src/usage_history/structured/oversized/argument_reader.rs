@@ -1,18 +1,26 @@
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
-pub(super) fn receipt_text(input: &mut dyn BufRead, skill: bool) -> io::Result<Value> {
+const MAX_METADATA_LINE_BYTES: u64 = 2048;
+const MAX_SKILL_NAME_BYTES: usize = 256;
+
+pub(super) fn receipt_text(
+    input: &mut dyn BufRead,
+    skill: bool,
+    skill_names_left: &mut usize,
+) -> io::Result<Value> {
     let mut evidence = String::new();
     let mut header = true;
     let mut first = true;
     let mut heading = false;
     let mut wall = None;
+    let mut line = Vec::new();
     loop {
         if first || !header {
             skip_delimiters(input, false)?;
         }
         // The longest receipt marker fits in this probe. Read the remaining line only for its value.
-        let mut line = Vec::new();
+        line.clear();
         if input.take(48).read_until(b'\n', &mut line)? == 0 {
             break;
         }
@@ -31,43 +39,22 @@ pub(super) fn receipt_text(input: &mut dyn BufRead, skill: bool) -> io::Result<V
             })
             .flatten();
         let skill_name = skill && sample.trim_start().starts_with("name:");
-        if let Some(marker) = metadata {
-            let mut tail = std::io::Cursor::new(&line[marker.len()..]).chain(&mut *input);
-            let mut number = Vec::new();
-            let valid = loop {
-                let chunk = tail.fill_buf()?;
-                let count = chunk
-                    .iter()
-                    .take_while(|b| {
-                        b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E')
-                    })
-                    .count();
-                number.extend_from_slice(&chunk[..count]);
-                if let Some(&end) = chunk.get(count) {
-                    tail.consume(count);
-                    break end.is_ascii_whitespace();
-                }
-                if chunk.is_empty() {
-                    break true;
-                }
-                tail.consume(count);
-            };
-            if valid && let Ok(number) = std::str::from_utf8(&number) {
+        if metadata.is_some() || skill_name {
+            if !complete {
+                input
+                    .take(MAX_METADATA_LINE_BYTES - line.len() as u64)
+                    .read_until(b'\n', &mut line)?;
+                complete = line.ends_with(b"\n") || (line.len() as u64) < MAX_METADATA_LINE_BYTES;
+            }
+            let sample = std::str::from_utf8(&line).ok().filter(|_| complete);
+            if let Some(marker) = metadata {
+                let value = sample
+                    .and_then(|line| line.trim_end_matches(['\r', '\n']).strip_prefix(marker));
                 match marker {
                     "Wall time: " => {
-                        let mut unit = [0; 8];
-                        let mut read = 0;
-                        while read < unit.len() {
-                            let bytes = tail.fill_buf()?;
-                            if bytes.is_empty() || bytes[0] == b'\n' {
-                                break;
-                            }
-                            unit[read] = bytes[0];
-                            tail.consume(1);
-                            read += 1;
-                        }
-                        if unit == *b" seconds"
-                            && let Ok(seconds) = number.parse::<f64>()
+                        if let Some(seconds) = value
+                            .and_then(|value| value.strip_suffix(" seconds"))
+                            .and_then(|number| number.parse::<f64>().ok())
                             && seconds.is_finite()
                             && seconds >= 0.0
                         {
@@ -75,8 +62,10 @@ pub(super) fn receipt_text(input: &mut dyn BufRead, skill: bool) -> io::Result<V
                         }
                     }
                     "Process running with session ID " => {
-                        if number.bytes().all(|b| b.is_ascii_digit())
-                            && let Ok(id) = number.parse::<u64>()
+                        if let Some(id) = value
+                            .and_then(|value| value.split_whitespace().next())
+                            .filter(|number| number.bytes().all(|b| b.is_ascii_digit()))
+                            .and_then(|number| number.parse::<u64>().ok())
                         {
                             if let Some(seconds) = wall {
                                 evidence.push_str(&format!("Wall time: {seconds} seconds\n"));
@@ -86,7 +75,10 @@ pub(super) fn receipt_text(input: &mut dyn BufRead, skill: bool) -> io::Result<V
                         header = false;
                     }
                     _ => {
-                        if let Ok(code) = number.parse::<i32>() {
+                        if let Some(code) = value
+                            .and_then(|value| value.split_whitespace().next())
+                            .and_then(|number| number.parse::<i32>().ok())
+                        {
                             if let Some(seconds) = wall {
                                 evidence.push_str(&format!("Wall time: {seconds} seconds\n"));
                             }
@@ -95,29 +87,26 @@ pub(super) fn receipt_text(input: &mut dyn BufRead, skill: bool) -> io::Result<V
                         header = false;
                     }
                 }
-            } else if marker.starts_with("Process ") {
+            } else {
+                if let Some(name) = sample
+                    .and_then(|line| line.trim().strip_prefix("name:"))
+                    .map(|name| name.trim().trim_matches(['\'', '"']))
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.len() <= MAX_SKILL_NAME_BYTES
+                            && *skill_names_left > 0
+                            && name
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || "._-:".contains(c))
+                    })
+                {
+                    *skill_names_left -= 1;
+                    evidence.push_str("name: ");
+                    evidence.push_str(name);
+                    evidence.push('\n');
+                }
                 header = false;
             }
-            tail.skip_until(b'\n')?;
-            complete = true;
-        } else if skill_name {
-            if !complete {
-                input.read_until(b'\n', &mut line)?;
-                complete = true;
-            }
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim();
-            let name = text["name:".len()..].trim().trim_matches(['\'', '"']);
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "._-:".contains(c))
-            {
-                evidence.push_str("name: ");
-                evidence.push_str(name);
-                evidence.push('\n');
-            }
-            header = false;
         } else if header
             && (sample.starts_with("Chunk ID:") || sample.starts_with("Original token count:"))
         {
@@ -178,7 +167,9 @@ pub(super) fn skip_delimiters(input: &mut dyn BufRead, colon: bool) -> io::Resul
 // 内层 serde 可以直接跳过 chars、补丁正文等字段，不需要复制整个外层字符串。
 pub(super) struct JsonStringContents<R> {
     input: R,
-    escape: std::io::Cursor<Vec<u8>>,
+    escape: [u8; 4],
+    escape_start: usize,
+    escape_end: usize,
     done: bool,
 }
 
@@ -186,10 +177,44 @@ impl<R: BufRead> JsonStringContents<R> {
     pub(super) fn new(input: R) -> Self {
         Self {
             input,
-            escape: std::io::Cursor::default(),
+            escape: [0; 4],
+            escape_start: 0,
+            escape_end: 0,
             done: false,
         }
     }
+}
+
+impl<R: BufRead + Seek> JsonStringContents<R> {
+    // Only record positions between complete characters.
+    pub(super) fn bookmark(&mut self) -> io::Result<Option<u64>> {
+        if self.escape_start != self.escape_end || self.done {
+            return Ok(None);
+        }
+        self.input.stream_position().map(Some)
+    }
+
+    pub(super) fn restart(&mut self, position: u64) -> io::Result<()> {
+        self.input.seek(SeekFrom::Start(position))?;
+        self.escape_start = 0;
+        self.escape_end = 0;
+        self.done = false;
+        Ok(())
+    }
+}
+
+fn hex_quad(input: &mut impl BufRead) -> io::Result<u32> {
+    let mut code = 0;
+    for _ in 0..4 {
+        let digit = input
+            .fill_buf()?
+            .first()
+            .and_then(|byte| char::from(*byte).to_digit(16))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        input.consume(1);
+        code = code * 16 + digit;
+    }
+    Ok(code)
 }
 
 impl<R: BufRead> Read for JsonStringContents<R> {
@@ -197,8 +222,16 @@ impl<R: BufRead> Read for JsonStringContents<R> {
         if output.is_empty() || self.done {
             return Ok(0);
         }
-        let mut n = self.escape.read(output)?;
+        let mut n = 0;
         while n < output.len() {
+            if self.escape_start < self.escape_end {
+                let count = (self.escape_end - self.escape_start).min(output.len() - n);
+                output[n..n + count]
+                    .copy_from_slice(&self.escape[self.escape_start..self.escape_start + count]);
+                self.escape_start += count;
+                n += count;
+                continue;
+            }
             let buffer = self.input.fill_buf()?;
             let Some(&first) = buffer.first() else {
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -210,29 +243,48 @@ impl<R: BufRead> Read for JsonStringContents<R> {
                     break;
                 }
                 b'\\' => {
-                    let mut escaped = [b'"'; 14];
-                    self.input.read_exact(&mut escaped[1..3])?;
-                    let mut end = 3;
-                    if escaped[2] == b'u' {
-                        self.input.read_exact(&mut escaped[3..7])?;
-                        end = 7;
-                        if escaped[3].eq_ignore_ascii_case(&b'd')
-                            && matches!(escaped[4].to_ascii_lowercase(), b'8'..=b'9' | b'a'..=b'b')
-                        {
-                            self.input.read_exact(&mut escaped[7..13])?;
-                            end = 13;
+                    let mut escaped = [0; 2];
+                    self.input.read_exact(&mut escaped)?;
+                    let code = match escaped[1] {
+                        b'"' | b'\\' | b'/' => escaped[1] as u32,
+                        b'b' => 8,
+                        b'f' => 12,
+                        b'n' => 10,
+                        b'r' => 13,
+                        b't' => 9,
+                        b'u' => {
+                            let high = hex_quad(&mut self.input)?;
+                            if (0xd800..=0xdbff).contains(&high) {
+                                for expected in b"\\u" {
+                                    if self.input.fill_buf()?.first() != Some(expected) {
+                                        return Err(io::ErrorKind::InvalidData.into());
+                                    }
+                                    self.input.consume(1);
+                                }
+                                let low = hex_quad(&mut self.input)?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err(io::ErrorKind::InvalidData.into());
+                                }
+                                0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+                            } else {
+                                high
+                            }
                         }
-                    }
-                    let decoded: String = serde_json::from_slice(&escaped[..=end])?;
-                    self.escape = std::io::Cursor::new(decoded.into_bytes());
-                    n += self.escape.read(&mut output[n..])?;
+                        _ => return Err(io::ErrorKind::InvalidData.into()),
+                    };
+                    let ch = char::from_u32(code).ok_or(io::ErrorKind::InvalidData)?;
+                    self.escape_start = 0;
+                    self.escape_end = ch.encode_utf8(&mut self.escape).len();
                 }
                 _ => {
                     let take = buffer.len().min(output.len() - n);
                     let take = buffer[..take]
                         .iter()
-                        .position(|&b| b == b'\\' || b == b'"')
+                        .position(|&b| b == b'\\' || b == b'"' || b < 0x20)
                         .unwrap_or(take);
+                    if take == 0 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
                     output[n..n + take].copy_from_slice(&buffer[..take]);
                     self.input.consume(take);
                     n += take;
@@ -240,5 +292,58 @@ impl<R: BufRead> Read for JsonStringContents<R> {
             }
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn string_contents_decodes_escapes_across_small_reads() -> io::Result<()> {
+        let raw = r#"line\nquote\"slash\\tab\t\u00e9\uD83D\uDE00""#;
+        let mut reader = JsonStringContents::new(Cursor::new(raw.as_bytes()));
+        let mut bytes = Vec::new();
+        let mut part = [0; 1];
+        while reader.read(&mut part)? != 0 {
+            bytes.extend_from_slice(&part);
+        }
+        assert_eq!(
+            bytes,
+            serde_json::from_str::<String>(&format!("\"{raw}"))?.as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_unicode_character_stops_at_quote() {
+        let raw = r#"\uD800""#;
+        let mut reader = JsonStringContents::new(Cursor::new(raw.as_bytes()));
+        assert_eq!(
+            reader.read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.input.fill_buf().unwrap(), b"\"");
+    }
+
+    #[test]
+    fn receipt_time_requires_the_complete_line() -> io::Result<()> {
+        for (time, expected) in [
+            (
+                "0.5 seconds",
+                "Wall time: 0.5 seconds\nProcess exited with code 0",
+            ),
+            ("0.5 seconds total", "Process exited with code 0"),
+        ] {
+            let content = format!(
+                "Chunk ID: fixture\r\nWall time: {time}\r\nProcess exited with code 0\r\nOutput:\r\n"
+            );
+            assert_eq!(
+                receipt_text(&mut Cursor::new(content), false, &mut 64)?,
+                expected
+            );
+        }
+        Ok(())
     }
 }
