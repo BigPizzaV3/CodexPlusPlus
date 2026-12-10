@@ -7,7 +7,7 @@
 //! - 指定 `<供应商 id>/<模型>`：只发给这一家，请求里的模型名换成它；
 //! - `off`：关闭，生图请求直接报错。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gateway::store::GatewaySettings;
 use crate::settings::RelayProfile;
@@ -15,6 +15,72 @@ use crate::tools::ToolId;
 
 /// 关闭生图时存的值。
 pub const IMAGE_OFF: &str = "off";
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// 生图自定义扩展参数（#3620）：支持新增、删除、启停与值，转发给生图上游时注入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageExtraParam {
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+/// 生图全局设置（#3620）：默认尺寸/比例、自定义扩展参数与 MCP 默认保存目录。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImageGenerationConfig {
+    /// 默认尺寸或分辨率档位（如 `1024x1024`、`1536x1024`、`2K`、`4K`）；留空表示第三方回落 `1024x1024`。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_size: String,
+    /// 默认画面比例（如 `1:1`、`16:9`、`9:16`、`4:3`、`3:4`）；留空不主动注入。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_aspect_ratio: String,
+    /// 用户自定义扩展参数，启用的条目转发时注入 JSON 请求体。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_params: Vec<ImageExtraParam>,
+    /// MCP 生图默认保存目录；留空回落 `~/Pictures/Codex++`。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub output_dir: String,
+}
+
+impl ImageGenerationConfig {
+    pub fn is_empty(&self) -> bool {
+        self.default_size.trim().is_empty()
+            && self.default_aspect_ratio.trim().is_empty()
+            && self.extra_params.is_empty()
+            && self.output_dir.trim().is_empty()
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.default_size = self.default_size.trim().to_string();
+        self.default_aspect_ratio = self.default_aspect_ratio.trim().to_string();
+        self.output_dir = self.output_dir.trim().to_string();
+        self.extra_params = self
+            .extra_params
+            .into_iter()
+            .filter_map(|mut item| {
+                let key = item.key.trim().to_string();
+                if key.is_empty()
+                    || key.len() > 128
+                    || key.eq_ignore_ascii_case("model")
+                    || key.eq_ignore_ascii_case("prompt")
+                {
+                    return None;
+                }
+                item.key = key;
+                item.value = item.value.trim().to_string();
+                Some(item)
+            })
+            .collect();
+        self
+    }
+}
 
 /// 生图模型的名字特征。只用来把它们挑出来：不进聊天模型列表、列在生图模型的选项里。
 /// 名字里带 `image` / `imagine` 的（gpt-image-2、grok-imagine-image、qwen-image）都算。
@@ -255,15 +321,33 @@ fn is_openai_image_target(relay: &RelayProfile, model: Option<&str>) -> bool {
         || name.starts_with("dall-e")
 }
 
-/// 组装发往生图上游的请求体：
-/// - 替换 `model` 字段（若目标显式指定了模型名）；
-/// - 当目标不是 ChatGPT 官方订阅且不是 OpenAI `gpt-image-*` / `dall-e-*` 模型时，
-///   剥离 `background` / `quality` / `output_format` / `output_compression` / `moderation` 等 OpenAI 专属可选字段（#3503）。
+/// 组装发往生图上游的请求体（不带自定义全局生图配置时的兼容入口）。
 pub fn prepare_request_body(
     body: &[u8],
     content_type: &str,
     relay: &RelayProfile,
     model: Option<&str>,
+) -> Vec<u8> {
+    prepare_request_body_with_config(
+        body,
+        content_type,
+        relay,
+        model,
+        &ImageGenerationConfig::default(),
+    )
+}
+
+/// 组装发往生图上游的请求体（#3503 / #3568 / #3620）：
+/// - 替换 `model` 字段（若目标显式指定了模型名）；
+/// - 非 OpenAI 生图目标剥离 `gpt-image-*` 专属字段，避免 400 拒收；
+/// - 应用用户配置的默认尺寸（不再把第三方 `size=auto` 写死成 `1024x1024`）、默认比例和启用的自定义扩展参数；
+/// - 单次请求里显式指定的合法尺寸 / 比例 / 字段优先于全局默认值。
+pub fn prepare_request_body_with_config(
+    body: &[u8],
+    content_type: &str,
+    relay: &RelayProfile,
+    model: Option<&str>,
+    config: &ImageGenerationConfig,
 ) -> Vec<u8> {
     if content_type
         .to_ascii_lowercase()
@@ -287,32 +371,122 @@ pub fn prepare_request_body(
         );
     }
     let effective_model = model.or_else(|| map.get("model").and_then(serde_json::Value::as_str));
-    if !is_openai_image_target(relay, effective_model) {
+    let is_openai = is_openai_image_target(relay, effective_model);
+    if !is_openai {
         for field in OPENAI_GPT_IMAGE_ONLY_FIELDS {
             map.remove(*field);
         }
-        normalize_third_party_size(map);
+        normalize_third_party_size(map, config.default_size.trim());
+    } else if !config.default_size.trim().is_empty() {
+        apply_default_size_if_auto_or_missing(map, config.default_size.trim());
+    }
+    let default_ratio = config.default_aspect_ratio.trim();
+    if !is_openai
+        && !default_ratio.is_empty()
+        && !map.contains_key("aspect_ratio")
+        && !map.contains_key("ratio")
+    {
+        map.insert(
+            "aspect_ratio".to_string(),
+            serde_json::Value::String(default_ratio.to_string()),
+        );
+    }
+    for param in &config.extra_params {
+        if !param.enabled {
+            continue;
+        }
+        let key = param.key.trim();
+        if key.is_empty()
+            || key.eq_ignore_ascii_case("model")
+            || key.eq_ignore_ascii_case("prompt")
+        {
+            continue;
+        }
+        // 单次请求已显式给出该字段时不覆盖；但 `size: "auto"` 视为未指定，允许自定义参数接管。
+        let existing_is_auto = key == "size"
+            && map
+                .get("size")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"));
+        if !map.contains_key(key) || existing_is_auto {
+            map.insert(key.to_string(), parse_extra_param_value(&param.value));
+        }
     }
     serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+/// 解析自定义扩展参数的值：优先识别 JSON 布尔 / 数字 / 数组 / 对象，其余按纯字符串透传。
+fn parse_extra_param_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::Value::String(String::new());
+    }
+    if matches!(trimmed, "true" | "false" | "null")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('"')
+        || trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit() || b == b'-')
+    {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return parsed;
+        }
+    }
+    serde_json::Value::String(trimmed.to_string())
 }
 
 /// 第三方生图默认尺寸：几乎所有接口都认的 `宽x高` 写法。
 const THIRD_PARTY_DEFAULT_SIZE: &str = "1024x1024";
 
+/// OpenAI 目标在用户显式配置了默认尺寸时：仅当请求没写 size 或写的是 `auto` 时填入。
+fn apply_default_size_if_auto_or_missing(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    configured_default: &str,
+) {
+    let should_fill = match map.get("size") {
+        None => true,
+        Some(value) => value
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("auto")),
+    };
+    if should_fill {
+        map.insert(
+            "size".to_string(),
+            serde_json::Value::String(configured_default.to_string()),
+        );
+    }
+}
+
 /// Codex 内置生图工具缺省时发 `size: "auto"`，这是 OpenAI 独有的取值，第三方普遍拒收
 /// （如「size has invalid value "auto"; must be one of: 1K, 2K, 3K, 4K, or WIDTHxHEIGHT」，#3568）。
-/// 合法的 `宽x高` 与 `1K`~`8K` 档位原样透传（用户显式要的尺寸），其余值（auto、空串、非字符串）
-/// 改写成通用默认尺寸；没带 size 的请求不补，交给上游自己的默认值。
-fn normalize_third_party_size(map: &mut serde_json::Map<String, serde_json::Value>) {
+/// 合法的 `宽x高` 与 `1K`~`8K` 档位原样透传（用户显式要的尺寸）；其余值（auto、空串、非字符串）
+/// 改写成用户配置的默认尺寸（未配置时回落 `1024x1024`）；没带 size 且用户配了默认尺寸时也自动补上（#3620）。
+fn normalize_third_party_size(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    configured_default: &str,
+) {
     let Some(size) = map.get("size") else {
+        if !configured_default.is_empty() {
+            map.insert(
+                "size".to_string(),
+                serde_json::Value::String(configured_default.to_string()),
+            );
+        }
         return;
     };
     if size.as_str().is_some_and(is_portable_image_size) {
         return;
     }
+    let replacement = if configured_default.is_empty() {
+        THIRD_PARTY_DEFAULT_SIZE
+    } else {
+        configured_default
+    };
     map.insert(
         "size".to_string(),
-        serde_json::Value::String(THIRD_PARTY_DEFAULT_SIZE.to_string()),
+        serde_json::Value::String(replacement.to_string()),
     );
 }
 
@@ -783,5 +957,79 @@ mod tests {
         assert!(value.get("user").is_none());
         // 再次调用无多余字段可删，返回 None 避免重复请求。
         assert!(strip_optional_json_fields(&stripped, "application/json").is_none());
+    }
+
+    #[test]
+    fn custom_image_config_overrides_default_size_ratio_and_extra_params() {
+        let mut third_party = RelayProfile::default();
+        third_party.id = "third".into();
+        third_party.base_url = "https://example.com/v1".into();
+
+        let config = ImageGenerationConfig {
+            default_size: "2K".into(),
+            default_aspect_ratio: "16:9".into(),
+            extra_params: vec![
+                ImageExtraParam {
+                    key: "watermark".into(),
+                    value: "false".into(),
+                    enabled: true,
+                },
+                ImageExtraParam {
+                    key: "steps".into(),
+                    value: "30".into(),
+                    enabled: true,
+                },
+                ImageExtraParam {
+                    key: "disabled_param".into(),
+                    value: "ignored".into(),
+                    enabled: false,
+                },
+                ImageExtraParam {
+                    key: "model".into(),
+                    value: "hijack".into(),
+                    enabled: true,
+                },
+            ],
+            output_dir: String::new(),
+        };
+
+        // size=auto 改为用户配置的 2K，自动注入 aspect_ratio 与启用的自定义参数。
+        let body = serde_json::to_vec(&serde_json::json!({
+            "prompt": "a cyberpunk city",
+            "size": "auto"
+        }))
+        .unwrap();
+        let out = prepare_request_body_with_config(
+            &body,
+            "application/json",
+            &third_party,
+            Some("seedream-4"),
+            &config,
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["model"], "seedream-4");
+        assert_eq!(value["size"], "2K");
+        assert_eq!(value["aspect_ratio"], "16:9");
+        assert_eq!(value["watermark"], false);
+        assert_eq!(value["steps"], 30);
+        assert!(value.get("disabled_param").is_none());
+
+        // 单次请求显式传入尺寸与比例时优先保留单次请求值。
+        let explicit = serde_json::to_vec(&serde_json::json!({
+            "prompt": "portrait",
+            "size": "1536x1024",
+            "aspect_ratio": "3:4"
+        }))
+        .unwrap();
+        let out_explicit = prepare_request_body_with_config(
+            &explicit,
+            "application/json",
+            &third_party,
+            Some("seedream-4"),
+            &config,
+        );
+        let explicit_val: serde_json::Value = serde_json::from_slice(&out_explicit).unwrap();
+        assert_eq!(explicit_val["size"], "1536x1024");
+        assert_eq!(explicit_val["aspect_ratio"], "3:4");
     }
 }

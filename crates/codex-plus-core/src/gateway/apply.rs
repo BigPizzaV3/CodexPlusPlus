@@ -3543,6 +3543,8 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -3604,6 +3606,8 @@ pub fn copy_grok_profile(
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -3927,6 +3931,12 @@ pub struct ProviderInput {
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不传表示不改（编辑时保留原来的）。
     #[serde(default)]
     pub image_compress: Option<bool>,
+    /// 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前用 Zstd Level 3 压缩；不传表示不改。
+    #[serde(default)]
+    pub zstd_request_compression: Option<bool>,
+    /// 供应商专属压缩模型（#3575）：空串沿用全局，`"self"` 强制跟随主模型；不传表示不改。
+    #[serde(default)]
+    pub compaction_model: Option<String>,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
@@ -4004,6 +4014,13 @@ fn build_relay(
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
     relay.image_compress = input.image_compress.unwrap_or(false);
+    relay.zstd_request_compression = input.zstd_request_compression.unwrap_or(false);
+    relay.compaction_model = input
+        .compaction_model
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
     relay.disable_tool_search = input.disable_tool_search.unwrap_or(false);
     relay.multi_agent = input
         .multi_agent
@@ -4214,6 +4231,12 @@ fn update_provider_in(
         if let Some(value) = input.image_compress {
             provider.relay.image_compress = value;
         }
+        if let Some(value) = input.zstd_request_compression {
+            provider.relay.zstd_request_compression = value;
+        }
+        if let Some(value) = input.compaction_model.as_deref() {
+            provider.relay.compaction_model = value.trim().to_string();
+        }
         if let Some(value) = input.disable_tool_search {
             provider.relay.disable_tool_search = value;
         }
@@ -4289,6 +4312,14 @@ fn update_provider_in(
     // 没传「大图压缩」时沿用原来的选择。
     if input.image_compress.is_none() {
         relay.image_compress = provider.relay.image_compress;
+    }
+    // 没传「上游 Zstd 请求体压缩」时沿用原来的选择（#3578）。
+    if input.zstd_request_compression.is_none() {
+        relay.zstd_request_compression = provider.relay.zstd_request_compression;
+    }
+    // 没传「供应商专属压缩模型」时沿用原来的选择（#3575）。
+    if input.compaction_model.is_none() {
+        relay.compaction_model = provider.relay.compaction_model.clone();
     }
     // 没传「不发 tool_search」时沿用原来的选择。
     if input.disable_tool_search.is_none() {
@@ -5783,6 +5814,8 @@ mod tests {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                zstd_request_compression: None,
+                compaction_model: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,
@@ -5834,6 +5867,8 @@ mod tests {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                zstd_request_compression: None,
+                compaction_model: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,

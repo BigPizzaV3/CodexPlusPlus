@@ -14,7 +14,7 @@ import { AgentGlyph } from "./hub-shared";
 import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import { filterVisibleMcpAgents } from "./sidebar-agents";
 import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
-import { IMAGE_SERVER_ID, imageBodies, imageMcpAgents, isImageRow, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
+import { IMAGE_RATIO_PRESETS, IMAGE_SERVER_ID, IMAGE_SIZE_PRESETS, imageBodies, imageMcpAgents, isImageRow, type ImageExtraParam, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
 import { Switch } from "./gateway-ui";
 import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
@@ -268,9 +268,10 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       .catch(() => { if (active) setDeepseek(null); });
     return () => { active = false; };
   }, [deepseekBodiesKey]);
-  // 生图工具：默认不写进任何 Agent，用户在行里按 Agent 打开。
+  // 生图工具：默认不写进任何 Agent，用户在行里按 Agent 打开；点击整行可统一配置模型、尺寸、自定义参数与保存目录。
   const imageRow: McpRow = allRows.find(isImageRow) ?? { id: IMAGE_SERVER_ID, body: "", byAgent: {} };
   const [image, setImage] = useState<ImageMcpStatus | null>(null);
+  const [imageOpen, setImageOpen] = useState(false);
   const imageBodiesKey = JSON.stringify(imageBodies(imageRow));
   useEffect(() => {
     let active = true;
@@ -356,12 +357,13 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><ImageIcon size={16} /></CxStatusIcon>}
       title={t("生图工具")}
       badges={<>{!status.gatewayReady ? <CxBadge tone="warn" title={t("生图要经过 Codex++ 本地服务：请在「Agent 接入」里为任一 Agent 打开本地服务模式")}>{t("本地服务未开启")}</CxBadge> : null}{stale.length ? <CxBadge tone="warn" title={t("Codex++ 的位置变了，这些 Agent 里的启动路径需要更新")}>{t("需更新")}</CxBadge> : null}</>}
-      detail={[t("把本地服务里的生图模型作为 generate_image 工具交给 Agent"), models, tf("图片默认保存到 {0}", [status.outputDir])].join(" · ")}
+      detail={[t("把本地服务里的生图模型作为 generate_image 工具交给 Agent"), models, ...(status.config?.defaultSize ? [tf("默认尺寸 {0}", [status.config.defaultSize])] : []), ...(status.config?.defaultAspectRatio ? [tf("比例 {0}", [status.config.defaultAspectRatio])] : []), tf("图片默认保存到 {0}", [status.outputDir])].join(" · ")}
+      onClick={busy ? undefined : () => setImageOpen(true)}
     >
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
         {imageAgents.map((agent) => <AgentToggle agent={agent} disabled={busy || !status.tomlBodies[agent]} enabled={mcpOn(imageRow, agent)} key={agent} name={IMAGE_SERVER_ID} title={agentConfigs[agent]?.configPath} onToggle={() => toggleImage(agent)} />)}
       </div>
-      <Menu><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
+      <Menu><MenuItem onClick={() => setImageOpen(true)}>{t("生图设置（模型、尺寸与目录）")}</MenuItem><MenuItem onClick={() => void copyValue(status.outputDir, notify)}>{t("复制保存目录")}</MenuItem>{stale.length ? <MenuItem onClick={updateImageEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
     </CxRow>;
   };
   const deepseekVisible = kind === "mcp" && Boolean(deepseek) && matchesManagementQuery([DEEPSEEK_SERVER_ID, "DeepSeek", t("DeepSeek 搜索与网页读取"), t("联网搜索"), t("网页读取")], query);
@@ -461,6 +463,7 @@ export function McpPage({ entries, onSave, onDelete, onRefresh, onImport, notify
       })}
       notify={notify} busy={busy} />}
     {deepseekOpen && deepseek && <DeepseekToolsDrawer status={deepseek} onClose={() => setDeepseekOpen(false)} onSaved={setDeepseek} notify={notify} bodies={JSON.parse(deepseekBodiesKey)} />}
+    {imageOpen && image && <ImageToolsDrawer status={image} onClose={() => setImageOpen(false)} onSaved={setImage} notify={notify} bodies={JSON.parse(imageBodiesKey)} />}
     {importing && <McpImport onClose={() => { if (!busy) setImporting(false); }} onImport={(json) => write(async () => { const saved = await onImport(json); if (saved) setImporting(false); return saved; })} busy={busy} />}
     {deleteTarget && (() => {
       const targets = mcpPresent(deleteTarget);
@@ -521,6 +524,141 @@ function DeepseekToolsDrawer({ status, bodies, onClose, onSaved, notify }: { sta
     </section>
     <p className="mg-muted">{t("两项都按成功调用次数计费（各 5 元 / 千次），失败和空结果不计费。改了开放的能力后，Agent 新开会话才会看到。")}</p>
     {verified ? <p role="status" className="mg-notice">{verified}</p> : null}
+    {error ? <p role="alert" className="mg-error">{error}</p> : null}
+  </ManagementDrawer>;
+}
+/** 生图统一设置抽屉（#3620）：在一个地方管理 Codex / Claude / Grok 生图模型、第三方默认尺寸与比例、自定义扩展参数和默认保存目录。 */
+function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status: ImageMcpStatus; bodies: Record<string, string>; onClose: () => void; onSaved: (status: ImageMcpStatus) => void; notify: Notify }) {
+  const [defaultSize, setDefaultSize] = useState(status.config?.defaultSize ?? "");
+  const [defaultAspectRatio, setDefaultAspectRatio] = useState(status.config?.defaultAspectRatio ?? "");
+  const [outputDir, setOutputDir] = useState(status.config?.outputDir ?? "");
+  const [extraParams, setExtraParams] = useState<ImageExtraParam[]>(() => (status.config?.extraParams ?? []).map((item) => ({ ...item })));
+  const [agentModels, setAgentModels] = useState<Record<"codex" | "claude" | "grok", string>>({
+    codex: status.agentModels?.codex ?? "",
+    claude: status.agentModels?.claude ?? "",
+    grok: status.agentModels?.grok ?? "",
+  });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const modelOptions = [
+    { value: "", label: status.autoChoice ? tf("自动（{0}）", [status.autoChoice]) : t("自动") },
+    ...(status.imageOptions ?? []).map((opt) => ({
+      value: opt.id,
+      label: opt.vendorPicks ? tf("{0}（订阅默认）", [opt.providerName]) : `${opt.providerName} / ${opt.model}`,
+    })),
+    { value: "off", label: t("关闭生图") },
+  ];
+  const sizeOptions = IMAGE_SIZE_PRESETS.map((val) => ({ value: val, label: val || t("自动（第三方默认 1024x1024）") }));
+  const ratioOptions = IMAGE_RATIO_PRESETS.map((val) => ({ value: val, label: val || t("不指定（由模型决定）") }));
+  const sizeSelectValue = (IMAGE_SIZE_PRESETS as readonly string[]).includes(defaultSize.trim()) ? defaultSize.trim() : "__custom__";
+  const ratioSelectValue = (IMAGE_RATIO_PRESETS as readonly string[]).includes(defaultAspectRatio.trim()) ? defaultAspectRatio.trim() : "__custom__";
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      const next = await invoke<ImageMcpStatus>("image_mcp_request", {
+        action: "save",
+        bodies,
+        config: {
+          defaultSize: defaultSize.trim(),
+          defaultAspectRatio: defaultAspectRatio.trim(),
+          outputDir: outputDir.trim(),
+          extraParams: extraParams
+            .filter((item) => item.key.trim())
+            .map((item) => ({ key: item.key.trim(), value: item.value.trim(), enabled: item.enabled })),
+        },
+        agentModels,
+      });
+      onSaved(next);
+      await notify(t("生图工具"), t("已保存生图设置，下一次生图立即生效。"), "ok");
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <ManagementDrawer modal="form" closeDisabled={saving} dismissOnBackdrop={false} title={t("生图设置")} onClose={() => { if (!saving) onClose(); }} footer={<>
+    <Action onClick={onClose} disabled={saving}>{t("取消")}</Action>
+    <Action primary onClick={() => void save()} disabled={saving}>{saving ? t("保存中…") : t("保存")}</Action>
+  </>}>
+    <p className="mg-muted">{t("统一管理 Codex 原生生图与 Claude Code / Grok 生图工具的模型、默认尺寸比例、自定义参数和保存目录。")}</p>
+    <section className="mg-field">
+      <span>{t("各 Agent 生图模型")}</span>
+      {(["codex", "claude", "grok"] as const).map((agent) => (
+        <div className="mg-deepseek-capability" key={agent}>
+          <div>
+            <strong>{agentLabel(agent)}</strong>
+            <small>{agent === "codex" ? t("用于 Codex 原生生图请求") : t("用于 MCP generate_image 工具")}</small>
+          </div>
+          <AppSelect
+            ariaLabel={tf("{0} 生图模型", [agentLabel(agent)])}
+            onChange={(value) => setAgentModels((old) => ({ ...old, [agent]: value }))}
+            options={modelOptions}
+            size="sm"
+            value={modelOptions.some((opt) => opt.value === agentModels[agent]) ? agentModels[agent] : ""}
+          />
+        </div>
+      ))}
+    </section>
+    <div className="mg-mcp-row">
+      <section className="mg-field">
+        <span>{t("默认尺寸 / 分辨率")}</span>
+        <AppSelect
+          ariaLabel={t("默认尺寸 / 分辨率")}
+          onChange={(value) => { if (value !== "__custom__") setDefaultSize(value); }}
+          options={[...sizeOptions, ...(sizeSelectValue === "__custom__" ? [{ value: "__custom__", label: tf("自定义：{0}", [defaultSize.trim()]) }] : [])]}
+          size="sm"
+          value={sizeSelectValue}
+        />
+        <input
+          aria-label={t("自定义默认尺寸")}
+          placeholder={t("如 2K、4K、1536x1024，留空自动")}
+          value={defaultSize}
+          onChange={(e) => setDefaultSize(e.target.value)}
+        />
+        <small>{t("Codex 发来 size=auto 或未指定尺寸时生效；单次请求显式指定的尺寸优先。")}</small>
+      </section>
+      <section className="mg-field">
+        <span>{t("默认画面比例")}</span>
+        <AppSelect
+          ariaLabel={t("默认画面比例")}
+          onChange={(value) => { if (value !== "__custom__") setDefaultAspectRatio(value); }}
+          options={[...ratioOptions, ...(ratioSelectValue === "__custom__" ? [{ value: "__custom__", label: tf("自定义：{0}", [defaultAspectRatio.trim()]) }] : [])]}
+          size="sm"
+          value={ratioSelectValue}
+        />
+        <input
+          aria-label={t("自定义默认比例")}
+          placeholder={t("如 16:9、9:16、1:1，留空不注入")}
+          value={defaultAspectRatio}
+          onChange={(e) => setDefaultAspectRatio(e.target.value)}
+        />
+        <small>{t("转发给第三方生图模型时自动附带 aspect_ratio（若上游拒收会自动回退）。")}</small>
+      </section>
+    </div>
+    <section className="mg-field">
+      <div className="mg-field-heading">
+        <span>{t("自定义扩展参数")}</span>
+        <IconAction label={t("添加参数")} onClick={() => setExtraParams((old) => [...old, { key: "", value: "", enabled: true }])}><Plus size={15} /></IconAction>
+      </div>
+      {extraParams.length === 0 ? <small>{t("可按第三方模型要求自由添加参数（如 resolution、watermark、steps），支持字符串、数字、布尔与 JSON。")}</small> : null}
+      {extraParams.map((item, index) => (
+        <div className="mg-pair mg-pair-switch" key={index}>
+          <Switch label={item.key || tf("参数 {0}", [String(index + 1)])} on={item.enabled} disabled={saving} onToggle={() => setExtraParams((old) => old.map((p, i) => i === index ? { ...p, enabled: !p.enabled } : p))} />
+          <input aria-label={`${t("参数名")} ${index + 1}`} placeholder={t("参数名（如 quality / watermark）")} value={item.key} onChange={(e) => { const nextKey = e.target.value; setExtraParams((old) => old.map((p, i) => i === index ? { ...p, key: nextKey } : p)); }} />
+          <input aria-label={`${t("参数值")} ${index + 1}`} placeholder={t("值（如 2K / false / 30）")} value={item.value} onChange={(e) => { const nextValue = e.target.value; setExtraParams((old) => old.map((p, i) => i === index ? { ...p, value: nextValue } : p)); }} />
+          <IconAction label={t("移除参数")} onClick={() => setExtraParams((old) => old.filter((_, i) => i !== index))}><X size={14} /></IconAction>
+        </div>
+      ))}
+    </section>
+    <Field label={t("默认图片保存目录")} hint={tf("MCP 生图未指定 output_dir 时写入此处；留空使用系统默认：{0}", [status.defaultOutputDir ?? status.outputDir])}>
+      <div className="mg-input-action">
+        <input spellCheck={false} value={outputDir} onChange={(e) => setOutputDir(e.target.value)} placeholder={status.defaultOutputDir ?? status.outputDir} />
+        {outputDir.trim() ? <Action disabled={saving} onClick={() => setOutputDir("")}>{t("恢复默认")}</Action> : null}
+      </div>
+    </Field>
     {error ? <p role="alert" className="mg-error">{error}</p> : null}
   </ManagementDrawer>;
 }

@@ -1033,6 +1033,12 @@ pub struct GatewaySettings {
     /// 生图结果只给链接时原样转发、不下载成图片数据的 Agent（默认都转，见 [`Self::inline_image_urls_for`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_keep_urls: Vec<String>,
+    /// 生图默认尺寸/比例、自定义扩展参数与 MCP 默认保存目录（#3620）。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::images::ImageGenerationConfig::is_empty"
+    )]
+    pub image_config: crate::gateway::images::ImageGenerationConfig,
     /// 模型下拉里不列自带模型（直连，不经 Codex++）的 Agent（默认都列，见 [`Self::shows_own_models_for`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide_own_models: Vec<String>,
@@ -1095,6 +1101,7 @@ impl Default for GatewaySettings {
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
             image_keep_urls: Vec::new(),
+            image_config: crate::gateway::images::ImageGenerationConfig::default(),
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
             redaction: crate::gateway::redaction::RedactionSettings::default(),

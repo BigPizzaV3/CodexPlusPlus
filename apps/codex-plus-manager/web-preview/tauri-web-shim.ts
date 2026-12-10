@@ -962,14 +962,26 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       staleAgents: [],
       verified: args.action === "verify" ? { results: 1 } : null,
     } as T;
-    case "image_mcp_request": return {
-      serverId: "codex_plus_image",
-      tomlBodies: Object.fromEntries(["claude", "grok"].map((agent) => [agent, `command = "/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus"\nargs = ["--codex-plus-image-mcp", "--state-dir", "/Users/demo/.codex-session-delete", "--agent", "${agent}"]\n`])),
-      staleAgents: [],
-      gatewayReady: true,
-      imageModels: ["gpt-image-2", "qwen-image"],
-      outputDir: "/Users/demo/Pictures/Codex++",
-    } as T;
+    case "image_mcp_request": {
+      const cfg = (args.config as { defaultSize?: string; defaultAspectRatio?: string; extraParams?: unknown[]; outputDir?: string } | undefined) ?? { defaultSize: "", defaultAspectRatio: "", extraParams: [], outputDir: "" };
+      const defaultOutputDir = "/Users/demo/Pictures/Codex++";
+      return {
+        serverId: "codex_plus_image",
+        tomlBodies: Object.fromEntries(["claude", "grok"].map((agent) => [agent, `command = "/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus"\nargs = ["--codex-plus-image-mcp", "--state-dir", "/Users/demo/.codex-session-delete", "--agent", "${agent}"]\n`])),
+        staleAgents: [],
+        gatewayReady: true,
+        imageModels: ["gpt-image-2", "qwen-image"],
+        outputDir: cfg.outputDir?.trim() || defaultOutputDir,
+        defaultOutputDir,
+        config: { defaultSize: cfg.defaultSize ?? "", defaultAspectRatio: cfg.defaultAspectRatio ?? "", extraParams: cfg.extraParams ?? [], outputDir: cfg.outputDir ?? "" },
+        imageOptions: [
+          { id: "chatgpt/gpt-image-2", providerId: "chatgpt", providerName: "ChatGPT", model: "gpt-image-2", vendorPicks: true },
+          { id: "qwen/qwen-image", providerId: "qwen", providerName: "Qwen", model: "qwen-image", vendorPicks: false },
+        ],
+        agentModels: (args.agentModels as Record<string, string> | undefined) ?? { codex: "", claude: "", grok: "" },
+        autoChoice: "ChatGPT / gpt-image-2",
+      } as T;
+    }
     case "extension_creator_request": return {
       status: args.action === "connect" ? "connected" : args.action === "disconnect" ? "disconnected" : "not_connected",
       message: "", configPath: "~/.codex/config.toml", extensionsDirectory: "~/.config/Codex++/user_scripts",

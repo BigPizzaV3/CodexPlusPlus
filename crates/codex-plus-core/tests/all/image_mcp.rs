@@ -344,3 +344,29 @@ async fn protocol_basics() {
     let missing = server.handle_request(json!({ "jsonrpc": "2.0", "id": 1, "method": "nope" })).await.unwrap();
     assert_eq!(missing.pointer("/error/code").and_then(Value::as_i64), Some(-32601));
 }
+
+#[test]
+fn aspect_ratio_and_configured_output_dir_work() {
+    let args = codex_plus_core::image_mcp::parse_generate_args(&json!({
+        "prompt": "mountains at dusk",
+        "size": "2K",
+        "aspect_ratio": "16:9",
+    }))
+    .unwrap();
+    let body = codex_plus_core::image_mcp::request_body(&args);
+    assert_eq!(body["size"], "2K");
+    assert_eq!(body["aspect_ratio"], "16:9");
+
+    assert!(codex_plus_core::image_mcp::parse_generate_args(&json!({ "prompt": "x", "aspect_ratio": "bad ratio" })).is_err());
+
+    let mut gateway = GatewaySettings::default();
+    assert_eq!(
+        codex_plus_core::image_mcp::configured_output_dir(&gateway),
+        codex_plus_core::image_mcp::default_output_dir()
+    );
+    gateway.image_config.output_dir = "/tmp/custom-codex-images".into();
+    assert_eq!(
+        codex_plus_core::image_mcp::configured_output_dir(&gateway),
+        std::path::PathBuf::from("/tmp/custom-codex-images")
+    );
+}

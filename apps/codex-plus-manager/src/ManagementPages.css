@@ -123,6 +123,7 @@
 .mg-field-heading>span { font-weight:600; color:hsl(var(--foreground)); }
 .mg-field-heading .mg-icon-button { width:26px; height:26px; }
 .mg-pair { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr) 26px; align-items:center; gap:8px; }
+.mg-pair.mg-pair-switch { grid-template-columns:auto minmax(0,2fr) minmax(0,3fr) 26px; }
 .mg-pair input { min-width:0; }
 .mg-modal-form .mg-write-to { display:flex; align-items:center; gap:10px 16px; padding:12px 14px; border:1px solid hsl(var(--border)); border-radius:10px; background:hsl(var(--surface-sunken)/.4); font-size:12px; }
 .mg-modal-form .mg-write-to>span { font-weight:600; }

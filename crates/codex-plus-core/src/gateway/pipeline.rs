@@ -1127,28 +1127,37 @@ async fn attempt_native(
     };
     let client = crate::http_client::proxied_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
-    let mut builder = client
-        .post(&endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
-    builder = crate::relay_headers::apply_for_protocol(builder, relay);
-    let custom_beta = relay
-        .custom_headers
-        .iter()
-        .any(|header| header.key.trim().eq_ignore_ascii_case("anthropic-beta"));
-    if !custom_beta
-        && let Some(beta) = passthrough
-            .beta
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    {
-        builder = builder.header("anthropic-beta", beta);
-    }
-    if request.is_stream {
-        builder = builder
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .header(reqwest::header::CACHE_CONTROL, "no-cache");
-    }
-    builder = builder.json(&body);
+    let build_native_request = |use_zstd: bool| {
+        let mut builder = client
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        builder = crate::relay_headers::apply_for_protocol(builder, relay);
+        let custom_beta = relay
+            .custom_headers
+            .iter()
+            .any(|header| header.key.trim().eq_ignore_ascii_case("anthropic-beta"));
+        if !custom_beta
+            && let Some(beta) = passthrough
+                .beta
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            builder = builder.header("anthropic-beta", beta);
+        }
+        if request.is_stream {
+            builder = builder
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .header(reqwest::header::CACHE_CONTROL, "no-cache");
+        }
+        crate::protocol_proxy::attach_upstream_json_body(
+            builder,
+            &body,
+            use_zstd,
+            &relay.name,
+            &endpoint,
+        )
+    };
+    let (builder, compressed) = build_native_request(relay.compresses_zstd_request_body());
     let mut response = match crate::protocol_proxy::send_upstream_request_for_responses(
         builder,
         request.is_stream,
@@ -1159,6 +1168,28 @@ async fn attempt_native(
         Ok(response) => response,
         Err(error) => return Err(AttemptError::Transport(error)),
     };
+    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.zstd_fallback",
+            serde_json::json!({
+                "relayId": relay.id,
+                "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                "status": 415,
+            }),
+        );
+        drop(response);
+        let (fallback_builder, _) = build_native_request(false);
+        response = match crate::protocol_proxy::send_upstream_request_for_responses(
+            fallback_builder,
+            request.is_stream,
+        )
+        .await
+        .with_context(|| format!("供应商「{}」请求上游失败，endpoint: {endpoint}", relay.name))
+        {
+            Ok(response) => response,
+            Err(error) => return Err(AttemptError::Transport(error)),
+        };
+    }
     let status_code = response.status().as_u16();
     let content_type = response
         .headers()
