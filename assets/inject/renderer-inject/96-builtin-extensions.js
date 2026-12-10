@@ -287,6 +287,10 @@
     ctx.onScan(() => scheduleThreadScrollSync());
     let enabled = threadScrollRestoreEnabled();
     let disabled = codexPlusBackendSettingsLoaded && codexPlusBackendSettings.codexAppThreadScrollRestore === false;
+    // 记录流式输出窗口：turn/started 与每个增量刷新宽限期，turn/completed 立即结束。
+    ctx.on("codex/turn/started", () => markThreadScrollTurnActive());
+    ctx.on("codex/item/agentMessage/delta", () => markThreadScrollTurnActive());
+    ctx.on("codex/turn/completed", () => clearThreadScrollTurnActive());
     const onSettings = () => {
       const nextEnabled = threadScrollRestoreEnabled();
       if (enabled && !nextEnabled) {

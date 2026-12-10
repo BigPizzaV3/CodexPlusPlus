@@ -48,7 +48,8 @@ function fixture(entry?: Entry) {
     codexThreadScrollKey: "codexThreadScroll", codexThreadScrollVersion: "1",
     codexThreadScrollMaxEntries: 120, codexThreadScrollSaveThrottleMs: 120,
     codexThreadScrollRestoreWindowMs: 3200, codexThreadScrollRestoreDelaysMs: [0, 80, 220],
-    codexThreadScrollUserIntentWindowMs: 1200, codexThreadScrollListenerVersion: "6",
+    codexThreadScrollUserIntentWindowMs: 1200, codexThreadScrollStreamGraceMs: 12000,
+    codexThreadScrollListenerVersion: "6",
     codexThreadScrollAnchorBlocks: "p, pre, li, h1, h2, h3, h4, h5, h6, table, blockquote",
     sessionKey: (id: string) => id,
     currentSessionRef: () => ({ session_id: currentSessionId }),
@@ -67,6 +68,7 @@ function fixture(entry?: Entry) {
   const names = [
     "finiteNonNegativeNumber", "finiteScrollNumber", "validThreadScrollSessionKey",
     "normalizedCodexThreadUuid", "currentThreadScrollSessionId",
+    "markThreadScrollTurnActive", "clearThreadScrollTurnActive", "threadScrollTurnActive",
     "readThreadScrollEntries", "writeThreadScrollEntries", "threadScrollRuntime",
     "clearThreadScrollRestoreTimers", "clearThreadScrollSyncTimers", "clearThreadScrollRestoreLock",
     "cancelThreadScrollRestoreForUserIntent", "userScrollIntentActive", "threadScrollRestoreCancelledForSession",
@@ -858,4 +860,39 @@ test("a user scroll before settings load is not overwritten by late restoration"
   flushTimers();
   assert.equal(scroller.scrollTop, 1500);
   assert.equal(scrollListeners.size, 1);
+});
+
+test("an in-flight turn stops mid-answer restoration from fighting native output scrolling (#3611)", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.markThreadScrollTurnActive();
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(context.threadScrollTurnActive(), true);
+  assert.notEqual(scroller.scrollTop, reading.top, "reading position must not be yanked while the model is streaming");
+});
+
+test("turn completion re-enables restoration of the saved reading position", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.markThreadScrollTurnActive();
+  context.clearThreadScrollTurnActive();
+  context.syncThreadScrollState();
+  flushTimers();
+  assert.equal(context.threadScrollTurnActive(), false);
+  assert.equal(scroller.scrollTop, reading.top);
+});
+
+test("an in-flight turn keeps native bottom-follow unblocked", () => {
+  const { context, scroller, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  context.markThreadScrollTurnActive();
+  const bottomTop = scroller.scrollHeight - scroller.clientHeight;
+  assert.equal(context.shouldBlockThreadScrollAutobottom(scroller, bottomTop), false, "streaming must never be blocked");
+  assert.equal(context.threadScrollTurnActive(), true);
 });
