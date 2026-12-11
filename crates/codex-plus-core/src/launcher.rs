@@ -8561,7 +8561,7 @@ async fn macos_running_app_matches_compat_requirement(
     if !cfg!(target_os = "macos") {
         return true;
     }
-    let Ok(output) = Command::new("ps")
+    let Ok(output) = Command::new("/bin/ps")
         .args(["-ax", "-o", "args="])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
