@@ -91,11 +91,30 @@ fn historical_candidates_stream_all_rows_at_one_timestamp() -> anyhow::Result<()
     assert_eq!(visited, expected);
     let sparse = BTreeSet::from([at]);
     let dense = (at..at + 33).collect();
+    let aliased = *expected.first().unwrap();
+    let expired = *expected.last().unwrap();
+    let alias = [7u8; 32];
+    tx.execute(
+        "UPDATE token_resolved SET payload = CAST(json_set(CAST(payload AS TEXT),
+             '$.legacy_identity', json(?1)) AS BLOB) WHERE event_id = ?2",
+        rusqlite::params![
+            json!({"id": alias, "session": PARENT, "role": "main"}).to_string(),
+            aliased.as_slice()
+        ],
+    )?;
+    tx.execute(
+        "UPDATE token_resolved SET day = '2025-12-31' WHERE event_id = ?1",
+        [expired.as_slice()],
+    )?;
+    let expected: BTreeMap<_, _> = expected
+        .into_iter()
+        .filter(|&id| id != expired)
+        .map(|id| (id, (id == aliased).then_some(alias)))
+        .collect();
     for timestamps in [sparse, dense] {
-        let mut identities = BTreeSet::new();
+        let mut identities = BTreeMap::new();
         Store::historical_identities(&tx, &timestamps, |id, alias| {
-            assert!(alias.is_none());
-            assert!(identities.insert(id));
+            assert!(identities.insert(id, alias).is_none());
         })?;
         assert_eq!(identities, expected);
     }
