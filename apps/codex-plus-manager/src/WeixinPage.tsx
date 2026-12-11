@@ -1,6 +1,6 @@
 // 微信连接页。
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, Copy, ExternalLink, Loader2, Play, MessageCircle, FolderOpen, PowerOff, RefreshCw, ScanLine, Search, X } from "lucide-react";
+import { ChevronDown, Copy, ExternalLink, Loader2, Play, MessageCircle, FolderOpen, PowerOff, RefreshCw, RotateCcw, ScanLine, Search, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Input } from "@/components/ui/input";
@@ -648,7 +648,9 @@ export function WeixinConnectScreen({
               value={form.weixinConnectAllowFrom}
             />
           </SettingRow>
-          <SettingRow description={t("新会话在这个目录里工作。")} title={t("工作目录")}>
+          <SettingRow description={form.weixinConnectAllowOutboundAttachments
+            ? t("附件回传需要指定工作目录。关闭回传后可恢复默认。")
+            : t("留空时，直连新会话优先使用所选项目的目录，否则使用连接的默认目录。")} title={t("工作目录")}>
             <div className="weixin-path-row">
               <SearchablePathPicker
                 onChange={(value) => {
@@ -656,16 +658,30 @@ export function WeixinConnectScreen({
                   onFormChange({ ...form, weixinConnectWorkDir: value });
                 }}
                 options={workDirOptions}
-                placeholder={t("搜索或输入工作目录")}
+                placeholder={t("默认目录（可输入路径）")}
                 value={form.weixinConnectWorkDir}
               />
               <button aria-label={t("选择工作目录")} className="cx-icon-button" onClick={onChooseWorkDir} title={t("选择工作目录")} type="button">
                 <FolderOpen />
               </button>
+              <button
+                aria-label={t("恢复默认工作目录")}
+                className="cx-icon-button"
+                disabled={!form.weixinConnectWorkDir || form.weixinConnectAllowOutboundAttachments}
+                onClick={() => {
+                  setSelectedSessionId("");
+                  onFormChange({ ...form, weixinConnectWorkDir: "" });
+                }}
+                title={t("恢复默认工作目录")}
+                type="button"
+              >
+                <RotateCcw aria-hidden="true" />
+              </button>
             </div>
           </SettingRow>
           <SettingRow title={t("从已有项目或会话带入")}>
             <SearchableWorkDirSourcePicker
+              key={form.weixinConnectWorkDir ? "custom" : "default"}
               onOpen={() => setImportProjectsRequested(true)}
               onSelect={(source) => {
                 setSelectedSessionId(source?.id ?? "");
