@@ -7280,15 +7280,21 @@
         transition: background-color .14s ease, border-color .14s ease, color .14s ease;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill {
+        flex: 0 1 auto;
         width: auto;
         min-width: 0;
         height: 24px;
         padding: 0 9px;
         gap: 4px;
-        font-size: 11.5px;
+        font-family: inherit;
+        font-size: 12px;
         font-weight: 550;
-        line-height: 1;
+        line-height: 16px;
         white-space: nowrap;
+      }
+      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill > span {
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill svg {
         width: 13px;
@@ -24777,8 +24783,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return `<button type="button" class="codex-plus-toggle" role="switch" aria-label="${escapeHtml(label)}" aria-checked="${String(on)}" data-enabled="${String(on)}" data-pending="${String(Boolean(codexPlusWeixinPageState.busy))}" data-codex-weixin-toggle="${field}" ${off ? "disabled" : ""}><span></span></button>`;
   }
 
+  function codexPlusWeixinFieldDisplay(field, value) {
+    return field === "weixinConnectWorkDir"
+      ? value.replace(/^\\\\\?\\UNC\\(?=[^\\]+\\[^\\]+)/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "")
+      : value;
+  }
+
   function codexPlusWeixinInput(field, value, label, placeholder = "") {
-    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${escapeHtml(value || "")}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(value || "")}" spellcheck="false" autocomplete="off">`;
+    const display = escapeHtml(codexPlusWeixinFieldDisplay(field, value || ""));
+    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${display}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${display}" spellcheck="false" autocomplete="off">`;
   }
 
   /**
@@ -24885,8 +24898,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       target.blur();
     } else if (typing && event.key === "Escape") {
       // 放弃这次输入：恢复成已保存的值。
-      const saved = codexPlusWeixinPageState.data?.settings?.[target.getAttribute("data-codex-weixin-field")];
-      if (typeof saved === "string") target.value = saved;
+      const field = target.getAttribute("data-codex-weixin-field");
+      const saved = codexPlusWeixinPageState.data?.settings?.[field];
+      if (typeof saved === "string") target.value = codexPlusWeixinFieldDisplay(field, saved);
       target.blur();
     }
   }
@@ -24903,7 +24917,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     const saved = codexPlusWeixinPageState.data?.settings?.[field] ?? "";
-    if (value === saved) return;
+    if (value === saved || value === codexPlusWeixinFieldDisplay(field, saved)) return;
     void codexPlusWeixinSave({ [field]: value });
   }
 

@@ -16,6 +16,33 @@ use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
 
 #[tokio::test]
+async fn proxy_status_bridge_uses_the_injected_helper_port() {
+    use codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _state = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let helper = MockServer::start().await;
+    let expected = json!({
+        "status": "ok",
+        "requests": [{ "threadId": "test-thread", "phase": "generating" }]
+    });
+    Mock::given(method("POST"))
+        .and(path("/proxy-status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&expected))
+        .expect(1)
+        .mount(&helper)
+        .await;
+
+    let ctx = test_context().with_helper_port(helper.address().port());
+    set_diagnostic_log_path_for_tests(Some(temp.path().join("codex-plus.log")));
+    let result = handle_bridge_request(ctx, "/proxy-status", json!({})).await;
+    set_diagnostic_log_path_for_tests(None);
+    assert_eq!(result, expected);
+}
+
+#[tokio::test]
 async fn thread_resume_metadata_requires_an_explicit_local_host_before_reading_storage() {
     for payload in [json!({"thread_id":"a"}), json!({"thread_id":"a","host_id":"remote"}),
         json!({"thread_id":"a","host_id":"local","hostId":"remote"})] {
