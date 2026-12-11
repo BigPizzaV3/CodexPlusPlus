@@ -700,17 +700,42 @@ async fn serve(
     acceptor: tokio_rustls::TlsAcceptor,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    let logged_errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         let accepted = tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept() => accepted,
             accepted = accept_optional(ipv6_listener.as_ref()) => accepted,
         };
-        let Ok((stream, _)) = accepted else { continue };
+        let Ok((stream, peer)) = accepted else { continue };
         let acceptor = acceptor.clone();
+        let logged_errors = logged_errors.clone();
         tokio::spawn(async move {
-            if let Ok(stream) = acceptor.accept(stream).await {
-                let _ = handle_connection(stream).await;
+            match acceptor.accept(stream).await {
+                Ok(stream) => {
+                    if let Err(error) = handle_connection(stream).await
+                        && logged_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
+                    {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "chatgpt_compat.connection_failed",
+                            json!({
+                                "peer": peer.to_string(),
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                }
+                Err(error) => {
+                    if logged_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "chatgpt_compat.tls_accept_failed",
+                            json!({
+                                "peer": peer.to_string(),
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                }
             }
         });
     }
