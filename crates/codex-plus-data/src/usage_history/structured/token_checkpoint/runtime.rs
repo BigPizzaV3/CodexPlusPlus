@@ -211,6 +211,7 @@ impl Runtime {
                 if let Err(error) =
                     self.classify_retained(home, proof_cutoff, MAX_RETAINED_BYTES, request_log, &mut state)
                 {
+                    self.retry_full = disk_full(&error);
                     state.classification_error = Some(format!("{error:#}"));
                 }
             }
@@ -219,6 +220,7 @@ impl Runtime {
             }
             Ok(_) => {}
             Err(error) => {
+                self.retry_full = disk_full(&error);
                 state.storage_error = Some(format!("{error:#}"));
             }
         }
@@ -530,7 +532,8 @@ impl Runtime {
         // 给 WAL 留出余量；按目标回收，而不是用页数硬配额阻止新记录入库。
         let page_limit = budget * 3 / 4 / page_size;
         prune_cache(&self.storage, archive_cache_allowance(&self.storage, budget)?)?;
-        let within_budget = checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
+        let within_budget =
+            checkpoint_wal_if_needed(&store.db, &self.storage, budget, self.retry_full)?;
         let (allocated, _) = allocated_pages(&store.db)?;
         if !within_budget || allocated >= page_limit || self.retry_full {
             let batch = RECLAIM_BATCH * 16;
@@ -546,13 +549,19 @@ impl Runtime {
                 }
             }
             let (allocated, free) = allocated_pages(&store.db)?;
-            let vacuum_pages = free.min(allocated.saturating_sub(page_limit)).min(u64::from(batch));
+            // 物理磁盘写满时，即使用量库没到设定容量，也要把空闲页还给磁盘。
+            let reclaimable = if self.retry_full {
+                free
+            } else {
+                free.min(allocated.saturating_sub(page_limit))
+            };
+            let vacuum_pages = reclaimable.min(u64::from(batch));
             if vacuum_pages != 0 {
                 let mut vacuum = store.db.prepare(&format!("PRAGMA incremental_vacuum({vacuum_pages})"))?;
                 let mut rows = vacuum.query([])?;
                 while rows.next()?.is_some() {}
             }
-            checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
+            checkpoint_wal_if_needed(&store.db, &self.storage, budget, self.retry_full)?;
         }
         store
             .db
@@ -567,7 +576,6 @@ impl Runtime {
         );
         state.failed_sources = report.errors.len();
         if let Some(error) = report.maintenance_error {
-            self.retry_full = disk_full(&error);
             return Err(error.context("maintaining usage index"));
         }
         if let Some((_, error)) = report
@@ -575,7 +583,6 @@ impl Runtime {
             .into_iter()
             .find(|(_, error)| disk_full(error))
         {
-            self.retry_full = true;
             return Err(error.context("writing usage index"));
         }
         Ok(report.can_classify)
@@ -597,9 +604,14 @@ fn archive_cache_allowance(storage: &Path, budget: u64) -> Result<u64> {
     Ok((budget / 4).min(budget.saturating_sub(database_bytes(storage, TOKEN_INDEX_DB)?)))
 }
 
-fn checkpoint_if_over_budget(db: &Connection, storage: &Path, budget: u64) -> Result<bool> {
+fn checkpoint_wal_if_needed(
+    db: &Connection,
+    storage: &Path,
+    budget: u64,
+    retry_full: bool,
+) -> Result<bool> {
     // 长读事务只推迟 WAL 回收；写入仍使用自身的忙等待设置。
-    if working_index_bytes(storage)? >= budget {
+    if retry_full || working_index_bytes(storage)? >= budget {
         let timeout: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
         db.pragma_update(None, "busy_timeout", 0)?;
         let checkpoint = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -1170,6 +1182,38 @@ mod tests {
     }
 
     #[test]
+    fn disk_full_reclaims_unused_pages_below_configured_capacity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let storage = root.path().join("index");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions"))?;
+        let cutoff = Local::now().date_naive();
+        let mut runtime = Runtime::new(storage.clone(), root.path().join("settings.json"));
+        let mut state = runtime.initial_state();
+        let budget = 64 << 20;
+        runtime.refresh(&home, cutoff, budget, &mut state)?;
+        let db = &runtime.store.as_ref().unwrap().db;
+        db.execute_batch(
+            "PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE capacity_fixture(payload BLOB);
+             INSERT INTO capacity_fixture VALUES (zeroblob(1048576));
+             DROP TABLE capacity_fixture;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE token_revision SET updated_at = updated_at + 1",
+        )?;
+        let main = storage.join(TOKEN_INDEX_DB);
+        let before = fs::metadata(&main)?.len();
+        assert!(allocated_pages(db)?.1 > 0);
+        assert!(working_index_bytes(&storage)? < budget * 3 / 4);
+
+        // Exercise recovery after SQLite reports FULL, without filling the host volume.
+        runtime.retry_full = true;
+        runtime.refresh(&home, cutoff, budget, &mut state)?;
+        assert!(fs::metadata(&main)?.len() < before);
+        Ok(())
+    }
+
+    #[test]
     fn working_budget_defers_wal_reclamation_without_invalidating_reads() {
         let root = tempfile::tempdir().unwrap();
         let db = open_database(root.path(), true).unwrap();
@@ -1197,7 +1241,7 @@ mod tests {
                 .execute("UPDATE token_revision SET revision = revision + 1", [])
                 .unwrap();
         }
-        assert!(!checkpoint_if_over_budget(&store.db, root.path(), budget).unwrap());
+        assert!(!checkpoint_wal_if_needed(&store.db, root.path(), budget, false).unwrap());
         assert_eq!(
             store.db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0)).unwrap(),
             5_000
@@ -1210,7 +1254,7 @@ mod tests {
         );
         assert_eq!(read_revision(root.path()), snapshot + 64,);
         pin.commit().unwrap();
-        assert!(checkpoint_if_over_budget(&store.db, root.path(), budget).unwrap());
+        assert!(checkpoint_wal_if_needed(&store.db, root.path(), budget, false).unwrap());
         assert_eq!(read_revision(root.path()), snapshot + 64);
     }
 
