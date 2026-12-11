@@ -1147,7 +1147,7 @@ async fn handle_claude_messages(
                         .await;
                     }
                 };
-                request_log.record_stream(None, usage, None);
+                request_log.entry.usage = usage;
                 let message = dialect.json_reply(&responses_json, &client_model);
                 write_stream_headers(stream).await?;
                 let sse = dialect.reply_to_sse(&message);
@@ -1160,6 +1160,7 @@ async fn handle_claude_messages(
                     stream.write_all(&sse).await?;
                 }
                 stream.shutdown().await?;
+                request_log.record_stream(None, None, None);
                 return Ok(());
             }
             if wants_stream {
@@ -1184,7 +1185,7 @@ async fn handle_claude_messages(
                     } else {
                         let prefix = std::mem::take(&mut response.stream_prefix);
                         let wire_api = response.wire_api;
-                        let (failure, upstream_usage, detail, first_output_at_ms) =
+                        let (failure, detail, first_output_at_ms) =
                             crate::launcher::forward_protocol_proxy_stream_with_live_request(
                                 &mut filtered,
                                 &prefix,
@@ -1193,13 +1194,14 @@ async fn handle_claude_messages(
                                 Some(&responses_body),
                                 session.as_deref(),
                                 Some(live_request_id.as_str()),
+                                &mut request_log.entry.usage,
                             )
                             .await?;
                         upstream_failure = failure;
                         upstream_detail = detail;
                         explicit_chat_zero = filtered.is_unmodified()
                             && wire_api == UpstreamWireApi::ChatCompletions
-                            && upstream_usage.is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                            && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
                         if let Some(first_output_at_ms) = first_output_at_ms {
                             request_log.mark_first_token_at(first_output_at_ms);
                         }
@@ -1207,6 +1209,13 @@ async fn handle_claude_messages(
                     filtered.finish().await?;
                 }
                 let tail = sink.converter.finish();
+                let failure = sink.converter.failure().map(str::to_string);
+                if let Some(mut usage) = sink.converter.usage() {
+                    if explicit_chat_zero && usage.cached_tokens == 0 {
+                        usage.cached_tokens_known = true;
+                    }
+                    request_log.entry.usage = Some(usage);
+                }
                 if !tail.is_empty() {
                     if let Some(restorer) = sink.restorer.as_mut()
                         && let Ok(text) = std::str::from_utf8(&tail)
@@ -1225,18 +1234,6 @@ async fn handle_claude_messages(
                         sink.inner.write_all(flushed.as_bytes()).await?;
                     }
                 }
-                let failure = sink.converter.failure().map(str::to_string);
-                let mut usage = sink.converter.usage();
-                if let Some(usage) = usage.as_mut()
-                    && explicit_chat_zero && usage.cached_tokens == 0
-                {
-                    usage.cached_tokens_known = true;
-                }
-                request_log.record_stream(
-                    failure.as_deref(),
-                    usage,
-                    failure.clone(),
-                );
                 if let Some(error) = failure.as_deref().or(upstream_failure.as_deref()) {
                     log_gateway_failure(
                         "gateway.claude_stream_failed",
@@ -1248,6 +1245,7 @@ async fn handle_claude_messages(
                     );
                 }
                 stream.shutdown().await?;
+                request_log.record_stream(failure.as_deref(), None, failure.clone());
                 return Ok(());
             }
             let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body).await {
@@ -1406,6 +1404,7 @@ async fn write_native(
                         request_log.mark_first_token_at(current_time_ms());
                     }
                     observer.push(&bytes);
+                    request_log.entry.usage = observer.usage();
                     stream.write_all(&bytes).await?;
                 }
             }
@@ -1418,6 +1417,7 @@ async fn write_native(
     if failure.is_none() && !observer.stopped {
         failure = Some("上游在 message_stop 之前结束了响应流".to_string());
     }
+    stream.shutdown().await?;
     request_log.record_stream(failure.as_deref(), observer.usage(), failure.clone());
     if let Some(error) = failure.as_deref() {
         log_gateway_failure(
@@ -1429,7 +1429,6 @@ async fn write_native(
             remote_addr_text,
         );
     }
-    stream.shutdown().await?;
     Ok(())
 }
 
