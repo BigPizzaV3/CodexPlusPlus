@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -3486,6 +3487,27 @@ impl Drop for RefreshFinish<'_> {
     }
 }
 
+/// 退出或更新前恢复过直连时，允许正在进行的凭据刷新先完成。
+pub fn reapply_enabled_after_restore(ctx: &ApplyContext) -> anyhow::Result<usize> {
+    retry_reapply_on_auth_refresh(|| reapply_enabled(ctx), 30, Duration::from_secs(1))
+}
+
+fn retry_reapply_on_auth_refresh(
+    mut reapply: impl FnMut() -> anyhow::Result<usize>,
+    max_retries: usize,
+    delay: Duration,
+) -> anyhow::Result<usize> {
+    for _ in 0..max_retries {
+        match reapply() {
+            Err(error) if error.is::<crate::official_login::NativeAuthRefreshInProgress>() => {
+                std::thread::sleep(delay);
+            }
+            result => return result,
+        }
+    }
+    reapply()
+}
+
 /// 启动时把开着的绑定重新写进 Agent 配置（退出 / 更新前恢复过直连，或端口变了），并清掉「已恢复」标记。
 ///
 /// 某个 Agent 写失败时继续写其它的，最后返回第一个错误；有失败时「已恢复」标记留着，下次启动再试。
@@ -5583,6 +5605,51 @@ pub fn resolved_default_model(gateway: &GatewaySettings, binding: &AgentBinding)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restored_gateway_retries_temporary_auth_refresh_conflict() {
+        let mut attempts = 0;
+        let restored = super::retry_reapply_on_auth_refresh(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(anyhow::Error::new(
+                        crate::official_login::NativeAuthRefreshInProgress,
+                    )
+                    .context("重新接入 codex 失败"));
+                }
+                Ok(1)
+            },
+            2,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(restored.unwrap(), 1);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn restored_gateway_limits_retries_to_auth_refresh_conflicts() {
+        for (refreshing, expected_attempts) in [(true, 3), (false, 1)] {
+            let mut attempts = 0;
+            let result = super::retry_reapply_on_auth_refresh(
+                || {
+                    attempts += 1;
+                    if refreshing {
+                        Err(crate::official_login::NativeAuthRefreshInProgress.into())
+                    } else {
+                        Err(anyhow::anyhow!("配置无法写入"))
+                    }
+                },
+                2,
+                std::time::Duration::ZERO,
+            );
+            assert_eq!(
+                result.unwrap_err().is::<crate::official_login::NativeAuthRefreshInProgress>(),
+                refreshing
+            );
+            assert_eq!(attempts, expected_attempts);
+        }
+    }
+
     use super::*;
     use crate::settings::{
         AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, RelaySessionProvider,
