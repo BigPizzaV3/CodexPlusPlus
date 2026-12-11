@@ -1266,7 +1266,14 @@ async fn reconcile_chatgpt_compat(home: &Path, settings: &BackendSettings) {
 /// 但不影响模型请求（模型不经过它）。
 fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
     // 写入被拒绝（当前供应商依赖登录）时不带环境，Codex 按原样启动。
-    if !settings.chatgpt_compat_enabled || !crate::chatgpt_compat_apply::enabled() {
+    if !settings.chatgpt_compat_enabled {
+        return Vec::new();
+    }
+    if !crate::chatgpt_compat_apply::enabled() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.chatgpt_compat_launch_env_skipped",
+            serde_json::json!({ "reason": "config_stash_missing" }),
+        );
         return Vec::new();
     }
     match crate::chatgpt_compat::launch_env() {
@@ -1292,7 +1299,14 @@ fn codex_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
 
 /// 兼容服务开着时追加的启动参数：信任兼容服务证书的公钥指纹。
 fn chatgpt_compat_launch_args(settings: &BackendSettings) -> Vec<String> {
-    if !settings.chatgpt_compat_enabled || !crate::chatgpt_compat_apply::enabled() {
+    if !settings.chatgpt_compat_enabled {
+        return Vec::new();
+    }
+    if !crate::chatgpt_compat_apply::enabled() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "launcher.chatgpt_compat_launch_args_skipped",
+            serde_json::json!({ "reason": "config_stash_missing" }),
+        );
         return Vec::new();
     }
     match crate::chatgpt_compat::spki_hash() {
@@ -1834,9 +1848,21 @@ impl LaunchHooks for DefaultLaunchHooks {
         if app_dir.extension().and_then(|value| value.to_str()) == Some("app")
             && !isolated_multi_instance
         {
-            let launch_action = select_macos_debug_launch_action(
-                is_macos_app_running(app_dir).await,
-                crate::cdp::endpoint_available(debug_port),
+            let expected_spki_arg = launch_extra_args
+                .iter()
+                .find(|arg| arg.starts_with(CHATGPT_COMPAT_SPKI_ARG_PREFIX))
+                .map(String::as_str);
+            let app_running = is_macos_app_running(app_dir).await;
+            let cdp_available = crate::cdp::endpoint_available(debug_port);
+            let compat_args_match = if app_running && cdp_available {
+                macos_running_app_matches_compat_requirement(app_dir, expected_spki_arg).await
+            } else {
+                true
+            };
+            let launch_action = select_macos_debug_launch_action_with_compat(
+                app_running,
+                cdp_available,
+                compat_args_match,
             );
             let cleanup_policy = match launch_action {
                 MacosDebugLaunchAction::LaunchNew => MacosCleanupPolicy::QuitIfNotPreviouslyRunning,
@@ -1844,11 +1870,17 @@ impl LaunchHooks for DefaultLaunchHooks {
                     MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning
                 }
                 MacosDebugLaunchAction::RestartRunningApp => {
+                    let event_name = if cdp_available && !compat_args_match {
+                        "launcher.macos_existing_app_compat_mismatch_restart_requested"
+                    } else {
+                        "launcher.macos_existing_app_without_cdp_restart_requested"
+                    };
                     let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "launcher.macos_existing_app_without_cdp_restart_requested",
+                        event_name,
                         serde_json::json!({
                             "app_dir": app_dir,
-                            "debug_port": debug_port
+                            "debug_port": debug_port,
+                            "compat_enabled": expected_spki_arg.is_some(),
                         }),
                     );
                     quit_macos_app_and_wait(app_dir).await?;
@@ -1863,6 +1895,17 @@ impl LaunchHooks for DefaultLaunchHooks {
             let env_args = macos_open_env_args(&launch_extra_env, &no_proxy_env);
             if let Some(index) = command.iter().position(|part| part == "--args") {
                 command.splice(index..index, env_args);
+            }
+            if _settings.chatgpt_compat_enabled {
+                let env_keys: Vec<&str> = launch_extra_env.iter().map(|(k, _)| *k).collect();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.chatgpt_compat_launch_attached",
+                    serde_json::json!({
+                        "env_keys": env_keys,
+                        "has_spki_arg": expected_spki_arg.is_some(),
+                        "macos_launch_action": format!("{launch_action:?}"),
+                    }),
+                );
             }
             let executable = command
                 .first()
@@ -8416,15 +8459,75 @@ pub fn build_macos_cleanup_command(
     ])
 }
 
+const CHATGPT_COMPAT_SPKI_ARG_PREFIX: &str = "--ignore-certificate-errors-spki-list=";
+
 pub fn select_macos_debug_launch_action(
     app_running: bool,
     codex_cdp_available: bool,
 ) -> MacosDebugLaunchAction {
-    match (app_running, codex_cdp_available) {
-        (false, _) => MacosDebugLaunchAction::LaunchNew,
-        (true, true) => MacosDebugLaunchAction::ReuseRunningDebugApp,
-        (true, false) => MacosDebugLaunchAction::RestartRunningApp,
+    select_macos_debug_launch_action_with_compat(app_running, codex_cdp_available, true)
+}
+
+/// 考虑虚拟登录（ChatGPT 兼容服务）环境一致性后的 macOS 启动决策：
+/// 即使旧实例已开着调试端口，只要虚拟登录开关或证书指纹与当前预期不一致，
+/// `open -W -a` 不会把新的 `--env` / `--args` 注入运行中进程，必须先退出再重启。
+pub(crate) fn select_macos_debug_launch_action_with_compat(
+    app_running: bool,
+    codex_cdp_available: bool,
+    compat_args_match: bool,
+) -> MacosDebugLaunchAction {
+    match (app_running, codex_cdp_available, compat_args_match) {
+        (false, _, _) => MacosDebugLaunchAction::LaunchNew,
+        (true, true, true) => MacosDebugLaunchAction::ReuseRunningDebugApp,
+        (true, _, _) => MacosDebugLaunchAction::RestartRunningApp,
     }
+}
+
+/// 根据 `ps -ax -o args=` 的进程命令行判断目标 `.app` 的主实例是否带着预期的虚拟登录证书参数。
+/// 未找到主进程行时返回 `true`（保守不误杀）。
+pub(crate) fn macos_process_lines_match_compat_spki(
+    app_dir: &Path,
+    process_lines: &str,
+    expected_spki_arg: Option<&str>,
+) -> bool {
+    let prefix = format!("{}/Contents/MacOS/", app_dir.to_string_lossy().trim_end_matches('/'));
+    let Some(main_line) = process_lines.lines().map(str::trim).find(|line| {
+        line.starts_with(&prefix)
+            && !line.contains(" --type=")
+            && !line.contains(" --user-data-dir=")
+    }) else {
+        return true;
+    };
+    match expected_spki_arg {
+        Some(expected) => main_line.contains(expected),
+        None => !main_line.contains(CHATGPT_COMPAT_SPKI_ARG_PREFIX),
+    }
+}
+
+async fn macos_running_app_matches_compat_requirement(
+    app_dir: &Path,
+    expected_spki_arg: Option<&str>,
+) -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let Ok(output) = Command::new("ps")
+        .args(["-ax", "-o", "args="])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    macos_process_lines_match_compat_spki(
+        app_dir,
+        &String::from_utf8_lossy(&output.stdout),
+        expected_spki_arg,
+    )
 }
 
 async fn run_macos_cleanup_command(
@@ -11506,5 +11609,60 @@ mod injection_budget_tests {
                 "no_proxy=localhost,127.0.0.1,::1",
             ]
         );
+    }
+
+    #[test]
+    fn macos_debug_launch_restarts_when_running_app_compat_state_mismatches() {
+        assert_eq!(
+            super::select_macos_debug_launch_action_with_compat(true, true, true),
+            super::MacosDebugLaunchAction::ReuseRunningDebugApp
+        );
+        assert_eq!(
+            super::select_macos_debug_launch_action_with_compat(true, true, false),
+            super::MacosDebugLaunchAction::RestartRunningApp
+        );
+        assert_eq!(
+            super::select_macos_debug_launch_action_with_compat(false, false, false),
+            super::MacosDebugLaunchAction::LaunchNew
+        );
+    }
+
+    #[test]
+    fn macos_process_lines_detect_compat_spki_mismatch_on_primary_instance_only() {
+        let app_dir = std::path::Path::new("/Applications/ChatGPT.app");
+        let ps_without_compat = "\
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=9229
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --type=renderer --remote-debugging-port=9229
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --user-data-dir=/tmp/multi --ignore-certificate-errors-spki-list=abc=
+";
+        assert!(!super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_without_compat,
+            Some("--ignore-certificate-errors-spki-list=abc="),
+        ));
+        assert!(super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_without_compat,
+            None,
+        ));
+
+        let ps_with_compat = "\
+/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=9229 --ignore-certificate-errors-spki-list=abc=
+";
+        assert!(super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_with_compat,
+            Some("--ignore-certificate-errors-spki-list=abc="),
+        ));
+        assert!(!super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_with_compat,
+            Some("--ignore-certificate-errors-spki-list=xyz="),
+        ));
+        assert!(!super::macos_process_lines_match_compat_spki(
+            app_dir,
+            ps_with_compat,
+            None,
+        ));
     }
 }
