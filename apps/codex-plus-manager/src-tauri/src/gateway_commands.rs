@@ -1073,7 +1073,8 @@ pub(crate) fn refresh_after_codex_profiles_changed() {
 
 fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     let saved = result?;
-    apply::refresh_enabled(&context()).context("模型组设置已保存，但 Agent 配置刷新失败")?;
+    apply::refresh_enabled_coalesced_wait(&context())
+        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
     Ok(saved)
 }
 
@@ -1659,7 +1660,7 @@ pub fn save_gateway_image_model(
             Ok(())
         })?;
         if agent == ToolId::Codex {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("生图模型已保存，但应用 Codex 配置失败")?;
         }
         Ok(())
@@ -2234,7 +2235,7 @@ fn save_gateway_provider_windows_blocking(
             None => Ok(saved),
         })
         .and_then(|saved| {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("窗口已保存，但刷新 Agent 配置失败")?;
             notify_codex_model_catalog_changed();
             Ok(saved)
@@ -2320,7 +2321,7 @@ pub async fn apply_gateway_provider_windows_sync(
     run_provider_save(move || {
         let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
             .and_then(|saved| {
-                apply::refresh_enabled(&context())
+                apply::refresh_enabled_coalesced_wait(&context())
                     .context("窗口已同步，但刷新 Agent 配置失败")?;
                 notify_codex_model_catalog_changed();
                 Ok(saved)

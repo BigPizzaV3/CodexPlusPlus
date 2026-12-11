@@ -3303,13 +3303,27 @@ pub enum RefreshOutcome {
 }
 
 /// 共享供应商或路由组变化后刷新一次，但重叠的请求合并：同一时刻只有一份在跑，
-/// 期间进来的请求只记一笔，跑完再补跑一轮。
+/// 期间进来的请求记账，跑完补跑把它们覆盖掉。
 ///
 /// 模型多的时候单轮较慢，请求叠起来会把 tokio 的阻塞线程池填满，
 /// 每个线程都在等同一把 `AGENT_CONFIG_LOCK`（issue #3599）。合并之后重叠的调用立即返回，
 /// 不再各占一个线程，CPU 只剩一份刷新的量。
+///
+/// 不关心结果、也不需要在返回前确认自己的改动已被刷新的调用方用这个；需要等结果
+/// （要向上报错）的用 [`refresh_enabled_coalesced_wait`]。
 pub fn refresh_enabled_coalesced(ctx: &ApplyContext) -> anyhow::Result<RefreshOutcome> {
-    Ok(match REFRESH_GATE.run(|| refresh_enabled(ctx))? {
+    Ok(match REFRESH_GATE.submit(false, || refresh_enabled(ctx))? {
+        Some(count) => RefreshOutcome::Refreshed(count),
+        None => RefreshOutcome::Coalesced,
+    })
+}
+
+/// 和 [`refresh_enabled_coalesced`] 一样合并重叠请求，但会等到「本次调用之前写下的改动」
+/// 被某一轮刷新覆盖后才返回：期间别人在跑就并进他那轮，由他补跑覆盖，自己不另跑一遍。
+///
+/// 保存类命令要确认改动已写进 Agent 配置、失败要报给用户，用这个。
+pub fn refresh_enabled_coalesced_wait(ctx: &ApplyContext) -> anyhow::Result<RefreshOutcome> {
+    Ok(match REFRESH_GATE.submit(true, || refresh_enabled(ctx))? {
         Some(count) => RefreshOutcome::Refreshed(count),
         None => RefreshOutcome::Coalesced,
     })
@@ -3317,15 +3331,26 @@ pub fn refresh_enabled_coalesced(ctx: &ApplyContext) -> anyhow::Result<RefreshOu
 
 static REFRESH_GATE: RefreshGate = RefreshGate::new();
 
-/// 单飞闸门：同一时刻只有一份在工作，重叠的请求只记一笔，跑完至多补跑一轮。
+/// 单飞闸门：同一时刻只有一份在工作；期间到来的请求记一笔，跑完补跑把它们覆盖掉。
+///
+/// 每个请求领一个递增的序号，leader 每跑完一轮记下这一轮覆盖到的最大序号；
+/// 需要等结果的调用方就等「覆盖到自己序号」的那一轮跑完。这样补跑期间到来的请求
+/// 也会再触发一轮，不会像只靠一个 pending 位那样被漏掉。
 struct RefreshGate {
     state: Mutex<RefreshGateState>,
+    /// 某一轮跑完（或异常结束）时唤醒等结果的调用方。
+    settled: std::sync::Condvar,
 }
 
 #[derive(Default)]
 struct RefreshGateState {
     running: bool,
-    pending: bool,
+    /// 收到过的刷新请求总数，每个请求一个递增序号。
+    requested: u64,
+    /// 已经跑完的轮次覆盖到的最大请求序号。
+    covered: u64,
+    /// 最近一轮的错误，用来告诉等结果的调用方。
+    last_error: Option<String>,
 }
 
 impl RefreshGate {
@@ -3333,43 +3358,60 @@ impl RefreshGate {
         Self {
             state: Mutex::new(RefreshGateState {
                 running: false,
-                pending: false,
+                requested: 0,
+                covered: 0,
+                last_error: None,
             }),
+            settled: std::sync::Condvar::new(),
         }
     }
 
-    /// 自己跑时返回 `Some(结果)`；已有工作在跑时只记一笔，立即返回 `None`。
-    fn run<T>(&self, mut work: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
-        {
-            let mut state = self.lock();
-            if state.running {
-                state.pending = true;
+    /// 提交一次刷新请求。
+    ///
+    /// - 自己跑：返回 `Some(结果)`；
+    /// - 别人在跑、`wait` 为假：记一笔立即返回 `None`；
+    /// - 别人在跑、`wait` 为真：等到覆盖本次请求的那一轮跑完，返回那一轮的结果，
+    ///   `None` 表示并进了别人的轮次。
+    fn submit<T>(
+        &self,
+        wait: bool,
+        mut work: impl FnMut() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let mut state = self.lock();
+        state.requested += 1;
+        let mine = state.requested;
+        if state.running {
+            if !wait {
                 return Ok(None);
             }
-            state.running = true;
-        }
-        let _finish = RefreshFinish { gate: self };
-        let mut result = work();
-        // 判断「还跑不跑」和放开闸门在同一把锁里：这之间到达的请求要么被看见，
-        // 要么看到 `running = false` 后自己当 leader，不会丢。
-        let rerun = {
-            let mut state = self.lock();
-            if state.pending {
-                state.pending = false;
-                true
-            } else {
-                state.running = false;
-                false
+            loop {
+                if state.covered >= mine {
+                    return match state.last_error.clone() {
+                        Some(error) => Err(anyhow::anyhow!(error)),
+                        None => Ok(None),
+                    };
+                }
+                state = self.settled.wait(state).unwrap_or_else(|error| error.into_inner());
             }
-        };
-        if rerun {
-            // 补跑这一轮读到的就是请求方写下的最新状态；补跑期间再来的请求不再叠加。
-            result = work();
-            let mut state = self.lock();
-            state.pending = false;
-            state.running = false;
         }
-        result.map(Some)
+        state.running = true;
+        drop(state);
+        let mut finish = RefreshFinish { gate: self, armed: true };
+        loop {
+            // 这一轮覆盖「开始跑之前」到达的所有请求；期间再来的下一轮再覆盖。
+            let snapshot = self.lock().requested;
+            let result = work();
+            let mut state = self.lock();
+            state.covered = snapshot;
+            state.last_error = result.as_ref().err().map(|error| format!("{error:#}"));
+            if state.requested <= snapshot {
+                state.running = false;
+                self.settled.notify_all();
+                finish.armed = false;
+                return result.map(Some);
+            }
+            // 跑这一轮期间又来了请求：接着补跑，直到把他们覆盖掉。
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RefreshGateState> {
@@ -3377,16 +3419,23 @@ impl RefreshGate {
     }
 }
 
-/// 工作里 panic 也要放开闸门，否则后面的刷新都只会并进这一轮已经没了的刷新。
+/// 工作里 panic 也要放开闸门并唤醒等结果的调用方，否则后面的刷新都只会并进这一轮
+/// 已经没了的刷新、等结果的还会一直挂住。
 struct RefreshFinish<'a> {
     gate: &'a RefreshGate,
+    armed: bool,
 }
 
 impl Drop for RefreshFinish<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut state = self.gate.lock();
         state.running = false;
-        state.pending = false;
+        state.covered = state.requested;
+        state.last_error = Some("刷新任务异常结束，请重试".to_string());
+        self.gate.settled.notify_all();
     }
 }
 
@@ -6290,7 +6339,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let leader = scope.spawn(|| {
-                gate.run(|| {
+                gate.submit(false, || {
                     if runs.fetch_add(1, Ordering::SeqCst) == 0 {
                         started.wait();
                         release.wait();
@@ -6303,7 +6352,7 @@ mod tests {
             let joiners: Vec<_> = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
-                        gate.run(|| {
+                        gate.submit(false, || {
                             runs.fetch_add(1, Ordering::SeqCst);
                             Ok(())
                         })
@@ -6323,9 +6372,88 @@ mod tests {
 
         assert_eq!(runs.load(Ordering::SeqCst), 2, "第一轮 + 一次补跑");
         assert_eq!(
-            gate.run(|| Ok(())).unwrap(),
+            gate.submit(false, || Ok(())).unwrap(),
             Some(()),
             "跑完之后的新请求自己当 leader"
         );
+    }
+
+    #[test]
+    fn refresh_gate_covers_requests_that_arrive_during_rerun() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let gate = RefreshGate::new();
+        let runs = AtomicUsize::new(0);
+        let (started_tx, started_rx) = channel::<usize>();
+        let (go_tx, go_rx) = channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                gate.submit(false, || {
+                    let round = runs.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(round).unwrap();
+                    if round < 2 {
+                        go_rx.lock().unwrap().recv().unwrap();
+                    }
+                    Ok(())
+                })
+            });
+
+            assert_eq!(started_rx.recv().unwrap(), 0, "第一轮先跑起来");
+            assert_eq!(
+                gate.submit(false, || Ok(())).unwrap(),
+                None,
+                "第一轮期间来的请求并进去"
+            );
+            go_tx.send(()).unwrap();
+
+            assert_eq!(started_rx.recv().unwrap(), 1, "补跑覆盖第一轮期间来的请求");
+            assert_eq!(
+                gate.submit(false, || Ok(())).unwrap(),
+                None,
+                "补跑期间来的请求也要记账"
+            );
+            go_tx.send(()).unwrap();
+
+            assert_eq!(started_rx.recv().unwrap(), 2, "补跑期间来的请求要有第三轮覆盖");
+            assert_eq!(leader.join().unwrap().unwrap(), Some(()));
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "不能漏掉补跑期间到来的请求");
+    }
+
+    #[test]
+    fn refresh_gate_wait_returns_the_round_that_covers_the_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let gate = RefreshGate::new();
+        let runs = AtomicUsize::new(0);
+        let (started_tx, started_rx) = channel::<()>();
+
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                gate.submit(false, || -> anyhow::Result<()> {
+                    started_tx.send(()).unwrap();
+                    // 等调用方挂到闸门上再结束第一轮，保证它并进补跑而不是自己当 leader。
+                    while gate.lock().requested < 2 {
+                        std::thread::yield_now();
+                    }
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    bail!("补跑失败")
+                })
+            });
+
+            started_rx.recv().unwrap();
+            let waited = gate.submit(true, || Ok(()));
+            let error = waited.expect_err("等待方要拿到覆盖自己那轮的错误");
+            assert!(format!("{error:#}").contains("补跑失败"), "{error:#}");
+            assert!(leader.join().unwrap().is_err(), "leader 自己那轮也失败");
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "第一轮 + 覆盖等待方的补跑");
     }
 }
