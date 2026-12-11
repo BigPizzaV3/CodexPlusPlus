@@ -17,6 +17,16 @@ pub(super) struct Document {
     records: Vec<SupplierRecord>,
 }
 
+impl Document {
+    pub(super) fn timestamps(&self, times: &mut std::collections::BTreeSet<i64>) {
+        times.extend(self.records.iter().filter_map(|record| {
+            DateTime::parse_from_rfc3339(&record.event.timestamp)
+                .ok()
+                .map(|at| at.timestamp_millis())
+        }));
+    }
+}
+
 #[derive(serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SupplierRecord {
@@ -119,6 +129,7 @@ fn session_id(value: &str) -> bool {
 
 fn supplier_id(value: &str) -> bool {
     !value.is_empty()
+        && value.len() <= 64
         && value.as_bytes()[0].is_ascii_alphabetic()
         && value
             .bytes()
@@ -236,32 +247,25 @@ pub(super) fn read_document(settings: &Path) -> anyhow::Result<Option<Document>>
     Ok(Some(document))
 }
 
-fn claim(owners: &mut HashMap<String, Option<String>>, id: &str, owner: &str) -> bool {
+fn claim(owners: &mut HashMap<String, Option<String>>, id: &str, owner: &str) {
     if let Some(previous) = owners.get_mut(id) {
         if previous.as_deref() != Some(owner) {
             *previous = None;
         }
-        return previous.as_deref() == Some(owner);
+    } else {
+        owners.insert(id.to_owned(), Some(owner.to_owned()));
     }
-    owners.insert(id.to_owned(), Some(owner.to_owned()));
-    true
 }
 
 impl Cache {
-    pub(super) fn supplement(
-        &mut self,
-        settings: &Path,
-        snapshot: &mut Snapshot,
-        deferred_rollout_events: &HashSet<[u8; 32]>,
-    ) {
-        self.apply_document(read_document(settings), snapshot, deferred_rollout_events);
+    pub(super) fn supplement(&mut self, settings: &Path, snapshot: &mut Snapshot) {
+        self.apply_document(read_document(settings), snapshot);
     }
 
     pub(super) fn apply_document(
         &mut self,
         document: anyhow::Result<Option<Document>>,
         snapshot: &mut Snapshot,
-        deferred_rollout_events: &HashSet<[u8; 32]>,
     ) {
         let duplicates = {
             let mut seen = HashSet::new();
@@ -274,9 +278,7 @@ impl Cache {
         let mut prepared = self.prepare(document);
         if let Ok(Some(matches)) = &mut prepared {
             for event in &mut snapshot.events {
-                if !deferred_rollout_events.contains(&event.id) {
-                    matches.apply(self, event, &duplicates, &mut snapshot.provider_names);
-                }
+                matches.apply(self, event, &duplicates, &mut snapshot.provider_names);
             }
         }
         snapshot.supplier_evidence = Matches::report(prepared);
@@ -295,7 +297,7 @@ impl Cache {
 
 #[derive(Default)]
 pub(super) struct Matches {
-    records: HashMap<String, Option<SupplierRecord>>,
+    records: HashMap<[u8; 32], Option<SupplierRecord>>,
     upstream_counts: HashMap<String, usize>,
     request_counts: HashMap<String, usize>,
     invalid: usize,
@@ -305,7 +307,7 @@ pub(super) struct Matches {
     mismatches: usize,
     model_conflicts: usize,
     model_details: Vec<Value>,
-    matched: HashSet<String>,
+    matched: HashSet<[u8; 32]>,
 }
 
 impl Matches {
@@ -334,6 +336,10 @@ impl Cache {
                 invalid += 1;
                 continue;
             }
+            let mut event = [0; 32];
+            for (index, byte) in event.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).unwrap();
+            }
             *upstream_counts
                 .entry(record.supplier_evidence.upstream.id.clone())
                 .or_insert(0usize) += 1;
@@ -342,7 +348,7 @@ impl Cache {
                 .or_insert(0usize) += 1;
             let signature: [u8; 32] = Sha256::digest(serde_json::to_vec(&record)?).into();
             let valid = record.valid()
-                && !records.contains_key(id)
+                && !records.contains_key(&event)
                 && self
                     .signatures
                     .get(id)
@@ -362,7 +368,7 @@ impl Cache {
                 );
             }
             invalid += usize::from(!valid);
-            records.insert(id.clone(), valid.then_some(record));
+            records.insert(event, valid.then_some(record));
         }
         Ok(Matches {
             records,
@@ -382,10 +388,10 @@ impl Matches {
         duplicates: &HashSet<[u8; 32]>,
         names: &mut BTreeMap<String, String>,
     ) {
-        let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let Some(Some(record)) = self.records.get(&id) else {
+        let Some(Some(record)) = self.records.get(&event.id) else {
             return;
         };
+        let id = record.event.event_id.as_str();
         let upstream = &record.supplier_evidence.upstream;
         if self.upstream_counts.get(&upstream.id) != Some(&1)
             || self.request_counts.get(&upstream.request_key()) != Some(&1)
@@ -393,12 +399,12 @@ impl Matches {
                 .upstream_owners
                 .get(&upstream.id)
                 .and_then(Option::as_deref)
-                != Some(id.as_str())
+                != Some(id)
             || cache
                 .request_owners
                 .get(&upstream.request_key())
                 .and_then(Option::as_deref)
-                != Some(id.as_str())
+                != Some(id)
             || duplicates.contains(&event.id)
             || event.context_conflicts.any()
             || event.count_uncertain
@@ -413,9 +419,12 @@ impl Matches {
             self.mismatches += 1;
             return;
         }
-        self.matched.insert(id.clone());
+        self.matched.insert(event.id);
         let supplier = &record.supplier_evidence;
-        let inferred = provider_inference(event.provider_source.as_deref()).is_some();
+        let inferred = matches!(
+            event.provider_source.as_deref(),
+            Some("model-namespace" | "session-context-inferred")
+        );
         if !inferred && !unknown_provider(&event.provider) && event.provider != supplier.provider {
             self.conflicts += 1;
             return;
@@ -445,7 +454,7 @@ impl Matches {
         json!({
             "status":"ok","appliedEvents":self.applied,"unchangedEvents":self.unchanged,
             "invalid":self.invalid,"conflictedEvents":self.conflicts,"signatureMismatches":self.mismatches,
-            "unmatchedRecords":self.records.values().flatten().filter(|record| !self.matched.contains(&record.event.event_id)).count(),
+            "unmatchedRecords":self.records.iter().filter(|(id, record)| record.is_some() && !self.matched.contains(*id)).count(),
             "modelConflictEvents":self.model_conflicts,"modelEvidence":self.model_details,
             "modelEvidenceTruncated":self.model_conflicts > MAX_MODEL_DETAILS
         })

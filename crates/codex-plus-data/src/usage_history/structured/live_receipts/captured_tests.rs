@@ -40,9 +40,7 @@ fn long_identifiers_survive_capture_reopen_and_late_competition() {
     }
     assert_eq!(check(root.path(), &[], &input), proof);
     let mut cache = provider_cache::ProviderCache::default();
-    cache
-        .open(root.path(), Local::now().date_naive() - Days::days(1))
-        .unwrap();
+    cache.open(root.path(), Local::now().date_naive() - Days::days(1)).unwrap();
     row.id.push('2');
     row.final_response_id = None;
     row.usage = None;
@@ -394,18 +392,12 @@ fn physical_retention_rejects_missing_windows_but_dense_complete_milliseconds_ar
     .unwrap();
     let limited = check(root.path(), &[], &input);
     assert_eq!(limited[0]["rejected"], true);
-    db.execute(
-        "DELETE FROM capture_retention WHERE kind='completed_proxy_requests'",
-        [],
-    )
-    .unwrap();
+    db.execute("DELETE FROM capture_retention WHERE kind='completed_proxy_requests'", []).unwrap();
     let rows: Vec<_> = (0..20_001)
         .map(|index| request(&format!("other-{index}"), at, -5, 100, 20, 30))
         .collect();
     cache.capture_proxy(&rows).unwrap();
-    let aliases = (0..17)
-        .map(|i| (format!("alias-{i}"), "session".to_owned()))
-        .collect();
+    let aliases = (0..17).map(|i| (format!("alias-{i}"), "session".to_owned())).collect();
     let unique = match_captured_receipts(root.path(), &[], &aliases, &input);
     assert!(positive(&unique), "{unique}");
     assert_eq!(unique[0]["requestIds"], json!(["a"]));
@@ -498,10 +490,7 @@ fn large_receipt_batch_keeps_unique_proofs_and_rejects_competitors_at_both_ends(
     assert_eq!(rows[129]["rejected"], true);
     for index in 1..129 {
         assert_eq!(rows[index]["id"], format!("live-{index}"));
-        assert_eq!(
-            rows[index]["requestIds"],
-            json!([format!("request-{index}")])
-        );
+        assert_eq!(rows[index]["requestIds"], json!([format!("request-{index}")]));
     }
 }
 
@@ -527,11 +516,7 @@ fn nine_sequential_requests_revalidate_after_reopen_and_yield_to_competition() {
     drop(cache);
     assert_eq!(check(root.path(), &[], &input), proof);
     let mut reopened = provider_cache::ProviderCache::default();
-    reopened
-        .open(root.path(), Local::now().date_naive() - Days::days(1))
-        .unwrap();
-    reopened
-        .capture_proxy(&[request("competing", at, 0, 90, 18, 27)])
-        .unwrap();
+    reopened.open(root.path(), Local::now().date_naive() - Days::days(1)).unwrap();
+    reopened.capture_proxy(&[request("competing", at, 0, 90, 18, 27)]).unwrap();
     assert_eq!(check(root.path(), &[], &input)[0]["rejected"], true);
 }
