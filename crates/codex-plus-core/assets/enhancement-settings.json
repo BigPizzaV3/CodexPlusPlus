@@ -574,17 +574,17 @@
       "codexInputs": [
         {
           "id": "usageHistoryStorageMiB",
-          "label": "用量索引容量",
-          "labelEn": "Usage index capacity",
-          "hint": "64 MiB 至 64 GiB，默认 4 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收旧工具日汇总，仍不足则暂停写入；原会话不受影响。",
-          "hintEn": "64 MiB to 64 GiB, default 4 GiB. When space runs short, rebuildable archive caches are evicted first, followed by old daily tool summaries. If still full, writes pause without affecting original sessions."
+          "label": "用量库容量",
+          "labelEn": "Usage DB capacity",
+          "hint": "64 MiB 至 64 GiB，默认 4 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收最早日期的明细。保留 Token 日汇总、供应商证明及当天记录，必要时可超出容量；不删除原会话。",
+          "hintEn": "64 MiB to 64 GiB, default 4 GiB. Evicts rebuildable archive caches first, then the oldest daily details. Preserves daily Token totals, supplier evidence and today's records, even if they require exceeding the target. Original sessions are not deleted."
         },
         {
           "id": "usageHistoryPreciseDays",
           "label": "逐笔保留期",
           "labelEn": "Detailed retention",
-          "hint": "1–365 天（含当天），默认 60 天；到期后按日汇总，延长不会自动补回逐笔记录。普通工具仅最近 7 天可列出和搜索；Skill、MCP 时间轴保留到逐笔明细边界。",
-          "hintEn": "1–365 local dates including today, default 60. Older entries are summarized by day; increasing retention does not restore past details. Ordinary tools are listed and searchable for 7 days. Skill and MCP timelines follow detailed retention."
+          "hint": "1–365 天（含当天），默认 60 天；到期或空间不足后按日汇总，延长不会自动补回逐笔记录。普通工具仅最近 7 天可列出和搜索；Skill、MCP 时间轴保留到实际逐笔明细边界。",
+          "hintEn": "1–365 local dates including today, default 60. Older entries are summarized by day on expiry or under storage pressure; increasing retention does not restore past details. Ordinary tools are listed and searchable for 7 days. Skill and MCP timelines follow the actual detailed retention boundary."
         }
       ],
       "masterGated": false,
