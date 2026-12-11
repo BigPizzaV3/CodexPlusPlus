@@ -1462,6 +1462,16 @@ pub struct BackendSettings {
     // 仅用于核对磁盘上的原文授权，不是第二个对外开关。
     #[serde(rename = "usageExecutionDetailEnabled", default, skip_serializing)]
     pub usage_execution_detail_consent: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "default_usage_history_storage_mib"
+    )]
+    pub usage_history_storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "default_usage_history_precise_days"
+    )]
+    pub usage_history_precise_days: u64,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
@@ -1963,6 +1973,8 @@ impl Default for BackendSettings {
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
             usage_execution_detail_consent: false,
+            usage_history_storage_mib: default_usage_history_storage_mib(),
+            usage_history_precise_days: default_usage_history_precise_days(),
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
             claude_app_auto_takeover: false,
@@ -2688,6 +2700,18 @@ pub const DEFAULT_HELPER_MAX_REQUEST_BODY_MIB: u32 = 128;
 pub const MIN_HELPER_MAX_REQUEST_BODY_MIB: u32 = 32;
 /// 请求体上限上限：helper 会整段缓冲请求体，再高内存开销不可控。
 pub const MAX_HELPER_MAX_REQUEST_BODY_MIB: u32 = 512;
+
+pub const USAGE_HISTORY_MAX_PRECISE_DAYS: u64 = 365;
+pub const USAGE_HISTORY_MIN_STORAGE_MIB: u32 = 64;
+pub const USAGE_HISTORY_MAX_STORAGE_MIB: u32 = 65_536;
+
+pub const fn default_usage_history_precise_days() -> u64 {
+    60
+}
+
+pub const fn default_usage_history_storage_mib() -> u32 {
+    4096
+}
 
 pub fn default_helper_max_request_body_mib() -> u32 {
     DEFAULT_HELPER_MAX_REQUEST_BODY_MIB
@@ -3617,6 +3641,17 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppMarkdownExport");
     merge_bool_setting(target, source, "codexAppUsageStatusLine");
     merge_bool_setting(target, source, "usageHistoryEnabled");
+    if let Some(value) = source.get("usageHistoryStorageMiB").and_then(Value::as_u64)
+        && (u64::from(USAGE_HISTORY_MIN_STORAGE_MIB)..=u64::from(USAGE_HISTORY_MAX_STORAGE_MIB))
+            .contains(&value)
+    {
+        target.insert("usageHistoryStorageMiB".to_owned(), Value::from(value));
+    }
+    if let Some(value) = source.get("usageHistoryPreciseDays").and_then(Value::as_u64)
+        && (1..=USAGE_HISTORY_MAX_PRECISE_DAYS).contains(&value)
+    {
+        target.insert("usageHistoryPreciseDays".to_owned(), Value::from(value));
+    }
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
@@ -4383,6 +4418,10 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
+        USAGE_HISTORY_MIN_STORAGE_MIB,
+        USAGE_HISTORY_MAX_STORAGE_MIB,
+    );
     settings.dictation.normalize();
     settings.claude_app_bash_timeout.normalize();
     settings.agent_pet.normalize();
@@ -4779,6 +4818,37 @@ mod tests {
         store.update(json!({"usageHistoryEnabled": false})).unwrap();
         assert!(!store.usage_history_enabled().unwrap());
         assert_eq!(store.load_raw_object().unwrap()[USAGE_DETAIL_CONSENT_KEY], false);
+    }
+
+    #[test]
+    fn usage_history_policy_round_trips_without_changing_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let defaults = store.load().unwrap();
+        assert_eq!(defaults.usage_history_storage_mib, 4096);
+        assert_eq!(defaults.usage_history_precise_days, 60);
+
+        store
+            .update(json!({"usageHistoryStorageMiB": 3072, "usageHistoryPreciseDays": 90}))
+            .unwrap();
+        store
+            .update(json!({"usageHistoryStorageMiB": 63, "usageHistoryPreciseDays": 366}))
+            .unwrap();
+        store.update(json!({"usageHistoryStorageMiB": 65_537})).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.usage_history_storage_mib, 3072);
+        assert_eq!(saved.usage_history_precise_days, 90);
+        assert!(saved.usage_history_enabled);
+        for value in [USAGE_HISTORY_MIN_STORAGE_MIB, USAGE_HISTORY_MAX_STORAGE_MIB] {
+            let updated = store.update(json!({"usageHistoryStorageMiB": value})).unwrap();
+            assert_eq!(updated.usage_history_storage_mib, value);
+        }
+        let mut full = store.load().unwrap();
+        full.usage_history_storage_mib = 1;
+        store.save(&full).unwrap();
+        assert_eq!(store.load().unwrap().usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
     }
 
     #[test]

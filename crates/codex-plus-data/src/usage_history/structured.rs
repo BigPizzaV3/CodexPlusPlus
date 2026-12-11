@@ -1,18 +1,19 @@
 //! 共享后台索引：正文留在后台，只向拓展提供用量和已完成工具回执。
 use super::{Aggregate, CacheAccounting, Query, Record, Tokens, file_identity};
-use chrono::{DateTime, Duration as Days, Local, NaiveDate};
-use serde::Deserialize;
+use chrono::{DateTime, Datelike, Duration as Days, Local, NaiveDate};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-pub(super) mod execution_detail;
-mod executions;
+mod execution_observations;
 mod index_budget;
 mod live_receipts;
 mod native_endpoints;
@@ -23,31 +24,40 @@ mod segments;
 mod supplier_evidence;
 mod terminal_receipts;
 mod token_checkpoint;
+pub(super) use token_checkpoint::archive_cache_bytes;
 mod tool_receipts;
 
 const RETENTION_DAYS: i64 = 365;
-const MAX_ACTIVITY: usize = 12_000;
-const MAX_EVENTS: usize = 100_000;
-const MAX_TERMINAL_RECEIPTS: usize = 2 * MAX_EVENTS;
-// 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
+const MAX_ACTIVITY: usize = 64_000;
+const MAX_EVENTS: usize = 500_000;
+const MAX_TERMINAL_RECEIPTS: usize = MAX_EVENTS * 2;
+// 单行缓冲不限制文件大小；长行走流式投影。
 const MAX_LINE: usize = 16 * 1024 * 1024;
+const PROJECTED_ROLLOUT_KINDS: &[&str] =
+    &["session_meta", "turn_context", "event_msg", "response_item", "token_usage_record"];
+const LEGACY_LINE_LIMIT: usize = 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_MATCH_WINDOW_MS: i64 = 30_000;
 const DELAYED_REQUEST_MATCH_WINDOW_MS: i64 = 120_000;
 const REQUEST_SUPPLIER_PROOF: &str = "request-log-recovered-supplier-only";
 const SESSION_PROVIDER_INFERENCE: &str = "session-context-inferred";
-const MODEL_NAMESPACE_INFERENCE: &str = "model-namespace";
 
-fn provider_inference(source: Option<&str>) -> Option<&'static str> {
-    match source {
-        Some(SESSION_PROVIDER_INFERENCE) => Some(SESSION_PROVIDER_INFERENCE),
-        Some(MODEL_NAMESPACE_INFERENCE) => Some(MODEL_NAMESPACE_INFERENCE),
-        _ => None,
-    }
+struct AttributionScope<'a> {
+    targets: Range<usize>,
+    gateway_blocked: bool,
+    native_blocked: bool,
+    paired_only: bool,
+    resolve_terminal: Option<&'a dyn Fn(&UsageEvent) -> anyhow::Result<Option<ResolvedTerminal>>>,
 }
 
-fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<Option<(u64, u64)>> {
+struct ResolvedTerminal {
+    id: Box<str>,
+    delayed_at: Option<i64>,
+    exact_observation: Option<[u8; 32]>,
+}
+
+fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<(u64, u64)> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -58,47 +68,14 @@ fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<Op
             .access_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)?;
-        codex_plus_core::codex_sqlite::opened_file_identity(&file).map(Some)
+        codex_plus_core::codex_sqlite::opened_file_identity(&file)
     }
     #[cfg(not(windows))]
     {
         let _ = path;
-        Ok(file_identity(metadata))
+        file_identity(metadata)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "file identity unavailable"))
     }
-}
-
-fn read_evidence_document<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
-    let stamp = |metadata: &fs::Metadata, identity| {
-        (metadata.len(), metadata.modified().ok(), identity)
-    };
-    let path_stamp = |metadata: &fs::Metadata| -> anyhow::Result<_> {
-        anyhow::ensure!(metadata.is_file(), "evidence type");
-        let identity = observed_file_identity(path, metadata)?
-            .ok_or_else(|| anyhow::anyhow!("evidence file identity unavailable"))?;
-        Ok(stamp(metadata, identity))
-    };
-    let metadata = match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    let before = path_stamp(&metadata)?;
-    let file = File::open(path)?;
-    let opened_stamp = || -> io::Result<_> {
-        Ok(stamp(
-            &file.metadata()?,
-            codex_plus_core::codex_sqlite::opened_file_identity(&file)?,
-        ))
-    };
-    anyhow::ensure!(opened_stamp()? == before, "evidence replaced");
-    let mut input = BufReader::new(&file).take(before.0);
-    let document = serde_json::from_reader(&mut input)?;
-    anyhow::ensure!(
-        input.limit() == 0
-            && opened_stamp()? == before
-            && path_stamp(&fs::symlink_metadata(path)?)? == before,
-        "evidence changed"
-    );
-    Ok(Some(document))
 }
 
 #[derive(Clone, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -470,7 +447,7 @@ pub(super) struct VerifiedAttribution {
     at: i64,
     request: RequestEvidence,
     rejected: bool,
-    // 旧缓存只保存 rejected，缺少原因时不能推断为计数歧义。
+    // 旧缓存没有拒绝原因，不能把旧拒绝当作计数歧义。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ambiguity_rejected: bool,
     #[serde(default, skip_serializing_if = "is_legacy_request_proof")]
@@ -484,7 +461,6 @@ fn is_legacy_request_proof(version: &u8) -> bool {
 #[derive(Default)]
 struct RequestEvidenceCache {
     collision_families: HashSet<[u8; 32]>,
-    deferred_rollout_events: HashSet<[u8; 32]>,
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     records: Vec<RequestEvidence>,
@@ -709,9 +685,7 @@ impl RequestEvidenceCache {
                             ..Default::default()
                         })
                 });
-            timed_rows &= record
-                .as_ref()
-                .is_some_and(|r| !r.id.is_empty() && r.timestamp_ms > 0);
+            timed_rows &= record.as_ref().is_some_and(|r| !r.id.is_empty() && r.timestamp_ms > 0);
             if let Some(record) = record {
                 self.records.push(record);
             }
@@ -737,6 +711,16 @@ impl RequestEvidenceCache {
         aliases: &BTreeMap<String, String>,
         cache: &provider_cache::ProviderCache,
     ) -> (usize, bool) {
+        self.supplement_captured_scoped(events, aliases, cache, None)
+    }
+
+    fn supplement_captured_scoped(
+        &mut self,
+        events: &[UsageEvent],
+        aliases: &BTreeMap<String, String>,
+        cache: &provider_cache::ProviderCache,
+        scope: Option<&AttributionScope>,
+    ) -> (usize, bool) {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
@@ -757,12 +741,14 @@ impl RequestEvidenceCache {
             }
         }
         let mut targets: BTreeMap<String, Vec<(i64, [u8; 32])>> = BTreeMap::new();
-        for event in events.iter().filter(|e| {
+        let targets_slice = scope.map_or(events, |scope| &events[scope.targets.clone()]);
+        for event in targets_slice.iter().filter(|e| {
             !e.context_conflicts.any()
                 && !e.count_uncertain
                 && !e.count_incomplete
                 && (e.delta.cached_known
                     || e.native_response_id.is_some()
+                    || scope.is_some()
                     || unknown_provider(&e.provider))
         }) {
             let Some(session) = aliases.resolve(&event.session) else {
@@ -782,7 +768,7 @@ impl RequestEvidenceCache {
             Err(error) => {
                 self.captured_coverage_error = Some(format!("read proxy coverage: {error:#}"));
                 self.legacy_uncovered
-                    .extend(events.iter().map(|event| event.id));
+                    .extend(targets_slice.iter().map(|event| event.id));
                 return (0, true);
             }
         };
@@ -825,8 +811,7 @@ impl RequestEvidenceCache {
                         rows.extend(batch.rows);
                     }
                     Err(error) => {
-                        self.captured_coverage_error =
-                            Some(format!("read captured requests: {error:#}"));
+                        self.captured_coverage_error = Some(format!("read captured requests: {error:#}"));
                         complete = false;
                         break;
                     }
@@ -839,9 +824,7 @@ impl RequestEvidenceCache {
                 if let Some(&index) = observed.get(&row.id)
                     && let Some(merged) = self.records[index].merge_observation(&row)
                 {
-                    if !context_only
-                        && let std::borrow::Cow::Owned(merged) = merged
-                    {
+                    if !context_only && let std::borrow::Cow::Owned(merged) = merged {
                         self.records[index] = merged;
                     }
                     continue;
@@ -879,22 +862,83 @@ impl RequestEvidenceCache {
         aliases: &BTreeMap<String, String>,
         cache: &provider_cache::ProviderCache,
     ) -> Value {
-        let checked = cache.rejected_proxy_ids(
-            self.records
-                .iter()
-                .chain(&self.context_records)
-                .chain(self.verified.values().map(|saved| &saved.request)),
-        );
-        self.captured_id_check_error = self.captured_coverage_error.clone();
-        match checked {
-            Ok(rejected) => self.captured_rejected = rejected,
-            Err(error) => {
-                self.captured_id_check_error =
-                    Some(format!("validate rejected request IDs: {error:#}"));
-                self.captured_rejected.clear();
+        self.attribute_with_cache_scoped(events, names, aliases, cache, None)
+    }
+
+    fn attribute_with_cache_scoped(
+        &mut self,
+        events: &mut [UsageEvent],
+        names: &mut BTreeMap<String, String>,
+        aliases: &BTreeMap<String, String>,
+        cache: &provider_cache::ProviderCache,
+        scope: Option<&AttributionScope>,
+    ) -> Value {
+        self.attribute_scoped(events, names, aliases, scope, Some(cache))
+    }
+
+    fn attribute_delayed_terminals(
+        &self,
+        events: &mut [UsageEvent],
+        names: &mut BTreeMap<String, String>,
+        cache: &provider_cache::ProviderCache,
+        scope: &AttributionScope,
+    ) -> anyhow::Result<()> {
+        use codex_plus_core::request_log::{
+            FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
+        };
+        let Some(resolve) = scope.resolve_terminal else { return Ok(()) };
+        for event in &mut events[scope.targets.clone()] {
+            if !unknown_provider(&event.provider)
+                || event.inherited
+                || event.native_response_id.as_ref().is_some_and(|native| native.delayed_at.is_none())
+                || event.context_conflicts.any()
+                || event.count_uncertain || event.count_incomplete || event.count_pending
+                || self.collision_families.contains(&event.original_id)
+                || self.verified.get(&event.id).is_some_and(|proof| proof.rejected)
+            {
+                continue;
             }
+            let Some(ResolvedTerminal { id, delayed_at: Some(at), .. }) = resolve(event)? else {
+                continue;
+            };
+            // 只取终态附近同一响应的证据，不把较早的请求加入其它计数的匹配范围。
+            let since = at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            let until = at.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            let captured = cache.captured_proxy_context(&event.session, since, until, false)?;
+            let mut claims = captured.rows.iter().chain(&self.records)
+                .filter(|request| request.final_response_id.as_deref() == Some(&*id));
+            let Some(request) = claims.next() else { continue };
+            if request.thread_id != event.session
+                || !(since..=until).contains(&request.timestamp_ms)
+                || !request.valid_capture()
+                || !matches!(
+                    request.final_response_evidence.as_deref(),
+                    Some(FINAL_RESPONSE_EVIDENCE_V1 | FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1)
+                )
+                || !request.usage.is_some_and(|usage| {
+                    usage.input_tokens == Some(event.delta.input_tokens)
+                        && usage.output_tokens == Some(event.delta.output_tokens)
+                        && (!event.delta.cached_known || request.known_cached()
+                            .is_none_or(|cached| cached == event.delta.cached_input_tokens))
+                })
+                || claims
+                    .chain(self.context_records.iter().filter(|other| {
+                        other.id == request.id || other.final_response_id.as_deref() == Some(&*id)
+                    }))
+                    .chain(self.verified.values().map(|saved| &saved.request).filter(|other| {
+                        other.id == request.id || other.final_response_id.as_deref() == Some(&*id)
+                    }))
+                    .any(|other| request.merge_observation(other).is_none())
+                || self.captured_rejected.contains(&request.id)
+                || !cache.rejected_proxy_ids_read_only(std::iter::once(request))?.is_empty()
+            {
+                continue;
+            }
+            event.provider.clone_from(&request.relay_id);
+            event.provider_source = Some(REQUEST_SUPPLIER_PROOF.to_owned());
+            names.entry(request.relay_id.clone()).or_insert_with(|| request.provider_name().to_owned());
         }
-        self.attribute_inner(events, names, aliases, Some(cache))
+        Ok(())
     }
 
     #[cfg(test)]
@@ -904,20 +948,92 @@ impl RequestEvidenceCache {
         names: &mut BTreeMap<String, String>,
         aliases: &BTreeMap<String, String>,
     ) -> Value {
-        self.attribute_inner(events, names, aliases, None)
+        self.attribute_scoped(events, names, aliases, None, None)
     }
 
-    fn attribute_inner(
+    fn attribute_scoped(
         &mut self,
         events: &mut [UsageEvent],
         names: &mut BTreeMap<String, String>,
         aliases: &BTreeMap<String, String>,
+        scope: Option<&AttributionScope>,
         cache: Option<&provider_cache::ProviderCache>,
     ) -> Value {
         use codex_plus_core::request_log::{
             FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
         };
         let aliases = RequestSessionAliases::new(aliases);
+        // 按窗口复核计数，但相同请求或终态 ID 的历史声明仍参与冲突检查。
+        let scoped_ids = scope.map(|_| {
+            let event_ids: HashSet<_> = events.iter().map(|event| event.id).collect();
+            let sessions: HashSet<_> = events
+                .iter()
+                .filter_map(|event| aliases.resolve(&event.session))
+                .collect();
+            let mut times = events.iter().filter_map(|event| {
+                DateTime::parse_from_rfc3339(&event.timestamp)
+                    .ok()
+                    .map(|at| at.timestamp_millis())
+            });
+            let (first, last) = times.next().map_or((0, 0), |at| {
+                times.fold((at, at), |(first, last), at| (first.min(at), last.max(at)))
+            });
+            let window = first.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
+                ..=last.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            let mut ids = self.records
+                .iter()
+                .chain(&self.context_records)
+                .map(|request| request.id.clone())
+                .chain(self.verified.iter()
+                    .filter(|(id, saved)| {
+                        event_ids.contains(*id)
+                            || window.contains(&saved.request.timestamp_ms)
+                                && aliases.resolve(&saved.request.thread_id)
+                                    .is_some_and(|session| sessions.contains(&session))
+                    })
+                    .map(|(_, saved)| saved.request.id.clone()))
+                .collect::<HashSet<_>>();
+            let responses: HashSet<_> = self.records
+                .iter()
+                .chain(&self.context_records)
+                .chain(self.verified.values()
+                    .filter(|saved| ids.contains(&saved.request.id))
+                    .map(|saved| &saved.request))
+                .filter_map(|request| request.final_response_id.as_deref())
+                .chain(events.iter().filter_map(|event| event.native_response_id.as_ref().map(|native| &*native.id)))
+                .chain(events.iter().filter_map(|event| event.terminal_response.as_deref()))
+                .collect();
+            ids.extend(self.verified.values()
+                .filter(|saved| saved.request.final_response_id
+                    .as_deref()
+                    .is_some_and(|id| responses.contains(id)))
+                .map(|saved| saved.request.id.clone()));
+            ids
+        });
+        let relevant = |saved: &VerifiedAttribution| {
+            scoped_ids.as_ref().is_none_or(|ids| ids.contains(&saved.request.id))
+        };
+        if let Some(cache) = cache {
+            let checked = cache.rejected_proxy_ids(self.records
+                .iter()
+                .chain(&self.context_records)
+                .chain(self.verified.values().filter(|saved| relevant(saved))
+                    .map(|saved| &saved.request)));
+            self.captured_id_check_error = self.captured_coverage_error.clone();
+            match checked {
+                Ok(rejected) => self.captured_rejected = rejected,
+                Err(error) => {
+                    self.captured_id_check_error = Some(format!("validate rejected request IDs: {error:#}"));
+                    self.captured_rejected.clear();
+                }
+            }
+            if self.captured_id_check_error.is_none()
+                && let Some(scope) = scope
+                && let Err(error) = self.attribute_delayed_terminals(events, names, cache, scope)
+            {
+                self.captured_id_check_error = Some(format!("validate delayed terminal proof: {error:#}"));
+            }
+        }
         let cutoff = provider_cache::ProviderCache::since(
             Local::now().date_naive() - Days::days(RETENTION_DAYS - 1),
         );
@@ -935,11 +1051,9 @@ impl RequestEvidenceCache {
                 blocked.insert(record.id.clone());
             }
         }
-        let current: HashMap<_, _> = self.records.iter().enumerate()
-            .map(|(i, record)| (record.id.clone(), i))
-            .collect();
+        let current: HashSet<_> = requests.keys().cloned().collect();
         let mut legacy_zero_proofs = HashMap::new();
-        for (event_id, saved) in &self.verified {
+        for (event_id, saved) in self.verified.iter().filter(|(_, saved)| relevant(saved)) {
             // 旧版已验过的零只用于原事件；未知零不能为其他事件建立证明。
             if !saved.rejected
                 && saved.key.cached == 0
@@ -1091,6 +1205,7 @@ impl RequestEvidenceCache {
             for request in self
                 .records
                 .iter()
+                .chain(&self.context_records)
                 .chain(&requests)
                 .chain(self.verified.values().map(|saved| &saved.request))
             {
@@ -1147,7 +1262,19 @@ impl RequestEvidenceCache {
         let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
         let mut supplier_fallbacks = Vec::new();
-        for (index, (event, evidence)) in events.iter_mut().zip(&event_keys).enumerate() {
+        // 原生计数可先于网关完成日志；只在复核同一终态 ID 时使用精确匹配窗口。
+        let paired_in_window = |request: &RequestEvidence, at: i64, lookback: i64| {
+            request.started_at_ms <= at
+                && (-REQUEST_MATCH_WINDOW_MS..=lookback)
+                    .contains(&at.saturating_sub(request.timestamp_ms))
+        };
+        let targets = scope.map_or(0..events.len(), |scope| scope.targets.clone());
+        for (index, (event, evidence)) in events.iter_mut().zip(&event_keys).enumerate()
+            .skip(targets.start).take(targets.len())
+        {
+            if scope.is_some() && event.provider_source.as_deref() == Some(REQUEST_SUPPLIER_PROOF) {
+                continue;
+            }
             // 请求日志没有轮次身份，不能把旧证明复用于拆分后的碰撞事件。
             if self.collision_families.contains(&event.original_id) {
                 continue;
@@ -1166,10 +1293,6 @@ impl RequestEvidenceCache {
                     continue;
                 }
             }
-            if self.deferred_rollout_events.contains(&event.id) {
-                continue;
-            }
-            let mut delayed_pair = None;
             if self.captured_id_check_error.is_none()
                 && unknown_provider(&event.provider)
                 && !event.inherited
@@ -1178,7 +1301,8 @@ impl RequestEvidenceCache {
                 && !self
                     .verified
                     .get(&event.id)
-                    .is_some_and(|saved| saved.rejected && !saved.ambiguity_rejected)
+                    .is_some_and(|saved| saved.rejected)
+                && scope.is_none()
                 && let Some(cache) = cache
                 && let Some(native) = event.native_response_id.as_ref()
                 && let Some(at) = native.delayed_at
@@ -1193,33 +1317,13 @@ impl RequestEvidenceCache {
                     if !captured.complete || captured.floor > since {
                         return Ok(None);
                     }
-                    // 请求日志可能先于采集器看到历史回执，两边按同一终态身份合并。
-                    let live = supplier_requests
-                        .get(&*native.id)
-                        .and_then(|request| current.get(&request.id))
-                        .map(|&index| &self.records[index])
-                        .filter(|row| {
-                            RequestSessionAliases::identity(&row.thread_id) == event.session
-                                && (since..=until).contains(&row.timestamp_ms)
-                        });
                     let mut claims = captured
                         .rows
-                        .iter()
-                        .chain(live)
+                        .into_iter()
                         .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
                     let Some(request) = claims.next() else {
                         return Ok(None);
                     };
-                    let mut request = std::borrow::Cow::Borrowed(request);
-                    for claim in claims {
-                        match request.merge_observation(claim) {
-                            None => return Ok(None),
-                            Some(std::borrow::Cow::Owned(merged)) => {
-                                request = std::borrow::Cow::Owned(merged);
-                            }
-                            Some(std::borrow::Cow::Borrowed(_)) => {}
-                        }
-                    }
                     if !request.valid_capture()
                         || !matches!(
                             request.final_response_evidence.as_deref(),
@@ -1234,40 +1338,25 @@ impl RequestEvidenceCache {
                                     }))
                         })
                         || blocked.contains(&request.id)
+                        || claims.any(|other| request.merge_observation(&other).is_none())
                         || self
                             .records
                             .iter()
+                            .chain(&self.context_records)
                             .chain(&requests)
                             .filter(|row| {
                                 row.id == request.id
                                     || row.final_response_id.as_deref() == Some(&*native.id)
                             })
                             .any(|row| request.merge_observation(row).is_none())
-                        || !cache
-                            .rejected_proxy_ids_read_only([request.as_ref()])?
-                            .is_empty()
+                        || !cache.rejected_proxy_ids_read_only([&request])?.is_empty()
                     {
                         return Ok(None);
                     }
-                    Ok(Some(request.into_owned()))
+                    Ok(Some(request))
                 })();
                 match proof {
-                    // 只有此前保存的同一请求可以按完整回执重新核对原计量。
-                    Ok(Some(request)) if self.verified.get(&event.id)
-                        .is_some_and(|saved| saved.request.id == request.id)
-                        && native.full_counts
-                        && request.valid_request_counts()
-                        && request.final_response_evidence.as_deref() == Some(FINAL_RESPONSE_EVIDENCE_V1)
-                        && request.timestamp_ms.abs_diff(at) <= REQUEST_MATCH_WINDOW_MS as u64
-                        && evidence.as_ref().is_some_and(|(_, event_at)| {
-                            request.timestamp_ms.abs_diff(*event_at) <= DELAYED_REQUEST_MATCH_WINDOW_MS as u64
-                        }) => {
-                        delayed_pair = Some(request.id);
-                    }
                     Ok(Some(request)) => {
-                        if self.verified.get(&event.id).is_some_and(|saved| saved.rejected) {
-                            continue;
-                        }
                         let name = names.entry(request.relay_id.clone()).or_default();
                         if name.trim().is_empty() {
                             *name = request.provider_name().to_owned();
@@ -1337,6 +1426,7 @@ impl RequestEvidenceCache {
                 terminal_request = Some(request.id.as_str());
             }
             if self.captured_id_check_error.is_some()
+                || scope.is_some_and(|scope| scope.gateway_blocked)
                 || event.count_uncertain
                 || event.count_incomplete
                 || !event.delta.cached_known
@@ -1348,11 +1438,9 @@ impl RequestEvidenceCache {
             }
             let mut uncertain_competition = false;
             let mut paired_receipt = false;
+            let mut restored_terminal = false;
             let mut count_ambiguity = false;
-            let saved_request = self
-                .verified
-                .get(&event.id)
-                .map(|saved| saved.request.id.as_str());
+            let saved_request = self.verified.get(&event.id).map(|saved| saved.request.id.as_str());
             let candidate = evidence.as_ref().and_then(|(key, at)| {
                 let entries = request_index.get(&key.counts_key())?;
                 let start = entries.partition_point(|(time, _)| {
@@ -1361,10 +1449,9 @@ impl RequestEvidenceCache {
                 let end = entries.partition_point(|(time, _)| {
                     *time <= at.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS)
                 });
-                let paired_index = event
-                    .native_response_id
-                    .as_ref()
-                    .filter(|native| native.full_counts && (native.delayed_at.is_none() || delayed_pair.is_some()))
+                // 完整的原生终态可以区分同一窗口的等量请求；计数唯一性不是终态身份的前提。
+                let paired_index = event.native_response_id.as_ref()
+                    .filter(|native| native.full_counts && native.delayed_at.is_none())
                     .and_then(|native| {
                         if event.inherited
                             || repeated_response_ids.contains(&*native.id)
@@ -1377,13 +1464,10 @@ impl RequestEvidenceCache {
                         entries[start..end].iter().find_map(|&(_, i)| {
                             let request = &requests[i];
                             (request.thread_id == event.session
-                                && delayed_pair.as_ref().is_none_or(|id| id == &request.id)
                                 && request.final_response_id.as_deref() == Some(&*native.id)
-                                && request.final_response_evidence.as_deref()
-                                    == Some("final-response-v1")
+                                && request.final_response_evidence.as_deref() == Some("final-response-v1")
                                 && request.valid_request_counts()
-                                && request.started_at_ms <= *at
-                                && request.timestamp_ms <= at.saturating_add(REQUEST_MATCH_WINDOW_MS))
+                                && paired_in_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS))
                                 .then_some(i)
                         })
                     });
@@ -1391,8 +1475,7 @@ impl RequestEvidenceCache {
                     Some(i) => i,
                     None if end - start == 1 => entries[start].1,
                     None => {
-                        count_ambiguity = entries[start..end]
-                            .iter()
+                        count_ambiguity = entries[start..end].iter()
                             .any(|&(_, i)| saved_request == Some(requests[i].id.as_str()));
                         return None;
                     }
@@ -1413,6 +1496,7 @@ impl RequestEvidenceCache {
                     return None;
                 }
                 let paired = paired_index.is_some();
+                let mut later_request = false;
                 if let Some(records) = uncertain_requests.get(&key.session) {
                     let start = records.partition_point(|record| {
                         record.timestamp_ms < at.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
@@ -1420,18 +1504,88 @@ impl RequestEvidenceCache {
                     let end = records.partition_point(|record| {
                         record.timestamp_ms <= at.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS)
                     });
-                    if records[start..end].iter().any(|record| {
-                        record.could_fit_counts(key.input, key.output, key.cached)
-                            && !(paired
-                                && !blocked.contains(&record.id)
-                                && record.usage.is_none()
-                                && record.final_response_id.is_none()
-                                && record.valid_request()
-                                && record.relay_id == request.relay_id
-                                && record.actual_model() == request.actual_model()
-                                && record.model == request.model)
-                    }) {
+                    for other in records[start..end]
+                        .iter()
+                        .filter(|r| r.could_fit_counts(key.input, key.output, key.cached))
+                    {
+                        // 持久索引有独立的终态核验，仍按网关时序处理缺计量的竞争记录。
+                        if scope.is_none()
+                            && paired
+                            && !blocked.contains(&other.id)
+                            && other.usage.is_none()
+                            && other.final_response_id.is_none()
+                            && other.valid_request()
+                            && other.relay_id == request.relay_id
+                            && other.actual_model() == request.actual_model()
+                            && other.model == request.model
+                        {
+                            continue;
+                        }
+                        if other.thread_id != event.session
+                            || blocked.contains(&other.id)
+                            || !other.valid_request()
+                            || other.started_at_ms <= (*at).max(request.timestamp_ms)
+                        {
+                            return None;
+                        }
+                        later_request = true;
+                    }
+                }
+                let rejected = self.verified.get(&event.id).filter(|saved| saved.rejected);
+                if rejected.is_some() || later_request
+                    || scope.is_some_and(|scope| scope.paired_only)
+                        && !self.verified.contains_key(&event.id)
+                {
+                    // 未扫完的来源或后发请求不能仅靠等量计数排除。
+                    let final_id = request.final_response_id.as_deref()?;
+                    if event.inherited
+                        || event.session != request.thread_id
+                        || request.final_response_evidence.as_deref() != Some("final-response-v1")
+                        || !request.valid_request_counts()
+                        || !paired_in_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS)
+                        || repeated_response_ids.contains(final_id)
+                        || (request.timestamp_ms.abs_diff(*at) > REQUEST_MATCH_WINDOW_MS as u64
+                            && requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
+                                other.id != request.id && other.final_response_id.as_deref() == Some(final_id)
+                            }))
+                        || !event.last.is_some_and(|last| {
+                            last.cached_known && last.same_counts(event.delta)
+                        })
+                    {
                         return None;
+                    }
+                    let resolve = scope?.resolve_terminal?;
+                    match resolve(event) {
+                        Ok(Some(terminal)) if &*terminal.id == final_id => {
+                            if let Some(saved) = rejected {
+                                // 重新核验旧拒绝需要仍在的网关回执和完整的原生终态。终态本身可先于计数入库。
+                                let observation = terminal.exact_observation?;
+                                if !saved.ambiguity_rejected || event.count_pending || terminal.delayed_at.is_some()
+                                    || saved.request.final_response_id.as_deref() != Some(final_id)
+                                    || saved.request.merge_observation(request).is_none()
+                                    || !current.contains(&request.id)
+                                    || !self.captured_complete.as_ref().is_some_and(|ids| ids.contains(&event.id))
+                                    || requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
+                                        other.id != request.id && other.final_response_id.as_deref() == Some(final_id)
+                                    })
+                                    || self.verified.iter().any(|(id, other)| {
+                                        *id != event.id && (other.request.id == request.id
+                                            || other.request.final_response_id.as_deref() == Some(final_id))
+                                            && (*id != observation || other.rejected
+                                                || request.merge_observation(&other.request).is_none())
+                                    })
+                                {
+                                    return None;
+                                }
+                                restored_terminal = true;
+                            }
+                        }
+                        Ok(_) => return None,
+                        Err(error) => {
+                            self.captured_id_check_error =
+                                Some(format!("validate native response identity: {error:#}"));
+                            return None;
+                        }
                     }
                 }
                 if request.known_cached().is_none()
@@ -1469,6 +1623,41 @@ impl RequestEvidenceCache {
                     && request.attempts == Some(1)
                     && request.auto_retries == Some(0))
                 .then_some((i, true))
+            }).or_else(|| {
+                // 等量请求只会破坏计数唯一性，不能撤回仍能独立复证的原响应。
+                if uncertain_competition || event.inherited {
+                    return None;
+                }
+                let saved = self.verified.get(&event.id).filter(|saved| !saved.rejected)?;
+                let response = saved.request.final_response_id.as_deref()?;
+                if repeated_response_ids.contains(response) {
+                    return None;
+                }
+                let (key, at) = evidence.as_ref()?;
+                let entries = request_index.get(&key.counts_key())?;
+                let i = entries.iter().find_map(|&(_, i)| (requests[i].id == saved.request.id).then_some(i))?;
+                let request = &requests[i];
+                if request.thread_id != event.session
+                    || request.final_response_evidence.as_deref() != Some("final-response-v1")
+                    || request.final_response_id.as_deref() != Some(response)
+                    || !request.valid_request_counts()
+                    || !paired_in_window(request, *at, REQUEST_MATCH_WINDOW_MS)
+                    || !event.last.is_some_and(|last| last.cached_known && last.same_counts(event.delta))
+                    || requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
+                        other.id != request.id && other.final_response_id.as_deref() == Some(response)
+                    })
+                {
+                    return None;
+                }
+                match scope?.resolve_terminal?(event) {
+                    Ok(Some(terminal)) if &*terminal.id == response => Some((i, false)),
+                    Ok(_) => None,
+                    Err(error) => {
+                        self.captured_id_check_error =
+                            Some(format!("validate native response identity: {error:#}"));
+                        None
+                    }
+                }
             }).filter(|&(i, _)| terminal_request.is_none_or(|id| requests[i].id == id));
             if let Some(saved) = self.verified.get_mut(&event.id) {
                 let mut saved_key = saved.key.clone();
@@ -1488,10 +1677,7 @@ impl RequestEvidenceCache {
                     || blocked.contains(&saved.request.id)
                     || saved.request.final_response_id.as_deref().is_some_and(|id| {
                         repeated_response_ids.contains(id)
-                            || event
-                                .native_response_id
-                                .as_ref()
-                                .is_some_and(|native| native.id.as_ref() != id)
+                            || event.native_response_id.as_ref().is_some_and(|native| native.id.as_ref() != id)
                     });
                 if contradicted || !uncertain_competition
                         && terminal_request != Some(saved.request.id.as_str())
@@ -1502,20 +1688,11 @@ impl RequestEvidenceCache {
                     saved.ambiguity_rejected = !contradicted && candidate.is_none()
                         && (saved.ambiguity_rejected || !saved.rejected && count_ambiguity);
                     saved.rejected = true;
-                } else if let Some((i, _)) = candidate {
-                    let request = &requests[i];
-                    if saved.rejected && saved.ambiguity_rejected && paired_receipt
-                        && current.get(&request.id).is_some_and(|&n| {
-                            let observed = &self.records[n];
-                            observed.valid_request_counts() && observed.final_response_id == request.final_response_id
-                        })
-                    {
-                        saved.rejected = false;
-                        saved.ambiguity_rejected = false;
-                    }
-                    if let Some(std::borrow::Cow::Owned(merged)) = saved.request.merge_observation(request) {
-                        saved.request = merged;
-                    }
+                } else if let Some((i, _)) = candidate
+                    && let Some(std::borrow::Cow::Owned(merged)) =
+                        saved.request.merge_observation(&requests[i])
+                {
+                    saved.request = merged;
                 }
             }
             if uncertain_competition {
@@ -1525,7 +1702,7 @@ impl RequestEvidenceCache {
                 continue;
             };
             let request = &requests[i];
-            // 旧日志覆盖缺口不能否定已验过的、身份仍匹配的证明。
+            // 旧读取器覆盖不明不能否定既有证明，也不能否定可独立复核的完整终态。
             if self.legacy_uncovered.contains(&event.id)
                 && !paired_receipt
                 && !self.verified.contains_key(&event.id)
@@ -1563,8 +1740,11 @@ impl RequestEvidenceCache {
                 continue;
             };
             let routed_model = unknown_model(&event.model)
-                || (codex_plus_core::aggregate_catalog::is_aggregate_model(&event.model)
-                    && (legacy || request.model == event.model && event.model != actual_model));
+                || (legacy && codex_plus_core::aggregate_catalog::is_aggregate_model(&event.model))
+                || (!legacy && request.model == event.model && event.model != actual_model
+                    && (codex_plus_core::aggregate_catalog::is_aggregate_model(&event.model)
+                        || (request.final_response_evidence.as_deref() == Some("final-response-v1")
+                            && request.final_response_id.is_some())));
             if !routed_model
                 && !paired_receipt
                 && !request_keys[i].iter().any(|key| {
@@ -1585,12 +1765,10 @@ impl RequestEvidenceCache {
                 direct_conflicts += 1;
                 continue;
             }
-            if self
-                .verified
-                .get(&event.id)
-                .is_some_and(|saved| saved.rejected)
-            {
-                continue;
+            if let Some(saved) = self.verified.get_mut(&event.id).filter(|saved| saved.rejected) {
+                if !restored_terminal || !saved.ambiguity_rejected { continue; }
+                saved.rejected = false;
+                saved.ambiguity_rejected = false;
             }
             if !paired_receipt
                 && !self.verified.contains_key(&event.id)
@@ -1638,7 +1816,7 @@ impl RequestEvidenceCache {
                 delayed_events += 1;
                 delayed_tokens = delayed_tokens.saturating_add(event.delta.total_tokens);
             }
-            retained += usize::from(!current.contains_key(&request.id));
+            retained += usize::from(!current.contains(&request.id));
         }
         // 先保留能够独立复核的精确计量，剩余回执仅补供应商。
         for (i, request) in supplier_fallbacks {
@@ -1726,7 +1904,6 @@ impl RequestEvidenceCache {
                 || event.count_uncertain
                 || event.count_incomplete
                 || event.count_pending
-                || self.deferred_rollout_events.contains(&event.id)
                 || self.collision_families.contains(&event.original_id)
                 || self
                     .verified
@@ -1818,6 +1995,157 @@ impl RequestEvidenceCache {
         }
         inferred
     }
+
+    fn infer_scoped(
+        &self,
+        events: &mut [UsageEvent],
+        names: &mut BTreeMap<String, String>,
+        aliases: &BTreeMap<String, String>,
+        scope: &AttributionScope,
+    ) -> anyhow::Result<()> {
+        #[derive(Default)]
+        struct SessionRequests<'a> {
+            all: Vec<&'a RequestEvidence>,
+            by_model: HashMap<&'a str, Vec<&'a RequestEvidence>>,
+            by_terminal: HashMap<&'a str, Vec<&'a RequestEvidence>>,
+            direct_terminals: HashSet<&'a str>,
+        }
+        let aliases = RequestSessionAliases::new(aliases);
+        let mut sessions = HashMap::<_, SessionRequests>::new();
+        for (request, direct) in self.records.iter().map(|request| (request, true))
+            .chain(self.context_records.iter().map(|request| (request, false)))
+        {
+            if let Some(session) = aliases.resolve(&request.thread_id) {
+                if request.valid_capture() {
+                    let requests = sessions.entry(session).or_default();
+                    requests.all.push(request);
+                    if direct && let Some(terminal) = request.final_response_id.as_deref() {
+                        requests.direct_terminals.insert(terminal);
+                    }
+                } else if self.captured_rejected.contains(&request.id) {
+                    sessions.entry(session).or_default();
+                }
+            }
+        }
+        for requests in sessions.values_mut() {
+            requests.all.sort_unstable_by_key(|request| request.timestamp_ms);
+            for &request in &requests.all {
+                let model = request_base_model(&request.model);
+                let upstream = request_base_model(&request.upstream_model);
+                requests.by_model.entry(model).or_default().push(request);
+                if upstream != model {
+                    requests.by_model.entry(upstream).or_default().push(request);
+                }
+                if let Some(terminal) = request.final_response_id.as_deref() {
+                    requests.by_terminal.entry(terminal).or_default().push(request);
+                }
+            }
+        }
+        for event in &mut events[scope.targets.clone()] {
+            if !unknown_provider(&event.provider)
+                || event.context_conflicts.any()
+                || event.count_uncertain || event.count_incomplete || event.count_pending
+                || self.collision_families.contains(&event.original_id)
+                || self.verified.get(&event.id).is_some_and(|proof| proof.rejected)
+            {
+                continue;
+            }
+            let Some(session) = aliases.resolve(&event.session) else { continue };
+            let Some(requests) = sessions.get(&session) else {
+                // 请求证据缺失时，已知供应商前缀只作推断，不能证明实际故障转移路由。
+                if let Some((provider, model)) = event.model.split_once('/')
+                    && !unknown_provider(provider)
+                    && !provider.eq_ignore_ascii_case("group")
+                    && !unknown_model(model)
+                    && names.contains_key(provider)
+                {
+                    event.provider = provider.to_owned();
+                    event.provider_source = Some("model-namespace".to_owned());
+                }
+                continue;
+            };
+            let at = DateTime::parse_from_rfc3339(&event.timestamp)?.timestamp_millis();
+            let mut best = (0, std::cmp::Reverse(u64::MAX));
+            let mut supplier: Option<&RequestEvidence> = None;
+            let mut conflict = false;
+            let model = request_base_model(&event.model);
+            // 回执只与这条原生记录有关，不随同会话的请求候选重复查询。
+            let terminal = if !event.inherited
+                && !requests.by_terminal.is_empty()
+                && let Some(resolve) = scope.resolve_terminal
+            {
+                resolve(event)?
+            } else {
+                None
+            };
+            let direct_terminal = terminal.as_ref().is_some_and(|terminal| {
+                requests.direct_terminals.contains(terminal.id.as_ref())
+            });
+            let paired = terminal.filter(|terminal| terminal.delayed_at.is_none())
+                .and_then(|terminal| requests.by_terminal.get(&*terminal.id));
+            let models = if unknown_model(model) {
+                &[][..]
+            } else {
+                requests.by_model.get(model).map_or(&[][..], Vec::as_slice)
+            };
+            let window = DELAYED_REQUEST_MATCH_WINDOW_MS;
+            let left = models.partition_point(|request| request.timestamp_ms < at.saturating_sub(window));
+            let right = models.partition_point(|request| request.timestamp_ms <= at.saturating_add(window));
+            let near_exact = models[left..right].iter().copied().filter(|request| {
+                request.usage.is_some_and(|usage| {
+                    usage.input_tokens == Some(event.delta.input_tokens)
+                        && usage.output_tokens == Some(event.delta.output_tokens)
+                        && (!event.delta.cached_known
+                            || request.known_cached().is_none_or(|cached| cached == event.delta.cached_input_tokens))
+                })
+            });
+            // 保留每档的全部并列候选，冲突处理不因缩小搜索范围而改变。
+            let candidates = paired.into_iter().flatten().map(|&request| (4, request))
+                .chain(near_exact.map(|request| (3, request)))
+                .chain(nearest_inference_requests(models, at).iter().map(|&request| (2, request)))
+                .chain(nearest_inference_requests(&requests.all, at).iter().map(|&request| (1, request)));
+            for (rank, request) in candidates {
+                // 直接证据之间不能靠时间选一家；推断优先离当前记录最近的同会话请求。
+                let distance = if rank == 4 { 0 } else { request.timestamp_ms.abs_diff(at) };
+                let rank = (rank, std::cmp::Reverse(distance));
+                let rejected = self.captured_rejected.contains(&request.id);
+                if rank > best {
+                    best = rank;
+                    supplier = Some(request);
+                    conflict = rejected;
+                } else if rank == best {
+                    conflict |= rejected || supplier.is_some_and(|prior| prior.relay_id != request.relay_id);
+                }
+            }
+            if let Some(request) = supplier.filter(|_| !conflict) {
+                event.provider.clone_from(&request.relay_id);
+                event.provider_source = Some(if best.0 == 4 && direct_terminal {
+                    "request-log-recovered-supplier-only"
+                } else {
+                    "session-context-inferred"
+                }.to_owned());
+                names.entry(request.relay_id.clone())
+                    .or_insert_with(|| request.provider_name().to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn nearest_inference_requests<'a, 'b>(
+    requests: &'a [&'b RequestEvidence],
+    at: i64,
+) -> &'a [&'b RequestEvidence] {
+    let split = requests.partition_point(|request| request.timestamp_ms < at);
+    let (before, after) = requests.split_at(split);
+    let Some(distance) = before.last().into_iter().chain(after.first())
+        .map(|request| request.timestamp_ms.abs_diff(at)).min()
+    else {
+        return requests;
+    };
+    let start = before.partition_point(|request| request.timestamp_ms.abs_diff(at) > distance);
+    let end = after.partition_point(|request| request.timestamp_ms.abs_diff(at) <= distance);
+    &requests[start..split + end]
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -1841,16 +2169,16 @@ struct LegacyIdentity {
     role: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct NativeResponseIdentity {
     id: Box<str>,
     full_counts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     delayed_at: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct UsageEvent {
-    source_end: u64,
     native_response_id: Option<NativeResponseIdentity>,
     terminal_response: Option<Box<str>>,
     id: [u8; 32],
@@ -1930,25 +2258,15 @@ fn context_fields(raw: &str) -> serde_json::Result<[(&'static str, Option<&RawVa
     ])
 }
 
-#[derive(Deserialize)]
-struct MeterPayload<'a> {
-    // 仅显式 info:null 的速率通知不消耗上一条终态回执。
-    #[serde(borrow, default, deserialize_with = "present_raw")]
-    info: Option<&'a RawValue>,
-    #[serde(borrow)]
-    rate_limits: Option<&'a RawValue>,
-}
-
-fn present_raw<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<&'de RawValue>, D::Error> {
-    <&RawValue>::deserialize(de).map(Some)
-}
-
-#[derive(Deserialize)]
-struct MeterCounts<'a> {
-    #[serde(borrow)]
-    total_token_usage: Option<&'a RawValue>,
-    #[serde(borrow)]
-    last_token_usage: Option<&'a RawValue>,
+fn selected_payload<const N: usize>(
+    fields: [(&str, Option<&RawValue>); N],
+) -> serde_json::Result<Value> {
+    fields
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .map(|(key, value)| serde_json::from_str(value.get()).map(|value| (key.to_owned(), value)))
+        .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
+        .map(Value::Object)
 }
 
 fn merge_context_value(
@@ -2056,23 +2374,38 @@ impl UsageEvent {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 enum ClassificationEvidence {
+    #[default]
     None,
     UpstreamExact,
     RequestExact,
     SupplierOnly,
+    RecoveredRequestSupplier,
+    NamespaceInferred,
+    SessionContextInferred,
 }
 
 impl ClassificationEvidence {
     fn of(event: &UsageEvent) -> Self {
-        if event.context_conflicts.any() {
+        match Self::from_source(event.provider_source.as_deref(), event.context_conflicts.any()) {
+            evidence @ (Self::UpstreamExact | Self::RequestExact | Self::SupplierOnly) => evidence,
+            _ => Self::None,
+        }
+    }
+
+    fn from_source(source: Option<&str>, conflicting: bool) -> Self {
+        if conflicting {
             return Self::None;
         }
-        match event.provider_source.as_deref() {
+        match source {
             Some("upstream-exact-bidirectional") => Self::UpstreamExact,
             Some("request-log-exact") => Self::RequestExact,
             Some("upstream-counter-bidirectional-supplier-only") => Self::SupplierOnly,
+            Some(REQUEST_SUPPLIER_PROOF) => Self::RecoveredRequestSupplier,
+            Some("model-namespace") => Self::NamespaceInferred,
+            Some(SESSION_PROVIDER_INFERENCE) => Self::SessionContextInferred,
             _ => Self::None,
         }
     }
@@ -2081,6 +2414,8 @@ impl ClassificationEvidence {
         match (self, next) {
             (Self::UpstreamExact, Self::RequestExact)
             | (Self::RequestExact, Self::UpstreamExact) => Self::RequestExact,
+            (Self::NamespaceInferred, Self::SessionContextInferred)
+            | (Self::SessionContextInferred, Self::NamespaceInferred) => Self::SessionContextInferred,
             (left, right) if left == right => left,
             _ => Self::None,
         }
@@ -2098,6 +2433,12 @@ impl ClassificationEvidence {
             Self::SupplierOnly => {
                 row["supplierClassificationEvidence"] =
                     json!("upstream-counter-bidirectional-supplier-only");
+            }
+            Self::RecoveredRequestSupplier => {
+                row["supplierClassificationEvidence"] = json!(REQUEST_SUPPLIER_PROOF);
+            }
+            Self::NamespaceInferred | Self::SessionContextInferred => {
+                row["providerInferred"] = json!(true);
             }
         }
     }
@@ -2123,7 +2464,7 @@ impl LegacyProviderEvidence {
     fn is_direct(&self) -> bool {
         matches!(
             self.source.as_str(),
-            "upstream-exact-bidirectional" | REQUEST_SUPPLIER_PROOF
+            "upstream-exact-bidirectional" | "request-log-recovered-supplier-only"
         )
     }
 
@@ -2140,7 +2481,7 @@ impl LegacyProviderEvidence {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 struct Call {
     timestamp: String,
     session: String,
@@ -2155,6 +2496,7 @@ struct ToolRecord {
     date: NaiveDate,
 }
 
+#[derive(Clone, serde::Serialize, Deserialize)]
 struct ExecSkill {
     call: Call,
     evidence: String,
@@ -2194,9 +2536,14 @@ enum PendingUsageReceipt {
     },
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct TokenDaySpan {
+    first: Option<i32>,
+    last: Option<i32>,
+}
+
 #[derive(Default)]
 struct FileState {
-    source_generation: u64,
     pending_response: Option<PendingUsageReceipt>,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     offset: u64,
@@ -2206,7 +2553,13 @@ struct FileState {
     retained_charge: usize,
     pending: index_budget::PendingLine,
     oversized: Option<oversized::Spool>,
+    recheck_large_meter: bool,
+    legacy_identity_prefix: u64,
+    legacy_tools_only: bool,
+    identity_probe: Option<bool>,
+    replay_tool_activity: bool,
     skipping: bool,
+    nul_padding_end: Option<u64>,
     skip_activity: bool,
     activity_truncated: bool,
     session: String,
@@ -2216,28 +2569,21 @@ struct FileState {
     previous: Option<Tokens>,
     previous_cache_accounting: Option<CacheAccounting>,
     invalid_counts: bool,
+    malformed_token_counts: usize,
     identity_conflict: bool,
     continuation: bool,
     history_base: Option<segments::HistoryBase>,
     rollout_extent: Option<(u64, u64, u64)>,
     rollout_out_of_order: bool,
     expired_count: Option<((u64, u64, u64), Tokens)>,
+    token_day_span: Option<TokenDaySpan>,
     events: Vec<UsageEvent>,
     terminal_receipt_count: usize,
     calls: HashMap<String, Call>,
     exec_skills: HashMap<String, ExecSkill>,
     exec_polls: HashMap<String, String>,
     tools: Vec<ToolRecord>,
-    execution_calls: Vec<executions::Observation>,
-    execution_by_id: HashMap<String, usize>,
-    execution_running: BTreeSet<(u64, usize)>,
-    execution_polls: HashMap<String, (String, i64, u64)>,
-    execution_poll_bytes: usize,
-    execution_detail_bytes: usize,
-    execution_header: Option<execution_detail::Position>,
-    execution_charge: usize,
-    skip_executions: bool,
-    execution_truncated: bool,
+    executions: Option<execution_observations::Batch>,
     issues: usize,
     bytes_read: u64,
     provider: String,
@@ -2251,9 +2597,6 @@ struct FileState {
 
 #[derive(Default)]
 struct Index {
-    use_token_snapshot: bool,
-    historical_days: Option<(NaiveDate, NaiveDate)>,
-    token_runtime: Option<token_checkpoint::Runtime>,
     supplier_evidence: supplier_evidence::Cache,
     collision_families: HashSet<[u8; 32]>,
     settings_path: Option<PathBuf>,
@@ -2268,20 +2611,15 @@ struct Index {
     native_cache_loaded: bool,
     native_cache_version: Option<i64>,
     provider_cache: provider_cache::ProviderCache,
-    legacy_signatures: HashMap<String, Option<([u8; 32], bool)>>,
+    legacy_evidence: LegacyEvidenceCache,
 }
 
 #[derive(Default)]
 struct Snapshot {
-    token_reader: bool,
-    token_snapshot_error: Option<String>,
     supplier_evidence: Value,
     live_requests: Vec<RequestEvidence>,
     events: Vec<UsageEvent>,
     tools: Vec<ToolRecord>,
-    execution_calls: Vec<executions::Observation>,
-    execution_sources: Vec<execution_detail::Source>,
-    execution_truncated: bool,
     sessions: HashSet<String>,
     aliases: BTreeMap<String, String>,
     cursors: BTreeMap<String, (String, Tokens)>,
@@ -2307,24 +2645,94 @@ struct Snapshot {
 
 struct Cache {
     settings_path: PathBuf,
-    historical_days: Option<(NaiveDate, NaiveDate)>,
-    index: Option<Index>,
-    snapshot: Arc<Snapshot>,
+    storage: PathBuf,
+    runtime: Option<token_checkpoint::Runtime>,
+    snapshot: Arc<token_checkpoint::ReadState>,
+    refresh_readers: Option<token_checkpoint::RefreshReaders>,
     active: bool,
     refreshed: Option<Instant>,
     touched: Instant,
     worker: Option<std::thread::JoinHandle<()>>,
+    archive: ArchiveSlot,
 }
 
-type CacheKey = (PathBuf, bool);
-type HistoryCaches = Mutex<HashMap<CacheKey, Arc<Mutex<Cache>>>>;
+const MAX_ARCHIVE_RESULTS: usize = 16;
+// 单次回读本身使用 256 MiB 扫描预算，另给完成后的事件及供应商补证留出空间。
+const MAX_ARCHIVE_RESULT_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Default)]
+struct ArchiveSlot {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<(
+        token_checkpoint::ArchiveKey,
+        std::thread::JoinHandle<token_checkpoint::ArchiveAnswer>,
+    )>,
+    results: Vec<(Instant, Arc<token_checkpoint::ArchiveAnswer>, usize)>,
+}
+
+impl ArchiveSlot {
+    fn publish(
+        &mut self,
+        answer: token_checkpoint::ArchiveAnswer,
+        byte_limit: usize,
+    ) -> Option<Arc<token_checkpoint::ArchiveAnswer>> {
+        self.results.retain(|(_, prior, _)| {
+            prior.0 != answer.0 && !(answer.1.is_ok() && answer.0.contains(&prior.0))
+        });
+        let bytes = std::mem::size_of::<token_checkpoint::ArchiveAnswer>()
+            + answer.0.session.as_ref().map_or(0, String::capacity)
+            + match &answer.1 {
+                Ok(recovered) => recovered.heap_bytes(),
+                Err(error) => error.capacity(),
+            };
+        let answer = Arc::new(answer);
+        if bytes > byte_limit {
+            // 超大结果依然可以供本次查询使用。
+            return Some(answer);
+        }
+        let mut total = bytes + self.results.iter().map(|(_, _, size)| size).sum::<usize>();
+        while self.results.len() >= MAX_ARCHIVE_RESULTS || total > byte_limit {
+            total -= self.results.remove(0).2;
+        }
+        self.results.push((Instant::now(), answer, bytes));
+        None
+    }
+
+    fn results(&mut self) -> Vec<Arc<token_checkpoint::ArchiveAnswer>> {
+        let transient = if self
+            .worker
+            .as_ref()
+            .is_some_and(|(_, worker)| worker.is_finished())
+        {
+            let (key, worker) = self.worker.take().expect("finished archive worker");
+            let answer = worker
+                .join()
+                .unwrap_or_else(|_| (key, Err("archive worker panicked".into())));
+            self.publish(answer, MAX_ARCHIVE_RESULT_BYTES)
+        } else {
+            None
+        };
+        // 成功结果在读取时校验来源和证据；仅给失败回读保留重试间隔。
+        self.results.retain(|(at, answer, _)| {
+            answer.1.is_ok() || at.elapsed() < Duration::from_secs(15)
+        });
+        self.results
+            .iter()
+            .map(|(_, answer, _)| Arc::clone(answer))
+            .chain(transient)
+            .collect()
+    }
+}
+
+type HistoryCaches = Mutex<HashMap<PathBuf, Arc<Mutex<Cache>>>>;
 
 fn homes() -> &'static HistoryCaches {
     static HOMES: OnceLock<HistoryCaches> = OnceLock::new();
     HOMES.get_or_init(Default::default)
 }
 
-type ProviderCollectors = Mutex<HashMap<PathBuf, (PathBuf, provider_capture::ProviderCollector)>>;
+type ProviderCollectors =
+    Mutex<HashMap<PathBuf, (PathBuf, provider_capture::ProviderCollector)>>;
 
 fn collectors() -> &'static ProviderCollectors {
     static COLLECTORS: OnceLock<ProviderCollectors> = OnceLock::new();
@@ -2332,13 +2740,8 @@ fn collectors() -> &'static ProviderCollectors {
 }
 
 fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
-    let mut collectors = collectors()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if collectors
-        .get(home)
-        .is_some_and(|(path, _)| path == settings)
-    {
+    let mut collectors = collectors().lock().unwrap_or_else(|error| error.into_inner());
+    if collectors.get(home).is_some_and(|(path, _)| path == settings) {
         return Ok(());
     }
     // 采集独立于查询缓存；设置路径变化时先等待旧写者退出。
@@ -2357,26 +2760,31 @@ fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
 }
 
 pub(super) fn sync_provider_capture(home: &Path, settings: &Path) -> anyhow::Result<()> {
-    let _homes = homes()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("usage cache lock poisoned"))?;
     if read_history_enabled(settings)? {
         ensure_provider_capture(home, settings)?;
-        return Ok(());
+    } else {
+        clear(home);
     }
-    drop(_homes);
-    clear(home);
     Ok(())
 }
 
 fn stop_cache(cache: Arc<Mutex<Cache>>) {
-    let worker = {
+    let (worker, archive) = {
         let mut state = cache.lock().unwrap_or_else(|error| error.into_inner());
-        state.worker.take()
+        state.archive.cancelled.store(true, Ordering::Relaxed);
+        (
+            state.worker.take(),
+            state.archive.worker.take(),
+        )
     };
     // 不持有索引锁等待退出；其他强引用不能延迟后台任务的收尾。
     if let Some(worker) = worker {
         let _ = worker.join();
+    }
+    if let Some((_, worker)) = archive {
+        if worker.join().is_err() {
+            eprintln!("usage archive worker panicked while stopping");
+        }
     }
 }
 
@@ -2384,10 +2792,8 @@ pub(super) fn clear(home: &Path) {
     let Ok(mut homes) = homes().lock() else {
         return;
     };
-    for mode in [false, true] {
-        if let Some(cache) = homes.remove(&(home.to_owned(), mode)) {
-            stop_cache(cache);
-        }
+    if let Some(cache) = homes.remove(home) {
+        stop_cache(cache);
     }
     collectors()
         .lock()
@@ -2397,49 +2803,62 @@ pub(super) fn clear(home: &Path) {
     drop(homes);
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct UsagePermissions {
+#[derive(Deserialize)]
+struct HistorySettings {
+    #[serde(rename = "usageHistoryEnabled", default)]
     usage_history_enabled: bool,
-    usage_execution_detail_enabled: bool,
+    #[serde(rename = "usageExecutionDetailEnabled", default)]
+    execution_detail_enabled: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "codex_plus_core::settings::default_usage_history_storage_mib"
+    )]
+    storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "codex_plus_core::settings::default_usage_history_precise_days"
+    )]
+    precise_days: u64,
 }
 
-fn read_usage_permissions(settings: &Path) -> anyhow::Result<UsagePermissions> {
-    let file = match File::open(settings) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(UsagePermissions::default());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "usage settings path is not a file"
+fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {
+    let file = File::open(settings)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "用量设置路径不是文件");
+    let mut limits: HistorySettings = serde_json::from_reader(BufReader::new(file))?;
+    limits.storage_mib = limits.storage_mib.clamp(
+        codex_plus_core::settings::USAGE_HISTORY_MIN_STORAGE_MIB,
+        codex_plus_core::settings::USAGE_HISTORY_MAX_STORAGE_MIB,
     );
-    Ok(serde_json::from_reader(BufReader::new(file))?)
+    Ok(limits)
 }
 
 fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    let grants = read_usage_permissions(settings)?;
-    Ok(grants.usage_history_enabled && grants.usage_execution_detail_enabled)
+    let grants = read_history_settings(settings)?;
+    Ok(grants.usage_history_enabled && grants.execution_detail_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
     match read_history_enabled(settings) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(json!({"status":"unavailable","enabled":false,"complete":false})),
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
         Err(error) => {
-            Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}))
+            return Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}));
         }
     }
+    Err(json!({
+        "status":"unavailable","complete":false,"enabled":false,"permission":"history",
+        "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
+    }))
 }
 
-fn evict_idle(key: &CacheKey, cache: &Arc<Mutex<Cache>>) -> bool {
+fn evict_idle(home: &Path, cache: &Arc<Mutex<Cache>>) -> bool {
     let Ok(mut homes) = homes().lock() else {
         return true;
     };
     if !homes
-        .get(key)
+        .get(home)
         .is_some_and(|current| Arc::ptr_eq(current, cache))
     {
         return true;
@@ -2450,19 +2869,19 @@ fn evict_idle(key: &CacheKey, cache: &Arc<Mutex<Cache>>) -> bool {
     {
         return false;
     }
-    if let Some(removed) = homes.remove(key) {
+    if let Some(removed) = homes.remove(home) {
         // 注册表锁覆盖退出过程，并发 clear 不能漏等已移除的任务。
         stop_cache(removed);
     }
     true
 }
 
-fn expire_idle(key: CacheKey, cache: std::sync::Weak<Mutex<Cache>>) {
+fn expire_idle(home: PathBuf, cache: std::sync::Weak<Mutex<Cache>>) {
     loop {
         let Some(shared) = cache.upgrade() else {
             return;
         };
-        if evict_idle(&key, &shared) {
+        if evict_idle(&home, &shared) {
             return;
         }
         let delay = shared
@@ -2488,6 +2907,53 @@ pub(super) fn query(home: &Path, options: &Query, request: &Value) -> Value {
     )
 }
 
+pub(super) fn query_executions(home: &Path, request: &Value) -> Value {
+    query_executions_with_settings(home, request, &codex_plus_core::paths::default_settings_path())
+}
+
+fn query_executions_with_settings(home: &Path, request: &Value, settings: &Path) -> Value {
+    let request = match token_checkpoint::ExecutionQuery::parse(request) {
+        Ok(request) => request,
+        Err(error) => {
+            return json!({"status":"unavailable","complete":false,"message":error.to_string()});
+        }
+    };
+    let cache = match touch_history(home, settings) {
+        Ok(cache) => cache,
+        Err(response) => return response,
+    };
+    let (snapshot, storage, active) = match cache.lock() {
+        Ok(cache) => (
+            Arc::clone(&cache.snapshot),
+            cache.storage.clone(),
+            cache.active,
+        ),
+        Err(_) => return json!({"status":"unavailable","complete":false}),
+    };
+    snapshot.read_executions(&storage, &request, active)
+}
+
+pub(super) fn query_execution_detail(home: &Path, request: &Value) -> Value {
+    let settings = codex_plus_core::paths::default_settings_path();
+    query_execution_detail_with_settings(home, request, &settings)
+}
+
+fn query_execution_detail_with_settings(home: &Path, request: &Value, settings: &Path) -> Value {
+    if let Err(denied) = require_history_enabled(settings) {
+        return denied;
+    }
+    let request = match token_checkpoint::DetailQuery::parse(request) {
+        Ok(request) => request,
+        Err(error) => return json!({"status":"unavailable","message":error.to_string()}),
+    };
+    let storage = provider_cache::storage_dir(home, settings);
+    let response = token_checkpoint::read_execution_detail(&storage, home, &request);
+    match require_history_enabled(settings) {
+        Ok(()) => response,
+        Err(denied) => denied,
+    }
+}
+
 fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: PathBuf) -> Value {
     let scope_session = match request.get("scopeSessionId") {
         None => None,
@@ -2498,167 +2964,102 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             Some(id)
         }
     };
-    let bounds = request["startAt"].as_i64().zip(request["endAt"].as_i64());
-    let mut from = options.from;
-    let mut to = options.to;
     if !request["startAt"].is_null() || !request["endAt"].is_null() {
-        let Some((start, end)) = bounds.filter(|(start, end)| start < end) else {
+        if request["startAt"]
+            .as_i64()
+            .zip(request["endAt"].as_i64())
+            .is_none_or(|(start, end)| start >= end)
+        {
             return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
-        };
-        let Some((first, last)) =
-            DateTime::from_timestamp_millis(start).zip(DateTime::from_timestamp_millis(end - 1))
-        else {
-            return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
-        };
-        let first = first.with_timezone(&Local).date_naive();
-        let last = last.with_timezone(&Local).date_naive();
-        from = Some(from.map_or(first, |day| day.max(first)));
-        to = Some(to.map_or(last, |day| day.min(last)));
+        }
     }
-    let storage = provider_cache::storage_dir(home, &settings);
-    let use_token_snapshot = request["tokenSnapshot"] == true && !options.include_activity;
-    let today = Local::now().date_naive();
-    let historical_days = from
-        .filter(|day| use_token_snapshot && *day < today - Days::days(RETENTION_DAYS - 1))
-        .map(|day| (day, to.unwrap_or(today)))
-        .filter(|(from, to)| from <= to);
-    let (snapshot, processing, live_attributions) = match cached_snapshot(
-        home,
-        settings,
-        use_token_snapshot,
-        historical_days,
-        Some(&request["liveReceipts"]),
-    ) {
-        Ok(result) => result,
-        Err(error) => return error,
+    let cache = match touch_history(home, &settings) {
+        Ok(cache) => cache,
+        Err(response) => return response,
     };
-    let mut response = snapshot.response_page(
+    let Ok(mut state) = cache.lock() else {
+        return json!({"status":"unavailable","complete":false});
+    };
+    let snapshot = state.snapshot.clone();
+    let storage = state.storage.clone();
+    let processing = state.active;
+    let archived = state.archive.results();
+    let reader = match &state.refresh_readers {
+        Some(readers) => Ok(readers.reader(request["includeTrend"] == true
+            || request["includeFingerprints"] != false || options.turn_id.is_some())),
+        None if processing => Err(anyhow::anyhow!("usage refresh has no published snapshot")),
+        None => token_checkpoint::ReadState::open_reader(&storage),
+    };
+    drop(state);
+    let (mut response, schedule) = snapshot.read_with_archive(
+        &storage,
+        reader,
         options,
+        request,
+        scope_session.as_deref(),
         processing,
-        request["activityPage"].as_u64().unwrap_or(1).clamp(1, 24) as usize,
-        request["activityRevision"].as_i64(),
-        bounds,
+        &archived.iter().map(Arc::as_ref).collect::<Vec<_>>(),
     );
-    if historical_days.is_some() && !snapshot.token_reader {
-        response["status"] = json!("partial");
-        response["complete"] = json!(false);
-    }
     super::legacy_summary::attach(&mut response, &storage, options, request);
-    response["tokenReader"] = json!(if snapshot.token_reader {
-        "sqlite"
-    } else {
-        "legacy"
-    });
-    if let Some(error) = &snapshot.token_snapshot_error {
-        response["tokenSnapshotError"] = json!(error);
-    }
-    if let Some(session) = scope_session {
-        response["scopedUsage"] = snapshot.scoped_usage(&session, options, bounds);
-    }
-    response["liveAttributions"] = live_attributions;
-    if request["includeActivity"] != true {
-        if let Some(response) = response.as_object_mut() {
-            for key in [
-                "activityRecords",
-                "activityPagination",
-                "activityComplete",
-                "activityTruncated",
-            ] {
-                response.remove(key);
+    if let Some(key) = schedule
+        && let Ok(mut state) = cache.lock()
+        && !state.archive.cancelled.load(Ordering::Relaxed)
+        && state.archive.worker.is_none()
+        && !state.archive.results.iter().any(|(_, ready, _)| {
+            ready.0 == key
+                && !archived.iter().any(|seen| Arc::ptr_eq(seen, ready))
+        })
+    {
+        let job = key.clone();
+        let home = home.to_owned();
+        let settings = state.settings_path.clone();
+        let cancelled = state.archive.cancelled.clone();
+        let previous = archived.iter().find(|answer| answer.0 == key).cloned();
+        // 同一缓存仅允许一个只读回读；不阻塞前台查询或近期索引写者。
+        match std::thread::Builder::new()
+            .name("rollout-history-archive".into())
+            .spawn(move || {
+                token_checkpoint::recover_archive(
+                    job, &home, &storage, &settings, &snapshot, &cancelled, previous.as_deref(),
+                )
+            }) {
+            Ok(worker) => state.archive.worker = Some((key, worker)),
+            Err(error) => {
+                let message = error.to_string();
+                response["archiveRecovery"] = json!({"status":"partial","message":message});
+                let _ = state.archive.publish((key, Err(message)), MAX_ARCHIVE_RESULT_BYTES);
             }
         }
     }
     response
 }
 
-pub(super) fn query_executions(home: &Path, request: &Value) -> Value {
-    query_executions_with_settings(
-        home,
-        request,
-        codex_plus_core::paths::default_settings_path(),
-    )
-}
-
-fn query_executions_with_settings(home: &Path, request: &Value, settings: PathBuf) -> Value {
-    let query = match executions::ExecutionQuery::parse(request) {
-        Ok(query) => query,
-        Err(error) => {
-            return json!({"status":"unavailable","complete":false,"message":error.to_string()});
-        }
-    };
-    match cached_snapshot(home, settings, false, None, None) {
-        Ok((snapshot, processing, _)) => {
-            let now = if snapshot.ready {
-                snapshot.updated_at
-            } else {
-                Local::now().timestamp_millis()
-            };
-            query.read_page(&snapshot, processing, now)
-        }
-        Err(error) => error,
-    }
-}
-
-// 两个元数据读取接口共用同一后台刷新、许可和快照生命周期。
-fn cached_snapshot(
-    home: &Path,
-    settings: PathBuf,
-    use_token_snapshot: bool,
-    historical_days: Option<(NaiveDate, NaiveDate)>,
-    live_receipts: Option<&Value>,
-) -> Result<(Arc<Snapshot>, bool, Value), Value> {
+fn touch_history(home: &Path, settings: &Path) -> Result<Arc<Mutex<Cache>>, Value> {
     let Ok(mut homes) = homes().lock() else {
         return Err(json!({"status":"unavailable","complete":false}));
     };
     // 与缓存创建共用锁，拦住已通过上层开关检查、关闭后才抵达的请求。
-    if let Err(error) = require_history_enabled(&settings) {
-        return Err(error);
-    }
-    // 对账及工具活动查询不能反复销毁另一读取器的工作状态。
-    let key = (home.to_owned(), use_token_snapshot);
-    let cached_homes: HashSet<_> = homes.keys().map(|(path, _)| path.as_path()).collect();
-    if !cached_homes.contains(home) && cached_homes.len() >= 2 {
-        // 以 Home 为单位管理槽位；同一 Home 的两个读取器必须均空闲才可回收。
-        let idle = cached_homes
-            .into_iter()
-            .find(|path| {
-                homes
-                    .iter()
-                    .filter(|((cached_home, _), _)| cached_home.as_path() == *path)
-                    .all(|(_, cache)| cache.lock().is_ok_and(|c| !c.active))
-            })
-            .map(Path::to_path_buf);
-        if let Some(idle) = idle {
-            for mode in [false, true] {
-                if let Some(removed) = homes.remove(&(idle.clone(), mode)) {
-                    stop_cache(removed);
-                }
-            }
-        } else {
-            return Err(json!({"status":"unavailable","complete":false}));
-        }
-    }
-    let cache = if let Some(cache) = homes.get(&key) {
+    require_history_enabled(settings)?;
+    let cache = if let Some(cache) = homes.get(home) {
         cache.clone()
     } else {
-        let storage_dir = provider_cache::storage_dir(home, &settings);
+        let storage_dir = provider_cache::storage_dir(home, settings);
+        let runtime = token_checkpoint::Runtime::new(storage_dir.clone(), settings.to_owned());
+        let snapshot = Arc::new(runtime.initial_state());
         let cache = Arc::new(Mutex::new(Cache {
-            settings_path: settings.clone(),
-            historical_days: None,
-            index: Some(Index {
-                use_token_snapshot,
-                settings_path: Some(settings.clone()),
-                storage_dir: Some(storage_dir),
-                ..Index::default()
-            }),
-            snapshot: Arc::new(Snapshot::default()),
+            settings_path: settings.to_owned(),
+            runtime: Some(runtime),
+            storage: storage_dir,
+            snapshot,
+            refresh_readers: None,
             active: false,
             refreshed: None,
             touched: Instant::now(),
             worker: None,
+            archive: ArchiveSlot::default(),
         }));
         let weak = Arc::downgrade(&cache);
-        let identity = key.clone();
+        let identity = home.to_owned();
         if std::thread::Builder::new()
             .name("usage-history-expiry".into())
             .spawn(move || expire_idle(identity, weak))
@@ -2666,7 +3067,7 @@ fn cached_snapshot(
         {
             return Err(json!({"status":"unavailable","complete":false}));
         }
-        homes.insert(key, cache.clone());
+        homes.insert(home.to_owned(), cache.clone());
         cache
     };
     let Ok(mut state) = cache.lock() else {
@@ -2676,86 +3077,62 @@ fn cached_snapshot(
         drop(state);
         drop(homes);
         clear(home);
-        return cached_snapshot(
-            home,
-            settings,
-            use_token_snapshot,
-            historical_days,
-            live_receipts,
-        );
+        return touch_history(home, settings);
     }
     state.touched = Instant::now();
-    if let Err(error) = ensure_provider_capture(home, &state.settings_path) {
-        return Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}));
-    }
-    let scope_changed = state.historical_days != historical_days;
-    if scope_changed && state.active {
-        return Ok((Arc::new(Snapshot::default()), true, Value::Null));
-    }
+    ensure_provider_capture(home, &state.settings_path)
+        .map_err(|error| json!({"status":"unavailable","complete":false,"message":error.to_string()}))?;
     if !state.active
-        && (scope_changed
-            || state
-                .refreshed
-                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL))
+        && state
+            .refreshed
+            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
     {
+        let readers = state.runtime.as_ref().expect("idle worker owns runtime")
+            .pin_refresh_readers()
+            .map_err(|error| json!({"status":"unavailable","complete":false,"message":error.to_string()}))?;
+        let mut runtime = state
+            .runtime
+            .take()
+            .expect("idle usage worker owns its runtime");
+        state.active = true;
+        state.refresh_readers = readers;
         let shared = cache.clone();
         let home = home.to_owned();
         match std::thread::Builder::new()
             .name("rollout-history".into())
             .spawn(move || {
-                let mut index = {
-                    let Ok(mut state) = shared.lock() else {
-                        return;
-                    };
-                    state.index.take().unwrap_or_else(|| Index {
-                        use_token_snapshot,
-                        settings_path: Some(state.settings_path.clone()),
-                        storage_dir: Some(provider_cache::storage_dir(&home, &state.settings_path)),
-                        ..Index::default()
-                    })
-                };
-                index.historical_days = historical_days;
-                let snapshot =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.update(&home)));
+                let snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.update(&home)
+                }));
                 if let Ok(mut state) = shared.lock() {
                     if let Ok(snapshot) = snapshot {
                         state.snapshot = Arc::new(snapshot);
                     }
-                    state.index = Some(index);
+                    state.runtime = Some(runtime);
+                    state.refresh_readers = None;
                     state.active = false;
                     state.refreshed = Some(Instant::now());
                 }
             }) {
-            Ok(worker) => {
-                if scope_changed {
-                    state.historical_days = historical_days;
-                    state.snapshot = Arc::new(Snapshot::default());
-                }
-                state.active = true;
-                state.worker = Some(worker);
-            }
+            Ok(worker) => state.worker = Some(worker),
             Err(error) => {
+                state.refresh_readers = None;
+                state.active = false;
+                state.refreshed = Some(Instant::now());
+                state.runtime = Some(token_checkpoint::Runtime::new(
+                    state.storage.clone(),
+                    state.settings_path.clone(),
+                ));
                 return Err(
                     json!({"status":"unavailable","complete":false,"message":error.to_string()}),
                 );
             }
         }
     }
-    let snapshot = state.snapshot.clone();
-    let processing = state.active;
-    // clear 取得 homes 锁后才能完成关闭；同步读缓存也必须留在这条边界内。
-    let live_attributions = live_receipts.map_or(Value::Null, |receipts| {
-        live_receipts::match_captured_receipts(
-            &provider_cache::storage_dir(home, &state.settings_path),
-            &snapshot.live_requests,
-            &snapshot.aliases,
-            receipts,
-        )
-    });
     drop(state);
     // clear 必须等本次启动登记完成，才能移除缓存并收齐后台任务。
     drop(homes);
-    Ok((snapshot, processing, live_attributions))
+    Ok(cache)
 }
 
 fn log_file(path: &Path) -> bool {
@@ -2768,8 +3145,11 @@ fn log_file(path: &Path) -> bool {
 }
 
 fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
+    discover_directories(home, vec![home.join("sessions"), home.join("archived_sessions")], cold_start, errors)
+}
+
+fn discover_directories(home: &Path, mut pending: Vec<PathBuf>, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let mut pending = vec![home.join("sessions"), home.join("archived_sessions")];
     while let Some(directory) = pending.pop() {
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -2820,210 +3200,326 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
-#[cfg(test)]
-#[test]
-fn discovery_preserves_sources_after_the_old_file_cap() {
-    let root = tempfile::tempdir().unwrap();
-    let home = fs::canonicalize(root.path()).unwrap();
-    for directory in ["sessions", "archived_sessions"] {
-        let directory = home.join(directory);
-        fs::create_dir(&directory).unwrap();
-        for index in 0..2050 {
-            File::create(directory.join(format!("rollout-{index}.jsonl"))).unwrap();
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyEvidenceDocument {
+    version: u32,
+    records: Vec<LegacyProviderEvidence>,
+}
+
+fn read_evidence_document<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> anyhow::Result<Option<T>> {
+    let before = match FileState::source_stamp(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let file = File::open(path)?;
+    let opened_stamp = || -> io::Result<_> {
+        let metadata = file.metadata()?;
+        Ok((
+            metadata.len(),
+            metadata.modified().ok(),
+            Some(codex_plus_core::codex_sqlite::opened_file_identity(&file)?),
+        ))
+    };
+    anyhow::ensure!(opened_stamp()? == before, "evidence replaced");
+    let mut input = BufReader::new(&file).take(before.0);
+    // 在既有内存预算内使用 slice 解析，避免逐字节反序列化；更大文件仍能流式读取。
+    let document = if before.0 <= index_budget::MAX_RETAINED_BYTES as u64 / 2 {
+        let mut contents = Vec::with_capacity(before.0 as usize);
+        input.read_to_end(&mut contents)?;
+        serde_json::from_slice(&contents)?
+    } else {
+        serde_json::from_reader(&mut input)?
+    };
+    anyhow::ensure!(
+        input.limit() == 0 && opened_stamp()? == before && FileState::source_stamp(path)? == before,
+        "evidence changed"
+    );
+    Ok(Some(document))
+}
+
+impl LegacyEvidenceDocument {
+    fn read(settings: &Path) -> anyhow::Result<Option<Self>> {
+        let path = settings.with_file_name("usage-provider-evidence.json");
+        let Some(document) = read_evidence_document::<Self>(&path)? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(document.version == 1, "evidence version");
+        Ok(Some(document))
     }
-    let mut errors = 0;
-    let sources = discover(&home, true, &mut errors);
-    assert_eq!(sources.len(), 4100);
-    assert_eq!(errors, 0);
+
+    fn timestamps(&self, times: &mut BTreeSet<i64>) {
+        times.extend(self.records.iter().filter_map(|record| {
+            DateTime::parse_from_rfc3339(&record.timestamp)
+                .ok()
+                .map(|at| at.timestamp_millis())
+        }));
+    }
 }
 
 impl Index {
     fn supplement_legacy_evidence(&mut self, settings: &Path, snapshot: &mut Snapshot) {
-        // 每轮只读重建补证；不写入请求缓存，删除文件即可撤销，改写身份本轮索引内不再信任。
-        let result = (|| -> anyhow::Result<Value> {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Document {
-                version: u32,
-                records: Vec<LegacyProviderEvidence>,
-            }
-            let path = settings.with_file_name("usage-provider-evidence.json");
-            let Some(document) = read_evidence_document::<Document>(&path)? else {
-                return Ok(json!({"status":"absent"}));
-            };
-            anyhow::ensure!(document.version == 1, "evidence version");
-            let mut records = HashMap::new();
-            let mut invalid = 0usize;
-            for record in document.records {
-                let id = record.event_id.to_ascii_lowercase();
-                if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    invalid += 1;
-                    continue;
-                }
-                let signature: [u8; 32] = Sha256::digest(serde_json::to_vec(&record)?).into();
-                let inferred = provider_inference(Some(&record.source)).is_some();
-                let valid = [
-                    &record.session,
-                    &record.timestamp,
-                    &record.model,
-                    &record.provider,
-                ]
-                .iter()
-                .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
-                    && !record.provider_name.chars().any(char::is_control)
-                    && record.provider.trim() == record.provider
-                    && record.model.trim() == record.model
-                    && !unknown_provider(&record.provider)
-                    && (matches!(
-                        record.source.as_str(),
-                        REQUEST_SUPPLIER_PROOF | SESSION_PROVIDER_INFERENCE
-                    ) || !unknown_model(&record.model)
-                        && !unknown_model(request_base_model(&record.model)))
-                    && matches!(record.role.as_str(), "main" | "subagent")
-                    && matches!(
-                        record.source.as_str(),
-                        "upstream-exact-bidirectional"
-                            | "user-classified"
-                            | "user-provider-classification"
-                            | REQUEST_SUPPLIER_PROOF
-                            | MODEL_NAMESPACE_INFERENCE
-                            | SESSION_PROVIDER_INFERENCE
-                    )
-                    && (record.source != MODEL_NAMESPACE_INFERENCE
-                        || record.model.split_once('/').is_some_and(|(namespace, _)| {
-                            namespace == record.provider && !namespace.eq_ignore_ascii_case("group")
-                        }))
-                    && DateTime::parse_from_rfc3339(&record.timestamp).is_ok()
-                    && record.cached <= record.input
-                    && record
-                        .input
-                        .checked_add(record.output)
-                        .is_some_and(|n| n > 0)
-                    && !records.contains_key(&id)
-                    && self.legacy_signatures.get(&id).is_none_or(|previous| {
-                        previous.is_some_and(|(digest, inferred)| {
-                            digest == signature || inferred && record.is_direct()
-                        })
-                    });
-                self.legacy_signatures
-                    .insert(id.clone(), valid.then_some((signature, inferred)));
-                invalid += usize::from(!valid);
-                records.insert(id, valid.then_some(record));
-            }
-            let mut unique = HashSet::new();
-            let mut duplicates = HashSet::new();
-            let mut legacy_counts = HashMap::new();
-            for event in &snapshot.events {
-                if !unique.insert(event.id) {
-                    duplicates.insert(event.id);
-                }
-                if let Some(legacy) = &event.legacy_identity {
-                    *legacy_counts.entry(legacy.id).or_insert(0usize) += 1;
-                }
-            }
-            let (mut applied, mut conflicts, mut mismatches, mut migrated) =
-                (0usize, 0usize, 0usize, 0usize);
-            let mut sources = BTreeMap::<String, usize>::new();
-            for event in &mut snapshot.events {
-                if self
-                    .request_evidence
-                    .deferred_rollout_events
-                    .contains(&event.id)
-                {
-                    continue;
-                }
-                let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
-                let direct = records.get(&id).and_then(Option::as_ref);
-                // 只兼容明确复制头形成的旧身份，两端唯一且完整签名一致；不借父供应商推断。
-                let legacy = event.legacy_identity.as_ref().and_then(|identity| {
-                    if unique.contains(&identity.id) || legacy_counts.get(&identity.id) != Some(&1)
-                    {
-                        return None;
-                    }
-                    let id: String = identity
-                        .id
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect();
-                    records
-                        .get(&id)
-                        .and_then(Option::as_ref)
-                        .filter(|record| record.matches(event, Some(identity)))
-                });
-                if records.get(&id).is_some_and(Option::is_none) {
-                    continue;
-                }
-                if direct
-                    .zip(legacy)
-                    .is_some_and(|(a, b)| a.provider != b.provider)
-                {
-                    conflicts += 1;
-                    continue;
-                }
-                let Some(record) = direct.or(legacy) else {
-                    continue;
-                };
-                if event.context_conflicts.any()
-                    || event.count_uncertain
-                    || event.count_incomplete
-                    || (!event.delta.cached_known
-                        && !matches!(
-                            record.source.as_str(),
-                            REQUEST_SUPPLIER_PROOF
-                                | SESSION_PROVIDER_INFERENCE
-                                | MODEL_NAMESPACE_INFERENCE
-                        ))
-                {
-                    conflicts += 1;
-                    continue;
-                }
-                let missing_model = unknown_model(&event.model);
-                if duplicates.contains(&event.id)
-                    || direct.is_some_and(|record| !record.matches(event, None))
-                {
-                    mismatches += 1;
-                    continue;
-                }
-                let upgrade_inference = provider_inference(event.provider_source.as_deref())
-                    .is_some()
-                    && record.is_direct();
-                if !upgrade_inference
-                    && !unknown_provider(&event.provider)
-                    && event.provider != record.provider
-                {
-                    conflicts += 1;
-                    continue;
-                }
-                if upgrade_inference || unknown_provider(&event.provider) {
-                    event.provider.clone_from(&record.provider);
-                    event.provider_source = Some(record.source.clone());
-                    applied += 1;
-                    migrated += usize::from(direct.is_none());
-                    *sources.entry(record.source.clone()).or_default() += 1;
-                }
-                if missing_model {
-                    event.model.clone_from(&record.model);
-                }
-                if !record.provider_name.trim().is_empty() {
-                    let name = snapshot
-                        .provider_names
-                        .entry(record.provider.clone())
-                        .or_default();
-                    if name.trim().is_empty() {
-                        name.clone_from(&record.provider_name);
-                    }
-                }
-            }
-            Ok(
-                json!({"status":"ok","source":"legacy-provider-evidence","appliedEvents":applied,
-                "sources":sources,"invalid":invalid,"conflictedEvents":conflicts,"signatureMismatches":mismatches,
-                "migratedEvents":migrated}),
-            )
-        })();
-        snapshot.provider_evidence = result.unwrap_or_else(|_| json!({"status":"rejected"}));
+        self.legacy_evidence
+            .apply(LegacyEvidenceDocument::read(settings), snapshot);
+    }
+}
+
+#[derive(Default)]
+struct LegacyEvidenceCache {
+    signatures: HashMap<[u8; 32], Option<LegacyEvidenceSignature>>,
+}
+
+#[derive(Clone, Copy)]
+struct LegacyEvidenceSignature {
+    digest: [u8; 32],
+    inferred: bool,
+}
+
+#[derive(Default)]
+struct EvidenceIdentities {
+    seen: HashSet<[u8; 32]>,
+    duplicates: HashSet<[u8; 32]>,
+    aliases: HashMap<[u8; 32], usize>,
+}
+
+impl EvidenceIdentities {
+    fn observe(&mut self, id: [u8; 32], alias: Option<[u8; 32]>) {
+        if !self.seen.insert(id) {
+            self.duplicates.insert(id);
+        }
+        if let Some(alias) = alias {
+            *self.aliases.entry(alias).or_default() += 1;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LegacyMatches {
+    records: Arc<HashMap<[u8; 32], Option<LegacyProviderEvidence>>>,
+    invalid: usize,
+    applied: usize,
+    conflicts: usize,
+    mismatches: usize,
+    migrated: usize,
+    sources: BTreeMap<String, usize>,
+}
+
+impl LegacyEvidenceCache {
+    fn apply(
+        &mut self,
+        document: anyhow::Result<Option<LegacyEvidenceDocument>>,
+        snapshot: &mut Snapshot,
+    ) {
+        LegacyMatches::apply_to_snapshot(self.prepare(document), snapshot);
     }
 
+    fn prepare(
+        &mut self,
+        document: anyhow::Result<Option<LegacyEvidenceDocument>>,
+    ) -> anyhow::Result<Option<LegacyMatches>> {
+        let Some(document) = document? else {
+            return Ok(None);
+        };
+        let mut records = HashMap::new();
+        let mut invalid = 0usize;
+        let mut encoded = Vec::new();
+        for record in document.records {
+            let text = &record.event_id;
+            if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                invalid += 1;
+                continue;
+            }
+            let mut id = [0; 32];
+            for (index, byte) in id.iter_mut().enumerate() {
+                let start = index * 2;
+                *byte = u8::from_str_radix(&text[start..start + 2], 16).unwrap();
+            }
+            let valid = [
+                &record.session,
+                &record.timestamp,
+                &record.model,
+                &record.provider,
+            ]
+            .iter()
+            .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+                && !record.provider_name.chars().any(char::is_control)
+                && record.provider.trim() == record.provider
+                && record.model.trim() == record.model
+                && !unknown_provider(&record.provider)
+                && (matches!(
+                    record.source.as_str(),
+                    "request-log-recovered-supplier-only" | "session-context-inferred"
+                ) || (!unknown_model(&record.model)
+                    && !unknown_model(request_base_model(&record.model))))
+                && (matches!(record.role.as_str(), "main" | "subagent")
+                    || (record.role.is_empty()
+                        && record.source == "session-context-inferred"))
+                && matches!(
+                    record.source.as_str(),
+                    "upstream-exact-bidirectional"
+                        | "user-classified"
+                        | "user-provider-classification"
+                        | "request-log-recovered-supplier-only"
+                        | "model-namespace"
+                        | "session-context-inferred"
+                )
+                && (record.source != "model-namespace"
+                    || record.model.split_once('/').is_some_and(|(namespace, _)| {
+                        namespace == record.provider && namespace != "group"
+                    }))
+                && DateTime::parse_from_rfc3339(&record.timestamp).is_ok()
+                && record.cached <= record.input
+                && record
+                    .input
+                    .checked_add(record.output)
+                    .is_some_and(|n| n > 0)
+                && !records.contains_key(&id);
+            let signature = if valid {
+                encoded.clear();
+                serde_json::to_writer(&mut encoded, &record)?;
+                Some(LegacyEvidenceSignature {
+                    digest: Sha256::digest(&encoded).into(),
+                    inferred: matches!(
+                        record.source.as_str(),
+                        "model-namespace" | "session-context-inferred"
+                    ),
+                })
+            } else {
+                None
+            }
+            .filter(|signature| {
+                self.signatures.get(&id).is_none_or(|previous| {
+                    previous.is_some_and(|saved| {
+                        saved.digest == signature.digest || (saved.inferred && record.is_direct())
+                    })
+                })
+            });
+            let valid = signature.is_some();
+            self.signatures.insert(id, signature);
+            invalid += usize::from(!valid);
+            records.insert(id, valid.then_some(record));
+        }
+        Ok(Some(LegacyMatches {
+            records: Arc::new(records),
+            invalid,
+            ..Default::default()
+        }))
+    }
+}
+
+impl LegacyMatches {
+    fn apply_to_snapshot(mut records: anyhow::Result<Option<Self>>, snapshot: &mut Snapshot) {
+        if let Ok(Some(matches)) = &mut records {
+            let mut ids = EvidenceIdentities::default();
+            for event in &snapshot.events {
+                ids.observe(event.id, event.legacy_identity.as_ref().map(|old| old.id));
+            }
+            for event in &mut snapshot.events {
+                matches.apply(event, &ids, &mut snapshot.provider_names);
+            }
+        }
+        snapshot.provider_evidence = Self::report(records);
+    }
+
+    fn apply(
+        &mut self,
+        event: &mut UsageEvent,
+        ids: &EvidenceIdentities,
+        names: &mut BTreeMap<String, String>,
+    ) {
+        let records = &self.records;
+        let direct = records.get(&event.id).and_then(Option::as_ref);
+        // 只兼容明确复制头形成的旧身份，两端唯一且完整签名一致；不借父供应商推断。
+        let legacy = event.legacy_identity.as_ref().and_then(|identity| {
+            if ids.seen.contains(&identity.id) || ids.aliases.get(&identity.id) != Some(&1) {
+                return None;
+            }
+            records
+                .get(&identity.id)
+                .and_then(Option::as_ref)
+                .filter(|record| record.matches(event, Some(identity)))
+        });
+        if records.get(&event.id).is_some_and(Option::is_none) {
+            return;
+        }
+        if direct
+            .zip(legacy)
+            .is_some_and(|(a, b)| a.provider != b.provider)
+        {
+            self.conflicts += 1;
+            return;
+        }
+        let Some(record) = direct.or(legacy) else {
+            return;
+        };
+        if (record.role.is_empty()
+            && event.date >= Local::now().date_naive() - chrono::Months::new(2))
+            || event.context_conflicts.any()
+            || event.count_uncertain
+            || event.count_incomplete
+            || (!event.delta.cached_known
+                && !matches!(
+                    record.source.as_str(),
+                    "request-log-recovered-supplier-only"
+                        | "session-context-inferred"
+                        | "model-namespace"
+                ))
+        {
+            self.conflicts += 1;
+            return;
+        }
+        let missing_model = unknown_model(&event.model);
+        if ids.duplicates.contains(&event.id)
+            || direct.is_some_and(|record| !record.matches(event, None))
+        {
+            self.mismatches += 1;
+            return;
+        }
+        let upgrade_inference = matches!(
+            event.provider_source.as_deref(),
+            Some("model-namespace" | "session-context-inferred")
+        ) && record.is_direct();
+        if !upgrade_inference
+            && !unknown_provider(&event.provider)
+            && event.provider != record.provider
+        {
+            self.conflicts += 1;
+            return;
+        }
+        if upgrade_inference || unknown_provider(&event.provider) {
+            event.provider.clone_from(&record.provider);
+            event.provider_source = Some(record.source.clone());
+            self.applied += 1;
+            self.migrated += usize::from(direct.is_none());
+            *self.sources.entry(record.source.clone()).or_default() += 1;
+        }
+        if missing_model {
+            event.model.clone_from(&record.model);
+        }
+        if !record.provider_name.trim().is_empty() {
+            let name = names.entry(record.provider.clone()).or_default();
+            if name.trim().is_empty() {
+                name.clone_from(&record.provider_name);
+            }
+        }
+    }
+
+    fn report(records: anyhow::Result<Option<Self>>) -> Value {
+        match records {
+            Ok(Some(r)) => {
+                json!({"status":"ok","source":"legacy-provider-evidence","appliedEvents":r.applied,
+               "sources":r.sources,"invalid":r.invalid,"conflictedEvents":r.conflicts,
+               "signatureMismatches":r.mismatches,"migratedEvents":r.migrated})
+            }
+            Ok(None) => json!({"status":"absent"}),
+            Err(_) => json!({"status":"rejected"}),
+        }
+    }
+}
+
+impl Index {
     fn sync_native_evidence(&mut self, cutoff: NaiveDate) -> anyhow::Result<()> {
         for _ in 0..2 {
             let before = self.provider_cache.data_version()?;
@@ -3054,158 +3550,11 @@ impl Index {
             self.storage_dir.as_deref().unwrap_or(home),
             cutoff,
         )?;
-        // 容量和全局屏障必须与重载的事件屏障属于同一未变更版本。
+        // 全局屏障必须与重载的事件屏障属于同一未变更版本。
         Ok(available && self.native_cache_version == Some(self.provider_cache.data_version()?))
     }
 
-    fn update(&mut self, home: &Path) -> Snapshot {
-        let request_log = codex_plus_core::request_log::request_log_path();
-        self.update_with_request_log(home, &request_log)
-    }
-
-    fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> Snapshot {
-        let started = Instant::now();
-        let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
-        let (projection_start, projection_end) = self
-            .historical_days
-            .map_or((cutoff, None), |(from, to)| (from, Some(to)));
-        let mut snapshot = Snapshot::default();
-        let mut cache_available = true;
-        let mut cache_opened = false;
-        match self
-            .provider_cache
-            .open(self.storage_dir.as_deref().unwrap_or(home), cutoff)
-        {
-            Ok(true) => {
-                cache_opened = true;
-                self.native_cache_loaded = false;
-                self.native_cache_version = None;
-                // refresh 会在路径变化时清空请求缓存，必须先建立路径再恢复落盘证据。
-                self.request_evidence.refresh(request_log);
-                match self.provider_cache.load_verified(cutoff) {
-                    Ok(records) => self.request_evidence.restore_verified(records),
-                    Err(_) => cache_available = false,
-                }
-            }
-            Ok(false) => cache_opened = true,
-            Err(_) => cache_available = false,
-        }
-        if cache_opened && self.sync_native_evidence(cutoff).is_err() {
-            self.native_cache_loaded = false;
-            self.native_cache_version = None;
-            cache_available = false;
-        }
-        // 未记录的冲突屏障仍须阻止发布不完整的计数。
-        if cache_available {
-            cache_available = native_endpoints::count_evidence_available(
-                self.storage_dir.as_deref().unwrap_or(home),
-                cutoff,
-            )
-            .unwrap_or(false);
-        }
-        snapshot.aliases = self.provider_cache.aliases.clone();
-        let mut current_aliases = BTreeMap::new();
-        let settings = self
-            .settings_path
-            .clone()
-            .unwrap_or_else(codex_plus_core::paths::default_settings_path);
-        let stamp = native_endpoints::config_stamp(&settings);
-        if self.provider_stamp.as_ref() != Some(&stamp) {
-            self.provider_endpoints.clear();
-            self.provider_names.clear();
-            self.provider_endpoint_since = 0;
-            self.provider_stamp = None;
-            if let Ok(profiles) = native_endpoints::profiles(&settings)
-                && native_endpoints::config_stamp(&settings) == stamp
-            {
-                self.provider_endpoints = native_endpoints::endpoints(&profiles);
-                self.provider_endpoint_since = self
-                    .provider_cache
-                    .endpoint_binding_since(&self.provider_endpoints)
-                    .unwrap_or_else(|_| Local::now().timestamp_millis());
-                self.provider_names = profiles
-                    .into_iter()
-                    .map(|name| (name.id, name.name))
-                    .collect();
-                self.provider_stamp = Some(stamp);
-            }
-        }
-        snapshot.provider_names = self.provider_names.clone();
-        let mut seen = HashMap::new();
-        let mut tools = BTreeMap::new();
-        let mut incomplete_rollout_sessions = HashSet::new();
-        if self.use_token_snapshot && self.token_runtime.is_none() {
-            match token_checkpoint::Runtime::open(home, self.storage_dir.as_deref().unwrap_or(home)) {
-                Ok(runtime) => {
-                    self.files.clear();
-                    self.token_runtime = Some(runtime);
-                }
-                Err(error) => snapshot.token_snapshot_error = Some(error.to_string()),
-            }
-        }
-        if let Some(runtime) = &mut self.token_runtime {
-            let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
-            match runtime.refresh(
-                paths,
-                (projection_start, projection_end),
-                &mut self.files,
-                &mut snapshot,
-            ) {
-                Ok(incomplete) => {
-                    snapshot.token_reader = true;
-                    incomplete_rollout_sessions = incomplete;
-                }
-                Err(error) => {
-                    // SQLite 失败时明确回到原始文件，不混合两种来源的半成品。
-                    self.token_runtime = None;
-                    self.files.clear();
-                    snapshot.token_snapshot_error = Some(error.to_string());
-                    snapshot.files = 0;
-                    snapshot.compressed = 0;
-                    snapshot.indexed = 0;
-                    snapshot.errors = 0;
-                    snapshot.issues = 0;
-                    snapshot.bytes_read = 0;
-                    snapshot.activity_truncated = false;
-                }
-            }
-        }
-        if !snapshot.token_reader {
-            let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
-            let existing: HashSet<_> = paths.iter().cloned().collect();
-            self.files.retain(|path, _| existing.contains(path));
-            let mut budget = index_budget::Budget::new(self.files.values());
-            for path in paths {
-                snapshot.files += 1;
-                snapshot.compressed +=
-                    usize::from(path.extension().is_some_and(|ext| ext == "zst"));
-                let state = self.files.entry(path.clone()).or_default();
-                state.bytes_read = 0;
-                let previous_usage = index_budget::Usage::of(state);
-                budget.replace(previous_usage, index_budget::Usage::default());
-                let read = state.read_with_budget(&path, cutoff, &mut budget);
-                if !matches!(&read, Ok(true)) || state.issues != 0 {
-                    state.mark_incomplete_scope(&path, &mut incomplete_rollout_sessions);
-                }
-                match read {
-                    Err(_) => {
-                        snapshot.errors += 1;
-                        // 下次从有效文件头重试，不能让失败的解压流留下错误累计基线。
-                        *state = FileState::default();
-                    }
-                    Ok(true) => snapshot.indexed += 1,
-                    Ok(false) => snapshot.errors += 1,
-                }
-                budget.replace(
-                    index_budget::Usage::default(),
-                    index_budget::Usage::of(state),
-                );
-                snapshot.issues += state.issues;
-                snapshot.activity_truncated |= state.activity_truncated;
-                snapshot.execution_truncated |= state.execution_truncated;
-                snapshot.bytes_read += state.bytes_read;
-            }
-        }
+    fn observed_collisions(&self) -> HashMap<[u8; 32], i64> {
         // 原有事件 ID 保持不变；仅给有明确不同轮次的碰撞分配独立身份。
         let mut turns = HashMap::<[u8; 32], (bool, HashSet<String>, i64)>::new();
         for event in self
@@ -3213,7 +3562,6 @@ impl Index {
             .values()
             .filter(|state| !state.identity_conflict && !state.session.is_empty())
             .flat_map(|state| &state.events)
-            .filter(|event| event.terminal_response.is_none())
         {
             let family = turns
                 .entry(event.original_id)
@@ -3233,31 +3581,14 @@ impl Index {
                     .map_or(0, |time| time.timestamp_millis()),
             );
         }
-        let observed_collisions: HashMap<_, _> = turns
+        turns
             .into_iter()
             .filter_map(|(id, (_, turns, at))| (turns.len() > 1).then_some((id, at)))
-            .collect();
-        let collision_identity_available = match self
-            .provider_cache
-            .event_collisions(&observed_collisions, cutoff)
-        {
-            Ok(collisions) => {
-                self.collision_families = collisions;
-                true
-            }
-            Err(_) => {
-                cache_available = false;
-                self.collision_families
-                    .extend(observed_collisions.keys().copied());
-                false
-            }
-        };
-        for event in self
-            .files
-            .values_mut()
-            .flat_map(|state| &mut state.events)
-            .filter(|event| event.terminal_response.is_none())
-        {
+            .collect()
+    }
+
+    fn apply_collision_ids(&mut self) {
+        for event in self.files.values_mut().flat_map(|state| &mut state.events) {
             let original = event.original_id;
             event.id = if self.collision_families.contains(&original) && !event.turn.is_empty() {
                 let mut digest = Sha256::new();
@@ -3273,6 +3604,16 @@ impl Index {
                 original
             };
         }
+    }
+
+    fn select_observations(
+        &self,
+        cutoff: NaiveDate,
+        snapshot: &mut Snapshot,
+        current_aliases: &mut BTreeMap<String, String>,
+    ) {
+        let mut seen = HashMap::new();
+        let mut tools = BTreeMap::new();
         for (path, state) in &self.files {
             if state.identity_conflict || state.session.is_empty() && state.stamp.is_some() {
                 snapshot.ignored += 1;
@@ -3309,14 +3650,7 @@ impl Index {
                 }
             }
             for event in &state.events {
-                if event.terminal_response.is_some()
-                    || event.date
-                        < if snapshot.token_reader {
-                            projection_start
-                        } else {
-                            cutoff
-                        }
-                {
+                if event.date < cutoff || event.terminal_response.is_some() {
                     continue;
                 }
                 if let Some(&position) = seen.get(&event.id) {
@@ -3334,10 +3668,6 @@ impl Index {
                     }
                     continue;
                 }
-                if snapshot.events.len() == MAX_EVENTS {
-                    snapshot.issues += 1;
-                    break;
-                }
                 let cursor = snapshot
                     .cursors
                     .entry(event.session.clone())
@@ -3354,20 +3684,6 @@ impl Index {
                     tools.insert((tool.call.session.clone(), tool.id.clone()), tool.clone());
                 }
             }
-            let start = snapshot.execution_calls.len();
-            snapshot.execution_calls.extend_from_slice(&state.execution_calls);
-            if state.execution_detail_bytes != 0
-                && let Some(stamp) = state.stamp
-                && let Some(header) = state.execution_header
-            {
-                snapshot.execution_sources.push(execution_detail::Source {
-                    calls: start..snapshot.execution_calls.len(),
-                    path: path.clone(),
-                    stamp,
-                    header,
-                    committed_end: state.offset,
-                });
-            }
         }
         // 真正有独立头部的会话不是另一个会话的别名。
         for state in self
@@ -3383,6 +3699,9 @@ impl Index {
         snapshot
             .collect_scope_parents(self.files.values().filter(|state| !state.identity_conflict));
         snapshot.tools = tools.into_values().collect();
+    }
+
+    fn resolve_counts(&self, snapshot: &mut Snapshot) -> HashMap<[u8; 32], usize> {
         // 无法读取累计输入或输出时，整个会话的增量边界暂时不可核验。
         let incomplete_sessions: HashSet<_> = self
             .files
@@ -3410,14 +3729,12 @@ impl Index {
         let unresolved =
             segments::prune_transitive_predecessors(&mut predecessors, &components, 1_000_000);
         let ordered_totals: Vec<_> = snapshot.events.iter().map(|event| event.total).collect();
-        seen.clear();
-        seen.extend(
-            snapshot
-                .events
-                .iter()
-                .enumerate()
-                .map(|(position, event)| (event.id, position)),
-        );
+        let mut seen: HashMap<_, _> = snapshot
+            .events
+            .iter()
+            .enumerate()
+            .map(|(position, event)| (event.id, position))
+            .collect();
         let mut continuation_starts = vec![false; snapshot.events.len()];
         let mut independent_starts = vec![false; snapshot.events.len()];
         let mut external_baselines = HashMap::new();
@@ -3669,8 +3986,142 @@ impl Index {
                 }
             }
         }
+        seen
+    }
+
+    fn load_evidence(
+        &mut self,
+        home: &Path,
+        cutoff: NaiveDate,
+        request_log: &Path,
+    ) -> (bool, bool) {
+        let mut cache_available = true;
+        let mut cache_opened = false;
+        match self
+            .provider_cache
+            .open(self.storage_dir.as_deref().unwrap_or(home), cutoff)
+        {
+            Ok(true) => {
+                cache_opened = true;
+                self.native_cache_loaded = false;
+                self.native_cache_version = None;
+                // refresh 会在路径变化时清空请求缓存，必须先建立路径再恢复落盘证据。
+                self.request_evidence.refresh(request_log);
+                match self.provider_cache.load_verified(cutoff) {
+                    Ok(records) => self.request_evidence.restore_verified(records),
+                    Err(_) => cache_available = false,
+                }
+            }
+            Ok(false) => cache_opened = true,
+            Err(_) => cache_available = false,
+        }
+        if cache_opened && self.sync_native_evidence(cutoff).is_err() {
+            self.native_cache_loaded = false;
+            self.native_cache_version = None;
+            cache_available = false;
+        }
+        if cache_available {
+            cache_available = native_endpoints::count_evidence_available(
+                self.storage_dir.as_deref().unwrap_or(home),
+                cutoff,
+            )
+            .unwrap_or(false);
+        }
+        (cache_opened, cache_available)
+    }
+
+    fn refresh_provider_profiles(&mut self, settings: &Path) {
+        let stamp = native_endpoints::config_stamp(settings);
+        if self.provider_stamp.as_ref() != Some(&stamp) {
+            self.provider_endpoints.clear();
+            self.provider_names.clear();
+            self.provider_endpoint_since = 0;
+            self.provider_stamp = None;
+            if let Ok(profiles) = native_endpoints::profiles(settings)
+                && native_endpoints::config_stamp(settings) == stamp
+            {
+                self.provider_endpoints = native_endpoints::endpoints(&profiles);
+                self.provider_endpoint_since = self
+                    .provider_cache
+                    .endpoint_binding_since(&self.provider_endpoints)
+                    .unwrap_or_else(|_| Local::now().timestamp_millis());
+                self.provider_names = profiles
+                    .into_iter()
+                    .map(|name| (name.id, name.name))
+                    .collect();
+                self.provider_stamp = Some(stamp);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> Snapshot {
+        let started = Instant::now();
+        let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
+        let mut snapshot = Snapshot::default();
+        let (cache_opened, mut cache_available) = self.load_evidence(home, cutoff, request_log);
+        snapshot.aliases = self.provider_cache.aliases.clone();
+        let mut current_aliases = BTreeMap::new();
+        let settings = self
+            .settings_path
+            .clone()
+            .unwrap_or_else(codex_plus_core::paths::default_settings_path);
+        self.refresh_provider_profiles(&settings);
+        snapshot.provider_names = self.provider_names.clone();
+        let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
+        let existing: HashSet<_> = paths.iter().cloned().collect();
+        self.files.retain(|path, _| existing.contains(path));
+        let mut budget = index_budget::Budget::new(self.files.values());
+        let mut incomplete_rollout_sessions = HashSet::new();
+        for path in paths {
+            snapshot.files += 1;
+            snapshot.compressed += usize::from(path.extension().is_some_and(|ext| ext == "zst"));
+            let state = self.files.entry(path.clone()).or_default();
+            state.bytes_read = 0;
+            let previous_usage = index_budget::Usage::of(state);
+            budget.replace(previous_usage, index_budget::Usage::default());
+            let read = state.read_with_budget(&path, cutoff, &mut budget);
+            if !matches!(&read, Ok(true)) || state.issues != 0 {
+                state.mark_incomplete_scope(&path, &mut incomplete_rollout_sessions);
+            }
+            match read {
+                Err(_) => {
+                    snapshot.errors += 1;
+                    // 下次从有效文件头重试，不能让失败的解压流留下错误累计基线。
+                    *state = FileState::default();
+                }
+                Ok(true) => snapshot.indexed += 1,
+                Ok(false) => snapshot.errors += 1,
+            }
+            budget.replace(
+                index_budget::Usage::default(),
+                index_budget::Usage::of(state),
+            );
+            snapshot.issues += state.issues;
+            snapshot.activity_truncated |= state.activity_truncated;
+            snapshot.bytes_read += state.bytes_read;
+        }
+        let observed_collisions = self.observed_collisions();
+        let collision_identity_available = match self
+            .provider_cache
+            .event_collisions(&observed_collisions, cutoff)
+        {
+            Ok(collisions) => {
+                self.collision_families = collisions;
+                true
+            }
+            Err(_) => {
+                cache_available = false;
+                self.collision_families
+                    .extend(observed_collisions.keys().copied());
+                false
+            }
+        };
+        self.apply_collision_ids();
+        self.select_observations(cutoff, &mut snapshot, &mut current_aliases);
+        let seen = self.resolve_counts(&mut snapshot);
         let scan_complete = snapshot.errors == 0 && snapshot.issues == 0;
-        let count_cache_has_room = self.native_evidence.observe_count_conflicts(
+        let count_conflicts_available = self.native_evidence.observe_count_conflicts(
             &mut snapshot.events,
             scan_complete && collision_identity_available,
         );
@@ -3679,16 +4130,9 @@ impl Index {
                 event.count_incomplete = true;
             }
         }
-        snapshot.count_cache_available = cache_available && count_cache_has_room;
+        snapshot.count_cache_available = cache_available && count_conflicts_available;
         snapshot.unobserved_count_conflicts =
             self.native_evidence.unobserved_count_conflicts(&seen);
-        terminal_receipts::reconcile(
-            self.files
-                .values()
-                .filter(|state| !state.identity_conflict)
-                .flat_map(|state| &state.events),
-            &mut snapshot.events,
-        );
         snapshot.events.retain(|event| {
             event.delta.total_tokens > 0
                 || event.count_uncertain
@@ -3696,92 +4140,19 @@ impl Index {
                 || event.context_conflicts.any()
         });
         self.request_evidence.refresh(request_log);
-        let aliases = RequestSessionAliases::new(&snapshot.aliases);
-        self.request_evidence.deferred_rollout_events.clear();
-        if snapshot.token_reader && !incomplete_rollout_sessions.is_empty() {
-            // 关联源有缺口时暂停补证，不改变可读副本的计量，也不写拒绝。
-            let gaps: HashSet<_> = incomplete_rollout_sessions
-                .iter()
-                .filter_map(|session| aliases.resolve(session))
-                .collect();
-            self.request_evidence
-                .deferred_rollout_events
-                .extend(snapshot.events.iter().filter_map(|event| {
-                    aliases
-                        .resolve(&event.session)
-                        .is_some_and(|session| gaps.contains(&session))
-                        .then_some(event.id)
-                }));
-        }
         let captured = self.request_evidence.supplement_captured(
             &snapshot.events,
             &snapshot.aliases,
             &self.provider_cache,
         );
-        let mut observations =
-            HashMap::<String, (&SessionModelObservation, bool, bool, bool)>::new();
-        let mut unavailable_session_models = HashSet::new();
-        for state in self
-            .files
-            .values()
-            .filter(|state| !state.identity_conflict && !state.session.is_empty())
-        {
-            for (session, observation) in &state.model_observations {
-                let Some(session) = aliases.resolve(session) else {
-                    if observation.had_unavailable {
-                        unavailable_session_models.insert(session.clone());
-                    }
-                    continue;
-                };
-                let entry =
-                    observations
-                        .entry(session)
-                        .or_insert((observation, false, false, false));
-                entry.1 |= observation.had_unavailable;
-                entry.3 |= observation.unordered;
-                if observation.at > entry.0.at {
-                    entry.0 = observation;
-                    entry.2 = false;
-                } else if observation.at == entry.0.at
-                    && (observation.model != entry.0.model
-                        || observation.provider != entry.0.provider
-                        || observation.role != entry.0.role
-                        || observation.unavailable != entry.0.unavailable)
-                {
-                    entry.2 = true;
-                }
-            }
-        }
-        for (session, (latest, had_unavailable, tied, unordered)) in observations {
-            if !had_unavailable && unknown_model(&latest.model) && !tied && !unordered {
-                continue;
-            }
-            if latest.unavailable || unknown_model(&latest.model) || tied || unordered {
-                if let Some(info) = snapshot.session_info.get_mut(&session) {
-                    info["model"] = json!("");
-                    if tied || unordered {
-                        info["provider"] = json!("");
-                        info["role"] = json!("unknown");
-                    } else {
-                        info["provider"] = json!(usage_provider(
-                            &latest.model,
-                            &latest.provider,
-                            &self.provider_names
-                        ));
-                        info["role"] = json!(latest.role);
-                    }
-                }
-                unavailable_session_models.insert(session);
-            } else if let Some(info) = snapshot.session_info.get_mut(&session) {
-                info["model"] = json!(latest.model);
-                info["provider"] = json!(usage_provider(
-                    &latest.model,
-                    &latest.provider,
-                    &self.provider_names
-                ));
-                info["role"] = json!(latest.role);
-            }
-        }
+        let aliases = RequestSessionAliases::new(&snapshot.aliases);
+        let unavailable_session_models = snapshot.apply_session_models(
+            &aliases,
+            self.files.values()
+                .filter(|state| !state.identity_conflict && !state.session.is_empty())
+                .flat_map(|state| &state.model_observations),
+            &self.provider_names,
+        );
         self.request_evidence.supplement_missing_session_models(
             &mut snapshot.session_info,
             &unavailable_session_models,
@@ -3823,13 +4194,10 @@ impl Index {
             } else {
                 native_endpoints::ScanCoverage::Partial(&incomplete_rollout_sessions)
             },
+            None,
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
-        self.supplier_evidence.supplement(
-            &settings,
-            &mut snapshot,
-            &self.request_evidence.deferred_rollout_events,
-        );
+        self.supplier_evidence.supplement(&settings, &mut snapshot);
         let writes = self
             .provider_cache
             .save(&self.request_evidence.verified, &current_aliases);
@@ -3914,9 +4282,6 @@ impl Index {
             json!(native_writes.as_ref().map_or(0, |(written, _)| *written));
         snapshot.provider_recovery["cacheAvailable"] = json!(cache_available);
         snapshot.provider_recovery["cacheWrittenRecords"] = json!(writes.unwrap_or(0));
-        if let Some(error) = &self.request_evidence.captured_id_check_error {
-            snapshot.provider_recovery["capturedValidationError"] = json!(error);
-        }
         snapshot.provider_recovery["sessionInferredEvents"] =
             json!(self.request_evidence.infer_providers(
                 &mut snapshot.events,
@@ -3929,14 +4294,35 @@ impl Index {
                 .cmp(&b.call.timestamp)
                 .then(a.id.cmp(&b.id))
         });
-        if snapshot.tools.len() > MAX_ACTIVITY {
-            snapshot.activity_truncated = true;
-            snapshot.tools.drain(..snapshot.tools.len() - MAX_ACTIVITY);
-        }
         snapshot.ready = true;
         snapshot.updated_at = Local::now().timestamp_millis();
         snapshot.elapsed_ms = started.elapsed().as_millis();
         snapshot
+    }
+}
+
+#[derive(Deserialize)]
+struct RolloutEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    timestamp: Option<&'a str>,
+    ordinal: Option<i64>,
+    #[serde(borrow)]
+    payload: &'a RawValue,
+}
+
+// 内存准入和记录处理共享同一次结构校验。
+struct RolloutLine<'a> {
+    bytes: &'a [u8],
+    envelope: Option<RolloutEnvelope<'a>>,
+}
+
+impl<'a> RolloutLine<'a> {
+    fn parse(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            envelope: serde_json::from_slice(bytes).ok(),
+        }
     }
 }
 
@@ -3945,6 +4331,7 @@ impl FileState {
         self.events.len() - self.terminal_receipt_count
     }
 
+    #[cfg(test)]
     fn mark_incomplete_scope(&self, path: &Path, sessions: &mut HashSet<String>) {
         // 只记录缺口关联到的会话或原始来源；无标识的文件不能撤下其他会话的旧证明。
         sessions.extend(segments::rollout_id(path).map(|rollout| rollout.to_string()));
@@ -3960,6 +4347,31 @@ impl FileState {
                 .filter(|session| !session.is_empty())
                 .cloned(),
         );
+    }
+
+    fn expire_observations(&mut self, cutoff: NaiveDate) {
+        let events_before = self.events.len();
+        self.terminal_receipt_count = 0;
+        self.events.retain(|event| {
+            if event.date >= cutoff {
+                self.terminal_receipt_count += usize::from(event.terminal_response.is_some());
+                return true;
+            }
+            if event.terminal_response.is_none()
+                && let Some(position) = event.rollout_position
+                && self
+                    .expired_count
+                    .is_none_or(|(previous, _)| position > previous)
+            {
+                self.expired_count = Some((position, event.total));
+            }
+            false
+        });
+        if self.events.len() < events_before
+            && self.events.capacity() > self.events.len().saturating_mul(2).max(16)
+        {
+            self.events.shrink_to_fit();
+        }
     }
 
     fn inherited_context(&mut self, ordinal: u64) -> &mut InheritedUsageContext {
@@ -4008,18 +4420,17 @@ impl FileState {
         cutoff: NaiveDate,
         budget: &mut index_budget::Budget,
     ) -> io::Result<bool> {
-        let before = fs::symlink_metadata(path)?;
-        if !before.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "rollout path changed",
-            ));
-        }
-        let observed = (
-            before.len(),
-            before.modified().ok(),
-            observed_file_identity(path, &before)?,
-        );
+        self.read_source_batch(path, cutoff, budget)
+            .map(|(complete, _)| complete)
+    }
+
+    fn read_source_batch(
+        &mut self,
+        path: &Path,
+        cutoff: NaiveDate,
+        budget: &mut index_budget::Budget,
+    ) -> io::Result<(bool, bool)> {
+        let observed = Self::source_stamp(path)?;
         let unchanged =
             self.stamp == Some(observed) && self.reader.is_none() && !self.resume_pending;
         let mut file = if unchanged {
@@ -4047,31 +4458,7 @@ impl FileState {
             observed
         };
         let compressed = path.extension().is_some_and(|ext| ext == "zst");
-        let events_before = self.events.len();
-        self.terminal_receipt_count = 0;
-        self.events.retain(|event| {
-            if event.date >= cutoff
-                || event.terminal_response.is_some()
-                    && event.date.succ_opt().is_some_and(|day| day >= cutoff)
-            {
-                self.terminal_receipt_count += usize::from(event.terminal_response.is_some());
-                return true;
-            }
-            if event.terminal_response.is_none()
-                && let Some(position) = event.rollout_position
-                && self
-                    .expired_count
-                    .is_none_or(|(previous, _)| position > previous)
-            {
-                self.expired_count = Some((position, event.total));
-            }
-            false
-        });
-        if self.events.len() < events_before
-            && self.events.capacity() > self.events.len().saturating_mul(2).max(16)
-        {
-            self.events.shrink_to_fit();
-        }
+        self.expire_observations(cutoff);
         let tools_before = self.tools.len();
         self.tools.retain(|tool| tool.date >= cutoff);
         if self.tools.len() < tools_before
@@ -4079,8 +4466,6 @@ impl FileState {
         {
             self.tools.shrink_to_fit();
         }
-        let now = Local::now().timestamp_millis();
-        executions::compact(self, now);
         self.calls.retain(|_, call| {
             DateTime::parse_from_rfc3339(&call.timestamp)
                 .is_ok_and(|time| time.with_timezone(&Local).date_naive() >= cutoff)
@@ -4108,26 +4493,31 @@ impl FileState {
         };
         meter.refresh(self, cursor_bytes);
         if self.stamp == Some(stamp) && self.reader.is_none() && !self.resume_pending {
-            return Ok(self.committed_offset() == self.offset && !self.skipping);
+            return Ok((
+                self.committed_offset() == self.offset && !self.skipping,
+                false,
+            ));
         }
-        if self.stamp.is_some_and(|old| {
-            old != stamp
-                && (compressed
-                    || self.invalid_counts
-                    || old.0 > stamp.0
-                    || old.2 != stamp.2
-                    || old.0 == stamp.0 && old.1 != stamp.1)
-        }) {
-            *self = Self {
-                source_generation: self.source_generation + 1,
-                ..Self::default()
-            };
+        let replaced = self.source_replaced(stamp, compressed);
+        if replaced {
+            let executions = self
+                .executions
+                .take()
+                .map(|batch| execution_observations::Batch {
+                    now_ms: batch.now_ms,
+                    rows: Vec::new(),
+                });
+            *self = Self::default();
+            self.executions = executions;
             meter = index_budget::Meter::new(self);
             meter.refresh(self, 0);
         }
+        if self.stamp.is_none() && self.offset == 0 {
+            self.token_day_span = Some(TokenDaySpan::default());
+        }
         if self.reader.is_none() {
             if !budget.can_open(self) {
-                return Ok(false);
+                return Ok((false, replaced));
             }
             let mut file = file
                 .take()
@@ -4168,29 +4558,27 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if self.pending.last() == Some(&b'\n')
-                    || self.oversized.as_ref().is_some_and(|spool| spool.complete)
+                if (self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|spool| spool.complete))
+                    && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
                 {
-                    if !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)? {
-                        return Ok(false);
-                    }
+                    return Ok(false);
                 }
                 if !budget.can_read(self) {
                     return Ok(false);
                 }
                 let bytes = input.fill_buf()?;
                 if bytes.is_empty() {
-                    if compressed {
-                        if let Some(spool) = &mut self.oversized {
-                            spool.complete = true;
-                            continue;
-                        }
-                        if !self.pending.is_empty()
-                            && !self
-                                .accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
-                        {
-                            return Ok(false);
-                        }
+                    if compressed && let Some(spool) = &mut self.oversized {
+                        spool.complete = true;
+                        continue;
+                    }
+                    if compressed && !self.pending.is_empty()
+                        && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
+                    {
+                        return Ok(false);
+                    }
+                    if compressed && self.skipping {
                         self.skipping = false;
                     }
                     let complete = self.committed_offset() == self.offset && !self.skipping;
@@ -4207,16 +4595,11 @@ impl FileState {
                 }
                 let part = &bytes[..length];
                 let complete = part.last() == Some(&b'\n');
+                let pending_capacity = self.pending.capacity();
                 if let Some(spool) = &mut self.oversized {
                     spool.extend(part)?;
-                } else if !self.skipping
-                    && (self.pending.len() + part.len() > MAX_LINE
-                        || !self.pending.try_extend(part))
-                {
-                    if self
-                        .pending
-                        .iter()
-                        .chain(part)
+                } else if !self.skipping && !self.pending.try_extend(part, budget.buffer_limit(self)) {
+                    if self.pending.iter().chain(part)
                         .find(|b| !b.is_ascii_whitespace())
                         .is_none_or(|b| *b == b'{')
                     {
@@ -4233,7 +4616,9 @@ impl FileState {
                 self.offset += length as u64;
                 self.bytes_read += length as u64;
                 budget.charge_read(length);
-                if complete && self.skipping {
+                self.retained_charge =
+                    self.retained_charge.saturating_sub(pending_capacity) + self.pending.capacity();
+                if complete {
                     self.skipping = false;
                 }
                 input.consume(length);
@@ -4244,7 +4629,7 @@ impl FileState {
             // WouldBlock 是输入预算耗尽，不是损坏流；保留解压器内部状态供下轮续读。
             Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
                 self.reader = Some(cursor);
-                Ok(false)
+                Ok((false, replaced))
             }
             Ok(false) => {
                 if waiting_for_append {
@@ -4252,7 +4637,7 @@ impl FileState {
                 } else {
                     self.reader = Some(cursor);
                 }
-                Ok(false)
+                Ok((false, replaced))
             }
             other => {
                 if self.pending.is_empty() {
@@ -4262,18 +4647,46 @@ impl FileState {
                     // 文件读完后释放扩容余量，给后续日期的计量记录留出配额。
                     self.events.shrink_to_fit();
                     self.tools.shrink_to_fit();
-                    self.execution_calls.shrink_to_fit();
-                    self.execution_by_id.shrink_to_fit();
-                    self.execution_polls.shrink_to_fit();
                     self.calls.shrink_to_fit();
                     self.exec_skills.shrink_to_fit();
                     self.exec_polls.shrink_to_fit();
                     self.inherited_contexts.shrink_to_fit();
                 }
                 meter.refresh(self, 0);
-                other
+                other.map(|complete| (complete, replaced))
             }
         }
+    }
+
+    fn source_stamp(path: &Path) -> io::Result<(u64, Option<SystemTime>, Option<(u64, u64)>)> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rollout path changed",
+            ));
+        }
+        Ok((
+            metadata.len(),
+            metadata.modified().ok(),
+            Some(observed_file_identity(path, &metadata)?),
+        ))
+    }
+
+    fn source_replaced(
+        &self,
+        stamp: (u64, Option<SystemTime>, Option<(u64, u64)>),
+        compressed: bool,
+    ) -> bool {
+        self.recheck_large_meter
+            || self.stamp.is_some_and(|old| {
+                old != stamp
+                    && (compressed
+                        || self.invalid_counts
+                        || old.0 > stamp.0
+                        || old.2 != stamp.2
+                        || old.0 == stamp.0 && old.1 != stamp.1)
+            })
     }
 
     fn accept_pending_line(
@@ -4284,64 +4697,64 @@ impl FileState {
         budget: &index_budget::Budget,
         meter: &mut index_budget::Meter,
     ) -> io::Result<bool> {
-        if self.oversized.is_none() && !budget.accept_line(self, &self.pending) {
-            if budget.event_blocked(self, &self.pending) {
-                return Ok(false);
-            }
-            if self.pending.len() > index_budget::LINE_OVERHEAD
-                || budget.line_exceeds_budget(self, &self.pending)
-            {
-                // 先去掉正文开销，再按保留元数据重新申请索引配额。
-                self.oversized = Some(oversized::Spool::new(&self.pending, compressed)?);
-                self.pending.clear();
-            } else if !budget.can_skip_activity_line(self, &self.pending) {
-                return Ok(false);
-            }
-        }
-        if let Some(spool) = &mut self.oversized {
-            let physical_bytes = spool.bytes;
-            let skill_output = |id: &str| {
-                self.exec_polls.contains_key(id)
-                    || self.calls.get(id).is_some_and(|call| {
-                        call.payload["arguments"]["skillNames"]
-                            .as_array()
-                            .is_some_and(|names| !names.is_empty())
-                    })
-            };
-            let line = spool.finish(
-                path,
-                self.offset,
-                self.stamp.unwrap().2,
-                &self.session,
-                skill_output,
-            )?;
-            // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
-            meter.refresh(self, index_budget::CURSOR_BYTES);
+        if self.oversized.is_none() {
+            let pending = std::mem::take(&mut self.pending);
+            let line = RolloutLine::parse(&pending);
             let accepted = budget.accept_line(self, &line);
-            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &line);
-            if !accepted && !skip_for_memory {
-                if !budget.line_exceeds_budget(self, &line) {
-                    self.oversized.as_mut().unwrap().defer(line);
-                    meter.refresh(self, index_budget::CURSOR_BYTES);
-                    return Ok(false);
-                }
-                self.pending_response = None;
-                self.issues += 1;
-            } else {
-                self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
-                self.skip_executions = !budget.can_accept_execution(self);
-                self.accept_record(&line, cutoff, physical_bytes, true);
+            if accepted
+                || (pending.len() <= index_budget::LINE_OVERHEAD
+                    && budget.can_skip_activity_line(self, &line))
+            {
+                self.skip_activity = !accepted || !budget.can_accept_activity(self);
+                self.accept_record(&line, cutoff, line.bytes.len() as u64, false);
+                meter.refresh(self, index_budget::CURSOR_BYTES);
+                return Ok(true);
             }
-            self.oversized = None;
-        } else {
-            let accepted = budget.accept_line(self, &self.pending);
-            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &self.pending);
-            let line = std::mem::take(&mut self.pending);
-            self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
-            self.skip_executions = !budget.can_accept_execution(self);
-            self.accept(&line, cutoff);
+            if pending.len() <= index_budget::LINE_OVERHEAD || budget.event_blocked(self, &line) {
+                self.pending = pending;
+                return Ok(false);
+            }
+            self.oversized = match oversized::Spool::new(&pending, compressed) {
+                Ok(spool) => Some(spool),
+                Err(error) => {
+                    self.pending = pending;
+                    return Err(error);
+                }
+            };
+            meter.refresh(self, index_budget::CURSOR_BYTES);
         }
-        self.skipping = false;
+        let spool = self.oversized.as_mut().unwrap();
+        let physical_bytes = spool.bytes;
+        let skill_output = |id: &str| {
+            self.exec_polls.contains_key(id)
+                || self.calls.get(id).is_some_and(|call| {
+                    call.payload["arguments"]["skillNames"]
+                        .as_array().is_some_and(|names| !names.is_empty())
+                })
+        };
+        let projected = spool.finish(
+            path,
+            self.offset,
+            self.stamp.unwrap().2,
+            &self.session,
+            skill_output,
+        )?;
+        // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
+        meter.refresh(self, index_budget::CURSOR_BYTES);
+        let line = RolloutLine::parse(&projected);
+        let accepted = budget.accept_line(self, &line);
+        if accepted || budget.can_skip_activity_line(self, &line) {
+            self.skip_activity = !accepted || !budget.can_accept_activity(self);
+            self.accept_record(&line, cutoff, physical_bytes, true);
+        } else if budget.event_blocked(self, &line) || !budget.line_exceeds_budget(self, &line) {
+            self.oversized.as_mut().unwrap().defer(projected);
+            meter.refresh(self, index_budget::CURSOR_BYTES);
+            return Ok(false);
+        } else {
+            self.pending_response = None;
+            self.issues += 1;
+        }
+        self.oversized = None;
         meter.refresh(self, index_budget::CURSOR_BYTES);
         Ok(true)
     }
@@ -4351,41 +4764,68 @@ impl FileState {
             - self
                 .oversized
                 .as_ref()
-                .map_or(self.pending.len() as u64, |spool| spool.bytes)
+                .map(|spool| spool.bytes)
+                .unwrap_or(self.pending.len() as u64)
     }
 
-    fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
-        self.accept_record(line, cutoff, line.len() as u64, false);
-    }
-
-    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64, projected: bool) {
-        if self.identity_conflict {
-            return;
-        }
-        #[derive(Deserialize)]
-        struct Envelope<'a> {
-            #[serde(rename = "type")]
-            kind: &'a str,
-            timestamp: Option<&'a str>,
-            ordinal: Option<i64>,
-            #[serde(borrow)]
-            payload: &'a RawValue,
-        }
-        let Ok(envelope) = serde_json::from_slice::<Envelope>(line) else {
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                self.pending_response = None;
-                self.issues += 1;
-            }
-            return;
-        };
-        let ordinal = envelope.ordinal.and_then(|n| u64::try_from(n).ok());
+    fn observe_rollout_position(&mut self, ordinal: Option<u64>) {
         if let Some(ordinal) = ordinal {
             let extent = self.rollout_extent.get_or_insert((ordinal, ordinal, 0));
-            self.rollout_out_of_order |= extent.2 != 0 && ordinal != extent.1 + 1;
+            self.rollout_out_of_order |= extent.2 != 0 && extent.1.checked_add(1) != Some(ordinal);
             extent.1 = ordinal;
             extent.2 = self.offset;
         } else if self.rollout_extent.is_some() {
             self.rollout_out_of_order = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
+        self.accept_record(&RolloutLine::parse(line), cutoff, line.len() as u64, false);
+    }
+
+    fn accept_record(
+        &mut self,
+        line: &RolloutLine<'_>,
+        cutoff: NaiveDate,
+        line_bytes: u64,
+        projected: bool,
+    ) {
+        if self.identity_conflict {
+            return;
+        }
+        let line_start = self.offset.checked_sub(line_bytes);
+        let preceding_padding = self.nul_padding_end.take();
+        let Some(envelope) = &line.envelope else {
+            if !line.bytes.iter().all(u8::is_ascii_whitespace) {
+                self.pending_response = None;
+                self.issues += 1;
+                // A NUL-only physical line stays an issue until both adjacent ordinals prove continuity.
+                if !self.rollout_out_of_order
+                    && self
+                        .rollout_extent
+                        .is_some_and(|(_, _, end)| Some(end) == line_start)
+                    && line.bytes.strip_suffix(b"\n").is_some_and(|bytes| {
+                        !bytes.is_empty() && bytes.iter().all(|&byte| byte == 0)
+                    })
+                {
+                    self.nul_padding_end = Some(self.offset);
+                }
+            }
+            return;
+        };
+        let ordinal = envelope.ordinal.and_then(|n| u64::try_from(n).ok());
+        if preceding_padding.is_some()
+            && preceding_padding == line_start
+            && self.rollout_extent.is_some_and(|(_, prev, _)| {
+                ordinal.is_some_and(|next| prev.checked_add(1) == Some(next))
+            })
+        {
+            self.issues -= 1;
+        }
+        self.observe_rollout_position(ordinal);
+        if self.replay_tool_activity && !matches!(envelope.kind, "session_meta" | "response_item") {
+            return;
         }
         let inherited = self.history_boundary.contains(ordinal);
         if envelope.kind == "token_usage_record" {
@@ -4393,37 +4833,23 @@ impl FileState {
                 self.pending_response = Some(PendingUsageReceipt::Unusable);
                 return;
             }
-            let payload = terminal_receipts::fields(envelope.payload.get()).and_then(|fields| {
-                fields
-                    .into_iter()
-                    .filter_map(|(key, value)| value.map(|value| (key, value)))
-                    .map(|(key, value)| {
-                        serde_json::from_str(value.get()).map(|value| (key.to_owned(), value))
-                    })
-                    .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
-                    .map(Value::Object)
-            });
             let (Ok(payload), Some(time)) = (
-                payload,
-                envelope
-                    .timestamp
-                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok()),
+                terminal_receipts::fields(envelope.payload.get()).and_then(selected_payload),
+                envelope.timestamp.and_then(|at| DateTime::parse_from_rfc3339(at).ok()),
             ) else {
                 self.pending_response = Some(PendingUsageReceipt::Unusable);
                 return;
             };
-            // 保留现有相邻回执的供应商证明，同时保存独立计量观察用于迟到补证。
+            // 保留相邻累计记录的供应商证据；持久索引独立配对回执与迟到的计数。
             let parsed = (|| {
-                if self.pending_response.is_some() {
-                    return None;
-                }
-                if payload["thread_id"] != self.session
+                if self.pending_response.is_some()
+                    || payload["thread_id"] != self.session
                     || self.turn.is_empty()
                     || payload["turn_id"] != self.turn
                 {
                     return None;
                 }
-                let id = payload["response_id"]
+                let response = payload["response_id"]
                     .as_str()
                     .filter(|id| terminal_receipts::valid_response_id(id))?;
                 let usage = Tokens::parse(&payload["usage"])?;
@@ -4432,18 +4858,16 @@ impl FileState {
                     None,
                     None,
                 );
-                let total = Tokens::parse(&payload["thread_token_usage"])?;
                 Some(PendingUsageReceipt::One {
-                    id: id.into(),
+                    id: response.into(),
                     at: time.timestamp_millis(),
                     usage,
-                    total,
+                    total: Tokens::parse(&payload["thread_token_usage"])?,
                 })
             })();
             self.pending_response = Some(parsed.unwrap_or(PendingUsageReceipt::Unusable));
             let date = time.with_timezone(&Local).date_naive();
-            if (date >= cutoff || date.succ_opt().is_some_and(|day| day >= cutoff))
-                && (self.history_boundary.parent.is_none() || ordinal.is_some())
+            if (self.history_boundary.parent.is_none() || ordinal.is_some())
                 && let Some(mut receipt) = terminal_receipts::parse(
                     self,
                     &payload,
@@ -4451,76 +4875,77 @@ impl FileState {
                     date,
                 )
             {
-                if self.terminal_receipt_count >= MAX_TERMINAL_RECEIPTS {
-                    self.issues += 1;
-                    return;
+                if let Some(found) = &mut self.identity_probe {
+                    *found |= receipt.terminal_response.as_ref().is_some_and(|id| id.len() > 256);
                 }
-                receipt.rollout_position =
-                    ordinal.map(|ordinal| (ordinal, self.offset.saturating_sub(line_bytes), self.offset));
-                self.events.push(receipt);
-                self.terminal_receipt_count += 1;
+                self.record_token_day(date);
+                if date >= cutoff {
+                    receipt.rollout_position = ordinal.map(|ordinal| {
+                        (ordinal, self.offset.saturating_sub(line_bytes), self.offset)
+                    });
+                    self.events.push(receipt);
+                    self.terminal_receipt_count += 1;
+                }
             }
             return;
         }
         if matches!(envelope.kind, "session_meta" | "turn_context") {
             self.pending_response = None;
         }
-        if !matches!(
-            envelope.kind,
-            "session_meta" | "turn_context" | "event_msg" | "response_item"
-        ) {
+        if !PROJECTED_ROLLOUT_KINDS.contains(&envelope.kind) {
             return;
         }
         // 忽略消息/推理正文，而不是把多 MB 的文本分配成 Value。
-        let mut token_count = false;
         if envelope.kind == "response_item" {
-            let Ok(item) = serde_json::from_str::<executions::Item>(envelope.payload.get()) else {
-                #[derive(Deserialize)]
-                struct Kind<'a> {
-                    #[serde(rename = "type")]
-                    kind: &'a str,
-                }
-                self.execution_truncated |= serde_json::from_str::<Kind>(envelope.payload.get())
-                    .is_ok_and(|item| executions::Item::is_call_kind(item.kind));
+            if self.identity_probe.is_some() && line_bytes <= LEGACY_LINE_LIMIT as u64 {
+                return;
+            }
+            let Ok(item) =
+                serde_json::from_str::<execution_observations::Item>(envelope.payload.get())
+            else {
                 return;
             };
-            if inherited || !item.is_call() && !item.is_output() {
+            if let Some(found) = &mut self.identity_probe {
+                let now = Local::now().timestamp_millis();
+                *found |= oversized::tool_kind(item.kind) && envelope.timestamp
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .is_some_and(|at| (now - execution_observations::DETAIL_MS..=now)
+                        .contains(&at.timestamp_millis()));
                 return;
             }
-            let now = Local::now().timestamp_millis();
-            if let Some(at) = envelope
-                .timestamp
-                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+            if let Some(batch) = &mut self.executions
+                && !self.session.is_empty()
+                && !self.history_boundary.contains(ordinal)
+                && !batch.capture(
+                    &item,
+                    envelope.timestamp,
+                    self.offset - line_bytes,
+                    self.offset,
+                    cutoff,
+                    self.skip_activity,
+                )
             {
-                let position = execution_detail::Position::at_end(self.offset, line_bytes);
-                let recent =
-                    at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
-                let at = at.timestamp_millis();
-                if item.is_output() || item.is_poll() {
-                    executions::accept_receipt(self, &item, at, now, position, projected);
-                } else if recent {
-                    if !self.skip_executions
-                        && let Some(call) = executions::Observation::capture(
-                            &item,
-                            &self.session,
-                            at,
-                            now,
-                        )
-                    {
-                        executions::push(self, call.with_position(position, now));
-                    } else {
-                        self.execution_truncated = true;
-                    }
-                }
-            } else if item.is_call() && !item.is_poll() {
-                self.execution_truncated = true;
+                self.activity_truncated = true;
             }
-            // 工具元数据独立推进；旧的 Skill/MCP 正文证据仍用自己的截断状态。
+            if !matches!(
+                item.kind,
+                "function_call"
+                    | "custom_tool_call"
+                    | "function_call_output"
+                    | "custom_tool_call_output"
+            ) {
+                return;
+            }
+            // 活动配额用尽只截断工具记录，仍读取后续 token 和累计水位。
             if self.skip_activity {
                 self.activity_truncated = true;
                 return;
             }
-            if !item.needs_activity_payload(self) {
+            if item.kind.ends_with("_output")
+                && item.call_id().is_none_or(|id| {
+                    !self.calls.contains_key(id) && !self.exec_polls.contains_key(id)
+                })
+            {
                 return;
             }
         } else if envelope.kind == "event_msg" {
@@ -4553,49 +4978,24 @@ impl FileState {
             {
                 return;
             }
-            token_count = event.kind == "token_count";
         }
-        let parsed = if matches!(envelope.kind, "session_meta" | "turn_context") {
-            context_fields(envelope.payload.get()).and_then(|fields| {
-                fields
-                    .into_iter()
-                    .filter_map(|(key, value)| value.map(|value| (key, value)))
-                    .map(|(key, value)| {
-                        serde_json::from_str(value.get()).map(|value| (key.to_owned(), value))
-                    })
-                    .collect::<serde_json::Result<serde_json::Map<String, Value>>>()
-                    .map(Value::Object)
-            })
-        } else if token_count {
-            (|| {
-                let fields: MeterPayload<'_> = serde_json::from_str(envelope.payload.get())?;
-                if let Some(info) = fields.info.filter(|info| info.get().starts_with('{')) {
-                    let counts: MeterCounts<'_> = serde_json::from_str(info.get())?;
-                    let total: Value =
-                        serde_json::from_str(counts.total_token_usage.unwrap_or(RawValue::NULL).get())?;
-                    let last: Value =
-                        serde_json::from_str(counts.last_token_usage.unwrap_or(RawValue::NULL).get())?;
-                    return Ok(json!({"type":"token_count","info":{
-                        "total_token_usage":total,"last_token_usage":last
-                    }}));
-                }
-                if fields.info.is_some_and(|info| info.get() == "null")
-                    && fields
-                        .rate_limits
-                        .is_some_and(|rates| rates.get().starts_with('{'))
-                {
-                    return Ok(json!({"type":"token_count","info":null,"rate_limits":{}}));
-                }
-                Ok(json!({"type":"token_count"}))
-            })()
-        } else {
-            serde_json::from_str::<Value>(envelope.payload.get())
+        let parsed = match envelope.kind {
+            "session_meta" | "turn_context" => {
+                context_fields(envelope.payload.get()).and_then(selected_payload)
+            }
+            _ => serde_json::from_str::<Value>(envelope.payload.get()),
         };
         let Ok(payload) = parsed else {
             self.pending_response = None;
             self.issues += 1;
             return;
         };
+        if line_bytes > LEGACY_LINE_LIMIT as u64 && let Some(found) = &mut self.identity_probe {
+            let kind = payload["type"].as_str().unwrap_or("");
+            *found |= matches!(envelope.kind, "session_meta" | "turn_context")
+                || envelope.kind == "event_msg" && (kind.starts_with("thread_settings")
+                    || matches!(kind, "task_started" | "turn_started"));
+        }
         if envelope.kind == "session_meta" {
             let id = payload["id"]
                 .as_str()
@@ -4666,10 +5066,6 @@ impl FileState {
                     self.issues += 1;
                     return;
                 }
-                if self.execution_header.is_none() {
-                    self.execution_header =
-                        execution_detail::Position::at_end(self.offset, line_bytes);
-                }
                 self.session = id;
                 self.role = role.into();
             }
@@ -4715,6 +5111,19 @@ impl FileState {
         let timestamp = time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let date = time.with_timezone(&Local).date_naive();
         if envelope.kind == "turn_context" || event_type.starts_with("thread_settings") {
+            let updated_provider = payload["model_provider"]
+                .as_str()
+                .or_else(|| payload["modelProvider"].as_str())
+                .or_else(|| payload["thread_settings"]["model_provider"].as_str())
+                .or_else(|| payload["thread_settings"]["modelProvider"].as_str())
+                .filter(|provider| !provider.is_empty());
+            let updated_model = payload["model"]
+                .as_str()
+                .or_else(|| payload["thread_settings"]["model"].as_str());
+            if let Some(found) = &mut self.identity_probe {
+                *found |= updated_model.is_some_and(|s| s.len() > 256)
+                    || updated_provider.is_some_and(|s| s.len() > 200);
+            }
             let observation = {
                 let (session, role, provider, model, model_unavailable, turn, ambiguous) =
                     if inherited {
@@ -4739,18 +5148,9 @@ impl FileState {
                             false,
                         )
                     };
-                let updated_provider = payload["model_provider"]
-                    .as_str()
-                    .or_else(|| payload["modelProvider"].as_str())
-                    .or_else(|| payload["thread_settings"]["model_provider"].as_str())
-                    .or_else(|| payload["thread_settings"]["modelProvider"].as_str())
-                    .filter(|provider| !provider.is_empty());
                 if let Some(value) = updated_provider {
                     *provider = value.to_owned();
                 }
-                let updated_model = payload["model"]
-                    .as_str()
-                    .or_else(|| payload["thread_settings"]["model"].as_str());
                 if let Some(value) = updated_model {
                     *model = value.to_owned();
                     *model_unavailable = false;
@@ -4811,11 +5211,16 @@ impl FileState {
         let info = &payload["info"];
         let raw_cumulative = &info["total_token_usage"];
         let raw_request = &info["last_token_usage"];
+        // 先记录范围，再按保留期丢弃明细；冷索引也能找到历史原会话。
+        if !raw_cumulative.is_null() || !raw_request.is_null() {
+            self.record_token_day(date);
+        }
         let Some(raw_total) = Tokens::parse(raw_cumulative) else {
             if info.is_object()
                 && (!info["total_token_usage"].is_null() || !info["last_token_usage"].is_null())
             {
                 self.issues += 1;
+                self.malformed_token_counts += usize::from(!inherited);
                 self.invalid_counts = true;
             }
             return;
@@ -4843,10 +5248,6 @@ impl FileState {
             if let Some(position) = rollout_position {
                 self.expired_count = Some((position, total));
             }
-            return;
-        }
-        if self.metered_events() >= MAX_EVENTS {
-            self.issues += 1;
             return;
         }
         let (owner, model, model_unavailable, turn, provider, role) = if inherited {
@@ -4895,7 +5296,6 @@ impl FileState {
                     })
                 });
         self.events.push(UsageEvent {
-            source_end: self.offset,
             native_response_id: receipt.and_then(|receipt| {
                 let PendingUsageReceipt::One {
                     id,
@@ -4965,6 +5365,14 @@ impl FileState {
         });
     }
 
+    fn record_token_day(&mut self, date: NaiveDate) {
+        if let Some(span) = &mut self.token_day_span {
+            let date = date.num_days_from_ce();
+            span.first = Some(span.first.map_or(date, |day| day.min(date)));
+            span.last = Some(span.last.map_or(date, |day| day.max(date)));
+        }
+    }
+
     fn accept_tool(&mut self, mut payload: Value, timestamp: String, date: NaiveDate, projected: bool) {
         let Some(id) = payload["call_id"]
             .as_str()
@@ -4983,21 +5391,14 @@ impl FileState {
                 .or_else(|| payload["input"].as_str())
                 .unwrap_or("");
             if name.rsplit('.').next() == Some("write_stdin") {
-                #[derive(Deserialize)]
-                struct PollArgs {
-                    session_id: Option<u64>,
-                }
-                let session_id = payload["arguments"]
-                    .get("session_id")
-                    .and_then(Value::as_u64)
-                    .or_else(|| serde_json::from_str::<PollArgs>(arguments).ok()?.session_id);
-                if let Some(session) = session_id
-                    .map(|id| id.to_string())
-                    .filter(|id| self.exec_skills.contains_key(id))
+                let session = if let Some(args) = payload["arguments"].as_object() {
+                    args.get("session_id").and_then(Value::as_u64)
+                } else {
+                    execution_observations::poll_session(arguments)
+                };
+                if let Some(session) = session.map(|id| id.to_string())
+                    && self.exec_skills.contains_key(&session)
                 {
-                    if self.exec_polls.len() >= 512 {
-                        self.exec_polls.clear();
-                    }
                     self.exec_polls.insert(id, session);
                 }
                 return;
@@ -5009,25 +5410,8 @@ impl FileState {
             if !projected {
                 payload = tool_receipts::call(&payload);
             }
-            if let Some(observation) = self.execution_calls.last_mut() {
-                observation.classify_skill(&id, &timestamp, &payload);
-            }
-            if !mcp
-                && !payload["arguments"]["skillNames"]
-                    .as_array()
-                    .is_some_and(|names| !names.is_empty())
-            {
+            if !mcp && !payload["arguments"]["skillNames"].as_array().is_some_and(|names| !names.is_empty()) {
                 return;
-            }
-            if self.calls.len() >= 512 {
-                if let Some(oldest) = self
-                    .calls
-                    .iter()
-                    .min_by(|a, b| a.1.timestamp.cmp(&b.1.timestamp))
-                    .map(|(id, _)| id.clone())
-                {
-                    self.calls.remove(&oldest);
-                }
             }
             self.calls.insert(
                 id,
@@ -5093,16 +5477,6 @@ impl FileState {
             {
                 let session = session.or_else(|| receipt.map(|(_, id)| id)).unwrap();
                 let evidence = compact_evidence(&evidence, &payload["output"]);
-                if self.exec_skills.len() >= 256 {
-                    if let Some(oldest) = self
-                        .exec_skills
-                        .iter()
-                        .min_by(|a, b| a.1.call.timestamp.cmp(&b.1.call.timestamp))
-                        .map(|(id, _)| id.clone())
-                    {
-                        self.exec_skills.remove(&oldest);
-                    }
-                }
                 let mut call = call;
                 // 后台完成时间包含轮询等待，不能作为同步技能读取耗时。
                 call.payload["arguments"]["singleRead"] = json!(false);
@@ -5110,9 +5484,7 @@ impl FileState {
                     .insert(session, ExecSkill { call, evidence });
                 return;
             }
-            if !projected {
-                payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
-            }
+            payload["output"] = tool_receipts::compact(&payload["output"], 0, skill_read);
             let id = call.payload["call_id"]
                 .as_str()
                 .or_else(|| call.payload["id"].as_str())
@@ -5127,10 +5499,6 @@ impl FileState {
             let date = DateTime::parse_from_rfc3339(&call.timestamp)
                 .map(|time| time.with_timezone(&Local).date_naive())
                 .unwrap_or(date);
-            if self.tools.len() >= MAX_ACTIVITY {
-                self.tools.remove(0);
-                self.issues += 1;
-            }
             self.tools.push(ToolRecord {
                 id,
                 call,
@@ -5143,12 +5511,15 @@ impl FileState {
 
 // 只识别执行器回执头，正文里的示例不能建立后台会话关联。
 fn exec_receipt(text: &str) -> Option<(bool, String)> {
-    let text = text.trim();
-    for line in text.lines() {
+    for line in text.trim().lines() {
         let line = line.trim_end();
-        if ["Chunk ID:", "Wall time:", "Original token count:"]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
+        if [
+            "Chunk ID:",
+            "Wall time:",
+            "Original token count:",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
         {
             continue;
         }
@@ -5213,18 +5584,79 @@ fn usage_provider<'a>(
 }
 
 impl Snapshot {
-    fn collect_scope_parents<'a>(&mut self, files: impl Iterator<Item = &'a FileState>) {
-        let mut candidates: BTreeMap<String, HashSet<Option<String>>> = BTreeMap::new();
-        for file in files {
-            if let Some(parents) = file.scope_parent_candidates.get(&file.session) {
-                let entries = candidates.entry(file.session.clone()).or_default();
-                for parent in parents {
-                    entries.insert(
-                        parent
-                            .as_ref()
-                            .map(|id| self.aliases.get(id).unwrap_or(id).clone()),
-                    );
+    fn apply_session_models<'a>(
+        &mut self,
+        aliases: &RequestSessionAliases,
+        source_observations: impl Iterator<Item = (&'a String, &'a SessionModelObservation)>,
+        provider_names: &BTreeMap<String, String>,
+    ) -> HashSet<String> {
+        let mut observations = HashMap::new();
+        let mut unavailable = HashSet::new();
+        for (session, observation) in source_observations {
+            let Some(session) = aliases.resolve(session) else {
+                if observation.had_unavailable {
+                    unavailable.insert(session.clone());
                 }
+                continue;
+            };
+            let (latest, had_unavailable, tied, unordered) = observations
+                .entry(session)
+                .or_insert((observation, false, false, false));
+            *had_unavailable |= observation.had_unavailable;
+            *unordered |= observation.unordered;
+            if observation.at > latest.at {
+                *latest = observation;
+                *tied = false;
+            } else if observation.at == latest.at
+                && (observation.model != latest.model || observation.provider != latest.provider
+                    || observation.role != latest.role || observation.unavailable != latest.unavailable)
+            {
+                *tied = true;
+            }
+        }
+        for (session, (latest, had_unavailable, tied, unordered)) in observations {
+            // 仅有未知型号时沿用已有回退；冲突或时间无序时不能选任一来源。
+            let unknown = unknown_model(&latest.model);
+            if unknown && !had_unavailable && !tied && !unordered {
+                continue;
+            }
+            let ambiguous = tied || unordered;
+            let missing = latest.unavailable || unknown || ambiguous;
+            if let Some(info) = self.session_info.get_mut(&session) {
+                info["model"] = json!(if missing { "" } else { latest.model.as_str() });
+                info["provider"] = if ambiguous { json!("") } else {
+                    json!(usage_provider(&latest.model, &latest.provider, provider_names))
+                };
+                info["role"] = json!(if ambiguous { "unknown" } else { latest.role.as_str() });
+            }
+            if missing {
+                unavailable.insert(session);
+            }
+        }
+        unavailable
+    }
+
+    fn collect_scope_parents<'a>(&mut self, files: impl Iterator<Item = &'a FileState>) {
+        self.collect_scope_candidates(files.filter_map(|file| {
+            file.scope_parent_candidates
+                .get(&file.session)
+                .map(|parents| (file.session.as_str(), parents))
+        }));
+    }
+
+    fn collect_scope_candidates<'a>(
+        &mut self,
+        candidates_by_source: impl Iterator<Item = (&'a str, &'a HashSet<Option<String>>)>,
+    ) {
+        let mut candidates: BTreeMap<String, HashSet<Option<String>>> = BTreeMap::new();
+        for (session, parents) in candidates_by_source {
+            let entries = candidates.entry(session.to_owned()).or_default();
+            for parent in parents {
+                entries.insert(
+                    parent
+                        .as_ref()
+                        .map(|id| self.aliases.get(id).unwrap_or(id).clone()),
+                );
             }
         }
         let parents: BTreeMap<String, String> = candidates
@@ -5263,12 +5695,11 @@ impl Snapshot {
         }
     }
 
-    fn scope_members<'a>(&'a self, session: &'a str) -> (&'a str, HashSet<String>) {
+    fn scope_members<'a>(&'a self, requested: &'a str) -> (&'a str, HashSet<String>) {
         let session = self
             .aliases
-            .get(session)
-            .map(String::as_str)
-            .unwrap_or(session);
+            .get(requested)
+            .map_or(requested, String::as_str);
         let mut sessions = HashSet::new();
         if self.sessions.contains(session) {
             sessions.insert(session.to_owned());
@@ -5288,8 +5719,8 @@ impl Snapshot {
         (session, sessions)
     }
 
-    fn scoped_usage(&self, session: &str, query: &Query, bounds: Option<(i64, i64)>) -> Value {
-        let (session, sessions) = self.scope_members(session);
+    fn scoped_usage(&self, requested: &str, query: &Query, bounds: Option<(i64, i64)>) -> Value {
+        let (session, sessions) = self.scope_members(requested);
         let ids = ordered_scope_ids(session, &sessions);
         json!({"sessionId":session,"sessionIds":ids,"days":self.usage_days(query, bounds, Some(&sessions))})
     }
@@ -5306,28 +5737,12 @@ impl Snapshot {
         let mut days: BTreeMap<NaiveDate, Aggregate> = BTreeMap::new();
         let mut models: BTreeMap<(NaiveDate, String), Aggregate> = BTreeMap::new();
         let mut breakdowns: BTreeMap<
-            (
-                NaiveDate,
-                String,
-                String,
-                String,
-                bool,
-                bool,
-                Option<&'static str>,
-            ),
+            (NaiveDate, String, String, String, bool, bool, bool),
             (Aggregate, Tokens),
         > = BTreeMap::new();
         let mut day_proofs = BTreeMap::<NaiveDate, Sha256>::new();
         let mut breakdown_proofs = BTreeMap::<
-            (
-                NaiveDate,
-                String,
-                String,
-                String,
-                bool,
-                bool,
-                Option<&'static str>,
-            ),
+            (NaiveDate, String, String, String, bool, bool, bool),
             (Sha256, ClassificationEvidence),
         >::new();
         let mut ordered_events: Vec<_> = self.events.iter().collect();
@@ -5371,7 +5786,7 @@ impl Snapshot {
                 },
                 event.context_conflicts.provider,
                 event.provider_source.as_deref() == Some(REQUEST_SUPPLIER_PROOF),
-                provider_inference(event.provider_source.as_deref()),
+                event.provider_source.as_deref() == Some(SESSION_PROVIDER_INFERENCE),
             );
             let (aggregate, priceable) = breakdowns.entry(key.clone()).or_default();
             aggregate.add(&record);
@@ -5436,9 +5851,10 @@ impl Snapshot {
                                 if *provider_conflict {
                                     row["providerConflict"] = json!(true);
                                 }
-                                if let Some(source) = provider_inferred {
+                                if *provider_inferred {
                                     row["providerInferred"] = json!(true);
-                                    row["providerInferenceSource"] = json!(source);
+                                    row["providerInferenceSource"] =
+                                        json!(SESSION_PROVIDER_INFERENCE);
                                 }
                                 if let Some((digest, evidence)) = breakdown_proofs.get(key) {
                                     row["membershipFingerprint"] =

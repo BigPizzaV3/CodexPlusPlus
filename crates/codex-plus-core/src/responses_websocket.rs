@@ -751,7 +751,12 @@ async fn forward_response_event<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     lane: &str,
     response: &mut ActiveResponse,
     text: &str,
+    record_usage: bool,
 ) -> anyhow::Result<()> {
+    // 已看到上游计量就保存；成功回执仍需等下游写完。
+    if record_usage {
+        response.log.record_usage_json(text.as_bytes());
+    }
     let bytes = response.transformer.push_bytes(format!("data: {text}\n\n").as_bytes());
     let bytes = if let Some(filter) = response.filter.as_mut() {
         filter.push(&bytes).await
@@ -1028,7 +1033,7 @@ pub(crate) async fn handle(
                                 let status = error_status(&event);
                                 response.log.entry.status_code = status;
                                 response.log.record_stream(Some("failed"), None, None);
-                                forward_response_event(&mut ws, &lane, &mut response, &text).await?;
+                                forward_response_event(&mut ws, &lane, &mut response, &text, false).await?;
                                 finish_response(&mut ws, &lane, &mut response).await?;
                                 record_failure(&response, status, text.as_bytes());
                             }
@@ -1049,14 +1054,14 @@ pub(crate) async fn handle(
                         });
                     }
                     if kind.ends_with(".delta") { response.log.mark_first_token_at(crate::launcher::current_time_ms()); }
-                    forward_response_event(&mut ws, &lane, response, &text).await?;
-                    if matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error") {
+                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
+                    forward_response_event(&mut ws, &lane, response, &text, terminal).await?;
+                    if terminal {
                         finish_response(&mut ws, &lane, response).await?;
                         let success = kind == "response.completed" && event.pointer("/response/status").and_then(Value::as_str).is_none_or(|s| s == "completed");
                         let error = event.pointer("/response/error").unwrap_or(&event["error"]);
                         let status = error_status(&event);
                         response.log.entry.status_code = if success || kind == "response.incomplete" { 200 } else { status };
-                        response.log.record_usage_json(text.as_bytes());
                         response.log.record_stream(if success { None } else if kind == "response.incomplete" { Some("incomplete") } else { Some("failed") }, None, None);
                         if success { response.log.record_final_response(response.transformer.final_response_usage()); }
                         if success {

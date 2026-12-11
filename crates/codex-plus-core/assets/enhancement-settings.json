@@ -583,6 +583,22 @@
       "control": "bool",
       "title": "本机用量历史",
       "description": "允许拓展读取本机用量与工具记录，并按需预览最近 24 小时的工具输入、输出和图片。原文不脱敏，可能含敏感信息；请仅启用信任的拓展。关闭后停止索引更新，不删除原会话或已保存的索引、归档。",
+      "codexInputs": [
+        {
+          "id": "usageHistoryStorageMiB",
+          "label": "用量库容量",
+          "labelEn": "Usage DB capacity",
+          "hint": "64 MiB 至 64 GiB，默认 4 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收最早日期的明细。保留 Token 日汇总、供应商证明及当天记录，必要时可超出容量；不删除原会话。",
+          "hintEn": "64 MiB to 64 GiB, default 4 GiB. Evicts rebuildable archive caches first, then the oldest daily details. Preserves daily Token totals, supplier evidence and today's records, even if they require exceeding the target. Original sessions are not deleted."
+        },
+        {
+          "id": "usageHistoryPreciseDays",
+          "label": "用量明细保留天数",
+          "labelEn": "Days to keep usage details",
+          "hint": "默认保留最近 60 天（含今天），可设为 1–365 天。超期或空间不足时，会清理较早的明细，但仍可查看每日 Token 汇总。延长天数不会自动恢复已清理的明细。普通工具列表和搜索最多覆盖最近 7 天；Skill 和 MCP 的时间轴与用量明细一起保留。",
+          "hintEn": "Default: 60 days including today (1–365 days). When details expire or space runs low, older details are removed but daily Token totals remain. Increasing this setting does not automatically restore removed details. The ordinary tool list and search cover up to 7 days. Skill and MCP timelines are kept alongside usage details."
+        }
+      ],
       "masterGated": false,
       "surfaces": [
         "codex"

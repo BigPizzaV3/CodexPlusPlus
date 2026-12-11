@@ -10,9 +10,9 @@ use std::path::Path;
 mod legacy_summary;
 mod structured;
 
+const TOKEN_INDEX_DB: &str = "usage-token-index.sqlite";
 const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;
 const MAX_QUERY_SEARCH_BYTES: usize = 1024;
-const TOKEN_SNAPSHOT_DB: &str = "usage-token-snapshot.sqlite";
 
 pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathBuf {
     let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
@@ -27,29 +27,29 @@ pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathB
 /// 设置页只统计当前实例的用量数据库；不打开数据库，也不创建目录。
 pub fn storage_info(home: &Path, settings_path: &Path) -> anyhow::Result<Value> {
     let directory = storage_dir(home, settings_path);
+    let index_bytes = database_bytes(&directory, TOKEN_INDEX_DB)?
+        + structured::archive_cache_bytes(&directory)?;
+    let bytes = index_bytes + protected_database_bytes(&directory)?;
+    Ok(json!({"status": "ok", "directory": directory, "bytes": bytes, "indexBytes": index_bytes}))
+}
+
+fn database_bytes(directory: &Path, database: &str) -> anyhow::Result<u64> {
     let mut bytes = 0;
-    let mut index_bytes = 0;
-    for database in [
-        "usage-provider-cache.sqlite",
-        "usage-summary.sqlite",
-        TOKEN_SNAPSHOT_DB,
-    ] {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = directory.join(format!("{database}{suffix}"));
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {
-                    bytes += metadata.len();
-                    if database == TOKEN_SNAPSHOT_DB {
-                        index_bytes += metadata.len();
-                    }
-                }
-                Ok(_) => anyhow::bail!("用量库路径不是普通文件：{}", path.display()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = directory.join(format!("{database}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+            Ok(_) => anyhow::bail!("用量库路径不是普通文件：{}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
-    Ok(json!({"status": "ok", "directory": directory, "bytes": bytes, "indexBytes": index_bytes}))
+    Ok(bytes)
+}
+
+fn protected_database_bytes(directory: &Path) -> anyhow::Result<u64> {
+    Ok(database_bytes(directory, "usage-provider-cache.sqlite")?
+        + database_bytes(directory, "usage-summary.sqlite")?)
 }
 
 #[cfg(test)]
@@ -66,21 +66,27 @@ fn storage_info_reports_only_current_usage_database_files() {
     );
     assert!(!directory.exists());
     fs::create_dir_all(&directory).unwrap();
+    let archives = directory.join("usage-token-archives-v1");
+    fs::create_dir(&archives).unwrap();
+    fs::write(archives.join("2026-01-01-2026-01-02-all.json"), [0; 128]).unwrap();
+    fs::write(archives.join("notes.json"), [0; 256]).unwrap();
     for (name, size) in [
         ("usage-summary.sqlite", 4096),
         ("usage-summary.sqlite-wal", 32),
         ("usage-provider-cache.sqlite", 2048),
         ("usage-provider-cache.sqlite-shm", 64),
         ("usage-provider-cache.sqlite-journal", 16),
-        (TOKEN_SNAPSHOT_DB, 8192),
-        ("usage-token-snapshot.sqlite-wal", 1024),
+        (TOKEN_INDEX_DB, 8192),
+        ("usage-token-index.sqlite-wal", 1024),
+        ("usage-token-snapshot.sqlite", 512),
+        ("usage-index.sqlite", 8192),
         ("unrelated.sqlite", 1000),
     ] {
         fs::write(directory.join(name), vec![0; size]).unwrap();
     }
     let reported = storage_info(&home, &settings).unwrap();
-    assert_eq!(reported["bytes"], 15472);
-    assert_eq!(reported["indexBytes"], 9216);
+    assert_eq!(reported["bytes"], 15600);
+    assert_eq!(reported["indexBytes"], 9344);
     assert_eq!(
         storage_info(&temp.path().join("other-home"), &settings).unwrap()["bytes"],
         0
@@ -104,24 +110,18 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
     structured::query(&home, &options, query)
 }
 
-/// 复用本机用量历史的元数据快照，不读取工具输入输出正文。
 pub fn query_executions(codex_home: &Path, query: &Value) -> Value {
-    let Ok(home) = fs::canonicalize(codex_home) else {
-        return json!({"status":"unavailable","complete":false,"message":"本机会话目录尚不可用"});
-    };
-    structured::query_executions(&home, query)
+    match fs::canonicalize(codex_home) {
+        Ok(home) => structured::query_executions(&home, query),
+        Err(error) => json!({"status":"unavailable","complete":false,"message":error.to_string()}),
+    }
 }
 
-/// 只回读当前工具列表快照中已定位的调用，不枚举原会话正文。
 pub fn query_execution_detail(codex_home: &Path, query: &Value) -> Value {
-    let Ok(home) = fs::canonicalize(codex_home) else {
-        return json!({"status":"unavailable","message":"本机会话目录尚不可用"});
-    };
-    structured::execution_detail::query(
-        &home,
-        &codex_plus_core::paths::default_settings_path(),
-        query,
-    )
+    match fs::canonicalize(codex_home) {
+        Ok(home) => structured::query_execution_detail(&home, query),
+        Err(error) => json!({"status":"unavailable","message":error.to_string()}),
+    }
 }
 
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
@@ -476,32 +476,35 @@ impl Query {
     }
 
     fn accepts(&self, record: &Record) -> bool {
+        self.accepts_fields(
+            &record.session_id,
+            &record.turn_id,
+            record.model.as_deref(),
+            record.date,
+        )
+    }
+
+    fn accepts_fields(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        model: Option<&str>,
+        date: Option<NaiveDate>,
+    ) -> bool {
         !self
             .session_id
             .as_ref()
-            .is_some_and(|id| id != &record.session_id)
-            && !self
-                .turn_id
-                .as_ref()
-                .is_some_and(|id| id != &record.turn_id)
-            && !self
-                .from
-                .is_some_and(|from| record.date.is_none_or(|d| d < from))
-            && !self.to.is_some_and(|to| record.date.is_none_or(|d| d > to))
-            && !self
-                .model
-                .as_ref()
-                .is_some_and(|m| record.model.as_ref() != Some(m))
+            .is_some_and(|id| id != session_id)
+            && !self.turn_id.as_ref().is_some_and(|id| id != turn_id)
+            && !self.from.is_some_and(|from| date.is_none_or(|d| d < from))
+            && !self.to.is_some_and(|to| date.is_none_or(|d| d > to))
+            && !self.model.as_deref().is_some_and(|name| model != Some(name))
             && (self.search.is_empty()
-                || record
-                    .model
-                    .as_deref()
+                || model
                     .unwrap_or("")
                     .to_lowercase()
                     .contains(&self.search)
-                || record
-                    .date
-                    .is_some_and(|d| d.to_string().contains(&self.search)))
+                || date.is_some_and(|d| d.to_string().contains(&self.search)))
     }
 }
 
@@ -524,10 +527,7 @@ fn query_accepts_long_utf8_filters_up_to_the_request_limit() {
         ("turnId", format!("{identity}x")),
         ("search", format!("{search}x")),
     ] {
-        assert!(
-            Query::parse(&json!({(key):too_long}), today).is_none(),
-            "{key}"
-        );
+        assert!(Query::parse(&json!({(key):too_long}), today).is_none(), "{key}");
     }
 }
 
