@@ -127,6 +127,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppProxyRequestStatus: boolean;
   codexAppPasteFix: boolean;
   codexAppPromptArgs: boolean;
+  codexAppSlashSkillsBar: boolean;
   codexAppForceChineseLocale: boolean;
   codexAppThreadIdBadge: boolean;
   codexAppConversationView: boolean;

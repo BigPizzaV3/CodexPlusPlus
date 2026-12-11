@@ -318,6 +318,18 @@
       "descriptionEn": "When sending \"/prompts:name args\", replace $1…$9, $ARGUMENTS and $NAME (NAME=value) the way Codex CLI does, and refuse to send when an argument is missing; newly added prompt files work without a restart. The Codex app on its own only appends the arguments to the prompt."
     },
     {
+      "key": "codexAppSlashSkillsBar",
+      "group": "input",
+      "control": "bool",
+      "title": "斜杠触发 Skills 快捷条",
+      "description": "在输入框键入 / 时弹出已安装的 Skills 快捷条，点选后替换为 $skill。关闭后仅保留 Codex 原生斜杠菜单。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Slash-triggered Skills bar",
+      "descriptionEn": "Show a quick bar of installed Skills when typing / in the composer and insert $skill on click. Turn off to keep only Codex's native slash menu."
+    },
+    {
       "key": "codexAppForceChineseLocale",
       "builtin": "force-chinese-locale",
       "group": "appearance",

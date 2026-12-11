@@ -98,6 +98,7 @@ export const defaultSettings: BackendSettings = {
   codexAppProxyRequestStatus: true,
   codexAppPasteFix: false,
   codexAppPromptArgs: true,
+  codexAppSlashSkillsBar: true,
   codexAppForceChineseLocale: false,
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
