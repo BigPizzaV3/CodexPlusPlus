@@ -305,8 +305,8 @@ impl RequestEvidence {
     // 同一次完成请求跨格式重读：只补缺失的回执和缓存计数，不覆盖已知证据。
     fn merge_observation<'a>(&'a self, other: &Self) -> Option<std::borrow::Cow<'a, Self>> {
         use std::borrow::Cow;
-        if !self.valid_capture()
-            || !other.valid_capture()
+        if !self.valid_observation()
+            || !other.valid_observation()
             || self.id != other.id
             || self.thread_id != other.thread_id
             || self.model != other.model
@@ -374,26 +374,36 @@ impl RequestEvidence {
     }
 
     fn valid_request(&self) -> bool {
-        if self.id.is_empty()
-            || self.thread_id.is_empty()
-            || !self.agent.is_empty()
-            || !self.success
-            || self.state != "success"
-            || !(200..300).contains(&self.status_code)
-            || self
+        self.success
+            && self.state == "success"
+            && (200..300).contains(&self.status_code)
+            && self.valid_proxy_identity()
+    }
+
+    fn valid_proxy_identity(&self) -> bool {
+        !self.id.is_empty()
+            && !self.thread_id.is_empty()
+            && self.agent.is_empty()
+            && self
                 .attempts
                 .zip(self.auto_retries)
-                .is_none_or(|(attempts, retries)| attempts == 0 || retries >= attempts)
-            || self.started_at_ms <= 0
-            || self.timestamp_ms < self.started_at_ms
-        {
-            return false;
-        }
-        true
+                .is_some_and(|(attempts, retries)| retries < attempts)
+            && self.started_at_ms > 0
+            && self.timestamp_ms >= self.started_at_ms
     }
 
     fn valid_capture(&self) -> bool {
-        if !self.valid_request()
+        self.success && self.valid_observation()
+    }
+
+    fn valid_observation(&self) -> bool {
+        // 中断请求可能已有上游计量；留存原始事实，但不得用作成功回执。
+        let metered_failure = !self.success
+            && self.state == "failed"
+            && self.usage.is_some()
+            && self.final_response_evidence.is_none()
+            && self.final_response_id.is_none();
+        if !(self.valid_request() || metered_failure && self.valid_proxy_identity())
             || self.actual_model().is_none()
             || self
                 .final_response_id

@@ -48,7 +48,7 @@ fn stored_observation(data: &str, extra: Option<&str>) -> anyhow::Result<Option<
         return Ok(None);
     }
     apply_proxy_extra(&mut row, extra)?;
-    Ok(row.valid_capture().then_some(row))
+    Ok(row.valid_observation().then_some(row))
 }
 
 pub(super) struct Captured<T> {
@@ -730,7 +730,7 @@ impl ProviderCache {
                     .and_then(|saved| saved.merge_observation(row));
                 let denied = denied
                     || duplicates.contains(row.id.as_str())
-                    || !row.valid_capture()
+                    || !row.valid_observation()
                     || old.is_some() && merged.is_none();
                 let at = if row.timestamp_ms > 0 {
                     row.timestamp_ms
@@ -935,7 +935,7 @@ impl ProviderCache {
             let prior = current
                 .entry(&row.id)
                 .or_insert(std::borrow::Cow::Borrowed(row));
-            if !row.valid_capture() {
+            if !row.valid_observation() {
                 rejected.insert(row.id.clone());
             } else {
                 match prior.merge_observation(row) {

@@ -550,14 +550,16 @@ mod backend_recovery_tests {
         let padding = "p".repeat(64 * 1024);
         let mut log = File::create(&request_log).unwrap();
         for index in 0..40 {
+            let interrupted = index == 0;
             let row = json!({
                 "id": format!("request-{index}"), "threadId": "session-a",
                 "model": "model-a", "upstreamModel": "model-a",
                 "relayId": "supplier-a", "relayName": "Supplier A",
-                "success": true, "state": "success", "statusCode": 200,
+                "success": !interrupted, "state": if interrupted { "failed" } else { "success" },
+                "statusCode": 200,
                 "startedAtMs": at - 100, "timestampMs": at,
                 "attempts": 1, "autoRetries": 0, "appendedAtMs": at + index,
-                "usage": {"inputTokens": 100, "outputTokens": 10, "cachedTokens": 20},
+                "usage": {"inputTokens": 100, "outputTokens": 10, "cachedTokens": 20, "cachedTokensKnown": true},
                 "displayOnly": padding
             });
             writeln!(log, "{row}").unwrap();
@@ -585,6 +587,14 @@ mod backend_recovery_tests {
         assert_eq!(count(), 40);
         let rejected: i64 = db.query_row("SELECT count(*) FROM rejected_proxy_ids", [], |row| row.get(0)).unwrap();
         assert_eq!(rejected, 0);
+        let saved = collector.cache.captured_proxy("session-a", at, at).unwrap();
+        let interrupted = saved.rows.iter().find(|row| row.id == "request-0").unwrap();
+        assert_eq!(interrupted.state, "failed");
+        assert_eq!(interrupted.relay_id, "supplier-a");
+        assert_eq!(interrupted.usage.unwrap().input_tokens, Some(100));
+        assert_eq!(interrupted.usage.unwrap().output_tokens, Some(10));
+        assert_eq!(interrupted.known_cached(), Some(20));
+        assert!(!interrupted.valid_capture(), "metered failure is not a successful receipt");
     }
 
     #[test]
