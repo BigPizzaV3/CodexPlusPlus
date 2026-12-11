@@ -295,6 +295,27 @@ async fn enter_switch_and_exit_move_messages_between_focus_and_the_old_mode() {
 }
 
 #[tokio::test]
+async fn clearing_configured_work_dir_does_not_reuse_the_directory_from_startup() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge();
+    fixture.settings.set_defaults(crate::connect::SessionDefaults {
+        model: String::new(),
+        reasoning_effort: String::new(),
+        project_id: String::new(),
+        work_dir: String::new(),
+        sandbox: "read-only".into(),
+        default_mode: "jiajia".into(),
+        push_to_weixin: false,
+    });
+
+    say(&bridge, "me", "/new").await;
+    let state = fixture.sessions.lock();
+    assert_eq!(state.created.len(), 1);
+    assert!(state.created[0].0.is_empty());
+    assert_eq!(state.created_projects, [None]);
+}
+
+#[tokio::test]
 async fn new_session_picks_explicit_directory_without_assigning_a_project() {
     let fixture = Fixture::new().await;
     let cwd = fixture.add_login_thread();
