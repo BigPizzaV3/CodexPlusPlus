@@ -131,7 +131,10 @@ const HELPER_BIND_RETRY_INTERVAL_MS: u64 = 200;
 /// （实测约 92 秒），于是 Codex 根本没监听调试端口时，启动器会空转三个多小时，
 /// 期间界面上一直停在「启动中」。改成按总时长收敛：预算耗尽即判失败并降级，
 /// 由上层写入 `running_degraded` 让用户知道增强没生效。
-const INJECTION_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+///
+/// 150 秒是给包上下文启动留的余量：慢机上「端口已监听」到「CDP 出现主页面」
+/// 实测可到 90 秒以上（#3559），90 秒会在页面刚挂上时耗尽预算。
+const INJECTION_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(150);
 const INJECTION_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 /// 两次注入尝试之间的间隔；失败很快时用它避免忙等。
 const INJECTION_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -7535,19 +7538,39 @@ async fn launch_packaged_main_in_package_context(
         } else {
             "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后"
         };
+        let host_state = match activation.port_ready_in_host {
+            Some(true) => "曾可连接",
+            Some(false) => "始终不可连接",
+            None => "状态未知",
+        };
+        let observation = crate::packaged_launch::package_context_launch_observation(
+            codex_pids_new_in_host.as_deref(),
+            wrapper_trace.is_some(),
+        );
+        // 端口在宿主里已确认可连接，只是 CDP 主页面还没挂上：这是慢机冷启动，
+        // 不是启动失败。返回 Ok 让 ensure_injection 用注入预算继续等页面；
+        // 否则直接 bail 会让页面正常但拓展为零（#3559 后续）。
+        if activation.port_ready_in_host == Some(true) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.packaged_context_ready_degraded",
+                serde_json::json!({
+                    "app_user_model_id": app_user_model_id,
+                    "debug_port": debug_port,
+                    "ready_timeout_secs": ready_timeout.as_secs(),
+                    "port_ready_in_host": activation.port_ready_in_host,
+                    "message": format!(
+                        "{prefix} {} 秒内 CDP 主页面仍未就绪（宿主内端口{host_state}，{observation}，当前 Codex 进程 {} 个）；转入 ensure_injection 继续等待页面",
+                        ready_timeout.as_secs(),
+                        codex_pids_after.len()
+                    ),
+                }),
+            );
+            return Ok(discovered_pid);
+        }
         anyhow::bail!(
             "{prefix} {} 秒内调试端口 {debug_port} 仍未就绪\
-             （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
+             （宿主内端口{host_state}，{observation}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
             ready_timeout.as_secs(),
-            match activation.port_ready_in_host {
-                Some(true) => "曾可连接",
-                Some(false) => "始终不可连接",
-                None => "状态未知",
-            },
-            crate::packaged_launch::package_context_launch_observation(
-                codex_pids_new_in_host.as_deref(),
-                wrapper_trace.is_some(),
-            ),
             codex_pids_after.len()
         );
     }
