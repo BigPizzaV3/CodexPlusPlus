@@ -4,7 +4,7 @@ use super::{
     scan::{RECLAIM_BATCH, Scan},
     store::{
         Store,
-        archive::{ArchiveKey, Recovered},
+        archive::{ArchiveKey, Recovered, archive_cache_bytes, prune_cache},
         executions::{DetailQuery, ExecutionQuery},
         projection::{ArchiveAnswer, classification_lookback_ms},
     },
@@ -156,7 +156,7 @@ impl Runtime {
             return Ok(None);
         }
         let budget = STORAGE_BUDGET;
-        let used = index_database_bytes(&self.storage)?;
+        let used = working_index_bytes(&self.storage)?;
         if used == 0 || used >= budget {
             return Ok(None);
         }
@@ -513,6 +513,7 @@ impl Runtime {
             .pragma_query_value(None, "page_size", |row| row.get(0))?;
         // 给 WAL 留出余量；降低上限不能瞬间收缩已分配的主库。
         let page_limit = budget * 3 / 4 / page_size;
+        prune_cache(&self.storage, archive_cache_allowance(&self.storage, budget)?)?;
         let within_budget = checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
         let (allocated, free) = allocated_pages(&store.db)?;
         if !within_budget || allocated - free >= page_limit || self.retry_full {
@@ -585,8 +586,16 @@ fn index_database_bytes(storage: &Path) -> Result<u64> {
     Ok(used)
 }
 
+fn working_index_bytes(storage: &Path) -> Result<u64> {
+    Ok(index_database_bytes(storage)? + archive_cache_bytes(storage)?)
+}
+
+fn archive_cache_allowance(storage: &Path, budget: u64) -> Result<u64> {
+    Ok((budget / 4).min(budget.saturating_sub(index_database_bytes(storage)?)))
+}
+
 fn checkpoint_if_over_budget(db: &Connection, storage: &Path, budget: u64) -> Result<bool> {
-    if index_database_bytes(storage)? >= budget {
+    if working_index_bytes(storage)? >= budget {
         let (busy, _, _): (i64, i64, i64) =
             db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -595,7 +604,7 @@ fn checkpoint_if_over_budget(db: &Connection, storage: &Path, budget: u64) -> Re
             busy == 0,
             "usage index working budget exhausted (WAL reader active)"
         );
-        return Ok(index_database_bytes(storage)? < budget);
+        return Ok(working_index_bytes(storage)? < budget);
     }
     Ok(true)
 }
@@ -756,8 +765,13 @@ pub(in super::super) fn recover_archive(
             Some((cached, Ok(recovered))) if cached == &key => recovered.reuse(&db, &key)?,
             _ => None,
         };
+        let reused = match reused {
+            Some(recovered) => Some((key.clone(), recovered)),
+            None => Recovered::load_for(&db, storage, &key)?,
+        };
+        let needs_save = reused.is_none();
         let (covered, mut recovered) = if let Some(recovered) = reused {
-            (key.clone(), recovered)
+            recovered
         } else {
             let mut replay = key.replay(&db, home, snapshot.provider_names.clone())?;
             loop {
@@ -768,7 +782,7 @@ pub(in super::super) fn recover_archive(
                 if replay.step()? {
                     break (key.clone(), replay.finish(&db)?);
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::yield_now();
             }
         };
         ensure!(
@@ -784,6 +798,13 @@ pub(in super::super) fn recover_archive(
             )
             .map_err(|error| format!("{error:#}")),
         );
+        if needs_save {
+            let save = archive_cache_allowance(storage, STORAGE_BUDGET)
+                .and_then(|cache_budget| recovered.save(&key, storage, cache_budget));
+            if let Err(error) = save {
+                eprintln!("Usage archive cache write failed: {error:#}");
+            }
+        }
         Ok((covered, recovered))
     })()
     .map_err(|error| format!("{error:#}"));

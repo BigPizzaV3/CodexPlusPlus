@@ -584,6 +584,19 @@ fn history_route_recovers_cold_archive_and_rejects_a_cached_result_after_source_
         "complete"
     );
     let cache = homes().lock().unwrap()[&home].clone();
+    let raw_cache = fs::read_dir(
+        cache
+            .lock()
+            .unwrap()
+            .storage
+            .join("usage-token-archives-v1"),
+    )
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap()
+    .path();
+    let raw_modified = fs::metadata(&raw_cache).unwrap().modified().unwrap();
     cache.lock().unwrap().archive.results[0].0 = Instant::now() - Duration::from_secs(301);
     let older = read();
     assert_eq!(older["archiveRecovery"]["status"], "complete");
@@ -619,6 +632,10 @@ fn history_route_recovers_cold_archive_and_rejects_a_cached_result_after_source_
         confirmed = read();
     }
     assert_eq!(supplier(&confirmed), "archive-fixture");
+    assert_eq!(
+        fs::metadata(&raw_cache).unwrap().modified().unwrap(),
+        raw_modified
+    );
     assert_eq!(
         confirmed["scopedUsage"]["days"][0]["usage"],
         recovered["scopedUsage"]["days"][0]["usage"]
@@ -669,6 +686,10 @@ fn history_route_recovers_cold_archive_and_rejects_a_cached_result_after_source_
         await_archive(&read_other)["scopedUsage"]["days"],
         other["scopedUsage"]["days"]
     );
+    assert_eq!(
+        fs::metadata(&raw_cache).unwrap().modified().unwrap(),
+        raw_modified
+    );
 
     fs::remove_file(&evidence).unwrap();
     let mut withdrawn = read();
@@ -685,6 +706,10 @@ fn history_route_recovers_cold_archive_and_rejects_a_cached_result_after_source_
     assert_eq!(
         withdrawn["scopedUsage"]["days"][0]["usage"],
         confirmed["scopedUsage"]["days"][0]["usage"]
+    );
+    assert_eq!(
+        fs::metadata(&raw_cache).unwrap().modified().unwrap(),
+        raw_modified
     );
     clear(&home);
     settled(&home, &settings, &options);

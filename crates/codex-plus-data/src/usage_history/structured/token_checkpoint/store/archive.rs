@@ -1,15 +1,26 @@
 use super::{
-    super::{Checkpoint, SourceStamp, historical::EvidenceOverlay},
+    super::{Checkpoint, Observation, SourceStamp, historical::EvidenceOverlay},
     decode_path,
 };
 use crate::usage_history::structured::{
-    FileState, Index, Snapshot, UsageEvent, index_budget::Budget, terminal_receipts,
+    FileState, Index, Snapshot, UsageEvent,
+    index_budget::{Budget, Usage},
+    terminal_receipts,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, params};
+use serde::ser::{SerializeSeq, Serializer};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+const ARCHIVE_CACHE: &str = "usage-token-archive-v1.json";
+const ARCHIVE_CACHE_DIR: &str = "usage-token-archives-v1";
+const MAX_ARCHIVE_CACHES: usize = 128;
+const ARCHIVE_CACHE_HEADER: &[u8] = b"2\n";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::usage_history::structured) struct ArchiveKey {
@@ -25,6 +36,26 @@ impl ArchiveKey {
 
     fn scope(&self) -> Option<HashSet<String>> {
         self.session.as_ref().map(|id| [id.clone()].into())
+    }
+
+    fn cache_name(&self) -> String {
+        format!(
+            "{}-{}-{}.json",
+            self.first,
+            self.end,
+            self.session.as_deref().unwrap_or("all")
+        )
+    }
+
+    fn from_cache_name(name: &str) -> Option<Self> {
+        let (first, rest) = name.strip_suffix(".json")?.split_at_checked(10)?;
+        let (end, session) = rest.strip_prefix('-')?.split_at_checked(10)?;
+        let session = match session.strip_prefix('-')? {
+            "all" => None,
+            id => Some(super::super::super::super::normalize_session_id(id)?),
+        };
+        let (first, end) = (first.parse().ok()?, end.parse().ok()?);
+        (first < end).then_some(Self { first, end, session })
     }
 
     fn committed_sources(&self, read: &Connection) -> Result<Vec<Source>> {
@@ -54,6 +85,83 @@ impl ArchiveKey {
     }
 }
 
+struct CacheFile {
+    path: PathBuf,
+    metadata: Metadata,
+    key: Option<ArchiveKey>,
+}
+
+fn cache_files(storage: &Path) -> Result<Vec<CacheFile>> {
+    let mut files = Vec::new();
+    let legacy = storage.join(ARCHIVE_CACHE);
+    match fs::symlink_metadata(&legacy) {
+        Ok(metadata) if metadata.is_file() => files.push(CacheFile {
+            path: legacy,
+            metadata,
+            key: None,
+        }),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let path = storage.join(ARCHIVE_CACHE_DIR);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "archive cache path is not a directory"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(error.into()),
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let Some(key) = entry.file_name().to_str().and_then(ArchiveKey::from_cache_name) else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => files.push(CacheFile {
+                path: entry.path(),
+                metadata,
+                key: Some(key),
+            }),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(files)
+}
+
+pub(in crate::usage_history) fn archive_cache_bytes(storage: &Path) -> Result<u64> {
+    Ok(cache_files(storage)?.iter().map(|file| file.metadata.len()).sum())
+}
+
+pub(in crate::usage_history::structured::token_checkpoint) fn prune_cache(
+    storage: &Path,
+    bytes_limit: u64,
+) -> Result<()> {
+    let mut files = cache_files(storage)?;
+    let mut bytes: u64 = files.iter().map(|file| file.metadata.len()).sum();
+    if bytes <= bytes_limit && files.len() <= MAX_ARCHIVE_CACHES {
+        return Ok(());
+    }
+    let mut by_age = files
+        .drain(..)
+        .map(|file| Ok((file.metadata.modified()?, file.path, file.metadata.len())))
+        .collect::<io::Result<Vec<_>>>()?;
+    by_age.sort_unstable();
+    let excess = by_age.len().saturating_sub(MAX_ARCHIVE_CACHES);
+    for (index, (_, path, len)) in by_age.into_iter().enumerate() {
+        if index >= excess && bytes <= bytes_limit {
+            break;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        bytes -= len;
+    }
+    Ok(())
+}
+
 pub(in crate::usage_history::structured) struct Recovered {
     revision: i64,
     sources: Vec<Source>,
@@ -78,6 +186,113 @@ impl Recovered {
                 Ok(overlay) => overlay.heap_bytes(),
                 Err(error) => error.capacity(),
             })
+    }
+
+    pub(in crate::usage_history::structured::token_checkpoint) fn save(
+        &self,
+        key: &ArchiveKey,
+        storage: &Path,
+        cache_budget: u64,
+    ) -> Result<()> {
+        if cache_budget == 0 {
+            return Ok(());
+        }
+        let directory = storage.join(ARCHIVE_CACHE_DIR);
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join(key.cache_name());
+        codex_plus_core::settings::atomic_write_with(&path, |file| {
+            let mut output = BufWriter::new(file);
+            output.write_all(ARCHIVE_CACHE_HEADER)?;
+            serde_json::to_writer(
+                &mut output,
+                &(key.first.to_string(), key.end.to_string(), &key.session, &self.sources),
+            )?;
+            output.write_all(b"\n")?;
+            let mut serializer = serde_json::Serializer::new(&mut output);
+            let mut events = serializer.serialize_seq(Some(self.events.len()))?;
+            for event in &self.events {
+                events.serialize_element(&(event.id, &event.session, Observation::capture(event)))?;
+            }
+            events.end()?;
+            output.flush()
+        })?;
+        if fs::metadata(&path)?.len() > cache_budget {
+            fs::remove_file(path)?;
+            return Ok(());
+        }
+        prune_cache(storage, cache_budget)
+    }
+
+    pub(in crate::usage_history::structured::token_checkpoint) fn load_for(
+        db: &Connection,
+        storage: &Path,
+        requested: &ArchiveKey,
+    ) -> Result<Option<(ArchiveKey, Self)>> {
+        let exact = storage.join(ARCHIVE_CACHE_DIR).join(requested.cache_name());
+        match Self::load_file(db, &exact) {
+            Ok(Some((key, answer))) if &key == requested => return Ok(Some((key, answer))),
+            Ok(_) => {}
+            Err(error) => eprintln!("Usage archive cache restore failed: {error:#}"),
+        }
+        let mut paths: Vec<_> = cache_files(storage)?
+            .into_iter()
+            .filter_map(|file| {
+                let key = file.key?;
+                (file.path != exact && key.contains(requested))
+                    .then_some(((key.end - key.first).num_days(), file.path))
+            })
+            .collect();
+        // 精确命中直接读；只有找覆盖区间时才枚举缓存。
+        paths.sort_unstable();
+        let legacy = storage.join(ARCHIVE_CACHE);
+        for path in paths.into_iter().map(|(_, path)| path).chain([legacy]) {
+            match Self::load_file(db, &path) {
+                Ok(Some((key, answer))) if key.contains(requested) => return Ok(Some((key, answer))),
+                Ok(_) => {}
+                Err(error) => eprintln!("Usage archive cache restore failed: {error:#}"),
+            }
+        }
+        Ok(None)
+    }
+
+    fn load_file(db: &Connection, path: &Path) -> Result<Option<(ArchiveKey, Self)>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut input = BufReader::new(file);
+        if input.fill_buf()?.starts_with(ARCHIVE_CACHE_HEADER) {
+            input.consume(ARCHIVE_CACHE_HEADER.len());
+            let mut header = String::new();
+            input.read_line(&mut header)?;
+            let (first, end, session, sources): (String, String, Option<String>, Vec<Source>) =
+                serde_json::from_str(&header)?;
+            let key = ArchiveKey { first: first.parse()?, end: end.parse()?, session };
+            let read = db.unchecked_transaction()?;
+            let revision = read.query_row("SELECT revision FROM token_revision", [], |row| row.get(0))?;
+            let mut recovered = Self { revision, sources, events: Vec::new(), evidence: None };
+            // 冷加载先核对已提交游标和源文件，再解码事件正文。
+            let current = recovered.sources == key.committed_sources(&read)?
+                && recovered.is_current(&read, revision, &key)?;
+            read.commit()?;
+            if current {
+                let events: Vec<([u8; 32], String, Observation)> = serde_json::from_reader(input)?;
+                recovered.events = events
+                    .into_iter()
+                    .map(|(id, session, observation)| observation.into_event(id, session))
+                    .collect::<Result<_>>()?;
+                return Ok(Some((key, recovered)));
+            }
+        }
+        // 旧格式或来源已变化：只淘汰可重建的副本。
+        drop(input);
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(None)
     }
 
     pub(in crate::usage_history::structured::token_checkpoint) fn reuse(
@@ -120,7 +335,31 @@ impl Recovered {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[test]
+fn pruning_removes_only_rebuildable_archive_cache_files() {
+    let storage = tempfile::tempdir().unwrap();
+    let directory = storage.path().join(ARCHIVE_CACHE_DIR);
+    fs::create_dir(&directory).unwrap();
+    for range in [
+        "2026-01-01-2026-01-02-all.json",
+        "2026-01-02-2026-01-03-all.json",
+    ] {
+        fs::write(directory.join(range), [0; 64]).unwrap();
+    }
+    let unrelated = directory.join("notes.json");
+    fs::write(&unrelated, [0; 128]).unwrap();
+    let original = storage.path().join("usage-token-snapshot.sqlite");
+    fs::write(&original, [0; 128]).unwrap();
+    assert_eq!(archive_cache_bytes(storage.path()).unwrap(), 128);
+    prune_cache(storage.path(), 64).unwrap();
+    assert_eq!(archive_cache_bytes(storage.path()).unwrap(), 64);
+    prune_cache(storage.path(), 0).unwrap();
+    assert_eq!(archive_cache_bytes(storage.path()).unwrap(), 0);
+    assert!(unrelated.exists());
+    assert!(original.exists());
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Source {
     path: PathBuf,
     revision: i64,
@@ -239,50 +478,53 @@ impl Replay {
         })
     }
 
-    /// Processes one source at a time using the same budgeted parser as ingestion.
+    /// Processes sources within one shared read budget using the ingestion parser.
     pub(in crate::usage_history::structured::token_checkpoint) fn step(&mut self) -> Result<bool> {
-        let Some(source) = self.sources.get(self.next_source) else {
-            return Ok(true);
-        };
-        ensure!(
-            FileState::source_stamp(&source.path)? == source.stamp,
-            "archive source changed before replay completed"
-        );
         let mut budget = Budget::new(self.index.files.values());
         budget.activity_limit = 0;
-        let allowance = (budget.read_left, budget.source_left);
-        let offset = self.current.offset;
-        let (complete, replaced) =
-            self.current
-                .read_source_batch(&source.path, NaiveDate::MIN, &mut budget)?;
-        ensure!(
-            complete
-                || self.current.offset > offset
-                || allowance != (budget.read_left, budget.source_left),
-            "archive replay could not advance within its budget"
-        );
-        ensure!(
-            !replaced
-                && self.current.stamp == Some(source.stamp)
-                && self.current.offset <= source.offset,
-            "archive replay exceeded its committed source"
-        );
-        if !complete {
-            return Ok(false);
+        while let Some(source) = self.sources.get(self.next_source) {
+            ensure!(
+                FileState::source_stamp(&source.path)? == source.stamp,
+                "archive source changed before replay completed"
+            );
+            let allowance = (budget.read_left, budget.source_left);
+            let offset = self.current.offset;
+            let (complete, replaced) =
+                self.current
+                    .read_source_batch(&source.path, NaiveDate::MIN, &mut budget)?;
+            ensure!(
+                complete
+                    || self.current.offset > offset
+                    || allowance != (budget.read_left, budget.source_left),
+                "archive replay could not advance within its budget"
+            );
+            ensure!(
+                !replaced
+                    && self.current.stamp == Some(source.stamp)
+                    && self.current.offset <= source.offset,
+                "archive replay exceeded its committed source"
+            );
+            if !complete {
+                return Ok(false);
+            }
+            ensure!(
+                self.current.offset == source.offset
+                    && self.current.session == source.session
+                    && !self.current.invalid_counts
+                    && !self.current.identity_conflict
+                    && self.current.issues == 0,
+                "archive replay differs from the committed source checkpoint"
+            );
+            let state = std::mem::take(&mut self.current);
+            budget.replace(Usage::default(), Usage::of(&state));
+            self.index.files.insert(source.path.clone(), state);
+            self.next_source += 1;
+            if self.next_source < self.sources.len() && !budget.can_open(&self.current) {
+                // 已完成的来源计入内存配额；下一轮才刷新 I/O 预算。
+                return Ok(false);
+            }
         }
-        ensure!(
-            self.current.offset == source.offset
-                && self.current.session == source.session
-                && !self.current.invalid_counts
-                && !self.current.identity_conflict
-                && self.current.issues == 0,
-            "archive replay differs from the committed source checkpoint"
-        );
-        self.index
-            .files
-            .insert(source.path.clone(), std::mem::take(&mut self.current));
-        self.next_source += 1;
-        Ok(self.next_source == self.sources.len())
+        Ok(true)
     }
 
     pub(in crate::usage_history::structured::token_checkpoint) fn finish(
@@ -455,6 +697,47 @@ mod tests {
     }
 
     #[test]
+    fn stale_archive_cache_is_removed_before_the_next_covered_query() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let archived = home.join("archived_sessions");
+        fs::create_dir(&archived)?;
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let original = archived.join("rollout-cached.jsonl");
+        let log = session_log(SESSION, day, "");
+        fs::write(&original, &log)?;
+        let storage = home.join("index");
+        let mut store = Store::open(Connection::open_in_memory()?)?;
+        assert!(Scan::default()
+            .round(&mut store, &home, day, &BTreeMap::new(), 1 << 20)
+            .complete);
+        let key = ArchiveKey {
+            first: day,
+            end: day.succ_opt().unwrap(),
+            session: None,
+        };
+        let mut replay = key.replay(&store.db, &home, BTreeMap::new())?;
+        assert!(replay.step()?);
+        let recovered = replay.finish(&store.db)?;
+        recovered.save(&key, &storage, 16 << 20)?;
+        assert!(Recovered::load_for(&store.db, &storage, &key)?.is_some());
+        assert!(archive_cache_bytes(&storage)? > 0);
+
+        fs::write(&original, format!("{log}\n"))?;
+        let path = storage.join(ARCHIVE_CACHE_DIR).join(key.cache_name());
+        let cached = fs::read_to_string(&path)?;
+        let (_, body) = cached.split_once('\n').unwrap();
+        let (header, _) = body.split_once('\n').unwrap();
+        fs::write(&path, format!("2\n{header}\ninvalid event payload"))?;
+        assert!(Recovered::load_file(&store.db, &path)?.is_none());
+        assert!(Recovered::load_for(&store.db, &storage, &key)?.is_none());
+        assert_eq!(archive_cache_bytes(&storage)?, 0);
+        assert!(original.is_file());
+        assert!(Recovered::load_for(&store.db, &storage, &key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn archive_replays_settled_events_alongside_unresolved_counts() -> Result<()> {
         use crate::usage_history::Query;
 
@@ -533,6 +816,12 @@ mod tests {
                     "total_token_usage":{"input_tokens":10*n,"cached_input_tokens":0,"output_tokens":n}}}})
             )?;
         }
+        // 多个来源可在一轮内读完，但整批超过同一 I/O 预算。
+        writeln!(
+            body,
+            "{}",
+            json!({"type":"response_item","payload":{"type":"message","content":"x".repeat(64 * 1024)}})
+        )?;
         for n in 0..SOURCE_COUNT {
             let id = format!("00000000-0000-4000-8000-{n:012x}");
             let header =
@@ -561,6 +850,8 @@ mod tests {
         let mut replay = key.replay(&store.db, &home, names)?;
         assert_eq!(replay.sources.len(), SOURCE_COUNT);
         assert!(!replay.step()?);
+        let next_source = replay.next_source;
+        assert!(next_source > 1 && next_source < SOURCE_COUNT);
         let used = replay.index.files.values().next().unwrap().retained_charge;
         replay
             .index
@@ -576,7 +867,7 @@ mod tests {
                 .to_string()
                 .contains("could not advance within its budget")
         );
-        assert_eq!(replay.next_source, 1);
+        assert_eq!(replay.next_source, next_source);
         replay
             .index
             .files
@@ -949,6 +1240,105 @@ mod tests {
     }
 
     #[test]
+    fn archive_settles_a_pending_continuation_after_its_prefix_is_recovered() -> Result<()> {
+        use crate::usage_history::Query;
+
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions)?;
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let cutoff = day.succ_opt().unwrap();
+        let physical = "00000000-0000-4000-8000-000000000133";
+        let previous = stamp(day.pred_opt().unwrap(), 12).to_rfc3339();
+        let current = stamp(day, 12).to_rfc3339();
+        let envelope = |kind, time: &str, ordinal, payload| {
+            json!({"type":kind,"timestamp":time,"ordinal":ordinal,"payload":payload})
+        };
+        let tokens = |scale| {
+            json!({
+                "input_tokens": 100 * scale, "cached_input_tokens": 20 * scale,
+                "output_tokens": 10 * scale, "total_tokens": 110 * scale
+            })
+        };
+        let count = |time: &str, ordinal, scale| {
+            envelope(
+                "event_msg", time, ordinal, json!({
+                    "type":"token_count","info":{
+                        "total_token_usage":tokens(scale),"last_token_usage":tokens(1)
+                    }
+                }),
+            )
+        };
+        let header = json!({"id":SESSION,"history_mode":"paginated","model_provider":"custom"});
+        let base = format!("{}\n{}\n",
+            envelope("session_meta", &previous, 0, header.clone()), count(&previous, 1, 1));
+        let mut continuation = header;
+        continuation["history_base"] = json!({
+            "thread_id":physical,"end_ordinal_exclusive":2,"end_byte_offset":base.len()
+        });
+        let child = [
+            envelope("session_meta", &current, 2, continuation),
+            envelope("turn_context", &current, 3, json!({"turn_id":"fixture","model":"gpt-fixture"})),
+            envelope("token_usage_record", &current, 4, json!({
+                "thread_id":SESSION,"turn_id":"fixture","response_id":"resp_fixture",
+                "usage":tokens(1),"thread_token_usage":tokens(2)
+            })),
+            count(&current, 5, 2),
+            count(&stamp(day, 13).to_rfc3339(), 6, 3),
+        ];
+        fs::write(
+            sessions.join("rollout-child.jsonl"),
+            child.iter().map(|line| format!("{line}\n")).collect::<String>(),
+        )?;
+
+        let mut store = Store::open(Connection::open_in_memory()?)?;
+        let mut scan = Scan::default();
+        let names = BTreeMap::new();
+        assert!(scan.round(&mut store, &home, day, &names, 1 << 20).complete);
+        store.advance_retention(cutoff)?;
+        assert_eq!(store.reclaim_expired_details(8)?, 2);
+        fs::write(sessions.join(format!("rollout-base-{physical}.jsonl")), base)?;
+        assert!(scan.round(&mut store, &home, cutoff, &names, 1 << 20).complete);
+
+        let request = json!({"startAt":stamp(day, 0).timestamp_millis(),
+            "endAt":stamp(cutoff, 0).timestamp_millis(),"includeTrend":true});
+        let query = Query::parse(&request, cutoff).unwrap();
+        let (before, key) = Store::read_response_with_archive(
+            &mut store.db, &query, &request, None, &names, None, None,
+        )?;
+        assert_eq!(before["days"][0]["recordCount"], 1);
+        assert_eq!(before["countStatus"]["uncertainEvents"], 1);
+        let key = key.unwrap();
+        let mut replay = key.replay(&store.db, &home, names.clone())?;
+        assert!(replay.step()?);
+        let mut answer = (key, Ok(replay.finish(&store.db)?));
+        let (after, _) = Store::read_response_with_archive(
+            &mut store.db, &query, &request, None, &names, Some(&answer), None,
+        )?;
+        assert_eq!(after["days"][0]["recordCount"], 2);
+        assert_eq!(after["days"][0]["usage"]["totalTokens"], 220);
+        assert_eq!(after["countStatus"]["uncertainEvents"], 0);
+        assert_eq!(after["trend"]["buckets"].as_array().unwrap().len(), 48);
+
+        answer
+            .1
+            .as_mut()
+            .unwrap()
+            .events
+            .iter_mut()
+            .find(|event| !event.has_file_baseline)
+            .unwrap()
+            .native_response_id = None;
+        let (unproven, _) = Store::read_response_with_archive(
+            &mut store.db, &query, &request, None, &names, Some(&answer), None,
+        )?;
+        assert_eq!(unproven["days"], before["days"]);
+        assert!(unproven["trend"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn cold_archive_replays_compressed_and_plain_copies_without_touching_the_index() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap();
@@ -1153,7 +1543,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay.sources.len(), 2);
-        assert!(!replay.step().unwrap());
         assert!(replay.step().unwrap());
         let events = replay.finish(&store.db).unwrap().events;
         assert_eq!(events.len(), 1);
