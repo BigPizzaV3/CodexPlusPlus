@@ -4681,27 +4681,46 @@ pub(crate) fn atomic_write_stream(
     // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
     // 链接被悄悄断开，dotfiles 里的原文件不再更新。
     let resolved = resolve_symlink_target(path);
-    let path = resolved.as_deref().unwrap_or(path);
-    if let Some(parent) = path.parent() {
+    let target = resolved.as_deref().unwrap_or(path);
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
     // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(path) {
+    let existing_permissions = match fs::metadata(target) {
         Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", path.display()));
+                .with_context(|| format!("failed to read permissions for {}", target.display()));
         }
     };
-    let temp_path = temp_path_for(path);
+    let temp_path = temp_path_for(target);
     let write_result = (|| -> std::io::Result<()> {
         let mut temp_file = File::create(&temp_path)?;
         #[cfg(windows)]
-        if _preserve_windows_dacl {
-            copy_file_dacl(path, &temp_path)?;
+        if _preserve_windows_dacl && let Err(error) = copy_file_dacl(target, &temp_path) {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+            // 只有卷明确不支持持久 ACL 时，才允许不复制权限。
+            const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+            let mut flags = 0;
+            let volume = unsafe {
+                GetVolumeInformationByHandleW(
+                    HANDLE(temp_file.as_raw_handle()),
+                    None,
+                    None,
+                    None,
+                    Some(&mut flags),
+                    None,
+                )
+            };
+            if volume.is_err() || flags & FILE_PERSISTENT_ACLS != 0 {
+                return Err(error);
+            }
         }
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
@@ -4718,12 +4737,12 @@ pub(crate) fn atomic_write_stream(
         return Err(error)
             .with_context(|| format!("failed to write temp file {}", temp_path.display()));
     }
-    if let Err(error) = replace_file(&temp_path, path) {
+    if let Err(error) = replace_file(&temp_path, target) {
         let _ = fs::remove_file(&temp_path);
         return Err(error).with_context(|| {
             format!(
                 "failed to replace {} with {}",
-                path.display(),
+                target.display(),
                 temp_path.display()
             )
         });
@@ -4989,6 +5008,19 @@ mod tests {
             .map(|entry| entry.file_name()).collect();
         assert_eq!(leftovers.len(), 1, "链接所在目录不应残留临时文件：{leftovers:?}");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_aborts_before_staging_if_the_dacl_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("removed-request-log.jsonl");
+
+        let result = atomic_write_stream(&target, |_| panic!("staged data without DACL"), true);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
     /// 每次新建一个随机命名的空目录。不能用「进程号 + 计数器」命名：目录不会删除，
     /// 进程号复用后会撞上上次留下的 settings.json，保存时报 settings_revision_conflict。
     fn temp_dir() -> std::path::PathBuf {
