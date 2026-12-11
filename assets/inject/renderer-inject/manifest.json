@@ -123,7 +123,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2105
+      "lines": 2114
     },
     {
       "name": "71-model-picker-groups.js",
@@ -188,7 +188,7 @@
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1195
+      "lines": 1217
     },
     {
       "name": "92-extension-host.js",

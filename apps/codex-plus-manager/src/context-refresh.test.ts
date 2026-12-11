@@ -605,4 +605,40 @@ describe("runtime context refresh", () => {
     mismatched.api.note("thread/resume", mismatchParams, { ...mismatched.snapshot, model: "other" }, "local");
     assert.equal(mismatched.context.window.__codexPlusThreadContexts?.size ?? 0, 0);
   });
+
+  it("records forked thread context on the new thread id so its first turn skips unloading (#3615)", async () => {
+    const env = runtime();
+    env.state.unloadPolls = Infinity;
+    const forkParams = await env.api.prepare("thread/fork", { threadId: "parent-thread", model: "selected" }, "local");
+    assert.equal(forkParams.config?.model_context_window, 131072);
+    env.api.note("thread/fork", forkParams, { thread: { id: "side-thread" } }, "local");
+    assert.equal(env.context.window.__codexPlusThreadContexts?.get("side-thread"), '["native",131072,117964]');
+    assert.equal(env.context.window.__codexPlusThreadContexts?.has("parent-thread"), false);
+
+    env.calls.length = 0;
+    const refreshed = await env.api.refresh(
+      env.client,
+      env.send,
+      "turn/start",
+      { threadId: "side-thread", model: "selected" },
+      {},
+    );
+    assert.equal(refreshed, null);
+    assert.equal(env.calls.length, 0);
+  });
+
+  it("inherits parent context signature on experimentalPredictionMode fork without injecting config (#3615)", async () => {
+    const env = runtime();
+    env.context.window.__codexPlusThreadContexts = new Map([["parent-thread", '["native",131072,117964]']]);
+    const raw: { threadId: string; experimentalPredictionMode: boolean; model: string; config?: unknown } = {
+      threadId: "parent-thread",
+      experimentalPredictionMode: true,
+      model: "selected",
+    };
+    const forkParams = await env.api.prepare("thread/fork", raw, "local");
+    assert.equal(forkParams, raw);
+    assert.equal(forkParams.config, undefined);
+    env.api.note("thread/fork", forkParams, { thread: { id: "side-pred" } }, "local");
+    assert.equal(env.context.window.__codexPlusThreadContexts.get("side-pred"), '["native",131072,117964]');
+  });
 });
