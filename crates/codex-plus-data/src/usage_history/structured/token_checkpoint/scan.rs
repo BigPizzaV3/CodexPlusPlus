@@ -367,12 +367,7 @@ impl Scan {
                             break;
                         }
                         if blocked_retirement {
-                            if !self.missing.is_empty() || self.more_missing {
-                                self.unknown_count_scope = true;
-                                affected.extend(self.missing.iter().map(|(path, _)| path.clone()));
-                            }
-                            self.missing.clear();
-                            self.more_missing = false;
+                            self.unknown_count_scope |= !self.missing.is_empty() || self.more_missing;
                             break;
                         }
                         if !current_inventory {
@@ -593,24 +588,28 @@ impl Scan {
         affected.extend(self.scoped_count_gaps.iter().cloned());
         let mut rechecking = BTreeSet::new();
         let mut covered = 0;
-        // 已登记的完整旧路径只影响其关联会话；未知的新来源仍会阻止归类。
+        // 完整旧路径在核验归档时暂停新归属，已有证明等实际变更后再重算。
         for (path, revision) in &self.missing {
-            affected.insert(path.clone());
             match store.checkpoint(path) {
                 Ok(Some((saved_revision, state))) if saved_revision == *revision
                     && !state.session.is_empty()
                     && !state.resume_pending && !state.skipping
                     && !state.invalid_counts && !state.identity_conflict && state.issues == 0
+                    && (state.legacy_identity_prefix == 0 || state.legacy_tools_only)
                     && path.extension().is_some_and(|ext| ext == "jsonl")
                     && state.stamp.is_some_and(|(size, modified, identity)|
                         size == state.offset && modified.is_some() && identity.is_some()) =>
                 {
                     covered += 1;
+                    rechecking.insert(path.clone());
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    affected.insert(path.clone());
+                }
                 Err(error) => {
                     issues += 1;
                     self.unknown_count_scope = true;
+                    affected.insert(path.clone());
                     errors.push((path.clone(), error));
                 }
             }

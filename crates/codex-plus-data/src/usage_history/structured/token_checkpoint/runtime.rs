@@ -853,7 +853,7 @@ mod tests {
 
         let storage = root.path().to_owned();
         let settings = root.path().join("settings.json");
-        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
         assert!(Runtime::new(storage.clone(), settings).pin_refresh_readers().unwrap().is_none());
         let (pinned, ready) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -900,6 +900,7 @@ mod tests {
                 &settings,
                 json!({
                     "usageHistoryEnabled": true,
+                    "usageExecutionDetailEnabled": true,
                     "usageHistoryStorageMiB": mib,
                     "usageHistoryPreciseDays": days,
                 })
@@ -945,7 +946,7 @@ mod tests {
         let log = root.path().join("requests.jsonl");
         let home = root.path().join("home");
         fs::create_dir_all(home.join("sessions")).unwrap();
-        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
         let mut runtime = Runtime::new(storage, settings);
         assert!(
             runtime
@@ -1040,7 +1041,7 @@ mod tests {
         fs::create_dir_all(home.join("sessions"))?;
         let home = home.canonicalize()?;
         let source = home.join("sessions/rollout-capacity.jsonl");
-        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+        fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
         let today = Local::now().date_naive();
         let middle = today.pred_opt().unwrap();
         let oldest = middle.pred_opt().unwrap();
@@ -1272,7 +1273,7 @@ mod tests {
         fs::create_dir_all(home.join("sessions")).unwrap();
         let home = fs::canonicalize(home).unwrap();
         let settings = root.path().join("settings.json");
-        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
         let request_log = root.path().join("requests.jsonl");
         let now = Local::now();
         let at = now - chrono::Duration::days(3);
@@ -1383,7 +1384,7 @@ mod tests {
         let settings = root.path().join("settings.json");
         fs::write(
             &settings,
-            r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+            r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
         )
         .unwrap();
         let request_log = root.path().join("requests.jsonl");
@@ -1457,7 +1458,7 @@ mod tests {
         fs::create_dir_all(&sources).unwrap();
         let home = fs::canonicalize(home).unwrap();
         let settings = root.path().join("settings.json");
-        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
         let log = root.path().join("requests.jsonl");
         let storage = root.path().join("history");
         let now = Local::now();
