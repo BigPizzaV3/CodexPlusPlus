@@ -1,5 +1,5 @@
 //! 全部 FileState 共用的保守配额；宁可返回 partial，也不丢弃未接收行或累计基线。
-use super::{FileState, MAX_ACTIVITY, MAX_EVENTS, MAX_TERMINAL_RECEIPTS};
+use super::{FileState, MAX_ACTIVITY, MAX_EVENTS, MAX_TERMINAL_RECEIPTS, RolloutEnvelope, RolloutLine};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Deref;
@@ -194,8 +194,8 @@ impl Budget {
         self.used.activity + Usage::of(state).activity + 4 <= self.activity_limit
     }
 
-    pub(super) fn can_skip_activity_line(&self, state: &FileState, line: &[u8]) -> bool {
-        self.memory_left(state) >= LINE_OVERHEAD && skips_tool_before_parsing(line)
+    pub(super) fn can_skip_activity_line(&self, state: &FileState, line: &RolloutLine<'_>) -> bool {
+        self.memory_left(state) >= LINE_OVERHEAD && line.envelope.as_ref().is_some_and(skips_tool)
     }
 
     pub(super) fn can_open(&self, state: &FileState) -> bool {
@@ -209,7 +209,7 @@ impl Budget {
         self.read_left -= bytes as u64;
     }
 
-    pub(super) fn accept_line(&self, state: &FileState, line: &[u8]) -> bool {
+    pub(super) fn accept_line(&self, state: &FileState, line: &RolloutLine<'_>) -> bool {
         if self.event_blocked(state, line) {
             return false;
         }
@@ -286,8 +286,8 @@ impl Budget {
         true
     }
 
-    pub(super) fn line_exceeds_budget(&self, state: &FileState, line: &[u8]) -> bool {
-        if skips_tool_before_parsing(line) {
+    pub(super) fn line_exceeds_budget(&self, state: &FileState, line: &RolloutLine<'_>) -> bool {
+        if line.envelope.as_ref().is_some_and(skips_tool) {
             return false;
         }
         parse_reserve(line, !self.can_accept_activity(state))
@@ -296,7 +296,7 @@ impl Budget {
             > self.memory_limit
     }
 
-    pub(super) fn event_blocked(&self, state: &FileState, line: &[u8]) -> bool {
+    pub(super) fn event_blocked(&self, state: &FileState, line: &RolloutLine<'_>) -> bool {
         let events_full =
             self.used.events.saturating_add(state.metered_events()) >= self.event_limit;
         let receipts_full = self
@@ -313,24 +313,7 @@ impl Budget {
     }
 }
 
-// 与 accept 的借用式入口保持一致；不能仅凭 type 放宽格式损坏的行。
-#[derive(serde::Deserialize)]
-struct AcceptEnvelope<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    #[serde(rename = "timestamp")]
-    _timestamp: Option<&'a str>,
-    #[serde(rename = "ordinal")]
-    _ordinal: Option<i64>,
-    #[serde(borrow)]
-    payload: &'a serde_json::value::RawValue,
-}
-
-fn skips_tool_before_parsing(line: &[u8]) -> bool {
-    serde_json::from_slice::<AcceptEnvelope<'_>>(line).is_ok_and(|envelope| skips_tool(&envelope))
-}
-
-fn skips_tool(envelope: &AcceptEnvelope<'_>) -> bool {
+fn skips_tool(envelope: &RolloutEnvelope<'_>) -> bool {
     #[derive(serde::Deserialize)]
     struct ToolItem<'a> {
         #[serde(rename = "type")]
@@ -359,7 +342,7 @@ enum ObservationKind {
 }
 
 // 不复制 token 字段的解析规则；有歧义时等待对应的记录配额。
-fn observation_kind(line: &[u8]) -> Option<ObservationKind> {
+fn observation_kind(line: &RolloutLine<'_>) -> Option<ObservationKind> {
     #[derive(serde::Deserialize)]
     struct EventKind<'a> {
         #[serde(rename = "type")]
@@ -370,7 +353,7 @@ fn observation_kind(line: &[u8]) -> Option<ObservationKind> {
         #[serde(borrow)]
         info: &'a serde_json::value::RawValue,
     }
-    let envelope = serde_json::from_slice::<AcceptEnvelope<'_>>(line).ok()?;
+    let envelope = line.envelope.as_ref()?;
     if envelope.kind == "token_usage_record" {
         return Some(ObservationKind::Terminal);
     }
@@ -392,14 +375,15 @@ fn observation_kind(line: &[u8]) -> Option<ObservationKind> {
 }
 
 // 正文由 accept 的借用 RawValue 路径丢弃，不为它申请 Value 解析空间。
-fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
+fn parse_reserve(record: &RolloutLine<'_>, skip_activity: bool) -> usize {
     #[derive(serde::Deserialize)]
     struct Item<'a> {
         #[serde(rename = "type")]
         kind: &'a str,
     }
     let mut nested_reserve = 0;
-    if let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) {
+    let line = record.bytes;
+    if let Some(envelope) = &record.envelope {
         // 与实际入口共用校验；立即拒绝或忽略的行不应占住唯一 reader 等待完整解析空间。
         if !matches!(
             envelope.kind,
@@ -450,7 +434,7 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
                 ) {
                     return LINE_OVERHEAD;
                 }
-                if skips_tool(&envelope) {
+                if skips_tool(envelope) {
                     if skip_activity {
                         return LINE_OVERHEAD;
                     }
@@ -911,12 +895,14 @@ mod tests {
         let small = record.to_string();
         record["payload"]["extra"] = json!(vec![0u8; 128 * 1024]);
         let large = record.to_string();
+        let small_line = RolloutLine::parse(small.as_bytes());
+        let large_line = RolloutLine::parse(large.as_bytes());
         assert_eq!(
-            observation_kind(large.as_bytes()),
+            observation_kind(&large_line),
             Some(ObservationKind::Terminal)
         );
         assert_eq!(
-            parse_reserve(large.as_bytes(), false) - parse_reserve(small.as_bytes(), false),
+            parse_reserve(&large_line, false) - parse_reserve(&small_line, false),
             2 * (large.len() - small.len())
         );
     }
@@ -930,23 +916,25 @@ mod tests {
             "custom_tool_call_output",
         ] {
             let row = json!({"type":"response_item", "payload":{"type":kind,"call_id":"id","data":"x".repeat(1024)}}).to_string();
-            assert_eq!(parse_reserve(row.as_bytes(), true), LINE_OVERHEAD);
-            assert!(parse_reserve(row.as_bytes(), false) > LINE_OVERHEAD);
+            let line = RolloutLine::parse(row.as_bytes());
+            assert_eq!(parse_reserve(&line, true), LINE_OVERHEAD);
+            assert!(parse_reserve(&line, false) > LINE_OVERHEAD);
         }
         for row in [
             json!({"type":"response_item","timestamp":42,"payload":{"type":"function_call","data":"x".repeat(1024)}}),
             json!({"type":"response_item","ordinal":"bad","payload":{"type":"function_call","data":"x".repeat(1024)}}),
         ] {
             let row = row.to_string();
-            assert_eq!(parse_reserve(row.as_bytes(), true), LINE_OVERHEAD);
-            assert!(!skips_tool_before_parsing(row.as_bytes()));
+            let line = RolloutLine::parse(row.as_bytes());
+            assert_eq!(parse_reserve(&line, true), LINE_OVERHEAD);
+            assert!(line.envelope.is_none());
         }
         for row in [
             json!({"type":"response_item","payload":{"type":"function_call","call_id":42,"data":"x".repeat(1024)}}),
             json!({"type":"event_msg","payload":{"type":"token_count","info":null,"data":"x".repeat(1024)}}),
         ] {
             let row = row.to_string();
-            assert!(parse_reserve(row.as_bytes(), true) > LINE_OVERHEAD);
+            assert!(parse_reserve(&RolloutLine::parse(row.as_bytes()), true) > LINE_OVERHEAD);
         }
     }
 
@@ -982,7 +970,7 @@ mod tests {
             json!({"type":"turn_context","payload":{"type":"token_count","info":{}}}),
         ] {
             assert_eq!(
-                observation_kind(row.to_string().as_bytes()),
+                observation_kind(&RolloutLine::parse(row.to_string().as_bytes())),
                 Some(ObservationKind::Token)
             );
         }
@@ -993,7 +981,10 @@ mod tests {
             json!({"type":"turn_context","payload":{"model":"test"}}),
             json!({"type":"response_item","payload":{"type":"function_call"}}),
         ] {
-            assert_eq!(observation_kind(row.to_string().as_bytes()), None);
+            assert_eq!(
+                observation_kind(&RolloutLine::parse(row.to_string().as_bytes())),
+                None
+            );
         }
     }
 
@@ -1120,7 +1111,10 @@ mod tests {
                 let path = fixture(temp.path(), "reserve", compressed, &text);
                 let mut state = FileState::default();
                 let mut budget = pressured_budget(MAX_ACTIVITY);
-                assert!(parse_reserve(target.to_string().as_bytes(), false) > 640 * 1024);
+                assert!(
+                    parse_reserve(&RolloutLine::parse(target.to_string().as_bytes()), false)
+                        > 640 * 1024
+                );
                 assert!(
                     state
                         .read_with_budget(&path, cutoff(), &mut budget)
@@ -1691,15 +1685,16 @@ mod tests {
         let mut budget = Budget::new(std::iter::empty());
         budget.memory_limit = state.retained_charge + LINE_OVERHEAD;
         assert_eq!(state.events.len(), state.events.capacity());
-        assert!(budget.accept_line(&state, &state.pending));
+        assert!(budget.accept_line(&state, &RolloutLine::parse(&state.pending)));
         state.pending.clear();
         assert!(
             state
                 .pending
                 .try_extend(token_row(2, &timestamp).to_string().as_bytes(), super::super::MAX_LINE)
         );
-        assert!(!budget.accept_line(&state, &state.pending));
-        assert!(!budget.can_skip_activity_line(&state, &state.pending));
+        let line = RolloutLine::parse(&state.pending);
+        assert!(!budget.accept_line(&state, &line));
+        assert!(!budget.can_skip_activity_line(&state, &line));
     }
 
     #[test]
