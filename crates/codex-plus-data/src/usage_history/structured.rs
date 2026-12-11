@@ -490,6 +490,7 @@ struct RequestEvidenceCache {
     records: Vec<RequestEvidence>,
     context_records: Vec<RequestEvidence>,
     replay_window: Option<(i64, i64)>,
+    capture_snapshot: Option<codex_plus_core::request_log::RequestLogSnapshot>,
     captured_start: Option<usize>,
     captured_complete: Option<HashSet<[u8; 32]>>,
     legacy_uncovered: HashSet<[u8; 32]>,
@@ -611,6 +612,10 @@ impl RequestEvidenceCache {
     }
 
     fn refresh(&mut self, path: &Path) {
+        self.refresh_log(path, false);
+    }
+
+    fn refresh_log(&mut self, path: &Path, capturing: bool) {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
@@ -632,6 +637,7 @@ impl RequestEvidenceCache {
         let Ok(guard) = codex_plus_core::request_log::lock_request_log() else {
             self.records.clear();
             self.replay_window = None;
+            self.capture_snapshot = None;
             self.stamp = None;
             return;
         };
@@ -645,6 +651,7 @@ impl RequestEvidenceCache {
         self.stamp = stamp;
         self.records.clear();
         self.replay_window = None;
+        self.capture_snapshot = None;
         let Some(metadata) = metadata else {
             return;
         };
@@ -661,14 +668,34 @@ impl RequestEvidenceCache {
             return;
         }
         self.reads += 1;
+        // 活跃采集期间写入方只追加，固定长度快照无需锁住整个读取过程。
+        let guard = (!capturing).then_some(guard);
         let mut contents = Vec::new();
         let read_result = (&mut file).take(metadata.len()).read_to_end(&mut contents);
         drop(guard);
-        if read_result.is_err() {
+        if read_result.is_err() || contents.len() as u64 != metadata.len() {
             self.stamp = None;
             return;
         }
         self.bytes_read = contents.len() as u64;
+        let (records, replay) = Self::parse_log(&contents);
+        // 采集器保留固定长度快照；之后的追加留给下一轮采集。
+        if !capturing && fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok(), file_identity(&m))) != stamp
+        {
+            self.stamp = None;
+            return;
+        }
+        self.records = records;
+        self.replay_window = replay;
+        if capturing {
+            self.capture_snapshot =
+                codex_plus_core::request_log::RequestLogSnapshot::new(file, &contents);
+        }
+    }
+
+    fn parse_log(contents: &[u8]) -> (Vec<RequestEvidence>, Option<(i64, i64)>) {
         #[derive(Deserialize)]
         struct Identity {
             id: String,
@@ -680,9 +707,10 @@ impl RequestEvidenceCache {
             request: RequestEvidence,
             appended_at_ms: Option<i64>,
         }
-        let mut timed_rows = contents.ends_with(b"\n") && contents.len() as u64 == metadata.len();
+        let mut timed_rows = contents.ends_with(b"\n");
         let mut first_append = None;
         let mut last_append = None;
+        let mut records = Vec::new();
         for line in contents.split_inclusive(|&byte| byte == b'\n') {
             if !line.ends_with(b"\n") {
                 break;
@@ -713,22 +741,18 @@ impl RequestEvidenceCache {
                 .as_ref()
                 .is_some_and(|r| !r.id.is_empty() && r.timestamp_ms > 0);
             if let Some(record) = record {
-                self.records.push(record);
+                records.push(record);
             }
         }
-        // 未换行的尾记录不接受；读取期间被替换或追加时，下轮重新投影。
-        let after = fs::symlink_metadata(path)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok(), file_identity(&m)));
-        if after != stamp {
-            self.records.clear();
-            self.stamp = None;
-        } else if timed_rows && let (Some(first), Some(last)) = (first_append, last_append) {
+        let replay = if timed_rows && let (Some(first), Some(last)) = (first_append, last_append) {
             // 首尾毫秒允许同刻追加；旧格式单份尾部无法证明何时裁去了前缀。
             let first = first.saturating_add(1);
             let last = last.saturating_sub(1);
-            self.replay_window = (first <= last).then_some((first, last));
-        }
+            (first <= last).then_some((first, last))
+        } else {
+            None
+        };
+        (records, replay)
     }
 
     fn supplement_captured(

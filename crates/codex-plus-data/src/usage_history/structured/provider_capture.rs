@@ -1,6 +1,7 @@
 //! 供应商证据随记录功能持续采集，缓存与采集锁保存在管理器状态目录。
 use super::native_endpoints::timestamp_ms;
 use super::*;
+use codex_plus_core::request_log::{RequestLogCapture, rotate_captured_request_log};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
@@ -43,7 +44,9 @@ fn start_provider_collector_with_log(
     request_log: PathBuf,
 ) -> io::Result<ProviderCollector> {
     let (stop, receiver) = mpsc::channel();
+    let retention = RequestLogCapture::new(request_log.clone())?;
     let thread = std::thread::Builder::new().name("supplier-evidence".into()).spawn(move || {
+        let _retention = retention;
         let mut collector = Collector::default();
         let mut owner = None;
         let mut failed = false;
@@ -243,14 +246,30 @@ impl Collector {
             .open(&provider_cache::storage_dir(home, settings), cutoff)?;
         // 代理完成日志已实时落盘；在轮转前留存其最小匹配元数据。
         let before = self.requests.reads;
-        self.requests.refresh(request_log);
+        self.requests.refresh_log(request_log, true);
+        let mut proxy_pending = false;
         if self.requests.reads != before && self.requests.stamp.is_some() {
             if let Err(error) = self
                 .cache
                 .capture_proxy_log(&self.requests.records, self.requests.replay_window)
             {
                 self.requests.stamp = None;
+                self.requests.capture_snapshot = None;
                 return Err(error);
+            }
+            if let Some(snapshot) = self.requests.capture_snapshot.take() {
+                match rotate_captured_request_log(request_log, &snapshot) {
+                    Ok(pending) => {
+                        proxy_pending = pending;
+                        if pending {
+                            self.requests.stamp = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.requests.stamp = None;
+                        return Err(error.into());
+                    }
+                }
             }
         }
         let current = native_endpoints::config_stamp(settings);
@@ -270,7 +289,7 @@ impl Collector {
             }
         }
         if self.since == 0 {
-            return Ok(false);
+            return Ok(proxy_pending);
         }
         let paths = native_endpoints::log_paths(sqlite_home)?;
         let observed_at = Local::now().timestamp_millis();
@@ -289,11 +308,10 @@ impl Collector {
             .map(|path| native_endpoints::source_identity(path))
             .collect();
         // 启动时也封存进程中断前遗留的孤儿 cursor；读取身份失败不能当作源已消失。
-        let mut pending = if let Ok(identities) = identities {
-            self.cache.retire_native_sources(&identities, observed_at)?
-        } else {
-            false
-        };
+        let mut pending = proxy_pending;
+        if let Ok(identities) = identities {
+            pending |= self.cache.retire_native_sources(&identities, observed_at)?;
+        }
         // 一个损坏的数据库不能阻止其他版本的日志继续采集。
         let mut failed = false;
         for path in paths {
@@ -510,6 +528,63 @@ mod backend_recovery_tests {
         let complete = collector.cache.captured_native(session, at - 1, at).unwrap();
         assert_eq!(complete.rows.len(), 4097);
         assert!(complete.complete);
+    }
+
+    #[test]
+    fn oversized_proxy_batch_is_retained_until_capture_commits() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let sqlite = root.path().join("sqlite");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&sqlite).unwrap();
+        let settings = root.path().join("settings.json");
+        fs::write(&settings, r#"{"relayProfiles":[]}"#).unwrap();
+        let request_log = root.path().join("requests.jsonl");
+        let _retention = RequestLogCapture::new(request_log.clone()).unwrap();
+        let mut collector = Collector::default();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+
+        let at = Local::now().timestamp_millis();
+        let padding = "p".repeat(64 * 1024);
+        let mut log = File::create(&request_log).unwrap();
+        for index in 0..40 {
+            let row = json!({
+                "id": format!("request-{index}"), "threadId": "session-a",
+                "model": "model-a", "upstreamModel": "model-a",
+                "relayId": "supplier-a", "relayName": "Supplier A",
+                "success": true, "state": "success", "statusCode": 200,
+                "startedAtMs": at - 100, "timestampMs": at,
+                "attempts": 1, "autoRetries": 0, "appendedAtMs": at + index,
+                "usage": {"inputTokens": 100, "outputTokens": 10, "cachedTokens": 20},
+                "displayOnly": padding
+            });
+            writeln!(log, "{row}").unwrap();
+        }
+        drop(log);
+        let len = fs::metadata(&request_log).unwrap().len();
+        assert!(len > 2 * 1024 * 1024);
+        let storage = provider_cache::storage_dir(&home, &settings);
+        let db = Connection::open(provider_cache::database_path(&storage).unwrap()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_capture BEFORE INSERT ON completed_proxy_requests
+             WHEN NEW.id='request-20' BEGIN SELECT RAISE(ABORT, 'test capture failure'); END;",
+        ).unwrap();
+        assert!(collector.tick(&home, &sqlite, &settings, &request_log).is_err());
+        assert_eq!(fs::metadata(&request_log).unwrap().len(), len);
+        let count = || db.query_row("SELECT count(*) FROM completed_proxy_requests", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(), 0);
+        db.execute_batch("DROP TRIGGER fail_capture;").unwrap();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+        assert_eq!(count(), 40);
+        assert!(fs::metadata(&request_log).unwrap().len() <= 1024 * 1024);
+        drop(collector);
+        let mut collector = Collector::default();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+        assert_eq!(count(), 40);
+        let rejected: i64 = db.query_row("SELECT count(*) FROM rejected_proxy_ids", [], |row| row.get(0)).unwrap();
+        assert_eq!(rejected, 0);
     }
 
     #[test]
