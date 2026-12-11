@@ -31,11 +31,17 @@ pub fn enabled() -> bool {
 /// 补写只动缺了的键，存档里接入前的原文保持不变。
 pub fn enable(home: &Path) -> anyhow::Result<()> {
     let _guard = crate::official_login::native_auth_write_guard(home)?;
-    write_config(home)?;
+    let outcome = write_config(home)?;
     write_auth(home)?;
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "chatgpt_compat.enabled",
-        json!({ "account": ACCOUNT_ID }),
+        json!({
+            "account": ACCOUNT_ID,
+            "provider": outcome.provider,
+            "requires_openai_auth": outcome.requires_openai_auth,
+            "has_own_auth": outcome.has_own_auth,
+            "stash_ready": outcome.stash_ready,
+        }),
     );
     Ok(())
 }
@@ -116,9 +122,65 @@ pub fn local_login_blocker(home: &Path, on_gateway: bool) -> anyhow::Result<Opti
     Ok(Some("当前用的是官方登录或内置 OpenAI 供应商，模型请求要用真实登录；切到 API Key 供应商或本地服务后才能用虚拟账号"))
 }
 
+/// 供应商表是否通过 `http_headers` / `env_http_headers` 自带了鉴权请求头。
+fn is_auth_header_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization" | "x-api-key" | "api-key" | "x-goog-api-key"
+    )
+}
+
+fn json_provider_has_own_key(table: &Value) -> bool {
+    if ["experimental_bearer_token", "env_key"].iter().any(|key| {
+        table
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    }) {
+        return true;
+    }
+    ["http_headers", "env_http_headers"].iter().any(|section| {
+        table
+            .get(*section)
+            .and_then(Value::as_object)
+            .is_some_and(|headers| {
+                headers.iter().any(|(name, value)| {
+                    is_auth_header_name(name)
+                        && value
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                })
+            })
+    })
+}
+
+fn toml_provider_has_own_key(table: &toml_edit::Item) -> bool {
+    if ["experimental_bearer_token", "env_key"].iter().any(|key| {
+        table
+            .get(*key)
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    }) {
+        return true;
+    }
+    ["http_headers", "env_http_headers"].iter().any(|section| {
+        table
+            .get(*section)
+            .and_then(toml_edit::Item::as_table_like)
+            .is_some_and(|headers| {
+                headers.iter().any(|(name, value)| {
+                    is_auth_header_name(name)
+                        && value
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                })
+            })
+    })
+}
+
 /// 生效的 `model_provider` 是不是自带凭据的自定义供应商（不读 `auth.json` 里的登录发模型请求）。
 ///
-/// `requires_openai_auth = true` 又没有 `experimental_bearer_token` / `env_key` 的供应商会拿
+/// `requires_openai_auth = true` 又没有 `experimental_bearer_token` / `env_key` / 鉴权请求头的供应商会拿
 /// `auth.json` 的登录当凭据，换成假登录后同样发不出去，也算不上。
 fn uses_custom_provider(home: &Path) -> anyhow::Result<bool> {
     let text = restore::read_optional(&home.join("config.toml"))?;
@@ -135,14 +197,7 @@ fn uses_custom_provider(home: &Path) -> anyhow::Result<bool> {
         .and_then(|table| table.get("requires_openai_auth"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let has_own_key = table.is_some_and(|table| {
-        ["experimental_bearer_token", "env_key"].iter().any(|key| {
-            table
-                .get(*key)
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.trim().is_empty())
-        })
-    });
+    let has_own_key = table.is_some_and(json_provider_has_own_key);
     Ok(!needs_login || has_own_key)
 }
 
@@ -150,7 +205,38 @@ fn backend_url() -> String {
     format!("https://localhost:{}/backend-api/", chatgpt_compat::PORT)
 }
 
-fn write_config(home: &Path) -> anyhow::Result<()> {
+struct WriteConfigOutcome {
+    provider: Option<String>,
+    requires_openai_auth: Option<bool>,
+    has_own_auth: bool,
+    stash_ready: bool,
+}
+
+impl WriteConfigOutcome {
+    fn from_doc(doc: &DocumentMut, stash_ready: bool) -> Self {
+        let provider = doc
+            .get("model_provider")
+            .and_then(toml_edit::Item::as_str)
+            .filter(|provider| !provider.trim().is_empty())
+            .map(str::to_string);
+        let table = provider.as_deref().and_then(|id| {
+            doc.get("model_providers")
+                .and_then(|providers| providers.get(id))
+        });
+        let requires_openai_auth = table
+            .and_then(|table| table.get("requires_openai_auth"))
+            .and_then(toml_edit::Item::as_bool);
+        let has_own_auth = table.is_some_and(toml_provider_has_own_key);
+        Self {
+            provider,
+            requires_openai_auth,
+            has_own_auth,
+            stash_ready,
+        }
+    }
+}
+
+fn write_config(home: &Path) -> anyhow::Result<WriteConfigOutcome> {
     let path = home.join("config.toml");
     let live = restore::read_optional(&path)?;
     let mut doc = live
@@ -160,24 +246,34 @@ fn write_config(home: &Path) -> anyhow::Result<()> {
         .unwrap_or_else(|_| DocumentMut::new());
     let base_url_written =
         doc.get("chatgpt_base_url").and_then(|item| item.as_str()) == Some(backend_url().as_str());
+    let stash_file = stash_path(CONFIG_STASH);
+    let stash_exists = stash_file.exists();
     let declare = provider_needing_login_declaration(&doc);
-    if base_url_written && declare.is_none() {
-        return Ok(());
+    if base_url_written && stash_exists && declare.is_none() {
+        return Ok(WriteConfigOutcome::from_doc(&doc, true));
     }
-    if !base_url_written {
-        // 后端地址走两层存档，关掉时按存档还原。
+    if !base_url_written || !stash_exists {
+        // 后端地址走两层存档，关掉时按存档还原；若 config.toml 已有地址但存档丢失
+        // （例如缓存清理或跨目录恢复后残留），补建存档避免 enabled() 返回 false 导致启动环境变量被静默跳过。
+        let stash_before = if base_url_written && !stash_exists {
+            let mut cleaned = doc.clone();
+            cleaned.remove("chatgpt_base_url");
+            Some(cleaned.to_string())
+        } else {
+            live.clone()
+        };
         doc["chatgpt_base_url"] = toml_edit::value(backend_url());
         let after = doc.to_string();
-        let stash_file = stash_path(CONFIG_STASH);
         let mut stash = restore::load_stash::<FileStash>(&stash_file)
-            .unwrap_or_else(|| FileStash::new(live.clone()));
+            .unwrap_or_else(|| FileStash::new(stash_before.clone()));
         stash.record_write(
-            &restore::toml_value(live.as_deref())?,
+            &restore::toml_value(stash_before.as_deref())?,
             &restore::toml_value(Some(&after))?,
         );
         // 先存档再写文件：写到一半退出时，还原仍知道接入前的原文。
         restore::save_stash(&stash_file, &stash)?;
     }
+    let need_write = !base_url_written || declare.is_some();
     if let Some((provider, original)) = declare {
         // 供应商声明要 OpenAI 登录：不另外存进两层存档（那会按 `model_providers.<id>` 整张表还原，
         // 把这期间网关改过的地址、token 一起退回去），原值单独记，关掉时只还原这一个键。
@@ -187,19 +283,20 @@ fn write_config(home: &Path) -> anyhow::Result<()> {
         })?;
         doc["model_providers"][provider.as_str()]["requires_openai_auth"] = toml_edit::value(true);
     }
-    let after = doc.to_string();
-    crate::settings::atomic_write(&path, after.as_bytes())
-        .with_context(|| format!("写 {} 失败", path.display()))?;
-    Ok(())
+    if need_write {
+        let after = doc.to_string();
+        crate::settings::atomic_write(&path, after.as_bytes())
+            .with_context(|| format!("写 {} 失败", path.display()))?;
+    }
+    Ok(WriteConfigOutcome::from_doc(&doc, stash_file.exists()))
 }
 
 /// 生效的供应商没有声明要 OpenAI 登录、但自带凭据时，返回它的 id 和这一项原来的值。
 ///
 /// Codex 只在供应商声明 `requires_openai_auth = true` 时才认 `auth.json` 里的登录
 /// （`account/read` 才去问后端）；声明成 false 时一律当没登录，ChatGPT 专属入口不出来。
-/// 自带 `experimental_bearer_token` / `env_key` 的供应商声明成 true 后，模型请求仍带它自己的凭据
-/// （实测：Authorization 还是供应商的 token），所以只改这一项。没有自带凭据的不改：
-/// 那样模型请求会改拿假登录发出去。
+/// 自带 `experimental_bearer_token` / `env_key` 或鉴权请求头的供应商声明成 true 后，
+/// 模型请求仍带它自己的凭据，所以只改这一项。没有自带凭据的不改：那样模型请求会改拿假登录发出去。
 fn provider_needing_login_declaration(doc: &DocumentMut) -> Option<(String, Option<bool>)> {
     let provider = doc
         .get("model_provider")
@@ -209,12 +306,7 @@ fn provider_needing_login_declaration(doc: &DocumentMut) -> Option<(String, Opti
     let table = doc
         .get("model_providers")
         .and_then(|providers| providers.get(&provider))?;
-    let has_own_key = ["experimental_bearer_token", "env_key"].iter().any(|key| {
-        table
-            .get(*key)
-            .and_then(toml_edit::Item::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    });
+    let has_own_key = toml_provider_has_own_key(table);
     let current = table
         .get("requires_openai_auth")
         .and_then(toml_edit::Item::as_bool);
@@ -738,5 +830,57 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
         assert_eq!(auth["OPENAI_API_KEY"], "sk-new");
         assert!(auth.get("tokens").is_none(), "{auth}");
+    }
+
+    #[test]
+    fn enable_rebuilds_missing_config_stash_when_base_url_already_present() {
+        let _state = StateGuard::new();
+        let dir = home();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "model_provider = \"custom\"\nchatgpt_base_url = \"{}\"\n\n[model_providers.custom]\nbase_url = \"https://example.com/v1\"\nexperimental_bearer_token = \"sk-demo\"\nrequires_openai_auth = true\n",
+                backend_url()
+            ),
+        )
+        .unwrap();
+        assert!(!enabled(), "前提：存档丢失时 enabled() 初始为 false");
+
+        enable(home).unwrap();
+        assert!(
+            enabled(),
+            "即使 config.toml 已有 chatgpt_base_url，enable() 也必须补建存档让启动环境变量生效"
+        );
+
+        disable(home).unwrap();
+        let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(!config.contains("chatgpt_base_url"), "{config}");
+        assert!(config.contains("model_provider = \"custom\""), "{config}");
+    }
+
+    #[test]
+    fn http_header_auth_provider_receives_and_restores_requires_openai_auth() {
+        let _state = StateGuard::new();
+        let dir = home();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "model_provider = \"custom\"\n\n[model_providers.custom]\nbase_url = \"https://example.com/v1\"\nrequires_openai_auth = false\nhttp_headers = { Authorization = \"Bearer sk-header\" }\n",
+        )
+        .unwrap();
+
+        reconcile(home, true).unwrap();
+        let enabled_cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(enabled_cfg.contains("chatgpt_base_url"), "{enabled_cfg}");
+        assert!(
+            enabled_cfg.contains("requires_openai_auth = true"),
+            "自带 Authorization 请求头的供应商应写入 requires_openai_auth = true：{enabled_cfg}"
+        );
+
+        reconcile(home, false).unwrap();
+        let disabled_cfg = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(!disabled_cfg.contains("chatgpt_base_url"), "{disabled_cfg}");
+        assert!(disabled_cfg.contains("requires_openai_auth = false"), "{disabled_cfg}");
     }
 }
