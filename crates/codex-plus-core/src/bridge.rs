@@ -1453,17 +1453,12 @@ pub async fn install_bridge(
         json!({ "generation": generation.id }),
     );
 
-    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "bridge.native_fast_interceptor_failed",
-            json!({ "message": error.to_string() }),
-        );
-    }
-    spawn_app_server_client_capture(websocket_url, generation.clone());
-
+    // 拓展的启动请求可以先响应，模块探测在独立的 CDP 连接上进行。
+    let binding_generation = generation.clone();
     let mut pending_calls = FuturesUnordered::new();
     session.enqueue_binding_calls(&mut pending_calls);
     tokio::spawn(async move {
+        let generation = binding_generation;
         loop {
             if !bridge_generation_is_current(&generation) {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1500,6 +1495,16 @@ pub async fn install_bridge(
         session.close().await;
         release_bridge_generation(&generation);
     });
+
+    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "bridge.native_fast_interceptor_failed",
+            json!({ "message": error.to_string() }),
+        );
+    }
+    if bridge_generation_is_current(&generation) {
+        spawn_app_server_client_capture(websocket_url, generation);
+    }
 
     Ok(())
 }
