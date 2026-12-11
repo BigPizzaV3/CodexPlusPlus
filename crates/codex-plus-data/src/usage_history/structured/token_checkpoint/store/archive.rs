@@ -1240,6 +1240,105 @@ mod tests {
     }
 
     #[test]
+    fn archive_settles_a_pending_continuation_after_its_prefix_is_recovered() -> Result<()> {
+        use crate::usage_history::Query;
+
+        let root = tempfile::tempdir()?;
+        let home = root.path().canonicalize()?;
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions)?;
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let cutoff = day.succ_opt().unwrap();
+        let physical = "00000000-0000-4000-8000-000000000133";
+        let previous = stamp(day.pred_opt().unwrap(), 12).to_rfc3339();
+        let current = stamp(day, 12).to_rfc3339();
+        let envelope = |kind, time: &str, ordinal, payload| {
+            json!({"type":kind,"timestamp":time,"ordinal":ordinal,"payload":payload})
+        };
+        let tokens = |scale| {
+            json!({
+                "input_tokens": 100 * scale, "cached_input_tokens": 20 * scale,
+                "output_tokens": 10 * scale, "total_tokens": 110 * scale
+            })
+        };
+        let count = |time: &str, ordinal, scale| {
+            envelope(
+                "event_msg", time, ordinal, json!({
+                    "type":"token_count","info":{
+                        "total_token_usage":tokens(scale),"last_token_usage":tokens(1)
+                    }
+                }),
+            )
+        };
+        let header = json!({"id":SESSION,"history_mode":"paginated","model_provider":"custom"});
+        let base = format!("{}\n{}\n",
+            envelope("session_meta", &previous, 0, header.clone()), count(&previous, 1, 1));
+        let mut continuation = header;
+        continuation["history_base"] = json!({
+            "thread_id":physical,"end_ordinal_exclusive":2,"end_byte_offset":base.len()
+        });
+        let child = [
+            envelope("session_meta", &current, 2, continuation),
+            envelope("turn_context", &current, 3, json!({"turn_id":"fixture","model":"gpt-fixture"})),
+            envelope("token_usage_record", &current, 4, json!({
+                "thread_id":SESSION,"turn_id":"fixture","response_id":"resp_fixture",
+                "usage":tokens(1),"thread_token_usage":tokens(2)
+            })),
+            count(&current, 5, 2),
+            count(&stamp(day, 13).to_rfc3339(), 6, 3),
+        ];
+        fs::write(
+            sessions.join("rollout-child.jsonl"),
+            child.iter().map(|line| format!("{line}\n")).collect::<String>(),
+        )?;
+
+        let mut store = Store::open(Connection::open_in_memory()?)?;
+        let mut scan = Scan::default();
+        let names = BTreeMap::new();
+        assert!(scan.round(&mut store, &home, day, &names, 1 << 20).complete);
+        store.advance_retention(cutoff)?;
+        assert_eq!(store.reclaim_expired_details(8)?, 2);
+        fs::write(sessions.join(format!("rollout-base-{physical}.jsonl")), base)?;
+        assert!(scan.round(&mut store, &home, cutoff, &names, 1 << 20).complete);
+
+        let request = json!({"startAt":stamp(day, 0).timestamp_millis(),
+            "endAt":stamp(cutoff, 0).timestamp_millis(),"includeTrend":true});
+        let query = Query::parse(&request, cutoff).unwrap();
+        let (before, key) = Store::read_response_with_archive(
+            &mut store.db, &query, &request, None, &names, None, None,
+        )?;
+        assert_eq!(before["days"][0]["recordCount"], 1);
+        assert_eq!(before["countStatus"]["uncertainEvents"], 1);
+        let key = key.unwrap();
+        let mut replay = key.replay(&store.db, &home, names.clone())?;
+        assert!(replay.step()?);
+        let mut answer = (key, Ok(replay.finish(&store.db)?));
+        let (after, _) = Store::read_response_with_archive(
+            &mut store.db, &query, &request, None, &names, Some(&answer), None,
+        )?;
+        assert_eq!(after["days"][0]["recordCount"], 2);
+        assert_eq!(after["days"][0]["usage"]["totalTokens"], 220);
+        assert_eq!(after["countStatus"]["uncertainEvents"], 0);
+        assert_eq!(after["trend"]["buckets"].as_array().unwrap().len(), 48);
+
+        answer
+            .1
+            .as_mut()
+            .unwrap()
+            .events
+            .iter_mut()
+            .find(|event| !event.has_file_baseline)
+            .unwrap()
+            .native_response_id = None;
+        let (unproven, _) = Store::read_response_with_archive(
+            &mut store.db, &query, &request, None, &names, Some(&answer), None,
+        )?;
+        assert_eq!(unproven["days"], before["days"]);
+        assert!(unproven["trend"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn cold_archive_replays_compressed_and_plain_copies_without_touching_the_index() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap();

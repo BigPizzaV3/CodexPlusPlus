@@ -127,6 +127,13 @@ impl DayTotals {
         }
     }
 
+    fn same_accounting(self, other: Self) -> bool {
+        self.records == other.records
+            && self.counts.0 == other.counts.0
+            && self.unresolved == other.unresolved
+            && self.priceable == other.priceable
+    }
+
     pub(in super::super) fn merge(&mut self, other: Self) {
         if other.records != 0 {
             self.evidence = if self.records == 0 {
@@ -3394,15 +3401,13 @@ impl Store {
         if let Some((key, archive, evidence)) = recovered
             && let Some((start, end)) = bounds
         {
-            let mut observed = BTreeMap::<_, Groups>::new();
+            let mut observed = BTreeMap::<_, Vec<&UsageEvent>>::new();
             let mut affected = HashSet::new();
             for event in &archive.events {
                 observed
                     .entry((event.session.as_str(), event.date))
                     .or_default()
-                    .entry(group_key(event))
-                    .or_default()
-                    .merge(DayTotals::from_event(event));
+                    .push(event);
                 if evidence.is_some_and(|evidence| evidence.contains(event)) {
                     affected.insert((event.session.as_str(), event.date));
                 }
@@ -3418,20 +3423,30 @@ impl Store {
                 if key.session.as_ref().is_some_and(|id| id != &session) {
                     return Ok(());
                 }
-                let mut expected = DayTotals::default();
-                let mut actual = DayTotals::default();
-                let groups = observed.get(&(session.as_str(), date));
-                for group in &summary {
-                    expected.merge(group.totals);
-                }
-                for totals in groups.into_iter().flat_map(BTreeMap::values) {
-                    actual.merge(*totals);
-                }
-                let counts_agree = expected.records == actual.records
-                    && expected.counts.0 == actual.counts.0
-                    && expected.unresolved == actual.unresolved
-                    && expected.priceable == actual.priceable;
-                let groups_agree = groups.is_none_or(|groups| {
+                let events = observed.get(&(session.as_str(), date));
+                let summarize = |as_pending| {
+                    let mut groups = Groups::new();
+                    for event in events.into_iter().flatten() {
+                        let totals = if as_pending
+                            && !event.has_file_baseline
+                            && !event.inherited
+                            && !event.count_uncertain
+                            && !event.count_incomplete
+                            && !event.count_pending
+                            && event.rollout_position.is_some()
+                            && !event.context_conflicts.any()
+                            && event.native_response_id.as_ref().is_some_and(|id| id.full_counts)
+                            && event.last == Some(event.delta)
+                        {
+                            DayTotals { unresolved: 1, ..DayTotals::default() }
+                        } else {
+                            DayTotals::from_event(event)
+                        };
+                        groups.entry(group_key(event)).or_default().merge(totals);
+                    }
+                    groups
+                };
+                let same_groups = |groups: &Groups| {
                     summary.len() == groups.len()
                         && summary.iter().all(|group| {
                             groups
@@ -3442,22 +3457,38 @@ impl Store {
                                     group.conflicts,
                                 ))
                                 .is_some_and(|totals| {
-                                    totals.records == group.totals.records
-                                        && totals.counts.0 == group.totals.counts.0
-                                        && totals.priceable == group.totals.priceable
+                                    totals.same_accounting(group.totals)
                                         && totals.evidence == group.totals.evidence
                                 })
                         })
-                });
+                };
+                let groups = summarize(false);
+                let mut expected = DayTotals::default();
+                let mut actual = DayTotals::default();
+                for group in &summary {
+                    expected.merge(group.totals);
+                }
+                for part in groups.values() {
+                    actual.merge(*part);
+                }
+                let counts_agree = expected.same_accounting(actual);
+                let groups_agree = events.is_none() || same_groups(&groups);
+                // 起始累计的前序片段补齐后，只有能逐组复现旧待确认状态的原生回执可以补计。
+                let settled = !counts_agree && expected.unresolved > actual.unresolved
+                    && same_groups(&summarize(true));
                 if date >= whole_start
                     && date < whole_end
                     && query.turn_id.is_none()
+                    && !settled
                     && (!counts_agree
                         || !groups_agree
                         || !affected.contains(&(session.as_str(), date)))
                 {
                     accumulate_summary(&session, date, &summary);
                     preserved.insert((session.clone(), date));
+                }
+                if settled {
+                    return Ok(());
                 }
                 if !counts_agree {
                     mark_summary(&session, date);
