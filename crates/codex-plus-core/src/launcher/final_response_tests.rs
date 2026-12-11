@@ -232,17 +232,16 @@ async fn chat_conversion_records_delivered_final_id_and_preserves_cache_knowledg
             }
             let mut sink = Sink::default();
             let mut terminal = None;
-            let mut logged = None;
+            let mut log = log_fixture();
             let (failure, detail, _) = forward_protocol_proxy_stream_for_client_with_live_request(
                 &mut sink, &[], response, crate::protocol_proxy::UpstreamWireApi::ChatCompletions,
-                None, None, false, None, &mut terminal, &mut logged,
+                None, None, false, None, &mut terminal, &mut log,
             ).await.unwrap();
             server.await.unwrap();
             let mut upstream = final_upstream();
             upstream.wire_api = crate::protocol_proxy::UpstreamWireApi::ChatCompletions;
-            let mut log = log_fixture();
             log.record_upstream(&upstream);
-            log.record_stream(failure.as_deref(), logged, detail);
+            log.record_stream(failure.as_deref(), None, detail);
             log.record_final_response(terminal);
             if ["incomplete", "broken", "late-usage", "failed"].contains(&case) {
                 assert!(log.entry.final_response_id.is_none(), "{case}");
@@ -286,7 +285,9 @@ async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidenc
     struct Sink(bool);
     impl SseSink for Sink {
         async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-            if self.0 && bytes.windows(b"response.completed".len()).any(|w| w == b"response.completed") {
+            if self.0 && [b"response.completed".as_slice(), b"response.failed"].iter()
+                .any(|needle| bytes.windows(needle.len()).any(|window| window == *needle))
+            {
                 Err(std::io::ErrorKind::BrokenPipe.into())
             } else {
                 Ok(())
@@ -299,9 +300,9 @@ async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidenc
     let log_path = temp.path().join("request-log.jsonl");
     crate::request_log::set_request_log_path_for_tests(Some(log_path.clone()));
     extensions::with_codex_response_plan_for_tests(Some(Vec::new()), async {
-        for case in ["headers", "prefix", "responses", "chat", "incomplete", "delivered"] {
+        for case in ["headers", "prefix", "responses", "chat", "cutoff-pipe", "incomplete", "delivered"] {
             let mut upstream = final_upstream();
-            if case == "chat" {
+            if matches!(case, "chat" | "cutoff-pipe") {
                 upstream.wire_api = UpstreamWireApi::ChatCompletions;
             }
             let mut log = ProxyRequestLog::begin("POST", "/v1/responses", None, Some(case.into()));
@@ -310,6 +311,7 @@ async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidenc
             if case != "headers" {
                 let body = match case {
                     "chat" => "data: {\"id\":\"chatcmpl-observed\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n",
+                    "cutoff-pipe" => "data: {\"id\":\"chatcmpl-cutoff\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
                     "incomplete" => "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_observed\",\"status\":\"incomplete\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n",
                     _ => "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_observed\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n",
                 };
@@ -333,7 +335,7 @@ async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidenc
                 let mut sink = Sink(!matches!(case, "delivered" | "incomplete"));
                 let result = forward_protocol_proxy_stream_for_client_with_live_request(
                     &mut sink, prefix, response, upstream.wire_api, None, None, false, None,
-                    &mut terminal, &mut log.entry.usage,
+                    &mut terminal, &mut log,
                 ).await;
                 if matches!(case, "delivered" | "incomplete") {
                     let (failure, detail, _) = result.unwrap();
@@ -353,6 +355,10 @@ async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidenc
             assert_eq!(entry.status_code, 200, "{case}");
             assert_eq!(entry.success, case == "delivered", "{case}");
             assert!(entry.stream_outcome.is_some(), "{case}");
+            if case == "cutoff-pipe" {
+                assert_eq!(entry.stream_outcome.as_deref(), Some("上游缺少完成事件"));
+                assert_eq!(entry.error, entry.stream_outcome);
+            }
             assert_eq!(entry.final_response_evidence.is_some(), case == "delivered", "{case}");
             assert_eq!(entry.final_response_id.is_some(), case == "delivered", "{case}");
             if case == "headers" {
