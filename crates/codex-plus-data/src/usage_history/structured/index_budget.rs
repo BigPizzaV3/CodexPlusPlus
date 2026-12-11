@@ -327,6 +327,10 @@ struct AcceptEnvelope<'a> {
 }
 
 fn skips_tool_before_parsing(line: &[u8]) -> bool {
+    serde_json::from_slice::<AcceptEnvelope<'_>>(line).is_ok_and(|envelope| skips_tool(&envelope))
+}
+
+fn skips_tool(envelope: &AcceptEnvelope<'_>) -> bool {
     #[derive(serde::Deserialize)]
     struct ToolItem<'a> {
         #[serde(rename = "type")]
@@ -334,9 +338,6 @@ fn skips_tool_before_parsing(line: &[u8]) -> bool {
         #[serde(rename = "call_id")]
         _call_id: Option<&'a str>,
     }
-    let Ok(envelope) = serde_json::from_slice::<AcceptEnvelope<'_>>(line) else {
-        return false;
-    };
     if envelope.kind != "response_item" {
         return false;
     }
@@ -449,10 +450,10 @@ fn parse_reserve(line: &[u8], skip_activity: bool) -> usize {
                 ) {
                     return LINE_OVERHEAD;
                 }
-                if skip_activity && skips_tool_before_parsing(line) {
-                    return LINE_OVERHEAD;
-                }
-                if skips_tool_before_parsing(line) {
+                if skips_tool(&envelope) {
+                    if skip_activity {
+                        return LINE_OVERHEAD;
+                    }
                     nested_reserve = line
                         .len()
                         .min(super::tool_receipts::MAX_JSON_TEXT_BYTES)
