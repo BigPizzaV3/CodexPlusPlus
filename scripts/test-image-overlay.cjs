@@ -517,6 +517,44 @@ check("native hover popover and copyable source use alpha without affecting copy
   assert.match((await css(page,"#preview",["backgroundImage"]))[0],/linear-gradient/);
 });
 
+check("current settings remove native decoration bands across routed views", async page => {
+  const controls = content => `<div class="sticky bg-surface after:bg-linear-to-b after:from-surface" data-fixture-sticky>${content}</div>`;
+  await html(page, currentShellCss + `
+    [data-fixture-sticky]::after {background-image:linear-gradient(#181818,transparent)}
+    [data-fixture-sticky]::after {content:"";display:block;height:16px}
+    .bg-surface {background-color:#181818}
+    .bg-page-search {background-color:#363636}
+    [data-settings-panel] {--color-background-panel:#282828}
+    thead {background-color:#363636}
+    .bg-surface details {background-color:#424242}
+  `, currentFrame(currentMain(`
+    <section data-settings-panel><div class="group/settings">
+      ${controls('<label id="search" class="bg-page-search"><input role="searchbox"></label>')}
+      ${controls('<button id="overview">Overview</button><button id="analytics">Analytics</button>')}
+      <div id="limits" class="ring-inset ring-border-subtle" style="background-color:var(--color-background-panel, #222)">Limits</div>
+      <table id="analytics-panel" hidden><thead class="bg-surface-secondary/92"><tr><th>Usage</th></tr></thead>
+        <tbody><tr><td><details id="usage-row"><summary>Expand row</summary>Details</details></td></tr></tbody></table>
+      <div data-codex-plus-ext="fixture">${controls("Extension")}</div>
+    </div></section>`)));
+  await configure(page, { opacity: .5 });
+  for (const nth of [0, 1, 2]) {
+    const paint = await page.locator("[data-fixture-sticky]").nth(nth).evaluate(node => [
+      getComputedStyle(node).backgroundColor, getComputedStyle(node, "::after").backgroundImage,
+    ]);
+    if (nth < 2) assert.deepEqual(paint, ["rgba(0, 0, 0, 0)", "none"]);
+    else assert.match(paint[1], /linear-gradient/);
+  }
+  for (const selector of ["#search", "#limits", "thead"]) {
+    assert.match((await css(page, selector, ["backgroundColor"]))[0], /\/ 0\.5\)/);
+  }
+  await page.$eval("#analytics", node => {
+    node.onclick = () => { document.getElementById("analytics-panel").hidden = false; };
+  });
+  await page.locator("#analytics").click();
+  await page.locator("#usage-row summary").click();
+  assert.equal(await page.locator("#usage-row").evaluate(node => node.open), true);
+});
+
 check("plain-text Add to chat writing blocks tint the native backing plate, not the text or controls", async page => {
   const content = `<div aria-hidden="true" class="plate"></div><button id="add-text">Add to chat</button>
     <button id="copy-text" aria-label="Copy"><svg><rect width="9" height="9" fill="#abcdef"/></svg></button>

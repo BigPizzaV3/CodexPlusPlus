@@ -106,6 +106,8 @@
       const changes = '[class~="bg-surface-elevated-secondary/50"][class*="[--turn-diff-row-padding-y:"]';
       const codeSurface = '[data-code-block][data-markdown-copy="code-block"][class*="CodeSurface-"]';
       const fileTab = '[role="tabpanel"][data-app-shell-tab-panel-controller="right"][data-tab-id^="file:"]';
+      const settings = `${frameSelector} [data-settings-panel] [class~="group/settings"]`;
+      const settingsControls = `${settings} .sticky.bg-surface[class~="after:bg-linear-to-b"][class~="after:from-surface"]${nativeOnly}`;
       const fileTree = 'file-tree-container[data-file-tree-virtualized="true"]';
       window.__codexPlusImageOverlayCleanup = keep => {
         if (disposed) return;
@@ -164,6 +166,11 @@
             background-color:transparent!important;
           }
           ${fileTab} ${fileTree}${nativeOnly} { --trees-bg-override:transparent!important; }
+          ${settingsControls}::after { background-image:none!important; }
+          ${settingsControls} { background-color:transparent!important; }
+          ${settings} :is(.bg-page-search:has(> [role="searchbox"]), .ring-inset.ring-border-subtle[style*="var(--color-background-panel,"], thead[class~="bg-surface-secondary/92"])${nativeOnly} {
+            background-color:${surface}!important;
+          }
           ${dot} .composer-wrap:not([data-has-composer-surface])${nativeOnly} {
             border-bottom-color:transparent!important;
           }
