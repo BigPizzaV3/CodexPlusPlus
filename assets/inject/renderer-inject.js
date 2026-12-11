@@ -31604,12 +31604,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return codexThreadModelRequestState(String(params.method), params.params, result);
     }
     const requestMethod = String(method || "");
+    // thread/fork 的 params.threadId 是父会话 ID，新分叉会话 ID 只在 result 里（#3615）。
     const threadId = String(
-      params?.threadId
-      || params?.conversationId
-      || result?.thread?.id
-      || result?.threadId
-      || ""
+      requestMethod === "thread/fork"
+        ? (result?.thread?.id || result?.threadId || "")
+        : (params?.threadId || params?.conversationId || result?.thread?.id || result?.threadId || "")
     ).trim();
     const model = String(params?.collaborationMode?.settings?.model
       || params?.model || result?.model || result?.thread?.model || "").trim();
@@ -31663,6 +31662,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return nested === params.params ? params : { ...params, params: nested };
     }
     if (["thread/start", "thread/fork"].includes(method)) {
+      // 原生继承分支禁止同时传 config；其父会话已持有上下文快照。
+      if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       const context = await codexThreadRuntimeContext(params);
       return context ? { ...params, config: { ...params.config, ...context.config } } : params;
     }
@@ -31718,13 +31719,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     const state = codexThreadModelRequestState(method, params, result);
-    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
-        || !params?.config?.model_context_window) return;
+    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)) return;
+    const contexts = window.__codexPlusThreadContexts ||= new Map();
+    if (method === "thread/fork" && params?.experimentalPredictionMode === true) {
+      const parentId = String(params?.threadId || params?.conversationId || "").trim();
+      const inherited = parentId ? contexts.get(parentId) : undefined;
+      if (!inherited) return;
+      contexts.set(state.threadId, inherited);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
+    }
+    if (!params?.config?.model_context_window) return;
     const config = {
       model_context_window: params.config.model_context_window,
       model_auto_compact_token_limit: params.config.model_auto_compact_token_limit,
     };
-    const contexts = window.__codexPlusThreadContexts ||= new Map();
     contexts.set(state.threadId, codexThreadContextSignature(config));
     if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
   }
@@ -42297,9 +42306,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         || !Array.isArray(expr[3])) return;
     let handler = null;
     if (expr[2][0] === "startConversation") {
-      // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接快照记到这个会话上。
-      if (!codexPlusRpcWantsStartNotes(codexPlusRpcReceiverHost(port, expr))) return;
+      // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接/上下文快照记到这个会话上。
+      const hostId = codexPlusRpcReceiverHost(port, expr);
+      if (!codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
       handler = { extend: (result) => { codexPlusRpcNoteConversationStart(frame, result); return null; } };
+    } else if (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork"].includes(expr[3][0])) {
+      // 26.1201+ 侧边聊天分叉 / 新建会话经 sendRequest 发出，回包带回新会话 id；
+      // 必须把发出时注入的上下文配置记到新会话上，避免首轮 turn/start 触发 60 秒卸载等待（#3615）。
+      const hostId = codexPlusRpcReceiverHost(port, expr);
+      if (hostId !== "local" || !codexPlusRpcContextEnabled()) return;
+      handler = { extend: (result) => { codexPlusRpcNoteSendRequestContext(frame, result); return null; } };
     } else {
       if (typeof codexPlusPluginNativeRpcHandler !== "function" || expr[2][0] !== "sendRequest"
           || typeof expr[3][0] !== "string" || !expr[3][0].startsWith("plugin/")) return;
@@ -42422,6 +42438,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
         const params = await prepareCodexThreadContextStart(method, codexPlusRpcDecode(nextArgs[1]), hostId);
+        codexPlusRpcStartRecords.set(frame, { method, params });
         return ["push", [...nextExpr.slice(0, 3), [method, codexPlusRpcEncode(params), ...nextArgs.slice(2)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
@@ -42454,17 +42471,31 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       ? applyCodexManagedSessionConnection("thread/start", params, hostId) : params;
   }
 
+  function codexPlusRpcNoteSendRequestContext(frame, result) {
+    const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
+    if (!record || !result) return;
+    if (typeof noteCodexThreadRuntimeContext === "function") {
+      noteCodexThreadRuntimeContext(record.method, record.params, result, "local");
+    }
+  }
+
   function codexPlusRpcNoteConversationStart(frame, result) {
     const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
     const threadId = result?.conversationId;
     if (!record || typeof threadId !== "string" || !threadId) return;
-    codexPlusRpcStartRecords.delete(frame);
     const started = { thread: { id: threadId } };
-    if (typeof noteCodexGatewayThreadStart === "function") {
-      noteCodexGatewayThreadStart("thread/start", record.params, started, "local", record.generation);
+    if (record.startNotes) {
+      if (typeof noteCodexGatewayThreadStart === "function") {
+        noteCodexGatewayThreadStart("thread/start", record.params, started, "local", record.generation);
+      }
+      if (typeof noteCodexManagedSessionStart === "function") {
+        noteCodexManagedSessionStart("thread/start", record.params, started, "local");
+      }
     }
-    if (typeof noteCodexManagedSessionStart === "function") {
-      noteCodexManagedSessionStart("thread/start", record.params, started, "local");
+    if (record.refreshContext && typeof noteCodexThreadRuntimeContext === "function") {
+      noteCodexThreadRuntimeContext("thread/start", record.params, started, "local");
     }
   }
 
@@ -42497,10 +42528,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         let params = codexPlusRpcDecode(nextArgs[0]);
         if (startNotes) params = await codexPlusRpcPrepareConversationStart(params, hostId);
         if (refreshContext) params = await prepareCodexThreadContextStart("thread/start", params, hostId);
-        if (startNotes) {
-          const generation = typeof prepareCodexGatewayReconnect === "function"
+        if (startNotes || refreshContext) {
+          const generation = startNotes && typeof prepareCodexGatewayReconnect === "function"
             ? await prepareCodexGatewayReconnect("thread/start", params, hostId) : undefined;
-          codexPlusRpcStartRecords.set(frame, { params, generation });
+          codexPlusRpcStartRecords.set(frame, { params, generation, startNotes, refreshContext });
         }
         return ["push", [...nextExpr.slice(0, 3), [codexPlusRpcEncode(params), ...nextArgs.slice(1)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
