@@ -2911,6 +2911,8 @@ export const EN_PLAIN: Record<string, string> = {
   "类型": "Type",
   "粘贴修复": "Paste fix",
   "自定义 prompt 参数": "Custom prompt arguments",
+  "斜杠触发 Skills 快捷条": "Slash-triggered Skills bar",
+  "在输入框键入 / 时弹出已安装的 Skills 快捷条，点选后替换为 $skill。关闭后仅保留 Codex 原生斜杠菜单。": "Show a quick bar of installed Skills when typing / in the composer and insert $skill on click. Turn off to keep only Codex's native slash menu.",
   "强制中文界面": "Force Chinese UI",
   "Statsig 界面增强": "Statsig UI enhancements",
   "按上报用量判断压缩（实验）": "Use reported usage for compaction (experimental)",
