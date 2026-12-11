@@ -68,6 +68,7 @@ windows = { version = "0.58", features = [
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
   "Win32_Networking_WinHttp",
+  "Win32_Security",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",

@@ -696,13 +696,18 @@ fn trim_request_log(
     file.seek(SeekFrom::Start(start - 1))?;
     let mut reader = BufReader::new(file);
     let removed = start - 1 + reader.skip_until(b'\n')? as u64;
-    crate::settings::atomic_write_with(path, move |output| {
-        if let Some(gap) = gap {
-            writeln!(output, "{}", serde_json::json!({ "captureGapBeforeMs": gap }))?;
-        }
-        std::io::copy(&mut reader, output)?;
-        Ok(())
-    }).map_err(std::io::Error::other)?;
+    crate::settings::atomic_write_stream(
+        path,
+        move |output| {
+            if let Some(gap) = gap {
+                writeln!(output, "{}", serde_json::json!({ "captureGapBeforeMs": gap }))?;
+            }
+            std::io::copy(&mut reader, output)?;
+            Ok(())
+        },
+        true,
+    )
+    .map_err(std::io::Error::other)?;
     Ok(removed)
 }
 

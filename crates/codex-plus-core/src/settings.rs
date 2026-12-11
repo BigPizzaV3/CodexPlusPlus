@@ -4605,6 +4605,14 @@ pub fn atomic_write_with(
     path: &Path,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
+    atomic_write_stream(path, write_contents, false)
+}
+
+pub(crate) fn atomic_write_stream(
+    path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+    _preserve_windows_dacl: bool,
+) -> anyhow::Result<()> {
     // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
     // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
     // 链接被悄悄断开，dotfiles 里的原文件不再更新。
@@ -4627,6 +4635,10 @@ pub fn atomic_write_with(
     let temp_path = temp_path_for(path);
     let write_result = (|| -> std::io::Result<()> {
         let mut temp_file = File::create(&temp_path)?;
+        #[cfg(windows)]
+        if _preserve_windows_dacl {
+            copy_file_dacl(path, &temp_path)?;
+        }
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
         if let Some(permissions) = existing_permissions {
@@ -4653,6 +4665,54 @@ pub fn atomic_write_with(
         });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn copy_file_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        SetFileSecurityW, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows::core::HSTRING;
+
+    let source = HSTRING::from(source);
+    let target = HSTRING::from(target);
+    let mut len = 0;
+    // 先取安全描述符大小；用 DWORD 对齐的缓冲区接收自相对描述符。
+    unsafe {
+        if !GetFileSecurityW(
+            &source,
+            DACL_SECURITY_INFORMATION.0,
+            PSECURITY_DESCRIPTOR::default(),
+            0,
+            &mut len,
+        )
+        .as_bool()
+        {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.0 as i32) {
+                return Err(error);
+            }
+        }
+        let mut storage = vec![0u32; (len as usize).div_ceil(std::mem::size_of::<u32>())];
+        let descriptor = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
+        GetFileSecurityW(&source, DACL_SECURITY_INFORMATION.0, descriptor, len, &mut len)
+            .ok()
+            .map_err(std::io::Error::other)?;
+        let (mut control, mut revision) = (0, 0);
+        GetSecurityDescriptorControl(descriptor, &mut control, &mut revision)
+            .map_err(std::io::Error::other)?;
+        let inheritance = if control & SE_DACL_PROTECTED.0 != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        SetFileSecurityW(&target, DACL_SECURITY_INFORMATION | inheritance, descriptor)
+            .ok()
+            .map_err(std::io::Error::other)
+    }
 }
 
 #[cfg(not(windows))]
