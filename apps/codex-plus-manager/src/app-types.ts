@@ -167,7 +167,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   protocolProxyMapUnlistedModels: boolean;
   /** 本地协议代理单次请求体上限（MiB，32~512，默认 128）。与 Rust `helper_max_request_body_mib` 对应。 */
   helperMaxRequestBodyMib: number;
-  /** 流式请求等上游响应头的上限（秒，120~3600；null 表示用默认 120）。与 Rust `upstream_stream_header_timeout_secs` 对应。 */
+  /** 模型请求等上游响应头的上限（秒）：null 沿用内置默认（流式 120s / 非流式与压缩 600s）；0 关闭响应头超时；正数按 120~86400 夹取。覆盖流式与非流式模型请求，仍保留 5s 建连兜底。与 Rust `upstream_stream_header_timeout_secs` 对应。 */
   upstreamStreamHeaderTimeoutSecs: number | null;
   codexAppCapacityAutoRetry: boolean;
   codexAppTurnRewind: boolean;

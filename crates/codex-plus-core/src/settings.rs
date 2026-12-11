@@ -1385,8 +1385,10 @@ pub struct BackendSettings {
     pub chatgpt_compat_username: String,
     #[serde(rename = "chatgptCompatEmail", default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_compat_email: String,
-    /// 流式请求等上游响应头的上限（秒）。默认 120；首字时间经常超过 120s 的上游
-    /// （长推理模型、慢中转，#3130）可在 settings.json 调大，上限 3600，写小不生效。
+    /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
+    /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求，仍保留 5s 底层建连兜底）；
+    /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
@@ -2724,6 +2726,23 @@ pub fn clamp_helper_max_request_body_mib(value: u32) -> u32 {
     )
 }
 
+/// 模型请求响应头自定义超时的正数下限（秒，与流式默认 120s 一致，防止误填过小值打断长推理）。
+pub const MIN_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 120;
+/// 模型请求响应头自定义超时的正数上限（秒，24 小时，避免 `Instant + Duration` 溢出；需要无限等待请显式设为 0）。
+pub const MAX_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 86_400;
+
+/// 归一化模型请求响应头超时配置：`0` 保留表示关闭超时，正数按 `120..=86400` 秒夹取。
+pub fn clamp_upstream_header_timeout_secs(secs: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else {
+        secs.clamp(
+            MIN_UPSTREAM_HEADER_TIMEOUT_SECS,
+            MAX_UPSTREAM_HEADER_TIMEOUT_SECS,
+        )
+    }
+}
+
 pub fn default_relay_profiles() -> Vec<RelayProfile> {
     vec![RelayProfile::default()]
 }
@@ -3612,7 +3631,8 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_helper_max_request_body_mib(clamped)),
         );
     }
-    // 流式请求等上游响应头的上限（#3130 / #3260）：null 表示用默认 120，数值按 120~3600 夹取。
+    // 模型请求等上游响应头的上限（#3130 / #3260 / #3637）：null 表示沿用内置默认，
+    // 0 表示关闭响应头超时，正数按 120~86400 夹取；负数或非数字值安全忽略。
     // 同样漏登记会让「保存了但没生效」。
     if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
         if value.is_null() {
@@ -3623,7 +3643,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         } else if let Some(secs) = value.as_u64() {
             target.insert(
                 "upstreamStreamHeaderTimeoutSecs".to_string(),
-                Value::from(secs.clamp(120, 3600)),
+                Value::from(clamp_upstream_header_timeout_secs(secs)),
             );
         }
     }
@@ -4559,11 +4579,11 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
-    // 上游首字等待上限：下限 120 兜底真正卡死的连接（与 protocol_proxy::UPSTREAM_STREAM_HEADER_TIMEOUT
-    // 一致），上限 3600（与运行时 stream_header_timeout 的收口一致）。
+    // 模型请求响应头等待上限：None 表示沿用默认（流式 120s / 非流式与压缩 600s）；
+    // 0 表示关闭响应头超时；正数夹取到 120~86400 秒（与运行时 resolve_configured_header_timeout 一致）。
     settings.upstream_stream_header_timeout_secs = settings
         .upstream_stream_header_timeout_secs
-        .map(|secs| secs.clamp(120, 3600));
+        .map(clamp_upstream_header_timeout_secs);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。

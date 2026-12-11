@@ -44,6 +44,13 @@ import {
 } from "./app-shared";
 import { numberInputOnChange, numberInputOnCommit } from "./clamped-number-input";
 import {
+  isUpstreamHeaderTimeoutDisabled,
+  toggleUpstreamHeaderTimeoutDisabled,
+  UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS,
+  UPSTREAM_HEADER_TIMEOUT_MAX_SECS,
+  UPSTREAM_HEADER_TIMEOUT_MIN_SECS,
+} from "./upstream-header-timeout";
+import {
   normalizeHiddenSidebarAgents,
   toggleSidebarAgentHidden,
   type ToggleableSidebarAgent,
@@ -117,6 +124,7 @@ export function SharedServiceSettings({
   const health = healthItems(overview).filter((item) => item.title === t("协议转换") || item.title === t("调试连接状态"));
   const tone = (item: (typeof health)[number]) => (["running", "connected", "ok"].includes(item.status) ? "ok" : item.ok ? undefined : "warning");
   const sharedHint = t("本地服务和旧版本地协议代理共用这些设置");
+  const headerTimeoutDisabled = isUpstreamHeaderTimeoutDisabled(form.upstreamStreamHeaderTimeoutSecs);
   const rows = (
     <>
       {health.map((item) => (
@@ -140,19 +148,37 @@ export function SharedServiceSettings({
         />
       </CxRow>
       <CxRow
-        detail={t("默认 120 秒；首字经常超过 120s 的上游（长推理模型、慢中转）可调到 300~600，超时仍会先换其他供应商。保存后立即对本地代理生效。")}
-        title={t("上游首字等待上限")}
-        tooltip={t("流式请求等上游返回响应头的上限，超时后网关报 502。下限 120 秒（兜底真正卡死的连接），上限 3600 秒。")}
+        detail={headerTimeoutDisabled
+          ? t("已关闭流式与非流式模型请求的响应头等待上限（settings.json 中记为 0）；仍保留 5 秒 TCP/TLS 建连兜底，等待响应头不再触发自动换家。")
+          : t("关闭后不再限制流式与非流式模型请求等待上游响应头的时长；默认开启限制（流式 120 秒、非流式与压缩 600 秒）以支持自动换家。")}
+        title={t("关闭模型响应头超时")}
+        tooltip={t("开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时；仍保留 5 秒底层 TCP/TLS 建连超时用于快速识别不可达节点。关闭后恢复内置默认或下方自定义秒数。")}
       >
-        <ClampedUnitNumberInput
-          ariaLabel={t("上游首字等待上限")}
-          max={3600}
-          min={120}
-          onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
-          unit={t("秒")}
-          value={form.upstreamStreamHeaderTimeoutSecs ?? 120}
+        <Switch
+          label={t("关闭模型响应头超时")}
+          on={headerTimeoutDisabled}
+          onToggle={() => onFormChange({
+            ...form,
+            upstreamStreamHeaderTimeoutSecs: toggleUpstreamHeaderTimeoutDisabled(form.upstreamStreamHeaderTimeoutSecs),
+          })}
         />
       </CxRow>
+      {!headerTimeoutDisabled ? (
+        <CxRow
+          detail={t("未修改时沿用内置默认（流式 120 秒、非流式与压缩 600 秒）；设为 120~86400 秒后同时覆盖流式与非流式模型请求，超时仍会先换其他供应商。保存后立即对本地代理生效。")}
+          title={t("上游首字等待上限")}
+          tooltip={t("模型请求等上游返回响应头的上限（对应 settings.json 的 upstreamStreamHeaderTimeoutSecs），超时后网关报 502。未设置（null）沿用内置默认；填 0 或开启上方开关可关闭超时；正数允许 120~86400 秒。5 秒 TCP/TLS 建连超时始终保留。")}
+        >
+          <ClampedUnitNumberInput
+            ariaLabel={t("上游首字等待上限")}
+            max={UPSTREAM_HEADER_TIMEOUT_MAX_SECS}
+            min={UPSTREAM_HEADER_TIMEOUT_MIN_SECS}
+            onCommit={(next) => onFormChange({ ...form, upstreamStreamHeaderTimeoutSecs: next })}
+            unit={t("秒")}
+            value={form.upstreamStreamHeaderTimeoutSecs ?? UPSTREAM_HEADER_TIMEOUT_DEFAULT_SECS}
+          />
+        </CxRow>
+      ) : null}
     </>
   );
   if (embedded) {
