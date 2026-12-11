@@ -1261,6 +1261,12 @@ impl RequestEvidenceCache {
         let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
         let mut supplier_fallbacks = Vec::new();
+        // 原生计数可先于网关完成日志；只在复核同一终态 ID 时使用精确匹配窗口。
+        let paired_in_window = |request: &RequestEvidence, at: i64, lookback: i64| {
+            request.started_at_ms <= at
+                && (-REQUEST_MATCH_WINDOW_MS..=lookback)
+                    .contains(&at.saturating_sub(request.timestamp_ms))
+        };
         let targets = scope.map_or(0..events.len(), |scope| scope.targets.clone());
         for (index, (event, evidence)) in events.iter_mut().zip(&event_keys).enumerate()
             .skip(targets.start).take(targets.len())
@@ -1460,8 +1466,7 @@ impl RequestEvidenceCache {
                                 && request.final_response_id.as_deref() == Some(&*native.id)
                                 && request.final_response_evidence.as_deref() == Some("final-response-v1")
                                 && request.valid_request_counts()
-                                && request.started_at_ms <= *at
-                                && request.timestamp_ms <= at.saturating_add(REQUEST_MATCH_WINDOW_MS))
+                                && paired_in_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS))
                                 .then_some(i)
                         })
                     });
@@ -1536,7 +1541,7 @@ impl RequestEvidenceCache {
                         || event.session != request.thread_id
                         || request.final_response_evidence.as_deref() != Some("final-response-v1")
                         || !request.valid_request_counts()
-                        || !live_receipts::within_receipt_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS)
+                        || !paired_in_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS)
                         || repeated_response_ids.contains(final_id)
                         || (request.timestamp_ms.abs_diff(*at) > REQUEST_MATCH_WINDOW_MS as u64
                             && requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
@@ -1635,7 +1640,7 @@ impl RequestEvidenceCache {
                     || request.final_response_evidence.as_deref() != Some("final-response-v1")
                     || request.final_response_id.as_deref() != Some(response)
                     || !request.valid_request_counts()
-                    || !live_receipts::within_receipt_window(request, *at, REQUEST_MATCH_WINDOW_MS)
+                    || !paired_in_window(request, *at, REQUEST_MATCH_WINDOW_MS)
                     || !event.last.is_some_and(|last| last.cached_known && last.same_counts(event.delta))
                     || requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
                         other.id != request.id && other.final_response_id.as_deref() == Some(response)
