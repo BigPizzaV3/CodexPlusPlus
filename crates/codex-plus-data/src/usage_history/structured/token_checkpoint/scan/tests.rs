@@ -1134,7 +1134,8 @@ fn missing_known_source_only_blocks_its_component_during_archive_replay() -> any
     fs::write(sessions.join("rollout-current.jsonl"), rollout(SECOND))?;
     let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     let names = BTreeMap::new();
-    let mut store = Store::open(Connection::open_in_memory()?)?;
+    let database = root.join("usage.sqlite");
+    let mut store = Store::open(Connection::open(&database)?)?;
     let mut scan = Scan::default();
     for _ in 0..10 {
         let report = scan.round(&mut store, &root, cutoff, &names, 32 << 20);
@@ -1145,12 +1146,33 @@ fn missing_known_source_only_blocks_its_component_during_archive_replay() -> any
     }
     assert!(store.checkpoint(&old)?.is_some());
     assert!(store.checkpoint(&archived)?.is_some());
+    for session in [FIRST, SECOND] {
+        assert!(store.reclassify_session(session, 32 << 20, &BTreeSet::new(), |events, _| {
+            for event in events {
+                event.provider = format!("supplier-{session}");
+                event.provider_source = Some("request-log-exact".into());
+            }
+            Ok(())
+        })?.is_some());
+    }
+    let read = |store: &mut Store| -> anyhow::Result<Vec<_>> {
+        let mut events = Vec::new();
+        Store::read_committed(&mut store.db, i64::MIN, i64::MAX, |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
+    };
+    let before = read(&mut store)?;
+    assert_eq!(before.len(), 2);
     store.db.execute(
         "UPDATE token_sources SET checkpoint=CAST(json_remove(CAST(checkpoint AS TEXT),
           '$.legacy_identity_prefix') AS BLOB) WHERE offset=?1",
         [archive.len()],
     )?;
     fs::remove_file(&old)?;
+    drop(store);
+    let mut store = Store::open(Connection::open(&database)?)?;
     let mut scan = Scan::default();
     let report = scan.round(&mut store, &root, cutoff, &names, 32 << 20);
     assert!(report.errors.is_empty() && report.maintenance_error.is_none());
@@ -1167,6 +1189,13 @@ fn missing_known_source_only_blocks_its_component_during_archive_replay() -> any
         |row| row.get(0),
     )?;
     assert_eq!(serde_json::from_str::<Vec<i64>>(&actual)?, vec![expected]);
+    assert!(read(&mut store)? == before, "a pending archive must keep the committed supplier proofs");
+    assert_eq!(
+        store.reclassify_session(FIRST, 32 << 20, &BTreeSet::new(), |_, _| {
+            panic!("the pending component must not admit new classifications")
+        })?,
+        None
+    );
     Ok(())
 }
 
