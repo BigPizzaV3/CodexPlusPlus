@@ -25,3 +25,46 @@ test("all built-in and extension pages mount into one native workspace content l
   assert.match(source, /\.\$\{codexPlusPageClass\}\s*\{[^}]*z-index: 1;/);
   assert.doesNotMatch(source, /html\[data-codex-plus-page-open\][^{]*(?:data-radix-popper-content-wrapper|ApplicationMenuTopBar)[^{]*\{[^}]*z-index:/);
 });
+
+test("native selection styling includes Explore without suppressing registered rail entries", () => {
+  const selector = 'html[data-codex-plus-page-open] nav[data-app-navigation-rail] button[aria-current="page"]:not([data-codex-plus-rail] button, :hover, [aria-expanded="true"], [data-state="open"])';
+  assert.ok(source.includes(`${selector}::before`));
+  assert.ok(source.includes(`${selector} {`));
+});
+
+test("rebuilding the app rail restores the mounted page selection after all entries are installed", () => {
+  const calls: unknown[][] = [];
+  let entry: string | null = "tasks";
+  let selected = false;
+  const install = new Function("document", "entry", "calls", `
+    const codexPlusRailPluginMarketId = "rail-plugins";
+    const codexPlusSidebarPluginMarketId = "sidebar-plugins";
+    const codexPlusRailSelector = "nav[data-app-navigation-rail]";
+    function installCodexPlusRailNavigation() { return true; }
+    function detachCodexPlusSidebarNavigation() {}
+    function refreshCodexPlusRailNavigation() { calls.push(["refresh"]); }
+    function codexPlusActiveEntry() { return entry(); }
+    function setCodexPlusSidebarNavActive(...args) { calls.push(args); }
+    function setCodexPlusExtensionNavActive(id) { calls.push(["extension", id]); }
+    ${extract("installCodexPlusNavigationEntries")}
+    return installCodexPlusNavigationEntries;
+  `)({
+    getElementById: () => null,
+    querySelector: (selector: string) => {
+      assert.equal(selector, 'nav[data-app-navigation-rail] [data-codex-plus-rail] > button[aria-current="page"]');
+      return selected ? {} : null;
+    },
+  }, () => entry, calls);
+  install();
+  assert.deepEqual(calls.splice(0), [["refresh"], [true, "tasks"]]);
+  entry = "ext:third-party";
+  install();
+  assert.deepEqual(calls.splice(0), [["refresh"], ["extension", "third-party"]]);
+  selected = true;
+  install();
+  assert.deepEqual(calls.splice(0), [["refresh"]]);
+  entry = null;
+  selected = false;
+  install();
+  assert.deepEqual(calls, [["refresh"]]);
+});

@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4431
+      "lines": 4432
     },
     {
       "name": "20-menu.js",
@@ -108,7 +108,7 @@
     {
       "name": "50-navigation.js",
       "description": "导航入口安装、rail 按钮、页面布局与选中态同步",
-      "lines": 192
+      "lines": 198
     },
     {
       "name": "60-plugin-marketplace.js",
