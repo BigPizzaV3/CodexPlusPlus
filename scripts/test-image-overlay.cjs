@@ -553,6 +553,19 @@ check("current settings remove native decoration bands across routed views", asy
   await page.locator("#analytics").click();
   await page.locator("#usage-row summary").click();
   assert.equal(await page.locator("#usage-row").evaluate(node => node.open), true);
+
+  for (const oldVersion of [49, 50]) {
+    const replaced = await page.evaluate(async version => {
+      const oldStyle = document.querySelector('style[data-codex-plus-ext="image-overlay"]');
+      window.__codexPlusImageOverlayResource.version = version;
+      oldStyle.sheet.disabled = true;
+      installCodexPlusImageOverlay();
+      return await window.__codexPlusImageOverlayReady && !oldStyle.isConnected;
+    }, oldVersion);
+    assert.ok(replaced, `replaces the mounted stylesheet from engine v${oldVersion}`);
+    assert.equal(await page.locator('style[data-codex-plus-ext="image-overlay"]').count(), 1);
+    assert.deepEqual(await css(page, "[data-fixture-sticky]:first-child", ["backgroundColor"]), ["rgba(0, 0, 0, 0)"]);
+  }
 });
 
 check("plain-text Add to chat writing blocks tint the native backing plate, not the text or controls", async page => {
