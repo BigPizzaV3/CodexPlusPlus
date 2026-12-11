@@ -7,7 +7,8 @@ use codex_plus_core::protocol_proxy::{
     is_audio_transcriptions_proxy_path, is_chat_completions_proxy_path, is_image_edits_proxy_path,
     is_image_generations_proxy_path, is_models_proxy_path, is_responses_compact_proxy_path,
     is_responses_proxy_path, models_url, open_audio_transcriptions_proxy_request,
-    open_chat_completions_proxy_request, open_image_edits_proxy_request,
+    model_response_header_timeout, open_chat_completions_proxy_request,
+    open_image_edits_proxy_request,
     open_image_generations_proxy_request, open_models_proxy_request, open_responses_proxy_request,
     open_responses_proxy_request_with_settings,
     open_responses_proxy_request_with_settings_for_path,
@@ -5117,10 +5118,77 @@ fn models_proxy_path_matches_v1_models() {
 
 #[test]
 fn upstream_header_timeout_is_bounded_for_hung_providers() {
+    let _lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = SettingsPathGuard::set(temp.path().join("settings.json"));
     assert!(upstream_header_timeout() >= Duration::from_secs(30));
     assert!(upstream_header_timeout() <= Duration::from_secs(60));
-    assert!(upstream_stream_header_timeout() >= Duration::from_secs(120));
-    assert!(upstream_stream_header_timeout() <= Duration::from_secs(3600));
+    let stream_timeout = upstream_stream_header_timeout().expect("default stream timeout");
+    assert!(stream_timeout >= Duration::from_secs(120));
+    assert!(stream_timeout <= Duration::from_secs(86_400));
+}
+
+#[test]
+fn model_response_header_timeout_honors_default_disabled_and_custom_settings() {
+    let _lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("settings.json");
+    let _guard = SettingsPathGuard::set(settings_path.clone());
+    let store = codex_plus_core::settings::SettingsStore::new(settings_path);
+
+    // 默认（None）：流式 120s、非流式 600s。
+    store
+        .save(&codex_plus_core::settings::BackendSettings::default())
+        .unwrap();
+    assert_eq!(model_response_header_timeout(true), Some(Duration::from_secs(120)));
+    assert_eq!(model_response_header_timeout(false), Some(Duration::from_secs(600)));
+
+    // 显式设为 0：流式与非流式均关闭响应头超时（#3637）。
+    store
+        .update(json!({"upstreamStreamHeaderTimeoutSecs": 0}))
+        .unwrap();
+    assert_eq!(upstream_stream_header_timeout(), None);
+    assert_eq!(model_response_header_timeout(true), None);
+    assert_eq!(model_response_header_timeout(false), None);
+
+    // 自定义正数（如 7200s）：同时覆盖流式与非流式模型请求。
+    store
+        .update(json!({"upstreamStreamHeaderTimeoutSecs": 7200}))
+        .unwrap();
+    assert_eq!(upstream_stream_header_timeout(), Some(Duration::from_secs(7200)));
+    assert_eq!(model_response_header_timeout(true), Some(Duration::from_secs(7200)));
+    assert_eq!(model_response_header_timeout(false), Some(Duration::from_secs(7200)));
+}
+
+#[tokio::test]
+async fn upstream_request_without_header_timeout_waits_for_slow_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let Ok((mut stream, _addr)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0_u8; 1024];
+        let _ = stream.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await;
+    });
+
+    let request = upstream_http_client()
+        .unwrap()
+        .get(format!("http://{addr}/v1/responses"));
+    let response = send_upstream_request_with_header_timeout(request, None)
+        .await
+        .expect("disabled header timeout should wait for slow upstream headers");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "ok");
+    server.await.unwrap();
 }
 
 #[tokio::test]

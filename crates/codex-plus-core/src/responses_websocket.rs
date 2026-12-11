@@ -194,9 +194,10 @@ pub(crate) async fn prepare(
     relay_id: &str,
     mut builder: reqwest::RequestBuilder,
     body: Value,
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
     official_account_scope: Option<&str>,
 ) -> anyhow::Result<PreparedUpstream> {
+    let timeout = timeout.into();
     for (name, value) in crate::extension_gateway::extension_headers() {
         builder = builder.header(name, value);
     }
@@ -264,9 +265,12 @@ pub(crate) async fn prepare(
                 value.parse()?,
             );
         }
-        let response = tokio::time::timeout(timeout, client.execute(request))
-            .await
-            .context("WS 上游握手超时")??;
+        let response = match timeout {
+            Some(limit) => tokio::time::timeout(limit, client.execute(request))
+                .await
+                .context("WS 上游握手超时")??,
+            None => client.execute(request).await?,
+        };
         if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
             return Ok(PreparedUpstream::Rejected(response));
         }
