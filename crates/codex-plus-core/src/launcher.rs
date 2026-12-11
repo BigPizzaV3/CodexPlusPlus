@@ -8616,7 +8616,8 @@ async fn macos_running_app_matches_compat_requirement(
     if !cfg!(target_os = "macos") {
         return true;
     }
-    let Ok(output) = Command::new("ps")
+    // 仅调用 macOS 系统工具，固定绝对路径以免被 PATH 中的同名程序替代。
+    let Ok(output) = Command::new("/bin/ps")
         .args(["-ax", "-o", "args="])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
