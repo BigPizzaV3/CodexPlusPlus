@@ -232,16 +232,16 @@ async fn chat_conversion_records_delivered_final_id_and_preserves_cache_knowledg
             }
             let mut sink = Sink::default();
             let mut terminal = None;
-            let (failure, logged, detail, _) = forward_protocol_proxy_stream_for_client_with_live_request(
+            let mut log = log_fixture();
+            let (failure, detail, _) = forward_protocol_proxy_stream_for_client_with_live_request(
                 &mut sink, &[], response, crate::protocol_proxy::UpstreamWireApi::ChatCompletions,
-                None, None, false, None, &mut terminal,
+                None, None, false, None, &mut terminal, &mut log,
             ).await.unwrap();
             server.await.unwrap();
             let mut upstream = final_upstream();
             upstream.wire_api = crate::protocol_proxy::UpstreamWireApi::ChatCompletions;
-            let mut log = log_fixture();
             log.record_upstream(&upstream);
-            log.record_stream(failure.as_deref(), logged, detail);
+            log.record_stream(failure.as_deref(), None, detail);
             log.record_final_response(terminal);
             if ["incomplete", "broken", "late-usage", "failed"].contains(&case) {
                 assert!(log.entry.final_response_id.is_none(), "{case}");
@@ -275,4 +275,100 @@ async fn chat_conversion_records_delivered_final_id_and_preserves_cache_knowledg
             assert_eq!(terminal.usage, *counts);
         }
     }).await;
+}
+
+#[tokio::test]
+async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidence() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::protocol_proxy::UpstreamWireApi;
+
+    struct Sink(bool);
+    impl SseSink for Sink {
+        async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.0 && [b"response.completed".as_slice(), b"response.failed"].iter()
+                .any(|needle| bytes.windows(needle.len()).any(|window| window == *needle))
+            {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let _guard = crate::request_log::request_log_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let log_path = temp.path().join("request-log.jsonl");
+    crate::request_log::set_request_log_path_for_tests(Some(log_path.clone()));
+    extensions::with_codex_response_plan_for_tests(Some(Vec::new()), async {
+        for case in ["headers", "prefix", "responses", "chat", "cutoff-pipe", "incomplete", "delivered"] {
+            let mut upstream = final_upstream();
+            if matches!(case, "chat" | "cutoff-pipe") {
+                upstream.wire_api = UpstreamWireApi::ChatCompletions;
+            }
+            let mut log = ProxyRequestLog::begin("POST", "/v1/responses", None, Some(case.into()));
+            log.set_agent(&crate::tools::ToolId::Codex);
+            log.record_upstream(&upstream);
+            if case != "headers" {
+                let body = match case {
+                    "chat" => "data: {\"id\":\"chatcmpl-observed\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n",
+                    "cutoff-pipe" => "data: {\"id\":\"chatcmpl-cutoff\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                    "incomplete" => "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_observed\",\"status\":\"incomplete\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n",
+                    _ => "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_observed\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n",
+                };
+                let (prefix, body) = if case == "prefix" { (body.as_bytes(), "") } else { (&[][..], body) };
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    socket.write_all(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).as_bytes()).await.unwrap();
+                });
+                let response = reqwest::Client::builder().no_proxy().build().unwrap()
+                    .get(format!("http://{address}")).send().await.unwrap();
+                let mut terminal = None;
+                let mut sink = Sink(!matches!(case, "delivered" | "incomplete"));
+                let result = forward_protocol_proxy_stream_for_client_with_live_request(
+                    &mut sink, prefix, response, upstream.wire_api, None, None, false, None,
+                    &mut terminal, &mut log,
+                ).await;
+                if matches!(case, "delivered" | "incomplete") {
+                    let (failure, detail, _) = result.unwrap();
+                    log.record_stream(failure.as_deref(), None, detail);
+                    log.record_final_response(terminal);
+                } else {
+                    assert!(result.is_err(), "{case}");
+                    assert!(terminal.is_none(), "{case}");
+                }
+                server.await.unwrap();
+            }
+            drop(log);
+            let entry = crate::request_log::read_request_logs_at(&log_path, 10).unwrap()
+                .into_iter().find(|entry| entry.thread_id.as_deref() == Some(case)).unwrap();
+            assert_eq!(entry.relay_id, "final-supplier", "{case}");
+            assert_eq!(entry.upstream_model, "final-upstream-model", "{case}");
+            assert_eq!(entry.status_code, 200, "{case}");
+            assert_eq!(entry.success, case == "delivered", "{case}");
+            assert!(entry.stream_outcome.is_some(), "{case}");
+            if case == "cutoff-pipe" {
+                assert_eq!(entry.stream_outcome.as_deref(), Some("上游缺少完成事件"));
+                assert_eq!(entry.error, entry.stream_outcome);
+            }
+            assert_eq!(entry.final_response_evidence.is_some(), case == "delivered", "{case}");
+            assert_eq!(entry.final_response_id.is_some(), case == "delivered", "{case}");
+            if case == "headers" {
+                assert!(entry.usage.is_none());
+            } else {
+                let usage = entry.usage.unwrap();
+                assert_eq!(usage.input_tokens, 12, "{case}");
+                assert_eq!(usage.output_tokens, 3, "{case}");
+            }
+        }
+    }).await;
+    crate::request_log::set_request_log_path_for_tests(None);
 }

@@ -147,6 +147,72 @@ async fn helper_ws_disconnect_flushes_pending_message() {
 }
 
 #[tokio::test]
+async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
+    if isolated("lifecycle::ws_retains_observed_usage_when_terminal_delivery_fails").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = profile(listener.local_addr().unwrap());
+    let fixture = Fixture::new(relay.clone());
+    fixture.gateway(relay);
+    let log_path = fixture.temp.path().join("requests.jsonl");
+    crate::request_log::set_request_log_path_for_tests(Some(log_path.clone()));
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        next(&mut ws).await;
+        let mut terminal = completed("resp_ws_observed", "");
+        terminal["response"]["usage"]["input_tokens_details"] = json!({"cached_tokens":2});
+        terminal["response"]["service_tier"] = json!("priority");
+        send(&mut ws, terminal).await;
+    });
+    let Opened { mut response, .. } = open_request(
+        String::new(),
+        create(""),
+        ClientHeaders::read("GET /gw/codex/v1/responses HTTP/1.1\r\nthread-id: ws-thread\r\n"),
+        "/gw/codex/v1/responses".into(),
+        crate::launcher::ProxyOpener::Gateway(crate::tools::ToolId::Codex),
+        Arc::new(Mutex::new(Registry::default())),
+    )
+    .await
+    .map_err(|error| error.message)
+    .unwrap();
+    let mut socket = response.ready.socket.take().unwrap();
+    send(&mut socket, create("")).await;
+    response.reservation.submitted = true;
+    let terminal = next(&mut socket).await;
+    let (local, peer) = tokio::io::duplex(1024);
+    drop(peer);
+    let mut downstream = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
+    assert!(
+        forward_response_event(&mut downstream, "", &mut response, &terminal.to_string(), true)
+            .await
+            .is_err()
+    );
+    drop(response);
+    finish(upstream).await;
+    let rows = crate::request_log::read_request_logs_at(&log_path, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.thread_id.as_deref(), Some("ws-thread"));
+    assert_eq!(row.relay_id, "ws-test");
+    assert_eq!(row.upstream_model, "ws-model");
+    assert_eq!(row.stream_outcome.as_deref(), Some("disconnected"));
+    assert!(!row.success);
+    assert!(row.final_response_evidence.is_none() && row.final_response_id.is_none());
+    let usage = row
+        .usage
+        .as_ref()
+        .expect("observed usage must survive the failed write");
+    assert_eq!(
+        (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
+        (3, 2, 1)
+    );
+    assert!(usage.cached_tokens_known);
+    assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+}
+
+#[tokio::test]
 async fn helper_ws_connection_error_flushes_pending_named_message() {
     if isolated("lifecycle::helper_ws_connection_error_flushes_pending_named_message").await {
         return;
