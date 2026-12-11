@@ -248,8 +248,9 @@ test("the active native memory route is the single source of truth for pages", (
     openCodexPlusExtensionPage: (id: string) => { render(`ext:${id}`); return true; },
   });
   const currentEntry = () => overlay?.dataset.codexPlusRoute ?? null;
-  vm.runInContext(["codexPlusNativePageLocation", "codexPlusPageRoute", "navigateCodexPlusPage",
-    "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler", "returnFromCodexPlusPage"].map(extract).join("\n"), context);
+  const routeConstants = source.match(/^  const (?:codexPlusNativeActivePage|codexPlusPagePath) = .*;$/gm)!;
+  vm.runInContext([...routeConstants, ...["codexPlusNativePageLocation", "codexPlusPageRoute", "navigateCodexPlusPage",
+    "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler", "returnFromCodexPlusPage"].map(extract)].join("\n"), context);
   const commit = (path: string) => {
     const url = new URL(path, "https://example.com");
     location = { pathname: url.pathname, search: url.search, key: `visit-${++sequence}` };
@@ -259,18 +260,25 @@ test("the active native memory route is the single source of truth for pages", (
   };
   for (const entry of ["home", "tasks", "extensions", "ext:example"]) {
     assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), true);
-    assert.equal(messages.at(-1)?.type, "navigate-to-route");
+    assert.deepEqual({ ...messages.at(-1) }, { type: "navigate-to-route", path: `/Plugins?codexPlusPage=${encodeURIComponent(entry)}` });
     commit(messages.at(-1)!.path!);
     assert.equal(currentEntry(), entry);
     assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), false);
   }
-  for (const path of ["/plugins?codexPlusPage=tasks", "/", "/plugins?codexPlusPage=home", "/plugins"]) {
+  for (const [path, entry] of [
+    ["/Plugins?codexPlusPage=tasks", "tasks"],
+    ["/projects", null],
+    ["/Plugins?codexPlusPage=home", "home"],
+    ["/plugins?codexPlusPage=home", null],
+    ["/plugins", null],
+  ] as const) {
     commit(path);
-    assert.equal(currentEntry(), new URL(path, "https://example.com").searchParams.get("codexPlusPage"));
+    assert.equal(currentEntry(), entry);
   }
-  commit("/plugins?codexPlusPage=tasks");
+  commit("/Plugins?codexPlusPage=tasks");
   vm.runInContext("returnFromCodexPlusPage()", context);
   assert.equal(messages.at(-1)?.type, "navigate-back");
   assert.match(source, /runScanStep\(installCodexPlusPageNavigationCloseHandler\)/);
+  assert.match(source, /node\.matches\(codexPlusNativeActivePage\) \|\| node\.querySelector\(codexPlusNativeActivePage\)/);
   assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page"\]/);
 });

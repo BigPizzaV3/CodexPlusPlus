@@ -3378,10 +3378,12 @@
     openCodexPlusModal({ page: true, tab: codexPlusSponsorTab });
   }
 
+  const codexPlusNativeActivePage = '[data-app-shell-active-page="true"][data-rail-home-visit]';
+
   // Codex 使用内存路由而非浏览器 URL；活动页标记提供已提交的 location key，
   // 通过它匹配 React 路由上下文，避免读到被保留的旧页面。
   function codexPlusNativePageLocation() {
-    const page = document.querySelector('[data-app-shell-active-page="true"][data-rail-home-visit]');
+    const page = document.querySelector(codexPlusNativeActivePage);
     if (!page) return null;
     const key = Object.keys(page).find((name) => name.startsWith("__reactFiber$"));
     for (let fiber = page[key]; fiber; fiber = fiber.return) {
@@ -3393,8 +3395,12 @@
     return null;
   }
 
+  // 原生页面匹配不区分大小写，侧栏的插件目的地却只接管小写 /plugins。
+  // 使用大小写别名保留原生工作区与历史，不污染「插件」入口的最近访问项。
+  const codexPlusPagePath = "/Plugins";
+
   function codexPlusPageRoute(location) {
-    return location?.pathname === "/plugins"
+    return location?.pathname === codexPlusPagePath
       ? new URLSearchParams(location.search).get("codexPlusPage") : null;
   }
 
@@ -3403,7 +3409,7 @@
     if (!location || codexPlusPageRoute(location) === entry) return false;
     // 路由由原生管理；不能 pushState 或自行修改返回/前进按钮。
     window.dispatchEvent(new MessageEvent("message", {
-      data: { type: "navigate-to-route", path: `/plugins?codexPlusPage=${encodeURIComponent(entry)}` },
+      data: { type: "navigate-to-route", path: `${codexPlusPagePath}?codexPlusPage=${encodeURIComponent(entry)}` },
       source: window, origin: window.location.origin,
     }));
     return true;

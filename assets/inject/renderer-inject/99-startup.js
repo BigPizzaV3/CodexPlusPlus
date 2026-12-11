@@ -14,7 +14,11 @@
   window.addEventListener("resize", window.__codexPlusResizeHandler);
   window.__codexSessionDeleteObserver?.disconnect();
   window.__codexSessionDeleteObserver = new MutationObserver((mutations) => {
-    if (mutations.some(({ attributeName }) => attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page")) {
+    // 原生工作区也可能整块替换；新节点的初始属性不会产生属性变更事件。
+    if (mutations.some(({ attributeName, addedNodes }) =>
+      attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page" ||
+      Array.from(addedNodes).some((node) => node.nodeType === 1 &&
+        (node.matches(codexPlusNativeActivePage) || node.querySelector(codexPlusNativeActivePage))))) {
       runScanStep(installCodexPlusPageNavigationCloseHandler);
     }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
