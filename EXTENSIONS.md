@@ -1508,7 +1508,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 
 `/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
 
-`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入已采集总数；Skill/MCP 列表及时间轴遵循逐笔保留期（默认 60 个本地日期）。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
 
 `/usage/execution-detail` 只接受工具列表中的 `{ sessionId, id, revision }`，须有启用中的拓展在清单里声明该路由。「设置 → 拓展权限 → 本机用量历史」包含原文授权，无单独开关。这是全局授权，不隔离同页脚本，终端输出、文件原文和图片不做脱敏。撤回后不再返回新原文。返回 `detail.input`、按日志顺序的 `detail.output` 数组和已确认的 `detail.durationMs`。`partial` 表示输出尚未完成或受单次读取预算限制；`stale` 时重查工具列表；原文超过 24 小时返回 `not_found`，不影响列表或用量统计，也不删除原会话。日志没有原文时不会重建。
 
