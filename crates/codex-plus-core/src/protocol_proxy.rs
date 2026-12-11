@@ -15792,6 +15792,8 @@ impl ResponsesSseTransformer {
         self.observe_event_type(event_type);
         if event_type == "response.completed" {
             self.final_response_usage = crate::request_log::final_response_usage(data_json);
+        }
+        if matches!(event_type, "response.completed" | "response.failed" | "response.incomplete") {
             if let Some(usage) = crate::request_log::usage_from_response_json(data_json) {
                 self.usage = Some(usage);
             }

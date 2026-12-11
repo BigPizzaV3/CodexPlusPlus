@@ -1147,7 +1147,8 @@ async fn handle_claude_messages(
                         .await;
                     }
                 };
-                request_log.record_stream(None, usage, None);
+                request_log.entry.stream = true;
+                request_log.entry.usage = usage;
                 let message = dialect.json_reply(&responses_json, &client_model);
                 write_stream_headers(stream).await?;
                 let sse = dialect.reply_to_sse(&message);
@@ -1160,9 +1161,11 @@ async fn handle_claude_messages(
                     stream.write_all(&sse).await?;
                 }
                 stream.shutdown().await?;
+                request_log.record_stream(None, None, None);
                 return Ok(());
             }
             if wants_stream {
+                request_log.entry.stream = true;
                 write_stream_headers(stream).await?;
                 let mut sink = DialectSink {
                     inner: stream,
@@ -1176,15 +1179,18 @@ async fn handle_claude_messages(
                 // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
                 let mut upstream_failure = None;
                 let mut upstream_detail = None;
-                {
+                let delivery = {
                     // 拓展的网关响应流中间件看到的是 Responses 事件，转换成客户端格式之前生效。
                     let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
                     if let Some(body) = response.buffered_body.take() {
-                        filtered.send(&body).await?;
+                        match filtered.send(&body).await {
+                            Ok(()) => filtered.finish().await,
+                            Err(error) => Err(error),
+                        }
                     } else {
                         let prefix = std::mem::take(&mut response.stream_prefix);
                         let wire_api = response.wire_api;
-                        let (failure, upstream_usage, detail, first_output_at_ms) =
+                        let (failure, detail, first_output_at_ms) =
                             crate::launcher::forward_protocol_proxy_stream_with_live_request(
                                 &mut filtered,
                                 &prefix,
@@ -1193,20 +1199,42 @@ async fn handle_claude_messages(
                                 Some(&responses_body),
                                 session.as_deref(),
                                 Some(live_request_id.as_str()),
+                                &mut request_log,
                             )
                             .await?;
                         upstream_failure = failure;
                         upstream_detail = detail;
                         explicit_chat_zero = filtered.is_unmodified()
                             && wire_api == UpstreamWireApi::ChatCompletions
-                            && upstream_usage.is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                            && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
                         if let Some(first_output_at_ms) = first_output_at_ms {
                             request_log.mark_first_token_at(first_output_at_ms);
                         }
+                        filtered.finish().await
                     }
-                    filtered.finish().await?;
-                }
+                };
                 let tail = sink.converter.finish();
+                let converter_failure = sink.converter.failure().map(str::to_string);
+                if let Some(mut usage) = sink.converter.usage() {
+                    if explicit_chat_zero && usage.cached_tokens == 0 {
+                        usage.cached_tokens_known = true;
+                    }
+                    request_log.entry.usage = Some(usage);
+                }
+                let failure = upstream_failure.as_deref().or(converter_failure.as_deref());
+                if let Some(error) = failure {
+                    request_log.record_stream(Some(error), None, upstream_detail.clone());
+                    // 回执保留上游原因，诊断的 error 仍对应客户端收到的错误。
+                    log_gateway_failure(
+                        "gateway.claude_stream_failed",
+                        &request_log,
+                        converter_failure.as_deref().unwrap_or(error),
+                        upstream_failure.as_deref(),
+                        upstream_detail.as_deref(),
+                        remote_addr_text.as_deref(),
+                    );
+                }
+                delivery?;
                 if !tail.is_empty() {
                     if let Some(restorer) = sink.restorer.as_mut()
                         && let Ok(text) = std::str::from_utf8(&tail)
@@ -1225,29 +1253,10 @@ async fn handle_claude_messages(
                         sink.inner.write_all(flushed.as_bytes()).await?;
                     }
                 }
-                let failure = sink.converter.failure().map(str::to_string);
-                let mut usage = sink.converter.usage();
-                if let Some(usage) = usage.as_mut()
-                    && explicit_chat_zero && usage.cached_tokens == 0
-                {
-                    usage.cached_tokens_known = true;
-                }
-                request_log.record_stream(
-                    failure.as_deref(),
-                    usage,
-                    failure.clone(),
-                );
-                if let Some(error) = failure.as_deref().or(upstream_failure.as_deref()) {
-                    log_gateway_failure(
-                        "gateway.claude_stream_failed",
-                        &request_log,
-                        error,
-                        upstream_failure.as_deref(),
-                        upstream_detail.as_deref(),
-                        remote_addr_text.as_deref(),
-                    );
-                }
                 stream.shutdown().await?;
+                if failure.is_none() {
+                    request_log.record_stream(None, None, None);
+                }
                 return Ok(());
             }
             let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body).await {
@@ -1362,20 +1371,22 @@ async fn write_native(
     };
     if !response.is_stream {
         let body = upstream.bytes().await?;
-        request_log.record_usage_json(&body);
-        request_log.record_stream(None, anthropic_usage(&body), None);
+        request_log.entry.usage = anthropic_usage(&body);
         // 客户端要流式、上游没理会 stream:true 回了整段 JSON：拆成事件流再给，Claude Code 只认流。
         if wants_stream
             && let Ok(message) = serde_json::from_slice::<Value>(&body)
             && message.get("type").and_then(Value::as_str) == Some("message")
         {
+            request_log.entry.stream = true;
             write_stream_headers(stream).await?;
             stream.write_all(&anthropic_message_to_sse(&message)).await?;
             stream.shutdown().await?;
+            request_log.record_stream(None, None, None);
             return Ok(());
         }
         write_http_response(stream, "200 OK", &response.content_type, &body).await?;
         stream.shutdown().await?;
+        request_log.record_stream(None, None, None);
         return Ok(());
     }
     write_stream_headers(stream).await?;
@@ -1393,7 +1404,10 @@ async fn write_native(
         }
         // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，
         // InFlight 标记和本地限速名额一起泄漏（#3265）。
-        _ = pipeline::client_gone(Some(&*stream)) => None,
+        _ = pipeline::client_gone(Some(&*stream)) => {
+            request_log.record_stream(Some("客户端提前断开"), None, None);
+            return Ok(());
+        },
         _ = crate::request_log::wait_cancelled(Some(&request_log.entry.id)) => {
             Some(Err("请求已在请求日志中手动取消".to_string()))
         }
@@ -1406,6 +1420,7 @@ async fn write_native(
                         request_log.mark_first_token_at(current_time_ms());
                     }
                     observer.push(&bytes);
+                    request_log.entry.usage = observer.usage();
                     stream.write_all(&bytes).await?;
                 }
             }
@@ -1418,8 +1433,8 @@ async fn write_native(
     if failure.is_none() && !observer.stopped {
         failure = Some("上游在 message_stop 之前结束了响应流".to_string());
     }
-    request_log.record_stream(failure.as_deref(), observer.usage(), failure.clone());
     if let Some(error) = failure.as_deref() {
+        request_log.record_stream(Some(error), observer.usage(), None);
         log_gateway_failure(
             "gateway.claude_stream_failed",
             request_log,
@@ -1430,6 +1445,9 @@ async fn write_native(
         );
     }
     stream.shutdown().await?;
+    if failure.is_none() {
+        request_log.record_stream(None, observer.usage(), None);
+    }
     Ok(())
 }
 
