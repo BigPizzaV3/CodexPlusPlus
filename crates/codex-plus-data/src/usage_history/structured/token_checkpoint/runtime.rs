@@ -782,7 +782,7 @@ pub(in super::super) fn recover_archive(
                 if replay.step()? {
                     break (key.clone(), replay.finish(&db)?);
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::yield_now();
             }
         };
         ensure!(

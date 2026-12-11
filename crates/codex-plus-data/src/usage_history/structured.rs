@@ -4285,6 +4285,31 @@ impl Index {
     }
 }
 
+#[derive(Deserialize)]
+struct RolloutEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    timestamp: Option<&'a str>,
+    ordinal: Option<i64>,
+    #[serde(borrow)]
+    payload: &'a RawValue,
+}
+
+// 内存准入和记录处理共享同一次结构校验。
+struct RolloutLine<'a> {
+    bytes: &'a [u8],
+    envelope: Option<RolloutEnvelope<'a>>,
+}
+
+impl<'a> RolloutLine<'a> {
+    fn parse(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            envelope: serde_json::from_slice(bytes).ok(),
+        }
+    }
+}
+
 impl FileState {
     fn metered_events(&self) -> usize {
         self.events.len() - self.terminal_receipt_count
@@ -4656,62 +4681,64 @@ impl FileState {
         budget: &index_budget::Budget,
         meter: &mut index_budget::Meter,
     ) -> io::Result<bool> {
-        if self.oversized.is_none() && !budget.accept_line(self, &self.pending) {
-            if budget.event_blocked(self, &self.pending) {
-                return Ok(false);
-            }
-            if self.pending.len() <= index_budget::LINE_OVERHEAD {
-                if !budget.can_skip_activity_line(self, &self.pending) {
-                    return Ok(false);
-                }
-                let line = std::mem::take(&mut self.pending);
-                self.skip_activity = true;
-                self.accept(&line, cutoff);
+        if self.oversized.is_none() {
+            let pending = std::mem::take(&mut self.pending);
+            let line = RolloutLine::parse(&pending);
+            let accepted = budget.accept_line(self, &line);
+            if accepted
+                || (pending.len() <= index_budget::LINE_OVERHEAD
+                    && budget.can_skip_activity_line(self, &line))
+            {
+                self.skip_activity = !accepted || !budget.can_accept_activity(self);
+                self.accept_record(&line, cutoff, line.bytes.len() as u64, false);
                 meter.refresh(self, index_budget::CURSOR_BYTES);
                 return Ok(true);
             }
-            self.oversized = Some(oversized::Spool::new(&self.pending, compressed)?);
-            self.pending.clear();
-            meter.refresh(self, index_budget::CURSOR_BYTES);
-        }
-        if let Some(spool) = &mut self.oversized {
-            let physical_bytes = spool.bytes;
-            let skill_output = |id: &str| {
-                self.exec_polls.contains_key(id)
-                    || self.calls.get(id).is_some_and(|call| {
-                        call.payload["arguments"]["skillNames"]
-                            .as_array().is_some_and(|names| !names.is_empty())
-                    })
-            };
-            let line = spool.finish(
-                path,
-                self.offset,
-                self.stamp.unwrap().2,
-                &self.session,
-                skill_output,
-            )?;
-            // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
-            meter.refresh(self, index_budget::CURSOR_BYTES);
-            let accepted = budget.accept_line(self, &line);
-            let skip_for_memory = !accepted && budget.can_skip_activity_line(self, &line);
-            if !accepted && !skip_for_memory {
-                if budget.event_blocked(self, &line) || !budget.line_exceeds_budget(self, &line) {
-                    self.oversized.as_mut().unwrap().defer(line);
-                    meter.refresh(self, index_budget::CURSOR_BYTES);
-                    return Ok(false);
-                }
-                self.pending_response = None;
-                self.issues += 1;
-            } else {
-                self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
-                self.accept_record(&line, cutoff, physical_bytes, true);
+            if pending.len() <= index_budget::LINE_OVERHEAD || budget.event_blocked(self, &line) {
+                self.pending = pending;
+                return Ok(false);
             }
-            self.oversized = None;
-        } else {
-            let line = std::mem::take(&mut self.pending);
-            self.skip_activity = !budget.can_accept_activity(self);
-            self.accept(&line, cutoff);
+            self.oversized = match oversized::Spool::new(&pending, compressed) {
+                Ok(spool) => Some(spool),
+                Err(error) => {
+                    self.pending = pending;
+                    return Err(error);
+                }
+            };
+            meter.refresh(self, index_budget::CURSOR_BYTES);
         }
+        let spool = self.oversized.as_mut().unwrap();
+        let physical_bytes = spool.bytes;
+        let skill_output = |id: &str| {
+            self.exec_polls.contains_key(id)
+                || self.calls.get(id).is_some_and(|call| {
+                    call.payload["arguments"]["skillNames"]
+                        .as_array().is_some_and(|names| !names.is_empty())
+                })
+        };
+        let projected = spool.finish(
+            path,
+            self.offset,
+            self.stamp.unwrap().2,
+            &self.session,
+            skill_output,
+        )?;
+        // 缓存的投影已移出 Spool，重新计算保留内存后再申请解析空间。
+        meter.refresh(self, index_budget::CURSOR_BYTES);
+        let line = RolloutLine::parse(&projected);
+        let accepted = budget.accept_line(self, &line);
+        if accepted || budget.can_skip_activity_line(self, &line) {
+            self.skip_activity = !accepted || !budget.can_accept_activity(self);
+            self.accept_record(&line, cutoff, physical_bytes, true);
+        } else if budget.event_blocked(self, &line) || !budget.line_exceeds_budget(self, &line) {
+            self.oversized.as_mut().unwrap().defer(projected);
+            meter.refresh(self, index_budget::CURSOR_BYTES);
+            return Ok(false);
+        } else {
+            self.pending_response = None;
+            self.issues += 1;
+        }
+        self.oversized = None;
         meter.refresh(self, index_budget::CURSOR_BYTES);
         Ok(true)
     }
@@ -4736,27 +4763,25 @@ impl FileState {
         }
     }
 
+    #[cfg(test)]
     fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
-        self.accept_record(line, cutoff, line.len() as u64, false);
+        self.accept_record(&RolloutLine::parse(line), cutoff, line.len() as u64, false);
     }
 
-    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64, projected: bool) {
+    fn accept_record(
+        &mut self,
+        line: &RolloutLine<'_>,
+        cutoff: NaiveDate,
+        line_bytes: u64,
+        projected: bool,
+    ) {
         if self.identity_conflict {
             return;
         }
-        #[derive(Deserialize)]
-        struct Envelope<'a> {
-            #[serde(rename = "type")]
-            kind: &'a str,
-            timestamp: Option<&'a str>,
-            ordinal: Option<i64>,
-            #[serde(borrow)]
-            payload: &'a RawValue,
-        }
         let line_start = self.offset.checked_sub(line_bytes);
         let preceding_padding = self.nul_padding_end.take();
-        let Ok(envelope) = serde_json::from_slice::<Envelope>(line) else {
-            if !line.iter().all(u8::is_ascii_whitespace) {
+        let Some(envelope) = &line.envelope else {
+            if !line.bytes.iter().all(u8::is_ascii_whitespace) {
                 self.pending_response = None;
                 self.issues += 1;
                 // A NUL-only physical line stays an issue until both adjacent ordinals prove continuity.
@@ -4764,7 +4789,7 @@ impl FileState {
                     && self
                         .rollout_extent
                         .is_some_and(|(_, _, end)| Some(end) == line_start)
-                    && line.strip_suffix(b"\n").is_some_and(|bytes| {
+                    && line.bytes.strip_suffix(b"\n").is_some_and(|bytes| {
                         !bytes.is_empty() && bytes.iter().all(|&byte| byte == 0)
                     })
                 {
