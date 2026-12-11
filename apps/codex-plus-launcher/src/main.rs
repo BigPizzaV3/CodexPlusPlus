@@ -2205,6 +2205,7 @@ async fn try_inject_with_context(
     // 再加上本启动器才有的用户脚本启动器。
     let mut new_document_scripts = codex_plus_core::launcher::injection_document_scripts(helper_port);
     new_document_scripts.push(codex_plus_core::user_scripts::BOOTSTRAP_SCRIPT.to_string());
+    let ctx = ctx.with_helper_port(helper_port);
     codex_plus_core::bridge::install_bridge(
         websocket_url,
         codex_plus_core::bridge::BRIDGE_BINDING_NAME,

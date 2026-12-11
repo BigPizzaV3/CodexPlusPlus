@@ -10,7 +10,7 @@ fn repeated_historical_rechecks_reach_older_pages() -> Result<()> {
     fs::create_dir(&sessions)?;
     let home = root.path().canonicalize()?;
     let settings = home.join("settings.json");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let log = home.join("requests.jsonl");
     let session = "00000000-0000-4000-8000-000000000081";
     let at = Local::now() - TimeDelta::days(4);
@@ -56,7 +56,7 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
     let settings = root.path().join("settings.json");
     let log = root.path().join("requests.jsonl");
     let storage = root.path().join("history");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let at = Local::now() - TimeDelta::days(3);
     let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,
         "reasoning_output_tokens":3,"total_tokens":110});
@@ -198,7 +198,7 @@ fn historical_partial_terminal_preserves_independently_verified_exact_usage() ->
     let settings = root.path().join("settings.json");
     let log = root.path().join("requests.jsonl");
     let storage = root.path().join("history");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     fs::write(&log, "")?;
 
     let at = Local::now() - TimeDelta::days(4);
@@ -285,7 +285,7 @@ fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
     let log = root.path().join("requests.jsonl");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let at = Local::now() - TimeDelta::days(3);
     let session = "00000000-0000-4000-8000-000000000001";
     let stamp = at.to_rfc3339();
@@ -301,12 +301,13 @@ fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
     fs::write(home.join("sessions/rollout-limited-history.jsonl"),
         rows.iter().map(|row| format!("{row}\n")).collect::<String>())?;
     let request = json!({"id":"request","threadId":session,"model":"gpt-fixture",
-        "upstreamModel":"gpt-fixture","relayId":"supplier","success":true,"state":"success",
+        "upstreamModel":"gpt-fixture","relayId":"supplier","relayName":"Fixture Supplier","success":true,"state":"success",
         "timestampMs":at.timestamp_millis(),"startedAtMs":at.timestamp_millis()-100,
         "attempts":1,"autoRetries":0,"statusCode":200,
         "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}});
     fs::write(&log, format!("{request}\n"))?;
-    let mut worker = Runtime::new(root.path().join("history"), settings);
+    let storage = root.path().join("history");
+    let mut worker = Runtime::new(storage.clone(), settings.clone());
     let cutoff = at.date_naive() - Days::new(1);
     let (_, available) = worker.evidence.load_evidence(&home, cutoff, &log);
     assert!(available);
@@ -330,6 +331,23 @@ fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
     assert_eq!(restored["provider_source"], "request-log-exact");
     assert_eq!(restored["delta"], limited["delta"]);
     assert_eq!(restored["total"], limited["total"]);
+
+    let today = Local::now().date_naive();
+    let request = json!({"from":at.date_naive().to_string(),"to":today.to_string()});
+    let query = Query::parse(&request, today).unwrap();
+    let confirmed = state.read(&storage, &query, &request, None, false);
+    assert_eq!(confirmed["days"][0]["breakdowns"][0]["provider"], "supplier");
+    drop(worker);
+    fs::write(&log, "")?;
+    fs::write(home.join("sessions/rollout-pending.jsonl"), b"{\"type\":")?;
+    let mut worker = Runtime::new(storage.clone(), settings);
+    let state = worker.update_with_request_log(&home, &log);
+    assert!(state.storage_error.is_none(), "{:?}", state.storage_error);
+    assert!(state.classification_error.is_none(), "{:?}", state.classification_error);
+    assert!(worker.scan.paired_only);
+    let reopened = state.read(&storage, &query, &request, None, false);
+    assert_eq!(reopened["days"], confirmed["days"]);
+    assert_eq!(payload(&worker)?, restored);
     Ok(())
 }
 
@@ -342,7 +360,7 @@ fn partial_historical_native_sweep_keeps_existing_proofs_and_reads_competitors()
     fs::create_dir_all(home.join("sessions"))?;
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let log = root.path().join("requests.jsonl");
     fs::write(&log, "")?;
     let storage = root.path().join("history");
@@ -436,7 +454,7 @@ fn namespace_inference_reopens_retracts_and_upgrades_to_delivered_supplier() -> 
     fs::create_dir_all(home.join("sessions"))?;
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
-    let configured = json!({"usageHistoryEnabled":true, "relayProfiles":[{
+    let configured = json!({"usageHistoryEnabled":true, "usageExecutionDetailEnabled":true, "relayProfiles":[{
         "id":"supplier-a", "name":"Supplier A", "baseUrl":"https://supplier-a.example/v1"
     }]});
     fs::write(&settings, configured.to_string())?;
@@ -481,7 +499,7 @@ fn namespace_inference_reopens_retracts_and_upgrades_to_delivered_supplier() -> 
     drop(worker);
     let mut worker = Runtime::new(storage, settings.clone());
     assert_eq!(inspect(&mut worker)?, inferred);
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let withdrawn = inspect(&mut worker)?;
     assert_eq!(withdrawn["provider"], "custom");
     assert!(withdrawn["provider_source"].is_null());
@@ -533,7 +551,7 @@ fn delayed_adjacent_receipts_confirm_suppliers_without_a_time_limit() -> Result<
         let rollout = home.join("sessions/rollout-main.jsonl");
         let storage = root.path().join("history");
         let mut worker = Runtime::new(storage.clone(), settings.clone());
-        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+        fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
         let session = "00000000-0000-4000-8000-000000000081";
         let now = Local::now();
         let batched = case.starts_with("batched");
@@ -671,7 +689,7 @@ fn archive_backlog_keeps_paired_supplier_proofs_revocable() -> Result<()> {
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
     let log = root.path().join("requests.jsonl");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let at = (Local::now() - TimeDelta::minutes(5)).to_rfc3339();
     let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10});
     let mut proofs = String::new();
@@ -783,7 +801,7 @@ fn distinct_terminal_ids_keep_equal_count_supplier_proofs() -> Result<()> {
     fs::create_dir_all(home.join("sessions"))?;
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let log = root.path().join("requests.jsonl");
     let source = home.join("sessions/rollout-equal-counts.jsonl");
     let session = "00000000-0000-4000-8000-000000000098";
@@ -854,7 +872,7 @@ fn completion_during_ingest_is_direct_on_first_classification() -> Result<()> {
     fs::create_dir_all(home.join("sessions"))?;
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let log = root.path().join("requests.jsonl");
     let source = home.join("sessions/rollout-completion-during-ingest.jsonl");
     let session = "00000000-0000-4000-8000-000000000097";
@@ -909,7 +927,7 @@ fn new_tail_preempts_one_old_page_without_starving_history() -> Result<()> {
     fs::create_dir_all(home.join("sessions"))?;
     let home = fs::canonicalize(home)?;
     let settings = root.path().join("settings.json");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     let log = root.path().join("requests.jsonl");
     let session = "00000000-0000-4000-8000-000000000083";
     let now = Local::now();
@@ -1013,7 +1031,7 @@ fn recent_sessions_cover_the_day_then_their_own_history_and_revisit_late_proofs(
     fs::create_dir_all(home.join("sessions")).unwrap();
     let home = fs::canonicalize(home).unwrap();
     let settings = root.path().join("settings.json");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
     let log = root.path().join("requests.jsonl");
     let now = Local::now();
     let yesterday = now - TimeDelta::hours(26);
@@ -1149,7 +1167,7 @@ fn unrelated_legacy_prefix_allows_first_request_log_proof_during_normal_update()
     let settings = root.path().join("settings.json");
     let storage = root.path().join("history");
     let log = root.path().join("requests.jsonl");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#)?;
     fs::write(&log, "")?;
     let at = Local::now() - TimeDelta::minutes(5);
     let sessions = ["00000000-0000-4000-8000-000000000031", "00000000-0000-4000-8000-000000000032"];
