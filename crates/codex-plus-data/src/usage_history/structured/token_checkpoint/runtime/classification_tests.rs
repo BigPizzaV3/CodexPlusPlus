@@ -301,12 +301,13 @@ fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
     fs::write(home.join("sessions/rollout-limited-history.jsonl"),
         rows.iter().map(|row| format!("{row}\n")).collect::<String>())?;
     let request = json!({"id":"request","threadId":session,"model":"gpt-fixture",
-        "upstreamModel":"gpt-fixture","relayId":"supplier","success":true,"state":"success",
+        "upstreamModel":"gpt-fixture","relayId":"supplier","relayName":"Fixture Supplier","success":true,"state":"success",
         "timestampMs":at.timestamp_millis(),"startedAtMs":at.timestamp_millis()-100,
         "attempts":1,"autoRetries":0,"statusCode":200,
         "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}});
     fs::write(&log, format!("{request}\n"))?;
-    let mut worker = Runtime::new(root.path().join("history"), settings);
+    let storage = root.path().join("history");
+    let mut worker = Runtime::new(storage.clone(), settings.clone());
     let cutoff = at.date_naive() - Days::new(1);
     let (_, available) = worker.evidence.load_evidence(&home, cutoff, &log);
     assert!(available);
@@ -330,6 +331,23 @@ fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
     assert_eq!(restored["provider_source"], "request-log-exact");
     assert_eq!(restored["delta"], limited["delta"]);
     assert_eq!(restored["total"], limited["total"]);
+
+    let today = Local::now().date_naive();
+    let request = json!({"from":at.date_naive().to_string(),"to":today.to_string()});
+    let query = Query::parse(&request, today).unwrap();
+    let confirmed = state.read(&storage, &query, &request, None, false);
+    assert_eq!(confirmed["days"][0]["breakdowns"][0]["provider"], "supplier");
+    drop(worker);
+    fs::write(&log, "")?;
+    fs::write(home.join("sessions/rollout-pending.jsonl"), b"{\"type\":")?;
+    let mut worker = Runtime::new(storage.clone(), settings);
+    let state = worker.update_with_request_log(&home, &log);
+    assert!(state.storage_error.is_none(), "{:?}", state.storage_error);
+    assert!(state.classification_error.is_none(), "{:?}", state.classification_error);
+    assert!(worker.scan.paired_only);
+    let reopened = state.read(&storage, &query, &request, None, false);
+    assert_eq!(reopened["days"], confirmed["days"]);
+    assert_eq!(payload(&worker)?, restored);
     Ok(())
 }
 
