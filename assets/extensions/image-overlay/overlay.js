@@ -12,7 +12,7 @@
       ? Math.min(1, Math.max(0.01, configuredOpacity)) : 0.35;
     const fitMode = ["fill", "fit", "stretch", "tile", "center"].includes(config.fitMode)
       ? config.fitMode : "fit";
-    const engineVersion = 49;
+    const engineVersion = 50;
     const reuse = !!(config.enabled && source && cached?.version === engineVersion && cached.ready && cached.source === source);
     if (reuse && cached.opacity === opacity && cached.fitMode === fitMode &&
       document.getElementById(codexPlusImageOverlayId)?.getAttribute("data-codex-plus-ext") === "image-overlay") return;
@@ -91,13 +91,14 @@
       const translucent = (color, strength = "var(--codex-plus-image-material)") =>
         `color-mix(in srgb, ${color} ${strength}, transparent)`;
       const nativeOnly = ':not(:where([data-codex-plus-ext], [data-codex-plus-ext] *))';
-      const footerBody = '> [data-thread-scroll-footer] > [data-thread-composer-backdrop] [data-composer-body]';
+      const footerBody = '> [data-thread-scroll-footer] [data-thread-composer-backdrop] [data-composer-body]';
       const footer = `${frameSelector} .absolute.inset-x-0:has(${footerBody})${nativeOnly}`;
       const threadSpacer = '[aria-hidden="true"][class~="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]"]';
       const transcript = '> :first-child > [data-thread-user-message-navigation-content]';
       const threadScroll = `${frameSelector} [data-request-input-activity-root].relative > .thread-scroll-container.h-full` +
         `:has(> .absolute.inset-x-0.bottom-0 ${footerBody}):has(${transcript} ~ ${threadSpacer})${nativeOnly}`;
       const dot = `${frameSelector} .messaging-root.messaging-embedded:not([data-floating])`;
+      const dotFooter = `${dot} .conversation-footer`;
       const composer = `${frameSelector} [data-composer-surface-variant="default"]:not([data-composer-drag-active])${nativeOnly}`;
       const viewer = '.codex-dialog[role="dialog"]:has([data-testid="image-preview-dismiss-area"], [data-image-preview-toolbar])';
       const viewerBackdrop = '.codex-dialog-overlay:is([class^="imageOverlay-"], [class*=" imageOverlay-"])';
@@ -150,7 +151,7 @@
             content-visibility:visible!important;
             contain:content;
           }
-          ${frameSelector} [class~="text-surface"][class*="bg-[image:var(--app-shell-content-fade,"] { background-image:none!important; }
+          ${frameSelector} :is([data-app-shell-fade][aria-hidden="true"], .text-surface[class*="bg-[image:var(--app-shell-content-fade,"])${nativeOnly} { background-image:none!important; }
           [role="dialog"].settings-dialog${nativeOnly} { background-color:${translucent("var(--color-surface)", floating)}!important; }
           .settings-dialog :is([data-settings-panel].bg-surface, .settings-dialog-content, .settings-dialog-sidebar)${nativeOnly} { background-color:transparent!important; }
           ${frameSelector} [data-settings-panel] > [class~="electron:bg-surface"]${nativeOnly},
@@ -167,7 +168,7 @@
           ${dot} .composer-wrap:not([data-has-composer-surface])${nativeOnly} {
             border-bottom-color:transparent!important;
           }
-          ${dot} .conversation-footer [data-codex-composer-root] > [class*="transcriptBackdrop-"] > [aria-hidden="true"].from-surface.via-surface${nativeOnly} {
+          ${dotFooter} :is([data-codex-composer-root] > [class*="transcriptBackdrop-"], .reply-chain-host-open) > [aria-hidden="true"].from-surface.via-surface${nativeOnly} {
             background-image:none!important;
           }
           ${viewerBackdrop}${nativeOnly} { backdrop-filter:none!important; }

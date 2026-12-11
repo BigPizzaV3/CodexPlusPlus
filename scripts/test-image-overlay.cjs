@@ -410,6 +410,9 @@ for (const theme of ["dark", "light"]) {
     const footer = id => `<div class="conversation-footer"><div data-codex-composer-root>
       <div class="transcriptBackdrop-native"><div id="${id}" aria-hidden="true" class="combined-native from-surface via-surface"></div></div>
       <div data-composer-surface-variant="default" id="${id}-input">Draft</div>
+    </div><div id="${id}-reply" class="reply-chain-host">
+      <div id="${id}-reply-fade" aria-hidden="true" class="combined-native from-surface via-surface"></div>
+      <button id="${id}-reply-close">Close reply</button>
     </div></div>`;
     const trailing = id => `<div id="${id}" data-composer-trailing-controls class="bg-(--composer-layout-surface-background)">
       <button type="button" id="${id}-button" aria-label="Send">Send</button></div>`;
@@ -439,6 +442,11 @@ for (const theme of ["dark", "light"]) {
     const decorations = await css(page, "#pill", ["border", "boxShadow"]);
     await configure(page, { opacity: .5 });
     assert.deepEqual(await css(page, "#dot", ["backgroundImage"]), ["none"]);
+    await page.$eval("#dot-reply", node => node.classList.add("reply-chain-host-open"));
+    await page.$eval("#floating-reply", node => node.classList.add("reply-chain-host-open"));
+    assert.deepEqual(await css(page, "#dot-reply-fade", ["backgroundImage"]), ["none"]);
+    assert.match((await css(page, "#floating-reply-fade", ["backgroundImage"]))[0], /linear-gradient/);
+    await click(page, "#dot-reply-close");
     for (const selector of ["#floating", "#other-fade"]) assert.match((await css(page, selector, ["backgroundImage"]))[0], /linear-gradient/);
     const [capsule] = await css(page, "#capsule", ["backgroundColor"]);
     assert.match(capsule, /\/ 0\.08\)/);
@@ -455,10 +463,18 @@ for (const theme of ["dark", "light"]) {
     await click(page, "#work-mode");
     await page.evaluate(() => window.__codexPlusImageOverlayCleanup());
     assert.match((await css(page, "#dot", ["backgroundImage"]))[0], /linear-gradient/);
+    assert.match((await css(page, "#dot-reply-fade", ["backgroundImage"]))[0], /linear-gradient/);
     assert.deepEqual(await css(page, "#pill", ["backgroundColor"]), ["rgb(40, 40, 40)"]);
     assert.deepEqual(await css(page, "#capsule", ["backgroundColor"]), ["rgb(54, 54, 54)"]);
   });
 }
+
+check("current shell removes the semantic titlebar fade", async page => {
+  await html(page, currentShellCss + `[data-app-shell-fade]{background-image:linear-gradient(#181818,transparent)}`,
+    currentFrame(currentMain(`<div id="shell-fade" data-app-shell-fade aria-hidden="true"></div>`)));
+  await configure(page);
+  assert.deepEqual(await css(page, "#shell-fade", ["backgroundImage"]), ["none"]);
+});
 
 check("file pane clears native tree rows but preserves selection, file media and browser guest", async page => {
   await html(page, currentShellCss + `
@@ -538,7 +554,7 @@ check("plain-text Add to chat writing blocks tint the native backing plate, not 
   assert.deepEqual(await css(page,"#writing > .plate",["backgroundColor"]),["rgb(40, 40, 40)"]);
 });
 
-check("current thread clips file rows and message bubbles at the native scrollport as attachments resize it", async page => {
+for (const wrapped of [false, true]) check(`current thread clips file rows and bubbles as its footer resizes (${wrapped ? "composer column" : "direct composer"})`, async page => {
   await html(page, currentShellCss + `
     #thread-layout{position:relative;height:560px;--footer-height:80px;--leading-height:0px}
     #thread-scroll{box-sizing:border-box;height:100%;padding-top:34px;overflow:auto;
@@ -568,10 +584,10 @@ check("current thread clips file rows and message bubbles at the native scrollpo
         <div id="diff"><div>File one</div><div>File two</div><div>File three</div></div>
         <div id="user-bubble" data-user-message-bubble>User message</div>
       </div><div class="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]" data-fixture-spacer aria-hidden="true"></div></div>
-      <div id="footer" class="absolute inset-x-0 bottom-0"><div data-thread-scroll-footer><div data-thread-composer-backdrop>
+      <div id="footer" class="absolute inset-x-0 bottom-0"><div data-thread-scroll-footer>${wrapped ? '<div class="thread-composer-column">' : ''}<div data-thread-composer-backdrop>
         <button id="request-state" data-codex-plus-ext="proxy-request-status">Generating</button>
         <div id="composer" data-composer-surface-variant="default"><div data-composer-body><button id="attach">Attach</button></div></div>
-      </div></div></div>
+      </div>${wrapped ? '</div>' : ''}</div></div>
     </div></div>`)));
   const geometry = () => page.$eval("#thread-scroll", node => ({
     box: node.offsetHeight, viewport: node.clientHeight, range: node.scrollHeight - node.clientHeight,
