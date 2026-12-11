@@ -485,6 +485,18 @@ pub trait LaunchHooks: Send + Sync {
         extra_args: &[String],
         instance: &LaunchInstance,
     ) -> anyhow::Result<CodexLaunch>;
+    /// 宿主只取消安全的启动探活，不中断数据库或系统浏览器恢复事务。
+    fn startup_cancelled(&self) -> bool {
+        false
+    }
+    async fn wait_for_multi_instance_ready(&self, debug_port: u16) -> anyhow::Result<()> {
+        wait_for_packaged_multi_instance_ready(
+            debug_port,
+            PACKAGED_MULTI_INSTANCE_READY_TIMEOUT,
+            || self.startup_cancelled(),
+        )
+        .await
+    }
     async fn bridge_context(
         &self,
         _debug_port: u16,
@@ -1118,6 +1130,14 @@ where
         timeline.mark("launch_codex_done", 80);
 
         let mut injection_degraded = false;
+        if !settings.enhancements_enabled
+            && multi_instance_user_data_dir_from_args(&launch_args).is_some()
+        {
+            // 必须先登记 launch，再等待真实页面；超时走启动失败清理，不能重新按路径启动。
+            // 成功回执发出后就会进入退出监控，worker 不得再开启第二轮 90 秒等待。
+            timeline.mark("multi_instance_ready", 85);
+            hooks.wait_for_multi_instance_ready(debug_port).await?;
+        }
         if settings.enhancements_enabled {
             timeline.mark("ensure_injection", 85);
             let injection_ready = hooks
@@ -1592,28 +1612,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             .await
             {
                 Ok(Some(launch)) => {
-                    // 包上下文激活只说明 wrapper 已启动，Electron 的 CDP 可能还没就绪。
-                    // 纯代理模式没有后续注入等待，需先等真实页面目标；增强模式沿用注入预算。
-                    // CDP 超时后仍返回已启动实例交给退出监控，不能按路径兜底再启动第二个实例。
-                    if !settings.enhancements_enabled {
-                        let actual_port = launch.debug_port().unwrap_or(debug_port);
-                        if let Err(error) = wait_for_packaged_multi_instance_ready(
-                            actual_port,
-                            PACKAGED_MULTI_INSTANCE_READY_TIMEOUT,
-                        )
-                        .await
-                        {
-                            // 超时不能阻止外层记录 launch：wrapper 可能仍在继续启动，
-                            // 而在此处返回错误会先关闭 helper，却没有已启动实例可供清理。
-                            let _ = crate::diagnostic_log::append_diagnostic_log(
-                                "launcher.packaged_multi_instance_ready_timeout",
-                                serde_json::json!({
-                                    "debug_port": actual_port,
-                                    "message": format!("{error:#}"),
-                                }),
-                            );
-                        }
-                    }
+                    // wrapper 返回不代表页面就绪；由上层登记 launch 后统一等待，避免双开。
                     return Ok(launch);
                 }
                 Ok(None) => {}
@@ -7073,16 +7072,38 @@ const PACKAGED_MULTI_INSTANCE_READY_TIMEOUT: std::time::Duration = INJECTION_TOT
 async fn wait_for_packaged_multi_instance_ready(
     debug_port: u16,
     timeout: std::time::Duration,
+    cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
-    let ready = tokio::task::spawn_blocking(move || {
-        crate::packaged_launch::wait_for_instance_ready(debug_port, timeout)
-    })
-    .await
-    .context("等待多开 Codex 的 CDP 就绪任务失败")?;
-    if !ready {
-        anyhow::bail!("多开 Codex 在启动等待期限内未就绪（CDP 端口 {debug_port}）");
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        anyhow::ensure!(!cancelled(), "多开 Codex 启动等待已取消");
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let summary = packaged_context_timeout_cdp_summary(debug_port).await;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "launcher.packaged_multi_instance_ready_timeout",
+                serde_json::json!({
+                    "debug_port": debug_port,
+                    "ready_timeout_ms": timeout.as_millis(),
+                    "cdp_probe_after_timeout": summary,
+                }),
+            );
+            anyhow::bail!("多开 Codex 在启动等待期限内未就绪（CDP 端口 {debug_port}）");
+        }
+        // 每次只做短异步探活，取消 future 不会留下空跑 90 秒的 blocking 线程。
+        let ready = crate::cdp::endpoint_available_async(
+            debug_port,
+            remaining.min(std::time::Duration::from_millis(500)),
+        )
+        .await;
+        // stop 与探活成功可能同时到达，取消优先，不能继续发布 running。
+        anyhow::ensure!(!cancelled(), "多开 Codex 启动等待已取消");
+        if ready {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(100))).await;
     }
-    Ok(())
 }
 
 /// AUMID 激活后的观察：直到调试端口就绪、确认激活进程秒退、或验证窗口耗尽（issue #2700）。
@@ -7427,6 +7448,22 @@ fn packaged_context_ready_timeout(
         .max(floor)
 }
 
+/// 超时后做一次轻量脱敏 `/json` 探查摘要（只记 target type 与不含 query/fragment 的 URL 前缀），
+/// 便于排查 `PORT_READY=1` 但 CDP 页面仍未就绪的环境差异（issue #3559）。
+async fn packaged_context_timeout_cdp_summary(debug_port: u16) -> serde_json::Value {
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        crate::cdp::list_targets(debug_port),
+    )
+    .await
+    {
+        Ok(Ok(targets)) => packaged_context_cdp_target_summary(targets),
+        // 错误链可能带外部 target ID 等内容，诊断这里只保留失败类别。
+        Ok(Err(_)) => serde_json::json!({ "ok": false, "error": "cdp_query_failed" }),
+        Err(_) => serde_json::json!({ "ok": false, "error": "cdp_query_timeout" }),
+    }
+}
+
 /// 解析超时后的 `/json` 目标列表：若已存在可注入的 Codex / ChatGPT 主页面且 WebSocket 合法，
 /// 仍认定就绪（避免压线超时或探针差异造成假失败，#3559）；同时生成脱敏诊断摘要。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -7438,41 +7475,44 @@ fn packaged_context_cdp_probe_outcome(
         .ok()
         .and_then(|target| target.web_socket_debugger_url)
         .is_some_and(|url| crate::cdp::validate_cdp_websocket_url(&url, debug_port).is_ok());
-    let items: Vec<serde_json::Value> = targets
-        .iter()
-        .take(8)
-        .map(|target| {
-            let parsed = reqwest::Url::parse(target.url.trim()).ok();
-            let sanitized_url = parsed
-                .as_ref()
-                .map(|url| format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path()))
-                .unwrap_or_else(|| target.url.split('?').next().unwrap_or("").to_string());
-            let has_query = parsed.as_ref().is_some_and(|url| url.query().is_some());
-            serde_json::json!({
-                "type": target.target_type,
-                "url": sanitized_url,
-                "has_query": has_query,
-                "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
-            })
-        })
-        .collect();
-    (
-        recovered,
-        serde_json::json!({ "ok": true, "matched": recovered, "targets": items }),
-    )
+    // 主实例和多开共享脱敏规则，解析失败时也不能回退记录原始 URL。
+    let mut summary = packaged_context_cdp_target_summary(targets.to_vec());
+    summary["matched"] = serde_json::json!(recovered);
+    (recovered, summary)
 }
 
 /// 超时后做一次轻量脱敏 `/json` 探查（只记 target type、是否含 query 与不含 query/fragment 的 URL 前缀），
 /// 若已发现合法可注入页面则直接回收为就绪（issue #3559）。
 #[cfg(windows)]
 async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
+    // 主实例保留 list_targets 的既有请求预算，避免缩短上游慢 CDP 的边界恢复窗口。
     match crate::cdp::list_targets(debug_port).await {
         Ok(targets) => packaged_context_cdp_probe_outcome(&targets, debug_port),
-        Err(error) => (
+        Err(_) => (
             false,
-            serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+            serde_json::json!({ "ok": false, "error": "cdp_query_failed" }),
         ),
     }
+}
+
+fn packaged_context_cdp_target_summary(targets: Vec<crate::cdp::CdpTarget>) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = targets
+        .into_iter()
+        .take(8)
+        .map(|target| {
+            let sanitized_url = reqwest::Url::parse(target.url.trim())
+                .map(|url| {
+                    format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
+                })
+                .unwrap_or_else(|_| "invalid-url".to_string());
+            serde_json::json!({
+                "type": target.target_type,
+                "url": sanitized_url,
+                "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
+            })
+        })
+        .collect();
+    serde_json::json!({ "ok": true, "targets": items })
 }
 
 /// 主实例的包上下文兜底启动（issue #2700）：AUMID 激活后进程秒退时，改用
@@ -7642,7 +7682,14 @@ async fn launch_packaged_main_in_package_context(
 /// 从启动参数里取出实例自己的 `--user-data-dir`（多开由管理器注入）。
 fn multi_instance_user_data_dir_from_args(args: &[String]) -> Option<String> {
     args.iter()
-        .find_map(|arg| arg.strip_prefix("--user-data-dir="))
+        .enumerate()
+        .find_map(|(index, arg)| {
+            arg.strip_prefix("--user-data-dir=").or_else(|| {
+                (arg == "--user-data-dir")
+                    .then(|| args.get(index + 1).map(String::as_str))
+                    .flatten()
+            })
+        })
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -9162,8 +9209,12 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let result = wait_for_packaged_multi_instance_ready(port, std::time::Duration::from_secs(5))
-            .await;
+        let result = wait_for_packaged_multi_instance_ready(
+            port,
+            std::time::Duration::from_secs(5),
+            || false,
+        )
+        .await;
         if result.is_err() {
             server.abort();
         }
@@ -9180,10 +9231,99 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         assert!(
-            wait_for_packaged_multi_instance_ready(port, std::time::Duration::ZERO)
+            wait_for_packaged_multi_instance_ready(port, std::time::Duration::ZERO, || false)
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn packaged_multi_instance_ready_wait_honors_stop_before_probing() {
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_packaged_multi_instance_ready(0, PACKAGED_MULTI_INSTANCE_READY_TIMEOUT, || true),
+        )
+        .await
+        .expect("stop must not consume the startup budget")
+        .unwrap_err();
+        assert!(error.to_string().contains("已取消"));
+    }
+
+    #[tokio::test]
+    async fn packaged_multi_instance_ready_wait_cancels_while_page_is_starting() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            socket.read(&mut request).await.unwrap();
+            stop.store(true, Ordering::SeqCst);
+            // 正好在页面就绪时收到 stop，仍必须取消而非发布 running。
+            let body = serde_json::json!([{
+                "id": "codex", "type": "page", "title": "ChatGPT",
+                "url": "app://-/index.html",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/1")
+            }])
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body,
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_for_packaged_multi_instance_ready(port, PACKAGED_MULTI_INSTANCE_READY_TIMEOUT, || {
+                cancelled.load(Ordering::SeqCst)
+            }),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        assert!(
+            result
+                .expect("stop must interrupt startup")
+                .unwrap_err()
+                .to_string()
+                .contains("已取消")
+        );
+    }
+
+    #[test]
+    fn packaged_context_timeout_summary_omits_private_url_parts() {
+        let summary = packaged_context_cdp_target_summary(vec![crate::cdp::CdpTarget {
+            id: "private-target-id".into(),
+            target_type: "page".into(),
+            title: "private title".into(),
+            url: "https://user:password@localhost/index.html?token=secret#private".into(),
+            web_socket_debugger_url: Some("ws://127.0.0.1:9229/devtools/page/private".into()),
+        }]);
+        assert_eq!(
+            summary,
+            serde_json::json!({
+                "ok": true,
+                "targets": [{ "type": "page", "url": "https://localhost/index.html", "has_ws": true }],
+            })
+        );
+    }
+
+    #[test]
+    fn packaged_context_timeout_summary_does_not_log_malformed_urls() {
+        let summary = packaged_context_cdp_target_summary(vec![crate::cdp::CdpTarget {
+            id: "codex".into(),
+            target_type: "page".into(),
+            title: String::new(),
+            url: "https://user:password@[invalid]/index.html?token=secret#private".into(),
+            web_socket_debugger_url: None,
+        }]);
+        assert_eq!(summary["targets"][0]["url"], "invalid-url");
+        assert!(!summary.to_string().contains("password"));
     }
 
     #[test]

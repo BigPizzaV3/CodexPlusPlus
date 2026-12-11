@@ -2872,22 +2872,18 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
             return written;
         }
     };
-    let endpoint_ready =
-        wait_for_multi_instance_ready(receipt.debug_port, MULTI_LAUNCH_READY_TIMEOUT);
-    let captured = if endpoint_ready {
-        tauri::async_runtime::block_on(
-            codex_plus_core::multi_worker::capture_codex_instance_identity(
-                &options.instance_id,
-                options.generation,
-                receipt.debug_port,
-                receipt.helper_port,
-                Path::new(&options.user_data_dir),
-                &codex_plus_core::app_paths::build_codex_executable(&receipt.app_dir),
-            ),
-        )
-    } else {
-        Err(anyhow::anyhow!("调试端口未就绪"))
-    };
+    // launcher 已消费唯一的启动等待预算；这里直接验证页面和进程身份，
+    // 不能在退出监控已经启动后再等第二个 90 秒，让已超时的实例继续卡在 starting。
+    let captured = tauri::async_runtime::block_on(
+        codex_plus_core::multi_worker::capture_codex_instance_identity(
+            &options.instance_id,
+            options.generation,
+            receipt.debug_port,
+            receipt.helper_port,
+            Path::new(&options.user_data_dir),
+            &codex_plus_core::app_paths::build_codex_executable(&receipt.app_dir),
+        ),
+    );
     let latest = instance_status_store.load_latest().ok().flatten();
     let ready = captured.is_ok();
     let injection_degraded = latest
@@ -2961,22 +2957,6 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
 
 /// 多开实例启动结果文件名（与 `worker-options.json` 同目录）。
 pub const MULTI_LAUNCH_RESULT_FILE: &str = "launch-result.json";
-
-/// 等待多开实例的 CDP 端口就绪；窗口已出现但注入失败同样算未就绪。
-pub fn wait_for_multi_instance_ready(debug_port: u16, timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if codex_plus_core::cdp::endpoint_available(debug_port) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-}
-
-pub const MULTI_LAUNCH_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// 就绪失败时的用户可读文案：区分「端口没起来」与「launcher 已记下失败原因」。
 fn multi_launch_result_message(

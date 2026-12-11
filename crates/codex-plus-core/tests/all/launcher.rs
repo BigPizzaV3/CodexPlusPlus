@@ -1508,6 +1508,191 @@ async fn official_mix_responses_profile_starts_fixed_protocol_proxy_without_enha
     assert!(!events.iter().any(|event| event.starts_with("inject:")));
 }
 
+#[tokio::test]
+async fn protocol_only_multi_launch_waits_on_final_wrapper_port_before_running() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut settings = official_mix_responses_settings();
+    settings.codex_extra_args = vec![
+        "--user-data-dir".into(),
+        temp.path().join("user-data").to_string_lossy().into_owned(),
+    ];
+    let hooks = FakeHooks::new(events.clone())
+        .with_settings(settings)
+        .with_launch_result(CodexLaunch::Process {
+            command: vec!["ChatGPT.exe".into(), "--remote-debugging-port=19451".into()],
+            wait_strategy: codex_plus_core::launcher::ProcessWaitStrategy::ExternalWaitCommand,
+            macos_cleanup_policy: None,
+        });
+
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 19450,
+            status_store: StatusStore::new(temp.path().join("status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(handle.debug_port, 19451);
+    let events = events.lock().unwrap();
+    let launched = events
+        .iter()
+        .position(|event| event.starts_with("launch:"))
+        .unwrap();
+    let waited = events
+        .iter()
+        .position(|event| event == "wait-ready:19451")
+        .unwrap();
+    let running = events
+        .iter()
+        .position(|event| event == "status:running")
+        .unwrap();
+    // wrapper 回执不代表 CDP 已就绪；只有单点等待成功后才能发布 running。
+    assert!(launched < waited && waited < running);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("wait-ready:"))
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|event| event.starts_with("inject:")));
+    assert!(!events.iter().any(|event| event.starts_with("shutdown-helper:")));
+}
+
+#[tokio::test]
+async fn enhanced_multi_launch_uses_injection_without_an_extra_ready_wait() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hooks = FakeHooks::new(events.clone())
+        .with_settings(BackendSettings {
+            enhancements_enabled: true,
+            codex_extra_args: vec![format!(
+                "--user-data-dir={}",
+                temp.path().join("user-data").display()
+            )],
+            ..BackendSettings::default()
+        })
+        .with_ready_error("a second readiness budget must not run");
+
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 19450,
+            helper_port: 19452,
+            status_store: StatusStore::new(temp.path().join("status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        handle.status_store.load_latest().unwrap().unwrap().status,
+        "running"
+    );
+    let events = events.lock().unwrap();
+    assert!(events.contains(&"inject:19450:19452".to_string()));
+    assert!(!events.iter().any(|event| event.starts_with("wait-ready:")));
+}
+
+#[tokio::test]
+async fn multi_launch_ready_timeout_fails_once_and_cleans_helper_without_relaunching() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let status_store = StatusStore::new(temp.path().join("status.json"));
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut settings = official_mix_responses_settings();
+    settings.codex_extra_args = vec![format!(
+        "--user-data-dir={}",
+        temp.path().join("user-data").display()
+    )];
+    let hooks = FakeHooks::new(events.clone())
+        .with_settings(settings)
+        .with_ready_error("multi-instance CDP readiness timed out");
+
+    let error = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 19450,
+            status_store: status_store.clone(),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.to_string().contains("CDP readiness timed out"));
+    assert_eq!(status_store.load_latest().unwrap().unwrap().status, "failed");
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events.iter().filter(|event| event.starts_with("launch:")).count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("wait-ready:"))
+            .count(),
+        1
+    );
+    assert!(events.contains(&"start-helper:57321".to_string()));
+    assert!(events.contains(&"shutdown-helper:57321".to_string()));
+    assert!(!events.contains(&"status:running".to_string()));
+    assert!(!events.contains(&"wait-codex".to_string()));
+    assert!(!events.iter().any(|event| event.starts_with("terminate-")));
+}
+
+#[tokio::test]
+async fn protocol_only_main_launch_does_not_wait_for_multi_instance_readiness() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hooks = FakeHooks::new(events.clone())
+        .with_settings(official_mix_responses_settings())
+        .with_ready_error("main instance must keep its existing startup path");
+
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 19450,
+            status_store: StatusStore::new(temp.path().join("status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        handle.status_store.load_latest().unwrap().unwrap().status,
+        "running"
+    );
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("wait-ready:"))
+    );
+}
+
 fn official_mix_responses_settings() -> BackendSettings {
     BackendSettings {
         enhancements_enabled: false,
@@ -2875,6 +3060,7 @@ struct FakeHooks {
     launch_result: CodexLaunch,
     launch_error: Option<String>,
     inject_error: Option<String>,
+    ready_error: Option<String>,
     provider_sync_unsupported: bool,
     has_pending_remote_control_session_recoveries: bool,
     /// 还需要让 `start_helper` 报几次「端口被占用」，用来模拟旧 helper 尚未交还监听。
@@ -2903,6 +3089,7 @@ impl FakeHooks {
             },
             launch_error: None,
             inject_error: None,
+            ready_error: None,
             provider_sync_unsupported: false,
             has_pending_remote_control_session_recoveries: false,
             remaining_helper_bind_conflicts: Arc::new(Mutex::new(0)),
@@ -2941,6 +3128,11 @@ impl FakeHooks {
 
     fn with_launch_result(mut self, launch_result: CodexLaunch) -> Self {
         self.launch_result = launch_result;
+        self
+    }
+
+    fn with_ready_error(mut self, message: &str) -> Self {
+        self.ready_error = Some(message.to_string());
         self
     }
 
@@ -3123,6 +3315,14 @@ impl LaunchHooks for FakeHooks {
             anyhow::bail!(message.clone());
         }
         Ok(self.launch_result.clone())
+    }
+
+    async fn wait_for_multi_instance_ready(&self, debug_port: u16) -> anyhow::Result<()> {
+        self.event(format!("wait-ready:{debug_port}"));
+        if let Some(message) = &self.ready_error {
+            anyhow::bail!(message.clone());
+        }
+        Ok(())
     }
 
     async fn inject(&self, debug_port: u16, helper_port: u16) -> anyhow::Result<()> {

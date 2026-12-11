@@ -58,6 +58,35 @@ pub fn endpoint_available_with_timeout(debug_port: u16, timeout: Duration) -> bo
     .any(|address| probe_endpoint(address, debug_port, timeout))
 }
 
+/// 启动阶段的短探活：取消 future 即停止请求，不留下阻塞线程继续等待。
+pub(crate) async fn endpoint_available_async(debug_port: u16, timeout: Duration) -> bool {
+    if debug_port == 0 || timeout.is_zero() {
+        return false;
+    }
+    let probe = async {
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            // 给两种回环地址各留一半预算，IPv4 无响应时仍能检查 IPv6。
+            .timeout(timeout / 2)
+            .build()
+        else {
+            return false;
+        };
+        for url in [
+            format!("http://127.0.0.1:{debug_port}/json"),
+            format!("http://[::1]:{debug_port}/json"),
+        ] {
+            if let Ok(targets) = query_targets_response(&client, &url).await
+                && targets_contain_codex_page(&targets, debug_port)
+            {
+                return true;
+            }
+        }
+        false
+    };
+    tokio::time::timeout(timeout, probe).await.unwrap_or(false)
+}
+
 fn probe_endpoint(address: SocketAddr, debug_port: u16, timeout: Duration) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
         return false;
@@ -117,6 +146,10 @@ fn response_contains_codex_target(response: &[u8], debug_port: u16) -> bool {
     let Ok(targets) = serde_json::from_slice::<Vec<CdpTarget>>(&body) else {
         return false;
     };
+    targets_contain_codex_page(&targets, debug_port)
+}
+
+fn targets_contain_codex_page(targets: &[CdpTarget], debug_port: u16) -> bool {
     targets.iter().any(|target| {
         is_injectable_page_target(target)
             // 主窗口标题会随产品名称或页面状态变化（ChatGPT 26.1201+ 标题为 ChatGPT 且 URL 可能带 query）；
@@ -270,18 +303,7 @@ async fn query_targets_url(
     url: &str,
     debug_port: u16,
 ) -> anyhow::Result<Vec<CdpTarget>> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .context("failed to query CDP targets")?
-        .error_for_status()
-        .context("CDP target query failed")?;
-
-    let targets = response
-        .json::<Vec<CdpTarget>>()
-        .await
-        .context("failed to deserialize CDP targets")?;
+    let targets = query_targets_response(client, url).await?;
     for target in &targets {
         if let Some(websocket_url) = target.web_socket_debugger_url.as_deref() {
             validate_cdp_websocket_url(websocket_url, debug_port).with_context(|| {
@@ -290,6 +312,24 @@ async fn query_targets_url(
         }
     }
     Ok(targets)
+}
+
+async fn query_targets_response(
+    client: &reqwest::Client,
+    url: &str,
+) -> anyhow::Result<Vec<CdpTarget>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .context("failed to query CDP targets")?
+        .error_for_status()
+        .context("CDP target query failed")?;
+
+    response
+        .json::<Vec<CdpTarget>>()
+        .await
+        .context("failed to deserialize CDP targets")
 }
 
 pub fn validate_cdp_websocket_url(url: &str, expected_port: u16) -> anyhow::Result<()> {
@@ -626,6 +666,13 @@ mod endpoint_tests {
 
     fn serve_once(build_body: impl FnOnce(u16) -> String) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        serve_listener_once(listener, build_body)
+    }
+
+    fn serve_listener_once(
+        listener: TcpListener,
+        build_body: impl FnOnce(u16) -> String,
+    ) -> (u16, thread::JoinHandle<()>) {
         let port = listener.local_addr().unwrap().port();
         let body = build_body(port);
         let handle = thread::spawn(move || {
@@ -639,6 +686,56 @@ mod endpoint_tests {
             stream.write_all(response.as_bytes()).unwrap();
         });
         (port, handle)
+    }
+
+    #[tokio::test]
+    async fn endpoint_available_async_accepts_codex_app_main() {
+        for title in ["Codex", "ChatGPT"] {
+            let (port, server) = serve_once(|port| {
+                target_body(title, "app://-/index.html")
+                    .replace(":9229/", &format!(":{port}/"))
+            });
+
+            assert!(endpoint_available_async(port, Duration::from_secs(2)).await);
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_available_async_rejects_empty_and_quick_chat_targets() {
+        for body in [
+            "[]".to_string(),
+            target_body(
+                "Codex",
+                "app://-/index.html?initialRoute=%2Fchatgpt%2Fquick-chat-prewarm",
+            ),
+        ] {
+            let (port, server) =
+                serve_once(|port| body.replace(":9229/", &format!(":{port}/")));
+
+            assert!(!endpoint_available_async(port, Duration::from_secs(2)).await);
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_available_async_checks_ipv6_after_empty_ipv4_targets() {
+        let Ok(ipv6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let port = ipv6.local_addr().unwrap().port();
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (_, ipv4_server) = serve_listener_once(ipv4, |_| "[]".into());
+        let (_, ipv6_server) = serve_listener_once(ipv6, |port| {
+            target_body("ChatGPT", "app://-/index.html").replace(
+                "ws://127.0.0.1:9229/",
+                &format!("ws://[::1]:{port}/"),
+            )
+        });
+
+        assert!(endpoint_available_async(port, Duration::from_secs(2)).await);
+        ipv4_server.join().unwrap();
+        ipv6_server.join().unwrap();
     }
 
     #[test]

@@ -1226,6 +1226,12 @@ fn log_launcher_already_running(debug_port: u16) {
 
 #[async_trait::async_trait(?Send)]
 impl LaunchHooks for LauncherHooks {
+    fn startup_cancelled(&self) -> bool {
+        self.session_state.as_ref().is_some_and(|state| {
+            state.lock().unwrap_or_else(|error| error.into_inner()).closing
+        })
+    }
+
     fn resolve_app_dir(
         &self,
         app_dir: Option<&std::path::Path>,
