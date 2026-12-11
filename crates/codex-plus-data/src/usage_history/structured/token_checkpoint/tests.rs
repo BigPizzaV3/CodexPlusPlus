@@ -296,6 +296,7 @@ fn sqlite_full_rolls_back_cursor_observations_and_revision_then_reopens() {
     let reader = store::Store {
         db: Connection::open(&db).unwrap(),
         classification_rechecks: Default::default(),
+        historical_dirty_from: NaiveDate::MAX,
     };
     reader.db.execute_batch("BEGIN").unwrap();
     let (_, old) = reader.checkpoint(key).unwrap().unwrap();

@@ -1568,6 +1568,7 @@ impl Store {
                 .merge(DayTotals::from_event(event));
         }
         drop(prior_day);
+        let mut dirty_from = days.keys().map(|(_, day)| *day).min().unwrap_or(NaiveDate::MAX);
         let days = days
             .into_iter()
             .map(|((session, day), groups)| {
@@ -1607,8 +1608,18 @@ impl Store {
                     "DELETE FROM token_linear_sources WHERE source_id IN
                      (SELECT source_id FROM token_source_links WHERE link = ?1)",
                 )?;
+                let mut first_day = tx.prepare_cached(
+                    "SELECT min(day) FROM token_resolved
+                     WHERE session_id = (SELECT id FROM token_sessions WHERE session = ?1)
+                     AND day >= ?2",
+                )?;
                 for session in &prepared.sessions {
                     // 归档后的明细由分批回收处理，日汇总继续保留。
+                    if let Some(day) = first_day.query_row(params![session, cutoff], |row| {
+                        row.get::<_, Option<String>>(0)
+                    })? {
+                        dirty_from = dirty_from.min(day.parse()?);
+                    }
                     remove.execute(params![session, cutoff])?;
                     remove_days.execute(params![session, cutoff])?;
                     invalidate.execute([format!("s:{session}")])?;
@@ -1662,6 +1673,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.historical_dirty_from = self.historical_dirty_from.min(dirty_from);
         self.classification_rechecks.extend(prepared.sessions);
         Ok(next)
     }
@@ -2032,6 +2044,7 @@ impl Store {
         if changed.is_empty() {
             return Ok(None);
         }
+        let dirty_from = *changed_days.first().unwrap();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2070,6 +2083,7 @@ impl Store {
             params![next, base],
         )?;
         tx.commit()?;
+        self.historical_dirty_from = self.historical_dirty_from.min(dirty_from);
         Ok(Some(next))
     }
 
@@ -2741,7 +2755,7 @@ impl Store {
             })?;
         let coverage = all.range_coverage(query, bounds, complete)?;
         let archive_evidence = recovered.and_then(|(_, _, evidence)| evidence);
-        let retained_evidence = historical.map(|evidence| &evidence.overlay);
+        let retained_evidence = historical.map(|evidence| evidence.overlay.as_ref());
         let mut names = provider_names.clone();
         for (id, label) in [retained_evidence, archive_evidence]
             .into_iter()

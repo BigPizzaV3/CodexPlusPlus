@@ -1,7 +1,7 @@
 use super::{Checkpoint, Counter, FileState, Observation, UsageEvent};
 use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -52,6 +52,8 @@ fn decode_path(bytes: Vec<u8>) -> Result<PathBuf> {
 pub(super) struct Store {
     pub(super) db: Connection,
     pub(super) classification_rechecks: BTreeSet<String>,
+    // Earliest resolved day changed by this writer since the historical overlay was built.
+    pub(super) historical_dirty_from: NaiveDate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +263,7 @@ impl Store {
         Ok(Self {
             db,
             classification_rechecks: BTreeSet::new(),
+            historical_dirty_from: NaiveDate::MAX,
         })
     }
 
@@ -303,6 +306,7 @@ impl Store {
         } else {
             projection::retract_attribution(&tx, &affected_sessions(invalidated_sources)?)?
         };
+        let retracted = !rechecks.is_empty();
         // 对未变更的旧前缀暂停新归属；只有回读实际改变计数或竞争关系时才撤回旧证明。
         let blocked = invalidated_sources
             .union(rechecking_sources)
@@ -328,6 +332,9 @@ impl Store {
         }
         Self::write_coverage(&tx, coverage)?;
         tx.commit()?;
+        if retracted {
+            self.historical_dirty_from = NaiveDate::MIN;
+        }
         self.classification_rechecks.extend(rechecks);
         Ok(())
     }
