@@ -15055,20 +15055,28 @@
   }
 
   const codexPlusNativeActivePage = '[data-app-shell-active-page="true"][data-rail-home-visit]';
+  const codexPlusPageVisitHook = Symbol.for("codex-plus.native-page-visit");
 
   // Codex 使用内存路由而非浏览器 URL；活动页标记提供已提交的 location key，
   // 通过它匹配 React 路由上下文，避免读到被保留的旧页面。
-  function codexPlusNativePageLocation() {
+  function codexPlusNativePageContext(includeHistory = false) {
     const page = document.querySelector(codexPlusNativeActivePage);
-    if (!page) return null;
+    if (!page) return {};
     const key = Object.keys(page).find((name) => name.startsWith("__reactFiber$"));
+    let location, history;
     for (let fiber = page[key]; fiber; fiber = fiber.return) {
       for (const current of [fiber, fiber.alternate]) {
-        const location = current?.memoizedProps?.value?.location;
-        if (location?.key === page.dataset.railHomeVisit && typeof location.pathname === "string") return location;
+        const value = current?.memoizedProps?.value;
+        if (value?.location?.key === page.dataset.railHomeVisit && typeof value.location.pathname === "string") {
+          location = value.location;
+        }
+        if (includeHistory && typeof value?.visit === "function" && typeof value.navigationOptions === "function") {
+          history = value;
+        }
       }
+      if (location && (!includeHistory || history)) break;
     }
-    return null;
+    return { location, history };
   }
 
   // 原生页面匹配不区分大小写，侧栏的插件目的地却只接管小写 /plugins。
@@ -15080,9 +15088,30 @@
       ? new URLSearchParams(location.search).get("codexPlusPage") : null;
   }
 
+  function preserveCodexPlusNativeVisit(history) {
+    if (!history || history.visit[codexPlusPageVisitHook]) return;
+    const visit = history.visit;
+    history.visit = function (options, navigate) {
+      if (!options.saveDepartingAtKey && options.target !== this.active && codexPlusPageRoute(this.location)) {
+        const { entries, index } = this.active.history;
+        // 侧栏恢复原生入口的最近访问位置；前进/返回仍保留新增页与设置的历史项。
+        for (let i = index - 1; i >= 0; i--) {
+          const entry = entries[i];
+          if (!codexPlusPageRoute(entry) && !entry.pathname.startsWith("/settings/")) {
+            options = { ...options, saveDepartingAtKey: entry.key };
+            break;
+          }
+        }
+      }
+      return visit.call(this, options, navigate);
+    };
+    history.visit[codexPlusPageVisitHook] = true;
+  }
+
   function navigateCodexPlusPage(entry) {
-    const location = codexPlusNativePageLocation();
+    const { location, history } = codexPlusNativePageContext(true);
     if (!location || codexPlusPageRoute(location) === entry) return false;
+    preserveCodexPlusNativeVisit(history);
     // 路由由原生管理；不能 pushState 或自行修改返回/前进按钮。
     window.dispatchEvent(new MessageEvent("message", {
       data: { type: "navigate-to-route", path: `${codexPlusPagePath}?codexPlusPage=${encodeURIComponent(entry)}` },
@@ -15114,7 +15143,7 @@
   }
 
   function returnFromCodexPlusPage() {
-    if (!codexPlusPageRoute(codexPlusNativePageLocation())) {
+    if (!codexPlusPageRoute(codexPlusNativePageContext().location)) {
       closeCodexPlusPage();
       return;
     }
@@ -15168,7 +15197,7 @@
   }
 
   function closeCodexPlusPageAfterNativeNavigation() {
-    if (codexPlusNativePageLocation()) return;
+    if (codexPlusNativePageContext().location) return;
     const page = document.querySelector(`.${codexPlusPageClass}`);
     if (!page) return;
     clearTimeout(window.__codexPlusPageNavigationCloseTimer);
@@ -15183,7 +15212,7 @@
   }
 
   function installCodexPlusPageNavigationCloseHandler() {
-    const location = codexPlusNativePageLocation();
+    const { location } = codexPlusNativePageContext();
     if (location) {
       restoreCodexPlusPageBackButton();
       window.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);

@@ -72,7 +72,7 @@ function harness(disabled = false, label = "返回") {
       context.window.__codexPlusPageNavigationCloseTimer = null;
       vm.runInContext("restoreCodexPlusPageBackButton()", context);
     },
-    codexPlusNativePageLocation: () => null,
+    codexPlusNativePageContext: () => ({}),
   });
   vm.runInContext(functions, context);
   const install = () => vm.runInContext("installCodexPlusPageNavigationCloseHandler()", context);
@@ -235,6 +235,15 @@ test("the active native memory route is the single source of truth for pages", (
     dataset: { railHomeVisit: location.key },
     "__reactFiber$test": { return: { memoizedProps: { value: { location } } } },
   };
+  const visits: Record<string, unknown>[] = [];
+  const active = { history: { entries: [location], index: 0 } };
+  const history = {
+    active,
+    get location() { return location; },
+    navigationOptions() {},
+    visit(options: Record<string, unknown>, navigate: () => void) { visits.push({ ...options }); return navigate(); },
+  };
+  Object.assign(marker["__reactFiber$test"].return, { return: { memoizedProps: { value: history } } });
   const context = vm.createContext({
     URLSearchParams, MessageEvent: class { data: unknown; constructor(_: string, init: { data: unknown }) { this.data = init.data; } },
     window: { location: { origin: "app://-" }, dispatchEvent(event: MessageEvent) { messages.push(event.data); },
@@ -248,8 +257,8 @@ test("the active native memory route is the single source of truth for pages", (
     openCodexPlusExtensionPage: (id: string) => { render(`ext:${id}`); return true; },
   });
   const currentEntry = () => overlay?.dataset.codexPlusRoute ?? null;
-  const routeConstants = source.match(/^  const (?:codexPlusNativeActivePage|codexPlusPagePath) = .*;$/gm)!;
-  vm.runInContext([...routeConstants, ...["codexPlusNativePageLocation", "codexPlusPageRoute", "navigateCodexPlusPage",
+  const routeConstants = source.match(/^  const (?:codexPlusNativeActivePage|codexPlusPageVisitHook|codexPlusPagePath) = .*;$/gm)!;
+  vm.runInContext([...routeConstants, ...["codexPlusNativePageContext", "codexPlusPageRoute", "preserveCodexPlusNativeVisit", "navigateCodexPlusPage",
     "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler", "returnFromCodexPlusPage"].map(extract)].join("\n"), context);
   const commit = (path: string) => {
     const url = new URL(path, "https://example.com");
@@ -275,6 +284,25 @@ test("the active native memory route is the single source of truth for pages", (
     commit(path);
     assert.equal(currentEntry(), entry);
   }
+  commit("/projects");
+  const project = location;
+  commit("/Plugins?codexPlusPage=tasks");
+  const tasks = location;
+  commit("/settings/general-settings");
+  const settings = location;
+  commit("/Plugins?codexPlusPage=extensions");
+  active.history = { entries: [project, tasks, settings, location], index: 3 };
+  const destination = {};
+  history.visit({ target: destination, resume: true }, () => {});
+  history.visit({ target: destination, saveDepartingAtKey: "native" }, () => {});
+  history.visit({ target: active }, () => {});
+  assert.deepEqual(visits, [
+    { target: destination, resume: true, saveDepartingAtKey: project.key },
+    { target: destination, saveDepartingAtKey: "native" },
+    { target: active },
+  ]);
+  assert.equal(active.history.index, 3);
+  assert.equal(active.history.entries[2], settings);
   commit("/Plugins?codexPlusPage=tasks");
   vm.runInContext("returnFromCodexPlusPage()", context);
   assert.equal(messages.at(-1)?.type, "navigate-back");
