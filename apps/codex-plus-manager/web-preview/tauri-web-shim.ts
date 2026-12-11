@@ -51,6 +51,7 @@ const demoSettings = {
   codexAppUsageStatusLine: true,
   codexAppProxyRequestStatus: true,
   codexAppPasteFix: false,
+  codexAppSlashSkillsBar: true,
   codexAppForceChineseLocale: false,
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
