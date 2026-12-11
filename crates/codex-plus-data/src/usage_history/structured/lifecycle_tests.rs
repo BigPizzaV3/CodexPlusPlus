@@ -11,7 +11,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Query) {
     let settings = root.path().join("settings.json");
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let options = Query::parse(&json!({}), Local::now().date_naive()).unwrap();
@@ -36,13 +36,33 @@ fn settled(home: &Path, settings: &Path, options: &Query) -> Value {
 }
 
 #[test]
-fn disabled_query_creates_no_index_or_cache() {
+fn disabled_or_legacy_consent_creates_no_index_or_cache() {
     let _serial = SERIAL.lock().unwrap();
     let (root, home, settings, options) = fixture();
-    fs::write(&settings, r#"{"usageHistoryEnabled":false}"#).unwrap();
-    let response = query_with_settings(&home, &options, &json!({}), settings);
-    assert_eq!(response["enabled"], false);
+    let at = Local::now().timestamp_millis();
+    let request = json!({"startAt": at - 1000, "endAt": at + 1000});
+    for config in [
+        r#"{"usageHistoryEnabled":false}"#,
+        r#"{"usageHistoryEnabled":true}"#,
+        r#"{"usageExecutionDetailEnabled":true}"#,
+    ] {
+        fs::write(&settings, config).unwrap();
+        sync_provider_capture(&home, &settings).unwrap();
+        assert_eq!(
+            query_with_settings(&home, &options, &json!({}), settings.clone())["enabled"],
+            false
+        );
+        assert_eq!(
+            query_executions_with_settings(&home, &request, &settings)["enabled"],
+            false
+        );
+        assert_eq!(
+            query_execution_detail_with_settings(&home, &request, &settings)["permission"],
+            "history"
+        );
+    }
     assert!(!homes().lock().unwrap().contains_key(&home));
+    assert!(!collectors().lock().unwrap().contains_key(&home));
     assert!(!root.path().join("usage-history").exists());
 }
 
@@ -60,7 +80,7 @@ fn execution_query_uses_the_same_permission_and_background_index() {
 
     fs::write(
         &settings,
-        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+        r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true,"relayProfiles":[]}"#,
     )
     .unwrap();
     let _ = query_executions_with_settings(&home, &request, &settings);
@@ -75,7 +95,7 @@ fn execution_query_uses_the_same_permission_and_background_index() {
 }
 
 #[test]
-fn execution_detail_reuses_list_version_but_not_its_permission() {
+fn execution_detail_uses_the_same_grant_and_observes_revocation() {
     let _serial = SERIAL.lock().unwrap();
     let (_root, home, settings, options) = fixture();
     let now = Local::now();
@@ -96,8 +116,6 @@ fn execution_detail_reuses_list_version_but_not_its_permission() {
     assert_eq!(page["items"][0]["id"], "one");
     assert!(!page.to_string().contains("content-example"));
     let request = json!({"sessionId":session,"id":"one","revision":page["revision"]});
-    assert_eq!(query_execution_detail_with_settings(&home, &request, &settings)["permission"], "execution-detail");
-    fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
     let response = query_execution_detail_with_settings(&home, &request, &settings);
     assert_eq!(response["status"], "ok", "{response}");
     assert_eq!(response["detail"]["input"], "content-example");
@@ -107,7 +125,7 @@ fn execution_detail_reuses_list_version_but_not_its_permission() {
     assert_eq!(query_execution_detail_with_settings(&home, &forged, &settings)["status"], "unavailable");
     fs::write(&settings, r#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":false}"#).unwrap();
     let response = query_execution_detail_with_settings(&home, &request, &settings);
-    assert_eq!(response["permission"], "execution-detail");
+    assert_eq!(response["permission"], "history");
     assert!(response.get("detail").is_none());
     fs::write(&settings, r#"{"usageHistoryEnabled":false,"usageExecutionDetailEnabled":true}"#).unwrap();
     assert_eq!(query_execution_detail_with_settings(&home, &request, &settings)["permission"], "history");

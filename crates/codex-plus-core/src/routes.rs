@@ -20,6 +20,7 @@ pub struct BridgeContext {
     settings: Arc<dyn BridgeSettingsService>,
     runtime: Arc<dyn BridgeRuntimeService>,
     data: Arc<dyn BridgeDataService>,
+    helper_port: Option<u16>,
 }
 
 impl BridgeContext {
@@ -41,7 +42,13 @@ impl BridgeContext {
             settings,
             runtime,
             data,
+            helper_port: None,
         }
+    }
+
+    pub fn with_helper_port(mut self, helper_port: u16) -> Self {
+        self.helper_port = Some(helper_port);
+        self
     }
 
     pub fn core(runtime: Arc<dyn BridgeRuntimeService>) -> Self {
@@ -1019,9 +1026,12 @@ pub async fn handle_bridge_request(
         "/proxy-status" => {
             // 代理进程的实时请求状态只存在管理器内存里；桥接进程通过本地 helper
             // 的只读路由取一份快照，供 Codex 页面里的状态条轮询。
+            let Some(helper_port) = ctx.helper_port else {
+                return json!({ "status": "failed", "message": "当前桥接未配置 helper 端口" });
+            };
             let client = reqwest::Client::new();
             match client
-                .post("http://127.0.0.1:57321/proxy-status")
+                .post(format!("http://127.0.0.1:{helper_port}/proxy-status"))
                 .json(&serde_json::json!({}))
                 .timeout(std::time::Duration::from_secs(2))
                 .send()
