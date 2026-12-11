@@ -527,13 +527,12 @@ impl Runtime {
         let page_size: u64 = store
             .db
             .pragma_query_value(None, "page_size", |row| row.get(0))?;
-        // 给 WAL 留出余量；回收期间允许使用额外页面，避免配额阻止新记录入库。
+        // 给 WAL 留出余量；按目标回收，而不是用页数硬配额阻止新记录入库。
         let page_limit = budget * 3 / 4 / page_size;
         prune_cache(&self.storage, archive_cache_allowance(&self.storage, budget)?)?;
         let within_budget = checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
-        let (allocated, free) = allocated_pages(&store.db)?;
-        if !within_budget || allocated - free >= page_limit || self.retry_full {
-            store.db.pragma_update(None, "max_page_count", u32::MAX - 1)?;
+        let (allocated, _) = allocated_pages(&store.db)?;
+        if !within_budget || allocated >= page_limit || self.retry_full {
             let batch = RECLAIM_BATCH * 16;
             let pending = self.scan.maintain_batch(store, cutoff, batch)?;
             let (allocated, free) = allocated_pages(&store.db)?;
@@ -554,8 +553,6 @@ impl Runtime {
                 while rows.next()?.is_some() {}
             }
             checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
-        } else {
-            store.db.pragma_update(None, "max_page_count", page_limit)?;
         }
         store
             .db
@@ -909,15 +906,9 @@ mod tests {
             let page_size: u64 = db
                 .pragma_query_value(None, "page_size", |row| row.get(0))
                 .unwrap();
-            let pages: u64 = db
-                .pragma_query_value(None, "max_page_count", |row| row.get(0))
-                .unwrap();
             let mode: u64 = db
                 .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
                 .unwrap();
-            let budget = (mib.clamp(64, 65_536) << 20)
-                .saturating_sub(protected_database_bytes(&storage).unwrap());
-            assert_eq!(pages, budget * 3 / 4 / page_size);
             assert_eq!(page_size, 8192);
             assert_eq!(mode, 2);
             read["scan"]["preciseFrom"].clone()
@@ -1048,6 +1039,14 @@ mod tests {
             Local.from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
                 .earliest().unwrap() + chrono::Duration::seconds(second as i64)
         };
+        let mut runtime = Runtime::new(storage.clone(), settings.clone());
+        let mut state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, 64 << 20, &mut state)?;
+        let db = &runtime.store.as_ref().unwrap().db;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let page_size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let budget = (working_index_bytes(&storage)? + page_size) * 4 / 3;
+
         let mut file = fs::File::create(&source)?;
         writeln!(file, "{}", json!({"type":"session_meta","timestamp":timestamp(oldest, 0).to_rfc3339(),
             "payload":{"id":"00000000-0000-4000-8000-000000000001","model_provider":"fixture-relay"}}))?;
@@ -1065,17 +1064,19 @@ mod tests {
         append_count(&mut file, today, 258)?;
         file.flush()?;
 
-        let mut runtime = Runtime::new(storage.clone(), settings.clone());
-        let mut state = runtime.initial_state();
-        runtime.refresh(&home, cutoff, 64 << 20, &mut state)?;
+        // A single batch may exceed the soft page target without failing or waiting for a retry.
+        runtime.refresh(&home, cutoff, budget, &mut state)?;
         let store = runtime.store.as_ref().unwrap();
-        let (allocated, free) = allocated_pages(&store.db)?;
-        let page_size: u64 = store.db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        let (allocated, _) = allocated_pages(&store.db)?;
+        assert!(allocated > budget * 3 / 4 / page_size);
+        store.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let main_file = storage.join(TOKEN_INDEX_DB);
+        let allocated_bytes = fs::metadata(&main_file)?.len();
         // Evidence and the previous summary store count toward the same target but
         // must never be pruned to make room for the reclaimable index.
         let evidence = storage.join("usage-provider-cache.sqlite");
         fs::write(&evidence, [0; 4096])?;
-        let budget = (allocated - free) * page_size * 4 / 3 + 4096;
+        let budget = budget + 4096;
         let day_counts = |runtime: &mut Runtime| -> Result<Vec<(NaiveDate, u64, u64)>> {
             let mut days = Vec::new();
             Store::read_days(&mut runtime.store.as_mut().unwrap().db, oldest,
@@ -1110,6 +1111,8 @@ mod tests {
             [oldest.to_string()], |row| row.get(0),
         )?;
         assert_eq!(raw_details, 0);
+        runtime.store.as_ref().unwrap().db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert!(fs::metadata(&main_file)?.len() < allocated_bytes);
         drop(runtime);
 
         // 即使容量小于当天及永久汇总的必要空间，重开后也继续写最新记录。
@@ -1126,6 +1129,37 @@ mod tests {
         assert_eq!(details(&runtime, today)?, 4);
         assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 4, 440)]);
         assert_eq!(fs::read(evidence)?, [0; 4096]);
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_reclaims_free_pages_before_reaching_the_working_budget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let storage = root.path().join("index");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions"))?;
+        let cutoff = Local::now().date_naive();
+        let mut runtime = Runtime::new(storage.clone(), root.path().join("settings.json"));
+        let mut state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, 64 << 20, &mut state)?;
+        let db = &runtime.store.as_ref().unwrap().db;
+        db.execute_batch(
+            "CREATE TABLE capacity_fixture(payload BLOB);
+             INSERT INTO capacity_fixture VALUES (zeroblob(1048576));
+             DROP TABLE capacity_fixture;
+             PRAGMA wal_checkpoint(TRUNCATE)",
+        )?;
+        let (allocated, free) = allocated_pages(db)?;
+        let page_size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        // The file fits the total budget, but free pages still occupy the WAL allowance.
+        let budget = working_index_bytes(&storage)? + page_size;
+        let target = budget * 3 / 4 / page_size;
+        assert!(allocated > target && allocated - free < target);
+        runtime.refresh(&home, cutoff, budget, &mut state)?;
+        let db = &runtime.store.as_ref().unwrap().db;
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert!(allocated_pages(db)?.0 <= target);
+        assert!(fs::metadata(storage.join(TOKEN_INDEX_DB))?.len() <= target * page_size);
         Ok(())
     }
 
