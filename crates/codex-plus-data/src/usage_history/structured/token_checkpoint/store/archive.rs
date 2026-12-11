@@ -3,7 +3,9 @@ use super::{
     decode_path,
 };
 use crate::usage_history::structured::{
-    FileState, Index, Snapshot, UsageEvent, index_budget::Budget, terminal_receipts,
+    FileState, Index, Snapshot, UsageEvent,
+    index_budget::{Budget, Usage},
+    terminal_receipts,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
@@ -476,50 +478,53 @@ impl Replay {
         })
     }
 
-    /// Processes one source at a time using the same budgeted parser as ingestion.
+    /// Processes sources within one shared read budget using the ingestion parser.
     pub(in crate::usage_history::structured::token_checkpoint) fn step(&mut self) -> Result<bool> {
-        let Some(source) = self.sources.get(self.next_source) else {
-            return Ok(true);
-        };
-        ensure!(
-            FileState::source_stamp(&source.path)? == source.stamp,
-            "archive source changed before replay completed"
-        );
         let mut budget = Budget::new(self.index.files.values());
         budget.activity_limit = 0;
-        let allowance = (budget.read_left, budget.source_left);
-        let offset = self.current.offset;
-        let (complete, replaced) =
-            self.current
-                .read_source_batch(&source.path, NaiveDate::MIN, &mut budget)?;
-        ensure!(
-            complete
-                || self.current.offset > offset
-                || allowance != (budget.read_left, budget.source_left),
-            "archive replay could not advance within its budget"
-        );
-        ensure!(
-            !replaced
-                && self.current.stamp == Some(source.stamp)
-                && self.current.offset <= source.offset,
-            "archive replay exceeded its committed source"
-        );
-        if !complete {
-            return Ok(false);
+        while let Some(source) = self.sources.get(self.next_source) {
+            ensure!(
+                FileState::source_stamp(&source.path)? == source.stamp,
+                "archive source changed before replay completed"
+            );
+            let allowance = (budget.read_left, budget.source_left);
+            let offset = self.current.offset;
+            let (complete, replaced) =
+                self.current
+                    .read_source_batch(&source.path, NaiveDate::MIN, &mut budget)?;
+            ensure!(
+                complete
+                    || self.current.offset > offset
+                    || allowance != (budget.read_left, budget.source_left),
+                "archive replay could not advance within its budget"
+            );
+            ensure!(
+                !replaced
+                    && self.current.stamp == Some(source.stamp)
+                    && self.current.offset <= source.offset,
+                "archive replay exceeded its committed source"
+            );
+            if !complete {
+                return Ok(false);
+            }
+            ensure!(
+                self.current.offset == source.offset
+                    && self.current.session == source.session
+                    && !self.current.invalid_counts
+                    && !self.current.identity_conflict
+                    && self.current.issues == 0,
+                "archive replay differs from the committed source checkpoint"
+            );
+            let state = std::mem::take(&mut self.current);
+            budget.replace(Usage::default(), Usage::of(&state));
+            self.index.files.insert(source.path.clone(), state);
+            self.next_source += 1;
+            if self.next_source < self.sources.len() && !budget.can_open(&self.current) {
+                // 已完成的来源计入内存配额；下一轮才刷新 I/O 预算。
+                return Ok(false);
+            }
         }
-        ensure!(
-            self.current.offset == source.offset
-                && self.current.session == source.session
-                && !self.current.invalid_counts
-                && !self.current.identity_conflict
-                && self.current.issues == 0,
-            "archive replay differs from the committed source checkpoint"
-        );
-        self.index
-            .files
-            .insert(source.path.clone(), std::mem::take(&mut self.current));
-        self.next_source += 1;
-        Ok(self.next_source == self.sources.len())
+        Ok(true)
     }
 
     pub(in crate::usage_history::structured::token_checkpoint) fn finish(
@@ -811,6 +816,12 @@ mod tests {
                     "total_token_usage":{"input_tokens":10*n,"cached_input_tokens":0,"output_tokens":n}}}})
             )?;
         }
+        // 多个来源可在一轮内读完，但整批超过同一 I/O 预算。
+        writeln!(
+            body,
+            "{}",
+            json!({"type":"response_item","payload":{"type":"message","content":"x".repeat(64 * 1024)}})
+        )?;
         for n in 0..SOURCE_COUNT {
             let id = format!("00000000-0000-4000-8000-{n:012x}");
             let header =
@@ -839,6 +850,8 @@ mod tests {
         let mut replay = key.replay(&store.db, &home, names)?;
         assert_eq!(replay.sources.len(), SOURCE_COUNT);
         assert!(!replay.step()?);
+        let next_source = replay.next_source;
+        assert!(next_source > 1 && next_source < SOURCE_COUNT);
         let used = replay.index.files.values().next().unwrap().retained_charge;
         replay
             .index
@@ -854,7 +867,7 @@ mod tests {
                 .to_string()
                 .contains("could not advance within its budget")
         );
-        assert_eq!(replay.next_source, 1);
+        assert_eq!(replay.next_source, next_source);
         replay
             .index
             .files
@@ -1431,7 +1444,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay.sources.len(), 2);
-        assert!(!replay.step().unwrap());
         assert!(replay.step().unwrap());
         let events = replay.finish(&store.db).unwrap().events;
         assert_eq!(events.len(), 1);
