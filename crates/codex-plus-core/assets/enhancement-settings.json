@@ -581,10 +581,10 @@
         },
         {
           "id": "usageHistoryPreciseDays",
-          "label": "逐笔保留期",
-          "labelEn": "Detailed retention",
-          "hint": "1–365 天（含当天），默认 60 天；到期或空间不足后按日汇总，延长不会自动补回逐笔记录。普通工具仅最近 7 天可列出和搜索；Skill、MCP 时间轴保留到实际逐笔明细边界。",
-          "hintEn": "1–365 local dates including today, default 60. Older entries are summarized by day on expiry or under storage pressure; increasing retention does not restore past details. Ordinary tools are listed and searchable for 7 days. Skill and MCP timelines follow the actual detailed retention boundary."
+          "label": "用量明细保留天数",
+          "labelEn": "Days to keep usage details",
+          "hint": "默认保留最近 60 天（含今天），可设为 1–365 天。超期或空间不足时，会清理较早的明细，但仍可查看每日 Token 汇总。延长天数不会自动恢复已清理的明细。普通工具列表和搜索最多覆盖最近 7 天；Skill 和 MCP 的时间轴与用量明细一起保留。",
+          "hintEn": "Default: 60 days including today (1–365 days). When details expire or space runs low, older details are removed but daily Token totals remain. Increasing this setting does not automatically restore removed details. The ordinary tool list and search cover up to 7 days. Skill and MCP timelines are kept alongside usage details."
         }
       ],
       "masterGated": false,
