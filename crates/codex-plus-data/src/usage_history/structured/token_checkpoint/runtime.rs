@@ -10,7 +10,7 @@ use super::{
     },
 };
 use crate::usage_history::{
-    Query, TOKEN_INDEX_DB,
+    Query, TOKEN_INDEX_DB, database_bytes, protected_database_bytes,
     structured::{Index, RequestEvidence, index_budget::MAX_RETAINED_BYTES, live_receipts, read_history_settings},
 };
 use anyhow::{Context, Result, ensure};
@@ -154,9 +154,10 @@ impl Runtime {
         if self.store.is_none() {
             return Ok(None);
         }
-        let budget = u64::from(read_history_settings(&self.settings)?.storage_mib) * 1024 * 1024;
+        let capacity = u64::from(read_history_settings(&self.settings)?.storage_mib) << 20;
+        let budget = capacity.saturating_sub(protected_database_bytes(&self.storage)?);
         let used = working_index_bytes(&self.storage)?;
-        if used == 0 || used >= budget {
+        if used == 0 || used >= budget * 3 / 4 || self.retry_full {
             return Ok(None);
         }
         let summary = open_database(&self.storage, false)?;
@@ -497,13 +498,16 @@ impl Runtime {
         &mut self,
         home: &Path,
         cutoff: NaiveDate,
-        budget: u64,
+        capacity: u64,
         state: &mut ReadState,
     ) -> Result<bool> {
+        let budget = capacity.saturating_sub(protected_database_bytes(&self.storage)?);
         if self.store.is_none() {
             let db = open_database(&self.storage, true).context("opening usage index")?;
             let pages = db.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))?;
             if pages == 0 {
+                // WITHOUT ROWID 的逐笔 JSON 在 4 KiB 页上容易产生溢出页。
+                db.pragma_update(None, "page_size", 8192)?;
                 db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
             }
             db.pragma_update(None, "synchronous", "FULL")?;
@@ -515,7 +519,7 @@ impl Runtime {
             [],
             |row| row.get(0),
         )?;
-        let cutoff = if precise_from.is_empty() {
+        let mut cutoff = if precise_from.is_empty() {
             cutoff
         } else {
             cutoff.max(NaiveDate::parse_from_str(&precise_from, "%Y-%m-%d")?)
@@ -523,33 +527,36 @@ impl Runtime {
         let page_size: u64 = store
             .db
             .pragma_query_value(None, "page_size", |row| row.get(0))?;
-        // 给 WAL 留出余量；降低上限不能瞬间收缩已分配的主库。
+        // 给 WAL 留出余量；回收期间允许使用额外页面，避免配额阻止新记录入库。
         let page_limit = budget * 3 / 4 / page_size;
         prune_cache(&self.storage, archive_cache_allowance(&self.storage, budget)?)?;
         let within_budget = checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
         let (allocated, free) = allocated_pages(&store.db)?;
         if !within_budget || allocated - free >= page_limit || self.retry_full {
-            match self.scan.maintain(store, cutoff) {
-                Err(error) if !disk_full(&error) => {
-                    return Err(error.context("maintaining usage index"));
+            store.db.pragma_update(None, "max_page_count", u32::MAX - 1)?;
+            let batch = RECLAIM_BATCH * 16;
+            let pending = self.scan.maintain_batch(store, cutoff, batch)?;
+            let (allocated, free) = allocated_pages(&store.db)?;
+            if !pending && (allocated - free >= page_limit || self.retry_full && free == 0) {
+                // 已过期的明细先回收；仍不足时只向前移动最早的完整本地日。
+                if let Some(day) = store.oldest_detail_day(cutoff, Local::now().date_naive())? {
+                    cutoff = day.succ_opt().context("Token retention date overflow")?;
+                    self.scan.maintain_batch(store, cutoff, batch)?;
+                } else {
+                    store.evict_execution_days(cutoff, RECLAIM_BATCH)?;
                 }
-                _ => {}
             }
             let (allocated, free) = allocated_pages(&store.db)?;
-            if allocated - free >= page_limit || (self.retry_full && free == 0) {
-                store.evict_execution_days(cutoff, RECLAIM_BATCH)?;
+            let vacuum_pages = free.min(allocated.saturating_sub(page_limit)).min(u64::from(batch));
+            if vacuum_pages != 0 {
+                let mut vacuum = store.db.prepare(&format!("PRAGMA incremental_vacuum({vacuum_pages})"))?;
+                let mut rows = vacuum.query([])?;
+                while rows.next()?.is_some() {}
             }
-            if !within_budget || allocated > page_limit {
-                store.db.execute_batch("PRAGMA incremental_vacuum(256)")?;
-            }
-            let (allocated, free) = allocated_pages(&store.db)?;
-            ensure!(
-                checkpoint_if_over_budget(&store.db, &self.storage, budget)?
-                    && allocated - free < page_limit,
-                "usage index working budget exhausted"
-            );
+            checkpoint_if_over_budget(&store.db, &self.storage, budget)?;
+        } else {
+            store.db.pragma_update(None, "max_page_count", page_limit)?;
         }
-        store.db.pragma_update(None, "max_page_count", page_limit)?;
         store
             .db
             .pragma_update(None, "journal_size_limit", budget / 8)?;
@@ -585,28 +592,16 @@ fn allocated_pages(db: &Connection) -> Result<(u64, u64)> {
     ))
 }
 
-// 长读事务会阻止 WAL 回收；先暂停摄取，避免每一轮继续累加日志。
-fn index_database_bytes(storage: &Path) -> Result<u64> {
-    let mut used = 0;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        match fs::metadata(storage.join(format!("{TOKEN_INDEX_DB}{suffix}"))) {
-            Ok(metadata) => used += metadata.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(used)
-}
-
 fn working_index_bytes(storage: &Path) -> Result<u64> {
-    Ok(index_database_bytes(storage)? + archive_cache_bytes(storage)?)
+    Ok(database_bytes(storage, TOKEN_INDEX_DB)? + archive_cache_bytes(storage)?)
 }
 
 fn archive_cache_allowance(storage: &Path, budget: u64) -> Result<u64> {
-    Ok((budget / 4).min(budget.saturating_sub(index_database_bytes(storage)?)))
+    Ok((budget / 4).min(budget.saturating_sub(database_bytes(storage, TOKEN_INDEX_DB)?)))
 }
 
 fn checkpoint_if_over_budget(db: &Connection, storage: &Path, budget: u64) -> Result<bool> {
+    // 长读事务会阻止 WAL 回收；先暂停摄取，避免每一轮继续累加日志。
     if working_index_bytes(storage)? >= budget {
         let (busy, _, _): (i64, i64, i64) =
             db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -812,7 +807,11 @@ pub(in super::super) fn recover_archive(
         );
         if needs_save {
             let save = read_history_settings(settings)
-                .and_then(|policy| archive_cache_allowance(storage, u64::from(policy.storage_mib) << 20))
+                .and_then(|policy| {
+                    let capacity = u64::from(policy.storage_mib) << 20;
+                    let budget = capacity.saturating_sub(protected_database_bytes(storage)?);
+                    archive_cache_allowance(storage, budget)
+                })
                 .and_then(|cache_budget| recovered.save(&key, storage, cache_budget));
             if let Err(error) = save {
                 eprintln!("Usage archive cache write failed: {error:#}");
@@ -916,7 +915,10 @@ mod tests {
             let mode: u64 = db
                 .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
                 .unwrap();
-            assert_eq!(pages, mib.clamp(64, 65_536) * 1024 * 1024 * 3 / 4 / page_size);
+            let budget = (mib.clamp(64, 65_536) << 20)
+                .saturating_sub(protected_database_bytes(&storage).unwrap());
+            assert_eq!(pages, budget * 3 / 4 / page_size);
+            assert_eq!(page_size, 8192);
             assert_eq!(mode, 2);
             read["scan"]["preciseFrom"].clone()
         };
@@ -981,7 +983,8 @@ mod tests {
             .db
             .pragma_query_value(None, "page_size", |r| r.get(0))
             .unwrap();
-        let budget = (allocated - free) * page_size * 4 / 3;
+        let budget = (allocated - free) * page_size * 4 / 3
+            + protected_database_bytes(&runtime.storage).unwrap();
         // The first below-cap maintenance round must actually delete at most one batch.
         let mut state = runtime.initial_state();
         let _first = runtime.refresh(&home, cutoff, budget, &mut state);
@@ -1022,6 +1025,108 @@ mod tests {
                 .unwrap(),
             2048
         );
+    }
+
+    #[test]
+    fn capacity_pressure_expires_oldest_day_and_keeps_ingesting_after_reopen() -> Result<()> {
+        use chrono::TimeZone;
+        use std::io::Write;
+
+        let root = tempfile::tempdir()?;
+        let settings = root.path().join("settings.json");
+        let storage = root.path().join("index");
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join("sessions"))?;
+        let home = home.canonicalize()?;
+        let source = home.join("sessions/rollout-capacity.jsonl");
+        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+        let today = Local::now().date_naive();
+        let middle = today.pred_opt().unwrap();
+        let oldest = middle.pred_opt().unwrap();
+        let cutoff = oldest.pred_opt().unwrap();
+        let timestamp = |day: NaiveDate, second: u64| {
+            Local.from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+                .earliest().unwrap() + chrono::Duration::seconds(second as i64)
+        };
+        let mut file = fs::File::create(&source)?;
+        writeln!(file, "{}", json!({"type":"session_meta","timestamp":timestamp(oldest, 0).to_rfc3339(),
+            "payload":{"id":"00000000-0000-4000-8000-000000000001","model_provider":"fixture-relay"}}))?;
+        let append_count = |file: &mut fs::File, day, n| -> io::Result<()> {
+            writeln!(file, "{}", json!({"type":"event_msg","timestamp":timestamp(day,n).to_rfc3339(),
+                "payload":{"type":"token_count","info":{
+                    "total_token_usage":{"input_tokens":n*100,"cached_input_tokens":n*20,"output_tokens":n*10},
+                    "last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}
+                }}}))
+        };
+        for n in 1..=256 {
+            append_count(&mut file, oldest, n)?;
+        }
+        append_count(&mut file, middle, 257)?;
+        append_count(&mut file, today, 258)?;
+        file.flush()?;
+
+        let mut runtime = Runtime::new(storage.clone(), settings.clone());
+        let mut state = runtime.initial_state();
+        runtime.refresh(&home, cutoff, 64 << 20, &mut state)?;
+        let store = runtime.store.as_ref().unwrap();
+        let (allocated, free) = allocated_pages(&store.db)?;
+        let page_size: u64 = store.db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        // Evidence and the previous summary store count toward the same target but
+        // must never be pruned to make room for the reclaimable index.
+        let evidence = storage.join("usage-provider-cache.sqlite");
+        fs::write(&evidence, [0; 4096])?;
+        let budget = (allocated - free) * page_size * 4 / 3 + 4096;
+        let day_counts = |runtime: &mut Runtime| -> Result<Vec<(NaiveDate, u64, u64)>> {
+            let mut days = Vec::new();
+            Store::read_days(&mut runtime.store.as_mut().unwrap().db, oldest,
+                today.succ_opt().unwrap(), |_, day, groups| {
+                    days.push((day, groups[0].totals.records, groups[0].totals.counts.0.total_tokens));
+                    Ok(())
+                })?;
+            Ok(days)
+        };
+        assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 1, 110)]);
+        append_count(&mut file, today, 259)?;
+        file.flush()?;
+        runtime.refresh(&home, cutoff, budget, &mut state)?;
+        let precise_from = |runtime: &Runtime| -> Result<String> {
+            Ok(runtime.store.as_ref().unwrap().db.query_row(
+                "SELECT precise_from FROM token_revision", [], |row| row.get(0),
+            )?)
+        };
+        assert_eq!(precise_from(&runtime)?, middle.to_string());
+        assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 2, 220)]);
+        let details = |runtime: &Runtime, day: NaiveDate| -> Result<u64> {
+            Ok(runtime.store.as_ref().unwrap().db.query_row(
+                "SELECT count(*) FROM token_resolved WHERE day=?1", [day.to_string()], |row| row.get(0),
+            )?)
+        };
+        assert_eq!(details(&runtime, oldest)?, 0);
+        assert_eq!(details(&runtime, middle)?, 1);
+        assert_eq!(details(&runtime, today)?, 2);
+        let raw_details: u64 = runtime.store.as_ref().unwrap().db.query_row(
+            "SELECT count(*) FROM token_observations
+             WHERE json_extract(CAST(payload AS TEXT), '$.date') = ?1",
+            [oldest.to_string()], |row| row.get(0),
+        )?;
+        assert_eq!(raw_details, 0);
+        drop(runtime);
+
+        // 即使容量小于当天及永久汇总的必要空间，重开后也继续写最新记录。
+        let mut runtime = Runtime::new(storage, settings);
+        append_count(&mut file, today, 260)?;
+        file.flush()?;
+        runtime.refresh(&home, cutoff, 64 * 1024, &mut state)?;
+        assert_eq!(precise_from(&runtime)?, today.to_string());
+        assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 3, 330)]);
+        assert_eq!(details(&runtime, middle)?, 0);
+        append_count(&mut file, today, 261)?;
+        file.flush()?;
+        runtime.refresh(&home, cutoff, 64 * 1024, &mut state)?;
+        assert_eq!(details(&runtime, today)?, 4);
+        assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 4, 440)]);
+        assert_eq!(fs::read(evidence)?, [0; 4096]);
+        Ok(())
     }
 
     #[test]
