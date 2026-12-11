@@ -1214,20 +1214,21 @@ async fn handle_claude_messages(
                     }
                 };
                 let tail = sink.converter.finish();
-                let failure = sink.converter.failure().map(str::to_string);
+                let converter_failure = sink.converter.failure().map(str::to_string);
                 if let Some(mut usage) = sink.converter.usage() {
                     if explicit_chat_zero && usage.cached_tokens == 0 {
                         usage.cached_tokens_known = true;
                     }
                     request_log.entry.usage = Some(usage);
                 }
-                let failure = upstream_failure.as_deref().or(failure.as_deref());
+                let failure = upstream_failure.as_deref().or(converter_failure.as_deref());
                 if let Some(error) = failure {
                     request_log.record_stream(Some(error), None, upstream_detail.clone());
+                    // 回执保留上游原因，诊断的 error 仍对应客户端收到的错误。
                     log_gateway_failure(
                         "gateway.claude_stream_failed",
                         &request_log,
-                        error,
+                        converter_failure.as_deref().unwrap_or(error),
                         upstream_failure.as_deref(),
                         upstream_detail.as_deref(),
                         remote_addr_text.as_deref(),
