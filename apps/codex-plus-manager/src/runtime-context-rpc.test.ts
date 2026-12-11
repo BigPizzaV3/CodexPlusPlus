@@ -67,20 +67,24 @@ function runtime() {
   };
   const create = new Function("window", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
     "codexPlusRunWaterfall", "codexPlusMarkExtensionFailure", "showToast", "codexPerModelContextEnabled",
-    "prepareCodexThreadContextStart", "codexPlusAppServerClient", "refreshCodexThreadModelBeforeTurn",
+    "prepareCodexThreadContextStart", "noteCodexThreadRuntimeContext", "codexPlusAppServerClient", "refreshCodexThreadModelBeforeTurn",
     "codexGatewayRecoveryEnabled", "prepareCodexGatewayReconnect",
     "runCodexPlusExtensionCallback", "codexPlusRpcMiddlewareTimeoutMsOverride",
     `${source}\nreturn { decode: codexPlusRpcDecode, install: installCodexPlusRpcFrameInterceptor };`);
   const listeners = new Map();
+  const notedContexts: any[] = [];
   const install = (catalog?: Map<string, number>) => create(window, listeners, interceptors, (_name: string, value: any) => state.chain(value),
     (_key: string, message: string) => failures.push(message), (message: string) => toasts.push(message),
     () => state.enabled,
     async (method: string, params: any, hostId: string) => {
       calls.push({ method: "prepare", requestMethod: method, params, hostId });
       if (state.startFailure) throw new Error(state.startFailure);
-      const contextWindow = catalog?.get(params.collaborationMode.settings.model) ?? 262144;
+      const contextWindow = catalog?.get(params.collaborationMode?.settings?.model) ?? 262144;
       return { ...params, config: { ...params.config, model_context_window: contextWindow,
         model_auto_compact_token_limit: Math.floor(contextWindow * 0.9) } };
+    },
+    (method: string, params: any, result: any, hostId: string) => {
+      notedContexts.push({ method, params, result, hostId });
     },
     async (hostId: string) => {
       assert.equal(hostId, "local");
@@ -114,7 +118,7 @@ function runtime() {
     target.postMessage(["push", ["pipeline", receiver, ["subscribe"], [{
       type: "notification", key: { hostId }, methods: [["turn/completed"]], listener: ["export", -3],
     }]]]);
-  return { api, install, window, port, sent, received, calls, state, toasts, failures, listeners, interceptors, subscribe, settle };
+  return { api, install, window, port, sent, received, calls, notedContexts, state, toasts, failures, listeners, interceptors, subscribe, settle };
 }
 
 function startFrame(receiver = -19): Frame {
@@ -537,5 +541,40 @@ describe("runtime context through host RPC", () => {
     resume();
     await env.settle();
     assert.deepEqual(env.sent.at(-1), ["resolve", -0.25, "thread"]);
+  });
+
+  it("notes runtime context on local thread/fork, thread/start and startConversation replies (#3615)", async () => {
+    const env = runtime();
+    env.subscribe("local");
+
+    env.port.postMessage(["push", ["pipeline", -19, ["sendRequest"], [
+      "thread/fork", { threadId: "parent-1", model: "supplier/model" },
+    ]]]);
+    await env.settle();
+    const forkReply: Frame = ["resolve", 2, { thread: { id: "side-1" } }];
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: forkReply }));
+    assert.equal(env.notedContexts.length, 1);
+    assert.equal(env.notedContexts[0].method, "thread/fork");
+    assert.equal(env.notedContexts[0].params.config?.model_context_window, 262144);
+    assert.deepEqual(env.notedContexts[0].result, { thread: { id: "side-1" } });
+    assert.equal(env.notedContexts[0].hostId, "local");
+
+    env.port.postMessage(startFrame());
+    await env.settle();
+    const startReply: Frame = ["resolve", 3, { status: "created", conversationId: "new-1" }];
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: startReply }));
+    assert.equal(env.notedContexts.length, 2);
+    assert.equal(env.notedContexts[1].method, "thread/start");
+    assert.equal(env.notedContexts[1].params.config?.model_context_window, 262144);
+    assert.deepEqual(env.notedContexts[1].result, { thread: { id: "new-1" } });
+    assert.equal(env.notedContexts[1].hostId, "local");
+
+    // 失败回包不记录上下文签名。
+    env.port.postMessage(["push", ["pipeline", -19, ["sendRequest"], [
+      "thread/fork", { threadId: "parent-2", model: "supplier/model" },
+    ]]]);
+    await env.settle();
+    env.port.dispatchEvent(new env.window.MessageEvent("message", { data: ["reject", 4, ["error", "Error", "fork failed"]] }));
+    assert.equal(env.notedContexts.length, 2);
   });
 });
