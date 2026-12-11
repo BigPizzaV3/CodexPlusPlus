@@ -466,12 +466,8 @@ pub(super) fn match_receipts(
         let target = [delta.input, delta.output, delta.cached].map(u128::from);
         let counts = |record: &RequestEvidence| {
             let usage = record.usage.unwrap();
-            [
-                usage.input_tokens.unwrap(),
-                usage.output_tokens.unwrap(),
-                usage.cached_tokens.unwrap(),
-            ]
-            .map(u128::from)
+            [usage.input_tokens.unwrap(), usage.output_tokens.unwrap(), usage.cached_tokens.unwrap()]
+                .map(u128::from)
         };
         // 有效请求至少贡献一个输入或输出 Token，同一终点至多有一个等量的连续区间。
         let mut start = first_end;
@@ -498,11 +494,7 @@ pub(super) fn match_receipts(
             for (total, value) in sum.iter_mut().zip(counts(last)) {
                 *total += value;
             }
-            while sum
-                .iter()
-                .zip(target)
-                .any(|(&total, wanted)| total > wanted)
-            {
+            while sum.iter().zip(target).any(|(&total, wanted)| total > wanted) {
                 for (total, value) in sum.iter_mut().zip(counts(records[start])) {
                     *total -= value;
                 }
@@ -530,18 +522,11 @@ pub(super) fn match_receipts(
             }
             candidates[index].0 += 1;
             if candidates[index].0 == 1 {
-                candidates[index].1 = matched
-                    .iter()
-                    .rev()
-                    .map(|record| record.id.clone())
-                    .collect();
+                candidates[index].1 = matched.iter().rev().map(|record| record.id.clone()).collect();
             }
             if !receipt.request_ids.is_empty()
                 && receipt.request_ids.iter().collect::<HashSet<_>>()
-                    != matched
-                        .iter()
-                        .map(|record| &record.id)
-                        .collect::<HashSet<_>>()
+                    != matched.iter().map(|record| &record.id).collect::<HashSet<_>>()
             {
                 rejected.insert(index);
             }

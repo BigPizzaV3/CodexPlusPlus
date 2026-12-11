@@ -485,7 +485,14 @@ impl<'de> Visitor<'de> for Columns<'_> {
             let field = (self.kind, key.as_str());
             let value = match field {
                 (Envelope(session), "payload") => {
-                    map.next_value_seed(self.child(Payload(session)))?
+                    if fields.get("type").and_then(Value::as_str)
+                        .is_some_and(|kind| !super::PROJECTED_ROLLOUT_KINDS.contains(&kind))
+                    {
+                        map.next_value::<IgnoredAny>()?;
+                        Value::Null
+                    } else {
+                        map.next_value_seed(self.child(Payload(session)))?
+                    }
                 }
                 (Payload(_), "arguments" | "input" | "output") => {
                     let prefix = self.prefix;
@@ -818,7 +825,12 @@ mod tests {
                         session,
                         |_| false,
                     )?;
-                    state.accept_record(&projected, cutoff, text.len() as u64, true);
+                    state.accept_record(
+                        &super::super::RolloutLine::parse(&projected),
+                        cutoff,
+                        text.len() as u64,
+                        true,
+                    );
                 }
                 Ok((
                     state.issues,
