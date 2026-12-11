@@ -103,6 +103,57 @@ fn historical_candidates_stream_all_rows_at_one_timestamp() -> anyhow::Result<()
 }
 
 #[test]
+fn newer_usage_reuses_historical_overlay_but_replacement_revalidates_it() -> anyhow::Result<()> {
+    use super::historical::{EvidenceVerifier, Historical};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let settings = root.join("settings.json");
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let path = root.join(format!("rollout-{PARENT}.jsonl"));
+    let mut store = Store::open(Connection::open_in_memory()?)?;
+    let mut state = parse(&path, &[header(PARENT, 0), count(1, 1, 1, true)], cutoff);
+    state.events[0].provider = "custom".into();
+    state.events[0].model = "fixture".into();
+    let prepared = store.prepare(new_source(&path, &state), cutoff, BTreeMap::new(), 8192)?;
+    let previous = store.publish(prepared)?;
+    let event = &read(&mut store.db, i64::MIN, i64::MAX).1[0];
+    fs::write(
+        settings.with_file_name("usage-provider-evidence.json"),
+        serde_json::to_vec(&json!({"version":1,"records":[{
+            "eventId":event.id.map(|byte| format!("{byte:02x}")).concat(),
+            "session":event.session,"timestamp":event.timestamp,"model":event.model,
+            "role":event.role,"input":event.delta.input_tokens,"output":event.delta.output_tokens,
+            "cached":event.delta.cached_input_tokens,"provider":"supplier-a",
+            "providerName":"Supplier A","source":"session-context-inferred"
+        }]}))?,
+    )?;
+    let verifier = Mutex::new(EvidenceVerifier::default());
+    let first = Historical::refresh(None, &mut store, &verifier, &settings)?.unwrap();
+    assert_eq!(first.overlay.legacy_status["appliedEvents"], 1);
+    assert!(!first.days.is_empty());
+
+    let newer = root.join(format!("rollout-{OTHER}.jsonl"));
+    let mut item = count(1, 1, 1, true);
+    item["timestamp"] = json!("2026-01-05T12:00:01Z");
+    let state = parse(&newer, &[header(OTHER, 0), item], cutoff);
+    let prepared = store.prepare(new_source(&newer, &state), cutoff, BTreeMap::new(), 8192)?;
+    store.publish(prepared)?;
+    let second = Historical::refresh(Some(&first), &mut store, &verifier, &settings)?.unwrap();
+    assert!(Arc::ptr_eq(&first.overlay, &second.overlay));
+    assert!(Arc::ptr_eq(&first.days, &second.days));
+
+    store.retire_source(&path, previous, cutoff, BTreeMap::new())?;
+    let third = Historical::refresh(Some(&second), &mut store, &verifier, &settings)?.unwrap();
+    assert!(!Arc::ptr_eq(&second.overlay, &third.overlay));
+    assert_eq!(third.overlay.legacy_status["appliedEvents"], 0);
+    assert!(third.days.is_empty());
+    assert_eq!(read(&mut store.db, i64::MIN, i64::MAX).1.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn reconciles_linked_rollouts_beyond_4096_sources_within_the_input_budget() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;

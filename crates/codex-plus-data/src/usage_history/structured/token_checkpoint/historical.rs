@@ -7,7 +7,7 @@ use crate::usage_history::structured::{
     Snapshot, UsageEvent, supplier_evidence,
 };
 use anyhow::{Result, ensure};
-use chrono::{Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -33,10 +33,15 @@ pub(super) fn stamps(settings: &Path) -> Result<Stamps> {
     Ok(values)
 }
 
+#[derive(Clone)]
 pub(super) struct Historical {
-    pub(super) overlay: EvidenceOverlay,
+    pub(super) overlay: Arc<EvidenceOverlay>,
     revision: i64,
-    pub(super) days: BTreeMap<NaiveDate, HashMap<String, Vec<DayGroup>>>,
+    data_version: i64,
+    cutoff: String,
+    today: NaiveDate,
+    through: NaiveDate,
+    pub(super) days: Arc<BTreeMap<NaiveDate, HashMap<String, Vec<DayGroup>>>>,
 }
 
 pub(super) struct EvidenceOverlay {
@@ -167,12 +172,29 @@ impl Historical {
             return Ok(None);
         }
         let read = store.db.transaction()?;
-        let revision = read.query_row("SELECT revision FROM token_revision", [], |r| r.get(0))?;
+        let (revision, cutoff) = read.query_row(
+            "SELECT revision,precise_from FROM token_revision", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let data_version: i64 = read.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let today = Local::now().date_naive();
         if let Some(prior) = previous
-            && prior.revision == revision
             && prior.overlay.stamps == stamps_before
+            && prior.cutoff == cutoff
+            && prior.today == today
+            && prior.data_version == data_version
+            && (prior.revision == revision || store.historical_dirty_from > prior.through)
+            && prior.overlay.legacy_status["status"] != "rejected"
+            && prior.overlay.supplier_status["status"] != "rejected"
         {
-            return Ok(Some(Arc::clone(prior)));
+            // Newer days cannot change a historical identity claim or its affected day totals.
+            read.commit()?;
+            store.historical_dirty_from = NaiveDate::MAX;
+            return Ok(Some(if prior.revision == revision {
+                Arc::clone(prior)
+            } else {
+                Arc::new(Self { revision, ..(**prior).clone() })
+            }));
         }
 
         let saved = verifier.lock().map_err(|_| anyhow::anyhow!("historical verifier panicked"))?
@@ -182,6 +204,9 @@ impl Historical {
         if let Ok(Some(supplier)) = &supplier {
             supplier.timestamps(Arc::make_mut(&mut times));
         }
+        // Include both possible local dates of a UTC timestamp, even after a timezone change.
+        let through = times.last().and_then(|at| DateTime::from_timestamp_millis(*at))
+            .map_or(NaiveDate::MIN, |at| at.date_naive().succ_opt().unwrap_or(NaiveDate::MAX));
         let mut identities = EvidenceIdentities::default();
         if let Some(matches) = saved.as_ref().ok().and_then(|saved| saved.matches.as_ref())
             && !matches.records.is_empty()
@@ -248,10 +273,15 @@ impl Historical {
         }
         let days = Store::historical_days(&read, affected, &overlay)?;
         read.commit()?;
+        store.historical_dirty_from = NaiveDate::MAX;
         Ok(Some(Arc::new(Self {
             revision,
-            overlay,
-            days,
+            data_version,
+            cutoff,
+            today,
+            through,
+            overlay: Arc::new(overlay),
+            days: Arc::new(days),
         })))
     }
 
