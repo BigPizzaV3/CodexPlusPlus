@@ -825,7 +825,12 @@ mod tests {
                         session,
                         |_| false,
                     )?;
-                    state.accept_record(&projected, cutoff, text.len() as u64, true);
+                    state.accept_record(
+                        &super::super::RolloutLine::parse(&projected),
+                        cutoff,
+                        text.len() as u64,
+                        true,
+                    );
                 }
                 Ok((
                     state.issues,
