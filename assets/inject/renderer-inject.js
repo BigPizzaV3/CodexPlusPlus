@@ -7584,7 +7584,7 @@
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -7608,6 +7608,7 @@
     turnRewind: "codexAppTurnRewind",
     pasteFix: "codexAppPasteFix",
     promptArgs: "codexAppPromptArgs",
+    slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
@@ -7669,6 +7670,7 @@
         sideChatSave: false,
         pasteFix: false,
         promptArgs: false,
+        slashSkillsBar: false,
         offlineAutoReview: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,
@@ -52620,8 +52622,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   const codexPlusComposerSlashPanelId = "codex-plus-slash-skills-bar";
   let codexPlusQuickSkillsCache = { loadedAt: 0, items: [] };
   let codexPlusEnhancePending = false;
+  let codexPlusSlashBarSyncToken = 0;
+  let codexPlusSlashBarEditor = null;
+  let codexPlusSlashBarHref = "";
 
   const _composerHelperL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+
+  function codexPlusSlashSkillsBarEnabled() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings) {
+      if (codexPlusBackendSettings.enhancementsEnabled === false) return false;
+      if (codexPlusBackendSettings.codexAppSlashSkillsBar === false) return false;
+    }
+    if (typeof codexPlusSettings === "function") {
+      try {
+        if (codexPlusSettings().slashSkillsBar === false) return false;
+      } catch (_) {}
+    }
+    return true;
+  }
 
   function codexPlusFindComposerEditor(target) {
     const el = target && target.nodeType === 1 ? target : target?.parentElement;
@@ -52712,6 +52730,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function codexPlusHideSlashSkillsBar() {
+    codexPlusSlashBarSyncToken += 1;
+    codexPlusSlashBarEditor = null;
+    codexPlusSlashBarHref = "";
     document.getElementById(codexPlusComposerSlashPanelId)?.remove();
   }
 
@@ -52739,7 +52760,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   async function codexPlusSyncSlashSkillsBar(editor) {
-    if (codexPlusBackendSettings?.enhancementsEnabled === false) {
+    if (!codexPlusSlashSkillsBarEnabled()) {
       codexPlusHideSlashSkillsBar();
       return;
     }
@@ -52748,12 +52769,27 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusHideSlashSkillsBar();
       return;
     }
+    const token = ++codexPlusSlashBarSyncToken;
+    const startHref = String(window.location?.href || "");
     const skills = await codexPlusLoadQuickSkills();
-    if (!skills.length) {
+    if (token !== codexPlusSlashBarSyncToken) {
+      return;
+    }
+    if (!codexPlusSlashSkillsBarEnabled() || !editor?.isConnected || String(window.location?.href || "") !== startHref) {
       codexPlusHideSlashSkillsBar();
       return;
     }
-    const q = found.query.toLowerCase();
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && codexPlusFindComposerEditor(activeEl) !== editor) {
+      codexPlusHideSlashSkillsBar();
+      return;
+    }
+    const latestFound = codexPlusSlashQueryBeforeCaret(editor);
+    if (!latestFound || !skills.length) {
+      codexPlusHideSlashSkillsBar();
+      return;
+    }
+    const q = latestFound.query.toLowerCase();
     const matches = skills
       .filter((s) => !q || String(s.id || "").toLowerCase().includes(q) || String(s.name || "").toLowerCase().includes(q))
       .slice(0, 6);
@@ -52761,6 +52797,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusHideSlashSkillsBar();
       return;
     }
+    codexPlusSlashBarEditor = editor;
+    codexPlusSlashBarHref = startHref;
     let bar = document.getElementById(codexPlusComposerSlashPanelId);
     if (!bar) {
       bar = document.createElement("div");
@@ -52801,10 +52839,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       btn.style.cssText = "cursor:pointer;border:0;border-radius:6px;padding:3px 8px;background:var(--color-token-list-hover-background,rgba(255,255,255,.08));color:inherit;font:inherit";
       btn.addEventListener("mousedown", (event) => {
         event.preventDefault();
-        codexPlusInsertSkillTrigger(editor, skill.id, found.replaceLen);
+        codexPlusInsertSkillTrigger(editor, skill.id, latestFound.replaceLen);
       });
       bar.appendChild(btn);
     }
+  }
+
+  function codexPlusSubscribeComposerEvent(event, handler) {
+    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return;
+    let bucket = codexPlusExtensionListeners.get(event);
+    if (!bucket) {
+      bucket = new Set();
+      codexPlusExtensionListeners.set(event, bucket);
+    }
+    bucket.add({ scriptKey: "builtin:composer-helpers", handler });
   }
 
   function installCodexPlusComposerHelpers() {
@@ -52812,9 +52860,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     window.__codexPlusComposerHelpersInstalled = true;
     // 在 window 捕获阶段拦截 Mod+Shift+E，避免 Codex 在 document 捕获阶段截走按键。
     window.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey)) {
         codexPlusHideSlashSkillsBar();
-        return;
+        if (event.key === "Escape") return;
       }
       const mod = (typeof codexPlusIsMacPlatform !== "undefined" && codexPlusIsMacPlatform)
         ? (event.metaKey && !event.ctrlKey)
@@ -52828,6 +52876,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
     }, true);
     document.addEventListener("input", (event) => {
+      if (!codexPlusSlashSkillsBarEnabled()) {
+        codexPlusHideSlashSkillsBar();
+        return;
+      }
       const editor = codexPlusFindComposerEditor(event.target);
       if (!editor) {
         codexPlusHideSlashSkillsBar();
@@ -52835,13 +52887,54 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       void codexPlusSyncSlashSkillsBar(editor);
     }, true);
+    document.addEventListener("focusin", (event) => {
+      if (!codexPlusSlashBarEditor) return;
+      if (codexPlusFindComposerEditor(event.target) !== codexPlusSlashBarEditor) {
+        codexPlusHideSlashSkillsBar();
+      }
+    }, true);
     document.addEventListener("focusout", () => {
       window.setTimeout(() => {
-        if (!codexPlusFindComposerEditor(document.activeElement)) {
+        const stillSameEditor = !!codexPlusSlashBarEditor
+          && codexPlusSlashBarEditor.isConnected
+          && String(window.location?.href || "") === codexPlusSlashBarHref
+          && codexPlusFindComposerEditor(document.activeElement) === codexPlusSlashBarEditor
+          && !!codexPlusSlashQueryBeforeCaret(codexPlusSlashBarEditor);
+        if (!stillSameEditor) {
           codexPlusHideSlashSkillsBar();
         }
       }, 150);
     }, true);
+    window.addEventListener("pointerdown", (event) => {
+      const bar = document.getElementById(codexPlusComposerSlashPanelId);
+      if (!bar && !codexPlusSlashBarEditor) return;
+      const target = event.target;
+      const inBar = !!(bar && target && bar.contains?.(target));
+      const inEditor = !!(codexPlusSlashBarEditor && target && codexPlusSlashBarEditor.contains?.(target));
+      if (!inBar && !inEditor) {
+        codexPlusHideSlashSkillsBar();
+      }
+    }, true);
+    window.addEventListener("popstate", codexPlusHideSlashSkillsBar);
+    window.addEventListener("hashchange", codexPlusHideSlashSkillsBar);
+    if (window.history && !window.__codexPlusComposerHistoryPatched) {
+      window.__codexPlusComposerHistoryPatched = true;
+      for (const method of ["pushState", "replaceState"]) {
+        const original = window.history[method];
+        if (typeof original !== "function") continue;
+        window.history[method] = function (...args) {
+          const result = original.apply(this, args);
+          codexPlusHideSlashSkillsBar();
+          return result;
+        };
+      }
+    }
+    codexPlusSubscribeComposerEvent("sessionContext/changed", () => codexPlusHideSlashSkillsBar());
+    const syncSettings = () => {
+      if (!codexPlusSlashSkillsBarEnabled()) codexPlusHideSlashSkillsBar();
+    };
+    codexPlusSubscribeComposerEvent("settings/changed", syncSettings);
+    codexPlusSubscribeComposerEvent("settings/loaded", syncSettings);
   }
   installCodexPlusComposerHelpers();
   /**

@@ -1226,10 +1226,15 @@ fn claude_alias_target(
         .find(|model| alias_number(model) == digits)
 }
 
-/// Codex 起名请求的提示词开头：桌面版首次起名、桌面版定期重新起名、终端版起名。
-/// 这几段由 Codex 固定拼好，作为临时线程里唯一的用户消息发出。
+/// Codex 起名与线程摘要请求的提示词开头：桌面版首次起名、工作区 Page 起名、语音分叉起名、
+/// 定期重新起名、线程摘要/动态副标题、终端版起名。
+/// 这几段由 Codex 固定拼好，作为临时线程或分叉线程里最后一条用户消息发出。
 const CODEX_TITLE_PROMPT_PREFIXES: &[&str] = &[
     "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task",
+    "The description will open a workstream Page. Write one short sentence about the requested goal in at most ",
+    "You are in a fork of a voice chat.\nGenerate a concise UI title",
+    "You are in a fork of an existing Codex thread.\nFill the structured description field",
+    "You write the one-line activity update displayed beneath an existing Codex task title.\nFill the structured summary field",
     "Keep the current chat title ",
     "Generate a concise, single-line task title",
 ];
@@ -3098,6 +3103,18 @@ mod tests {
     fn codex_title_requests_are_recognized_by_prompt_prefix() {
         assert!(is_codex_title_request(&user_turn(
             "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt.\nPrompt: 修一下登录"
+        )));
+        assert!(is_codex_title_request(&user_turn(
+            "The description will open a workstream Page. Write one short sentence about the requested goal in at most 100 characters.\n\nYou are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt."
+        )));
+        assert!(is_codex_title_request(&user_turn(
+            "You are in a fork of a voice chat.\nGenerate a concise UI title (up to 36 characters) for this chat in the thread context above."
+        )));
+        assert!(is_codex_title_request(&user_turn(
+            "You are in a fork of an existing Codex thread.\nFill the structured description field with a compact, search-oriented summary (up to 100 characters) of the thread's current purpose."
+        )));
+        assert!(is_codex_title_request(&user_turn(
+            "You write the one-line activity update displayed beneath an existing Codex task title.\nFill the structured summary field with one plain-text sentence of at most 96 characters."
         )));
         assert!(is_codex_title_request(&user_turn(
             "Keep the current chat title \"修登录\" if it still fits the conversation. If the focus has changed, write a more useful title."
