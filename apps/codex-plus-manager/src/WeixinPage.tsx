@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, Copy, ExternalLink, Loader2, Play, MessageCircle, FolderOpen, PowerOff, RefreshCw, RotateCcw, ScanLine, Search, X } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Input } from "@/components/ui/input";
 import { Switch } from "./gateway-ui";
 import { AppSelect } from "./AppSelect";
@@ -142,6 +142,7 @@ function SearchableWorkDirSourcePicker({
   selectedId,
   onOpen,
   onSelect,
+  pending,
   projectNotice,
 }: {
   projects: WeixinConnectProjects["projects"];
@@ -149,6 +150,7 @@ function SearchableWorkDirSourcePicker({
   selectedId: string;
   onOpen: () => void;
   onSelect: (source: WorkDirSource | null) => void;
+  pending: boolean;
   projectNotice: string;
 }) {
   const sources = useMemo<WorkDirSource[]>(() => [
@@ -193,6 +195,7 @@ function SearchableWorkDirSourcePicker({
           aria-expanded={open}
           aria-label={t("从已有项目或会话带入")}
           className="h-10"
+          disabled={pending}
           onChange={(event) => {
             setQuery(event.target.value);
             if (selectedId) onSelect(null);
@@ -217,7 +220,6 @@ function SearchableWorkDirSourcePicker({
               event.preventDefault();
               const chosen = filteredSources[activeIndex];
               onSelect(chosen);
-              setQuery(chosen.title || chosen.id);
               setOpen(false);
             }
           }}
@@ -238,7 +240,6 @@ function SearchableWorkDirSourcePicker({
               key={source.id}
               onClick={() => {
                 onSelect(source);
-                setQuery(source.title || source.id);
                 setOpen(false);
               }}
               onMouseEnter={() => setActiveIndex(index)}
@@ -279,7 +280,7 @@ export function WeixinConnectScreen({
   status: WeixinConnectStatusResult | null;
   qr: WeixinQrResult | null;
   sessions: LocalSession[];
-  onFormChange: (value: BackendSettings) => void;
+  onFormChange: Dispatch<SetStateAction<BackendSettings>>;
   autoSave: ReactNode;
   onQrLogin: () => void;
   onStart: () => void;
@@ -291,6 +292,20 @@ export function WeixinConnectScreen({
   onCopyQr: (url: string) => void;
 }) {
   const [selectedSessionId, setSelectedSessionId] = useState("");
+  const [importPending, setImportPending] = useState(false);
+  const [importError, setImportError] = useState("");
+  const importRequest = useRef(0);
+  const clearImport = () => {
+    importRequest.current += 1;
+    setSelectedSessionId("");
+    setImportPending(false);
+    setImportError("");
+  };
+  useLayoutEffect(() => {
+    importRequest.current += 1;
+    setImportPending(false);
+    setImportError("");
+  }, [form.weixinConnectWorkDir]);
   const gatewayPayload = useGatewayPayload(10_000);
   const [catalog, setCatalog] = useState<WeixinConnectCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
@@ -654,14 +669,17 @@ export function WeixinConnectScreen({
             <div className="weixin-path-row">
               <SearchablePathPicker
                 onChange={(value) => {
-                  setSelectedSessionId("");
+                  clearImport();
                   onFormChange({ ...form, weixinConnectWorkDir: value });
                 }}
                 options={workDirOptions}
                 placeholder={t("默认目录（可输入路径）")}
                 value={form.weixinConnectWorkDir}
               />
-              <button aria-label={t("选择工作目录")} className="cx-icon-button" onClick={onChooseWorkDir} title={t("选择工作目录")} type="button">
+              <button aria-label={t("选择工作目录")} className="cx-icon-button" onClick={() => {
+                clearImport();
+                onChooseWorkDir();
+              }} title={t("选择工作目录")} type="button">
                 <FolderOpen />
               </button>
               <button
@@ -669,7 +687,7 @@ export function WeixinConnectScreen({
                 className="cx-icon-button"
                 disabled={!form.weixinConnectWorkDir || form.weixinConnectAllowOutboundAttachments}
                 onClick={() => {
-                  setSelectedSessionId("");
+                  clearImport();
                   onFormChange({ ...form, weixinConnectWorkDir: "" });
                 }}
                 title={t("恢复默认工作目录")}
@@ -680,23 +698,45 @@ export function WeixinConnectScreen({
             </div>
           </SettingRow>
           <SettingRow title={t("从已有项目或会话带入")}>
-            <SearchableWorkDirSourcePicker
-              key={form.weixinConnectWorkDir ? "custom" : "default"}
-              onOpen={() => setImportProjectsRequested(true)}
-              onSelect={(source) => {
-                setSelectedSessionId(source?.id ?? "");
-                if (!source) return;
-                onFormChange({
-                  ...form,
-                  weixinConnectWorkDir: source.cwd || form.weixinConnectWorkDir,
-                  weixinConnectProjectId: source.projectId ?? form.weixinConnectProjectId,
-                });
-              }}
-              projectNotice={projectsError ? t("项目列表不可用，仍可选择会话。") : !projects ? t("正在读取项目…") : ""}
-              projects={projectOptions}
-              selectedId={selectedSessionId}
-              sessions={sessions}
-            />
+            <div>
+              <SearchableWorkDirSourcePicker
+                key={form.weixinConnectWorkDir ? "custom" : "default"}
+                onOpen={() => setImportProjectsRequested(true)}
+                onSelect={async (source) => {
+                  clearImport();
+                  if (!source) return;
+                  const request = importRequest.current;
+                  if (source.cwd.trim()) {
+                    setImportPending(true);
+                    try {
+                      await invoke("weixin_connect_check_import_directory", {
+                        workDir: source.cwd,
+                        allowFrom: form.weixinConnectAllowFrom,
+                        allowOutboundAttachments: form.weixinConnectAllowOutboundAttachments,
+                      });
+                    } catch (error) {
+                      if (request === importRequest.current) setImportError(t(String(error)));
+                      return;
+                    } finally {
+                      if (request === importRequest.current) setImportPending(false);
+                    }
+                    if (request !== importRequest.current) return;
+                  }
+                  setSelectedSessionId(source.id);
+                  onFormChange((current) => current.weixinConnectWorkDir !== form.weixinConnectWorkDir ? current : ({
+                    ...current,
+                    weixinConnectWorkDir: source.cwd || current.weixinConnectWorkDir,
+                    weixinConnectProjectId: source.projectId ?? current.weixinConnectProjectId,
+                  }));
+                }}
+                pending={importPending}
+                projectNotice={projectsError ? t("项目列表不可用，仍可选择会话。") : !projects ? t("正在读取项目…") : ""}
+                projects={projectOptions}
+                selectedId={selectedSessionId}
+                sessions={sessions}
+              />
+              {importError && <small className="is-error" role="alert">{importError}</small>}
+            </div>
           </SettingRow>
           {/* 模型和推理强度并成一行：两个下拉并排，推理强度跟着模型走。 */}
           <SettingRow
@@ -835,6 +875,7 @@ export function WeixinConnectScreen({
               <AppSelect
                 ariaLabel={t("新会话项目")}
                 onChange={(id) => {
+                  clearImport();
                   const selected = projectOptions.find((project) => project.id === id);
                   onFormChange({
                     ...form,

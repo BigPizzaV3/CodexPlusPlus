@@ -604,6 +604,7 @@ pub fn run() {
             commands::weixin_connect_qr_status,
             commands::weixin_connect_catalog,
             commands::weixin_connect_projects,
+            commands::weixin_connect_check_import_directory,
             commands::weixin_connect_reset_session,
             commands::weixin_connect_status,
             commands::weixin_connect_start,
