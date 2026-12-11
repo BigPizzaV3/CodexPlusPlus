@@ -501,6 +501,7 @@ struct RequestEvidenceCache {
     records: Vec<RequestEvidence>,
     context_records: Vec<RequestEvidence>,
     replay_window: Option<(i64, i64)>,
+    capture_gap: Option<i64>,
     capture_snapshot: Option<codex_plus_core::request_log::RequestLogSnapshot>,
     captured_start: Option<usize>,
     captured_complete: Option<HashSet<[u8; 32]>>,
@@ -623,10 +624,19 @@ impl RequestEvidenceCache {
     }
 
     fn refresh(&mut self, path: &Path) {
-        self.refresh_log(path, false);
+        if let Err(error) = self.refresh_log(path, false) {
+            self.stamp = None;
+            self.records.clear();
+            self.replay_window = None;
+            if let Err(log_error) = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "usage.request_log.read_failed", json!({ "message": error.to_string() }),
+            ) {
+                eprintln!("request log read failed: {error}; diagnostic log failed: {log_error}");
+            }
+        }
     }
 
-    fn refresh_log(&mut self, path: &Path, capturing: bool) {
+    fn refresh_log(&mut self, path: &Path, capturing: bool) -> io::Result<()> {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
@@ -645,68 +655,68 @@ impl RequestEvidenceCache {
             };
         }
         self.bytes_read = 0;
-        let Ok(guard) = codex_plus_core::request_log::lock_request_log() else {
-            self.records.clear();
-            self.replay_window = None;
-            self.capture_snapshot = None;
-            self.stamp = None;
-            return;
+        let guard = codex_plus_core::request_log::lock_request_log()?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Some(metadata),
+            Ok(_) => return Err(io::Error::other("request log is not a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
         };
-        let metadata = fs::symlink_metadata(path).ok().filter(|m| m.is_file());
         let stamp = metadata
             .as_ref()
             .map(|m| (m.len(), m.modified().ok(), file_identity(m)));
         if self.stamp == stamp {
-            return;
+            return Ok(());
         }
-        self.stamp = stamp;
+        self.stamp = None;
         self.records.clear();
         self.replay_window = None;
+        self.capture_gap = None;
         self.capture_snapshot = None;
         let Some(metadata) = metadata else {
-            return;
+            return Ok(());
         };
-        let Ok(mut file) = File::open(path) else {
-            self.stamp = None;
-            return;
-        };
-        if file
-            .metadata()
-            .ok()
-            .is_none_or(|m| file_identity(&m) != file_identity(&metadata))
-        {
-            self.stamp = None;
-            return;
+        let file = File::open(path)?;
+        if file_identity(&file.metadata()?) != file_identity(&metadata) {
+            return Err(io::Error::other("request log changed before read"));
         }
         self.reads += 1;
-        // 活跃采集期间写入方只追加，固定长度快照无需锁住整个读取过程。
-        let guard = (!capturing).then_some(guard);
-        let mut contents = Vec::new();
-        let read_result = (&mut file).take(metadata.len()).read_to_end(&mut contents);
-        drop(guard);
-        if read_result.is_err() || contents.len() as u64 != metadata.len() {
-            self.stamp = None;
-            return;
+        // 分批拷贝后在锁外解析；提交并轮转后继续处理剩余完整行。
+        let read_len = if capturing { metadata.len().min(16 * 1024 * 1024) } else { metadata.len() };
+        let mut contents = Vec::with_capacity(read_len as usize);
+        let mut reader = BufReader::new(file);
+        (&mut reader).take(read_len).read_to_end(&mut contents)?;
+        if contents.len() as u64 != read_len {
+            return Err(io::Error::other("request log changed during read"));
         }
+        if read_len < metadata.len() && !contents.ends_with(b"\n") {
+            reader.read_until(b'\n', &mut contents)?;
+        }
+        if capturing {
+            self.capture_snapshot = codex_plus_core::request_log::RequestLogSnapshot::new(
+                path, &guard, reader.get_ref(), &contents,
+            )?;
+        }
+        drop(reader);
+        drop(guard);
         self.bytes_read = contents.len() as u64;
-        let (records, replay) = Self::parse_log(&contents);
+        let (records, replay, gap) = Self::parse_log(&contents);
         // 采集器保留固定长度快照；之后的追加留给下一轮采集。
         if !capturing && fs::symlink_metadata(path)
             .ok()
             .map(|m| (m.len(), m.modified().ok(), file_identity(&m))) != stamp
         {
             self.stamp = None;
-            return;
+            return Ok(());
         }
         self.records = records;
         self.replay_window = replay;
-        if capturing {
-            self.capture_snapshot =
-                codex_plus_core::request_log::RequestLogSnapshot::new(file, &contents);
-        }
+        self.capture_gap = gap;
+        self.stamp = stamp;
+        Ok(())
     }
 
-    fn parse_log(contents: &[u8]) -> (Vec<RequestEvidence>, Option<(i64, i64)>) {
+    fn parse_log(contents: &[u8]) -> (Vec<RequestEvidence>, Option<(i64, i64)>, Option<i64>) {
         #[derive(Deserialize)]
         struct Identity {
             id: String,
@@ -718,11 +728,23 @@ impl RequestEvidenceCache {
             request: RequestEvidence,
             appended_at_ms: Option<i64>,
         }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CaptureGap {
+            capture_gap_before_ms: i64,
+        }
+        let mut lines = contents.split_inclusive(|&byte| byte == b'\n').peekable();
+        let gap = lines.peek().filter(|line| line.starts_with(b"{\"captureGapBeforeMs\":"))
+            .and_then(|line| serde_json::from_slice::<CaptureGap>(line).ok())
+            .map(|gap| gap.capture_gap_before_ms);
+        if gap.is_some() {
+            lines.next();
+        }
         let mut timed_rows = contents.ends_with(b"\n");
         let mut first_append = None;
         let mut last_append = None;
         let mut records = Vec::new();
-        for line in contents.split_inclusive(|&byte| byte == b'\n') {
+        for line in lines {
             if !line.ends_with(b"\n") {
                 break;
             }
@@ -761,7 +783,7 @@ impl RequestEvidenceCache {
         } else {
             None
         };
-        (records, replay)
+        (records, replay, gap)
     }
 
     fn supplement_captured(
@@ -831,6 +853,11 @@ impl RequestEvidenceCache {
                 return (0, true);
             }
         };
+        if let Some(gap) = self.capture_gap {
+            for (first, _) in &mut coverage {
+                *first = (*first).max(gap.saturating_add(1));
+            }
+        }
         coverage.extend(self.replay_window);
         // refresh 每轮丢弃旧补充；文件 stamp 不承担完成缓存的更新通知。
         self.captured_start = Some(self.records.len());

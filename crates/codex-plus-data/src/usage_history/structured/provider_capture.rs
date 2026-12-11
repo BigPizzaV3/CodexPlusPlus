@@ -1,7 +1,7 @@
 //! 供应商证据随记录功能持续采集，缓存与采集锁保存在管理器状态目录。
 use super::native_endpoints::timestamp_ms;
 use super::*;
-use codex_plus_core::request_log::{RequestLogCapture, rotate_captured_request_log};
+use codex_plus_core::request_log::RequestLogCapture;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
@@ -44,9 +44,7 @@ fn start_provider_collector_with_log(
     request_log: PathBuf,
 ) -> io::Result<ProviderCollector> {
     let (stop, receiver) = mpsc::channel();
-    let retention = RequestLogCapture::new(request_log.clone())?;
     let thread = std::thread::Builder::new().name("supplier-evidence".into()).spawn(move || {
-        let _retention = retention;
         let mut collector = Collector::default();
         let mut owner = None;
         let mut failed = false;
@@ -152,6 +150,7 @@ fn should_log_lock_error(error: &io::Error, last: &mut Option<Instant>, now: Ins
 #[derive(Default)]
 struct Collector {
     cache: provider_cache::ProviderCache,
+    retention: Option<RequestLogCapture>,
     settings_stamp: Option<native_endpoints::ConfigStamp>,
     endpoints: BTreeMap<String, Option<String>>,
     since: i64,
@@ -244,21 +243,28 @@ impl Collector {
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         self.cache
             .open(&provider_cache::storage_dir(home, settings), cutoff)?;
+        // 此处已有采集所有权和可用的证据库。失败时只沿用已提交的位置。
+        if self.retention.is_none() {
+            self.retention = Some(RequestLogCapture::new(request_log.to_owned())?);
+        }
+        let retention = self.retention.as_ref().expect("registered request log capture");
         // 代理完成日志已实时落盘；在轮转前留存其最小匹配元数据。
         let before = self.requests.reads;
-        self.requests.refresh_log(request_log, true);
+        self.requests.refresh_log(request_log, true)?;
         let mut proxy_pending = false;
         if self.requests.reads != before && self.requests.stamp.is_some() {
             if let Err(error) = self
                 .cache
-                .capture_proxy_log(&self.requests.records, self.requests.replay_window)
+                .capture_proxy_log(
+                    &self.requests.records, self.requests.replay_window, self.requests.capture_gap,
+                )
             {
                 self.requests.stamp = None;
                 self.requests.capture_snapshot = None;
                 return Err(error);
             }
             if let Some(snapshot) = self.requests.capture_snapshot.take() {
-                match rotate_captured_request_log(request_log, &snapshot) {
+                match retention.commit(&snapshot) {
                     Ok(pending) => {
                         proxy_pending = pending;
                         if pending {
@@ -542,7 +548,6 @@ mod backend_recovery_tests {
         let settings = root.path().join("settings.json");
         fs::write(&settings, r#"{"relayProfiles":[]}"#).unwrap();
         let request_log = root.path().join("requests.jsonl");
-        let _retention = RequestLogCapture::new(request_log.clone()).unwrap();
         let mut collector = Collector::default();
         collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
 
@@ -613,6 +618,62 @@ mod backend_recovery_tests {
         let mut conflict = completed.clone();
         conflict.usage.as_mut().unwrap().reasoning_tokens = Some(8);
         assert!(completed.merge_observation(&conflict).is_none());
+
+        let mut before = completed.clone();
+        before.id = "before".into();
+        before.timestamp_ms = at + 10;
+        let mut failed_neighbor = interrupted.clone();
+        failed_neighbor.id = "failed-neighbor".into();
+        failed_neighbor.timestamp_ms = at + 20;
+        let mut after = completed.clone();
+        after.id = "after".into();
+        after.timestamp_ms = at + 50;
+        collector.cache.capture_proxy(&[before, failed_neighbor, after]).unwrap();
+        let neighbors = collector.cache.captured_proxy_context("session-a", at + 30, at + 40, true).unwrap();
+        assert_eq!(neighbors.rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["after", "before"]);
+    }
+
+    #[test]
+    fn a_request_larger_than_the_copy_batch_is_still_committed() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let sqlite = root.path().join("sqlite");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&sqlite).unwrap();
+        let log = root.path().join("requests.jsonl");
+        let settings = root.path().join("settings.json");
+        let at = Local::now().timestamp_millis();
+        let row = json!({
+            "id":"large","threadId":"session-a","model":"model","upstreamModel":"model",
+            "relayId":"supplier-a","success":true,"state":"success","statusCode":200,
+            "startedAtMs":at-1,"timestampMs":at,"appendedAtMs":at,"attempts":1,"autoRetries":0,
+            "displayOnly":"p".repeat(17 * 1024 * 1024)
+        });
+        fs::write(&log, format!("{row}\n")).unwrap();
+        let mut collector = Collector::default();
+        collector.tick(&home, &sqlite, &settings, &log).unwrap();
+        let saved = collector.cache.captured_proxy("session-a", at, at).unwrap();
+        assert_eq!(saved.rows[0].id, "large");
+        assert_eq!(saved.rows[0].relay_id, "supplier-a");
+        assert!(fs::metadata(log).unwrap().len() > 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn overflow_gap_does_not_claim_complete_coverage_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let at = now.timestamp_millis();
+        let log = format!("{}\n", json!({ "captureGapBeforeMs": at }));
+        let (rows, replay, gap) = RequestEvidenceCache::parse_log(log.as_bytes());
+        assert!(rows.is_empty());
+        assert_eq!(gap, Some(at));
+        let mut cache = provider_cache::ProviderCache::default();
+        cache.open(temp.path(), now.date_naive()).unwrap();
+        cache.capture_proxy_log(&rows, replay, gap).unwrap();
+        drop(cache);
+        let mut cache = provider_cache::ProviderCache::default();
+        cache.open(temp.path(), now.date_naive()).unwrap();
+        assert_eq!(cache.proxy_coverage().unwrap(), [(at + 1, i64::MAX)]);
     }
 
     #[test]

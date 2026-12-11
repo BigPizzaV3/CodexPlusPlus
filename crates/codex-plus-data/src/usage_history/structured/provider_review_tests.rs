@@ -1151,7 +1151,7 @@ fn legacy_proxy_replay_recovers_long_competitors_and_keeps_rotated_windows_unpro
         fs::write(&path, raw).unwrap();
         classifier.refresh(&path);
         assert_eq!(classifier.replay_window.is_some(), stamped);
-        disk.capture_proxy_log(&classifier.records, classifier.replay_window)
+        disk.capture_proxy_log(&classifier.records, classifier.replay_window, None)
             .unwrap();
         assert_eq!(check(at)[0]["rejected"], true);
         assert_eq!(check(at + 300_000)[0]["provider"] == "supplier-a", stamped);

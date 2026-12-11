@@ -673,13 +673,14 @@ impl ProviderCache {
 
     #[cfg(test)]
     pub(super) fn capture_proxy(&mut self, rows: &[RequestEvidence]) -> anyhow::Result<usize> {
-        self.capture_proxy_log(rows, None)
+        self.capture_proxy_log(rows, None, None)
     }
 
     pub(super) fn capture_proxy_log(
         &mut self,
         rows: &[RequestEvidence],
         replay: Option<(i64, i64)>,
+        gap: Option<i64>,
     ) -> anyhow::Result<usize> {
         let db = self
             .db
@@ -787,6 +788,12 @@ impl ProviderCache {
                 }
             }
         }
+        if let Some(gap) = gap {
+            tx.execute(
+                "UPDATE capture_retention SET floor=max(floor,?1) WHERE kind='proxy_legacy_until'",
+                [gap],
+            )?;
+        }
         if let Some((first, last)) = replay {
             let legacy_until: i64 = tx.query_row(
                 "SELECT floor FROM capture_retention WHERE kind='proxy_legacy_until'",
@@ -881,9 +888,9 @@ impl ProviderCache {
             "SELECT data,{extra} FROM completed_proxy_requests AS observed
             WHERE session=?1 AND at>=?4 AND (at BETWEEN ?2 AND ?3
                 OR (?5 AND at=(SELECT max(at) FROM completed_proxy_requests
-                    WHERE session=?1 AND at<?2 AND at>=?4))
+                    WHERE session=?1 AND at<?2 AND at>=?4 AND json_extract(data,'$.success')=1))
                 OR (?5 AND at=(SELECT min(at) FROM completed_proxy_requests
-                    WHERE session=?1 AND at>?3)))
+                    WHERE session=?1 AND at>?3 AND json_extract(data,'$.success')=1)))
             ORDER BY at DESC,id",
         ))?;
         let rows = statement.query_map(params![session, since.max(floor), until, floor, include_neighbors], |row| {
