@@ -34,8 +34,7 @@ pub(super) fn parse(
     timestamp: String,
     date: NaiveDate,
 ) -> Option<UsageEvent> {
-    if state.session.is_empty()
-        || state.turn.is_empty()
+    if state.turn.is_empty()
         || payload["thread_id"] != state.session
         || payload["turn_id"] != state.turn
     {
@@ -55,6 +54,7 @@ pub(super) fn parse(
     {
         return None;
     }
+    // 跨续接的累计合计可能沿用旧口径；与原生计数一样以累计分项为准。
     let cumulative = &payload["thread_token_usage"];
     let raw_total = Tokens::parse(cumulative)?;
     let total = raw_total.normalize_cache_input(
@@ -63,17 +63,13 @@ pub(super) fn parse(
         last_accounting,
     );
     if !total.is_monotonic_after(last)
-        || total
-            .input_tokens
-            .checked_add(total.output_tokens)
-            .is_none()
-        || (total.cached_known
-            && last.cached_known
+        || total.input_tokens.checked_add(total.output_tokens).is_none()
+        || (total.cached_known && last.cached_known
             && total.cached_input_tokens < last.cached_input_tokens)
     {
         return None;
     }
-    // 同一原生终态在续接和复制后的日志中具有相同身份。
+    // The same final response has one identity across restarts and copied logs.
     let mut digest = Sha256::new();
     digest.update(b"usage-native-response-v1\0");
     digest.update(state.session.as_bytes());
@@ -81,7 +77,6 @@ pub(super) fn parse(
     digest.update(response.as_bytes());
     let id = digest.finalize().into();
     Some(UsageEvent {
-        source_end: state.offset,
         native_response_id: None,
         terminal_response: Some(response.into()),
         id,
@@ -143,74 +138,177 @@ fn close_in_time(a: &UsageEvent, b: &UsageEvent) -> bool {
     a.timestamp_millis().abs_diff(b.timestamp_millis()) <= DELAYED_REQUEST_MATCH_WINDOW_MS as u64
 }
 
+pub(super) fn wholly_accounted_in_batch(raw: &[UsageEvent], projected: &[UsageEvent]) -> bool {
+    if !raw.iter().any(|event| event.terminal_response.is_some()) {
+        return true;
+    }
+    let mut counters = HashMap::new();
+    for event in projected {
+        if event.terminal_response.is_some() {
+            return false;
+        }
+        if let Some(key) = signature(event) {
+            counters
+                .entry(key)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(event));
+        }
+    }
+    let mut responses = HashSet::new();
+    raw.iter()
+        .filter(|event| event.terminal_response.is_some())
+        .all(|receipt| {
+            responses.insert(receipt.original_id)
+                && signature(receipt)
+                    .and_then(|key| counters.remove(&key).flatten())
+                    .is_some_and(|event| {
+                        event.date == receipt.date
+                            && event.total == receipt.total
+                            && event.last == receipt.last
+                            && event.delta == receipt.delta
+                            && !event.context_conflicts.any()
+                            && !event.count_uncertain
+                            && !event.count_incomplete
+                            && !event.count_pending
+                            && close_in_time(receipt, event)
+                    })
+        })
+}
+
+pub(super) fn project(index: &Index, snapshot: &mut Snapshot) -> HashMap<[u8; 32], Tokens> {
+    reconcile(
+        index
+            .files
+            .values()
+            .filter(|state| !state.identity_conflict)
+            .flat_map(|state| &state.events),
+        &mut snapshot.events,
+        &index.provider_names,
+    )
+}
+
+pub(super) fn unique_claims<'a>(mut receipts: impl Iterator<Item = &'a UsageEvent>) -> bool {
+    let mut signatures = HashSet::new();
+    receipts.all(|event| signature(event).is_some_and(|key| signatures.insert(key)))
+}
+
 pub(super) fn reconcile<'a>(
     observations: impl Iterator<Item = &'a UsageEvent>,
-    events: &mut [UsageEvent],
-) {
-    let mut receipts = HashMap::<_, &UsageEvent>::new();
-    let mut conflicts = HashSet::new();
+    events: &mut Vec<UsageEvent>,
+    provider_names: &BTreeMap<String, String>,
+) -> HashMap<[u8; 32], Tokens> {
+    let mut origins = HashMap::new();
+    let mut receipts = BTreeMap::<_, (UsageEvent, bool)>::new();
     let mut claims = HashMap::new();
-    for receipt in observations.filter(|event| event.terminal_response.is_some()) {
-        receipts
-            .entry(receipt.original_id)
-            .and_modify(|prior| {
-                if prior.total != receipt.total
-                    || prior.delta != receipt.delta
-                    || prior.turn != receipt.turn
-                    || prior.date != receipt.date
-                {
-                    conflicts.insert(receipt.original_id);
-                }
-                if receipt.timestamp < prior.timestamp {
-                    *prior = receipt;
-                }
-            })
-            .or_insert(receipt);
-        if let Some(key) = signature(receipt) {
+    for event in observations.filter(|event| event.terminal_response.is_some()) {
+        // 矛盾回执的每个计数版本仍参与竞争，不能只保留最早版本的匹配关系。
+        if let Some(key) = signature(event) {
             claims
                 .entry(key)
                 .and_modify(|claim| {
-                    if *claim != Some(receipt.original_id) {
+                    if *claim != Some(event.original_id) {
                         *claim = None;
                     }
                 })
-                .or_insert(Some(receipt.original_id));
+                .or_insert(Some(event.original_id));
         }
+        receipts
+            .entry(event.original_id)
+            .and_modify(|(prior, conflict)| {
+                *conflict |= prior.total != event.total
+                    || prior.delta != event.delta
+                    || prior.turn != event.turn
+                    || prior.date != event.date;
+                if event.timestamp < prior.timestamp {
+                    *prior = event.clone();
+                }
+            })
+            .or_insert_with(|| (event.clone(), false));
     }
     if receipts.is_empty() {
-        return;
+        return origins;
     }
     let mut matches = HashMap::new();
+    let mut latest = HashMap::<&str, (&str, Tokens)>::new();
     for (i, event) in events.iter().enumerate() {
+        // 原生重复累计产生的已确认零差量不是另一笔回执候选。
         if (event.delta.total_tokens > 0
             || event.count_uncertain
             || event.count_incomplete
             || event.count_pending
             || event.context_conflicts.any())
-            && let Some(key) = signature(event)
+            && let Some(signature) = signature(event)
         {
             matches
-                .entry(key)
+                .entry(signature)
                 .and_modify(|row| *row = None)
                 .or_insert(Some(i));
         }
+        latest
+            .entry(&event.session)
+            .and_modify(|(at, total)| {
+                if event.timestamp.as_str() > *at {
+                    (*at, *total) = (&event.timestamp, event.total);
+                }
+            })
+            .or_insert((&event.timestamp, event.total));
     }
-    // 原始观察仅补正唯一配对的累计记录，不另生成消费事件或累计基线。
-    // 独立入账需要完整会话投影，不能在局部日期窗口里推断。
-    let pairs: Vec<_> = claims
-        .into_iter()
-        .filter_map(|(key, claim)| {
-            let id = claim.filter(|id| !conflicts.contains(id))?;
-            let i = matches.get(&key).copied().flatten()?;
-            Some((i, receipts[&id]))
-        })
-        .collect();
-    for (i, receipt) in pairs {
-        apply_receipt_counts(&mut events[i], receipt);
+    let mut decisions = Vec::new();
+    for (event, conflict) in receipts.values() {
+        let key = signature(event);
+        let paired = key.and_then(|key| matches.get(&key).copied().flatten());
+        let conflict = *conflict
+            || paired.is_some() && key.is_some_and(|key| claims[&key] != Some(event.original_id));
+        let preceding = latest.get(event.session.as_str());
+        let after_last_counter = preceding.is_none_or(|(at, total)| {
+            event.timestamp.as_str() > *at
+                && event.total.is_monotonic_after(*total)
+                && event.total.input_tokens - event.delta.input_tokens >= total.input_tokens
+                && event.total.output_tokens - event.delta.output_tokens >= total.output_tokens
+        });
+        decisions.push((event, conflict, paired, after_last_counter));
     }
+    drop(matches);
+    drop(latest);
+    // A receipt is never a predecessor for a different turn's native cumulative count.
+    decisions.sort_unstable_by(|(a, ..), (b, ..)| {
+        (&a.session, &a.timestamp, a.id).cmp(&(&b.session, &b.timestamp, b.id))
+    });
+    let mut preceding_receipt = HashMap::<&str, Tokens>::new();
+    for (receipt, conflict, paired, after_last_counter) in decisions {
+        if let Some(i) = paired {
+            let event = &mut events[i];
+            if !conflict {
+                let native = event.delta;
+                if apply_receipt_counts(event, receipt) {
+                    origins.insert(event.id, native);
+                }
+            }
+            continue;
+        }
+        if !after_last_counter {
+            continue;
+        }
+        let isolated = preceding_receipt
+            .get(receipt.session.as_str())
+            .is_none_or(|before| {
+                receipt.total.input_tokens - receipt.delta.input_tokens >= before.input_tokens
+                    && receipt.total.output_tokens - receipt.delta.output_tokens
+                        >= before.output_tokens
+            });
+        let mut event = receipt.clone();
+        event.count_uncertain = conflict || !isolated;
+        if !event.count_uncertain {
+            preceding_receipt.insert(receipt.session.as_str(), receipt.total);
+        }
+        event.provider = usage_provider(&event.model, &event.provider, provider_names).to_owned();
+        events.push(event);
+    }
+    origins
 }
 
 pub(super) fn apply_receipt_counts(event: &mut UsageEvent, receipt: &UsageEvent) -> bool {
+    // 身份回执可以缺缓存；这种回执不能把未知缓存补成零。
     if !receipt.delta.cached_known {
         return false;
     }
@@ -229,9 +327,7 @@ pub(super) fn apply_receipt_counts(event: &mut UsageEvent, receipt: &UsageEvent)
             .checked_add(receipt.delta.cached_input_tokens)
             == Some(receipt.delta.total_tokens)
         && event.delta.output_tokens == receipt.delta.output_tokens
-        && event
-            .delta
-            .reasoning_output_tokens
+        && event.delta.reasoning_output_tokens
             .zip(receipt.delta.reasoning_output_tokens)
             .is_none_or(|(a, b)| a == b);
     if signature(event) != signature(receipt)
