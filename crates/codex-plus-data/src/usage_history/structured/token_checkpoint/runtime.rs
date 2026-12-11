@@ -598,17 +598,15 @@ fn archive_cache_allowance(storage: &Path, budget: u64) -> Result<u64> {
 }
 
 fn checkpoint_if_over_budget(db: &Connection, storage: &Path, budget: u64) -> Result<bool> {
-    // 长读事务会阻止 WAL 回收；先暂停摄取，避免每一轮继续累加日志。
+    // 长读事务只推迟 WAL 回收；写入仍使用自身的忙等待设置。
     if working_index_bytes(storage)? >= budget {
-        let (busy, _, _): (i64, i64, i64) =
-            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-        ensure!(
-            busy == 0,
-            "usage index working budget exhausted (WAL reader active)"
-        );
-        return Ok(working_index_bytes(storage)? < budget);
+        let timeout: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        db.pragma_update(None, "busy_timeout", 0)?;
+        let checkpoint = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, u32>(0)
+        });
+        db.pragma_update(None, "busy_timeout", timeout)?;
+        return Ok(checkpoint? == 0 && working_index_bytes(storage)? < budget);
     }
     Ok(true)
 }
@@ -1116,17 +1114,25 @@ mod tests {
         drop(runtime);
 
         // 即使容量小于当天及永久汇总的必要空间，重开后也继续写最新记录。
-        let mut runtime = Runtime::new(storage, settings);
+        let mut runtime = Runtime::new(storage.clone(), settings);
         append_count(&mut file, today, 260)?;
         file.flush()?;
         runtime.refresh(&home, cutoff, 64 * 1024, &mut state)?;
         assert_eq!(precise_from(&runtime)?, today.to_string());
         assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 3, 330)]);
         assert_eq!(details(&runtime, middle)?, 0);
+        let pinned = open_database(&storage, false)?;
+        let revision = pin_reader(&pinned)?;
+        runtime.store.as_ref().unwrap().db.execute(
+            "UPDATE token_revision SET updated_at = updated_at + 1",
+            [],
+        )?;
+        assert!(working_index_bytes(&storage)? >= 64 * 1024);
         append_count(&mut file, today, 261)?;
         file.flush()?;
         runtime.refresh(&home, cutoff, 64 * 1024, &mut state)?;
         assert_eq!(details(&runtime, today)?, 4);
+        assert_eq!(pinned.query_row("SELECT revision FROM token_revision", [], |row| row.get::<_, i64>(0))?, revision);
         assert_eq!(day_counts(&mut runtime)?, [(oldest, 256, 28160), (middle, 1, 110), (today, 4, 440)]);
         assert_eq!(fs::read(evidence)?, [0; 4096]);
         Ok(())
@@ -1164,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn working_budget_waits_for_pinned_wal_without_invalidating_reads() {
+    fn working_budget_defers_wal_reclamation_without_invalidating_reads() {
         let root = tempfile::tempdir().unwrap();
         let db = open_database(root.path(), true).unwrap();
         let store = Store::open(db).unwrap();
@@ -1191,8 +1197,11 @@ mod tests {
                 .execute("UPDATE token_revision SET revision = revision + 1", [])
                 .unwrap();
         }
-        let error = checkpoint_if_over_budget(&store.db, root.path(), budget).unwrap_err();
-        assert!(error.to_string().contains("working budget exhausted"));
+        assert!(!checkpoint_if_over_budget(&store.db, root.path(), budget).unwrap());
+        assert_eq!(
+            store.db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0)).unwrap(),
+            5_000
+        );
         assert_eq!(
             pin.query_row("SELECT revision FROM token_revision", [], |row| row
                 .get::<_, i64>(0))
