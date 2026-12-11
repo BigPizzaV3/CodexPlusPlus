@@ -27,29 +27,29 @@ pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathB
 /// 设置页只统计当前实例的用量数据库；不打开数据库，也不创建目录。
 pub fn storage_info(home: &Path, settings_path: &Path) -> anyhow::Result<Value> {
     let directory = storage_dir(home, settings_path);
-    let mut index_bytes = structured::archive_cache_bytes(&directory)?;
-    let mut bytes = index_bytes;
-    for database in [
-        "usage-provider-cache.sqlite",
-        "usage-summary.sqlite",
-        TOKEN_INDEX_DB,
-    ] {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = directory.join(format!("{database}{suffix}"));
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {
-                    bytes += metadata.len();
-                    if database == TOKEN_INDEX_DB {
-                        index_bytes += metadata.len();
-                    }
-                }
-                Ok(_) => anyhow::bail!("用量库路径不是普通文件：{}", path.display()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+    let index_bytes = database_bytes(&directory, TOKEN_INDEX_DB)?
+        + structured::archive_cache_bytes(&directory)?;
+    let bytes = index_bytes + protected_database_bytes(&directory)?;
+    Ok(json!({"status": "ok", "directory": directory, "bytes": bytes, "indexBytes": index_bytes}))
+}
+
+fn database_bytes(directory: &Path, database: &str) -> anyhow::Result<u64> {
+    let mut bytes = 0;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = directory.join(format!("{database}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+            Ok(_) => anyhow::bail!("用量库路径不是普通文件：{}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
-    Ok(json!({"status": "ok", "directory": directory, "bytes": bytes, "indexBytes": index_bytes}))
+    Ok(bytes)
+}
+
+fn protected_database_bytes(directory: &Path) -> anyhow::Result<u64> {
+    Ok(database_bytes(directory, "usage-provider-cache.sqlite")?
+        + database_bytes(directory, "usage-summary.sqlite")?)
 }
 
 #[cfg(test)]

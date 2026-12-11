@@ -2803,18 +2803,38 @@ pub(super) fn clear(home: &Path) {
     drop(homes);
 }
 
-fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    #[derive(Default, Deserialize)]
-    #[serde(rename_all = "camelCase", default)]
-    struct UsagePermissions {
-        usage_history_enabled: bool,
-        usage_execution_detail_enabled: bool,
-    }
+#[derive(Deserialize)]
+struct HistorySettings {
+    #[serde(rename = "usageHistoryEnabled", default)]
+    usage_history_enabled: bool,
+    #[serde(rename = "usageExecutionDetailEnabled", default)]
+    execution_detail_enabled: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "codex_plus_core::settings::default_usage_history_storage_mib"
+    )]
+    storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "codex_plus_core::settings::default_usage_history_precise_days"
+    )]
+    precise_days: u64,
+}
 
+fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {
     let file = File::open(settings)?;
     anyhow::ensure!(file.metadata()?.is_file(), "用量设置路径不是文件");
-    let grants: UsagePermissions = serde_json::from_reader(BufReader::new(file))?;
-    Ok(grants.usage_history_enabled && grants.usage_execution_detail_enabled)
+    let mut limits: HistorySettings = serde_json::from_reader(BufReader::new(file))?;
+    limits.storage_mib = limits.storage_mib.clamp(
+        codex_plus_core::settings::USAGE_HISTORY_MIN_STORAGE_MIB,
+        codex_plus_core::settings::USAGE_HISTORY_MAX_STORAGE_MIB,
+    );
+    Ok(limits)
+}
+
+fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
+    let grants = read_history_settings(settings)?;
+    Ok(grants.usage_history_enabled && grants.execution_detail_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
