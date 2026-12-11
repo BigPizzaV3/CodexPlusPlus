@@ -183,6 +183,68 @@ fn uncovered_legacy_window_keeps_accepted_proof_but_never_confirms_new_counts() 
 }
 
 #[test]
+fn scoped_request_proofs_keep_aliases_and_global_identity_conflicts() -> anyhow::Result<()> {
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(2);
+    let root = tempfile::tempdir()?;
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    let mut original = event(at);
+    original.last = Some(original.delta);
+    original.native_response_id = Some(NativeResponseIdentity {
+        id: "response-a".into(),
+        full_counts: true,
+        delayed_at: None,
+    });
+    let mut proof = request(at);
+    proof.final_response_evidence = Some("final-response-v1".into());
+    proof.final_response_id = Some("response-a".into());
+    let alias = "00000000-0000-4000-8000-000000000020";
+    let other = "00000000-0000-4000-8000-000000000030";
+    let mut aliased = proof.clone();
+    aliased.thread_id = alias.into();
+    let mut saved = RequestEvidenceCache { records: vec![aliased.clone()], ..Default::default() };
+    let mut aliased_event = original.clone();
+    aliased_event.session = alias.into();
+    attribute(&mut saved, &mut [aliased_event]);
+    let accepted = saved.verified[&original.id].clone();
+    let aliases = BTreeMap::from([(alias.into(), SESSION.into())]);
+    let scope = AttributionScope {
+        targets: 0..1, gateway_blocked: false, native_blocked: false,
+        paired_only: false, resolve_terminal: None,
+    };
+    for case in ["unrelated", "same-id", "same-terminal"] {
+        let mut competitor = accepted.clone();
+        competitor.at = at - 3_600_000;
+        competitor.key.session = other.into();
+        competitor.request.thread_id = other.into();
+        competitor.request.timestamp_ms = competitor.at - 10;
+        competitor.request.started_at_ms = competitor.at - 100;
+        competitor.request.relay_id = "supplier-b".into();
+        if case != "same-id" {
+            competitor.request.id = "other-request".into();
+        }
+        if case != "same-terminal" {
+            competitor.request.final_response_id = Some("other-response".into());
+        }
+        for selected in [None, Some(&scope)] {
+            let mut cache = RequestEvidenceCache::default();
+            cache.verified.insert(original.id, accepted.clone());
+            cache.verified.insert([9; 32], competitor.clone());
+            let mut row = original.clone();
+            cache.attribute_with_cache_scoped(
+                std::slice::from_mut(&mut row), &mut BTreeMap::new(), &aliases, &disk, selected,
+            );
+            let expected = case == "unrelated";
+            assert_eq!(row.provider, if expected { "supplier-a" } else { "" }, "{case}");
+            assert_eq!(row.delta, original.delta);
+            assert_eq!(cache.verified[&original.id].rejected, !expected, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_terminal_pair_rechecks_rejected_proof_across_refresh_and_reopen() -> anyhow::Result<()> {
     let at = Local::now().timestamp_millis() - 600_000;
     let cutoff = Local::now().date_naive() - Days::days(1);
