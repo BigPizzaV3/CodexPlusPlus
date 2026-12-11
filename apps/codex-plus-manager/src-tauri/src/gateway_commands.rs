@@ -1073,7 +1073,8 @@ pub(crate) fn refresh_after_codex_profiles_changed() {
 
 fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     let saved = result?;
-    apply::refresh_enabled(&context()).context("模型组设置已保存，但 Agent 配置刷新失败")?;
+    apply::refresh_enabled_coalesced_wait(&context())
+        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
     Ok(saved)
 }
 
@@ -1659,7 +1660,7 @@ pub fn save_gateway_image_model(
             Ok(())
         })?;
         if agent == ToolId::Codex {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("生图模型已保存，但应用 Codex 配置失败")?;
         }
         Ok(())
@@ -1835,7 +1836,17 @@ pub fn save_gateway_favorites(models: Vec<String>) -> CommandResult<Option<Gatew
 /// 用内置预设或手填的地址、Key 新建网关供应商。`owner` 是从哪个 Agent 的页面加的（Claude 页传 `claude`，
 /// 其它页面不传），两边供应商页的「显示其他 Agent 的供应商」按它筛。
 #[tauri::command]
-pub fn create_gateway_provider(
+pub async fn create_gateway_provider(
+    input: ProviderInput,
+    source: String,
+    skip_agents: Option<Vec<String>>,
+    owner: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || create_gateway_provider_blocking(input, source, skip_agents, owner))
+        .await
+}
+
+fn create_gateway_provider_blocking(
     input: ProviderInput,
     source: String,
     skip_agents: Option<Vec<String>>,
@@ -2234,7 +2245,7 @@ fn save_gateway_provider_windows_blocking(
             None => Ok(saved),
         })
         .and_then(|saved| {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("窗口已保存，但刷新 Agent 配置失败")?;
             notify_codex_model_catalog_changed();
             Ok(saved)
@@ -2320,7 +2331,7 @@ pub async fn apply_gateway_provider_windows_sync(
     run_provider_save(move || {
         let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
             .and_then(|saved| {
-                apply::refresh_enabled(&context())
+                apply::refresh_enabled_coalesced_wait(&context())
                     .context("窗口已同步，但刷新 Agent 配置失败")?;
                 notify_codex_model_catalog_changed();
                 Ok(saved)
@@ -4514,7 +4525,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 ));
                 serde_json::json!({ "status": value["status"] })
             }
-            "create_gateway_provider" => to_value(create_gateway_provider(
+            "create_gateway_provider" => to_value(create_gateway_provider_blocking(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
                 arg(&args, "skipAgents")?,
