@@ -1919,7 +1919,7 @@ impl LaunchHooks for DefaultLaunchHooks {
             if let Some(index) = command.iter().position(|part| part == "--args") {
                 command.splice(index..index, env_args);
             }
-            if _settings.chatgpt_compat_enabled {
+            if settings.chatgpt_compat_enabled {
                 let env_keys: Vec<&str> = launch_extra_env.iter().map(|(k, _)| *k).collect();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.chatgpt_compat_launch_attached",
@@ -7458,8 +7458,7 @@ async fn packaged_context_timeout_cdp_summary(debug_port: u16) -> serde_json::Va
     .await
     {
         Ok(Ok(targets)) => packaged_context_cdp_target_summary(targets),
-        // 错误链可能带外部 target ID 等内容，诊断这里只保留失败类别。
-        Ok(Err(_)) => serde_json::json!({ "ok": false, "error": "cdp_query_failed" }),
+        Ok(Err(error)) => packaged_context_cdp_error_summary(&error),
         Err(_) => serde_json::json!({ "ok": false, "error": "cdp_query_timeout" }),
     }
 }
@@ -7488,11 +7487,25 @@ async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_jso
     // 主实例保留 list_targets 的既有请求预算，避免缩短上游慢 CDP 的边界恢复窗口。
     match crate::cdp::list_targets(debug_port).await {
         Ok(targets) => packaged_context_cdp_probe_outcome(&targets, debug_port),
-        Err(_) => (
-            false,
-            serde_json::json!({ "ok": false, "error": "cdp_query_failed" }),
-        ),
+        Err(error) => (false, packaged_context_cdp_error_summary(&error)),
     }
+}
+
+fn packaged_context_cdp_error_summary(error: &anyhow::Error) -> serde_json::Value {
+    // list_targets 已将双栈错误聚合成文本，不能再 downcast 原始请求错误。
+    // 只按 CDP 自身的固定上下文分类，绝不把带 URL、凭据或 target ID 的错误链写入日志。
+    let details = format!("{error:#}");
+    let reason = [
+        ("unsafe CDP target WebSocket URL", "invalid_websocket"),
+        ("failed to deserialize CDP targets", "invalid_response"),
+        ("CDP target query failed", "http_status"),
+        ("failed to build CDP HTTP client", "client_build"),
+        ("failed to query CDP targets:", "request"),
+    ]
+    .into_iter()
+    .find_map(|(context, category)| details.contains(context).then_some(category))
+    .unwrap_or("unknown");
+    serde_json::json!({ "ok": false, "error": "cdp_query_failed", "reason": reason })
 }
 
 fn packaged_context_cdp_target_summary(targets: Vec<crate::cdp::CdpTarget>) -> serde_json::Value {
@@ -7500,14 +7513,17 @@ fn packaged_context_cdp_target_summary(targets: Vec<crate::cdp::CdpTarget>) -> s
         .into_iter()
         .take(8)
         .map(|target| {
-            let sanitized_url = reqwest::Url::parse(target.url.trim())
+            let parsed = reqwest::Url::parse(target.url.trim()).ok();
+            let sanitized_url = parsed
+                .as_ref()
                 .map(|url| {
                     format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path())
                 })
-                .unwrap_or_else(|_| "invalid-url".to_string());
+                .unwrap_or_else(|| "invalid-url".to_string());
             serde_json::json!({
                 "type": target.target_type,
                 "url": sanitized_url,
+                "has_query": parsed.as_ref().is_some_and(|url| url.query().is_some()),
                 "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
             })
         })
@@ -9296,6 +9312,33 @@ mod tests {
     }
 
     #[test]
+    fn packaged_context_cdp_errors_keep_only_safe_failure_categories() {
+        for (context, reason) in [
+            ("unsafe CDP target WebSocket URL for target private-id", "invalid_websocket"),
+            ("failed to deserialize CDP targets", "invalid_response"),
+            ("CDP target query failed", "http_status"),
+            ("failed to build CDP HTTP client", "client_build"),
+            ("failed to query CDP targets", "request"),
+            ("unrecognized private failure", "unknown"),
+        ] {
+            let source = anyhow::anyhow!(
+                "https://user:password@localhost/index.html?token=secret#private"
+            )
+            .context(context);
+            // 模拟 list_targets 聚合错误后丢失原类型的实际路径。
+            let error = anyhow::anyhow!(
+                "failed to query CDP targets on loopback addresses: {source:#}"
+            );
+            assert_eq!(
+                packaged_context_cdp_error_summary(&error),
+                serde_json::json!({
+                    "ok": false, "error": "cdp_query_failed", "reason": reason,
+                })
+            );
+        }
+    }
+
+    #[test]
     fn packaged_context_timeout_summary_omits_private_url_parts() {
         let summary = packaged_context_cdp_target_summary(vec![crate::cdp::CdpTarget {
             id: "private-target-id".into(),
@@ -9308,7 +9351,7 @@ mod tests {
             summary,
             serde_json::json!({
                 "ok": true,
-                "targets": [{ "type": "page", "url": "https://localhost/index.html", "has_ws": true }],
+                "targets": [{ "type": "page", "url": "https://localhost/index.html", "has_query": true, "has_ws": true }],
             })
         );
     }

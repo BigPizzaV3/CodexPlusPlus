@@ -67,7 +67,8 @@ pub(crate) async fn endpoint_available_async(debug_port: u16, timeout: Duration)
         let Ok(client) = reqwest::Client::builder()
             .no_proxy()
             // 给两种回环地址各留一半预算，IPv4 无响应时仍能检查 IPv6。
-            .timeout(timeout / 2)
+            // 请求下限不改变外层总预算，避免极短预算除二后变成零。
+            .timeout((timeout / 2).max(Duration::from_millis(1)))
             .build()
         else {
             return false;
@@ -686,6 +687,24 @@ mod endpoint_tests {
             stream.write_all(response.as_bytes()).unwrap();
         });
         (port, handle)
+    }
+
+    #[tokio::test]
+    async fn endpoint_available_async_bounds_tiny_timeouts() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for timeout in [Duration::ZERO, Duration::from_nanos(1)] {
+            assert!(
+                !tokio::time::timeout(
+                    Duration::from_secs(1),
+                    endpoint_available_async(port, timeout),
+                )
+                .await
+                .expect("a silent endpoint must not outlive the total probe budget")
+            );
+        }
     }
 
     #[tokio::test]
