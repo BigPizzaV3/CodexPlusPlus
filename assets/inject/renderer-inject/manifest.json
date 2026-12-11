@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4454
+      "lines": 4463
     },
     {
       "name": "20-menu.js",
@@ -58,7 +58,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 3770
+      "lines": 3849
     },
     {
       "name": "41-extension-detail.js",
