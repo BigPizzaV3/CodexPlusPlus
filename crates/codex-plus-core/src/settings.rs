@@ -1385,8 +1385,10 @@ pub struct BackendSettings {
     pub chatgpt_compat_username: String,
     #[serde(rename = "chatgptCompatEmail", default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_compat_email: String,
-    /// 流式请求等上游响应头的上限（秒）。默认 120；首字时间经常超过 120s 的上游
-    /// （长推理模型、慢中转，#3130）可在 settings.json 调大，上限 3600，写小不生效。
+    /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
+    /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求，仍保留 5s 底层建连兜底）；
+    /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
@@ -1462,6 +1464,16 @@ pub struct BackendSettings {
     // 仅用于核对磁盘上的原文授权，不是第二个对外开关。
     #[serde(rename = "usageExecutionDetailEnabled", default, skip_serializing)]
     pub usage_execution_detail_consent: bool,
+    #[serde(
+        rename = "usageHistoryStorageMiB",
+        default = "default_usage_history_storage_mib"
+    )]
+    pub usage_history_storage_mib: u32,
+    #[serde(
+        rename = "usageHistoryPreciseDays",
+        default = "default_usage_history_precise_days"
+    )]
+    pub usage_history_precise_days: u64,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
@@ -1963,6 +1975,8 @@ impl Default for BackendSettings {
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
             usage_execution_detail_consent: false,
+            usage_history_storage_mib: default_usage_history_storage_mib(),
+            usage_history_precise_days: default_usage_history_precise_days(),
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
             claude_app_auto_takeover: false,
@@ -2689,6 +2703,18 @@ pub const MIN_HELPER_MAX_REQUEST_BODY_MIB: u32 = 32;
 /// 请求体上限上限：helper 会整段缓冲请求体，再高内存开销不可控。
 pub const MAX_HELPER_MAX_REQUEST_BODY_MIB: u32 = 512;
 
+pub const USAGE_HISTORY_MAX_PRECISE_DAYS: u64 = 365;
+pub const USAGE_HISTORY_MIN_STORAGE_MIB: u32 = 64;
+pub const USAGE_HISTORY_MAX_STORAGE_MIB: u32 = 65_536;
+
+pub const fn default_usage_history_precise_days() -> u64 {
+    60
+}
+
+pub const fn default_usage_history_storage_mib() -> u32 {
+    4096
+}
+
 pub fn default_helper_max_request_body_mib() -> u32 {
     DEFAULT_HELPER_MAX_REQUEST_BODY_MIB
 }
@@ -2698,6 +2724,23 @@ pub fn clamp_helper_max_request_body_mib(value: u32) -> u32 {
         MIN_HELPER_MAX_REQUEST_BODY_MIB,
         MAX_HELPER_MAX_REQUEST_BODY_MIB,
     )
+}
+
+/// 模型请求响应头自定义超时的正数下限（秒，与流式默认 120s 一致，防止误填过小值打断长推理）。
+pub const MIN_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 120;
+/// 模型请求响应头自定义超时的正数上限（秒，24 小时，避免 `Instant + Duration` 溢出；需要无限等待请显式设为 0）。
+pub const MAX_UPSTREAM_HEADER_TIMEOUT_SECS: u64 = 86_400;
+
+/// 归一化模型请求响应头超时配置：`0` 保留表示关闭超时，正数按 `120..=86400` 秒夹取。
+pub fn clamp_upstream_header_timeout_secs(secs: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else {
+        secs.clamp(
+            MIN_UPSTREAM_HEADER_TIMEOUT_SECS,
+            MAX_UPSTREAM_HEADER_TIMEOUT_SECS,
+        )
+    }
 }
 
 pub fn default_relay_profiles() -> Vec<RelayProfile> {
@@ -3588,7 +3631,8 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_helper_max_request_body_mib(clamped)),
         );
     }
-    // 流式请求等上游响应头的上限（#3130 / #3260）：null 表示用默认 120，数值按 120~3600 夹取。
+    // 模型请求等上游响应头的上限（#3130 / #3260 / #3637）：null 表示沿用内置默认，
+    // 0 表示关闭响应头超时，正数按 120~86400 夹取；负数或非数字值安全忽略。
     // 同样漏登记会让「保存了但没生效」。
     if let Some(value) = source.get("upstreamStreamHeaderTimeoutSecs") {
         if value.is_null() {
@@ -3599,7 +3643,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         } else if let Some(secs) = value.as_u64() {
             target.insert(
                 "upstreamStreamHeaderTimeoutSecs".to_string(),
-                Value::from(secs.clamp(120, 3600)),
+                Value::from(clamp_upstream_header_timeout_secs(secs)),
             );
         }
     }
@@ -3617,6 +3661,17 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppMarkdownExport");
     merge_bool_setting(target, source, "codexAppUsageStatusLine");
     merge_bool_setting(target, source, "usageHistoryEnabled");
+    if let Some(value) = source.get("usageHistoryStorageMiB").and_then(Value::as_u64)
+        && (u64::from(USAGE_HISTORY_MIN_STORAGE_MIB)..=u64::from(USAGE_HISTORY_MAX_STORAGE_MIB))
+            .contains(&value)
+    {
+        target.insert("usageHistoryStorageMiB".to_owned(), Value::from(value));
+    }
+    if let Some(value) = source.get("usageHistoryPreciseDays").and_then(Value::as_u64)
+        && (1..=USAGE_HISTORY_MAX_PRECISE_DAYS).contains(&value)
+    {
+        target.insert("usageHistoryPreciseDays".to_owned(), Value::from(value));
+    }
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
@@ -4383,6 +4438,10 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
+        USAGE_HISTORY_MIN_STORAGE_MIB,
+        USAGE_HISTORY_MAX_STORAGE_MIB,
+    );
     settings.dictation.normalize();
     settings.claude_app_bash_timeout.normalize();
     settings.agent_pet.normalize();
@@ -4520,11 +4579,11 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         );
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
-    // 上游首字等待上限：下限 120 兜底真正卡死的连接（与 protocol_proxy::UPSTREAM_STREAM_HEADER_TIMEOUT
-    // 一致），上限 3600（与运行时 stream_header_timeout 的收口一致）。
+    // 模型请求响应头等待上限：None 表示沿用默认（流式 120s / 非流式与压缩 600s）；
+    // 0 表示关闭响应头超时；正数夹取到 120~86400 秒（与运行时 resolve_configured_header_timeout 一致）。
     settings.upstream_stream_header_timeout_secs = settings
         .upstream_stream_header_timeout_secs
-        .map(|secs| secs.clamp(120, 3600));
+        .map(clamp_upstream_header_timeout_secs);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
@@ -4839,6 +4898,37 @@ mod tests {
         store.update(json!({"usageHistoryEnabled": false})).unwrap();
         assert!(!store.usage_history_enabled().unwrap());
         assert_eq!(store.load_raw_object().unwrap()[USAGE_DETAIL_CONSENT_KEY], false);
+    }
+
+    #[test]
+    fn usage_history_policy_round_trips_without_changing_the_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"usageHistoryEnabled":true,"usageExecutionDetailEnabled":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let defaults = store.load().unwrap();
+        assert_eq!(defaults.usage_history_storage_mib, 4096);
+        assert_eq!(defaults.usage_history_precise_days, 60);
+
+        store
+            .update(json!({"usageHistoryStorageMiB": 3072, "usageHistoryPreciseDays": 90}))
+            .unwrap();
+        store
+            .update(json!({"usageHistoryStorageMiB": 63, "usageHistoryPreciseDays": 366}))
+            .unwrap();
+        store.update(json!({"usageHistoryStorageMiB": 65_537})).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.usage_history_storage_mib, 3072);
+        assert_eq!(saved.usage_history_precise_days, 90);
+        assert!(saved.usage_history_enabled);
+        for value in [USAGE_HISTORY_MIN_STORAGE_MIB, USAGE_HISTORY_MAX_STORAGE_MIB] {
+            let updated = store.update(json!({"usageHistoryStorageMiB": value})).unwrap();
+            assert_eq!(updated.usage_history_storage_mib, value);
+        }
+        let mut full = store.load().unwrap();
+        full.usage_history_storage_mib = 1;
+        store.save(&full).unwrap();
+        assert_eq!(store.load().unwrap().usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
     }
 
     #[test]

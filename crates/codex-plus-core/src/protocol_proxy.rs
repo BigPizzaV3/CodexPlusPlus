@@ -2705,24 +2705,101 @@ fn response_includes_upstream_reasoning(response: &reqwest::Response) -> bool {
             .is_none_or(|value| value != "reported")
 }
 
-pub fn upstream_header_timeout() -> Duration {
-    UPSTREAM_HEADER_TIMEOUT
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfiguredHeaderTimeout {
+    Default,
+    Disabled,
+    Custom(Duration),
 }
 
-pub fn upstream_stream_header_timeout() -> Duration {
-    stream_header_timeout()
+fn resolve_configured_header_timeout(configured: Option<u64>) -> ConfiguredHeaderTimeout {
+    match configured {
+        None => ConfiguredHeaderTimeout::Default,
+        Some(0) => ConfiguredHeaderTimeout::Disabled,
+        Some(secs) => ConfiguredHeaderTimeout::Custom(Duration::from_secs(
+            crate::settings::clamp_upstream_header_timeout_secs(secs),
+        )),
+    }
 }
 
-/// 流式请求等上游响应头的上限：默认 120s（[`UPSTREAM_STREAM_HEADER_TIMEOUT`]），
-/// 可在 settings.json 写 `upstreamStreamHeaderTimeoutSecs` 调大（#3130：长推理模型
-/// 首字超过 120s 会被判超时）。下限 120（兜底真正卡死的连接）、上限 3600。
-pub fn stream_header_timeout() -> Duration {
+fn configured_model_header_timeout() -> ConfiguredHeaderTimeout {
     let configured = SettingsStore::default()
         .load()
         .ok()
         .and_then(|settings| settings.upstream_stream_header_timeout_secs);
-    let secs = configured.unwrap_or(UPSTREAM_STREAM_HEADER_TIMEOUT.as_secs());
-    Duration::from_secs(secs.clamp(UPSTREAM_STREAM_HEADER_TIMEOUT.as_secs(), 3600))
+    resolve_configured_header_timeout(configured)
+}
+
+fn resolve_response_header_timeout(configured: Option<u64>, is_stream: bool) -> Option<Duration> {
+    match resolve_configured_header_timeout(configured) {
+        ConfiguredHeaderTimeout::Disabled => None,
+        ConfiguredHeaderTimeout::Custom(duration) => Some(duration),
+        ConfiguredHeaderTimeout::Default => Some(if is_stream {
+            UPSTREAM_STREAM_HEADER_TIMEOUT
+        } else {
+            UPSTREAM_SLOW_HEADER_TIMEOUT
+        }),
+    }
+}
+
+fn resolve_responses_request_header_timeout(
+    configured: Option<u64>,
+    is_stream: bool,
+    compaction: bool,
+    via_gateway: bool,
+) -> Option<Duration> {
+    match resolve_configured_header_timeout(configured) {
+        ConfiguredHeaderTimeout::Disabled => None,
+        ConfiguredHeaderTimeout::Custom(duration) => {
+            if compaction || via_gateway {
+                Some(duration.max(UPSTREAM_SLOW_HEADER_TIMEOUT))
+            } else {
+                Some(duration)
+            }
+        }
+        ConfiguredHeaderTimeout::Default => Some(if compaction || via_gateway || !is_stream {
+            UPSTREAM_SLOW_HEADER_TIMEOUT
+        } else {
+            UPSTREAM_STREAM_HEADER_TIMEOUT
+        }),
+    }
+}
+
+fn resolve_image_header_timeout(configured: Option<u64>) -> Option<Duration> {
+    match resolve_configured_header_timeout(configured) {
+        ConfiguredHeaderTimeout::Disabled => None,
+        ConfiguredHeaderTimeout::Custom(duration) => Some(duration.max(UPSTREAM_IMAGE_HEADER_TIMEOUT)),
+        ConfiguredHeaderTimeout::Default => Some(UPSTREAM_IMAGE_HEADER_TIMEOUT),
+    }
+}
+
+pub fn upstream_header_timeout() -> Duration {
+    UPSTREAM_HEADER_TIMEOUT
+}
+
+pub fn upstream_stream_header_timeout() -> Option<Duration> {
+    stream_header_timeout()
+}
+
+/// 流式模型请求等上游响应头的上限（#3130 / #3637）：
+/// - 未配置（`None`）：默认 120s（[`UPSTREAM_STREAM_HEADER_TIMEOUT`]）；
+/// - 显式设为 `0`：返回 `None`（不限制响应头等待时长，仍保留 5s 底层建连兜底）；
+/// - 正数：按 `120..=86400` 秒夹取。
+pub fn stream_header_timeout() -> Option<Duration> {
+    model_response_header_timeout(true)
+}
+
+/// 模型请求等上游响应头的上限（覆盖流式与非流式，#3637）。
+pub fn model_response_header_timeout(is_stream: bool) -> Option<Duration> {
+    match configured_model_header_timeout() {
+        ConfiguredHeaderTimeout::Disabled => None,
+        ConfiguredHeaderTimeout::Custom(duration) => Some(duration),
+        ConfiguredHeaderTimeout::Default => Some(if is_stream {
+            UPSTREAM_STREAM_HEADER_TIMEOUT
+        } else {
+            UPSTREAM_SLOW_HEADER_TIMEOUT
+        }),
+    }
 }
 
 pub fn upstream_http_client() -> anyhow::Result<reqwest::Client> {
@@ -2768,8 +2845,9 @@ fn is_closed_before_response(error: &reqwest::Error) -> bool {
 
 pub async fn send_upstream_request_with_header_timeout(
     request: reqwest::RequestBuilder,
-    timeout: Duration,
+    timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
+    let timeout = timeout.into();
     // 拓展网关中间件加的请求头（只在模型请求的那次 future 里有）。
     let mut request = request;
     for (name, value) in crate::extension_gateway::extension_headers() {
@@ -2788,9 +2866,21 @@ pub async fn send_upstream_request_with_header_timeout(
         let mut request = request.context("构造上游请求失败")?;
         crate::extension_gateway::refresh_response_passthrough(&mut request);
         let attempt_started = Instant::now();
-        match tokio::time::timeout(attempt_timeout, client.execute(request)).await {
-            Ok(Ok(response)) => return Ok(response),
-            Ok(Err(error)) => {
+        let execute_result = match attempt_timeout {
+            Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "上游请求超过 {} 秒未返回响应头",
+                        timeout.unwrap_or(limit).as_secs()
+                    ));
+                }
+            },
+            None => client.execute(request).await,
+        };
+        match execute_result {
+            Ok(response) => return Ok(response),
+            Err(error) => {
                 // 上游 client 复用连接（#2761）后，空闲连接可能刚被对端关掉、本地还没察觉：
                 // 请求写出去后连一个响应字节都没收到就断了。只有发出后很快就断开（见
                 // UPSTREAM_STALE_CONNECTION_RETRY_WINDOW）才认为是旧连接失效、换新连接重发一次；
@@ -2803,7 +2893,7 @@ pub async fn send_upstream_request_with_header_timeout(
                     && let Some(retry) = retry_source.as_ref().and_then(|source| source.try_clone())
                 {
                     stale_connection_retried = true;
-                    attempt_timeout = attempt_timeout.saturating_sub(elapsed);
+                    attempt_timeout = attempt_timeout.map(|limit| limit.saturating_sub(elapsed));
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "protocol_proxy.upstream_stale_connection_retry",
                         json!({
@@ -2840,12 +2930,6 @@ pub async fn send_upstream_request_with_header_timeout(
                     continue;
                 }
                 return Err(anyhow::Error::new(error).context("上游请求失败"));
-            }
-            Err(_) => {
-                return Err(anyhow::anyhow!(
-                    "上游请求超过 {} 秒未返回响应头",
-                    timeout.as_secs()
-                ));
             }
         }
     }
@@ -4980,7 +5064,7 @@ async fn open_responses_proxy_request_once(
                 "stream": is_stream,
                 "attempt": attempt + 1,
                 "candidateCount": relay_count,
-                "headerTimeoutSeconds": header_timeout.as_secs(),
+                "headerTimeoutSeconds": header_timeout.map(|timeout| timeout.as_secs()),
                 "modelRoute": model_route.as_ref().map(|route| json!({
                     "sourceRelayId": route.source_relay_id,
                     "sourceModel": route.source_model,
@@ -5136,7 +5220,7 @@ async fn open_responses_proxy_request_once(
                         "stream": is_stream,
                         "attempt": attempt + 1,
                         "candidateCount": relay_count,
-                        "headerTimeoutSeconds": header_timeout.as_secs(),
+                        "headerTimeoutSeconds": header_timeout.map(|timeout| timeout.as_secs()),
                         "willFailover": has_more_candidates,
                         "error": error_chain(&error)
                     }),
@@ -5712,7 +5796,7 @@ async fn open_responses_proxy_request_once(
                 "bufferedMode": buffered_mode,
                 "attempt": attempt + 1,
                 "candidateCount": relay_count,
-                "headerTimeoutSeconds": header_timeout.as_secs(),
+                "headerTimeoutSeconds": header_timeout.map(|timeout| timeout.as_secs()),
                 "willFailover": has_more_candidates && !(200..300).contains(&status_code)
             }),
         );
@@ -5766,7 +5850,7 @@ async fn open_responses_proxy_request_once(
                         "statusCode": status_code,
                         "attempt": attempt + 1,
                         "candidateCount": relay_count,
-                        "headerTimeoutSeconds": header_timeout.as_secs()
+                        "headerTimeoutSeconds": header_timeout.map(|timeout| timeout.as_secs())
                     }),
                 );
                 continue;
@@ -7042,7 +7126,7 @@ async fn open_image_request_with_relay(
     .body(body.to_vec());
     let upstream = send_upstream_request_with_header_timeout(
         with_relay_auth(request, &relay),
-        UPSTREAM_IMAGE_HEADER_TIMEOUT,
+        image_header_timeout(),
     )
     .await?;
     let status_code = upstream.status().as_u16();
@@ -7127,7 +7211,7 @@ async fn open_official_image_proxy_request(
     .body(body.to_vec());
     let upstream = send_upstream_request_with_header_timeout(
         with_official_login_auth(request, relay, &credential),
-        UPSTREAM_IMAGE_HEADER_TIMEOUT,
+        image_header_timeout(),
     )
     .await?;
     let status_code = upstream.status().as_u16();
@@ -7158,22 +7242,32 @@ async fn open_official_image_proxy_request(
 
 /// 模型请求等上游响应头的上限。非流式请求要整段生成完才回响应头，和压缩是同一种情况：
 /// 按探测类请求的 30 秒等，大上下文的非流式调用必然超时，客户端重试同一请求就一直 502（#3164）。
-fn response_header_timeout(is_stream: bool) -> Duration {
-    if is_stream {
-        stream_header_timeout()
-    } else {
-        UPSTREAM_SLOW_HEADER_TIMEOUT
-    }
+fn response_header_timeout(is_stream: bool) -> Option<Duration> {
+    model_response_header_timeout(is_stream)
 }
 
-/// Responses 代理一次上游请求等响应头的上限：压缩请求、发给 Codex++ 本地服务的请求放宽到
-/// [`UPSTREAM_SLOW_HEADER_TIMEOUT`]，其余按是否流式。
-fn responses_request_header_timeout(is_stream: bool, compaction: bool, via_gateway: bool) -> Duration {
-    if compaction || via_gateway {
-        UPSTREAM_SLOW_HEADER_TIMEOUT
-    } else {
-        response_header_timeout(is_stream)
-    }
+/// Responses 代理一次上游请求等响应头的上限：
+/// - 配置 `0` 时关闭响应头超时（返回 `None`）；
+/// - 自定义正数时覆盖流式与非流式模型请求，压缩/网关跳至少保持 [`UPSTREAM_SLOW_HEADER_TIMEOUT`]；
+/// - 未配置时沿用内置默认（压缩/网关跳/非流式 600s，流式 120s）。
+fn responses_request_header_timeout(
+    is_stream: bool,
+    compaction: bool,
+    via_gateway: bool,
+) -> Option<Duration> {
+    let configured = SettingsStore::default()
+        .load()
+        .ok()
+        .and_then(|settings| settings.upstream_stream_header_timeout_secs);
+    resolve_responses_request_header_timeout(configured, is_stream, compaction, via_gateway)
+}
+
+fn image_header_timeout() -> Option<Duration> {
+    let configured = SettingsStore::default()
+        .load()
+        .ok()
+        .and_then(|settings| settings.upstream_stream_header_timeout_secs);
+    resolve_image_header_timeout(configured)
 }
 
 pub async fn open_chat_completions_proxy_request(
@@ -7219,7 +7313,11 @@ pub async fn open_chat_completions_proxy_request(
     .post(chat_completions_url(&relay.base_url))
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .json(&request_json);
-    let upstream = with_relay_auth(request, &relay).send().await?;
+    let upstream = send_upstream_request_for_responses(
+        with_relay_auth(request, &relay),
+        is_stream,
+    )
+    .await?;
     let status_code = upstream.status().as_u16();
     let content_type = upstream
         .headers()
@@ -7762,8 +7860,9 @@ async fn send_responses_upstream_request(
     beta_features: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
-    header_timeout: Duration,
+    header_timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
+    let header_timeout = header_timeout.into();
     let want_zstd = relay.compresses_zstd_request_body();
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
@@ -8399,12 +8498,78 @@ mod image_proxy_tests {
     #[test]
     fn non_stream_model_requests_wait_for_the_whole_generation() {
         // 非流式请求整段生成完才回响应头，不能按探测类请求的 30 秒等（#3164）。
-        assert_eq!(super::response_header_timeout(false), Duration::from_secs(600));
         assert_eq!(
-            super::responses_request_header_timeout(false, false, false),
-            Duration::from_secs(600)
+            super::resolve_response_header_timeout(None, false),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(None, false, false, false),
+            Some(Duration::from_secs(600))
         );
         assert_eq!(super::upstream_header_timeout(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn custom_and_disabled_model_header_timeouts_cover_stream_and_non_stream() {
+        // 显式设为 0：流式、非流式、压缩、网关跳与图片请求均关闭响应头超时（#3637）。
+        assert_eq!(super::resolve_response_header_timeout(Some(0), true), None);
+        assert_eq!(super::resolve_response_header_timeout(Some(0), false), None);
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(0), true, false, false),
+            None
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(0), false, false, false),
+            None
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(0), false, true, false),
+            None
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(0), true, false, true),
+            None
+        );
+        assert_eq!(super::resolve_image_header_timeout(Some(0)), None);
+
+        // 自定义正数（如 300s / 7200s）：同时覆盖流式与非流式模型请求；
+        // 压缩、网关跳与图片请求至少保留 600s 下限，配置超过 600s 时同步放宽。
+        assert_eq!(
+            super::resolve_response_header_timeout(Some(300), true),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            super::resolve_response_header_timeout(Some(300), false),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(300), false, false, false),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(300), false, true, false),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(300), true, false, true),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            super::resolve_response_header_timeout(Some(7200), true),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(
+            super::resolve_response_header_timeout(Some(7200), false),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(
+            super::resolve_responses_request_header_timeout(Some(7200), false, true, false),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(
+            super::resolve_image_header_timeout(Some(7200)),
+            Some(Duration::from_secs(7200))
+        );
     }
 
     #[test]
@@ -15792,6 +15957,8 @@ impl ResponsesSseTransformer {
         self.observe_event_type(event_type);
         if event_type == "response.completed" {
             self.final_response_usage = crate::request_log::final_response_usage(data_json);
+        }
+        if matches!(event_type, "response.completed" | "response.failed" | "response.incomplete") {
             if let Some(usage) = crate::request_log::usage_from_response_json(data_json) {
                 self.usage = Some(usage);
             }

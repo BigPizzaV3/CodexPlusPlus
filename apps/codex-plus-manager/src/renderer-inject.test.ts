@@ -1341,7 +1341,8 @@ return (loaded) => { codexPlusBackendSettingsLoaded = loaded; renderCodexPlusMen
     const refresh = new Function("document", "codexPlusBackendSettings", "syncStepwisePanel", "runScanStep", "syncCodexPlusTypingEffects", "renderCodexPlusMenu", "scan", "syncCodexPlusSettingsCatalogDescriptions",
       `${renderer.slice(start, end)}\nreturn refreshCodexPlusBackendToggles;`,
     )(
-      { querySelectorAll: () => [button] }, settings, () => {}, () => {}, () => {},
+      { querySelectorAll: (selector: string) => selector.startsWith(".codex-plus-toggle") ? [button] : [] },
+      settings, () => {}, () => {}, () => {},
       () => { menuRefreshes += 1; }, () => {}, () => {},
     ) as () => void;
     refresh();
@@ -3874,17 +3875,23 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const page = await settingsCatalogRuntime(async (path) => {
       if (path === "/settings/catalog") return catalog;
       requests.push(path);
-      if (requests.length === 1) return { status: "ok", bytes: 1572864, indexBytes: 1048576, directory: "example/usage-history" };
+      if (requests.length === 1) return { status: "ok", bytes: 2.5 * 1024 ** 3, indexBytes: 1572864, directory: "example/usage-history" };
+      if (requests.length === 2) return { status: "ok", bytes: 512 * 1024 ** 2, directory: "example/usage-history" };
       throw new Error("storage unavailable");
     });
     await page.load();
-    assert.match(page.sections(), /data-codex-plus-usage-storage/);
-    assert.match(page.sections(), /data-usage-index-bytes/);
+    const sections = page.sections();
+    assert.match(sections, /data-codex-plus-usage-storage/);
+    assert.doesNotMatch(sections, /data-usage-index-bytes/);
+    assert.match(sections, /name="usageHistoryStorageMiB"[^>]*min="0\.0625" max="64" step="any" value="4"/);
+    assert.match(sections, /data-codex-plus-usage-unit[^>]*>GiB</);
+    assert.match(sections, /优先淘汰可重建的归档回放缓存/);
+    assert.match(sections, /name="usageHistoryPreciseDays"[^>]*min="1" max="365" step="1" value="60"/);
+    assert.doesNotMatch(sections, /usageExecutionDetailEnabled/);
     assert.equal(requests.length, 0);
-    const bytes = { textContent: "" }, index = { textContent: "" }, directory = { textContent: "" };
+    const bytes = { textContent: "" }, directory = { textContent: "" };
     const nodes = new Map([
       ["[data-usage-storage-bytes]", bytes],
-      ["[data-usage-index-bytes]", index],
       ["[data-usage-storage-directory]", directory],
     ]);
     const details = {
@@ -3892,15 +3899,15 @@ describe("Codex++ 设置页按设置项清单生成", () => {
       querySelector: (selector: string) => nodes.get(selector),
     };
     await page.loadUsageStorage(details);
-    assert.equal(bytes.textContent, `${(1.5).toLocaleString()} MiB`);
-    assert.equal(index.textContent, "（索引 1 MiB）");
+    assert.equal(bytes.textContent, `${(2.5).toLocaleString()} GiB`);
     assert.equal(directory.textContent, "example/usage-history");
     await page.loadUsageStorage(details);
+    assert.equal(bytes.textContent, "512 MiB");
+    await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, "读取失败");
-    assert.equal(index.textContent, "");
     assert.equal(directory.textContent, "storage unavailable");
     assert.deepEqual(details.dataset, {});
-    assert.deepEqual(requests, ["/settings/usage-history-storage", "/settings/usage-history-storage"]);
+    assert.deepEqual(requests, Array(3).fill("/settings/usage-history-storage"));
   });
 
   it("每个在 Codex 显示的设置项生成一行，文案与绑定都取自清单", async () => {
@@ -3957,7 +3964,12 @@ describe("Codex++ 设置页按设置项清单生成", () => {
         assert.match(row.control, /data-codex-plus-setting="[^"]+"|data-codex-backend-setting="[^"]+"/);
       }
       for (const input of item.codexInputs ?? []) {
-        assert.ok(row.control.includes(`aria-label="${input.label}"`), `${item.key} 缺少行内输入框 ${input.id}`);
+        if (item.key === "usageHistoryEnabled") {
+          assert.ok(html.includes(`for="codex-plus-${input.id}">${input.label}</label>`), `${input.id} 缺少可见标签`);
+          assert.ok(html.includes(`id="codex-plus-${input.id}" name="${input.id}"`), `${input.id} 缺少对应输入框`);
+        } else {
+          assert.ok(row.control.includes(`aria-label="${input.label}"`), `${item.key} 缺少行内输入框 ${input.id}`);
+        }
       }
     }
     // 第一组最前面固定是后端连接状态，它不是设置项。

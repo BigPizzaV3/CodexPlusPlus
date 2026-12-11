@@ -67,10 +67,11 @@ impl Store {
     pub(super) fn open(mut db: Connection) -> Result<Self> {
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        let compactable_metadata = executions::COMPACTABLE_METADATA;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(matches!(version, 0..=2), "unsupported usage index version {version}");
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS token_revision (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 revision INTEGER NOT NULL,
@@ -194,6 +195,9 @@ impl Store {
                 ON execution_observations (is_output, timestamp_ms) WHERE end IS NOT NULL;
              CREATE INDEX IF NOT EXISTS execution_output_time
                 ON execution_observations (timestamp_ms) WHERE is_output = 1;
+             CREATE INDEX IF NOT EXISTS execution_metadata_expiry
+                ON execution_observations (timestamp_ms)
+                WHERE is_output = 0 AND {compactable_metadata};
              CREATE TABLE IF NOT EXISTS execution_process (
                 source_id INTEGER NOT NULL,
                 position INTEGER NOT NULL,
@@ -211,14 +215,28 @@ impl Store {
                 FOREIGN KEY(source_id, position)
                     REFERENCES execution_observations(source_id, position) ON DELETE CASCADE
              ) WITHOUT ROWID, STRICT;
+             CREATE TABLE IF NOT EXISTS execution_daily (
+                day TEXT NOT NULL,
+                session_id INTEGER NOT NULL REFERENCES token_sessions(id),
+                count INTEGER NOT NULL,
+                skill INTEGER NOT NULL,
+                mcp INTEGER NOT NULL,
+                tool INTEGER NOT NULL,
+                partial INTEGER NOT NULL,
+                PRIMARY KEY(day, session_id)
+             ) WITHOUT ROWID, STRICT;
              CREATE TABLE IF NOT EXISTS execution_coverage_start (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 started_at INTEGER
              ) STRICT;
+             CREATE TABLE IF NOT EXISTS execution_evicted (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                through_day TEXT NOT NULL
+             ) STRICT;
              INSERT OR IGNORE INTO execution_coverage_start
                 SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM token_sources)
                     THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) END;",
-        )?;
+        ))?;
         if version == 0 {
             // 已标记截断的旧来源需要重查活动，保留原检查点格式供旧版读取。
             tx.execute(

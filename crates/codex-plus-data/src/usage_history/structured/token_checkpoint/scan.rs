@@ -4,6 +4,7 @@ use super::{
     ingest::SourceReader,
     store::{
         Coverage, Store,
+        executions::CompactionCursor,
     },
 };
 use crate::usage_history::structured::{FileState, discover, discover_directories, index_budget::Budget};
@@ -46,6 +47,7 @@ pub(super) struct Scan {
     maintenance_day: Option<NaiveDate>,
     details_pending: bool,
     activity_pending: bool,
+    execution_cursor: Option<CompactionCursor>,
     observation_cursor: Option<(i64, (i64, i64))>,
 }
 
@@ -83,29 +85,46 @@ impl Scan {
     }
 
     pub(super) fn maintain(&mut self, store: &mut Store, cutoff: NaiveDate) -> anyhow::Result<()> {
+        self.maintain_batch(store, cutoff, RECLAIM_BATCH)?;
+        Ok(())
+    }
+
+    pub(super) fn maintain_batch(
+        &mut self,
+        store: &mut Store,
+        cutoff: NaiveDate,
+        batch: u32,
+    ) -> anyhow::Result<bool> {
         let now = chrono::Local::now().timestamp_millis();
-        store.expire_execution_locators(now, RECLAIM_BATCH)?;
+        store.expire_execution_locators(now, batch)?;
+        store.compact_execution_metadata(now, batch)?;
         if self.maintenance_day.is_none_or(|day| day < cutoff) {
             store.advance_retention(cutoff)?;
             self.maintenance_day = Some(cutoff);
             self.details_pending = true;
             self.activity_pending = true;
+            self.execution_cursor = None;
             self.observation_cursor = Some((0, (0, 0)));
         }
         if self.details_pending {
             self.details_pending =
-                store.reclaim_expired_details(RECLAIM_BATCH)? == RECLAIM_BATCH as usize;
+                store.reclaim_expired_details(batch)? == batch as usize;
         }
+        self.activity_pending |=
+            store.compact_executions(cutoff, &mut self.execution_cursor, batch)? != 0;
         if self.activity_pending {
             self.activity_pending =
-                store.reclaim_expired_activity(cutoff, RECLAIM_BATCH)? == RECLAIM_BATCH as usize;
+                store.reclaim_expired_activity(cutoff, batch)? == batch as usize;
         }
         if let Some(cursor) = &mut self.observation_cursor
-            && !store.reclaim_next_source(cursor, RECLAIM_BATCH)?
+            && !store.reclaim_next_source(cursor, cutoff, batch)?
         {
             self.observation_cursor = None;
         }
-        Ok(())
+        Ok(self.details_pending
+            || self.activity_pending
+            || self.execution_cursor.is_some()
+            || self.observation_cursor.is_some())
     }
 
     pub(super) fn round(

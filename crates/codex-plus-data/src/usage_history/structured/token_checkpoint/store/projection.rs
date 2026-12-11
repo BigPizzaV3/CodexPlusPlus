@@ -11,7 +11,7 @@ use crate::usage_history::structured::{
     unknown_model, unknown_provider, usage_provider,
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -125,6 +125,13 @@ impl DayTotals {
         } else {
             Self::default()
         }
+    }
+
+    fn same_accounting(self, other: Self) -> bool {
+        self.records == other.records
+            && self.counts.0 == other.counts.0
+            && self.unresolved == other.unresolved
+            && self.priceable == other.priceable
     }
 
     pub(in super::super) fn merge(&mut self, other: Self) {
@@ -2104,6 +2111,41 @@ impl Store {
         Ok(next)
     }
 
+    pub(in super::super) fn oldest_detail_day(
+        &self,
+        from: NaiveDate,
+        today: NaiveDate,
+    ) -> Result<Option<NaiveDate>> {
+        let token: Option<String> = self.db.query_row(
+            "SELECT min(day) FROM token_days WHERE day >= ?1 AND day < ?2",
+            params![from.to_string(), today.to_string()],
+            |row| row.get(0),
+        )?;
+        let midnight = |day: NaiveDate| {
+            Local
+                .from_local_datetime(&day.and_time(NaiveTime::MIN))
+                .earliest()
+                .map(|at| at.timestamp_millis())
+                .context("本地日期没有对应的零点")
+        };
+        let execution: Option<i64> = self.db.query_row(
+            "SELECT min(at) FROM (
+                SELECT min(timestamp_ms) AS at FROM execution_observations
+                WHERE is_output = 0 AND timestamp_ms >= ?1 AND timestamp_ms < ?2
+                UNION ALL
+                SELECT min(timestamp_ms) FROM token_activity
+                WHERE timestamp_ms >= ?1 AND timestamp_ms < ?2
+             )",
+            params![midnight(from)?, midnight(today)?],
+            |row| row.get(0),
+        )?;
+        let token = token.map(|day| day.parse::<NaiveDate>()).transpose()?;
+        let execution = execution
+            .map(|at| local_time(at).map(|time| time.date_naive()))
+            .transpose()?;
+        Ok(token.into_iter().chain(execution).min())
+    }
+
     pub(in super::super) fn reclaim_expired_details(&mut self, batch: u32) -> Result<usize> {
         let tx = self
             .db
@@ -2164,30 +2206,39 @@ impl Store {
             [encode_path(source)],
             |row| row.get(0),
         )?;
-        self.reclaim_observations(source_id, after, batch)
+        let (next, removed, _) = self.reclaim_observations(source_id, after, batch)?;
+        Ok((next, removed))
     }
 
     pub(in super::super) fn reclaim_next_source(
         &mut self,
         cursor: &mut (i64, (i64, i64)),
+        cutoff: NaiveDate,
         batch: u32,
     ) -> Result<bool> {
-        let (after_id, after_row) = *cursor;
-        let id = self
-            .db
-            .query_row(
-                "SELECT id FROM token_sources WHERE id > ?1 OR (id = ?1 AND ?2)
-                 ORDER BY id LIMIT 1",
-                params![after_id, after_row != (0, 0)],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(id) = id else {
-            return Ok(false);
-        };
-        let from = if id == after_id { after_row } else { (0, 0) };
-        let (next, _) = self.reclaim_observations(id, from, batch)?;
-        *cursor = (id, next.unwrap_or((0, 0)));
+        let mut remaining = batch;
+        while remaining != 0 {
+            let (after_id, after_row) = *cursor;
+            let id = self
+                .db
+                .query_row(
+                    "SELECT id FROM token_sources
+                     WHERE id >= ?1
+                     AND (json_extract(CAST(checkpoint AS TEXT), '$.token_day_span') IS NULL
+                          OR json_extract(CAST(checkpoint AS TEXT), '$.token_day_span.first') < ?2)
+                     ORDER BY id LIMIT 1",
+                    params![after_id + i64::from(after_row == (0, 0)), cutoff.num_days_from_ce()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else {
+                return Ok(false);
+            };
+            let from = if id == after_id { after_row } else { (0, 0) };
+            let (next, _, scanned) = self.reclaim_observations(id, from, remaining)?;
+            *cursor = (id, next.unwrap_or((0, 0)));
+            remaining -= scanned.max(1);
+        }
         Ok(true)
     }
 
@@ -2196,7 +2247,7 @@ impl Store {
         source_id: i64,
         after: (i64, i64),
         batch: u32,
-    ) -> Result<(Option<(i64, i64)>, usize)> {
+    ) -> Result<(Option<(i64, i64)>, usize, u32)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2212,6 +2263,7 @@ impl Store {
         let mut checkpoint: Checkpoint = serde_json::from_slice(&payload)?;
         let mut next = None;
         let mut expired = Vec::new();
+        let mut scanned = 0;
         {
             // 有序来源保护最新提交中的原生累计基线，其他来源仍保护尾记录。
             let mut query = tx.prepare(
@@ -2236,6 +2288,7 @@ impl Store {
             )?;
             let mut rows = query.query(params![source_id, after.0, after.1, batch])?;
             while let Some(row) = rows.next()? {
+                scanned += 1;
                 let key = (row.get(0)?, row.get(1)?);
                 next = Some(key);
                 let observation: Observation = serde_json::from_slice(row.get_ref(2)?.as_blob()?)?;
@@ -2266,7 +2319,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok((next, expired.len()))
+        Ok((next.filter(|_| scanned == batch), expired.len(), scanned))
     }
 
     pub(in super::super) fn read_committed(
@@ -2795,7 +2848,7 @@ impl Store {
                 "sourceIssues":all.coverage.map(|c| c.issues),
                 "storageBlocked":all.coverage.is_some_and(|c| c.maintenance_blocked),
                 "uncertainCountEvents":all.unresolved,
-                "retentionDays":super::super::runtime::PRECISE_DAYS,
+                "retentionDays":codex_plus_core::settings::default_usage_history_precise_days(),
                 "preciseFrom":(!cutoff.is_empty()).then_some(&cutoff),
             }
         });
@@ -3349,15 +3402,13 @@ impl Store {
         if let Some((key, archive, evidence)) = recovered
             && let Some((start, end)) = bounds
         {
-            let mut observed = BTreeMap::<_, Groups>::new();
+            let mut observed = BTreeMap::<_, Vec<&UsageEvent>>::new();
             let mut affected = HashSet::new();
             for event in &archive.events {
                 observed
                     .entry((event.session.as_str(), event.date))
                     .or_default()
-                    .entry(group_key(event))
-                    .or_default()
-                    .merge(DayTotals::from_event(event));
+                    .push(event);
                 if evidence.is_some_and(|evidence| evidence.contains(event)) {
                     affected.insert((event.session.as_str(), event.date));
                 }
@@ -3373,20 +3424,30 @@ impl Store {
                 if key.session.as_ref().is_some_and(|id| id != &session) {
                     return Ok(());
                 }
-                let mut expected = DayTotals::default();
-                let mut actual = DayTotals::default();
-                let groups = observed.get(&(session.as_str(), date));
-                for group in &summary {
-                    expected.merge(group.totals);
-                }
-                for totals in groups.into_iter().flat_map(BTreeMap::values) {
-                    actual.merge(*totals);
-                }
-                let counts_agree = expected.records == actual.records
-                    && expected.counts.0 == actual.counts.0
-                    && expected.unresolved == actual.unresolved
-                    && expected.priceable == actual.priceable;
-                let groups_agree = groups.is_none_or(|groups| {
+                let events = observed.get(&(session.as_str(), date));
+                let summarize = |as_pending| {
+                    let mut groups = Groups::new();
+                    for event in events.into_iter().flatten() {
+                        let totals = if as_pending
+                            && !event.has_file_baseline
+                            && !event.inherited
+                            && !event.count_uncertain
+                            && !event.count_incomplete
+                            && !event.count_pending
+                            && event.rollout_position.is_some()
+                            && !event.context_conflicts.any()
+                            && event.native_response_id.as_ref().is_some_and(|id| id.full_counts)
+                            && event.last == Some(event.delta)
+                        {
+                            DayTotals { unresolved: 1, ..DayTotals::default() }
+                        } else {
+                            DayTotals::from_event(event)
+                        };
+                        groups.entry(group_key(event)).or_default().merge(totals);
+                    }
+                    groups
+                };
+                let same_groups = |groups: &Groups| {
                     summary.len() == groups.len()
                         && summary.iter().all(|group| {
                             groups
@@ -3397,22 +3458,38 @@ impl Store {
                                     group.conflicts,
                                 ))
                                 .is_some_and(|totals| {
-                                    totals.records == group.totals.records
-                                        && totals.counts.0 == group.totals.counts.0
-                                        && totals.priceable == group.totals.priceable
+                                    totals.same_accounting(group.totals)
                                         && totals.evidence == group.totals.evidence
                                 })
                         })
-                });
+                };
+                let groups = summarize(false);
+                let mut expected = DayTotals::default();
+                let mut actual = DayTotals::default();
+                for group in &summary {
+                    expected.merge(group.totals);
+                }
+                for part in groups.values() {
+                    actual.merge(*part);
+                }
+                let counts_agree = expected.same_accounting(actual);
+                let groups_agree = events.is_none() || same_groups(&groups);
+                // 起始累计的前序片段补齐后，只有能逐组复现旧待确认状态的原生回执可以补计。
+                let settled = !counts_agree && expected.unresolved > actual.unresolved
+                    && same_groups(&summarize(true));
                 if date >= whole_start
                     && date < whole_end
                     && query.turn_id.is_none()
+                    && !settled
                     && (!counts_agree
                         || !groups_agree
                         || !affected.contains(&(session.as_str(), date)))
                 {
                     accumulate_summary(&session, date, &summary);
                     preserved.insert((session.clone(), date));
+                }
+                if settled {
+                    return Ok(());
                 }
                 if !counts_agree {
                     mark_summary(&session, date);
