@@ -4917,8 +4917,8 @@
         height: calc(100vh / var(--codex-plus-zoom, 1) - var(--codex-plus-page-top, 0px) - var(--codex-plus-page-bottom, 0px));
         border-radius: var(--codex-plus-page-radius, 0px) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius, 0px);
         overflow: hidden;
-        /* 功能页属于内容层，浮层和原生侧栏仍按宿主自身的叠层绘制。 */
-        z-index: 1;
+        /* 旧外壳直接挂到 body，保留原来的覆盖层级。 */
+        z-index: 2147482000;
         display: block;
         background: var(--codex-plus-bg-primary, #fff);
         pointer-events: auto;
@@ -4926,8 +4926,17 @@
       }
       .${codexPlusPageClass}[data-codex-plus-workspace-page] {
         position: absolute;
+        /* 原生工作区内只占内容层，浮层由宿主排序。 */
+        z-index: 1;
         width: auto;
         height: auto;
+      }
+      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) [data-app-shell-titlebar] {
+        visibility: visible !important;
+        z-index: 2147482001 !important;
+      }
+      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])):has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
+        z-index: 2147482002 !important;
       }
       /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */
       .codex-plus-rail-tooltip-fallback {
@@ -15124,22 +15133,19 @@
     const entry = codexPlusPageRoute(location);
     const overlay = document.querySelector(`.${codexPlusPageClass}`);
     if (overlay?.dataset.codexPlusRoute === entry) return;
-    if (!entry) {
-      if (overlay) closeCodexPlusPage();
-      return;
-    }
     switch (entry) {
-      case "home": openCodexPlusPage(); break;
-      case "extensions": openCodexPlusModal({ page: true, tab: codexPlusExtensionsTab }); break;
-      case "sponsor": openCodexPlusSponsor(); break;
-      case "tasks": openCodexPlusTaskBoardPage(); break;
-      case "provider": openCodexPlusProviderPage(); break;
-      case "remote": openCodexPlusRemoteControlPage(); break;
-      case "weixin": openCodexPlusWeixinConnectPage(); break;
-      default:
-        if (entry.startsWith("ext:") && openCodexPlusExtensionPage(entry.slice(4))) break;
-        if (overlay) closeCodexPlusPage();
+      case "home": return openCodexPlusPage();
+      case "extensions": return openCodexPlusModal({ page: true, tab: codexPlusExtensionsTab });
+      case "sponsor": return openCodexPlusSponsor();
+      case "tasks": return openCodexPlusTaskBoardPage();
+      case "provider": return openCodexPlusProviderPage();
+      case "remote": return openCodexPlusRemoteControlPage();
+      case "weixin": return openCodexPlusWeixinConnectPage();
     }
+    if (entry?.startsWith("ext:") && openCodexPlusExtensionPage(entry.slice(4))) return;
+    // React 可能已卸载整个工作区，DOM 不在也要清理页面持有的状态。
+    if (overlay || document.documentElement.matches("[data-codex-plus-page-open], [data-codex-plus-page-sidebar]") ||
+        window.__codexPlusExtensionPageCleanup || window.__codexPlusPageLayoutObserver) closeCodexPlusPage();
   }
 
   function returnFromCodexPlusPage() {
@@ -26964,13 +26970,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       case "start": {
         const task = codexPlusTasks().find((item) => item.id === state.selectedId);
         if (!task || button.disabled) return;
+        const page = event.currentTarget;
         // 点按钮时编辑框已失焦保存（或用键盘触发时还在编辑）：等写完，新对话里填的才是最新的标题和正文。
         const editing = document.activeElement;
         if (editing instanceof Element && editing.matches("[data-codex-task-field]")) codexPlusTaskCommitField(editing);
         button.disabled = true;
         await state.lastWrite;
         // Codex 收到链接后会跳到新对话；这里关掉本页，免得盖在输入框上面。
-        if (await codexPlusTaskRun("start", { id: task.id })) closeCodexPlusPage();
+        if (await codexPlusTaskRun("start", { id: task.id }) && page.isConnected) returnFromCodexPlusPage();
         return;
       }
       case "delete": {
@@ -30378,14 +30385,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function openCodexPlusNativePluginMarket() {
-    closeCodexPlusPage();
     clearPluginMarketplaceQueryCache();
     const native = codexPlusNativePluginNavigationEntry();
     if (native && !native.disabled && native.getAttribute("aria-disabled") !== "true") {
       native.click();
+      closeCodexPlusPageAfterNativeNavigation();
       return;
     }
     // 没有可验证的原生入口时打开管理工具，不猜测内部路由或跳转外部浏览器。
+    returnFromCodexPlusPage();
     void postJson("/manager/open", { page: "pluginMarket" });
   }
   async function setCodexGlobalState(key, value) {
@@ -43330,13 +43338,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     window.__codexPlusPageNavigationCloseTimer = null;
     const cleanup = window.__codexPlusExtensionPageCleanup;
     window.__codexPlusExtensionPageCleanup = null;
-    if (typeof cleanup === "function") {
-      cleanup();
-    }
     const railCleanup = window.__codexPlusExtensionRailClickCleanup;
     window.__codexPlusExtensionRailClickCleanup = null;
-    if (typeof railCleanup === "function") {
-      railCleanup();
+    for (const callback of [cleanup, railCleanup]) {
+      try {
+        callback?.();
+      } catch (error) {
+        console.error("Codex++ page cleanup failed", error);
+      }
     }
     window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
     window.__codexPlusPageResizeHandler = null;
@@ -51026,7 +51035,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function dailyUiNavigateToMark(mark) {
-    if (dailyUiMountedThread(currentThreadScroller()) === mark.thread) return true;
+    const scroller = currentThreadScroller();
+    if (dailyUiMountedThread(scroller) === mark.thread && !scroller.closest('[data-app-shell-active-page="false"]')) return true;
     if (mark.host === "local") {
       window.dispatchEvent(new MessageEvent("message", { data: { type: "navigate-to-route", path: `/local/${mark.thread}` } }));
       return true;
@@ -51147,8 +51157,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         actions.append(
           dailyUiButton("打开", () => {
             pendingJump?.();
-            closeCodexPlusPage();
-            if (dailyUiNavigateToMark(mark)) pendingJump = dailyUiScrollToMark(mark, () => { pendingJump = null; });
+            if (!dailyUiNavigateToMark(mark)) {
+              returnFromCodexPlusPage();
+              return;
+            }
+            closeCodexPlusPageAfterNativeNavigation();
+            pendingJump = dailyUiScrollToMark(mark, () => { pendingJump = null; });
           }),
           dailyUiButton("移除", () => { ctx.storage.remove(key); bookmarks(container); }),
         );
@@ -54358,7 +54372,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (mutations.some(({ attributeName, addedNodes }) =>
       attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page" ||
       Array.from(addedNodes).some((node) => node.nodeType === 1 &&
-        (node.matches(codexPlusNativeActivePage) || node.querySelector(codexPlusNativeActivePage))))) {
+        (node.matches(codexPlusNativeActivePage) ||
+          (node.childElementCount > 0 && node.querySelector(codexPlusNativeActivePage)))))) {
       runScanStep(installCodexPlusPageNavigationCloseHandler);
     }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。

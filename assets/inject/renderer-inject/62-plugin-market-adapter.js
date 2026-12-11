@@ -799,13 +799,14 @@
   }
 
   function openCodexPlusNativePluginMarket() {
-    closeCodexPlusPage();
     clearPluginMarketplaceQueryCache();
     const native = codexPlusNativePluginNavigationEntry();
     if (native && !native.disabled && native.getAttribute("aria-disabled") !== "true") {
       native.click();
+      closeCodexPlusPageAfterNativeNavigation();
       return;
     }
     // 没有可验证的原生入口时打开管理工具，不猜测内部路由或跳转外部浏览器。
+    returnFromCodexPlusPage();
     void postJson("/manager/open", { page: "pluginMarket" });
   }

@@ -5156,7 +5156,7 @@ describe("拓展运行时内核", () => {
 describe("功能页与原生弹出层的层级", () => {
   it("功能页留在内容层，不再修改原生弹层的定位容器", async () => {
     const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
-    const page = Number(/z-index: (\d+);\s*display: block;\s*background: var\(--codex-plus-bg-primary/.exec(style)?.[1]);
+    const page = Number(/\[data-codex-plus-workspace-page\] \{[^}]*z-index: (\d+);/.exec(style)?.[1]);
     assert.equal(page, 1);
     assert.doesNotMatch(style, /html\[data-codex-plus-page-open\][^{]*data-radix-popper-content-wrapper/);
   });

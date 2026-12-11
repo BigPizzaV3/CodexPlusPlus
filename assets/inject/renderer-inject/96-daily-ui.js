@@ -173,7 +173,8 @@
   }
 
   function dailyUiNavigateToMark(mark) {
-    if (dailyUiMountedThread(currentThreadScroller()) === mark.thread) return true;
+    const scroller = currentThreadScroller();
+    if (dailyUiMountedThread(scroller) === mark.thread && !scroller.closest('[data-app-shell-active-page="false"]')) return true;
     if (mark.host === "local") {
       window.dispatchEvent(new MessageEvent("message", { data: { type: "navigate-to-route", path: `/local/${mark.thread}` } }));
       return true;
@@ -294,8 +295,12 @@
         actions.append(
           dailyUiButton("打开", () => {
             pendingJump?.();
-            closeCodexPlusPage();
-            if (dailyUiNavigateToMark(mark)) pendingJump = dailyUiScrollToMark(mark, () => { pendingJump = null; });
+            if (!dailyUiNavigateToMark(mark)) {
+              returnFromCodexPlusPage();
+              return;
+            }
+            closeCodexPlusPageAfterNativeNavigation();
+            pendingJump = dailyUiScrollToMark(mark, () => { pendingJump = null; });
           }),
           dailyUiButton("移除", () => { ctx.storage.remove(key); bookmarks(container); }),
         );

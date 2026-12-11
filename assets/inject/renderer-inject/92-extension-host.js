@@ -133,13 +133,14 @@
     window.__codexPlusPageNavigationCloseTimer = null;
     const cleanup = window.__codexPlusExtensionPageCleanup;
     window.__codexPlusExtensionPageCleanup = null;
-    if (typeof cleanup === "function") {
-      cleanup();
-    }
     const railCleanup = window.__codexPlusExtensionRailClickCleanup;
     window.__codexPlusExtensionRailClickCleanup = null;
-    if (typeof railCleanup === "function") {
-      railCleanup();
+    for (const callback of [cleanup, railCleanup]) {
+      try {
+        callback?.();
+      } catch (error) {
+        console.error("Codex++ page cleanup failed", error);
+      }
     }
     window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
     window.__codexPlusPageResizeHandler = null;

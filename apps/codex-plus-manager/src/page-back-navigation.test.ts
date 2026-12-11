@@ -228,6 +228,8 @@ test("the active native memory route is the single source of truth for pages", (
   const extract = (name: string) => source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"))![0];
   let overlay: { dataset: { codexPlusRoute: string } } | null = null;
   let sequence = 0;
+  let closes = 0;
+  let pageState = false;
   let location = { pathname: "/", search: "", key: "initial" };
   const render = (entry: string) => { overlay = { dataset: { codexPlusRoute: entry } }; };
   const messages: { type: string; path?: string }[] = [];
@@ -248,9 +250,10 @@ test("the active native memory route is the single source of truth for pages", (
     URLSearchParams, MessageEvent: class { data: unknown; constructor(_: string, init: { data: unknown }) { this.data = init.data; } },
     window: { location: { origin: "app://-" }, dispatchEvent(event: MessageEvent) { messages.push(event.data); },
       removeEventListener() {} },
-    document: { querySelector: (selector: string) => selector === ".page" ? overlay : marker, removeEventListener() {} },
+    document: { querySelector: (selector: string) => selector === ".page" ? overlay : marker,
+      documentElement: { matches: () => pageState }, removeEventListener() {} },
     codexPlusPageClass: "page",
-    closeCodexPlusPage: () => { overlay = null; },
+    closeCodexPlusPage: () => { closes++; overlay = null; pageState = false; },
     restoreCodexPlusPageBackButton: () => {},
     openCodexPlusPage: () => render("home"), openCodexPlusTaskBoardPage: () => render("tasks"),
     codexPlusExtensionsTab: "extensions", openCodexPlusModal: () => render("extensions"),
@@ -306,7 +309,43 @@ test("the active native memory route is the single source of truth for pages", (
   commit("/Plugins?codexPlusPage=tasks");
   vm.runInContext("returnFromCodexPlusPage()", context);
   assert.equal(messages.at(-1)?.type, "navigate-back");
+  assert.equal(currentEntry(), "tasks", "原生历史提交前不直接拆页");
+  commit("/settings/general-settings");
+  overlay = null;
+  for (const state of ["root", "__codexPlusExtensionPageCleanup", "__codexPlusPageLayoutObserver"]) {
+    const before = closes;
+    pageState = state === "root";
+    if (!pageState) context.window[state] = {};
+    commit("/plugins");
+    assert.equal(closes, before + 1, state);
+    delete context.window[state];
+    commit("/plugins");
+    assert.equal(closes, before + 1, "后续原生扫描不重复清理");
+  }
   assert.match(source, /runScanStep\(installCodexPlusPageNavigationCloseHandler\)/);
-  assert.match(source, /node\.matches\(codexPlusNativeActivePage\) \|\| node\.querySelector\(codexPlusNativeActivePage\)/);
+  assert.match(source, /node\.matches\(codexPlusNativeActivePage\) \|\|\s*\(node\.childElementCount > 0 && node\.querySelector\(codexPlusNativeActivePage\)\)/);
   assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page"\]/);
+});
+
+test("a failing cleanup callback cannot leave the old page active", () => {
+  const calls: unknown[] = [];
+  const cleanupError = new Error("cleanup");
+  const railError = new Error("rail cleanup");
+  const window = {
+    __codexPlusExtensionPageCleanup: () => { throw cleanupError; },
+    __codexPlusExtensionRailClickCleanup: () => { throw railError; },
+    __codexPlusPageLayoutObserver: { disconnect: () => calls.push("disconnect") },
+    removeEventListener() {},
+  };
+  const close = new Function("window", "document", "console", "codexPlusPageClass",
+    "setCodexPlusSidebarNavActive", "restoreCodexPlusPageBackButton", `
+    ${source.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)![0]}
+    return closeCodexPlusPage;
+  `)(window, { querySelectorAll: () => [] }, { error: (_: string, error: Error) => calls.push(error) },
+    "page", (active: boolean) => calls.push(active), () => calls.push("restore"));
+  close();
+  assert.deepEqual(calls, [cleanupError, railError, "disconnect", false, "restore"]);
+  assert.equal(window.__codexPlusExtensionPageCleanup, null);
+  assert.equal(window.__codexPlusExtensionRailClickCleanup, null);
+  assert.equal(window.__codexPlusPageLayoutObserver, null);
 });

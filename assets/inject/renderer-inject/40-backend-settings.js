@@ -3448,22 +3448,19 @@
     const entry = codexPlusPageRoute(location);
     const overlay = document.querySelector(`.${codexPlusPageClass}`);
     if (overlay?.dataset.codexPlusRoute === entry) return;
-    if (!entry) {
-      if (overlay) closeCodexPlusPage();
-      return;
-    }
     switch (entry) {
-      case "home": openCodexPlusPage(); break;
-      case "extensions": openCodexPlusModal({ page: true, tab: codexPlusExtensionsTab }); break;
-      case "sponsor": openCodexPlusSponsor(); break;
-      case "tasks": openCodexPlusTaskBoardPage(); break;
-      case "provider": openCodexPlusProviderPage(); break;
-      case "remote": openCodexPlusRemoteControlPage(); break;
-      case "weixin": openCodexPlusWeixinConnectPage(); break;
-      default:
-        if (entry.startsWith("ext:") && openCodexPlusExtensionPage(entry.slice(4))) break;
-        if (overlay) closeCodexPlusPage();
+      case "home": return openCodexPlusPage();
+      case "extensions": return openCodexPlusModal({ page: true, tab: codexPlusExtensionsTab });
+      case "sponsor": return openCodexPlusSponsor();
+      case "tasks": return openCodexPlusTaskBoardPage();
+      case "provider": return openCodexPlusProviderPage();
+      case "remote": return openCodexPlusRemoteControlPage();
+      case "weixin": return openCodexPlusWeixinConnectPage();
     }
+    if (entry?.startsWith("ext:") && openCodexPlusExtensionPage(entry.slice(4))) return;
+    // React 可能已卸载整个工作区，DOM 不在也要清理页面持有的状态。
+    if (overlay || document.documentElement.matches("[data-codex-plus-page-open], [data-codex-plus-page-sidebar]") ||
+        window.__codexPlusExtensionPageCleanup || window.__codexPlusPageLayoutObserver) closeCodexPlusPage();
   }
 
   function returnFromCodexPlusPage() {

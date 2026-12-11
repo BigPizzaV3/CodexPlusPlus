@@ -479,9 +479,9 @@ it("replaces version 31 styles with bounded panel geometry and keeps reinjection
   assert.match(pageRules, /bottom: var\(--codex-plus-page-bottom, 0px\)/);
   assert.match(pageRules, /border-radius: var\(--codex-plus-page-radius, 0px\) var\(--codex-plus-page-radius-end, var\(--codex-plus-page-radius, 0px\)\)/);
   assert.match(pageRules, /height: calc\(100vh \/ var\(--codex-plus-zoom, 1\) - var\(--codex-plus-page-top, 0px\) - var\(--codex-plus-page-bottom, 0px\)\)/);
-  // 工作区内的页面保持内容层，不需要抬高原生标题栏。
-  assert.match(pageRules, /z-index: 1;/);
-  assert.match(existing!.textContent!, /\.codex-plus-page-overlay\[data-codex-plus-workspace-page\] \{\s*position: absolute;\s*width: auto;\s*height: auto;/);
+  // 只有旧外壳的 body 覆盖页沿用旧层级。
+  assert.match(pageRules, /z-index: 2147482000;/);
+  assert.match(existing!.textContent!, /\.codex-plus-page-overlay\[data-codex-plus-workspace-page\] \{[^}]*position: absolute;[^}]*z-index: 1;\s*width: auto;\s*height: auto;/);
   // Chromium 把写出来的 none 算成 no-drag（会盖掉标题栏拖动区），必须用 initial。
   assert.match(existing!.textContent!, /\[data-codex-plus-titlebar="inset"\] > \.codex-plus-modal-content \{\s*-webkit-app-region: initial;/);
   assert.doesNotMatch(existing!.textContent!, /-webkit-app-region: none/);
@@ -500,7 +500,7 @@ it("replaces version 31 styles with bounded panel geometry and keeps reinjection
   assert.match(floating, /visibility: hidden;\s*pointer-events: none;/);
   assert.match(existing!.textContent!, /\[data-codex-plus-sidebar="floating"\]\[data-codex-plus-nav-peek="true"\] \.codex-plus-modal-content > \.codex-plus-page-layout > \.codex-plus-page-nav \{\s*opacity: 1;\s*transform: none;\s*visibility: visible;\s*pointer-events: auto;/);
   // 原生自己的悬浮侧栏按宿主层级绘制。
-  assert.doesNotMatch(existing!.textContent!, /aside\.app-shell-left-panel \{\s*z-index: 2147482002/);
+  assert.match(existing!.textContent!, /html:has\(body > \.codex-plus-page-overlay:not\(\[data-codex-plus-workspace-page\]\)\):has\([^{}]+\) aside\.app-shell-left-panel \{\s*z-index: 2147482002/);
   assert.match(existing!.textContent!, /\[data-codex-plus-surface="native"\] \{\s*--codex-plus-bg-primary: var\(--codex-plus-shell-surface\) !important;\s*--codex-plus-settings-page-bg: var\(--codex-plus-shell-surface\) !important;\s*--codex-plus-nav-bg: var\(--codex-plus-shell-surface\) !important;/);
   const modalRules = existing!.textContent!.match(/\.codex-plus-modal-overlay\s*\{([^}]+)\}/)![1];
   assert.match(modalRules, /height: calc\(100vh \/ var\(--codex-plus-zoom, 1\)\)/);

@@ -175,7 +175,7 @@ test("交给 Codex：开始按钮走 core 的 start，对话行跳到那条对�
   const page = await read(shardPath);
   const core = await read("../../../crates/codex-plus-core/src/task_board.rs");
   assert.ok(core.includes(`"start" =>`), "后端有 start 动作");
-  assert.match(page, /codexPlusTaskRun\("start", \{ id: task\.id \}\)\) closeCodexPlusPage\(\);/, "开始成功后关掉本页，露出 Codex 的新对话");
+  assert.match(page, /codexPlusTaskRun\("start", \{ id: task\.id \}\) && page\.isConnected\) returnFromCodexPlusPage\(\);/, "开始成功且仍停留在该页时才退出功能页路由");
   assert.match(page, /await state\.lastWrite;/, "等失焦保存写完，新对话里是最新的标题和正文");
   assert.match(page, /type: "navigate-to-route", path: `\/local\/\$\{threadId\}`/);
   assert.match(page, /JSON\.stringify\(\[data\.tasks, data\.runs\]\)/, "定时重读也比对对话进展");

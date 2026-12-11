@@ -18,7 +18,8 @@
     if (mutations.some(({ attributeName, addedNodes }) =>
       attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page" ||
       Array.from(addedNodes).some((node) => node.nodeType === 1 &&
-        (node.matches(codexPlusNativeActivePage) || node.querySelector(codexPlusNativeActivePage))))) {
+        (node.matches(codexPlusNativeActivePage) ||
+          (node.childElementCount > 0 && node.querySelector(codexPlusNativeActivePage)))))) {
       runScanStep(installCodexPlusPageNavigationCloseHandler);
     }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
