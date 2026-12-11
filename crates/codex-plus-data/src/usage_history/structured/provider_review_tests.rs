@@ -102,6 +102,69 @@ fn pending_scan_accepts_a_unique_delayed_terminal_without_retries() {
 }
 
 #[test]
+fn exact_terminal_survives_gateway_completion_log_lag() -> anyhow::Result<()> {
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let root = tempfile::tempdir()?;
+    let mut disk = provider_cache::ProviderCache::default();
+    disk.open(root.path(), cutoff)?;
+    let mut original = event(at);
+    original.last = Some(original.delta);
+    original.terminal_response = Some("response-a".into());
+    let mut proof = request(at);
+    proof.timestamp_ms = at + 2_510;
+    proof.final_response_id = original.terminal_response.as_deref().map(str::to_owned);
+    proof.final_response_evidence = Some("final-response-v1".into());
+    disk.capture_proxy(std::slice::from_ref(&proof))?;
+
+    let resolve = |event: &UsageEvent| {
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal {
+            id,
+            delayed_at: None,
+            exact_observation: Some(event.original_id),
+        }))
+    };
+    let scope = AttributionScope {
+        targets: 0..1,
+        gateway_blocked: false,
+        native_blocked: true,
+        paired_only: true,
+        resolve_terminal: Some(&resolve),
+    };
+    let mut competitor = proof.clone();
+    competitor.id = "other-request".into();
+    competitor.relay_id = "other-supplier".into();
+    competitor.final_response_id = Some("other-response".into());
+    for same_response in [None, Some(false), Some(true)] {
+        // Reopen with the retained proof before adding a competing request with the same counts.
+        if let Some(same_response) = same_response {
+            if same_response {
+                competitor.id = "conflicting-request".into();
+                competitor.final_response_id.clone_from(&proof.final_response_id);
+            }
+            disk.capture_proxy(std::slice::from_ref(&competitor))?;
+            drop(disk);
+            disk = provider_cache::ProviderCache::default();
+            disk.open(root.path(), cutoff)?;
+        }
+        let mut cache = RequestEvidenceCache::default();
+        cache.restore_verified(disk.load_verified(cutoff)?);
+        let mut rows = [original.clone()];
+        cache.supplement_captured_scoped(&rows, &BTreeMap::new(), &disk, Some(&scope));
+        cache.attribute_with_cache_scoped(
+            &mut rows, &mut BTreeMap::new(), &BTreeMap::new(), &disk, Some(&scope),
+        );
+        let accepted = same_response != Some(true);
+        assert_eq!(rows[0].provider_source.as_deref(), accepted.then_some("request-log-exact"), "{same_response:?}");
+        assert_eq!(rows[0].provider, if accepted { "supplier-a" } else { "" });
+        assert_eq!((rows[0].delta, rows[0].total), (original.delta, original.total));
+        assert_eq!(cache.verified[&original.id].rejected, !accepted);
+        disk.save(&cache.verified, &BTreeMap::new())?;
+    }
+    Ok(())
+}
+
+#[test]
 fn uncovered_legacy_window_keeps_accepted_proof_but_never_confirms_new_counts() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let at = Local::now().timestamp_millis() - 600_000;

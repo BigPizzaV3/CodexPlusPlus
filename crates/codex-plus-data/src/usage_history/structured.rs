@@ -1261,6 +1261,12 @@ impl RequestEvidenceCache {
         let mut delayed_supplier_lookup_failed = false;
         let mut missing_names = HashSet::new();
         let mut supplier_fallbacks = Vec::new();
+        // 原生计数可先于网关完成日志；只在复核同一终态 ID 时使用精确匹配窗口。
+        let paired_in_window = |request: &RequestEvidence, at: i64, lookback: i64| {
+            request.started_at_ms <= at
+                && (-REQUEST_MATCH_WINDOW_MS..=lookback)
+                    .contains(&at.saturating_sub(request.timestamp_ms))
+        };
         let targets = scope.map_or(0..events.len(), |scope| scope.targets.clone());
         for (index, (event, evidence)) in events.iter_mut().zip(&event_keys).enumerate()
             .skip(targets.start).take(targets.len())
@@ -1460,8 +1466,7 @@ impl RequestEvidenceCache {
                                 && request.final_response_id.as_deref() == Some(&*native.id)
                                 && request.final_response_evidence.as_deref() == Some("final-response-v1")
                                 && request.valid_request_counts()
-                                && request.started_at_ms <= *at
-                                && request.timestamp_ms <= at.saturating_add(REQUEST_MATCH_WINDOW_MS))
+                                && paired_in_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS))
                                 .then_some(i)
                         })
                     });
@@ -1536,7 +1541,7 @@ impl RequestEvidenceCache {
                         || event.session != request.thread_id
                         || request.final_response_evidence.as_deref() != Some("final-response-v1")
                         || !request.valid_request_counts()
-                        || !live_receipts::within_receipt_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS)
+                        || !paired_in_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS)
                         || repeated_response_ids.contains(final_id)
                         || (request.timestamp_ms.abs_diff(*at) > REQUEST_MATCH_WINDOW_MS as u64
                             && requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
@@ -1635,7 +1640,7 @@ impl RequestEvidenceCache {
                     || request.final_response_evidence.as_deref() != Some("final-response-v1")
                     || request.final_response_id.as_deref() != Some(response)
                     || !request.valid_request_counts()
-                    || !live_receipts::within_receipt_window(request, *at, REQUEST_MATCH_WINDOW_MS)
+                    || !paired_in_window(request, *at, REQUEST_MATCH_WINDOW_MS)
                     || !event.last.is_some_and(|last| last.cached_known && last.same_counts(event.delta))
                     || requests.iter().chain(&self.records).chain(&self.context_records).any(|other| {
                         other.id != request.id && other.final_response_id.as_deref() == Some(response)
@@ -2754,7 +2759,7 @@ fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
 }
 
 pub(super) fn sync_provider_capture(home: &Path, settings: &Path) -> anyhow::Result<()> {
-    if read_history_settings(settings)?.enabled {
+    if read_history_enabled(settings)? {
         ensure_provider_capture(home, settings)?;
     } else {
         clear(home);
@@ -2797,31 +2802,34 @@ pub(super) fn clear(home: &Path) {
     drop(homes);
 }
 
-#[derive(Deserialize)]
-struct HistorySettings {
-    #[serde(rename = "usageHistoryEnabled", default)]
-    enabled: bool,
-    #[serde(rename = "usageExecutionDetailEnabled", default)]
-    execution_detail_enabled: bool,
-}
+fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct UsagePermissions {
+        usage_history_enabled: bool,
+        usage_execution_detail_enabled: bool,
+    }
 
-fn read_history_settings(settings: &Path) -> anyhow::Result<HistorySettings> {
     let file = File::open(settings)?;
     anyhow::ensure!(file.metadata()?.is_file(), "用量设置路径不是文件");
-    Ok(serde_json::from_reader(BufReader::new(file))?)
+    let grants: UsagePermissions = serde_json::from_reader(BufReader::new(file))?;
+    Ok(grants.usage_history_enabled && grants.usage_execution_detail_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
-    match read_history_settings(settings) {
-        Ok(settings) if settings.enabled => return Ok(()),
-        Ok(_) => {}
+    match read_history_enabled(settings) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
         Err(error) if error.downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
         Err(error) => {
             return Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}));
         }
     }
-    Err(json!({"status":"unavailable","complete":false,"enabled":false}))
+    Err(json!({
+        "status":"unavailable","complete":false,"enabled":false,"permission":"history",
+        "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
+    }))
 }
 
 fn evict_idle(home: &Path, cache: &Arc<Mutex<Cache>>) -> bool {
@@ -2910,19 +2918,7 @@ pub(super) fn query_execution_detail(home: &Path, request: &Value) -> Value {
 }
 
 fn query_execution_detail_with_settings(home: &Path, request: &Value, settings: &Path) -> Value {
-    let require_detail = || match read_history_settings(settings) {
-        Ok(grants) if grants.enabled && grants.execution_detail_enabled => Ok(()),
-        Ok(grants) if grants.enabled => Err(json!({
-            "status":"unavailable","enabled":false,"permission":"execution-detail",
-            "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
-        })),
-        Ok(_) => Err(json!({
-            "status":"unavailable","enabled":false,"permission":"history",
-            "message":"请在「设置 → 拓展权限」开启「本机用量历史」",
-        })),
-        Err(error) => Err(json!({"status":"unavailable","message":error.to_string()})),
-    };
-    if let Err(denied) = require_detail() {
+    if let Err(denied) = require_history_enabled(settings) {
         return denied;
     }
     let request = match token_checkpoint::DetailQuery::parse(request) {
@@ -2931,7 +2927,7 @@ fn query_execution_detail_with_settings(home: &Path, request: &Value, settings: 
     };
     let storage = provider_cache::storage_dir(home, settings);
     let response = token_checkpoint::read_execution_detail(&storage, home, &request);
-    match require_detail() {
+    match require_history_enabled(settings) {
         Ok(()) => response,
         Err(denied) => denied,
     }
