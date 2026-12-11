@@ -1980,6 +1980,8 @@ fn responses_to_chat_completions_with_context(
         }
     }
 
+    apply_chat_response_format(&mut result, &body, model);
+
     for key in EXTRA_CHAT_PASSTHROUGH_FIELDS {
         if *key == "stream_options" && result.get("stream_options").is_some() {
             continue;
@@ -1990,6 +1992,117 @@ fn responses_to_chat_completions_with_context(
     }
 
     Ok(result)
+}
+
+/// 把 Responses API 的 `text.format`（如 Codex 26.1201+ 起名/摘要请求必带的 `json_schema`）
+/// 映射到 Chat Completions 的 `response_format`（#3640）。
+///
+/// DeepSeek 官方 `/chat/completions` 不支持 `response_format.type = "json_schema"`，
+/// 只认 `json_object` 且要求消息体包含 `json` 字样：这里自动降级为 `json_object`，
+/// 并把 JSON Schema 约束拼进开头 system 消息，保证上游稳定吐出合法结构化 JSON。
+fn apply_chat_response_format(result: &mut Value, body: &Value, model: &str) {
+    if body.get("response_format").is_some() || result.get("response_format").is_some() {
+        return;
+    }
+    let Some(format) = body.pointer("/text/format").and_then(Value::as_object) else {
+        return;
+    };
+    let kind = format
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_deepseek = model.to_ascii_lowercase().contains("deepseek");
+
+    match kind {
+        "json_object" => {
+            result["response_format"] = json!({ "type": "json_object" });
+            if is_deepseek && !chat_messages_mention_json(result) {
+                append_chat_system_instruction(result, "Output a valid JSON object.");
+            }
+        }
+        "json_schema" => {
+            let Some(schema) = format.get("schema") else {
+                return;
+            };
+            if is_deepseek {
+                result["response_format"] = json!({ "type": "json_object" });
+                let schema_text = serde_json::to_string(schema).unwrap_or_default();
+                append_chat_system_instruction(
+                    result,
+                    &format!(
+                        "Output ONLY a valid JSON object strictly conforming to this JSON Schema (no markdown fences or extra text):\n{schema_text}"
+                    ),
+                );
+            } else {
+                let mut json_schema = serde_json::Map::new();
+                let name = format
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("response_schema");
+                json_schema.insert("name".to_string(), json!(name));
+                json_schema.insert("schema".to_string(), schema.clone());
+                if let Some(strict) = format.get("strict").and_then(Value::as_bool) {
+                    json_schema.insert("strict".to_string(), json!(strict));
+                }
+                if let Some(description) = format
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    json_schema.insert("description".to_string(), json!(description));
+                }
+                result["response_format"] = json!({
+                    "type": "json_schema",
+                    "json_schema": Value::Object(json_schema),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn chat_messages_mention_json(result: &Value) -> bool {
+    let Some(messages) = result.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages.iter().any(|message| match message.get("content") {
+        Some(Value::String(text)) => text.to_ascii_lowercase().contains("json"),
+        Some(Value::Array(parts)) => parts.iter().any(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.to_ascii_lowercase().contains("json"))
+        }),
+        _ => false,
+    })
+}
+
+fn append_chat_system_instruction(result: &mut Value, instruction: &str) {
+    let Some(messages) = result.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(first) = messages.first_mut()
+        && first.get("role").and_then(Value::as_str) == Some("system")
+    {
+        match first.get_mut("content") {
+            Some(Value::String(text)) => {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(instruction);
+                return;
+            }
+            Some(Value::Array(parts)) => {
+                parts.push(json!({ "type": "text", "text": instruction }));
+                return;
+            }
+            _ => {}
+        }
+    }
+    messages.insert(0, json!({ "role": "system", "content": instruction }));
 }
 
 fn prompt_prefix_stabilizer_enabled(relay: &crate::settings::RelayProfile) -> bool {
@@ -13709,6 +13822,91 @@ mod response_compatibility_tests {
         }));
         assert_eq!(compacted["tools"], json!([]));
         assert!(compacted.get("tool_choice").is_none(), "空 tools 的压缩请求不应再带 tool_choice：{compacted}");
+    }
+
+    #[test]
+    fn responses_to_chat_maps_text_format_json_schema_and_deepseek_fallback() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "description": { "type": "string" }
+            },
+            "required": ["title", "description"],
+            "additionalProperties": false
+        });
+        let make_req = |model: &str, text_format: Value| {
+            json!({
+                "model": model,
+                "instructions": "Be helpful.",
+                "input": [{ "type": "message", "role": "user", "content": "Generate a title" }],
+                "text": { "format": text_format }
+            })
+        };
+
+        // 标准 Chat 上游透传 response_format.type = json_schema。
+        let standard = responses_to_chat_completions(make_req(
+            "gpt-5.4-mini",
+            json!({
+                "type": "json_schema",
+                "name": "codex_output_schema",
+                "strict": true,
+                "schema": schema
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            standard["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "codex_output_schema",
+                    "strict": true,
+                    "schema": schema
+                }
+            })
+        );
+
+        // DeepSeek 降级为 json_object，并把 JSON Schema 约束附加到开头 system 消息。
+        let deepseek = responses_to_chat_completions(make_req(
+            "deepseek-v4-flash",
+            json!({
+                "type": "json_schema",
+                "name": "codex_output_schema",
+                "strict": true,
+                "schema": schema
+            }),
+        ))
+        .unwrap();
+        assert_eq!(deepseek["response_format"], json!({ "type": "json_object" }));
+        let sys_content = deepseek["messages"][0]["content"].as_str().unwrap();
+        assert!(sys_content.contains("Be helpful."));
+        assert!(sys_content.contains("JSON Schema"));
+        assert!(sys_content.contains("\"title\""));
+        assert!(sys_content.contains("\"description\""));
+
+        // json_object 直接映射，且 DeepSeek 无 json 字样时自动补齐。
+        let deepseek_obj = responses_to_chat_completions(make_req(
+            "deepseek-chat",
+            json!({ "type": "json_object" }),
+        ))
+        .unwrap();
+        assert_eq!(deepseek_obj["response_format"], json!({ "type": "json_object" }));
+        assert!(
+            deepseek_obj["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("json")
+        );
+
+        // text 类型不额外下发 response_format。
+        let plain = responses_to_chat_completions(make_req(
+            "gpt-5.4-mini",
+            json!({ "type": "text" }),
+        ))
+        .unwrap();
+        assert!(plain.get("response_format").is_none());
     }
 
     #[test]

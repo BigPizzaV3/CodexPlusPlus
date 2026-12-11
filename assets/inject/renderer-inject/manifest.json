@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4452
+      "lines": 4454
     },
     {
       "name": "20-menu.js",
@@ -268,7 +268,7 @@
     {
       "name": "96-composer-helpers.js",
       "description": "提示词增强快捷键（Mod+Shift+E，#3381）与斜杠命令触发 Skills（#3232）",
-      "lines": 231
+      "lines": 322
     },
     {
       "name": "96-dsh-client.js",
