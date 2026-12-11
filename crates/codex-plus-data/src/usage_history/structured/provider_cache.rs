@@ -20,6 +20,8 @@ struct ProxyObservationExtra {
     final_response_id: Option<String>,
     cached_tokens: Option<u64>,
     cached_tokens_known: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
 }
 
 fn apply_proxy_extra(row: &mut RequestEvidence, data: Option<&str>) -> anyhow::Result<()> {
@@ -29,7 +31,11 @@ fn apply_proxy_extra(row: &mut RequestEvidence, data: Option<&str>) -> anyhow::R
         if let Some(usage) = &mut row.usage {
             usage.cached_tokens = extra.cached_tokens;
             usage.cached_tokens_known = extra.cached_tokens_known;
-        } else if extra.cached_tokens.is_some() || extra.cached_tokens_known.is_some() {
+            usage.reasoning_tokens = extra.reasoning_tokens;
+        } else if extra.cached_tokens.is_some()
+            || extra.cached_tokens_known.is_some()
+            || extra.reasoning_tokens.is_some()
+        {
             anyhow::bail!("proxy cache counts without usage");
         }
     }
@@ -775,6 +781,7 @@ impl ProviderCache {
                             final_response_id: extra.final_response_id.clone(),
                             cached_tokens: extra.usage.and_then(|u| u.cached_tokens),
                             cached_tokens_known: extra.usage.and_then(|u| u.cached_tokens_known),
+                            reasoning_tokens: extra.usage.and_then(|u| u.reasoning_tokens),
                         })?;
                         writes += save_extra.execute(params![row.id, data])?;
                     }

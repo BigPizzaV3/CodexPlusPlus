@@ -559,7 +559,8 @@ mod backend_recovery_tests {
                 "statusCode": 200,
                 "startedAtMs": at - 100, "timestampMs": at,
                 "attempts": 1, "autoRetries": 0, "appendedAtMs": at + index,
-                "usage": {"inputTokens": 100, "outputTokens": 10, "cachedTokens": 20, "cachedTokensKnown": true},
+                "usage": {"inputTokens": 100, "outputTokens": 10, "cachedTokens": 20, "cachedTokensKnown": true,
+                          "reasoningTokens": if interrupted { 7 } else { 9 }},
                 "displayOnly": padding
             });
             writeln!(log, "{row}").unwrap();
@@ -593,8 +594,25 @@ mod backend_recovery_tests {
         assert_eq!(interrupted.relay_id, "supplier-a");
         assert_eq!(interrupted.usage.unwrap().input_tokens, Some(100));
         assert_eq!(interrupted.usage.unwrap().output_tokens, Some(10));
+        assert_eq!(interrupted.usage.unwrap().reasoning_tokens, Some(7));
         assert_eq!(interrupted.known_cached(), Some(20));
         assert!(!interrupted.valid_capture(), "metered failure is not a successful receipt");
+        let completed = saved.rows.iter().find(|row| row.id == "request-1").unwrap();
+        assert_eq!(completed.usage.unwrap().reasoning_tokens, Some(9));
+        assert!(completed.valid_capture());
+        let old = completed.legacy_projection();
+        assert_eq!(old.usage.unwrap().reasoning_tokens, None);
+        let enriched = old.merge_observation(completed).unwrap();
+        assert_eq!(enriched.usage.unwrap().reasoning_tokens, Some(9));
+        assert_eq!(enriched.known_cached(), completed.known_cached());
+        let mut partial = serde_json::to_value(completed).unwrap();
+        partial["usage"]["reasoningTokens"] = json!(0);
+        let partial = serde_json::from_value::<RequestEvidence>(partial).unwrap();
+        assert_eq!(partial.usage.unwrap().reasoning_tokens, None);
+        assert!(completed.merge_observation(&partial).unwrap().as_ref() == completed);
+        let mut conflict = completed.clone();
+        conflict.usage.as_mut().unwrap().reasoning_tokens = Some(8);
+        assert!(completed.merge_observation(&conflict).is_none());
     }
 
     #[test]

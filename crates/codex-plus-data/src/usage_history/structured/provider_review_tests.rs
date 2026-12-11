@@ -56,6 +56,7 @@ fn request(at: i64) -> RequestEvidence {
             output_tokens: Some(10),
             cached_tokens: Some(20),
             cached_tokens_known: None,
+            reasoning_tokens: None,
         }),
         agent: String::new(),
     }

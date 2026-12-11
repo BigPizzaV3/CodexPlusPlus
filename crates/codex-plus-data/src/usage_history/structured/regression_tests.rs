@@ -1994,6 +1994,7 @@ fn request() -> RequestEvidence {
             output_tokens: Some(10),
             cached_tokens: Some(20),
             cached_tokens_known: None,
+            reasoning_tokens: None,
         }),
         agent: String::new(),
     }
@@ -4241,6 +4242,7 @@ fn fallback_merged_receipt_requires_each_original_request_to_match() {
         output_tokens: Some(5),
         cached_tokens: Some(10),
         cached_tokens_known: None,
+        reasoning_tokens: None,
     });
     let mut second = first.clone();
     second.id = "request-2".into();

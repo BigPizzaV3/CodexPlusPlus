@@ -148,6 +148,15 @@ struct RequestEvidenceUsage {
     cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cached_tokens_known: Option<bool>,
+    #[serde(deserialize_with = "observed_reasoning", skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
+}
+
+fn observed_reasoning<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    // 网关也用 0 表示上游未提供推理计数。
+    Ok(Option::<u64>::deserialize(deserializer)?.filter(|&count| count > 0))
 }
 
 #[derive(Clone, Hash, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -287,6 +296,7 @@ impl RequestEvidence {
         projection.final_response_id = None;
         if let Some(usage) = &mut projection.usage {
             usage.cached_tokens_known = None;
+            usage.reasoning_tokens = None;
         }
         projection
     }
@@ -302,7 +312,7 @@ impl RequestEvidence {
             .then_some(cached)
     }
 
-    // 同一次完成请求跨格式重读：只补缺失的回执和缓存计数，不覆盖已知证据。
+    // 同一次完成请求跨格式重读：只补缺失的回执和附加计数，不覆盖已知证据。
     fn merge_observation<'a>(&'a self, other: &Self) -> Option<std::borrow::Cow<'a, Self>> {
         use std::borrow::Cow;
         if !self.valid_observation()
@@ -331,13 +341,28 @@ impl RequestEvidence {
         {
             return None;
         }
-        let (left, right) = (self.known_cached(), other.known_cached());
-        if left.zip(right).is_some_and(|(a, b)| a != b) {
-            return None;
-        }
         let mut merged = Cow::Borrowed(self);
-        if left.is_none() && right.is_some() {
-            merged.to_mut().usage = other.usage;
+        if let (Some(saved), Some(incoming)) = (self.usage, other.usage) {
+            let (left, right) = (self.known_cached(), other.known_cached());
+            if left.zip(right).is_some_and(|(a, b)| a != b)
+                || saved
+                    .reasoning_tokens
+                    .zip(incoming.reasoning_tokens)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return None;
+            }
+            let usage = RequestEvidenceUsage {
+                reasoning_tokens: saved.reasoning_tokens.or(incoming.reasoning_tokens),
+                ..if left.is_none() && right.is_some() {
+                    incoming
+                } else {
+                    saved
+                }
+            };
+            if usage != saved {
+                merged.to_mut().usage = Some(usage);
+            }
         }
         if self.final_response_id.is_none() && other.final_response_id.is_some() {
             merged
@@ -419,6 +444,7 @@ impl RequestEvidence {
             output_tokens: Some(output),
             cached_tokens,
             cached_tokens_known,
+            ..
         } = usage
         else {
             return false;
