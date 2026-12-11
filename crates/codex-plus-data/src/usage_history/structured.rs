@@ -872,27 +872,7 @@ impl RequestEvidenceCache {
         cache: &provider_cache::ProviderCache,
         scope: Option<&AttributionScope>,
     ) -> Value {
-        let checked = cache.rejected_proxy_ids(
-            self.records
-                .iter()
-                .chain(&self.context_records)
-                .chain(self.verified.values().map(|saved| &saved.request)),
-        );
-        self.captured_id_check_error = self.captured_coverage_error.clone();
-        match checked {
-            Ok(rejected) => self.captured_rejected = rejected,
-            Err(error) => {
-                self.captured_id_check_error = Some(format!("validate rejected request IDs: {error:#}"));
-                self.captured_rejected.clear();
-            }
-        }
-        if self.captured_id_check_error.is_none()
-            && let Some(scope) = scope
-            && let Err(error) = self.attribute_delayed_terminals(events, names, cache, scope)
-        {
-            self.captured_id_check_error = Some(format!("validate delayed terminal proof: {error:#}"));
-        }
-        self.attribute_scoped(events, names, aliases, scope, scope.is_none().then_some(cache))
+        self.attribute_scoped(events, names, aliases, scope, Some(cache))
     }
 
     fn attribute_delayed_terminals(
@@ -940,9 +920,13 @@ impl RequestEvidenceCache {
                         && (!event.delta.cached_known || request.known_cached()
                             .is_none_or(|cached| cached == event.delta.cached_input_tokens))
                 })
-                || claims.any(|other| request.merge_observation(other).is_none())
-                || self.context_records.iter()
-                    .filter(|other| other.final_response_id.as_deref() == Some(&*id))
+                || claims
+                    .chain(self.context_records.iter().filter(|other| {
+                        other.id == request.id || other.final_response_id.as_deref() == Some(&*id)
+                    }))
+                    .chain(self.verified.values().map(|saved| &saved.request).filter(|other| {
+                        other.id == request.id || other.final_response_id.as_deref() == Some(&*id)
+                    }))
                     .any(|other| request.merge_observation(other).is_none())
                 || self.captured_rejected.contains(&request.id)
                 || !cache.rejected_proxy_ids_read_only(std::iter::once(request))?.is_empty()
@@ -978,6 +962,77 @@ impl RequestEvidenceCache {
             FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1,
         };
         let aliases = RequestSessionAliases::new(aliases);
+        // 按窗口复核计数，但相同请求或终态 ID 的历史声明仍参与冲突检查。
+        let scoped_ids = scope.map(|_| {
+            let event_ids: HashSet<_> = events.iter().map(|event| event.id).collect();
+            let sessions: HashSet<_> = events
+                .iter()
+                .filter_map(|event| aliases.resolve(&event.session))
+                .collect();
+            let mut times = events.iter().filter_map(|event| {
+                DateTime::parse_from_rfc3339(&event.timestamp)
+                    .ok()
+                    .map(|at| at.timestamp_millis())
+            });
+            let (first, last) = times.next().map_or((0, 0), |at| {
+                times.fold((at, at), |(first, last), at| (first.min(at), last.max(at)))
+            });
+            let window = first.saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
+                ..=last.saturating_add(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            let mut ids = self.records
+                .iter()
+                .chain(&self.context_records)
+                .map(|request| request.id.clone())
+                .chain(self.verified.iter()
+                    .filter(|(id, saved)| {
+                        event_ids.contains(*id)
+                            || window.contains(&saved.request.timestamp_ms)
+                                && aliases.resolve(&saved.request.thread_id)
+                                    .is_some_and(|session| sessions.contains(&session))
+                    })
+                    .map(|(_, saved)| saved.request.id.clone()))
+                .collect::<HashSet<_>>();
+            let responses: HashSet<_> = self.records
+                .iter()
+                .chain(&self.context_records)
+                .chain(self.verified.values()
+                    .filter(|saved| ids.contains(&saved.request.id))
+                    .map(|saved| &saved.request))
+                .filter_map(|request| request.final_response_id.as_deref())
+                .chain(events.iter().filter_map(|event| event.native_response_id.as_ref().map(|native| &*native.id)))
+                .chain(events.iter().filter_map(|event| event.terminal_response.as_deref()))
+                .collect();
+            ids.extend(self.verified.values()
+                .filter(|saved| saved.request.final_response_id
+                    .as_deref()
+                    .is_some_and(|id| responses.contains(id)))
+                .map(|saved| saved.request.id.clone()));
+            ids
+        });
+        let relevant = |saved: &VerifiedAttribution| {
+            scoped_ids.as_ref().is_none_or(|ids| ids.contains(&saved.request.id))
+        };
+        if let Some(cache) = cache {
+            let checked = cache.rejected_proxy_ids(self.records
+                .iter()
+                .chain(&self.context_records)
+                .chain(self.verified.values().filter(|saved| relevant(saved))
+                    .map(|saved| &saved.request)));
+            self.captured_id_check_error = self.captured_coverage_error.clone();
+            match checked {
+                Ok(rejected) => self.captured_rejected = rejected,
+                Err(error) => {
+                    self.captured_id_check_error = Some(format!("validate rejected request IDs: {error:#}"));
+                    self.captured_rejected.clear();
+                }
+            }
+            if self.captured_id_check_error.is_none()
+                && let Some(scope) = scope
+                && let Err(error) = self.attribute_delayed_terminals(events, names, cache, scope)
+            {
+                self.captured_id_check_error = Some(format!("validate delayed terminal proof: {error:#}"));
+            }
+        }
         let cutoff = provider_cache::ProviderCache::since(
             Local::now().date_naive() - Days::days(RETENTION_DAYS - 1),
         );
@@ -997,7 +1052,7 @@ impl RequestEvidenceCache {
         }
         let current: HashSet<_> = requests.keys().cloned().collect();
         let mut legacy_zero_proofs = HashMap::new();
-        for (event_id, saved) in &self.verified {
+        for (event_id, saved) in self.verified.iter().filter(|(_, saved)| relevant(saved)) {
             // 旧版已验过的零只用于原事件；未知零不能为其他事件建立证明。
             if !saved.rejected
                 && saved.key.cached == 0
@@ -1240,6 +1295,7 @@ impl RequestEvidenceCache {
                     .verified
                     .get(&event.id)
                     .is_some_and(|saved| saved.rejected)
+                && scope.is_none()
                 && let Some(cache) = cache
                 && let Some(native) = event.native_response_id.as_ref()
                 && let Some(at) = native.delayed_at
