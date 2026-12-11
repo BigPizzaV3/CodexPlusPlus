@@ -2345,21 +2345,22 @@ impl Store {
         mut visit: impl FnMut([u8; 32], Option<[u8; 32]>),
     ) -> Result<()> {
         // 身份竞争预扫不需要解码完整 Token 记录，也不改变后续证据应用顺序。
-        let mut visit_rows = |mut rows: rusqlite::Rows<'_>| -> Result<()> {
-            while let Some(row) = rows.next()? {
-                let alias: Option<String> = row.get(1)?;
-                let alias = alias.as_deref().map(serde_json::from_str).transpose()?;
-                visit(row.get_ref(0)?.as_blob()?.try_into()?, alias);
-            }
-            Ok(())
-        };
+        // 先从覆盖索引取主键，再按主键读记录，避免密集历史区间反复跳读数据页。
         let mut statement = read.prepare_cached(
             "SELECT event_id, json_extract(CAST(payload AS TEXT), '$.legacy_identity.id')
              FROM token_resolved
-             WHERE timestamp_ms IN (SELECT value FROM json_each(?1))
-               AND day >= (SELECT precise_from FROM token_revision)",
+             WHERE event_id IN (
+                 SELECT event_id FROM token_resolved INDEXED BY token_resolved_time
+                 WHERE timestamp_ms IN (SELECT value FROM json_each(?1))
+             )
+             AND day >= (SELECT precise_from FROM token_revision)",
         )?;
-        visit_rows(statement.query([serde_json::to_string(timestamps)?])?)?;
+        let mut rows = statement.query([serde_json::to_string(timestamps)?])?;
+        while let Some(row) = rows.next()? {
+            let alias: Option<String> = row.get(1)?;
+            let alias = alias.as_deref().map(serde_json::from_str).transpose()?;
+            visit(row.get_ref(0)?.as_blob()?.try_into()?, alias);
+        }
         Ok(())
     }
 
