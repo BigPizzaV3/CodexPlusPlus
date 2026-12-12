@@ -46,13 +46,13 @@
     },
     {
       kind: "queue-explicit-access",
-      // 26.1103 将读取档位的闭包内联进 Promise.all；两种结构分别匹配，合并计数。
+      // 26.1103 将读取档位的闭包内联进 Promise.all；26.1209 在读取 submissionOptions 前增加前置暂停判断；两种结构分别匹配，合并计数。
       patterns: [
         [`let (?<readTier>${id})=async\\(\\)=>\\{`, `\\},\\[${id},${id}\\]=await Promise\\.all\\(\\[\\k<readTier>\\(\\),`, `${id}\\?\\.latestModel\\|\\|null`],
         [`let\\[${id},${id}\\]=await Promise\\.all\\(\\[\\(async\\(\\)=>\\{`, `\\}\\)\\(\\),`, `${id}\\?\\.latestModel\\|\\|null|\\k<conversation>`],
       ].map(([start, end, inherit]) => [
         `function\\((?<manager>${id}),\\{settings:(?<settings>${id}),storage:${id},filesystem:${id},runtime:(?<runtime>${id})\\},(?<readDefault>${id}),${id},${id}\\)\\{`,
-        `return async\\((?<conversation>${id}),(?<message>${id})\\)=>\\{let (?<options>${id})=\\k<message>\\.submissionOptions,${id}=\\k<message>\\.context\\.workPermissions,${id}=null!=${id},`,
+        `return async\\((?<conversation>${id}),(?<message>${id})\\)=>\\{(?:if\\([^;{}]{1,200}\\)return\\{status:"paused",reason:(?:"[\\w-]+"|${id}\\.${id})\\};){0,2}let (?<options>${id})=\\k<message>\\.submissionOptions,${id}=\\k<message>\\.context\\.workPermissions,${id}=null!=${id},`,
         `(?<host>${id})=\\k<options>\\?\\.executionHostId\\?\\?\\k<manager>\\.getHostId\\(\\);`,
         `[^]{0,2400}?${start}if\\(null==\\k<options>\\)return \\k<readDefault>\\((?:${inherit})\\);`,
         `if\\(null==\\k<options>\\.serviceTier\\)return null;let\\{account:(?<account>${id})\\}=await \\k<manager>\\.getAccount\\(\\{priority:"critical"\\}\\);`,
@@ -200,7 +200,7 @@
     if (fast) rewriters.fast = fast.ok ? "patched" : fast.diagnostics.reason;
     if (features.picker) rewriters.gatewayPicker = picker ? "patched" : "unsupported-picker";
     const patched = [...(fast?.ok ? fast.factories : []), ...(picker ? [picker] : [])];
-    if (!patched.length) return { ok: false, modules: [], diagnostics: { reason: fast?.diagnostics.reason ?? "unsupported-picker", rewriters } };
+    if (!patched.length) return { ok: false, modules: [], diagnostics: { reason: fast?.diagnostics.reason ?? "unsupported-picker", rewriters, matches: fast?.diagnostics.matches } };
     // script[src] 不走 import map；入口的静态依赖会走。依赖的原生 runtime 回调在入口启动前
     // 安装模块表代理，所有后续分块（包括重复工厂）仍由原生注册器处理，不改加载器或模块缓存。
     // 分块求值时先写下自己的地址：页面超时守护据此区分「没拦截到」和「回填了但补丁没执行」。
