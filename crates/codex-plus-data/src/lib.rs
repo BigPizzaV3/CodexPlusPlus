@@ -15,6 +15,7 @@ pub use session_index_repair::{
 };
 
 pub use backup::BackupStore;
+pub use codex_plus_core::session_sources::SessionSourceGroupSummary;
 pub use markdown::{MarkdownExportService, export_markdown_from_paths};
 pub use provider_sync::{
     ProviderSyncAudit, ProviderSyncDatabaseOutcome, ProviderSyncLifecycleGuard,

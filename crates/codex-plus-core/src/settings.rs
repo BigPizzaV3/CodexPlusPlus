@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
 
+use crate::session_sources::{SessionSourceRule, validate_session_source_rules};
 use crate::tools::{ToolConfig, ToolId};
 
 type SettingsChangeListener = Box<dyn Fn() + Send + Sync>;
@@ -1364,6 +1365,8 @@ pub struct BackendSettings {
         default = "default_session_index_repair_enabled"
     )]
     pub session_index_repair_enabled: bool,
+    #[serde(rename = "sessionSourceRules", default)]
+    pub session_source_rules: Vec<SessionSourceRule>,
     /// 切换供应商/默认模型后，下次启动前把仍停在旧默认模型的会话迁到新默认（#2081）。
     /// 默认关闭；用户手动改过模型的会话不受影响。
     #[serde(rename = "threadModelFollowSwitchEnabled", default)]
@@ -1942,6 +1945,7 @@ impl Default for BackendSettings {
             codex_extra_args: Vec::new(),
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
+            session_source_rules: Vec::new(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
             chatgpt_compat_enabled: false,
@@ -3182,6 +3186,7 @@ impl SettingsStore {
         // 旧文件超限、不可读或 JSON 损坏时拒绝写入，不能把读取失败当成空配置。
         let raw = self.load_raw_object()?;
         validate_profile_updates(settings, &raw)?;
+        validate_session_source_rules(&settings.session_source_rules)?;
         let existing_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)
@@ -3295,6 +3300,7 @@ impl SettingsStore {
         }
         serialize_settings_bounded(&raw)?;
         let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
+        validate_session_source_rules(&candidate.session_source_rules)?;
         candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
         raw.insert(
             "usageHistoryEnabled".into(),
@@ -3511,6 +3517,9 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         .and_then(Value::as_bool)
     {
         target.insert("sessionIndexRepairEnabled".to_string(), Value::Bool(value));
+    }
+    if let Some(value) = source.get("sessionSourceRules") {
+        target.insert("sessionSourceRules".to_string(), value.clone());
     }
     if let Some(value) = source
         .get("threadModelFollowSwitchEnabled")

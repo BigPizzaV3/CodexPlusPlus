@@ -1,5 +1,10 @@
 use super::*;
+use crate::{BackupStore, SQLiteStorageAdapter};
+use codex_plus_core::session_sources::{
+    SessionSourceRuleField, auto_group_key, rule_group_key, unknown_group_key,
+};
 use rusqlite::params;
+use rusqlite::types::Value;
 use tempfile::tempdir;
 
 fn threads(path: &Path) -> Connection {
@@ -10,7 +15,7 @@ fn threads(path: &Path) -> Connection {
 
 fn insert(db: &Connection, id: &str, title: &str, updated: Option<i64>) {
     db.execute(
-        "INSERT INTO threads VALUES (?1, ?2, '', ?3)",
+        "INSERT INTO threads (id, title, rollout_path, updated_at_ms) VALUES (?1, ?2, '', ?3)",
         params![id, title, updated],
     )
     .unwrap();
@@ -22,6 +27,386 @@ fn ids(page: &LocalSessionPage) -> Vec<&str> {
         .iter()
         .map(|session| session.id.as_str())
         .collect()
+}
+
+fn group_counts(page: &LocalSessionPage) -> Vec<(&str, usize)> {
+    page.source_groups
+        .iter()
+        .map(|group| (group.key.as_str(), group.count))
+        .collect()
+}
+
+#[test]
+fn source_columns_are_optional_and_raw_values_are_not_modified() {
+    let temp = tempdir().unwrap();
+    let unknown = unknown_group_key();
+    let mut pager = LocalSessionPager::default();
+    for (has_source, has_originator) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let path = temp
+            .path()
+            .join(format!("{has_source}-{has_originator}.db"));
+        let db = threads(&path);
+        if has_source {
+            db.execute_batch("ALTER TABLE threads ADD COLUMN source")
+                .unwrap();
+        }
+        if has_originator {
+            db.execute_batch("ALTER TABLE threads ADD COLUMN originator")
+                .unwrap();
+        }
+        let raw_source = r#" {"custom":"keep"} "#;
+        let raw_originator = "  Extension  ";
+        let values = [
+            (
+                Value::Text(raw_source.into()),
+                Value::Text(raw_originator.into()),
+            ),
+            (Value::Null, Value::Null),
+            (Value::Text(String::new()), Value::Text(" \t ".into())),
+            (Value::Text(" \t ".into()), Value::Text(String::new())),
+            (Value::Integer(42), Value::Blob(vec![0xff])),
+        ];
+        for (index, (source, originator)) in values.iter().enumerate() {
+            let id = index.to_string();
+            insert(&db, &id, "thread", Some(-(index as i64)));
+            if has_source {
+                db.execute(
+                    "UPDATE threads SET source = ?1 WHERE id = ?2",
+                    params![source, id],
+                )
+                .unwrap();
+            }
+            if has_originator {
+                db.execute(
+                    "UPDATE threads SET originator = ?1 WHERE id = ?2",
+                    params![originator, id],
+                )
+                .unwrap();
+            }
+        }
+        let source_column = if has_source { "source" } else { "NULL" };
+        let originator_column = if has_originator { "originator" } else { "NULL" };
+        let raw_values = || {
+            db.prepare(&format!(
+                "SELECT {source_column}, {originator_column} FROM threads ORDER BY updated_at_ms DESC"
+            ))
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, Value>(0)?, row.get::<_, Value>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let before = raw_values();
+        let page = pager.list_page(std::slice::from_ref(&path), 0, 10);
+        assert_eq!(ids(&page), ["0", "1", "2", "3", "4"]);
+        let adapter =
+            SQLiteStorageAdapter::new(path, BackupStore::new(temp.path().join("backups")));
+        let unpaged = adapter.list_local_sessions().unwrap();
+        let text = |value: &Value| match value {
+            Value::Text(text) => Some(text.clone()),
+            _ => None,
+        };
+        for ((session, unpaged), (source, originator)) in
+            page.sessions.iter().zip(unpaged).zip(&before)
+        {
+            assert_eq!(session.source, text(source));
+            assert_eq!(session.originator, text(originator));
+            assert_eq!(unpaged.source_group_key, None);
+            assert_eq!(unpaged.source, session.source);
+            assert_eq!(unpaged.originator, session.originator);
+        }
+        if has_source || has_originator {
+            let auto = auto_group_key(
+                has_source.then_some(raw_source),
+                has_originator.then_some(raw_originator),
+            );
+            assert_eq!(
+                group_counts(&page),
+                [(auto.as_str(), 1), (unknown.as_str(), 4)]
+            );
+            assert_eq!(
+                page.sessions[0].source_group_key.as_deref(),
+                Some(auto.as_str())
+            );
+        } else {
+            assert_eq!(group_counts(&page), [(unknown.as_str(), 5)]);
+        }
+        assert!(
+            page.sessions[1..]
+                .iter()
+                .all(|session| session.source_group_key.as_deref() == Some(unknown.as_str()))
+        );
+        assert_eq!(raw_values(), before);
+    }
+}
+
+#[test]
+fn legacy_session_json_defaults_missing_source_fields() {
+    let mut session = serde_json::json!({
+        "id": "thread", "title": "title", "cwd": "/work", "modelProvider": "openai",
+        "archived": false, "updatedAtMs": 42, "rolloutPath": "", "dbPath": "state.db"
+    });
+    let legacy: LocalSession = serde_json::from_value(session.clone()).unwrap();
+    assert_eq!(
+        (legacy.source, legacy.originator, legacy.source_group_key),
+        (None, None, None)
+    );
+    session["source"] = serde_json::json!(" exec ");
+    session["originator"] = serde_json::json!("");
+    session["sourceGroupKey"] = serde_json::json!("key");
+    let decoded: LocalSession = serde_json::from_value(session.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), session);
+}
+
+#[test]
+fn source_facets_cover_three_pages_without_decoding_off_page_rows() {
+    let temp = tempdir().unwrap();
+    let home = temp.path();
+    let paths = [home.join("state.db")];
+    let db = threads_with_projects(&paths[0]);
+    db.execute_batch("BEGIN; ALTER TABLE threads ADD COLUMN source TEXT;")
+        .unwrap();
+    let mut cli_ids = Vec::new();
+    for number in 0..150 {
+        let id = format!("t{number:03}");
+        let other = number % 12 == 0;
+        let (project, source) = if other {
+            ("/other", "exec")
+        } else {
+            ("/main", "cli")
+        };
+        insert_project(&db, &id, "session", project, false, 150 - number);
+        db.execute(
+            "UPDATE threads SET source = ?1 WHERE id = ?2",
+            params![source, id],
+        )
+        .unwrap();
+        if !other {
+            cli_ids.push(id);
+        }
+    }
+    db.execute_batch("COMMIT").unwrap();
+
+    let mut pager = LocalSessionPager::default();
+    let cli = auto_group_key(Some("cli"), None);
+    let exec = auto_group_key(Some("exec"), None);
+    let facets = [(exec.as_str(), 13), (cli.as_str(), 137)];
+    let filter = LocalSessionFilter {
+        source_group_key: Some(cli.clone()),
+        query: " \t ".into(),
+        ..Default::default()
+    };
+    for (offset, length, has_more) in [
+        (0, 50, true),
+        (50, 50, true),
+        (100, 37, false),
+        (150, 0, false),
+    ] {
+        let page = pager.list_filtered_page_with_rules(home, &paths, &filter, offset, 50, &[]);
+        assert_eq!(page.total_count, 137);
+        assert_eq!(page.has_more, has_more);
+        assert_eq!(group_counts(&page), facets);
+        assert_eq!(page.projects, [("/main".to_string(), 137)]);
+        let expected: Vec<_> = cli_ids
+            .iter()
+            .skip(offset)
+            .take(length)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(ids(&page), expected);
+        assert!(
+            page.sessions
+                .iter()
+                .all(|session| session.source_group_key.as_deref() == Some(cli.as_str()))
+        );
+    }
+
+    db.execute("UPDATE threads SET title = x'AB' WHERE id = 't001'", [])
+        .unwrap();
+    let deep_page = pager.list_filtered_page_with_rules(home, &paths, &filter, 100, 50, &[]);
+    assert_eq!(ids(&deep_page).len(), 37);
+    assert_eq!(deep_page.total_count, 137);
+    assert_eq!(group_counts(&deep_page), facets);
+    let bad_page = pager.list_filtered_page_with_rules(home, &paths, &filter, 0, 1, &[]);
+    assert_eq!(bad_page.errors.len(), 1);
+    assert!(bad_page.sessions.is_empty());
+    assert_eq!(bad_page.total_count, 137);
+    assert_eq!(group_counts(&bad_page), facets);
+
+    for key in [unknown_group_key(), "not a group key".into()] {
+        let filter = LocalSessionFilter {
+            source_group_key: Some(key),
+            ..Default::default()
+        };
+        let page = pager.list_filtered_page_with_rules(home, &paths, &filter, 0, 50, &[]);
+        assert!(ids(&page).is_empty());
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_more);
+        assert!(page.projects.is_empty());
+        assert_eq!(group_counts(&page), facets);
+    }
+}
+
+#[test]
+fn search_source_facets_respect_query_project_and_archive_before_source_selection() {
+    let temp = tempdir().unwrap();
+    let home = temp.path();
+    let paths = [home.join("state.db")];
+    let db = threads_with_projects(&paths[0]);
+    db.execute_batch("ALTER TABLE threads ADD COLUMN source TEXT; ALTER TABLE threads ADD COLUMN originator TEXT;").unwrap();
+    for (id, title, cwd, archived, updated, source) in [
+        ("archived", "deploy", "/work/main", true, 70, "excluded"),
+        ("other-project", "deploy", "/other", false, 60, "excluded"),
+        (
+            "source-only-match",
+            "ordinary",
+            "/work/main",
+            false,
+            50,
+            "deploy",
+        ),
+        (
+            "other-source",
+            "deploy now",
+            "/work/main/",
+            false,
+            40,
+            "exec",
+        ),
+        ("same-source", "deploy", "/work/main/", false, 30, "cli"),
+        ("sidebar", "database title", "/work/main", false, 20, "mcp"),
+    ] {
+        insert_project(&db, id, title, cwd, archived, updated);
+        db.execute(
+            "UPDATE threads SET source = ?1 WHERE id = ?2",
+            params![source, id],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE threads SET originator = 'integration' WHERE id IN ('same-source', 'sidebar')",
+        [],
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("session_index.jsonl"),
+        r#"{"id":"sidebar","thread_name":"Deploy from sidebar"}"#,
+    )
+    .unwrap();
+
+    let mut pager = LocalSessionPager::default();
+    let rule = SessionSourceRule {
+        field: SessionSourceRuleField::Originator,
+        value: "integration".into(),
+        label: "My integration".into(),
+    };
+    let selected_key = rule_group_key(rule.field, &rule.value);
+    let rules = [rule];
+    let exec = auto_group_key(Some("exec"), None);
+    let filter = LocalSessionFilter {
+        query: "DePloY  OPENAI".into(),
+        cwd: Some(r"\work\main\".into()),
+        archived: Some(false),
+        source_group_key: Some(selected_key.clone()),
+    };
+    for (offset, id, has_more) in [(0, "same-source", true), (1, "sidebar", false)] {
+        let page = pager.list_filtered_page_with_rules(home, &paths, &filter, offset, 1, &rules);
+        assert_eq!(ids(&page), [id]);
+        assert_eq!(
+            group_counts(&page),
+            [(exec.as_str(), 1), (selected_key.as_str(), 2)]
+        );
+        assert_eq!(page.total_count, 2);
+        assert_eq!(page.projects, [("/work/main".to_string(), 2)]);
+        assert_eq!(page.has_more, has_more);
+        assert_eq!(
+            page.sessions[0].source_group_key.as_deref(),
+            Some(selected_key.as_str())
+        );
+        assert_eq!(page.sessions[0].originator.as_deref(), Some("integration"));
+        assert_eq!(page.source_groups[1].label, "My integration");
+        if id == "sidebar" {
+            assert_eq!(page.sessions[0].title, "Deploy from sidebar");
+            assert_eq!(page.sessions[0].source.as_deref(), Some("mcp"));
+        }
+    }
+}
+
+#[test]
+fn source_facets_refresh_on_schema_and_wal_changes_but_rules_reuse_the_index() {
+    let temp = tempdir().unwrap();
+    let home = temp.path();
+    let paths = [home.join("state.db")];
+    let writer = threads(&paths[0]);
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    insert(&writer, "thread", "title", Some(1));
+    let mut pager = LocalSessionPager::default();
+    let page = pager.list_page(&paths, 0, 1);
+    assert_eq!(ids(&page), ["thread"]);
+    assert_eq!(group_counts(&page), [(unknown_group_key().as_str(), 1)]);
+
+    writer.execute_batch("ALTER TABLE threads ADD COLUMN source TEXT; ALTER TABLE threads ADD COLUMN originator TEXT; UPDATE threads SET source = 'cli', originator = 'integration';").unwrap();
+    let auto = auto_group_key(Some("cli"), Some("integration"));
+    let page = pager.list_page(&paths, 0, 1);
+    assert_eq!(ids(&page), ["thread"]);
+    assert_eq!(group_counts(&page), [(auto.as_str(), 1)]);
+    let refreshed_at = pager.databases[0].1.refreshed_at;
+    let rule = SessionSourceRule {
+        field: SessionSourceRuleField::Source,
+        value: "cli".into(),
+        label: "Terminal".into(),
+    };
+    let key = rule_group_key(rule.field, &rule.value);
+    let filter = LocalSessionFilter {
+        source_group_key: Some(key.clone()),
+        ..Default::default()
+    };
+    let page = pager.list_filtered_page_with_rules(home, &paths, &filter, 0, 1, &[]);
+    assert!(ids(&page).is_empty());
+    assert_eq!(group_counts(&page), [(auto.as_str(), 1)]);
+    let page = pager.list_filtered_page_with_rules(
+        home,
+        &paths,
+        &filter,
+        0,
+        1,
+        std::slice::from_ref(&rule),
+    );
+    assert_eq!(ids(&page), ["thread"]);
+    assert_eq!(group_counts(&page), [(key.as_str(), 1)]);
+    assert_eq!(page.source_groups[0].label, "Terminal");
+    assert_eq!(
+        page.sessions[0].source_group_key.as_deref(),
+        Some(key.as_str())
+    );
+    assert_eq!(pager.databases[0].1.refreshed_at, refreshed_at);
+
+    let stamp = FileStamp::read(&paths[0], 100).unwrap().unwrap();
+    writer
+        .execute(
+            "UPDATE threads SET source = 'exec', originator = 'new integration'",
+            [],
+        )
+        .unwrap();
+    assert!(stamp == FileStamp::read(&paths[0], 100).unwrap().unwrap());
+    let new_key = auto_group_key(Some("exec"), Some("new integration"));
+    let page = pager.list_filtered_page_with_rules(home, &paths, &filter, 0, 1, &[rule]);
+    assert!(ids(&page).is_empty());
+    assert_eq!(group_counts(&page), [(new_key.as_str(), 1)]);
+    let page = pager.list_page(&paths, 0, 1);
+    assert_eq!(ids(&page), ["thread"]);
+    assert_eq!(page.sessions[0].source.as_deref(), Some("exec"));
+    assert_eq!(
+        page.sessions[0].originator.as_deref(),
+        Some("new integration")
+    );
+    assert_eq!(
+        page.sessions[0].source_group_key.as_deref(),
+        Some(new_key.as_str())
+    );
 }
 
 #[test]
@@ -86,22 +471,40 @@ fn stable_order_handles_null_negative_times_and_source_ties() {
         ("negative", Some(-1)),
         ("unknown", None),
     ] {
-        insert(&first, id, "first", time);
+        insert(
+            &first,
+            id,
+            "first",
+            if id == "negative" { Some(-2) } else { time },
+        );
         insert(&second, id, "second", time);
     }
+    first
+        .execute_batch("ALTER TABLE threads ADD COLUMN source; UPDATE threads SET source = 'cli';")
+        .unwrap();
+    second
+        .execute_batch("ALTER TABLE threads ADD COLUMN source; UPDATE threads SET source = 'exec';")
+        .unwrap();
+    let cli = auto_group_key(Some("cli"), None);
+    let exec = auto_group_key(Some("exec"), None);
     let mut pager = LocalSessionPager::default();
     let page = pager.list_page(&paths, 0, 10);
     assert_eq!(ids(&page), ["b", "a", "negative", "unknown"]);
-    assert!(page.sessions.iter().all(|session| session.title == "first"));
+    assert_eq!(page.total_count, 4);
+    assert_eq!(group_counts(&page), [(cli.as_str(), 3), (exec.as_str(), 1)]);
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|session| session.title.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "first", "second", "first"]
+    );
     assert_eq!(ids(&pager.list_page(&paths, 2, 1)), ["negative"]);
     let reversed = [paths[1].clone(), paths[0].clone()];
-    assert!(
-        pager
-            .list_page(&reversed, 0, 10)
-            .sessions
-            .iter()
-            .all(|row| row.title == "second")
-    );
+    let page = pager.list_page(&reversed, 0, 10);
+    assert_eq!(ids(&page), ["b", "a", "negative", "unknown"]);
+    assert_eq!(group_counts(&page), [(exec.as_str(), 4)]);
+    assert!(page.sessions.iter().all(|row| row.title == "second"));
 }
 
 #[test]
@@ -194,11 +597,20 @@ fn automation_duplicates_do_not_starve_later_pages() {
     }
     writer.execute_batch("INSERT INTO automation_runs VALUES ('old', 'old', '', '', NULL, 1), ('', 'ignored', '', '', 999, 999)").unwrap();
     writer.execute_batch("COMMIT").unwrap();
+    writer.execute_batch("ALTER TABLE automation_runs ADD COLUMN source TEXT DEFAULT 'ignored'; ALTER TABLE automation_runs ADD COLUMN originator TEXT DEFAULT 'ignored';").unwrap();
     let mut pager = LocalSessionPager::default();
     let first = pager.list_page(&paths, 0, 1);
     assert_eq!(ids(&first), ["same"]);
     assert_eq!(first.total_count, 2);
     assert_eq!(first.sessions[0].title, "run 199");
+    let unknown = unknown_group_key();
+    assert_eq!(first.sessions[0].source, None);
+    assert_eq!(first.sessions[0].originator, None);
+    assert_eq!(
+        first.sessions[0].source_group_key.as_deref(),
+        Some(unknown.as_str())
+    );
+    assert_eq!(group_counts(&first), [(unknown.as_str(), 2)]);
     assert!(first.sessions[0].archived);
     assert!(first.has_more);
     let second = pager.list_page(&paths, 1, 1);
@@ -239,6 +651,7 @@ fn missing_corrupt_and_locked_databases_keep_healthy_results_and_recover() {
     let partial = pager.list_page(&paths, 0, 10);
     assert_eq!(partial.sessions.len(), 1);
     assert_eq!(partial.total_count, 1);
+    assert_eq!(group_counts(&partial), [(unknown_group_key().as_str(), 1)]);
     assert_eq!(partial.errors.len(), 1);
     assert!(partial.errors[0].contains("bad.db"));
     // 替换不支持的库后再次查询，不缓存错误或旧的总数。
@@ -271,7 +684,17 @@ fn detail_decoding_failure_keeps_count_and_other_database_results() {
     let partial = pager.list_page(&paths, 0, 10);
     assert_eq!(partial.sessions.len(), 1);
     assert_eq!(partial.total_count, 2);
+    assert_eq!(group_counts(&partial), [(unknown_group_key().as_str(), 2)]);
     assert_eq!(partial.errors.len(), 1);
+    let filter = LocalSessionFilter {
+        query: "good".into(),
+        ..Default::default()
+    };
+    let searched = pager.list_filtered_page_with_thread_names(temp.path(), &paths, &filter, 0, 10);
+    assert_eq!(searched.errors.len(), 1);
+    assert_eq!(searched.total_count, 1);
+    assert_eq!(group_counts(&searched), [(unknown_group_key().as_str(), 1)]);
+    assert_eq!(searched.sessions[0].id, "good");
     bad.execute("UPDATE threads SET title = 'fixed'", [])
         .unwrap();
     assert_eq!(ids(&pager.list_page(&paths, 0, 10)), ["bad", "good"]);
@@ -313,21 +736,35 @@ fn query_releases_file_handles_so_database_can_be_renamed_deleted_and_recreated(
     let paths = [temp.path().join("state.db")];
     let writer = threads(&paths[0]);
     insert(&writer, "old", "old", Some(1));
+    writer
+        .execute_batch("ALTER TABLE threads ADD COLUMN source TEXT DEFAULT 'cli'")
+        .unwrap();
     drop(writer);
     let mut pager = LocalSessionPager::default();
-    assert_eq!(ids(&pager.list_page(&paths, 0, 10)), ["old"]);
+    let cli = auto_group_key(Some("cli"), None);
+    let original = pager.list_page(&paths, 0, 10);
+    assert_eq!(ids(&original), ["old"]);
+    assert_eq!(group_counts(&original), [(cli.as_str(), 1)]);
     let backup = temp.path().join("backup.db");
     std::fs::rename(&paths[0], &backup).unwrap();
     let missing = pager.list_page(&paths, 0, 10);
     assert_eq!(missing.total_count, 0);
+    assert!(missing.source_groups.is_empty());
     assert!(missing.errors.is_empty());
     let writer = threads(&paths[0]);
     insert(&writer, "new", "new", Some(2));
     drop(writer);
-    assert_eq!(ids(&pager.list_page(&paths, 0, 10)), ["new"]);
+    let replacement = pager.list_page(&paths, 0, 10);
+    assert_eq!(ids(&replacement), ["new"]);
+    assert_eq!(
+        group_counts(&replacement),
+        [(unknown_group_key().as_str(), 1)]
+    );
     std::fs::remove_file(&paths[0]).unwrap();
     std::fs::rename(&backup, &paths[0]).unwrap();
-    assert_eq!(ids(&pager.list_page(&paths, 0, 10)), ["old"]);
+    let restored = pager.list_page(&paths, 0, 10);
+    assert_eq!(ids(&restored), ["old"]);
+    assert_eq!(group_counts(&restored), [(cli.as_str(), 1)]);
 }
 
 #[test]
@@ -464,7 +901,7 @@ fn threads_with_projects(path: &Path) -> Connection {
 
 fn insert_project(db: &Connection, id: &str, title: &str, cwd: &str, archived: bool, updated: i64) {
     db.execute(
-        "INSERT INTO threads VALUES (?1, ?2, ?3, 'openai', ?4, '', ?5)",
+        "INSERT INTO threads (id, title, cwd, model_provider, archived, rollout_path, updated_at_ms) VALUES (?1, ?2, ?3, 'openai', ?4, '', ?5)",
         params![id, title, cwd, archived as i64, updated],
     )
     .unwrap();

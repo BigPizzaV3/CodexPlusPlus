@@ -253,3 +253,37 @@
 .mg-deepseek-capability>div { display:flex; flex-direction:column; gap:2px; min-width:0; }
 .mg-deepseek-capability strong { color:hsl(var(--foreground)); font-size:12.5px; font-weight:600; }
 .mg-deepseek-capability small { color:hsl(var(--muted-foreground)); font-size:11.5px; line-height:1.45; }
+
+:root .shell .mg-session-page .cx-toolbar { flex-wrap:wrap; row-gap:8px; }
+:root .shell .mg-session-page .cx-toolbar .cx-search { flex:1 1 220px; min-width:180px; }
+:root .shell .mg-session-page .cx-toolbar-actions { flex:0 1 auto; flex-wrap:wrap; }
+:root .shell .mg-session-page .cx-session-mode { flex:none; }
+:root .shell .mg-session-page .cx-session-mode button { white-space:nowrap; flex:none; }
+:root .shell .mg-session-page .cx-toolbar-actions :is(.cx-secondary,.cx-primary) { white-space:nowrap; flex:none; height:34px; border-radius:999px; }
+
+:root .shell .cx-session-source-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+:root .shell .cx-session-source-bar-spacer { flex:1 1 auto; }
+:root .shell .cx-session-source-bar .cx-secondary { height:34px; border-radius:999px; white-space:nowrap; flex:none; }
+.mg-session-source-filter { flex:0 1 300px; width:min(100%, 300px); min-width:180px; }
+:root .shell .mg-session-page .mg-session-source-filter .app-select-trigger { height:34px; min-height:34px; border-radius:999px; padding:0 12px; font-size:12.5px; }
+.mg-session-source-value { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+:root .shell .mg-session-page .mg-session-source-filter .app-select-trigger .mg-session-source-value { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.mg-session-page .mg-drawer>header { height:auto; min-height:64px; gap:12px; padding-block:12px; overflow:hidden; }
+.mg-session-page .mg-drawer>header h2 { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; line-height:1.35; overflow-wrap:anywhere; }
+.mg-session-page .mg-drawer>header>.mg-icon-button { flex-shrink:0; }
+:root .shell .cx-session-group-head[data-mode="source"] { flex-wrap:wrap; }
+:root .shell .cx-session-group-head[data-mode="source"] .cx-session-group-toggle { flex-wrap:wrap; min-width:0; }
+:root .shell .cx-session-group-head[data-mode="source"] .cx-session-group-toggle :is(strong, small) { max-width:100%; white-space:pre-wrap; overflow-wrap:anywhere; }
+:root .shell .cx-session-group-head[data-mode="source"] .cx-session-group-toggle small { flex:1 1 160px; }
+.mg-session-source-detail { display:contents; }
+.mg-session-source-detail dd { display:flex; flex-direction:column; align-items:flex-start; gap:6px; }
+.mg-session-source-detail .mg-session-source-value { display:block; }
+.mg-session-source-rules, .mg-session-source-rule { display:grid; min-width:0; gap:10px; }
+.mg-session-source-rule { margin:0; padding:12px 14px; border:1px solid hsl(var(--border)); border-radius:10px; background:hsl(var(--card)); }
+.mg-session-source-rule legend { padding-inline:6px; font-size:12px; font-weight:600; color:hsl(var(--foreground)); }
+.mg-session-source-rule > .mg-button { justify-self:start; }
+.mg-session-source-rule .app-select { min-width:0; max-width:100%; }
+.mg-session-source-rule textarea { width:100%; box-sizing:border-box; resize:vertical; }
+.mg-session-source-error { margin:0; font-size:12px; color:hsl(var(--destructive)); }
+.mg-session-source-rules button:not(.app-select-trigger) { justify-self:start; }
+.mg-session-source-error { margin:0; color:hsl(var(--destructive)); }

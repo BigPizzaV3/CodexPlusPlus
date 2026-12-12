@@ -1,24 +1,50 @@
 use codex_plus_core::models::{DeleteStatus, SessionRef};
+use codex_plus_data::provider_sync::snapshot_thread_sidebar_references;
 use codex_plus_data::{BackupStore, SQLiteStorageAdapter, delete_local_from_paths};
 use rusqlite::Connection;
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+const RAW_SOURCE: &str = r#" { "subagent": { "other": "fixture" } } "#;
+const RAW_ORIGINATOR: &str = " Fixture-Originator ";
 
 fn session() -> SessionRef {
     SessionRef::new("t", "fixture").unwrap()
 }
 fn database(path: &Path, rollout: &Path) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,rollout_path TEXT,source TEXT,originator TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES('t','fixture',?1,?2,?3)",
+        [rollout.to_str().unwrap(), RAW_SOURCE, RAW_ORIGINATOR],
+    )
+    .unwrap();
+}
+fn thread_row(path: &Path) -> (String, String, String, String, String) {
     Connection::open(path)
         .unwrap()
-        .execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,rollout_path TEXT);")
-        .unwrap();
-    Connection::open(path)
-        .unwrap()
-        .execute(
-            "INSERT INTO threads VALUES('t','fixture',?1)",
-            [rollout.to_string_lossy().as_ref()],
+        .query_row(
+            "SELECT id,title,rollout_path,source,originator FROM threads WHERE id = 't'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
-        .unwrap();
+        .unwrap()
 }
 fn sidebar(home: &Path) {
     fs::create_dir_all(home).unwrap();
@@ -42,6 +68,158 @@ fn count(path: &Path) -> i64 {
 }
 
 #[test]
+fn safety_undo_restores_exact_source_originator_rollout_and_sidebar_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    sidebar(&home);
+    let catalog_dir = home.join("sqlite");
+    fs::create_dir(&catalog_dir).unwrap();
+    Connection::open(catalog_dir.join("codex-dev.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE local_thread_catalog (thread_id TEXT PRIMARY KEY);
+             INSERT INTO local_thread_catalog VALUES ('t'), ('keep');",
+        )
+        .unwrap();
+    let rollout = home.join("rollout.jsonl");
+    let contents = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"t\"}}\n";
+    fs::write(&rollout, contents).unwrap();
+    let db = home.join("state.db");
+    database(&db, &rollout);
+    let original = thread_row(&db);
+    let index = home.join("session_index.jsonl");
+    let original_index = fs::read(&index).unwrap();
+    let original_sidebar = snapshot_thread_sidebar_references(&home, "t").unwrap();
+    assert_eq!(original_sidebar["catalog"].as_array().unwrap().len(), 1);
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(temp.path().join("backups")))
+        .with_codex_home(&home);
+
+    let deleted = adapter.delete_local(&session());
+    assert_eq!(
+        deleted.status,
+        DeleteStatus::LocalDeleted,
+        "{}",
+        deleted.message
+    );
+    assert_eq!(count(&db), 0);
+    assert!(!rollout.exists());
+    assert_ne!(fs::read(&index).unwrap(), original_index);
+    let deleted_sidebar = snapshot_thread_sidebar_references(&home, "t").unwrap();
+    assert_ne!(
+        deleted_sidebar["global_state"],
+        original_sidebar["global_state"]
+    );
+    assert_eq!(deleted_sidebar["catalog"], json!([]));
+
+    let restored = adapter.undo(deleted.undo_token.as_deref().unwrap());
+    assert_eq!(restored.status, DeleteStatus::Undone, "{}", restored.message);
+    assert_eq!(count(&db), 1);
+    assert_eq!(thread_row(&db), original);
+    assert_eq!(fs::read(&rollout).unwrap(), contents);
+    assert_eq!(fs::read(&index).unwrap(), original_index);
+    assert_eq!(
+        snapshot_thread_sidebar_references(&home, "t").unwrap(),
+        original_sidebar
+    );
+}
+
+#[test]
+fn safety_fork_reference_refuses_delete_without_touching_rows_or_rollouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_id = "00000000-0000-4000-8000-000000000001";
+    let fork_id = "00000000-0000-4000-8000-000000000002";
+    let base = temp.path().join("base.jsonl");
+    let fork = temp.path().join("fork.jsonl");
+    let base_contents = json!({"type":"session_meta","payload":{"id":base_id}}).to_string();
+    let fork_contents = json!({
+        "type":"session_meta",
+        "payload":{"id":fork_id,"history_base":{"thread_id":base_id}}
+    })
+    .to_string();
+    fs::write(&base, &base_contents).unwrap();
+    fs::write(&fork, &fork_contents).unwrap();
+    let db = temp.path().join("state.db");
+    database(&db, &base);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("UPDATE threads SET id = ?1 WHERE id = 't'", [base_id])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO threads (id,title,rollout_path) VALUES (?1,'fork',?2)",
+        [fork_id, fork.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(temp.path().join("backups")));
+    let result = adapter.delete_local(&SessionRef::new(base_id, "fixture").unwrap());
+    assert_eq!(result.status, DeleteStatus::Failed);
+    assert!(
+        result.message.contains("forked history still references it"),
+        "{}",
+        result.message
+    );
+    assert!(result.message.contains(fork_id));
+    assert!(result.undo_token.is_none());
+    assert_eq!(count(&db), 2);
+    assert_eq!(fs::read_to_string(&base).unwrap(), base_contents);
+    assert_eq!(fs::read_to_string(&fork).unwrap(), fork_contents);
+}
+
+#[test]
+fn safety_rollout_changed_during_delete_is_not_removed_or_overwritten_by_undo() {
+    let temp = tempfile::tempdir().unwrap();
+    let rollout = temp.path().join("rollout.jsonl");
+    fs::write(&rollout, b"original").unwrap();
+    let db = temp.path().join("state.db");
+    database(&db, &rollout);
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(temp.path().join("backups")));
+    let mut reader = Connection::open(&db).unwrap();
+    reader.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+    let read_transaction = reader.transaction().unwrap();
+    read_transaction
+        .query_row("SELECT id FROM threads", [], |_| Ok(()))
+        .unwrap();
+    let journal = temp.path().join("state.db-journal");
+    let new_contents = b"modified";
+
+    let deleted = thread::scope(|scope| {
+        let worker = scope.spawn(|| adapter.delete_local(&session()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !journal.exists() && !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let delete_waiting_to_commit = journal.exists();
+        if delete_waiting_to_commit {
+            fs::write(&rollout, new_contents).unwrap();
+        }
+        read_transaction.commit().unwrap();
+        let result = worker.join().unwrap();
+        assert!(
+            delete_waiting_to_commit,
+            "delete did not open the rollback journal: {}",
+            result.message
+        );
+        result
+    });
+    assert_eq!(deleted.status, DeleteStatus::Failed);
+    assert!(
+        deleted.message.contains("rollout changed after backup"),
+        "{}",
+        deleted.message
+    );
+    assert_eq!(count(&db), 0);
+    assert_eq!(fs::read(&rollout).unwrap(), new_contents);
+
+    let token = deleted.undo_token.as_deref().unwrap();
+    let restored = adapter.undo(token);
+    assert_eq!(restored.status, DeleteStatus::Failed);
+    assert!(restored.message.contains("restore conflict"), "{}", restored.message);
+    assert_eq!(restored.undo_token.as_deref(), Some(token));
+    assert_eq!(count(&db), 0);
+    assert_eq!(fs::read(&rollout).unwrap(), new_contents);
+}
+
+#[test]
 fn safety_top_level_backup_failure_does_not_remove_session_index_or_sidebar() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -50,6 +228,7 @@ fn safety_top_level_backup_failure_does_not_remove_session_index_or_sidebar() {
     fs::write(&rollout, b"original data").unwrap();
     let db = home.join("state.db");
     database(&db, &rollout);
+    let original = thread_row(&db);
     let index = fs::read(home.join("session_index.jsonl")).unwrap();
     let state = fs::read(home.join(".codex-global-state.json")).unwrap();
     let result = delete_local_from_paths(
@@ -59,8 +238,10 @@ fn safety_top_level_backup_failure_does_not_remove_session_index_or_sidebar() {
         Some(&home),
     );
     assert_eq!(result.status, DeleteStatus::Failed, "{}", result.message);
+    assert!(result.message.contains("budget"));
     assert!(result.undo_token.is_none());
     assert_eq!(count(&db), 1);
+    assert_eq!(thread_row(&db), original);
     assert!(fs::read(home.join("session_index.jsonl")).unwrap() == index);
     assert!(fs::read(home.join(".codex-global-state.json")).unwrap() == state);
     assert_eq!(fs::read(&rollout).unwrap(), b"original data");
@@ -80,6 +261,8 @@ fn safety_multi_database_partial_delete_keeps_failure_and_all_undo_information()
         let b = home.join("b.db");
         database(&a, &small);
         database(&b, &large);
+        let original_deleted_row = thread_row(&a);
+        let untouched_row = thread_row(&b);
         let paths = if fail_first {
             vec![b.clone(), a.clone()]
         } else {
@@ -96,6 +279,7 @@ fn safety_multi_database_partial_delete_keeps_failure_and_all_undo_information()
         assert!(result.message.contains("budget"));
         assert_eq!(count(&a), 0);
         assert_eq!(count(&b), 1);
+        assert_eq!(thread_row(&b), untouched_row);
         assert!(!small.exists());
         assert!(large.exists());
         assert!(result.undo_token.is_some());
@@ -112,7 +296,10 @@ fn safety_multi_database_partial_delete_keeps_failure_and_all_undo_information()
         );
         assert_eq!(count(&a), 1);
         assert_eq!(count(&b), 1);
-        assert!(small.exists());
+        assert_eq!(thread_row(&a), original_deleted_row);
+        assert_eq!(thread_row(&b), untouched_row);
+        assert_eq!(fs::read(&small).unwrap(), b"ok");
+        assert_eq!(fs::read(&large).unwrap(), b"larger than the byte budget");
     }
 }
 

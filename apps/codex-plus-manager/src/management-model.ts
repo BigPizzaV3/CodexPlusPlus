@@ -1,10 +1,67 @@
-/** 管理页只对当前搜索范围操作；会话分组提供项目/时间两种视图。 */
 export type ManagedSession = {
   id: string; title: string; cwd: string; modelProvider: string; archived: boolean;
   updatedAtMs: number | null; rolloutPath: string; dbPath: string;
+  source?: string | null; originator?: string | null; sourceGroupKey?: string | null;
 };
 /** 会话页的筛选：搜索词在后端全部会话里匹配；archived 为 null 表示归档和未归档都看。 */
-export type LocalSessionFilter = { query: string; archived: boolean | null };
+export type LocalSessionFilter = { query: string; archived: boolean | null; sourceGroupKey?: string | null };
+export type SessionSourceRuleField = "source" | "originator";
+export type SessionSourceRule = { field: SessionSourceRuleField; value: string; label: string };
+export type SessionSourceGroupKind = "auto" | "rule" | "unknown";
+export type SessionSourceGroupSummary = {
+  key: string; kind: SessionSourceGroupKind; label: string; count: number;
+  source?: string | null; originator?: string | null;
+  ruleField?: SessionSourceRuleField | null; ruleValue?: string | null; sourceDisplay?: string | null;
+};
+export type ListSourceGroupSessionsRequest = {
+  sourceGroupKey: string; query: string; cwd: string | null; archived: boolean | null; expectedSourceRulesRevision: string;
+};
+
+export function sameLocalSessionFilter(left: LocalSessionFilter, right: LocalSessionFilter): boolean {
+  return left.query === right.query && left.archived === right.archived && (left.sourceGroupKey ?? null) === (right.sourceGroupKey ?? null);
+}
+
+export function sessionSourceIdentity(summary: SessionSourceGroupSummary): string {
+  if (summary.kind === "rule") return `${summary.ruleField} = ${summary.ruleValue}`;
+  if (summary.kind === "unknown") return "";
+  const { source, sourceDisplay, originator } = summary;
+  return [source && `source = ${source}${sourceDisplay && sourceDisplay !== source ? ` (${sourceDisplay})` : ""}`, originator && `originator = ${originator}`].filter(Boolean).join(" · ");
+}
+
+type SessionGroup = { key: string; label: string; translatable: boolean; path: string; total?: number; sessions: ManagedSession[]; summary?: SessionSourceGroupSummary };
+
+export function sessionSourceGroups(sessions: ManagedSession[], summaries: SessionSourceGroupSummary[]) {
+  const byKey = new Map(summaries.map((summary) => [summary.key, summary]));
+  const groups = new Map<string, SessionGroup>();
+  for (const session of sessions) {
+    const key = session.sourceGroupKey ?? "";
+    let group = groups.get(key);
+    if (!group) {
+      const summary = byKey.get(key);
+      const unknown = !summary || summary.kind === "unknown";
+      group = { key, label: unknown ? "未知来源" : summary.label, translatable: unknown, path: "", total: summary?.count, sessions: [], summary };
+      groups.set(key, group);
+    }
+    group.sessions.push(session);
+  }
+  return [...groups.values()];
+}
+
+export function sessionSourceSuggestions(field: SessionSourceRuleField, summaries: SessionSourceGroupSummary[], sessions: ManagedSession[]): string[] {
+  const values = [...summaries.map((summary) => summary[field]), ...summaries.filter((summary) => summary.ruleField === field).map((summary) => summary.ruleValue), ...sessions.map((session) => session[field])];
+  return [...new Set(values.filter((value): value is string => typeof value === "string" && Boolean(value.trim())))];
+}
+
+export function validateSessionSourceRules(rules: SessionSourceRule[]) {
+  const seen = new Set<string>();
+  for (const [index, rule] of rules.entries()) {
+    if (!rule.value.trim()) return { index, reason: "blank" } as const;
+    const key = JSON.stringify([rule.field, rule.value]);
+    if (seen.has(key)) return { index, reason: "duplicate" } as const;
+    seen.add(key);
+  }
+  return null;
+}
 export type SessionProjectCount = { path: string; count: number };
 export type SessionArchiveView = "active" | "archived" | "all";
 export function sessionArchiveFilter(view: SessionArchiveView): boolean | null {
@@ -42,7 +99,7 @@ export function sessionGroups(sessions: ManagedSession[], mode: "project" | "tim
   const yesterday = new Date(today); yesterday.setDate(yesterday.getDate() - 1);
   const week = new Date(today); week.setDate(week.getDate() - ((week.getDay() + 6) % 7));
   const totals = new Map(projects.map((project) => [project.path, project.count]));
-  const groups = new Map<string, { key: string; label: string; translatable: boolean; path: string; total?: number; sessions: ManagedSession[] }>();
+  const groups = new Map<string, SessionGroup>();
   for (const session of sorted) {
     const path = normalizeProjectPath(session.cwd);
     const timestamp = session.updatedAtMs ?? 0;

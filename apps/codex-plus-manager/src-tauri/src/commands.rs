@@ -9,6 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codex_plus_core::models::{DeleteResult, SessionRef};
 use codex_plus_core::relay_environment::RelayEnvironmentReport;
 use codex_plus_core::script_market::{self, MarketScript, ScriptMarketManifest};
+use codex_plus_core::session_sources::{
+    SessionSourceRule, session_source_rules_revision, validate_session_source_rules,
+    validate_source_group_key,
+};
 use codex_plus_core::settings::{
     BackendSettings, RelayMode, RelayProfile, RelaySessionProvider, SettingsStore,
 };
@@ -740,6 +744,9 @@ pub struct LocalSessionsPayload {
     pub total_count: usize,
     /// 筛选结果里每个项目的会话数（不受分页影响），按项目分组时显示整个项目的数量。
     pub projects: Vec<LocalSessionProjectCount>,
+    pub source_groups: Vec<codex_plus_data::SessionSourceGroupSummary>,
+    pub source_group_key: Option<String>,
+    pub source_rules_revision: String,
     /// 本页对应的搜索词和归档筛选，界面据此判断结果是不是当前条件的。
     pub query: String,
     pub archived: Option<bool>,
@@ -756,6 +763,9 @@ impl LocalSessionsPayload {
             has_more: false,
             total_count: 0,
             projects: Vec::new(),
+            source_groups: Vec::new(),
+            source_group_key: None,
+            source_rules_revision: String::new(),
             query: String::new(),
             archived: None,
         }
@@ -792,6 +802,38 @@ pub struct ListLocalSessionsRequest {
     /// `true` 只看已归档，`false` 只看未归档，不传看全部。
     #[serde(default)]
     pub archived: Option<bool>,
+    #[serde(default)]
+    pub source_group_key: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSourceGroupSessionsRequest {
+    pub source_group_key: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub expected_source_rules_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionSourceRulesRequest {
+    pub rules: Vec<SessionSourceRule>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionSourceRulesPayload {
+    pub rules: Vec<SessionSourceRule>,
+    pub source_rules_revision: String,
+    pub settings_revision: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -5441,9 +5483,25 @@ pub fn load_settings() -> CommandResult<SettingsPayload> {
 }
 
 #[tauri::command]
+pub fn save_imported_settings(
+    settings: BackendSettings,
+    expected_revision: String,
+) -> CommandResult<SettingsPayload> {
+    save_settings_inner(settings, Some(expected_revision), true)
+}
+
+#[tauri::command]
 pub fn save_settings(
+    settings: BackendSettings,
+    expected_revision: Option<String>,
+) -> CommandResult<SettingsPayload> {
+    save_settings_inner(settings, expected_revision, false)
+}
+
+fn save_settings_inner(
     mut settings: BackendSettings,
     expected_revision: Option<String>,
+    importing: bool,
 ) -> CommandResult<SettingsPayload> {
     if let Some(revision) = expected_revision {
         settings.settings_revision = revision;
@@ -5477,9 +5535,28 @@ pub fn save_settings(
         );
     };
     let store = SettingsStore::default();
-    let previous = store.load().unwrap_or_default();
+    let previous = match store.load() {
+        Ok(previous) => previous,
+        Err(error) => {
+            return failed(
+                &format!("读取已保存设置失败：{error}"),
+                SettingsPayload {
+                    revision: settings.settings_revision.clone(),
+                    settings,
+                    settings_path: codex_plus_core::paths::default_settings_path()
+                        .to_string_lossy()
+                        .to_string(),
+                    user_scripts: user_script_inventory(),
+                },
+            );
+        }
+    };
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
+    // 导入草稿使用预览时的版本，最终由 SettingsStore 在写锁内校验。
+    if !importing {
+        settings.session_source_rules = previous.session_source_rules.clone();
+    }
     if let Err(error) = codex_plus_core::connect::outbound::validate_settings_change(&previous, &settings) {
         return failed(
             &error.to_string(),
@@ -6404,19 +6481,44 @@ pub async fn list_project_sessions(
     }
 }
 
-/// 会话列表和「全选项目」共用一个分页器：索引按库文件指纹缓存，两边都不用重建。
+#[tauri::command]
+pub async fn list_source_group_sessions(
+    request: ListSourceGroupSessionsRequest,
+) -> CommandResult<LocalSessionsPayload> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        list_source_group_sessions_with_store_and_home(request, &SettingsStore::default(), &home)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => failed(
+            &format!("来源组会话查询后台任务失败：{error}"),
+            LocalSessionsPayload::empty(0, 1),
+        ),
+    }
+}
+
+fn load_session_source_rules(store: &SettingsStore) -> anyhow::Result<Vec<SessionSourceRule>> {
+    let rules = store.load()?.session_source_rules;
+    validate_session_source_rules(&rules)?;
+    Ok(rules)
+}
+
+/// 会话列表和整组查询共用一个分页器：索引按库文件指纹缓存。
 fn local_session_page(
     home: &Path,
     db_paths: &[PathBuf],
     filter: &codex_plus_data::LocalSessionFilter,
     offset: usize,
     limit: usize,
+    rules: &[SessionSourceRule],
 ) -> codex_plus_data::LocalSessionPage {
     static PAGER: std::sync::OnceLock<std::sync::Mutex<codex_plus_data::LocalSessionPager>> =
         std::sync::OnceLock::new();
     match PAGER.get_or_init(Default::default).lock() {
         Ok(mut pager) => {
-            pager.list_filtered_page_with_thread_names(home, db_paths, filter, offset, limit)
+            pager.list_filtered_page_with_rules(home, db_paths, filter, offset, limit, rules)
         }
         Err(_) => codex_plus_data::LocalSessionPage {
             errors: vec!["会话查询缓存不可用，请重启管理窗口。".to_string()],
@@ -6431,6 +6533,7 @@ fn local_sessions_payload(
     filter: &codex_plus_data::LocalSessionFilter,
     offset: usize,
     limit: usize,
+    source_rules_revision: String,
 ) -> LocalSessionsPayload {
     LocalSessionsPayload {
         db_path: db_paths
@@ -6451,6 +6554,9 @@ fn local_sessions_payload(
             .into_iter()
             .map(|(path, count)| LocalSessionProjectCount { path, count })
             .collect(),
+        source_groups: page.source_groups,
+        source_group_key: filter.source_group_key.clone(),
+        source_rules_revision,
         query: filter.query.clone(),
         archived: filter.archived,
     }
@@ -6458,14 +6564,32 @@ fn local_sessions_payload(
 
 fn list_project_sessions_blocking(cwd: String) -> CommandResult<LocalSessionsPayload> {
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
+    list_project_sessions_with_store_and_home(cwd, &SettingsStore::default(), &home)
+}
+
+fn list_project_sessions_with_store_and_home(
+    cwd: String,
+    store: &SettingsStore,
+    home: &Path,
+) -> CommandResult<LocalSessionsPayload> {
+    let rules = match load_session_source_rules(store) {
+        Ok(rules) => rules,
+        Err(error) => {
+            return failed(
+                &format!("读取会话来源规则失败：{error}"),
+                LocalSessionsPayload::empty(0, 1),
+            );
+        }
+    };
+    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home);
     let filter = codex_plus_data::LocalSessionFilter {
         cwd: Some(cwd),
         ..Default::default()
     };
-    let page = local_session_page(&home, &db_paths, &filter, 0, usize::MAX);
+    let page = local_session_page(home, &db_paths, &filter, 0, usize::MAX, &rules);
     let errors = page.errors.clone();
-    let mut payload = local_sessions_payload(&db_paths, page, &filter, 0, 1);
+    let mut payload =
+        local_sessions_payload(&db_paths, page, &filter, 0, 1, session_source_rules_revision(&rules));
     payload.limit = payload.sessions.len().max(1);
     if errors.is_empty() {
         ok(
@@ -6483,12 +6607,22 @@ fn list_project_sessions_blocking(cwd: String) -> CommandResult<LocalSessionsPay
 fn list_local_sessions_blocking(
     request: Option<ListLocalSessionsRequest>,
 ) -> CommandResult<LocalSessionsPayload> {
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    list_local_sessions_with_store_and_home(request, &SettingsStore::default(), &home)
+}
+
+fn list_local_sessions_with_store_and_home(
+    request: Option<ListLocalSessionsRequest>,
+    store: &SettingsStore,
+    home: &Path,
+) -> CommandResult<LocalSessionsPayload> {
     let request = request.unwrap_or(ListLocalSessionsRequest {
         offset: 0,
         limit: DEFAULT_LOCAL_SESSIONS_PAGE_SIZE,
         query: String::new(),
         cwd: None,
         archived: None,
+        source_group_key: None,
     });
     let offset = request.offset;
     let limit = request.limit.clamp(1, MAX_LOCAL_SESSIONS_PAGE_SIZE);
@@ -6496,12 +6630,28 @@ fn list_local_sessions_blocking(
         query: request.query.trim().to_string(),
         cwd: request.cwd.filter(|cwd| !cwd.trim().is_empty()),
         archived: request.archived,
+        source_group_key: request.source_group_key.filter(|key| !key.trim().is_empty()),
     };
-    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
-    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
-    let page = local_session_page(&home, &db_paths, &filter, offset, limit);
+    if let Some(key) = &filter.source_group_key
+        && validate_source_group_key(key).is_err()
+    {
+        return failed("无效的会话来源组键。", LocalSessionsPayload::empty(offset, limit));
+    }
+    let rules = match load_session_source_rules(store) {
+        Ok(rules) => rules,
+        Err(error) => {
+            return failed(
+                &format!("读取会话来源规则失败：{error}"),
+                LocalSessionsPayload::empty(offset, limit),
+            );
+        }
+    };
+    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home);
+    let page = local_session_page(home, &db_paths, &filter, offset, limit, &rules);
     let errors = page.errors.clone();
-    let payload = local_sessions_payload(&db_paths, page, &filter, offset, limit);
+    let payload = local_sessions_payload(
+        &db_paths, page, &filter, offset, limit, session_source_rules_revision(&rules),
+    );
     let page_number = (offset / limit).saturating_add(1);
     if errors.is_empty() {
         ok(
@@ -6516,6 +6666,98 @@ fn list_local_sessions_blocking(
             &format!("读取部分本地会话失败：{}", errors.join("; ")),
             payload,
         )
+    }
+}
+
+fn list_source_group_sessions_with_store_and_home(
+    request: ListSourceGroupSessionsRequest,
+    store: &SettingsStore,
+    home: &Path,
+) -> CommandResult<LocalSessionsPayload> {
+    if validate_source_group_key(&request.source_group_key).is_err() {
+        return failed("无效的会话来源组键。", LocalSessionsPayload::empty(0, 1));
+    }
+    let rules = match load_session_source_rules(store) {
+        Ok(rules) => rules,
+        Err(error) => {
+            return failed(
+                &format!("读取会话来源规则失败：{error}"),
+                LocalSessionsPayload::empty(0, 1),
+            );
+        }
+    };
+    let revision = session_source_rules_revision(&rules);
+    let filter = codex_plus_data::LocalSessionFilter {
+        query: request.query.trim().to_string(),
+        cwd: request.cwd.filter(|cwd| !cwd.trim().is_empty()),
+        archived: request.archived,
+        source_group_key: Some(request.source_group_key),
+    };
+    if request.expected_source_rules_revision.as_ref().is_some_and(|expected| expected != &revision) {
+        return failed(
+            "source_rules_revision_conflict：会话来源规则已更新，请刷新列表后重试。",
+            LocalSessionsPayload {
+                source_rules_revision: revision,
+                source_group_key: filter.source_group_key,
+                query: filter.query,
+                archived: filter.archived,
+                ..LocalSessionsPayload::empty(0, 1)
+            },
+        );
+    }
+    let db_paths = match codex_plus_core::codex_sqlite::session_db_paths_for_selection(home) {
+        Ok(paths) => paths,
+        Err(error) => return failed(
+            &format!("读取来源组会话时出现部分错误：{error:#}"),
+            LocalSessionsPayload::empty(0, 1),
+        ),
+    };
+    let page = local_session_page(home, &db_paths, &filter, 0, usize::MAX, &rules);
+    let errors = page.errors.clone();
+    let mut payload = local_sessions_payload(&db_paths, page, &filter, 0, 1, revision);
+    payload.limit = payload.sessions.len().max(1);
+    if errors.is_empty() {
+        ok(&format!("已读取来源组全部 {} 个会话。", payload.total_count), payload)
+    } else {
+        failed(&format!("读取来源组会话时出现部分错误：{}", errors.join("; ")), payload)
+    }
+}
+
+#[tauri::command]
+pub fn save_session_source_rules(
+    request: SaveSessionSourceRulesRequest,
+) -> CommandResult<SaveSessionSourceRulesPayload> {
+    save_session_source_rules_with_store(request, &SettingsStore::default())
+}
+
+fn save_session_source_rules_with_store(
+    request: SaveSessionSourceRulesRequest,
+    store: &SettingsStore,
+) -> CommandResult<SaveSessionSourceRulesPayload> {
+    let saved = validate_session_source_rules(&request.rules).and_then(|()| {
+        let mut patch = json!({"sessionSourceRules": request.rules});
+        if let Some(revision) = request.expected_revision {
+            patch["revision"] = Value::String(revision);
+        }
+        store.update(patch)
+    });
+    match saved {
+        Ok(saved) => ok(
+            "已保存会话来源规则。",
+            SaveSessionSourceRulesPayload {
+                source_rules_revision: session_source_rules_revision(&saved.session_source_rules),
+                rules: saved.session_source_rules,
+                settings_revision: saved.settings_revision,
+            },
+        ),
+        Err(error) => failed(
+            &format!("保存会话来源规则失败：{error}"),
+            SaveSessionSourceRulesPayload {
+                rules: Vec::new(),
+                source_rules_revision: String::new(),
+                settings_revision: String::new(),
+            },
+        ),
     }
 }
 
@@ -10263,6 +10505,7 @@ pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
             );
         }
     };
+    let has_rules = value.get("settings").unwrap_or(&value).get("sessionSourceRules").is_some();
     let mut settings: BackendSettings = if value.get("settings").is_some() {
         match serde_json::from_value(value.get("settings").cloned().unwrap_or_default()) {
             Ok(settings) => settings,
@@ -10293,6 +10536,9 @@ pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
             );
         }
     };
+    if !has_rules {
+        settings.session_source_rules = current.session_source_rules;
+    }
     settings.settings_revision = current.settings_revision;
     settings.sync_tool_shards();
     ok(
@@ -13571,6 +13817,33 @@ cwd = \"/tmp\"
     }
 
     #[test]
+    fn manager_imports_session_source_rules_only_at_preview_revision() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(
+            Some(temp.path().join("settings.json")),
+        );
+        let store = SettingsStore::default();
+        let input = temp.path().join("import.json");
+        let rules = vec![session_source_test_rule()];
+        fs::write(&input, json!({"settings": {"sessionSourceRules": rules,
+            "enhancementsEnabled": false, "codexAppAutoTakeover": false}}).to_string()).unwrap();
+        let preview = || preview_import_settings(input.to_string_lossy().into_owned()).payload;
+        let initial = preview();
+        let saved = save_imported_settings(initial.settings, initial.revision);
+        let loaded = store.load().unwrap();
+        let stale = preview();
+        store.update(json!({"sessionSourceRules": []})).unwrap();
+        let conflict = save_imported_settings(stale.settings, stale.revision);
+        let latest = store.load().unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        assert_eq!(saved.status, "ok", "{}", saved.message);
+        assert_eq!(loaded.session_source_rules, rules);
+        assert!(conflict.message.contains("revision_conflict"));
+        assert!(latest.session_source_rules.is_empty());
+    }
+
+    #[test]
     fn manager_stale_save_returns_latest_snapshot_without_overwriting_patch() {
         let _guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
@@ -14820,6 +15093,294 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
+    fn list_local_sessions_legacy_request_and_source_protocol() {
+        use codex_plus_core::session_sources::{SessionSourceRuleField, rule_group_key};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        create_session_source_db(&home, 1);
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let rules = vec![session_source_test_rule()];
+        store.update(json!({"sessionSourceRules": rules})).unwrap();
+        let revision = session_source_rules_revision(&rules);
+        let key = rule_group_key(SessionSourceRuleField::Originator, "integration");
+
+        let legacy = serde_json::from_value::<ListLocalSessionsRequest>(json!({})).unwrap();
+        assert!(legacy.source_group_key.is_none());
+        assert_eq!(legacy.limit, DEFAULT_LOCAL_SESSIONS_PAGE_SIZE);
+        let unfiltered = list_local_sessions_with_store_and_home(Some(legacy), &store, &home);
+        assert_eq!(unfiltered.status, "ok");
+        assert_eq!(unfiltered.payload.total_count, 5);
+        assert!(unfiltered.payload.source_group_key.is_none());
+
+        let request = serde_json::from_value(json!({"sourceGroupKey": key, "limit": 1})).unwrap();
+        let result = list_local_sessions_with_store_and_home(Some(request), &store, &home);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(result.status, "ok");
+        assert_eq!(value["sourceGroupKey"], key);
+        assert_eq!(value["sourceRulesRevision"], revision);
+        assert_eq!(value["totalCount"], 4);
+        assert_eq!(value["sourceGroups"][0]["key"], key);
+        assert_eq!(value["sourceGroups"][0]["label"], "Integration");
+        assert_eq!(value["sourceGroups"][0]["count"], 4);
+        assert_eq!(value["sourceGroups"][1]["count"], 1);
+        assert_eq!(value["sessions"][0]["source"], "cli");
+        assert_eq!(value["sessions"][0]["originator"], "integration");
+        assert_eq!(value["sessions"][0]["sourceGroupKey"], key);
+
+        let project = list_project_sessions_with_store_and_home("/work/a".into(), &store, &home);
+        assert_eq!(project.status, "ok");
+        assert_eq!(project.payload.source_rules_revision, revision);
+        assert_eq!(project.payload.source_groups[0].key, key);
+        assert_eq!(project.payload.sessions[0].source_group_key.as_deref(), Some(key.as_str()));
+
+        for blank in ["", " \t"] {
+            let request = serde_json::from_value(json!({"sourceGroupKey": blank})).unwrap();
+            let result = list_local_sessions_with_store_and_home(Some(request), &store, &home);
+            assert_eq!(result.status, "ok");
+            assert_eq!(result.payload.total_count, unfiltered.payload.total_count);
+            assert!(result.payload.source_group_key.is_none());
+        }
+    }
+
+    #[test]
+    fn list_local_sessions_rejects_invalid_key_and_unreadable_or_invalid_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        create_session_source_db(&home, 1);
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let request = serde_json::from_value(json!({"sourceGroupKey": "bad-key"})).unwrap();
+        let result = list_local_sessions_with_store_and_home(Some(request), &store, &home);
+        assert_eq!(result.status, "failed");
+        assert!(result.payload.sessions.is_empty());
+
+        for contents in ["{", r#"{"sessionSourceRules":[{"field":"source","value":" "}]}"#] {
+            fs::write(&path, contents).unwrap();
+            let result = list_local_sessions_with_store_and_home(None, &store, &home);
+            assert_eq!(result.status, "failed");
+            assert!(result.message.contains("读取会话来源规则失败"));
+            assert!(result.payload.sessions.is_empty());
+            let request = serde_json::from_value(json!({
+                "sourceGroupKey": codex_plus_core::session_sources::unknown_group_key(),
+            })).unwrap();
+            let group = list_source_group_sessions_with_store_and_home(request, &store, &home);
+            assert_eq!(group.status, "failed");
+            assert!(group.message.contains("读取会话来源规则失败"));
+            assert!(group.payload.sessions.is_empty());
+        }
+    }
+
+    #[test]
+    fn list_source_group_sessions_returns_entire_filtered_group() {
+        use codex_plus_core::session_sources::{SessionSourceRuleField, rule_group_key};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        create_session_source_db(&home, 137);
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let rules = vec![session_source_test_rule()];
+        store.update(json!({"sessionSourceRules": rules})).unwrap();
+        let key = rule_group_key(SessionSourceRuleField::Originator, "integration");
+        let revision = session_source_rules_revision(&rules);
+        let request = serde_json::from_value(json!({
+            "sourceGroupKey": key,
+            "query": "  needle match  ",
+            "cwd": "/work/a",
+            "archived": true,
+            "expectedSourceRulesRevision": revision,
+        })).unwrap();
+        let result = list_source_group_sessions_with_store_and_home(request, &store, &home);
+        assert_eq!(result.status, "ok");
+        let payload = result.payload;
+        assert_eq!(payload.source_group_key.as_deref(), Some(key.as_str()));
+        assert_eq!(payload.source_rules_revision, revision);
+        assert_eq!(payload.query, "needle match");
+        assert_eq!(payload.archived, Some(true));
+        assert_eq!(payload.sessions.len(), 137);
+        assert_eq!(payload.total_count, 137);
+        assert_eq!(payload.limit, 137);
+        assert_eq!(payload.offset, 0);
+        assert!(!payload.has_more);
+        assert_eq!(payload.projects.len(), 1);
+        assert_eq!(payload.projects[0].count, 137);
+        assert_eq!(payload.source_groups.iter().map(|group| group.count).sum::<usize>(), 138);
+        assert!(payload.sessions.iter().all(|session| session.id.starts_with("match-")));
+    }
+
+    #[test]
+    fn list_source_group_sessions_rejects_invalid_keys_and_changed_rules() {
+        use codex_plus_core::session_sources::{SessionSourceRuleField, rule_group_key};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        create_session_source_db(&home, 1);
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        for key in ["", " \t", "bad-key"] {
+            let request = serde_json::from_value(json!({"sourceGroupKey": key})).unwrap();
+            let result = list_source_group_sessions_with_store_and_home(request, &store, &home);
+            assert_eq!(result.status, "failed");
+            assert!(result.payload.sessions.is_empty());
+        }
+        let mut rule = session_source_test_rule();
+        let previous = session_source_rules_revision(std::slice::from_ref(&rule));
+        rule.label = "Renamed".into();
+        store.update(json!({"sessionSourceRules": [rule]})).unwrap();
+        let current = session_source_rules_revision(&[rule]);
+        let request = serde_json::from_value(json!({
+            "sourceGroupKey": rule_group_key(SessionSourceRuleField::Originator, "integration"),
+            "expectedSourceRulesRevision": previous,
+        })).unwrap();
+        let result = list_source_group_sessions_with_store_and_home(request, &store, &home);
+        assert_eq!(result.status, "failed");
+        assert!(result.message.starts_with("source_rules_revision_conflict"));
+        assert_eq!(result.payload.source_rules_revision, current);
+        assert!(result.payload.sessions.is_empty());
+    }
+
+    #[test]
+    fn list_source_group_sessions_distinguishes_partial_failure_from_empty_group() {
+        use codex_plus_core::session_sources::{auto_group_key, unknown_group_key};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        create_session_source_db(&home, 1);
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let request = serde_json::from_value(json!({"sourceGroupKey": unknown_group_key()})).unwrap();
+        let empty = list_source_group_sessions_with_store_and_home(request, &store, &home);
+        assert_eq!(empty.status, "ok");
+        assert!(empty.payload.sessions.is_empty());
+        assert_eq!(empty.payload.total_count, 0);
+        assert_eq!(empty.payload.limit, 1);
+
+        fs::write(home.join("state_5.sqlite"), b"not a database").unwrap();
+        let request = serde_json::from_value(json!({
+            "sourceGroupKey": auto_group_key(Some("cli"), Some("integration")),
+        })).unwrap();
+        let partial = list_source_group_sessions_with_store_and_home(request, &store, &home);
+        assert_eq!(partial.status, "failed");
+        assert!(partial.message.contains("部分错误"));
+        assert_eq!(partial.payload.sessions.len(), 4);
+
+        fs::write(home.join("sqlite/broken.db"), b"not a database").unwrap();
+        let request = serde_json::from_value(json!({
+            "sourceGroupKey": auto_group_key(Some("cli"), Some("integration")),
+        })).unwrap();
+        let failed = list_source_group_sessions_with_store_and_home(request, &store, &home);
+        assert_eq!(failed.status, "failed");
+        assert!(failed.message.contains("broken.db"));
+        assert!(failed.payload.sessions.is_empty());
+    }
+
+    #[test]
+    fn save_session_source_rules_only_changes_rules_and_returns_committed_revisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        store.update(json!({"enhancementsEnabled": false})).unwrap();
+        let mut before: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        before["futureField"] = json!({"nested": [1, 2]});
+        fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+        let unrelated_paths = ["config.toml", "model-catalog.json", "launch-status.json"];
+        for name in unrelated_paths {
+            fs::write(temp.path().join(name), name).unwrap();
+        }
+        let previous = store.revision().unwrap();
+        let rules = vec![session_source_test_rule()];
+        let request = serde_json::from_value(json!({"rules": rules, "expectedRevision": previous})).unwrap();
+        let result = save_session_source_rules_with_store(request, &store);
+        assert_eq!(result.status, "ok", "{}", result.message);
+        let value = serde_json::to_value(&result).unwrap();
+        let mut after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let saved_rule_value = after.as_object_mut().unwrap().remove("sessionSourceRules").unwrap();
+        assert_eq!(saved_rule_value, json!(rules));
+        before.as_object_mut().unwrap().remove("sessionSourceRules");
+        assert_eq!(before, after);
+        assert_eq!(value["rules"], saved_rule_value);
+        assert_eq!(value["sourceRulesRevision"], session_source_rules_revision(&rules));
+        assert_eq!(value["settingsRevision"], store.revision().unwrap());
+        assert_ne!(value["settingsRevision"], previous);
+        assert_eq!(normalize_settings_before_save(store.load().unwrap()).session_source_rules, rules);
+        for name in unrelated_paths {
+            assert_eq!(fs::read_to_string(temp.path().join(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn save_session_source_rules_rejects_blank_duplicate_and_stale_updates_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let rule = session_source_test_rule();
+        store.update(json!({"sessionSourceRules": [rule]})).unwrap();
+        let committed = fs::read(&path).unwrap();
+        let mut blank = rule.clone();
+        blank.value = " \t".into();
+        for (rules, expected_revision, message) in [
+            (vec![blank], None, "must not be blank"),
+            (vec![rule.clone(), rule], None, "duplicate"),
+            (Vec::new(), Some("missing".into()), "settings_revision_conflict"),
+        ] {
+            let request = SaveSessionSourceRulesRequest { rules, expected_revision };
+            let result = save_session_source_rules_with_store(request, &store);
+            assert_eq!(result.status, "failed");
+            assert!(result.message.contains(message), "{}", result.message);
+            assert_eq!(fs::read(&path).unwrap(), committed);
+        }
+    }
+
+    #[test]
+    fn save_session_source_rules_accepts_missing_or_omitted_revision_but_not_empty_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let rule = session_source_test_rule();
+        let request = serde_json::from_value(json!({"rules": [rule], "expectedRevision": ""})).unwrap();
+        let result = save_session_source_rules_with_store(request, &store);
+        assert_eq!(result.status, "failed");
+        assert!(result.message.contains("settings_revision_conflict"));
+        assert!(!path.exists());
+
+        let request = serde_json::from_value(json!({"rules": [rule], "expectedRevision": "missing"})).unwrap();
+        let result = save_session_source_rules_with_store(request, &store);
+        assert_eq!(result.status, "ok");
+        let request = serde_json::from_value(json!({"rules": []})).unwrap();
+        let result = save_session_source_rules_with_store(request, &store);
+        assert_eq!(result.status, "ok");
+        assert!(store.load().unwrap().session_source_rules.is_empty());
+        assert_eq!(result.payload.source_rules_revision, session_source_rules_revision(&[]));
+    }
+
+    fn session_source_test_rule() -> SessionSourceRule {
+        SessionSourceRule {
+            field: codex_plus_core::session_sources::SessionSourceRuleField::Originator,
+            value: "integration".into(),
+            label: "Integration".into(),
+        }
+    }
+
+    fn create_session_source_db(home: &Path, matching: usize) {
+        let sqlite = home.join("sqlite");
+        fs::create_dir_all(&sqlite).unwrap();
+        let mut db = rusqlite::Connection::open(sqlite.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, archived INTEGER, updated_at_ms INTEGER, source TEXT, originator TEXT);
+             INSERT INTO threads VALUES ('other-source', '', 'Needle match', '/work/a', 1, -4, 'exec', 'different');
+             INSERT INTO threads VALUES ('other-cwd', '', 'Needle match', '/work/b', 1, -3, 'cli', 'integration');
+             INSERT INTO threads VALUES ('other-archived', '', 'Needle match', '/work/a', 0, -2, 'cli', 'integration');
+             INSERT INTO threads VALUES ('other-query', '', 'Needle only', '/work/a', 1, -1, 'cli', 'integration');",
+        ).unwrap();
+        let transaction = db.transaction().unwrap();
+        for index in 0..matching as i64 {
+            transaction.execute(
+                "INSERT INTO threads VALUES (?1, '', 'Needle match', '/work/a', 1, ?2, 'cli', 'integration')",
+                rusqlite::params![format!("match-{index}"), index],
+            ).unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+
+    #[test]
     fn list_local_sessions_deduplicates_threads_across_current_and_legacy_dbs() {
         let _codex_home_guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
@@ -14862,6 +15423,7 @@ base_url = "https://example.invalid/v1"
             query: String::new(),
             cwd: None,
             archived: None,
+            source_group_key: None,
         }));
         assert_eq!(first_page.payload.sessions.len(), 2);
         assert_eq!(first_page.payload.sessions[0].id, "t2");
@@ -14875,6 +15437,7 @@ base_url = "https://example.invalid/v1"
             query: String::new(),
             cwd: None,
             archived: None,
+            source_group_key: None,
         }));
         restore_codex_home(previous_codex_home);
 
@@ -14904,6 +15467,7 @@ base_url = "https://example.invalid/v1"
                 query: String::new(),
                 cwd: None,
                 archived: None,
+                source_group_key: None,
             })));
         let beyond = list_local_sessions_blocking(Some(ListLocalSessionsRequest {
             offset: usize::MAX,
@@ -14911,6 +15475,7 @@ base_url = "https://example.invalid/v1"
             query: String::new(),
             cwd: None,
             archived: None,
+            source_group_key: None,
         }));
         restore_codex_home(previous_codex_home);
         assert_eq!(first.status, "failed");
@@ -15101,6 +15666,7 @@ base_url = "https://example.invalid/v1"
             query: query.to_string(),
             cwd: None,
             archived,
+            source_group_key: None,
         };
         let active = list_local_sessions_blocking(Some(request("", Some(false))));
         let archived = list_local_sessions_blocking(Some(request("", Some(true))));
