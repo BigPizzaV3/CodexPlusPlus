@@ -240,6 +240,12 @@ pub struct LocalSession {
     pub updated_at_ms: Option<i64>,
     pub rollout_path: String,
     pub db_path: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub originator: Option<String>,
+    #[serde(default)]
+    pub source_group_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -412,7 +418,7 @@ impl SQLiteStorageAdapter {
         if !self.db_path.exists() {
             return Ok(Vec::new());
         }
-        let db = Connection::open(&self.db_path)?;
+        let db = Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let query = session_paging::session_query(&db)?;
         let mut stmt = db.prepare(&format!(
             "{query} ORDER BY updated_at_ms DESC, id DESC LIMIT ?1"

@@ -698,5 +698,17 @@
       "titleEn": "WeChat session sync",
       "descriptionEn": "Makes sessions started from WeChat show up in the Codex desktop session list under the right project"
     }
+  ],
+  "dataSettings": [
+    {
+      "key": "sessionSourceRules",
+      "group": "chat",
+      "title": "会话来源分组规则",
+      "description": "按 Codex 原生 Source 或 Originator 精确匹配并命名会话分组；仅保存在 Codex++ 设置中，不修改原始会话元数据。",
+      "titleEn": "Session source grouping rules",
+      "descriptionEn": "Match and name session groups by exact native Codex Source or Originator values; stored only in Codex++ settings without modifying original session metadata.",
+      "surface": "manager",
+      "editor": "sessionSourceRules"
+    }
   ]
 }

@@ -80,11 +80,23 @@ export interface EnhancementBuiltinEntry {
   replaceable?: boolean;
 }
 
+export interface EnhancementDataSetting {
+  key: string;
+  group: string;
+  title: string;
+  description: string;
+  titleEn?: string;
+  descriptionEn?: string;
+  surface: "manager";
+  editor: "sessionSourceRules";
+}
+
 export interface EnhancementSettingsCatalog {
   version: number;
   groups: EnhancementSettingGroup[];
   items: EnhancementSettingItem[];
   builtins: EnhancementBuiltinEntry[];
+  dataSettings?: EnhancementDataSetting[];
 }
 
 export const enhancementCatalog = catalogJson as EnhancementSettingsCatalog;
@@ -99,6 +111,10 @@ export function enhancementItem(key: string, catalog = enhancementCatalog): Enha
   const item = catalog.items.find((candidate) => candidate.key === key);
   if (!item) throw new Error(`enhancement catalog is missing ${key}`);
   return item;
+}
+
+export function findEnhancementDataSetting(key: string): EnhancementDataSetting | undefined {
+  return enhancementCatalog.dataSettings?.find((setting) => setting.key === key);
 }
 
 export function enhancementGroup(id: string, catalog = enhancementCatalog): EnhancementSettingGroup {
@@ -174,6 +190,10 @@ export function enhancementCatalogStrings(catalog = enhancementCatalog): string[
   for (const builtin of catalog.builtins ?? []) {
     strings.add(builtin.title);
     strings.add(builtin.description);
+  }
+  for (const setting of catalog.dataSettings ?? []) {
+    strings.add(setting.title);
+    strings.add(setting.description);
   }
   return [...strings];
 }

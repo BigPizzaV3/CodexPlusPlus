@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import {
   enhancementCatalog,
   enhancementCatalogStrings,
   enhancementGroup,
   enhancementItem,
+  findEnhancementDataSetting,
   isEnhancementItemVisible,
   managerBuiltinCards,
   managerStandaloneGroup,
@@ -243,6 +245,38 @@ test("the manager keeps only the master switch, standalone patches and session m
 test("every catalog string the manager shows has an English translation", () => {
   const missing = enhancementCatalogStrings().filter((text) => !EN_PLAIN[text]);
   assert.deepEqual(missing, []);
+});
+
+test("session source rules are manager-only catalog metadata with matching English translations", () => {
+  const setting = findEnhancementDataSetting("sessionSourceRules");
+  assert.ok(setting);
+  assert.deepEqual(enhancementCatalog.dataSettings, [setting]);
+  assert.equal(setting.group, "chat");
+  assert.equal(setting.surface, "manager");
+  assert.equal(setting.editor, "sessionSourceRules");
+  assert.equal(findEnhancementDataSetting("enhancementsEnabled"), undefined);
+  assert.ok(!enhancementCatalog.items.some((item) => item.key === setting.key));
+  assert.ok(!enhancementCatalog.builtins.some((entry) => entry.id === setting.key || entry.setting === setting.key));
+
+  const strings = enhancementCatalogStrings();
+  assert.ok(strings.includes(setting.title));
+  assert.ok(strings.includes(setting.description));
+  assert.ok(setting.titleEn?.trim());
+  assert.ok(setting.descriptionEn?.trim());
+  assert.equal(EN_PLAIN[setting.title], setting.titleEn);
+  assert.equal(EN_PLAIN[setting.description], setting.descriptionEn);
+});
+
+test("the injected Codex settings page ignores data settings and preserves its existing catalog", () => {
+  const source = functionBody(catalogPage, "normalizeCodexPlusSettingsCatalog");
+  const normalized = runInNewContext(`${source}\n}\nnormalizeCodexPlusSettingsCatalog(catalog)`, {
+    catalog: enhancementCatalog,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(normalized)), {
+    groups: enhancementCatalog.groups,
+    items: enhancementCatalog.items,
+    builtins: enhancementCatalog.builtins,
+  });
 });
 
 test("voice and Stepwise service settings live in the Codex settings page, not the manager", () => {

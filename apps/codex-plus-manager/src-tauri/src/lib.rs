@@ -625,6 +625,8 @@ pub fn run() {
             commands::dismiss_pending_provider_import,
             commands::list_local_sessions,
             commands::list_project_sessions,
+            commands::list_source_group_sessions,
+            commands::save_session_source_rules,
             commands::delete_local_session,
             commands::delete_local_sessions,
             commands::undo_delete_local_sessions,

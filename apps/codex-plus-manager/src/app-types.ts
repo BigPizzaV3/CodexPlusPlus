@@ -5,7 +5,7 @@ import type { BlockedInstall, CuratedPackage } from "./CuratedPackages";
 import type { ExtensionConfigField } from "./extension-config-form";
 import type { UsageCost } from "./gateway-model";
 import type { ExtensionHost } from "./extension-host-model";
-import type { LocalSessionFilter, SessionProjectCount } from "./management-model";
+import type { LocalSessionFilter, ManagedSession, SessionProjectCount, SessionSourceGroupSummary, SessionSourceRule } from "./management-model";
 import type { WhaleBalanceSettings } from "./whale-settings";
 import type { DictationSettings } from "./dictation-settings";
 import type { RelayModelRoute } from "./model-routes";
@@ -68,6 +68,7 @@ export type MultiLaunchInstancesResult = CommandResult<{
 /** 顶层的 `codexAppWhaleBalance*` 是大肥鱼（Agent 桌宠类型之一）的余额配置。 */
 export type BackendSettings = WhaleBalanceSettings & {
   revision?: string;
+  sessionSourceRules?: SessionSourceRule[];
   /** 旧版内置桌宠的设置（与 Rust `agent_pet` 对应）。桌宠已改成拓展、设置在拓展配置里，这里只原样带回给后端。 */
   agentPet?: unknown;
   codexAppPath: string;
@@ -552,16 +553,7 @@ export type RelayFilesResult = CommandResult<{
   authContents: string;
 }>;
 
-export type LocalSession = {
-  id: string;
-  title: string;
-  cwd: string;
-  modelProvider: string;
-  archived: boolean;
-  updatedAtMs: number | null;
-  rolloutPath: string;
-  dbPath: string;
-};
+export type LocalSession = ManagedSession;
 
 export type LocalSessionsResult = CommandResult<{
   dbPath: string;
@@ -577,6 +569,15 @@ export type LocalSessionsResult = CommandResult<{
   /** 这一页对应的搜索词和归档筛选。 */
   query: string;
   archived: boolean | null;
+  sourceGroups: SessionSourceGroupSummary[];
+  sourceGroupKey: string | null;
+  sourceRulesRevision: string;
+}>;
+
+export type SaveSessionSourceRulesResult = CommandResult<{
+  rules: SessionSourceRule[];
+  sourceRulesRevision: string;
+  settingsRevision: string;
 }>;
 
 export type McpImportPreviewResult = CommandResult<{

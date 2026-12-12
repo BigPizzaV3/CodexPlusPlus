@@ -802,6 +802,7 @@ async fn settings_catalog_route_returns_the_single_catalog_file() {
     let result = handle_bridge_request(test_context(), "/settings/catalog", json!({})).await;
     assert_eq!(result, enhancement_settings_catalog_file());
     assert!(result["items"].as_array().is_some_and(|items| !items.is_empty()));
+    assert_eq!(result["dataSettings"][0]["key"], json!("sessionSourceRules"));
 }
 
 #[test]
@@ -843,6 +844,46 @@ fn settings_catalog_items_map_to_real_backend_settings() {
             }
             other => panic!("{key} 使用了未知控件类型 {other}"),
         }
+    }
+}
+
+#[test]
+fn settings_catalog_data_settings_map_to_real_backend_array_fields() {
+    let catalog = enhancement_settings_catalog_file();
+    let defaults = serde_json::to_value(BackendSettings::default()).unwrap();
+    let groups = catalog["groups"].as_array().unwrap();
+    let mut keys: std::collections::HashSet<&str> = catalog["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["key"].as_str().unwrap())
+        .collect();
+    let data_settings = catalog["dataSettings"].as_array().unwrap();
+    assert_eq!(data_settings.len(), 1);
+    for setting in data_settings {
+        let key = setting["key"].as_str().unwrap();
+        let group = setting["group"].as_str().unwrap();
+        assert!(keys.insert(key), "{key} 在清单里重复");
+        assert!(
+            groups
+                .iter()
+                .any(|entry| entry["id"].as_str() == Some(group)),
+            "{key} 引用了不存在的分组"
+        );
+        assert_eq!(setting["surface"].as_str(), Some("manager"));
+        assert!(["sessionSourceRules"].contains(&setting["editor"].as_str().unwrap()));
+        for field in ["title", "description", "titleEn", "descriptionEn"] {
+            assert!(
+                setting[field]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "{key} 缺少 {field} 文案"
+            );
+        }
+        assert!(
+            defaults.get(key).is_some_and(Value::is_array),
+            "{key} 应为 BackendSettings 的数组字段"
+        );
     }
 }
 
