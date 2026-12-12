@@ -144,10 +144,21 @@ fn fresh_scan(memo: &Option<ScanMemo>) -> Option<Option<String>> {
         .map(|memo| memo.version.clone())
 }
 
+/// 本机扫描结果共享缓存（热路径按 TTL 复用，手动刷新上游模型目录时强制重扫）。
+static INSTALLED_SCAN_MEMO: Mutex<Option<ScanMemo>> = Mutex::new(None);
+
 /// 首条官方请求必须等扫描结束，不能把「未探测」当作「未安装」。
 pub async fn installed_codex_version() -> Option<String> {
-    static MEMO: Mutex<Option<ScanMemo>> = Mutex::new(None);
-    installed_version_with(&MEMO, || {
+    installed_version_with(&INSTALLED_SCAN_MEMO, false, || {
+        scan_installed_versions().into_iter().max().map(|(_, text)| text)
+    })
+    .await
+}
+
+/// 跳过 TTL 立即重扫本机已安装的 Codex CLI / Desktop，并更新共享缓存。
+/// 供主动拉取官方模型目录使用：用户刚升级完 Codex 后立刻点「从上游获取」也能拿到新版本。
+pub async fn refresh_installed_codex_version() -> Option<String> {
+    installed_version_with(&INSTALLED_SCAN_MEMO, true, || {
         scan_installed_versions().into_iter().max().map(|(_, text)| text)
     })
     .await
@@ -155,18 +166,23 @@ pub async fn installed_codex_version() -> Option<String> {
 
 async fn installed_version_with(
     memo: &'static Mutex<Option<ScanMemo>>,
+    force_refresh: bool,
     scan: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> Option<String> {
-    if let Ok(guard) = memo.try_lock() {
-        if let Some(version) = fresh_scan(&guard) {
-            return version;
+    if !force_refresh {
+        if let Ok(guard) = memo.try_lock() {
+            if let Some(version) = fresh_scan(&guard) {
+                return version;
+            }
         }
     }
     // 在同一把锁内复查并扫描，目录刷新和并发转发共用结果。
     tokio::task::spawn_blocking(move || {
         let mut memo = memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(version) = fresh_scan(&memo) {
-            return version;
+        if !force_refresh {
+            if let Some(version) = fresh_scan(&memo) {
+                return version;
+            }
         }
         let version = scan();
         *memo = Some(ScanMemo {
@@ -382,11 +398,11 @@ mod tests {
         let scan = || {
             SCANS.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(30));
-            Some("0.169.1".into())
+            Some("0.180.1".into())
         };
         let (first, concurrent) = tokio::join!(
-            installed_version_with(&MEMO, scan),
-            installed_version_with(&MEMO, scan)
+            installed_version_with(&MEMO, false, scan),
+            installed_version_with(&MEMO, false, scan)
         );
         for installed in [first, concurrent] {
             assert_eq!(
@@ -394,30 +410,56 @@ mod tests {
                     Some("0.124.0"),
                     installed.as_deref()
                 ),
-                "0.169.1"
+                "0.180.1"
             );
         }
         assert_eq!(SCANS.load(Ordering::Relaxed), 1);
         assert_eq!(
-            installed_version_with(&MEMO, || panic!("warm cache rescanned"))
+            installed_version_with(&MEMO, false, || panic!("warm cache rescanned"))
                 .await
                 .as_deref(),
-            Some("0.169.1")
+            Some("0.180.1")
         );
     }
 
     #[tokio::test]
     async fn completed_negative_scan_is_cached_until_expiry() {
         static MEMO: Mutex<Option<ScanMemo>> = Mutex::new(None);
-        assert_eq!(installed_version_with(&MEMO, || None).await, None);
+        assert_eq!(installed_version_with(&MEMO, false, || None).await, None);
         assert_eq!(
-            installed_version_with(&MEMO, || panic!("negative cache rescanned")).await,
+            installed_version_with(&MEMO, false, || panic!("negative cache rescanned")).await,
             None
         );
         MEMO.lock().unwrap().as_mut().unwrap().at = Instant::now() - SCAN_TTL;
         assert_eq!(
-            installed_version_with(&MEMO, || Some("0.169.1".into())).await.as_deref(),
-            Some("0.169.1")
+            installed_version_with(&MEMO, false, || Some("0.180.1".into()))
+                .await
+                .as_deref(),
+            Some("0.180.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_bypasses_warm_scan_cache() {
+        static MEMO: Mutex<Option<ScanMemo>> = Mutex::new(None);
+        assert_eq!(
+            installed_version_with(&MEMO, false, || Some("0.176.1".into()))
+                .await
+                .as_deref(),
+            Some("0.176.1")
+        );
+        // TTL 未过期时强制刷新，应立即拿到刚升级的新版本并写回共享缓存。
+        assert_eq!(
+            installed_version_with(&MEMO, true, || Some("0.180.1".into()))
+                .await
+                .as_deref(),
+            Some("0.180.1")
+        );
+        assert_eq!(
+            installed_version_with(&MEMO, false, || panic!("refreshed cache rescanned"))
+                .await
+                .as_deref(),
+            Some("0.180.1")
         );
     }
 

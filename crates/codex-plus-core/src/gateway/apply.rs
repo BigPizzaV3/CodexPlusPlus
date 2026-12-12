@@ -5828,6 +5828,52 @@ mod tests {
     }
 
     #[test]
+    fn gpt63_astra_fast_tiers_reach_the_gateway_catalog() {
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "official".into(),
+                    relay_mode: RelayMode::Official,
+                    protocol: RelayProtocol::Responses,
+                    auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","account_id":"fixture"}}"#.into(),
+                    model: "gpt-6.3-astra".into(),
+                    model_list: "gpt-6.3-astra".into(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let binding = AgentBinding {
+            model: "gpt-6.3-astra".into(),
+            token: crate::gateway::store::new_client_token(&ToolId::Codex),
+            ..AgentBinding::default()
+        };
+        let catalog = |gateway: &GatewaySettings| {
+            let profile = codex_gateway_profile(gateway, &binding, 57390, false).unwrap();
+            serde_json::from_str::<Value>(&profile.model_metadata).unwrap()
+        };
+
+        let metadata = catalog(&gateway);
+        assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"][0]["id"], "priority");
+        assert_eq!(
+            metadata["gpt-6.3-astra"]["additional_speed_tiers"],
+            json!(["fast"])
+        );
+
+        gateway.providers[0].relay.model_metadata =
+            r#"{"gpt-6.3-astra":{"codex_plus_fast_support":"unsupported"}}"#.into();
+        let metadata = catalog(&gateway);
+        assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"], json!([]));
+        assert_eq!(metadata["gpt-6.3-astra"]["additional_speed_tiers"], json!([]));
+
+        let relay = &mut gateway.providers[0].relay;
+        relay.relay_mode = RelayMode::PureApi;
+        relay.model_metadata.clear();
+        assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["service_tiers"], json!([]));
+    }
+
+    #[test]
     fn model_entry_input_modalities_matches_gateway_catalog() {
         let mut gateway = GatewaySettings::default();
         gateway.providers.push(

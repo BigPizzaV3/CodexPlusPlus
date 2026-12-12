@@ -1470,7 +1470,8 @@ fn relay_profile_model_source(profile: &RelayProfile) -> anyhow::Result<ModelSou
 }
 
 /// 官方模型目录的客户端版本参数；与 Codex CLI 的取值保持一致。
-pub(crate) const OFFICIAL_MODELS_CLIENT_VERSION: &str = "0.159.0";
+/// gpt-6.3-astra 官方目录要求 minimal_client_version >= 0.177.0（#3652）。
+pub(crate) const OFFICIAL_MODELS_CLIENT_VERSION: &str = "0.177.3";
 
 /// 官方登录 profile 的模型列表：带账号 OAuth 凭据请求 chatgpt.com 官方目录。
 async fn fetch_official_login_model_ids(
@@ -1479,9 +1480,10 @@ async fn fetch_official_login_model_ids(
     let credential = crate::official_login::resolve_official_credential(profile, false).await?;
     let base = crate::official_login::official_base_url();
     let endpoint = format!("{}/models", base.trim().trim_end_matches('/'));
-    let version = crate::gateway::chatgpt_backend::codex_version(
+    let version = crate::gateway::chatgpt_backend::codex_version_fresh(
         &crate::codex_home::default_codex_home_dir(),
-    ).await;
+    )
+    .await;
     let client = crate::http_client::proxied_client_for_relay(&profile.user_agent, &profile)?;
     let mut request = client
         .get(&endpoint)
