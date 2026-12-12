@@ -6,11 +6,11 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -59,6 +59,10 @@ const BRIDGE_REINJECT_BACKOFF_CAP_SECS: u64 = 300;
 /// 若一见健康就清零，退避会永远停在第一档、根本挡不住周期性重注入（issue #2330）。
 /// 必须持续健康满这么久才清零。
 const BRIDGE_REINJECT_BACKOFF_RESET_AFTER_SECS: u64 = 60;
+const WEB_SEARCH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const WEB_SEARCH_TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(5);
+const WEB_SEARCH_FOLLOWUP_BODY_LIMIT: usize = 32 * 1024 * 1024;
+const WEB_SEARCH_KEEPALIVE: &[u8] = b": codex-plus-web-search-keepalive\n\n";
 
 /// 看门狗内跟踪重注入退避状态；持续健康一段时间或应用实例更换时重置。
 #[derive(Debug, Default)]
@@ -3349,10 +3353,11 @@ pub(crate) async fn handle_protocol_proxy_connection(
 ) -> anyhow::Result<()> {
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
-    let future = handle_protocol_proxy_connection_inner(
+    // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。
+    let future = Box::pin(handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
         method, path, remote_addr_text, opener, hops_through_gateway,
-    );
+    ));
     if hops_through_gateway {
         crate::extension_gateway::with_codex_response_plan(future).await
     } else {
@@ -3555,6 +3560,45 @@ async fn handle_protocol_proxy_connection_inner(
         request_log.record_stream(None, None, None);
         return Ok(());
     }
+    if let Some(web_search_context) = upstream.web_search_context.take() {
+        let (failure, usage, failure_detail, first_output_at_ms) =
+            forward_web_search_protocol_proxy_stream(
+                stream,
+                &mut upstream,
+                web_search_context,
+                session_headers,
+            )
+            .await?;
+        if let Some(first_output_at_ms) = first_output_at_ms {
+            request_log.mark_first_token_at(first_output_at_ms);
+        }
+        request_log.record_stream(failure.as_deref(), usage, failure_detail);
+        if let Some(reason) = failure {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "helper.protocol_proxy_stream_failed",
+                serde_json::json!({
+                    "method": method,
+                    "path": path,
+                    "status": "200 OK",
+                    "stream_outcome": "failed",
+                    "wireApi": crate::protocol_proxy::UpstreamWireApi::ChatCompletions,
+                    "webSearch": true,
+                    "error": reason,
+                    "remote_addr": remote_addr_text
+                }),
+            );
+        } else {
+            log_helper_response(
+                "helper.protocol_proxy_stream_ok",
+                method,
+                path,
+                "200 OK",
+                remote_addr_text,
+            );
+        }
+        stream.shutdown().await?;
+        return Ok(());
+    }
     if upstream.is_stream {
         if let Some(body) = upstream.buffered_body.take() {
             // buffered 模式：整段 SSE 已由协议代理收齐并重试完成，这里一次性转发。
@@ -3742,8 +3786,22 @@ async fn handle_protocol_proxy_connection_inner(
         let mut sink = ExtensionResponseSink::new(stream, path, request_json.as_ref()).await;
         let response_unmodified = sink.filter.is_none();
         let mut final_usage = None;
-        let (failure, failure_detail, first_output_at_ms) =
-            forward_protocol_proxy_stream_for_client_with_live_request(
+        let forwarded = match upstream.buffered_body.take() {
+            // Web 搜索编排会先读完第一轮 Chat 流再判断是否出现工具调用。
+            // 没有工具调用时，protocol_proxy 已经把完整 Responses SSE 放进缓冲；
+            // 这里必须直接下发，不能再要求一个仍可流式读取的 reqwest response。
+            Some(body) => forward_buffered_protocol_proxy_stream(
+                &mut sink,
+                &body,
+                upstream.wire_api,
+                request_json.as_ref(),
+                session_headers.thread_id,
+                foreign_client,
+                Some(live_request_id.as_str()),
+                &mut final_usage,
+            )
+            .await?,
+            None => forward_protocol_proxy_stream_for_client_with_live_request(
                 &mut sink,
                 &stream_prefix,
                 upstream.take_response()?,
@@ -3755,7 +3813,13 @@ async fn handle_protocol_proxy_connection_inner(
                 &mut final_usage,
                 &mut request_log,
             )
-            .await?;
+            .await
+            .map(|(failure, failure_detail, first_output_at_ms)| {
+                let usage = request_log.entry.usage.take();
+                (failure, usage, failure_detail, first_output_at_ms)
+            })?,
+        };
+        let (failure, usage, failure_detail, first_output_at_ms) = forwarded;
         if let Some(first_output_at_ms) = first_output_at_ms {
             request_log.mark_first_token_at(first_output_at_ms);
         }
@@ -6298,6 +6362,1438 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     *final_response_usage = converter.final_response_usage();
     // 流式 Chat 上游的用量也要进请求日志和网关用量统计（#2803）。
     Ok((None, None, first_output_at_ms))
+}
+
+async fn forward_buffered_protocol_proxy_stream<S: SseSink>(
+    stream: &mut S,
+    body: &[u8],
+    wire_api: crate::protocol_proxy::UpstreamWireApi,
+    request: Option<&Value>,
+    thread_id: Option<&str>,
+    foreign_client: bool,
+    live_request_id: Option<&str>,
+    final_response_usage: &mut Option<crate::request_log::FinalResponseUsage>,
+) -> anyhow::Result<(
+    Option<String>,
+    Option<crate::request_log::RequestUsage>,
+    Option<String>,
+    Option<u64>,
+)> {
+    if wire_api != crate::protocol_proxy::UpstreamWireApi::Responses {
+        stream.send(body).await?;
+        return Ok((None, None, None, None));
+    }
+    let mut first_output_at_ms = None;
+    observe_protocol_proxy_output(body, &mut first_output_at_ms, live_request_id);
+    let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::for_request(request)
+        .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
+        .stripping_backend_events(foreign_client);
+    let mut output = transformer.push_bytes(body);
+    output.extend(transformer.flush_pending());
+    if !output.is_empty() {
+        stream.send(&output).await?;
+    }
+    let usage = transformer.take_usage();
+    let detail = transformer.take_failure_detail();
+    *final_response_usage = transformer.final_response_usage();
+    Ok((None, usage, detail, first_output_at_ms))
+}
+
+async fn wait_with_web_search_keepalive<T>(
+    stream: &mut tokio::net::TcpStream,
+    future: impl Future<Output = T>,
+) -> anyhow::Result<T> {
+    wait_with_keepalive(stream, future, WEB_SEARCH_KEEPALIVE_INTERVAL).await
+}
+
+fn web_search_transient_retry_delay() -> Duration {
+    #[cfg(test)]
+    if let Some(delay) = WEB_SEARCH_TEST_RETRY_DELAY.with(std::cell::Cell::get) {
+        return delay;
+    }
+    WEB_SEARCH_TRANSIENT_RETRY_DELAY
+}
+
+const WEB_SEARCH_ERROR_MESSAGE_PREVIEW_LIMIT: usize = 1024;
+
+fn bounded_web_search_followup_error_message(message: &str) -> String {
+    let mut bounded = message
+        .chars()
+        .take(WEB_SEARCH_ERROR_MESSAGE_PREVIEW_LIMIT)
+        .collect::<String>();
+    if message.chars().count() > WEB_SEARCH_ERROR_MESSAGE_PREVIEW_LIMIT {
+        bounded.push_str("...");
+    }
+    bounded
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static WEB_SEARCH_TEST_RETRY_DELAY: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct WebSearchTestRetryDelayGuard(Option<Duration>);
+
+#[cfg(test)]
+impl WebSearchTestRetryDelayGuard {
+    fn disable() -> Self {
+        Self(WEB_SEARCH_TEST_RETRY_DELAY.with(|delay| delay.replace(Some(Duration::ZERO))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for WebSearchTestRetryDelayGuard {
+    fn drop(&mut self) {
+        WEB_SEARCH_TEST_RETRY_DELAY.with(|delay| delay.set(self.0));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebSearchFollowupFailureClass {
+    Transient,
+    Permanent,
+}
+
+/// followup 原始请求失败。请求体由调用方保留，瞬时错误重试时原样复用。
+struct WebSearchFollowupFailure {
+    class: WebSearchFollowupFailureClass,
+    error_kind: &'static str,
+    status_code: Option<u16>,
+    /// 包装响应只能取出一次。摘要单独缓存，供重试和回退共用且只读取一次。
+    summary: Option<String>,
+    response: Option<crate::protocol_proxy::UpstreamProxyResponse>,
+    retried: bool,
+}
+
+impl WebSearchFollowupFailure {
+    async fn response_error_summary(&mut self) -> String {
+        if let Some(summary) = &self.summary {
+            return summary.clone();
+        }
+        let Some(mut response) = self.response.take() else {
+            return String::new();
+        };
+        let status_code = response.status_code;
+        let content_type = response.content_type.clone();
+        let error = async move {
+            let body = response.read_body().await?;
+            Ok::<_, anyhow::Error>(crate::protocol_proxy::upstream_error_message(
+                status_code,
+                &content_type,
+                &body,
+            ))
+        }
+        .await;
+        let summary = match error {
+            Ok(summary) => summary,
+            Err(error) => format!("读取上游错误响应失败：{error}"),
+        };
+        self.summary = Some(summary.clone());
+        summary
+    }
+}
+
+fn classify_web_search_followup_send_error(send_error: &anyhow::Error) -> WebSearchFollowupFailure {
+    let message = crate::protocol_proxy::error_chain(send_error);
+    let error_kind = if message.contains("未返回响应头") {
+        "header_timeout"
+    } else {
+        "network"
+    };
+    WebSearchFollowupFailure {
+        class: WebSearchFollowupFailureClass::Transient,
+        error_kind,
+        status_code: None,
+        summary: Some(message),
+        response: None,
+        retried: false,
+    }
+}
+
+fn classify_web_search_followup_response(
+    response: crate::protocol_proxy::UpstreamProxyResponse,
+) -> Result<crate::protocol_proxy::UpstreamProxyResponse, WebSearchFollowupFailure> {
+    let status_code = response.status_code;
+    let class = match status_code {
+        429 | 500..=599 => WebSearchFollowupFailureClass::Transient,
+        400..=599 => WebSearchFollowupFailureClass::Permanent,
+        _ => return Ok(response),
+    };
+    if response.is_success() {
+        return Ok(response);
+    }
+    Err(WebSearchFollowupFailure {
+        class,
+        error_kind: "http_status",
+        status_code: Some(status_code),
+        summary: None,
+        response: Some(response),
+        retried: false,
+    })
+}
+
+async fn send_web_search_followup_without_extra_retry(
+    _stream: &mut tokio::net::TcpStream,
+    context: &crate::protocol_proxy::WebSearchExecutionContext,
+    request: &Value,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+    search_round: usize,
+) -> anyhow::Result<Result<crate::protocol_proxy::UpstreamProxyResponse, WebSearchFollowupFailure>>
+{
+    let send =
+        crate::protocol_proxy::send_web_search_followup_request(context, request, session_headers)
+            .await;
+    let response = match send {
+        Ok(response) => response,
+        Err(error) => return Ok(Err(classify_web_search_followup_send_error(&error))),
+    };
+    Ok(classify_web_search_followup_response(response))
+}
+
+async fn send_web_search_followup_with_transient_retry(
+    stream: &mut tokio::net::TcpStream,
+    context: &crate::protocol_proxy::WebSearchExecutionContext,
+    request: &Value,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+    search_round: usize,
+) -> anyhow::Result<Result<crate::protocol_proxy::UpstreamProxyResponse, WebSearchFollowupFailure>>
+{
+    let first = send_web_search_followup_without_extra_retry(
+        stream,
+        context,
+        request,
+        session_headers,
+        search_round,
+    )
+    .await?;
+    let Err(mut failure) = first else {
+        return Ok(first);
+    };
+    let class = failure.class;
+    let upstream_error = failure.response_error_summary().await;
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.followup_retry_decision",
+        serde_json::json!({
+            "stage": "followup",
+            "searchRound": search_round,
+            "attempt": 1,
+            "statusCode": failure.status_code,
+            "errorKind": failure.error_kind,
+            "errorClass": match class {
+                WebSearchFollowupFailureClass::Transient => "transient",
+                WebSearchFollowupFailureClass::Permanent => "permanent",
+            },
+            "retry": class == WebSearchFollowupFailureClass::Transient,
+            "delaySeconds": match class {
+                WebSearchFollowupFailureClass::Transient => {
+                    web_search_transient_retry_delay().as_secs()
+                }
+                WebSearchFollowupFailureClass::Permanent => 0,
+            },
+            "message": bounded_web_search_followup_error_message(&upstream_error)
+        }),
+    );
+    if class == WebSearchFollowupFailureClass::Permanent {
+        return Ok(Err(failure));
+    }
+    wait_with_web_search_keepalive(
+        stream,
+        tokio::time::sleep(web_search_transient_retry_delay()),
+    )
+    .await?;
+    let mut retried = send_web_search_followup_without_extra_retry(
+        stream,
+        context,
+        request,
+        session_headers,
+        search_round,
+    )
+    .await?;
+    if let Err(retry_failure) = retried.as_mut() {
+        let retry_message = retry_failure.response_error_summary().await;
+        failure.summary = Some(if failure.status_code.is_some()
+            && retry_failure.status_code.is_some()
+        {
+            format!("{retry_message}（重试后）")
+        } else {
+            format!(
+                "{retry_message}（首次请求：{}）",
+                bounded_web_search_followup_error_message(&upstream_error)
+            )
+        });
+        failure.class = retry_failure.class;
+        failure.retried = true;
+        retried = Err(failure);
+    }
+    let (retry_succeeded, retry_status_code, retry_error_kind, retry_error_class) = match &retried {
+        Ok(response) => (true, Some(response.status_code), None, None),
+        Err(retry_failure) => (
+            false,
+            retry_failure.status_code,
+            Some(retry_failure.error_kind),
+            Some(match retry_failure.class {
+                WebSearchFollowupFailureClass::Transient => "transient",
+                WebSearchFollowupFailureClass::Permanent => "permanent",
+            }),
+        ),
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.followup_retry_result",
+        serde_json::json!({
+            "stage": "followup",
+            "searchRound": search_round,
+            "attempt": 1,
+            "statusCode": retry_status_code,
+            "errorKind": retry_error_kind,
+            "errorClass": retry_error_class,
+            "succeeded": retry_succeeded
+        }),
+    );
+    Ok(retried)
+}
+
+/// web_search 多轮编排会把一次用户请求拆成多次上游调用。最终响应只上报
+/// 最近一轮 usage，这里补记跨轮累计，避免真实计费消耗从诊断面消失。
+fn log_web_search_turn_usage(
+    converter: &crate::protocol_proxy::ChatSseToResponsesConverter,
+    upstream_request_count: usize,
+) {
+    let (Some(turn_usage), Some(latest_round_usage)) =
+        (converter.turn_usage(), converter.latest_usage())
+    else {
+        return;
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.turn_usage",
+        serde_json::json!({
+            "upstreamRequestCount": upstream_request_count,
+            "turnUsage": turn_usage,
+            "latestRoundUsage": latest_round_usage,
+        }),
+    );
+}
+
+async fn fail_web_search_with_results(
+    stream: &mut tokio::net::TcpStream,
+    converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    accumulated_search_outputs: &[crate::web_search::WebSearchToolOutput],
+    message: String,
+) -> anyhow::Result<()> {
+    // 没有任何已完成结果时（例如第一轮 provider 就失败）不回填空摘要，
+    // 总结请求失败不能伪装成 completed，否则客户端只会停在前置说明。
+    if !accumulated_search_outputs.is_empty() {
+        let search_results = converter.push_web_search_results(accumulated_search_outputs);
+        stream.write_all(&search_results).await?;
+    }
+    let failed = converter.fail(message, Some("web_search_summary_unavailable".to_string()));
+    stream.write_all(&failed).await?;
+    Ok(())
+}
+
+fn mark_web_search_summary_fallback(
+    converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    search_round: usize,
+) {
+    converter.set_final_response_metadata(serde_json::json!({
+        "codex_plus_web_search": { "answer_source": "summary_fallback" }
+    }));
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.summary_fallback_answer",
+        serde_json::json!({
+            "stage": "summary",
+            "searchRound": search_round,
+            "answerSource": "summary_fallback"
+        }),
+    );
+}
+
+async fn fail_web_search_after_permanent_followup_error(
+    stream: &mut tokio::net::TcpStream,
+    converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    failed_outputs: &[crate::web_search::WebSearchToolOutput],
+    accumulated_search_outputs: &[crate::web_search::WebSearchToolOutput],
+    reason: String,
+) -> anyhow::Result<()> {
+    let failure_outputs = if accumulated_search_outputs.is_empty() {
+        failed_outputs
+    } else {
+        accumulated_search_outputs
+    };
+    fail_web_search_with_results(stream, converter, failure_outputs, reason).await
+}
+
+fn failed_web_search_outputs(
+    calls: &[crate::web_search::WebSearchToolCall],
+    message: &str,
+) -> Vec<crate::web_search::WebSearchToolOutput> {
+    calls
+        .iter()
+        .map(|call| {
+            let mut content = String::new();
+            for query in &call.queries {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&format!(
+                    "Web search failed for query: {query}\nError: {message}"
+                ));
+            }
+            if content.is_empty() {
+                content.push_str(&format!("Web search failed.\nError: {message}"));
+            }
+            crate::web_search::WebSearchToolOutput {
+                call_id: call.call_id.clone(),
+                queries: call.queries.clone(),
+                content: content.clone(),
+                summary: content,
+            }
+        })
+        .collect()
+}
+
+/// 三类降级的统一出口：把失败原因与已取得的搜索结果一起交给模型，
+/// 让它产出最终总结，而不是只回填摘要后直接 `response.completed`。
+///
+/// 旧行为（`complete_web_search_with_results`）只把摘要写给客户端，模型侧
+/// 对失败与结果都一无所知，用户看到的就是「工具调用完突然没下文」。这里
+/// 在降级之后再发一次**去掉 web_search 工具**的收尾请求，让模型把
+/// 「出了什么事 + 基于已有信息能答什么」讲清楚。
+///
+/// 收尾请求本身失败时保留已取得的搜索摘要，并显式返回 response.failed，
+/// 避免模型没有生成最终回答却被客户端当成正常完成。
+async fn finish_web_search_with_model_summary(
+    stream: &mut tokio::net::TcpStream,
+    converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    context: &crate::protocol_proxy::WebSearchExecutionContext,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+    chat_request: &Value,
+    parsed: &crate::web_search::ParsedChatResponse,
+    request_search_outputs: &[crate::web_search::WebSearchToolOutput],
+    client_search_outputs: &[crate::web_search::WebSearchToolOutput],
+    notice: crate::web_search::WebSearchFollowupNotice,
+    search_round: usize,
+) -> anyhow::Result<()> {
+    let max_rounds = usize::from(context.settings.web_search.max_rounds);
+    let summary_is_fallback = matches!(
+        &notice,
+        crate::web_search::WebSearchFollowupNotice::UpstreamFailed { .. }
+    );
+    let summary_request =
+        match crate::web_search::build_web_search_followup_request_with_web_search_tool(
+            chat_request,
+            parsed,
+            request_search_outputs,
+            false,
+            Some(notice.clone()),
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.summary_fallback",
+                    serde_json::json!({
+                        "stage": "build_summary",
+                        "searchRound": search_round,
+                        "maxRounds": max_rounds,
+                        "message": error.to_string()
+                    }),
+                );
+                return fail_web_search_with_results(
+                    stream,
+                    converter,
+                    client_search_outputs,
+                    format!("Web 搜索后的模型总结请求构造失败：{error}，请重试。"),
+                )
+                .await;
+            }
+        };
+    if let Some(messages) = summary_request.get("messages").and_then(Value::as_array) {
+        crate::context_usage::remember_request_boundary(
+            session_headers.thread_id,
+            summary_request
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            messages,
+        );
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.summary_request",
+        serde_json::json!({
+            "messageCount": summary_request
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0),
+            "searchRound": search_round,
+            "maxRounds": max_rounds,
+            "resultCount": request_search_outputs.len()
+        }),
+    );
+
+    let mut summary = match wait_with_web_search_keepalive(
+        stream,
+        crate::protocol_proxy::send_web_search_followup_request(
+            context,
+            &summary_request,
+            session_headers,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.summary_fallback",
+                serde_json::json!({
+                    "stage": "send_summary",
+                    "searchRound": search_round,
+                    "maxRounds": max_rounds,
+                    "message": error.to_string()
+                }),
+            );
+            return fail_web_search_with_results(
+                stream,
+                converter,
+                client_search_outputs,
+                format!("Web 搜索已完成，但模型总结请求发送失败：{error}，请重试。"),
+            )
+            .await;
+        }
+        Err(error) => return Err(error),
+    };
+    if !summary.is_success() {
+        let status_code = summary.status_code;
+        let mut response = summary.take_response()?;
+        let body = match crate::protocol_proxy::read_limited_upstream_body(
+            &mut response,
+            WEB_SEARCH_FOLLOWUP_BODY_LIMIT,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.summary_fallback",
+                    serde_json::json!({
+                        "stage": "read_summary_error",
+                        "searchRound": search_round,
+                        "maxRounds": max_rounds,
+                        "message": error.to_string()
+                    }),
+                );
+                return fail_web_search_with_results(
+                    stream,
+                    converter,
+                    client_search_outputs,
+                    format!("Web 搜索已完成，但读取上游错误响应失败：{error}，请重试。"),
+                )
+                .await;
+            }
+        };
+        let upstream_message = crate::protocol_proxy::upstream_error_message(
+            status_code,
+            &summary.content_type,
+            &body,
+        );
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.summary_fallback",
+            serde_json::json!({
+                "stage": "send_summary",
+                "searchRound": search_round,
+                "maxRounds": max_rounds,
+                "statusCode": status_code,
+                "message": upstream_message
+            }),
+        );
+        return fail_web_search_with_results(
+            stream,
+            converter,
+            client_search_outputs,
+            format!(
+                "Web 搜索已完成，但模型总结请求返回 HTTP {status_code}：{upstream_message}，请重试。"
+            ),
+        )
+        .await;
+    }
+
+    // 总结响应先完整解析再下发，避免转发部分内容后才发现总结无效。
+    let mut response = summary.take_response()?;
+    let body = match crate::protocol_proxy::read_limited_upstream_body(
+        &mut response,
+        WEB_SEARCH_FOLLOWUP_BODY_LIMIT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.summary_fallback",
+                serde_json::json!({
+                    "stage": "read_summary",
+                    "searchRound": search_round,
+                    "maxRounds": max_rounds,
+                    "message": error.to_string()
+                }),
+            );
+            return fail_web_search_with_results(
+                stream,
+                converter,
+                client_search_outputs,
+                format!("Web 搜索已完成，但模型总结响应读取失败：{error}，请重试。"),
+            )
+            .await;
+        }
+    };
+    let summary_parsed = match crate::web_search::parse_chat_response(&body, &summary.content_type)
+    {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.summary_fallback",
+                serde_json::json!({
+                    "stage": "parse_summary",
+                    "searchRound": search_round,
+                    "maxRounds": max_rounds,
+                    "message": error.to_string()
+                }),
+            );
+            return fail_web_search_with_results(
+                stream,
+                converter,
+                client_search_outputs,
+                format!("Web 搜索已完成，但模型总结响应解析失败：{error}，请重试。"),
+            )
+            .await;
+        }
+    };
+    let (summary_search_calls, summary_has_client_tool) =
+        match summary_parsed.web_search_calls_with_client_tools() {
+            Ok(calls) => calls,
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.summary_fallback",
+                    serde_json::json!({
+                        "stage": "parse_summary_calls",
+                        "searchRound": search_round,
+                        "maxRounds": max_rounds,
+                        "message": error.to_string()
+                    }),
+                );
+                return fail_web_search_with_results(
+                    stream,
+                    converter,
+                    client_search_outputs,
+                    format!("Web 搜索已完成，但模型总结中的工具调用无效：{error}，请重试。"),
+                )
+                .await;
+            }
+        };
+    let has_summary_text = summary_parsed
+        .message
+        .get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    if summary_parsed.finish_reason.is_none() || !summary_search_calls.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.summary_fallback",
+            serde_json::json!({
+                "stage": "invalid_summary",
+                "searchRound": search_round,
+                "maxRounds": max_rounds,
+                "finishReason": summary_parsed.finish_reason,
+                "searchCallCount": summary_search_calls.len()
+            }),
+        );
+        return fail_web_search_with_results(
+            stream,
+            converter,
+            client_search_outputs,
+            "Web 搜索已完成，但模型总结响应不完整或仍要求搜索，请重试。".to_string(),
+        )
+        .await;
+    }
+    if !has_summary_text && !summary_has_client_tool {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.summary_fallback",
+            serde_json::json!({
+                "stage": "empty_summary",
+                "searchRound": search_round,
+                "maxRounds": max_rounds
+            }),
+        );
+        return fail_web_search_with_results(
+            stream,
+            converter,
+            client_search_outputs,
+            "Web 搜索已完成，但模型返回了空总结，请重试。".to_string(),
+        )
+        .await;
+    }
+
+    if !client_search_outputs.is_empty() {
+        let search_results = converter.push_web_search_results(client_search_outputs);
+        stream.write_all(&search_results).await?;
+    }
+    // 收尾请求成功：模型的总结按普通二段响应转发，客户端能看到最终答案。
+    converter.resume_after_web_search(&parsed.id);
+    if summary_is_fallback {
+        mark_web_search_summary_fallback(converter, search_round);
+    }
+    let output = converter.push_parsed_chat_response(&summary_parsed);
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "web_search.summary_response",
+        serde_json::json!({
+            "searchRound": search_round,
+            "maxRounds": max_rounds,
+            "finishReason": summary_parsed.finish_reason,
+            "contentLength": summary_parsed
+                .message
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0),
+            "outputLength": output.len()
+        }),
+    );
+    stream.write_all(&output).await?;
+    let completed = converter.finish();
+    stream.write_all(&completed).await?;
+    record_chat_converter_usage(session_headers.thread_id, converter);
+    Ok(())
+}
+
+async fn wait_with_keepalive<T>(
+    stream: &mut tokio::net::TcpStream,
+    future: impl Future<Output = T>,
+    interval: Duration,
+) -> anyhow::Result<T> {
+    let mut future = Box::pin(future);
+    let sleep = tokio::time::sleep(interval);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            _ = &mut sleep => {
+                stream.write_all(WEB_SEARCH_KEEPALIVE).await?;
+                sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + interval);
+            }
+        }
+    }
+}
+
+async fn forward_web_search_chat_stream<S, T, E>(
+    stream: &mut tokio::net::TcpStream,
+    converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
+    mut first_output_at_ms: Option<&mut Option<u64>>,
+    live_request_id: Option<&str>,
+    mut chunks: S,
+) -> anyhow::Result<Option<String>>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+    T: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let sleep = tokio::time::sleep(WEB_SEARCH_KEEPALIVE_INTERVAL);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            chunk = chunks.next() => {
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        if let Some(first_output_at_ms) = first_output_at_ms.as_deref_mut() {
+                            observe_protocol_proxy_output(
+                                bytes.as_ref(),
+                                first_output_at_ms,
+                                live_request_id,
+                            );
+                        }
+                        let output = converter.push_bytes(bytes.as_ref());
+                        stream.write_all(&output).await?;
+                        sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + WEB_SEARCH_KEEPALIVE_INTERVAL);
+                        if converter.has_failed() {
+                            return Ok(Some("上游返回错误事件".to_string()));
+                        }
+                    }
+                    Some(Err(error)) => {
+                        let failed = converter.fail(
+                            format!("上游响应流读取失败: {error}"),
+                            Some("stream_error".to_string()),
+                        );
+                        stream.write_all(&failed).await?;
+                        return Ok(Some(error.to_string()));
+                    }
+                    None => return Ok(None),
+                }
+            }
+            _ = &mut sleep => {
+                stream.write_all(WEB_SEARCH_KEEPALIVE).await?;
+                sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + WEB_SEARCH_KEEPALIVE_INTERVAL);
+            }
+        }
+    }
+}
+
+async fn forward_web_search_protocol_proxy_stream(
+    stream: &mut tokio::net::TcpStream,
+    upstream: &mut crate::protocol_proxy::UpstreamProxyResponse,
+    context: crate::protocol_proxy::WebSearchExecutionContext,
+    session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
+) -> anyhow::Result<(
+    Option<String>,
+    Option<crate::request_log::RequestUsage>,
+    Option<String>,
+    Option<u64>,
+)> {
+    let mut first_output_at_ms = None;
+    if let Some(trace) = upstream.request_trace.as_ref() {
+        first_output_at_ms = trace.first_output_at_ms;
+    }
+    write_http_stream_headers(stream, "200 OK", "text/event-stream; charset=utf-8").await?;
+    let mut converter =
+        crate::protocol_proxy::ChatSseToResponsesConverter::with_web_search_orchestration(
+            &context.original_request,
+        );
+    let first_response = upstream.take_response()?;
+    let first_failure = match forward_web_search_chat_stream(
+        stream,
+        &mut converter,
+        Some(&mut first_output_at_ms),
+        session_headers.thread_id,
+        first_response.bytes_stream(),
+    )
+    .await
+    {
+        Ok(failure) => failure,
+        Err(error) => {
+            return Ok((
+                Some(error.to_string()),
+                converter.request_usage(),
+                Some(error.to_string()),
+                first_output_at_ms,
+            ));
+        }
+    };
+    if let Some(reason) = first_failure {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({ "stage": "first_response" }),
+        );
+        return Ok((
+            Some(reason.clone()),
+            converter.request_usage(),
+            Some(reason),
+            first_output_at_ms,
+        ));
+    }
+    if !converter.saw_done() {
+        let failed = converter.fail(
+            "上游在完成事件前结束了响应流".to_string(),
+            Some("stream_incomplete".to_string()),
+        );
+        stream.write_all(&failed).await?;
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({
+                "stage": "first_response",
+                "reasonKind": "stream_incomplete"
+            }),
+        );
+        return Ok((
+            Some("上游缺少完成事件".to_string()),
+            converter.request_usage(),
+            None,
+            first_output_at_ms,
+        ));
+    }
+
+    let pause_output = converter.pause_for_web_search();
+    stream.write_all(&pause_output).await?;
+    let first_parsed = converter.parsed_chat_response();
+    if first_parsed.finish_reason.is_none() {
+        let failed = converter.fail(
+            "上游响应缺少 finish_reason".to_string(),
+            Some("stream_incomplete".to_string()),
+        );
+        stream.write_all(&failed).await?;
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.failed",
+            serde_json::json!({
+                "stage": "first_response",
+                "reasonKind": "missing_finish_reason"
+            }),
+        );
+        return Ok((
+            Some("第一轮响应缺少 finish_reason".to_string()),
+            converter.request_usage(),
+            None,
+            first_output_at_ms,
+        ));
+    }
+    let (search_calls, first_has_client_tool) =
+        match first_parsed.web_search_calls_with_client_tools() {
+            Ok(calls) => calls,
+            Err(error) => {
+                let failed = converter.fail(
+                    error.to_string(),
+                    Some("web_search_call_invalid".to_string()),
+                );
+                stream.write_all(&failed).await?;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.failed",
+                    serde_json::json!({
+                        "stage": "parse_first_response",
+                        "argumentsValid": false
+                    }),
+                );
+                return Ok((
+                    Some(error.to_string()),
+                    converter.request_usage(),
+                    Some(error.to_string()),
+                    first_output_at_ms,
+                ));
+            }
+        };
+
+    if search_calls.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.no_call_passthrough",
+            serde_json::json!({ "callCount": 0 }),
+        );
+        let completed = converter.finish();
+        stream.write_all(&completed).await?;
+        let usage = converter.request_usage();
+        record_chat_converter_usage(session_headers.thread_id, &converter);
+        return Ok((None, usage, None, first_output_at_ms));
+    }
+
+    let mut current_chat_request = context.chat_request.clone();
+    let mut current_parsed = first_parsed;
+    let mut current_search_calls = search_calls;
+    let mut current_has_client_tool = first_has_client_tool;
+    let mut accumulated_search_outputs = Vec::new();
+    let mut search_round = 1usize;
+    // 上限限制的是单次用户请求内的 web_search 执行次数，可由前端设置调整。
+    let max_rounds = usize::from(context.settings.web_search.max_rounds);
+
+    loop {
+        if search_round > 1 {
+            let pause_output = converter.pause_for_web_search();
+            stream.write_all(&pause_output).await?;
+        }
+        let query_count: usize = current_search_calls
+            .iter()
+            .map(|call| call.queries.len())
+            .sum();
+        let query_lengths = current_search_calls
+            .iter()
+            .flat_map(|call| call.queries.iter())
+            .map(|query| query.chars().count())
+            .collect::<Vec<_>>();
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.call_detected",
+            serde_json::json!({
+                "callCount": current_search_calls.len(),
+                "queryCount": query_count,
+                "searchRound": search_round,
+                "argumentsValid": true,
+                "queryLengths": query_lengths
+            }),
+        );
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.call_count",
+            serde_json::json!({ "callCount": current_search_calls.len() }),
+        );
+
+        let search_outputs = match wait_with_web_search_keepalive(
+            stream,
+            crate::web_search::execute_web_search_calls_at(
+                &context.settings.web_search,
+                &current_search_calls,
+                context.search_endpoint.as_deref(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(outputs)) => outputs,
+            Ok(Err(error)) => {
+                // 搜索 provider 失败只降级当前轮的 call item：
+                // 已流式输出的 reasoning/text 不丢，前面轮次已完成的结果
+                // 照常回填，响应仍以 completed 收尾。降级之后再问模型一次，
+                // 让它把失败原因和已有信息的结论讲清楚，而不是直接没下文。
+                let message = error.to_string();
+                let degraded = converter
+                    .degrade_web_search_calls("web_search_provider_failed", message.clone());
+                stream.write_all(&degraded).await?;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.degraded",
+                    serde_json::json!({
+                        "stage": "provider",
+                        "searchRound": search_round,
+                        "maxRounds": max_rounds
+                    }),
+                );
+                if current_has_client_tool {
+                    // 混合调用时不能把带客户端 tool_call 的 assistant 消息再发给模型：
+                    // 那会留下未配对的客户端调用。搜索失败项和客户端工具一起交还 Codex。
+                    let client_tools_done = converter.complete_client_tool_calls();
+                    stream.write_all(&client_tools_done).await?;
+                    if !accumulated_search_outputs.is_empty() {
+                        let search_results =
+                            converter.push_web_search_results(&accumulated_search_outputs);
+                        stream.write_all(&search_results).await?;
+                    }
+                    let completed = converter.finish();
+                    stream.write_all(&completed).await?;
+                    log_web_search_turn_usage(&converter, search_round);
+                    let usage = converter.request_usage();
+                    record_chat_converter_usage(session_headers.thread_id, &converter);
+                    return Ok((None, usage, None, first_output_at_ms));
+                }
+                let failed_outputs = failed_web_search_outputs(&current_search_calls, &message);
+                finish_web_search_with_model_summary(
+                    stream,
+                    &mut converter,
+                    &context,
+                    session_headers,
+                    &current_chat_request,
+                    &current_parsed,
+                    &failed_outputs,
+                    &accumulated_search_outputs,
+                    crate::web_search::WebSearchFollowupNotice::ProviderFailed {
+                        search_round,
+                        reason: message,
+                    },
+                    search_round,
+                )
+                .await?;
+                return Ok((
+                    None,
+                    converter.request_usage(),
+                    None,
+                    first_output_at_ms,
+                ));
+            }
+            Err(error) => {
+                return Ok((
+                    Some(error.to_string()),
+                    converter.request_usage(),
+                    Some(error.to_string()),
+                    first_output_at_ms,
+                ));
+            }
+        };
+        let completed_calls = converter.complete_web_search_calls();
+        stream.write_all(&completed_calls).await?;
+        accumulated_search_outputs.extend(search_outputs.iter().cloned());
+
+        if current_has_client_tool {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.mixed_client_tools_passthrough",
+                serde_json::json!({
+                    "searchCallCount": current_search_calls.len(),
+                    "searchRound": search_round
+                }),
+            );
+            // web_search 已收敛成 web_search_call；剩余客户端工具按原类型
+            // （custom_tool_call / function_call）收敛后再写搜索结果，
+            // 保证 done 事件按 output_index 顺序发出且工具项不被丢失。
+            let client_tools_done = converter.complete_client_tool_calls();
+            stream.write_all(&client_tools_done).await?;
+            let search_results = converter.push_web_search_results(&accumulated_search_outputs);
+            stream.write_all(&search_results).await?;
+            let completed = converter.finish();
+            stream.write_all(&completed).await?;
+            log_web_search_turn_usage(&converter, search_round);
+            let usage = converter.request_usage();
+            record_chat_converter_usage(session_headers.thread_id, &converter);
+            return Ok((None, usage, None, first_output_at_ms));
+        }
+
+        let retain_web_search_tool = search_round < max_rounds;
+        // 每个 followup 都带一条内部提示：预算内告知剩余轮数，预算用尽要求
+        // 立即收尾。只进上游请求，客户端可见的响应流里看不到这段文案。
+        let followup_notice = if retain_web_search_tool {
+            crate::web_search::WebSearchFollowupNotice::RoundsLeft {
+                completed_rounds: search_round,
+                max_rounds,
+            }
+        } else {
+            crate::web_search::WebSearchFollowupNotice::Exhausted {
+                completed_rounds: search_round,
+                max_rounds,
+            }
+        };
+        let followup_request =
+            match crate::web_search::build_web_search_followup_request_with_web_search_tool(
+                &current_chat_request,
+                &current_parsed,
+                &search_outputs,
+                retain_web_search_tool,
+                Some(followup_notice),
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    let failed = converter.fail(
+                        error.to_string(),
+                        Some("web_search_followup_invalid".to_string()),
+                    );
+                    stream.write_all(&failed).await?;
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "web_search.failed",
+                        serde_json::json!({
+                            "stage": "build_followup",
+                            "searchRound": search_round
+                        }),
+                    );
+                    return Ok((
+                        Some(error.to_string()),
+                        converter.request_usage(),
+                        Some(error.to_string()),
+                        first_output_at_ms,
+                    ));
+                }
+            };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "web_search.followup_request",
+            serde_json::json!({
+                "messageCount": followup_request
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                "toolCount": followup_request
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                "searchRound": search_round,
+                "retainWebSearchTool": retain_web_search_tool,
+                "stream": true
+            }),
+        );
+        if let Some(messages) = followup_request.get("messages").and_then(Value::as_array) {
+            crate::context_usage::remember_request_boundary(
+                session_headers.thread_id,
+                followup_request
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                messages,
+            );
+        }
+
+        let mut followup = match send_web_search_followup_with_transient_retry(
+            stream,
+            &context,
+            &followup_request,
+            session_headers,
+            search_round,
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(mut failure)) => {
+                let upstream_message = failure.response_error_summary().await;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.followup_fallback",
+                    serde_json::json!({
+                        "stage": "followup",
+                        "searchRound": search_round,
+                        "statusCode": failure.status_code,
+                        "errorKind": failure.error_kind,
+                        "searchResultCount": accumulated_search_outputs.len(),
+                        "message": upstream_message
+                    }),
+                );
+                if failure.class == WebSearchFollowupFailureClass::Permanent {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "web_search.followup_fast_fail",
+                        serde_json::json!({
+                            "stage": "followup",
+                            "searchRound": search_round,
+                            "statusCode": failure.status_code,
+                            "errorKind": failure.error_kind,
+                            "message": upstream_message,
+                            "summarySkipped": "permanent_error"
+                        }),
+                    );
+                    let retry_label = if failure.retried {
+                        "重试后仍为永久错误"
+                    } else {
+                        "永久错误"
+                    };
+                    let status_code = failure
+                        .status_code
+                        .map(|code| format!("HTTP {code}"))
+                        .unwrap_or_else(|| "未知状态码".to_string());
+                    let reason = format!(
+                        "Web 搜索已完成，但模型 followup 请求因{retry_label}返回 {status_code}：{}；已按永久错误跳过模型总结请求，请重试。",
+                        upstream_message
+                    );
+                    let failed_outputs = failed_web_search_outputs(&current_search_calls, &reason);
+                    fail_web_search_after_permanent_followup_error(
+                        stream,
+                        &mut converter,
+                        &failed_outputs,
+                        &accumulated_search_outputs,
+                        reason,
+                    )
+                    .await?;
+                    let usage = converter.request_usage();
+                    record_chat_converter_usage(session_headers.thread_id, &converter);
+                    return Ok((None, usage, None, first_output_at_ms));
+                }
+                // followup 请求发送失败（连接/超时）：搜索已成功但模型读不到，
+                // 瞬时错误已重试一次仍失败，走统一降级出口让模型基于已有结果给出总结。
+                finish_web_search_with_model_summary(
+                    stream,
+                    &mut converter,
+                    &context,
+                    session_headers,
+                    &current_chat_request,
+                    &current_parsed,
+                    &search_outputs,
+                    &accumulated_search_outputs,
+                    crate::web_search::WebSearchFollowupNotice::UpstreamFailed {
+                        reason: upstream_message,
+                    },
+                    search_round,
+                )
+                .await?;
+                let usage = converter.request_usage();
+                record_chat_converter_usage(session_headers.thread_id, &converter);
+                return Ok((None, usage, None, first_output_at_ms));
+            }
+            Err(error) => {
+                return Ok((
+                    Some(error.to_string()),
+                    converter.request_usage(),
+                    Some(error.to_string()),
+                    first_output_at_ms,
+                ));
+            }
+        };
+
+        converter.resume_after_web_search(&current_parsed.id);
+        if followup.is_stream {
+            let response = followup.take_response()?;
+            if let Some(reason) =
+                forward_web_search_chat_stream(
+                    stream,
+                    &mut converter,
+                    Some(&mut first_output_at_ms),
+                    session_headers.thread_id,
+                    response.bytes_stream(),
+                )
+                .await?
+            {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.failed",
+                    serde_json::json!({
+                        "stage": "followup_response",
+                        "searchRound": search_round
+                    }),
+                );
+                return Ok((
+                    Some(reason.clone()),
+                    converter.request_usage(),
+                    Some(reason),
+                    first_output_at_ms,
+                ));
+            }
+            if !converter.saw_done() {
+                let failed = converter.fail(
+                    "Web 搜索后的模型响应在完成事件前结束".to_string(),
+                    Some("stream_incomplete".to_string()),
+                );
+                stream.write_all(&failed).await?;
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.failed",
+                    serde_json::json!({
+                        "stage": "followup_response",
+                        "searchRound": search_round,
+                        "reasonKind": "stream_incomplete"
+                    }),
+                );
+                return Ok((
+                    Some("二段响应缺少完成事件".to_string()),
+                    converter.request_usage(),
+                    None,
+                    first_output_at_ms,
+                ));
+            }
+        } else {
+            let mut response = followup.take_response()?;
+            let body = crate::protocol_proxy::read_limited_upstream_body(
+                &mut response,
+                WEB_SEARCH_FOLLOWUP_BODY_LIMIT,
+            )
+            .await?;
+            let parsed = match crate::web_search::parse_chat_response(&body, &followup.content_type)
+            {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let failed = converter.fail(
+                        error.to_string(),
+                        Some("web_search_followup_invalid".to_string()),
+                    );
+                    stream.write_all(&failed).await?;
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "web_search.failed",
+                        serde_json::json!({
+                            "stage": "parse_followup",
+                            "searchRound": search_round
+                        }),
+                    );
+                    return Ok((
+                        Some(error.to_string()),
+                        converter.request_usage(),
+                        Some(error.to_string()),
+                        first_output_at_ms,
+                    ));
+                }
+            };
+            let output = converter.push_parsed_chat_response(&parsed);
+            stream.write_all(&output).await?;
+        }
+
+        current_parsed = converter.parsed_chat_response();
+        if current_parsed.finish_reason.is_none() {
+            let failed = converter.fail(
+                "Web 搜索后的模型响应缺少 finish_reason".to_string(),
+                Some("stream_incomplete".to_string()),
+            );
+            stream.write_all(&failed).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.failed",
+                serde_json::json!({
+                    "stage": "followup_response",
+                    "searchRound": search_round,
+                    "reasonKind": "missing_finish_reason"
+                }),
+            );
+            return Ok((
+                Some("二段响应缺少 finish_reason".to_string()),
+                converter.request_usage(),
+                None,
+                first_output_at_ms,
+            ));
+        }
+
+        (current_search_calls, current_has_client_tool) =
+            match current_parsed.web_search_calls_with_client_tools() {
+                Ok(calls) => calls,
+                Err(error) => {
+                    let failed = converter.fail_web_search_calls(
+                        error.to_string(),
+                        Some("web_search_call_invalid".to_string()),
+                    );
+                    stream.write_all(&failed).await?;
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "web_search.failed",
+                        serde_json::json!({
+                            "stage": "parse_followup_response",
+                            "searchRound": search_round,
+                            "argumentsValid": false
+                        }),
+                    );
+                    return Ok((
+                        Some(error.to_string()),
+                        converter.request_usage(),
+                        Some(error.to_string()),
+                        first_output_at_ms,
+                    ));
+                }
+            };
+        if current_search_calls.is_empty() {
+            if current_has_client_tool {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "web_search.client_tool_after_search_passthrough",
+                    serde_json::json!({
+                        "searchResultCount": accumulated_search_outputs.len(),
+                        "searchRound": search_round
+                    }),
+                );
+                // 二段只带客户端工具时，先按原类型收敛工具项，再写搜索结果
+                // message，保持 done 事件按 output_index 顺序发出。
+                let client_tools_done = converter.complete_client_tool_calls();
+                stream.write_all(&client_tools_done).await?;
+                let search_results = converter.push_web_search_results(&accumulated_search_outputs);
+                stream.write_all(&search_results).await?;
+            }
+            break;
+        }
+        if !retain_web_search_tool {
+            // 工具声明已移除但模型仍发起下一次 web_search：只把该次调用
+            // 落成 failed item，已完成轮次的结果照常回填，响应正常收尾。
+            // 之后仍走统一降级出口：模型明确知道已达上限、必须现在收尾。
+            let message = format!(
+                "本次用户请求内 web_search 已达上限（{max_rounds}/{max_rounds}），该次调用未执行。\
+                 请基于已返回的搜索结果直接作答；信息不足时说明缺什么，\
+                 本请求内不要再次调用 web_search，收到下一条用户消息后可继续搜索。"
+            );
+            let degraded =
+                converter.degrade_web_search_calls("web_search_round_limit", message.clone());
+            stream.write_all(&degraded).await?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "web_search.degraded",
+                serde_json::json!({
+                    "stage": "round_limit",
+                    "searchRound": search_round,
+                    "maxRounds": max_rounds
+                }),
+            );
+            let failed_outputs = failed_web_search_outputs(&current_search_calls, &message);
+            finish_web_search_with_model_summary(
+                stream,
+                &mut converter,
+                &context,
+                session_headers,
+                &followup_request,
+                &current_parsed,
+                &failed_outputs,
+                &accumulated_search_outputs,
+                crate::web_search::WebSearchFollowupNotice::Exhausted {
+                    completed_rounds: search_round,
+                    max_rounds,
+                },
+                search_round,
+            )
+            .await?;
+            return Ok((
+                None,
+                converter.request_usage(),
+                None,
+                first_output_at_ms,
+            ));
+        }
+
+        // 只继承消息历史；工具集继续从原始请求构建，避免多轮请求时丢失
+        // 非搜索客户端工具。
+        if let Some(messages) = followup_request.get("messages") {
+            current_chat_request["messages"] = messages.clone();
+        }
+        search_round += 1;
+    }
+
+    let completed = converter.finish();
+    stream.write_all(&completed).await?;
+    log_web_search_turn_usage(&converter, search_round + 1);
+    record_chat_converter_usage(session_headers.thread_id, &converter);
+    Ok((
+        None,
+        converter.request_usage(),
+        None,
+        first_output_at_ms,
+    ))
 }
 
 // 沿用普通转发的首字口径：第一段非空上游 body；HTTP 头和空块不算。
@@ -8988,6 +10484,7 @@ mod tests {
         };
         trace.bind_upstream_model(&serde_json::json!({"model":"after-middleware"}));
         let mut upstream = crate::protocol_proxy::UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             is_stream: true,
             content_type: "text/event-stream".to_string(),
@@ -11026,11 +12523,139 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_stream_tests {
-    use super::{forward_protocol_proxy_stream, non_stream_body_to_responses};
-    use crate::protocol_proxy::UpstreamWireApi;
+    use super::{
+        WebSearchTestRetryDelayGuard, forward_buffered_protocol_proxy_stream,
+        forward_protocol_proxy_stream, forward_web_search_protocol_proxy_stream,
+        non_stream_body_to_responses, read_http_request, wait_with_keepalive,
+    };
+    use crate::protocol_proxy::{
+        ProxySessionHeaders, UpstreamProxyResponse, UpstreamWireApi, WebSearchExecutionContext,
+    };
     use serde_json::Value;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static WEB_SEARCH_DIAGNOSTIC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn completed_response_from_sse(sse: &str) -> serde_json::Value {
+        for block in sse.split("\n\n") {
+            if !block.contains("event: response.completed") {
+                continue;
+            }
+            let data = block
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .expect("completed event should carry data");
+            return serde_json::from_str(data).expect("completed event should be JSON");
+        }
+        panic!("SSE should contain one response.completed event");
+    }
+
+    fn assert_summary_fallback_marker(response: &str) {
+        let completed = completed_response_from_sse(response);
+        let marker = completed["response"]["metadata"]["codex_plus_web_search"]
+            .get("answer_source")
+            .and_then(Value::as_str);
+        assert_eq!(
+            marker,
+            Some("summary_fallback"),
+            "completed response is missing the summary fallback marker: {completed}"
+        );
+    }
+
+    fn assert_no_summary_fallback_marker(response: &str) {
+        let completed = completed_response_from_sse(response);
+        assert!(
+            completed["response"]["metadata"]
+                .get("codex_plus_web_search")
+                .is_none(),
+            "normal answer must not carry the summary fallback marker: {completed}"
+        );
+    }
+
+    fn web_search_diagnostic_events() -> Vec<Value> {
+        crate::diagnostic_log::recent_diagnostic_records()
+            .into_iter()
+            .filter(|record| {
+                record["event"]
+                    .as_str()
+                    .is_some_and(|event| event.starts_with("web_search."))
+            })
+            .collect()
+    }
+
+    fn web_search_retry_diagnostic(events: &[Value], search_round: u64) -> (Value, Value) {
+        let decision = events
+            .iter()
+            .rev()
+            .find(|record| {
+                record["event"] == "web_search.followup_retry_decision"
+                    && record["detail"]["searchRound"] == search_round
+                    && record["detail"]["errorClass"] == "transient"
+                    && record["detail"]["statusCode"] == 503
+            })
+            .unwrap_or_else(|| panic!("missing transient retry decision: {events:?}"));
+        assert_eq!(decision["detail"]["retry"], true);
+        assert_eq!(decision["detail"]["delaySeconds"], 0);
+        let result = events
+            .iter()
+            .rev()
+            .find(|record| {
+                record["event"] == "web_search.followup_retry_result"
+                    && record["detail"]["searchRound"] == search_round
+            })
+            .unwrap_or_else(|| panic!("missing transient retry result: {events:?}"));
+        (decision.clone(), result.clone())
+    }
+
+    fn assert_transient_followup_diagnostic(
+        events: &[Value],
+        diagnostic_baseline: usize,
+        search_round: u64,
+        retry_succeeded: bool,
+        retry_status_code: Option<u16>,
+    ) {
+        let events = &events[diagnostic_baseline..];
+        let (_, result) = web_search_retry_diagnostic(events, search_round);
+        assert_eq!(result["detail"]["succeeded"], retry_succeeded);
+        assert_eq!(
+            result["detail"]["statusCode"].as_u64(),
+            retry_status_code.map(u64::from)
+        );
+    }
+
+    fn sse_chat_answer(id: &str, text: &str) -> String {
+        format!(
+            "data: {{\"id\":\"{id}\",\"model\":\"fixture-model\",\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: [DONE]\n\n",
+            serde_json::to_string(text).unwrap(),
+        )
+    }
+
+    fn sse_chat_search_call(id: &str, call_id: &str, query: &str) -> String {
+        let chunk = serde_json::json!({
+            "id": id,
+            "model": "fixture-model",
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "function": {
+                            "name": "web_search",
+                            "arguments": serde_json::json!({ "query": query }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        format!(
+            "data: {chunk}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+             data: [DONE]\n\n"
+        )
+    }
 
     async fn forward_fixture(
         body: &str,
@@ -11118,6 +12743,2308 @@ mod proxy_stream_tests {
         let (result, first_output_at_ms, usage) = forwarded.await.unwrap();
         upstream_task.await.unwrap();
         (result, String::from_utf8(bytes).unwrap(), first_output_at_ms, usage)
+    }
+
+    #[tokio::test]
+    async fn buffered_web_search_response_is_sent_without_live_response() {
+        let mut final_usage = None;
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            forward_buffered_protocol_proxy_stream(
+                &mut writer,
+                b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                UpstreamWireApi::Responses,
+                None,
+                None,
+                false,
+                None,
+                &mut final_usage,
+            )
+            .await
+            .unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.contains("event: response.completed"));
+    }
+
+    #[tokio::test]
+    async fn web_search_live_stream_preserves_reasoning_and_merges_followup() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _retry_delay = WebSearchTestRetryDelayGuard::disable();
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Codex content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-first\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"reasoning_content\":\"first thought\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_search\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Codex\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-final\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", followup_model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            websocket: None,
+        };
+
+        let settings = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "hi" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "hi",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings: BackendSettings {
+                web_search: settings,
+                ..BackendSettings::default()
+            },
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let session_headers = ProxySessionHeaders {
+            session_id: None,
+            thread_id: Some("web-search-latest-round-usage"),
+            opencode_session: None,
+            client_identity: &[],
+        };
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                session_headers,
+            )
+            .await
+            .unwrap();
+            assert!(
+                failure.is_none(),
+                "web search stream failed: {failure:?}"
+            );
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(response.matches("event: response.created").count(), 1);
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(!response.contains("response.custom_tool_call_input.delta"));
+        let reasoning_at = response.find("first thought").unwrap();
+        let search_at = response
+            .find("web_search_call")
+            .unwrap_or_else(|| panic!("missing web_search_call in response: {response}"));
+        let answer_at = response
+            .find("final answer")
+            .unwrap_or_else(|| panic!("missing followup answer in response: {response}"));
+        let completed_at = response.find("event: response.completed").unwrap();
+        assert!(reasoning_at < search_at);
+        assert!(search_at < answer_at);
+        assert!(answer_at < completed_at);
+        assert!(response.contains("\"input_tokens\":7"));
+        assert!(response.contains("\"output_tokens\":3"));
+        assert!(response.contains("\"total_tokens\":10"));
+        assert!(response.contains("\"reasoning_tokens\":5"));
+
+        let anchor = crate::context_usage::anchor_for(
+            Some("web-search-latest-round-usage"),
+            "fixture-model",
+        )
+        .expect("web search turn should record latest round usage anchor");
+        assert_eq!(anchor.context_used, 10);
+
+        let turn_usage_event = crate::diagnostic_log::recent_diagnostic_records()
+            .into_iter()
+            .filter(|record| record["event"] == "web_search.turn_usage")
+            .filter(|record| record["detail"]["turnUsage"]["input_tokens"] == 17)
+            .last()
+            .expect("web_search.turn_usage event missing");
+        assert_eq!(turn_usage_event["detail"]["upstreamRequestCount"], 2);
+        assert_eq!(turn_usage_event["detail"]["turnUsage"]["output_tokens"], 7);
+        assert_eq!(turn_usage_event["detail"]["turnUsage"]["total_tokens"], 24);
+        assert_eq!(
+            turn_usage_event["detail"]["latestRoundUsage"]["input_tokens"],
+            7
+        );
+        assert_eq!(
+            turn_usage_event["detail"]["latestRoundUsage"]["total_tokens"],
+            10
+        );
+
+        let followup_request = followup_model_server
+            .received_requests()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let followup_body: serde_json::Value =
+            serde_json::from_slice(&followup_request.body).unwrap();
+        assert_eq!(followup_body["stream"], true);
+        let followup_tools = followup_body["tools"].as_array().unwrap();
+        assert!(
+            followup_tools.iter().any(
+                |tool| tool.pointer("/function/name") == Some(&serde_json::json!("web_search"))
+            )
+        );
+        assert!(followup_body.get("tool_choice").is_none());
+        let messages = followup_body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], "");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "call_search");
+
+        let search_request = search_server
+            .received_requests()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let search_body: serde_json::Value =
+            serde_json::from_slice(&search_request.body).unwrap();
+        assert_eq!(search_body["query"], "Codex");
+    }
+
+    #[tokio::test]
+    async fn web_search_live_stream_executes_sequential_rounds() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Search result",
+                    "url": "https://example.com/result",
+                    "text": "Search content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-first\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Rust\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let followup_address = followup_listener.local_addr().unwrap();
+        let followup_server = tokio::spawn(async move {
+            let responses = [
+                concat!(
+                    "data: {\"id\":\"chatcmpl-second\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Go\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                concat!(
+                    "data: {\"id\":\"chatcmpl-final\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"both answers\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            ];
+            let mut requests = Vec::new();
+            for body in responses {
+                let (mut socket, _) = followup_listener.accept().await.unwrap();
+                let request = read_http_request(&mut socket).await.unwrap();
+                requests.push(serde_json::from_slice::<serde_json::Value>(&request.body).unwrap());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            requests
+        });
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("http://{followup_address}"),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let settings = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("http://{followup_address}/v1/chat/completions"),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search twice" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }],
+                "tool_choice": { "type": "web_search" }
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search twice",
+                "stream": true,
+                "tools": [{ "type": "web_search" }],
+                "tool_choice": { "type": "web_search" }
+            }),
+            settings: BackendSettings {
+                web_search: settings,
+                ..BackendSettings::default()
+            },
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(failure.is_none(), "web search stream failed: {failure:?}");
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let followup_requests = followup_server.await.unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(response.matches("event: response.created").count(), 1);
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(response.contains("\"call_id\":\"call_first\""));
+        assert!(response.contains("\"call_id\":\"call_second\""));
+        assert!(response.contains("both answers"));
+        assert!(!response.contains("event: response.failed"));
+
+        let search_requests = search_server.received_requests().await.unwrap();
+        assert_eq!(search_requests.len(), 2);
+        let queries = search_requests
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["query"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert!(queries.contains(&"Rust".to_string()));
+        assert!(queries.contains(&"Go".to_string()));
+
+        assert_eq!(followup_requests.len(), 2);
+        let first_followup_tools = followup_requests[0]["tools"].as_array().unwrap();
+        assert!(
+            first_followup_tools.iter().any(
+                |tool| tool.pointer("/function/name") == Some(&serde_json::json!("web_search"))
+            )
+        );
+        assert_eq!(followup_requests[0]["tool_choice"], "auto");
+        let first_messages = followup_requests[0]["messages"].as_array().unwrap();
+        // tool 结果之后跟一条内部提示：预算内告知剩余轮数，只进上游请求。
+        assert_eq!(first_messages[2]["role"], "tool");
+        assert_eq!(first_messages[2]["tool_call_id"], "call_first");
+        let first_reminder = first_messages.last().unwrap();
+        assert_eq!(first_reminder["role"], "user");
+        assert!(
+            first_reminder["content"]
+                .as_str()
+                .unwrap()
+                .contains("web_search has completed 1 of 3"),
+            "预算内 followup 缺少剩余轮数提示: {first_reminder:?}"
+        );
+        // 提示只发给上游模型，客户端可见的响应流里不能出现。
+        assert!(!response.contains("Internal reminder"));
+        let second_messages = followup_requests[1]["messages"].as_array().unwrap();
+        assert_eq!(second_messages.len(), first_messages.len() + 3);
+        let second_reminder = second_messages.last().unwrap();
+        assert!(
+            second_reminder["content"]
+                .as_str()
+                .unwrap()
+                .contains("web_search has completed 2 of 3"),
+            "第二轮 followup 缺少剩余轮数提示: {second_reminder:?}"
+        );
+        // 预算上限为 3，第 2 轮仍在预算内：工具保留，提示只报进度。
+        assert!(
+            followup_requests[1]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |tool| tool.pointer("/function/name") == Some(&serde_json::json!("web_search"))
+                )
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_search_followup_and_summary_failure_returns_failed_search_results() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Codex content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-search\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_search\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Codex\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": { "message": "router queue wait limit reached" }
+            })))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", followup_model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let settings = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search Codex" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search Codex",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings: BackendSettings {
+                web_search: settings,
+                ..BackendSettings::default()
+            },
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let _retry_delay = WebSearchTestRetryDelayGuard::disable();
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(failure.is_none(), "web search stream failed: {failure:?}");
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("\"call_id\":\"call_search\""));
+        assert!(response.contains("Web search results for query: Codex"));
+        assert!(response.contains("1. Codex result - https://example.com/codex"));
+        assert!(
+            !response.contains("Codex content"),
+            "history injection must use the compact summary instead of full result content"
+        );
+        assert!(!response.contains("event: response.completed"));
+        assert!(response.contains("event: response.failed"));
+        assert!(response.contains("web_search_summary_unavailable"));
+        assert!(response.contains("HTTP 503"));
+        assert!(response.contains("router queue wait limit reached"));
+        // 第一次 followup 503 后原样重试一次，仍是 503 才发无工具的总结；
+        // 总结也失败时，保留搜索摘要，但必须显式返回 response.failed。
+        assert_eq!(
+            followup_model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let requests = followup_model_server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, requests[1].body);
+        let summary_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        let summary_messages = summary_body["messages"].as_array().unwrap();
+        assert_eq!(summary_messages[1]["tool_calls"][0]["id"], "call_search");
+        assert_eq!(summary_messages[2]["tool_call_id"], "call_search");
+        assert_eq!(summary_messages[3]["role"], "user");
+        assert!(
+            summary_messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("upstream transport failure"),
+            "总结请求缺少上游失败提示: {summary_messages:?}"
+        );
+        assert!(summary_body.get("tools").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_search_transient_followup_retry_can_continue_searching() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let diagnostic_baseline = web_search_diagnostic_events().len();
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Codex content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_search_call("chatcmpl-first", "call_first", "Codex"),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": { "message": "router policy class \"default\" queue max_wait_ms limit reached (current=15000, limit=15000)" }
+            })))
+            .up_to_n_times(1)
+            .mount(&followup_model_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_search_call("chatcmpl-second", "call_second", "Rust"),
+                "text/event-stream",
+            ))
+            .up_to_n_times(1)
+            .mount(&followup_model_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_answer("chatcmpl-final", "both searches"),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay: RelayProfile {
+                base_url: format!("{}/v1", followup_model_server.uri()),
+                api_key: "sk-upstream".to_string(),
+                protocol: RelayProtocol::ChatCompletions,
+                ..RelayProfile::default()
+            },
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search twice" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search twice",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let _retry_delay = WebSearchTestRetryDelayGuard::disable();
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(failure.is_none(), "web search stream failed: {failure:?}");
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(!response.contains("event: response.failed"));
+        assert!(response.contains("both searches"));
+        assert!(response.contains("\"call_id\":\"call_first\""));
+        assert!(response.contains("\"call_id\":\"call_second\""));
+        assert_no_summary_fallback_marker(&response);
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 2);
+        let requests = followup_model_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].body, requests[1].body);
+        let retried: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(
+            retried["tools"].as_array().unwrap().iter().any(
+                |tool| tool.pointer("/function/name") == Some(&serde_json::json!("web_search"))
+            )
+        );
+        let events = web_search_diagnostic_events();
+        assert_transient_followup_diagnostic(&events, diagnostic_baseline, 1, true, Some(200));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_search_summary_fallback_marks_completed_answer() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let diagnostic_baseline = web_search_diagnostic_events().len();
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Codex content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_search_call("chatcmpl-first", "call_first", "Codex"),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": { "message": "router policy class \"default\" queue max_wait_ms limit reached (current=15000, limit=15000)" }
+            })))
+            .up_to_n_times(1)
+            .mount(&followup_model_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": { "message": "router queue wait limit reached" }
+            })))
+            .up_to_n_times(1)
+            .mount(&followup_model_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_answer("chatcmpl-summary", "fallback answer"),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay: RelayProfile {
+                base_url: format!("{}/v1", followup_model_server.uri()),
+                api_key: "sk-upstream".to_string(),
+                protocol: RelayProtocol::ChatCompletions,
+                ..RelayProfile::default()
+            },
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search Codex" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search Codex",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let _retry_delay = WebSearchTestRetryDelayGuard::disable();
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(failure.is_none(), "web search stream failed: {failure:?}");
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("\"call_id\":\"call_first\""));
+        assert!(response.contains("Web search results for query: Codex"));
+        assert!(response.contains("1. Codex result - https://example.com/codex"));
+        assert!(!response.contains("Codex content"));
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(!response.contains("event: response.failed"));
+        assert!(response.contains("fallback answer"));
+        assert_summary_fallback_marker(&response);
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
+
+        let requests = followup_model_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].body, requests[1].body);
+        let retried: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(
+            retried["tools"].as_array().unwrap().iter().any(
+                |tool| tool.pointer("/function/name") == Some(&serde_json::json!("web_search"))
+            )
+        );
+        let summary: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert!(summary.get("tools").is_none());
+
+        let events = web_search_diagnostic_events();
+        assert_transient_followup_diagnostic(&events, diagnostic_baseline, 1, false, Some(503));
+        assert!(events.iter().any(|record| {
+            record["event"] == "web_search.summary_fallback_answer"
+                && record["detail"]["stage"] == "summary"
+                && record["detail"]["searchRound"] == 1
+                && record["detail"]["answerSource"] == "summary_fallback"
+        }));
+    }
+
+    #[tokio::test]
+    async fn web_search_permanent_followup_failure_skips_summary() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Codex content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_search_call("chatcmpl-first", "call_first", "Codex"),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": { "message": "invalid tool history" }
+            })))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay: RelayProfile {
+                base_url: format!("{}/v1", followup_model_server.uri()),
+                api_key: "sk-upstream".to_string(),
+                protocol: RelayProtocol::ChatCompletions,
+                ..RelayProfile::default()
+            },
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search Codex" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search Codex",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(failure.is_none(), "web search stream failed: {failure:?}");
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(!response.contains("event: response.completed"));
+        assert!(response.contains("event: response.failed"));
+        assert!(response.contains("web_search_summary_unavailable"));
+        assert!(response.contains("HTTP 400"));
+        assert!(response.contains("invalid tool history"));
+        assert!(response.contains("跳过模型总结请求"));
+        assert!(response.contains("Web search results for query: Codex"));
+        assert_eq!(
+            followup_model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let events = web_search_diagnostic_events();
+        assert!(events.iter().any(|record| {
+            record["event"] == "web_search.followup_retry_decision"
+                && record["detail"]["searchRound"] == 1
+                && record["detail"]["statusCode"] == 400
+                && record["detail"]["errorClass"] == "permanent"
+                && record["detail"]["retry"] == false
+        }));
+        assert!(events.iter().any(|record| {
+            record["event"] == "web_search.followup_fast_fail"
+                && record["detail"]["searchRound"] == 1
+                && record["detail"]["statusCode"] == 400
+                && record["detail"]["summarySkipped"] == "permanent_error"
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_search_retry_incomplete_stream_fails_without_summary() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _diagnostic_guard = WEB_SEARCH_DIAGNOSTIC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Codex content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse_chat_search_call("chatcmpl-first", "call_first", "Codex"),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": { "message": "router queue wait limit reached" }
+            })))
+            .up_to_n_times(1)
+            .mount(&followup_model_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-incomplete\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay: RelayProfile {
+                base_url: format!("{}/v1", followup_model_server.uri()),
+                api_key: "sk-upstream".to_string(),
+                protocol: RelayProtocol::ChatCompletions,
+                ..RelayProfile::default()
+            },
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search Codex" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search Codex",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let _retry_delay = WebSearchTestRetryDelayGuard::disable();
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                failure.as_deref(),
+                Some("二段响应缺少完成事件"),
+                "incomplete followup stream must fail"
+            );
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.contains("partial answer"));
+        assert!(response.contains("event: response.failed"));
+        assert!(response.contains("stream_incomplete"));
+        assert!(!response.contains("event: response.completed"));
+        assert!(!response.contains("summary_fallback"));
+        assert_eq!(
+            followup_model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_live_stream_mixed_tools_returns_client_tool_and_results() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Search content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-mixed\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[",
+                    "{\"index\":0,\"id\":\"call_search\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Codex\\\"}\"}},",
+                    "{\"index\":1,\"id\":\"call_patch\",\"function\":{\"name\":\"apply_patch\",\"arguments\":\"{\\\"input\\\":\\\"patch\\\"}\"}}",
+                    "]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search and patch" }],
+                "stream": true,
+                "tools": [
+                    { "type": "function", "function": { "name": "web_search", "parameters": { "type": "object" } } },
+                    { "type": "function", "function": { "name": "apply_patch", "parameters": { "type": "object" } } }
+                ]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search and patch",
+                "stream": true,
+                "tools": [
+                    { "type": "web_search" },
+                    { "type": "custom", "name": "apply_patch" }
+                ]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                failure.is_none(),
+                "mixed web search stream failed: {failure:?}"
+            );
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(response.matches("event: response.created").count(), 1);
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(!response.contains("event: response.failed"));
+        assert!(response.contains("\"type\":\"web_search_call\""));
+        assert!(response.contains("\"status\":\"completed\""));
+        assert!(response.contains("\"name\":\"apply_patch\""));
+        assert!(response.contains("Web search results for query: Codex"));
+        assert!(response.contains("1. Codex result - https://example.com/codex"));
+        assert!(
+            !response.contains("Search content"),
+            "history injection must use the compact summary instead of full result content"
+        );
+        // 混合同轮调用时客户端工具必须保持原类型收敛（custom_tool_call），
+        // 不能被 web_search 编排错误序列化成 web_search_call（id 前缀 ws_）。
+        assert!(
+            response.contains("\"type\":\"custom_tool_call\""),
+            "apply_patch should close as custom_tool_call, got: {response}"
+        );
+        assert!(
+            !response.contains("\"id\":\"ws_call_patch\""),
+            "client tool must not be serialized as a web_search_call"
+        );
+        let completed = completed_response_from_sse(&response);
+        let output_types = completed["response"]["output"]
+            .as_array()
+            .expect("completed response should have output array")
+            .iter()
+            .map(|item| item["type"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            output_types,
+            ["web_search_call", "custom_tool_call", "reasoning"],
+            "completed output items must preserve client tool type, got: {response}"
+        );
+        assert!(
+            response.contains("event: response.reasoning_summary_text.delta"),
+            "search summary should render in reasoning, got: {response}"
+        );
+        assert!(
+            !response.contains("\"id\":\"msg_chatcmpl-mixed_web_search_results\""),
+            "search summary must not render as an assistant message"
+        );
+
+        assert_eq!(model_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_search_provider_failure_degrades_to_completed_response() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("provider down"))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-provider-fail\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"先分析问题\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_search\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Codex\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        // provider 失败先落成 item 级 failed，再把失败原因交给模型总结。
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-provider-summary\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"Search service unavailable; please retry.\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", followup_model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "hi" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "hi",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                failure.is_none(),
+                "provider failure must degrade: {failure:?}"
+            );
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        // 已流式输出的原始内容不能丢。
+        assert!(response.contains("先分析问题"));
+        // 超限/失败只落在 item 级，不允许把整个响应标成 failed。
+        assert!(response.contains("\"type\":\"web_search_call\""));
+        assert!(response.contains("\"status\":\"failed\""));
+        assert!(response.contains("\"code\":\"web_search_provider_failed\""));
+        assert!(response.contains("Exa 搜索返回 HTTP 500"));
+        assert!(response.contains("event: response.completed"));
+        assert!(!response.contains("event: response.failed"));
+        assert!(
+            response.contains("Search service unavailable; please retry."),
+            "missing model summary: {response}"
+        );
+        // 第一轮就失败：没有已完成结果，不能回填空摘要。
+        assert!(!response.contains("Web search results for"));
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            followup_model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let requests = followup_model_server.received_requests().await.unwrap();
+        let summary_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let summary_messages = summary_body["messages"].as_array().unwrap();
+        assert_eq!(summary_messages[1]["tool_calls"][0]["id"], "call_search");
+        assert_eq!(summary_messages[2]["tool_call_id"], "call_search");
+        assert!(
+            summary_messages[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Exa 搜索返回 HTTP 500"),
+            "provider 失败结果没有交给模型: {summary_messages:?}"
+        );
+        assert!(
+            summary_messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("provider failed on the current call in round 1"),
+            "provider 失败提示不完整: {summary_messages:?}"
+        );
+        assert!(summary_body.get("tools").is_none());
+        assert!(!response.contains("Internal reminder"));
+    }
+
+    #[tokio::test]
+    async fn web_search_round_limit_degrades_to_completed_response() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Search content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-first\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Codex\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        // 工具声明已被移除，模型仍在二段里发起下一次 web_search。
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-second\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Go\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .up_to_n_times(1)
+            .mount(&followup_model_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-limit-summary\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"Search budget is spent; here is the final answer.\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", followup_model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 1,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search once then again" }],
+                "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": { "name": "web_search", "parameters": { "type": "object" } }
+                }]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search once then again",
+                "stream": true,
+                "tools": [{ "type": "web_search" }]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(failure.is_none(), "round limit must degrade: {failure:?}");
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("event: response.completed"));
+        assert!(!response.contains("event: response.failed"));
+        // 超限调用只落成 item 级 failed，并给出可继续的指引。
+        assert!(response.contains("\"call_id\":\"call_second\""));
+        assert!(response.contains("\"status\":\"failed\""));
+        assert!(response.contains("\"code\":\"web_search_round_limit\""));
+        assert!(response.contains("已达上限（1/1）"));
+        // 已完成轮次的结果摘要照常回填。
+        assert!(response.contains("Web search results for query: Codex"));
+        assert!(response.contains("1. Codex result - https://example.com/codex"));
+        assert!(
+            response.contains("Search budget is spent; here is the final answer."),
+            "missing model summary: {response}"
+        );
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            followup_model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        // max_rounds=1：该 followup 已用尽预算，收尾提示必须发给模型，
+        // 且只出现在上游请求里，不出现在客户端响应流。
+        let exhausted_requests = followup_model_server.received_requests().await.unwrap();
+        let exhausted_body: serde_json::Value =
+            serde_json::from_slice(&exhausted_requests[1].body).unwrap();
+        let exhausted_messages = exhausted_body["messages"].as_array().unwrap();
+        assert_eq!(exhausted_messages.len(), 7);
+        assert_eq!(exhausted_messages[1]["tool_calls"][0]["id"], "call_first");
+        assert_eq!(exhausted_messages[2]["tool_call_id"], "call_first");
+        assert_eq!(exhausted_messages[4]["tool_calls"][0]["id"], "call_second");
+        assert_eq!(exhausted_messages[5]["tool_call_id"], "call_second");
+        assert!(
+            exhausted_messages[5]["content"]
+                .as_str()
+                .unwrap()
+                .contains("已达上限"),
+            "超限调用的 tool 输出缺少失败原因: {exhausted_messages:?}"
+        );
+        let exhausted_text = exhausted_messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            exhausted_text.contains("reached the configured limit of 1 rounds"),
+            "最终 followup 缺少收尾提示: {exhausted_text}"
+        );
+        assert!(!response.contains("Internal reminder"));
+        assert_no_summary_fallback_marker(&response);
+    }
+
+    #[tokio::test]
+    async fn web_search_live_stream_returns_client_tool_after_search_with_results() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let search_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "title": "Codex result",
+                    "url": "https://example.com/codex",
+                    "text": "Search content"
+                }]
+            })))
+            .mount(&search_server)
+            .await;
+
+        let first_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-search\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_search\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Codex\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&first_model_server)
+            .await;
+
+        let followup_model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-patch\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_patch\",\"function\":{\"name\":\"apply_patch\",\"arguments\":\"{\\\"input\\\":\\\"patch\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&followup_model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", first_model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", followup_model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            websocket: None,
+        };
+
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", followup_model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "search then patch" }],
+                "stream": true,
+                "tools": [
+                    { "type": "function", "function": { "name": "web_search", "parameters": { "type": "object" } } },
+                    { "type": "function", "function": { "name": "apply_patch", "parameters": { "type": "object" } } }
+                ]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "search then patch",
+                "stream": true,
+                "tools": [
+                    { "type": "web_search" },
+                    { "type": "custom", "name": "apply_patch" }
+                ]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: Some(format!("{}/search", search_server.uri())),
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                failure.is_none(),
+                "search then patch stream failed: {failure:?}"
+            );
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(response.matches("event: response.created").count(), 1);
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(!response.contains("event: response.failed"));
+        assert!(response.contains("\"type\":\"web_search_call\""));
+        assert!(response.contains("\"name\":\"apply_patch\""));
+        assert!(response.contains("Web search results for query: Codex"));
+        assert!(response.contains("1. Codex result - https://example.com/codex"));
+        assert!(
+            !response.contains("Search content"),
+            "history injection must use the compact summary instead of full result content"
+        );
+        // 二段返回客户端工具时同样必须保持原类型收敛，搜索结果 reasoning 紧随其后。
+        assert!(
+            response.contains("\"type\":\"custom_tool_call\""),
+            "apply_patch should close as custom_tool_call, got: {response}"
+        );
+        assert!(
+            !response.contains("\"id\":\"ws_call_patch\""),
+            "client tool must not be serialized as a web_search_call"
+        );
+        let completed = completed_response_from_sse(&response);
+        let output_types = completed["response"]["output"]
+            .as_array()
+            .expect("completed response should have output array")
+            .iter()
+            .map(|item| item["type"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            output_types,
+            ["web_search_call", "custom_tool_call", "reasoning"],
+            "completed output items must preserve client tool type, got: {response}"
+        );
+        assert!(
+            response.contains("event: response.reasoning_summary_text.delta"),
+            "search summary should render in reasoning, got: {response}"
+        );
+        assert!(
+            !response.contains("\"id\":\"msg_chatcmpl-patch_web_search_results\""),
+            "search summary must not render as an assistant message"
+        );
+
+        assert_eq!(
+            followup_model_server
+                .received_requests()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_search_live_stream_passes_client_tool_calls_through() {
+        use crate::settings::{
+            BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider, WebSearchSettings,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let model_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"id\":\"chatcmpl-client-tool\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"reasoning_content\":\"need a patch\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_patch\",\"function\":{\"name\":\"apply_patch\",\"arguments\":\"{\\\"input\\\":\\\"patch\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                "text/event-stream",
+            ))
+            .mount(&model_server)
+            .await;
+
+        let first_response = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", model_server.uri()))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let relay = RelayProfile {
+            base_url: format!("{}/v1", model_server.uri()),
+            api_key: "sk-upstream".to_string(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        };
+        let mut upstream = UpstreamProxyResponse {
+            status_code: 200,
+            is_stream: true,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            wire_api: UpstreamWireApi::ChatCompletions,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: None,
+            response: Some(first_response),
+            web_search_context: None,
+            upstream_reasoning_included: false,
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            websocket: None,
+        };
+
+        let mut settings = BackendSettings::default();
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: "exa-key".to_string(),
+            exa_api_key_env: String::new(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: String::new(),
+            result_limit: 1,
+            max_rounds: 3,
+            timeout_seconds: 5,
+        };
+        let context = WebSearchExecutionContext {
+            relay,
+            endpoint: format!("{}/v1/chat/completions", model_server.uri()),
+            chat_request: serde_json::json!({
+                "model": "fixture-model",
+                "messages": [{ "role": "user", "content": "hi" }],
+                "stream": true,
+                "tools": [
+                    { "type": "function", "function": { "name": "web_search", "parameters": { "type": "object" } } },
+                    { "type": "function", "function": { "name": "apply_patch", "parameters": { "type": "object" } } }
+                ]
+            }),
+            original_request: serde_json::json!({
+                "model": "fixture-model",
+                "input": "hi",
+                "stream": true,
+                "tools": [
+                    { "type": "web_search" },
+                    { "type": "custom", "name": "apply_patch" }
+                ]
+            }),
+            settings,
+            original_user_agent: None,
+            beta_features: None,
+            search_endpoint: None,
+        };
+
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+                &mut writer,
+                &mut upstream,
+                context,
+                ProxySessionHeaders::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                failure.is_none(),
+                "client tool stream failed: {failure:?}"
+            );
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("need a patch"));
+        assert!(response.contains("apply_patch"));
+        assert_eq!(
+            response
+                .matches("event: response.custom_tool_call_input.delta")
+                .count(),
+            1
+        );
+        assert_eq!(response.matches("event: response.completed").count(), 1);
+        assert!(!response.contains("event: response.failed"));
+        assert!(!response.contains("web_search_call"));
+
+        // 客户端工具必须交还 Codex 执行，不能在这里发起二段模型请求。
+        assert!(model_server.received_requests().await.unwrap().len() == 1);
+    }
+
+    #[tokio::test]
+    async fn web_search_wait_writes_keepalive_comments_while_pending() {
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let waited = tokio::spawn(async move {
+            let value = wait_with_keepalive(
+                &mut writer,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    7
+                },
+                std::time::Duration::from_millis(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(value, 7);
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await.unwrap();
+        waited.await.unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(": codex-plus-web-search-keepalive\n\n"));
+        assert!(output.matches(": codex-plus-web-search-keepalive\n\n").count() >= 1);
     }
 
     #[tokio::test]

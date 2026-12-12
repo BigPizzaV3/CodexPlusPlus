@@ -653,6 +653,7 @@ fn cooling_response(
     trace: crate::request_log::RequestTrace,
 ) -> UpstreamProxyResponse {
     UpstreamProxyResponse {
+        web_search_context: None,
         status_code: 429,
         content_type: JSON.to_string(),
         is_stream: false,
@@ -1179,6 +1180,7 @@ async fn handle_claude_messages(
                 // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
                 let mut upstream_failure = None;
                 let mut upstream_detail = None;
+                let mut upstream_usage = None;
                 let delivery = {
                     // 拓展的网关响应流中间件看到的是 Responses 事件，转换成客户端格式之前生效。
                     let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
@@ -1204,9 +1206,10 @@ async fn handle_claude_messages(
                             .await?;
                         upstream_failure = failure;
                         upstream_detail = detail;
+                        upstream_usage = request_log.entry.usage.take();
                         explicit_chat_zero = filtered.is_unmodified()
                             && wire_api == UpstreamWireApi::ChatCompletions
-                            && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                            && upstream_usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
                         if let Some(first_output_at_ms) = first_output_at_ms {
                             request_log.mark_first_token_at(first_output_at_ms);
                         }
@@ -1215,7 +1218,7 @@ async fn handle_claude_messages(
                 };
                 let tail = sink.converter.finish();
                 let converter_failure = sink.converter.failure().map(str::to_string);
-                if let Some(mut usage) = sink.converter.usage() {
+                if let Some(mut usage) = sink.converter.usage().or(upstream_usage) {
                     if explicit_chat_zero && usage.cached_tokens == 0 {
                         usage.cached_tokens_known = true;
                     }

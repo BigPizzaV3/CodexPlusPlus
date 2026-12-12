@@ -704,6 +704,19 @@ async fn open_request(
     })).await
 }
 
+/// 网关准备链会内联协议代理与 Web Search 编排，整条 future 在 debug 构建下
+/// 超过默认 worker 线程的 2 MiB 栈。任务入口先装箱，避免展开到栈上。
+async fn prepare_request(
+    lane: String,
+    body: Value,
+    headers: ClientHeaders,
+    path: String,
+    opener: crate::launcher::ProxyOpener,
+    registry: Arc<Mutex<Registry>>,
+) -> Result<Opened, OpenFailure> {
+    Box::pin(open_request(lane, body, headers, path, opener, registry)).await
+}
+
 const HTTP_FALLBACK_MESSAGE: &str = "上游需要使用 HTTP，本连接即将关闭；请重连并改用 HTTP";
 
 async fn close_for_http_fallback<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -933,7 +946,7 @@ pub(crate) async fn handle(
                 lane,
                 tokio::spawn(async move {
                     let result =
-                        open_request(task_lane, body, headers, path, opener, registry).await;
+                        prepare_request(task_lane, body, headers, path, opener, registry).await;
                     let _ = sender.send(result).await;
                 }),
             );

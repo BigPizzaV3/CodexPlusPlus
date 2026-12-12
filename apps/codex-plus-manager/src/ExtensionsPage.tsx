@@ -1,7 +1,9 @@
 // 拓展页（用户脚本、脚本市场、内置拓展）与启动急救页。
 import { invoke } from "@tauri-apps/api/core";
-import { Blocks, Check, Download, ExternalLink, Loader2, Palette, Plus, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload, Wand2 } from "lucide-react";
+import { Blocks, Check, Download, ExternalLink, Info, Loader2, Palette, Plus, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { isGitHubRepositoryHomepage } from "./github-repository";
 import { appConfirm } from "./app-dialog";
 import { DshPluginsPanel } from "./DshPluginsPanel";
@@ -34,9 +36,11 @@ import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStat
 import { Puzzle } from "lucide-react";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
 import type { Actions, BackendSettings, BuiltinExtension, ScriptMarketItem, ScriptMarketResult, SettingsResult, UserScriptInventory } from "./app-types";
+import type { WebSearchSettings } from "./web-search-settings";
+import { webSearchSettingsIssue } from "./web-search-settings";
 import type { ManagerExtensionPage, ManagerPageConflict } from "./extension-manager-pages";
 import { isKnownRoute, localServiceRoutes, routeTitle } from "./routes";
-import { AutoSaveStatus, enhancementPlatform, ToggleVisual, useEnhanceAutoSave } from "./app-shared";
+import { AutoSaveStatus, enhancementPlatform, ToggleVisual, useEnhanceAutoSave, webSearchSettingsValidationMessage } from "./app-shared";
 
 const SCRIPT_MARKET_REPOSITORY_URL = "https://github.com/BigPizzaV3/CodexPlusPlusScriptMarket";
 
@@ -191,6 +195,7 @@ export function EnhanceScreen({
           <EnhancementSettingControl key={card.id} item={card.item} form={form} onFormChange={onFormChange} masterEnabled={masterEnabled} />
         ) : null))}
       </FeatureGroup>
+      <WebSearchSettingsPanel form={form} onFormChange={onFormChange} />
       {/* 本地拓展的整体开关立即生效（不走设置表单的自动保存），和「万物皆拓展」页的三点菜单是同一份状态。 */}
       <CxSection className="cx-feature-group" id="enhance-group-extensions" title={t("本地拓展")}>
         <CxCard className="cx-feature-card">
@@ -294,6 +299,118 @@ export function EnhanceScreen({
       </CxSection>
       </div>
     </div>
+  );
+}
+
+function WebSearchSettingsPanel({ form, onFormChange }: {
+  form: BackendSettings;
+  onFormChange: (value: BackendSettings) => void;
+}) {
+  const { CxCard, CxSection, CxStatusIcon } = AgentCx;
+  const updateWebSearch = (patch: Partial<WebSearchSettings>) => onFormChange({
+    ...form,
+    webSearch: { ...form.webSearch, ...patch },
+  });
+  const issue = webSearchSettingsValidationMessage(webSearchSettingsIssue(form.webSearch));
+  const providerKey = form.webSearch.provider === "exa" ? form.webSearch.exaApiKey : form.webSearch.tavilyApiKey;
+  const providerKeyEnv = form.webSearch.provider === "exa" ? form.webSearch.exaApiKeyEnv : form.webSearch.tavilyApiKeyEnv;
+  const number = (value: unknown, fallback: number, min: number, max: number) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.round(parsed))) : fallback;
+  };
+  return (
+    <CxSection className="cx-feature-group" id="enhance-web-search" title={t("Web 搜索")}>
+      <CxCard className="cx-feature-card">
+        <FeatureToggle
+          checked={form.webSearch.enabled}
+          detail={t("模型请求 web_search 时，由 Codex++ 调用搜索服务并把结果回填给模型。")}
+          disabled={!form.enhancementsEnabled}
+          onChange={(enabled) => updateWebSearch({ enabled })}
+          title={t("启用服务端 Web 搜索")}
+        />
+        <div className="form-row">
+          <Label className="field">
+            <span>{t("搜索提供商")}</span>
+            <AppSelect
+              ariaLabel={t("搜索提供商")}
+              onChange={(provider) => updateWebSearch({ provider })}
+              options={[
+                { value: "exa", label: "Exa" },
+                { value: "tavily", label: "Tavily" },
+              ]}
+              value={form.webSearch.provider}
+            />
+          </Label>
+          <Label className="field">
+            <span>{t("结果数量")}</span>
+            <Input
+              max={20}
+              min={1}
+              onChange={(event) => updateWebSearch({ resultLimit: number(event.currentTarget.value, 5, 1, 20) })}
+              type="number"
+              value={form.webSearch.resultLimit}
+            />
+          </Label>
+        </div>
+        <Label className="field">
+          <span>API Key</span>
+          <Input
+            autoComplete="off"
+            onChange={(event) => updateWebSearch(
+              form.webSearch.provider === "exa"
+                ? { exaApiKey: event.currentTarget.value }
+                : { tavilyApiKey: event.currentTarget.value },
+            )}
+            spellCheck={false}
+            type="password"
+            value={providerKey}
+          />
+        </Label>
+        <details className="stepwise-advanced enhance-service-advanced">
+          <summary>{t("高级参数")}</summary>
+          <div className="form-row">
+            <Label className="field">
+              <span>{t("API Key 环境变量")}</span>
+              <Input
+                onChange={(event) => updateWebSearch(
+                  form.webSearch.provider === "exa"
+                    ? { exaApiKeyEnv: event.currentTarget.value }
+                    : { tavilyApiKeyEnv: event.currentTarget.value },
+                )}
+                placeholder={form.webSearch.provider === "exa" ? "EXA_API_KEY" : "TAVILY_API_KEY"}
+                spellCheck={false}
+                value={providerKeyEnv}
+              />
+            </Label>
+            <Label className="field">
+              <span>{t("搜索超时（秒）")}</span>
+              <Input
+                max={60}
+                min={1}
+                onChange={(event) => updateWebSearch({ timeoutSeconds: number(event.currentTarget.value, 20, 1, 60) })}
+                type="number"
+                value={form.webSearch.timeoutSeconds}
+              />
+            </Label>
+            <Label className="field">
+              <span>{t("最大搜索轮数")}</span>
+              <Input
+                max={10}
+                min={1}
+                onChange={(event) => updateWebSearch({ maxRounds: number(event.currentTarget.value, 3, 1, 10) })}
+                type="number"
+                value={form.webSearch.maxRounds}
+              />
+            </Label>
+          </div>
+        </details>
+        {issue ? <p className="field-hint" role="alert">{issue}</p> : null}
+        <div className="hint-line enhance-service-note">
+          <CxStatusIcon tone="off"><Info /></CxStatusIcon>
+          <span>{t("仅 Chat Completions 供应商会使用此能力；Responses 原生搜索仍由上游执行。查询词会发送到所选搜索服务。")}</span>
+        </div>
+      </CxCard>
+    </CxSection>
   );
 }
 
