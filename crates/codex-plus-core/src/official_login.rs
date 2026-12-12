@@ -491,10 +491,14 @@ pub(crate) fn native_auth_selection_write_guard(
     Ok(NativeAuthWriteGuard { _publication: publication, _refresh: Some(refresh) })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("官方凭据正在刷新，暂未切换原生登录，请稍后重试")]
+pub(crate) struct NativeAuthRefreshInProgress;
+
 fn try_native_auth_refresh_guard(
 ) -> anyhow::Result<tokio::sync::MutexGuard<'static, ()>> {
     refresh_lock().try_lock()
-        .map_err(|_| anyhow::anyhow!("官方凭据正在刷新，暂未切换原生登录，请稍后重试"))
+        .map_err(|_| NativeAuthRefreshInProgress.into())
 }
 
 fn refresh_failures() -> &'static Mutex<HashMap<String, u128>> {

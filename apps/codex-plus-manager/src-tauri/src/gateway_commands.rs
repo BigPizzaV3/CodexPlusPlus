@@ -4343,7 +4343,7 @@ pub fn start_from_saved_state() {
     let ctx = ApplyContext::default_paths(port);
     // 启动默认不改写 Agent 配置：仅在上次退出/更新前实际还原过直连时接回，其余情况只在端口变化时更新。
     let result = if gateway.restored_at_exit {
-        apply::reapply_enabled(&ctx)
+        apply::reapply_enabled_after_restore(&ctx)
     } else {
         apply::reapply_if_port_changed(&ctx)
     }
