@@ -28,8 +28,25 @@ DR = 'designated => (identifier "com.anthropic.claudefordesktop" and ! anchor ap
 STRIP = {
     "com.apple.application-identifier",
     "com.apple.developer.team-identifier",
+    "com.apple.developer.associated-domains",
+    "com.apple.security.application-groups",
     "keychain-access-groups",
+    "aps-environment",
+    "beta-reports-active",
 }
+# 所有依赖 Apple 官方签名 / 描述文件才允许启动的受限权限前缀。
+# 本机自签证书或 ad-hoc 保留这些权限时 codesign --verify 仍能通过，但 open 启动会被 AMFI/launchd
+# 直接拒绝（RBSRequestErrorDomain Code=5 / NSPOSIXErrorDomain Code=153 或 163，见 #3653）。
+STRIP_PREFIXES = (
+    "com.apple.developer.",
+    "com.apple.vm.",
+    "com.apple.private.",
+    "com.apple.managed.",
+)
+
+
+def is_restricted_entitlement(key):
+    return key in STRIP or any(key.startswith(prefix) for prefix in STRIP_PREFIXES)
 MACHO_MAGICS = {
     b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
     b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
@@ -61,8 +78,9 @@ def original_entitlements(src_app, rel):
         ent = plistlib.loads(out.encode())
     except Exception:
         return {}
-    for k in STRIP:
-        ent.pop(k, None)
+    for k in list(ent.keys()):
+        if is_restricted_entitlement(k):
+            ent.pop(k, None)
     return ent
 
 
@@ -109,6 +127,9 @@ def main():
 
     contents = os.path.join(copy_app, "Contents")
 
+    # 清除从官方包继承的隔离属性（若有），避免 Gatekeeper / launchd 拦截本地重签副本。
+    run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", copy_app])
+
     loose, frameworks, apps = [], [], []
     for root, dirs, files in os.walk(contents):
         # 不能剪枝 .framework/.app：里面的 Helpers/、Versions/ 也要走到
@@ -117,10 +138,15 @@ def main():
             full = os.path.join(root, d)
             if d.endswith(".framework"):
                 frameworks.append(full)
-            elif d.endswith(".app"):
+            elif d.endswith((".app", ".appex", ".xpc")):
                 apps.append(full)
         for f in files:
             full = os.path.join(root, f)
+            # 官方包里的 embedded.provisionprofile 绑定官方 Team ID，与本机重签证书不匹配，
+            # 留在副本里只会在重签或启动校验时引发冲突，签名前逐个移除。
+            if f == "embedded.provisionprofile" and not os.path.islink(full):
+                os.remove(full)
+                continue
             if is_macho(full):
                 loose.append(full)
 
@@ -176,7 +202,7 @@ def main():
     d = run(["codesign", "-d", "-r-", copy_app])
     dr = [l.strip() for l in (d.stderr or d.stdout).splitlines() if "designated" in l]
     print("DR：", dr[-1] if dr else "(未读到)")
-    if ok != total or v.returncode != 0:
+    if ok != total or (v.returncode != 0 and not untrusted_only):
         raise SystemExit("签名校验失败")
 
 
