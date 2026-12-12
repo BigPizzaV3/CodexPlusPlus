@@ -231,7 +231,7 @@ fn rule_save_reports_and_removes_enabled_and_disabled_orphans_atomically() {
     let exec = policy(rule_group_key(Source, "exec"));
     for candidate in [&automatic, &cli, &exec] {
         store
-            .save_session_retention_policy(candidate.clone(), None)
+            .save_session_retention_policy(candidate.clone(), Some(&store.revision().unwrap()))
             .unwrap();
     }
     let mut cosmetic = old.clone();
@@ -287,7 +287,7 @@ fn both_generic_rule_save_paths_invalidate_existing_authorization() {
         for mut candidate in [auto_policy(), policy(rule_group_key(Source, "cli"))] {
             candidate.enabled = true;
             store
-                .save_session_retention_policy(candidate, None)
+                .save_session_retention_policy(candidate, Some(&store.revision().unwrap()))
                 .unwrap();
         }
         let rules = vec![rule("exec")];
@@ -320,7 +320,7 @@ fn imported_or_edited_policy_without_matching_backend_receipt_is_disabled() {
     let legacy = store.load().unwrap();
     assert_eq!(legacy.session_retention_policies, [auto_policy()]);
     store.save(&legacy).unwrap();
-    store.save_session_retention_policy(policy, None).unwrap();
+    store.save_session_retention_policy(policy, Some(&store.revision().unwrap())).unwrap();
     let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(
         store

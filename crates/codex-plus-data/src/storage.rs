@@ -294,9 +294,7 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn with_codex_home(mut self, codex_home: impl Into<PathBuf>) -> Self {
-        let home = codex_home.into();
-        self.backup_store = self.backup_store.in_codex_home(&home);
-        self.codex_home = Some(home);
+        self.codex_home = Some(codex_home.into());
         self
     }
 
@@ -489,6 +487,7 @@ impl SQLiteStorageAdapter {
                 &self.allowed_db_paths,
                 self.codex_home.as_deref(),
                 &self.backup_store,
+                None,
             )?;
             if let Some((state, ids)) = protection {
                 session_retention::finish_undo_protection(&state, &backups, &ids)?;
@@ -1431,18 +1430,35 @@ fn restore_backups(
     allowed_db_paths: &[PathBuf],
     codex_home: Option<&Path>,
     backup_store: &BackupStore,
+    missing: Option<&[Map<String, Value>]>,
 ) -> anyhow::Result<()> {
     // 所有清单先完整校验；损坏的后续备份不能在前一份已经恢复后才被发现。
     for backup in backups {
         validate_restore_backup(backup)?;
     }
-    for backup in backups {
-        let tables = backup["tables"].as_object().unwrap();
+    // 只有中断的自动清理会提供差集。即使 threads 行无需插入，文件归属仍以完整清单为准。
+    anyhow::ensure!(
+        missing.is_none_or(|parts| parts.len() == backups.len()),
+        "incomplete restore plan"
+    );
+    let parts = backups.iter().enumerate().map(|(index, backup)| {
+        let tables = missing.map_or_else(
+            || backup["tables"].as_object().unwrap(),
+            |parts| &parts[index],
+        );
+        (backup, tables)
+    });
+    for (backup, tables) in parts.clone() {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        detect_restore_conflicts(&db, tables)?;
+        if missing.is_some() {
+            session_retention::verify_partial_restore_rows(&db, backup, tables)?;
+        } else {
+            detect_restore_conflicts(&db, tables)?;
+        }
         detect_file_restore_conflicts(
             tables,
+            backup["tables"].as_object().unwrap(),
             backup_store,
             backup["token"].as_str().unwrap_or(""),
         )?;
@@ -1465,11 +1481,13 @@ fn restore_backups(
         }
     }
 
-    for backup in backups {
-        let tables = backup["tables"].as_object().unwrap();
+    for (backup, tables) in parts {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let mut db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction()?;
+        if missing.is_some() {
+            session_retention::verify_partial_restore_rows(&tx, backup, tables)?;
+        }
         restore_rows(&tx, tables)?;
         tx.commit()?;
         if let Some(files) = tables.get("__files").and_then(Value::as_array) {
@@ -1910,13 +1928,14 @@ fn restore_conflict_key_columns<'a>(table: &str, row: &'a Map<String, Value>) ->
 
 fn detect_file_restore_conflicts(
     tables: &Map<String, Value>,
+    original: &Map<String, Value>,
     backup_store: &BackupStore,
     token: &str,
 ) -> anyhow::Result<()> {
     let Some(files) = tables.get("__files").and_then(Value::as_array) else {
         return Ok(());
     };
-    let allowed_paths = allowed_backup_file_paths(tables);
+    let allowed_paths = allowed_backup_file_paths(original);
     for file in files {
         if let Some(path) = file.get("path").and_then(Value::as_str) {
             if !allowed_paths.contains(path) {

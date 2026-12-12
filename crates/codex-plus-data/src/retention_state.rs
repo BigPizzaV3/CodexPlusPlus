@@ -131,11 +131,19 @@ impl RetentionStateStore {
         })
     }
 
-    pub(crate) fn in_backup_dir(root: &Path, codex_home: &Path) -> anyhow::Result<Self> {
-        Self::new(
-            std::path::absolute(root.join("session-retention.json"))?,
-            codex_home,
-        )
+    pub fn in_backup_dir(root: &Path, codex_home: &Path) -> anyhow::Result<Self> {
+        let root = std::path::absolute(root)?;
+        let fingerprint = home_fingerprint(codex_home)?;
+        let mut path = root.join(format!("session-retention-{fingerprint}.json"));
+        // 旧版本只有一个状态文件。只允许原目录继续使用，其他目录各自建档。
+        let legacy = root.join("session-retention.json");
+        if checked_entry(&path, false)?.is_none() && checked_entry(&legacy, false)?.is_some() {
+            let state: RetentionState = serde_json::from_slice(&fs::read(&legacy)?)?;
+            if state.home_fingerprint == fingerprint {
+                path = legacy;
+            }
+        }
+        Ok(Self { path, home_fingerprint: fingerprint })
     }
 
     pub fn path(&self) -> &Path {
@@ -229,19 +237,33 @@ impl RetentionStateStore {
         Ok(())
     }
 
-    pub(crate) fn protected_backup_tokens(&self) -> anyhow::Result<HashSet<String>> {
-        Ok(self
-            .load()?
-            .records
-            .into_iter()
-            .filter(|record| {
-                matches!(
-                    record.status,
-                    RetentionRecordStatus::Pending | RetentionRecordStatus::Partial
-                )
-            })
-            .flat_map(|record| record.tokens)
-            .collect())
+    /// 备份目录由多个 Codex home 共用，任一状态无法核实时都不回收备份。
+    pub(crate) fn protected_backup_tokens(root: &Path) -> anyhow::Result<HashSet<String>> {
+        let mut protected = HashSet::new();
+        if checked_entry(root, true)?.is_none() {
+            return Ok(protected);
+        }
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if name != "session-retention.json"
+                && !(name.starts_with("session-retention-") && name.ends_with(".json"))
+            {
+                continue;
+            }
+            checked_entry(&path, false)?.context("retention state disappeared")?;
+            let state: RetentionState = serde_json::from_slice(&fs::read(&path)?)?;
+            let fingerprint = &state.home_fingerprint;
+            ensure!(name == "session-retention.json" || name == format!("session-retention-{fingerprint}.json"),
+                "retention home fingerprint mismatch");
+            Self { path, home_fingerprint: fingerprint.clone() }.validate(&state)?;
+            for record in state.records {
+                if matches!(record.status, RetentionRecordStatus::Pending | RetentionRecordStatus::Partial) {
+                    protected.extend(record.tokens);
+                }
+            }
+        }
+        Ok(protected)
     }
 }
 
@@ -364,6 +386,11 @@ mod tests {
             })
             .unwrap();
         assert!(store.load().unwrap().pending_restore_ids.contains("thread"));
+        let legacy = RetentionStateStore::in_backup_dir(store.backup_root(), &home).unwrap();
+        assert_eq!(legacy.path(), store.path());
+        let other = RetentionStateStore::in_backup_dir(store.backup_root(), tmp.path()).unwrap();
+        assert_ne!(other.path(), store.path());
+        assert!(other.load().unwrap().pending_restore_ids.is_empty());
         assert!(
             RetentionStateStore::new(&path, tmp.path())
                 .unwrap()

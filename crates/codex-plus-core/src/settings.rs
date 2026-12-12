@@ -3203,6 +3203,10 @@ impl SettingsStore {
         mut policy: SessionRetentionPolicy,
         expected_revision: Option<&str>,
     ) -> anyhow::Result<(Vec<SessionRetentionPolicy>, String)> {
+        anyhow::ensure!(
+            !policy.enabled || expected_revision.is_some_and(|revision| !revision.is_empty()),
+            "settings_revision_conflict：启用自动清理需要确认当前设置版本"
+        );
         let settings = self.update_retention_settings(expected_revision, |settings| {
             policy.approved_rules_digest = policy
                 .enabled

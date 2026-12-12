@@ -31,7 +31,7 @@ impl Fixture {
         let db = home.join("state_5.sqlite");
         let backup_root = home.join("backups");
         let state =
-            RetentionStateStore::new(backup_root.join("session-retention.json"), &home).unwrap();
+            RetentionStateStore::in_backup_dir(&backup_root, &home).unwrap();
         fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
         fs::File::create(home.join("thread-writer-locks/.coordination.lock")).unwrap();
         let backups = BackupStore::new(backup_root);
@@ -54,6 +54,26 @@ fn clock_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+#[test]
+fn manual_undo_isolated_between_two_homes_sharing_backups() {
+    let fx = Fixture::new();
+    let second = fx.home.join("second");
+    fs::create_dir(&second).unwrap();
+    let root = fx.home.join("backups");
+    for (home, id) in [(&fx.home, "a"), (&second, "b")] {
+        let db = home.join("state_5.sqlite");
+        Connection::open(&db).unwrap().execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY)").unwrap();
+        let token = fx.backups.write_backup(id, &db, json!({"sessions":[{"id":id}]})).unwrap();
+        let result = SQLiteStorageAdapter::new(&db, fx.backups.clone()).with_codex_home(home).undo(&token);
+        assert_eq!(result.status, DeleteStatus::Undone, "{}", result.message);
+    }
+    for (home, id) in [(&fx.home, "a"), (&second, "b")] {
+        let state = RetentionStateStore::in_backup_dir(&root, home).unwrap().load().unwrap();
+        assert_eq!(state.protected_until_ms.len(), 1);
+        assert!(state.protected_until_ms.contains_key(id));
+    }
 }
 
 #[test]
@@ -236,7 +256,7 @@ fn real_cross_process_lifecycle_contention_blocks_sweep_and_manual_entrypoints()
                 include_archived: false,
                 approved_rules_digest: None,
             },
-            None,
+            Some("missing"),
         )
         .unwrap();
     let backup = fx

@@ -25,7 +25,6 @@ const BACKUP_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 pub struct BackupStore {
     root: PathBuf,
     file_byte_limit: Option<u64>,
-    codex_home: Option<PathBuf>,
     #[cfg(test)]
     fail_before_manifest: bool,
 }
@@ -66,15 +65,9 @@ impl BackupStore {
         Self {
             root: root.into(),
             file_byte_limit: None,
-            codex_home: None,
             #[cfg(test)]
             fail_before_manifest: false,
         }
-    }
-
-    pub(crate) fn in_codex_home(mut self, home: &Path) -> Self {
-        self.codex_home = Some(home.to_path_buf());
-        self
     }
 
     pub(crate) fn lock_writes(&self) -> anyhow::Result<File> {
@@ -139,15 +132,7 @@ impl BackupStore {
     }
 
     fn prune_for_manual_write(&self, token: &str) {
-        let _ = self.prune_retained_backups(Some(token), || {
-            if checked_entry(&self.root.join("session-retention.json"), false)?.is_none() {
-                return Ok(HashSet::new());
-            }
-            let home = self.codex_home.clone().unwrap_or_else(
-                codex_plus_core::codex_sqlite::default_codex_home_dir,
-            );
-            self.retention_state(&home)?.protected_backup_tokens()
-        });
+        let _ = self.prune_retained_backups(Some(token));
     }
 
     pub(crate) fn publish_reserved(
@@ -280,9 +265,8 @@ impl BackupStore {
     pub(crate) fn prune_retained_backups(
         &self,
         current: Option<&str>,
-        load_protected: impl FnOnce() -> anyhow::Result<HashSet<String>>,
     ) -> anyhow::Result<()> {
-        let protected = load_protected()?;
+        let protected = RetentionStateStore::protected_backup_tokens(&self.root)?;
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Ok(());
         };
@@ -937,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn retention_gc_protects_unsettled_only_and_skips_corrupt_or_other_home_state() {
+    fn retention_gc_protects_unsettled_across_homes_and_skips_corrupt_state() {
         use crate::retention_state::{RetentionRecord, RetentionRecordStatus};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("backups");
@@ -945,7 +929,7 @@ mod tests {
         let other = temp.path().join("other");
         fs::create_dir(&home).unwrap();
         fs::create_dir(&other).unwrap();
-        let store = BackupStore::new(&root).in_codex_home(&home);
+        let store = BackupStore::new(&root);
         let state = store.retention_state(&home).unwrap();
         state.update(|_| Ok(())).unwrap();
         let valid = fs::read(state.path()).unwrap();
@@ -959,8 +943,7 @@ mod tests {
         store.write_backup("test", Path::new("fake.db"), json!({})).unwrap();
         assert!(tokens.iter().all(|token| store.path_for(token).exists()));
         fs::write(state.path(), valid).unwrap();
-        store.clone().in_codex_home(&other).write_backup("test", Path::new("fake.db"), json!({})).unwrap();
-        assert!(tokens.iter().all(|token| store.path_for(token).exists()));
+        store.retention_state(&other).unwrap().update(|_| Ok(())).unwrap();
         state.update(|state| {
             for (index, status) in [RetentionRecordStatus::Pending, RetentionRecordStatus::Partial, RetentionRecordStatus::Deleted].into_iter().enumerate() {
                 state.records.push(RetentionRecord {

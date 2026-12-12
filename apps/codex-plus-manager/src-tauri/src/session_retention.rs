@@ -263,7 +263,7 @@ fn state_store(home: &Path, backup_root: &Path) -> anyhow::Result<Option<Retenti
     {
         return Ok(None);
     }
-    RetentionStateStore::new(std::path::absolute(path)?, home).map(Some)
+    RetentionStateStore::in_backup_dir(backup_root, home).map(Some)
 }
 
 fn default_state_store(home: &Path) -> anyhow::Result<Option<RetentionStateStore>> {
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(fs::read(bogus_db).unwrap(), b"not a database");
         policy.enabled = true;
         settings
-            .save_session_retention_policy(policy, None)
+            .save_session_retention_policy(policy, Some(&settings.revision().unwrap()))
             .unwrap();
         assert_eq!(
             run_if_enabled(&settings, || Ok(empty_summary(SweepStatus::Completed)))

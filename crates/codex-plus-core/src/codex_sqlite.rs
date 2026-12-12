@@ -68,6 +68,16 @@ pub fn codex_session_db_paths_from_home(home: &Path) -> Vec<PathBuf> {
     codex_session_db_paths_in_home(&sqlite_home)
 }
 
+/// 全量探测还包括用户副本和其他配置目录，只允许修改当前会话目录中的原生库。
+pub fn retention_writable_db_paths(home: &Path) -> anyhow::Result<[PathBuf; 3]> {
+    let root = fs::canonicalize(resolve_sqlite_home_home_or_default(home))?;
+    Ok([
+        legacy_state_db_path(&root),
+        root.join("sqlite/state_5.sqlite"),
+        root.join("sqlite/codex-dev.db"),
+    ])
+}
+
 /// 保留原有 UI 发现逻辑；自动维护使用此完整、失败即退出的只读探测。
 pub fn checked_session_db_paths_from_home(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
     validate_local_directory(home)?;

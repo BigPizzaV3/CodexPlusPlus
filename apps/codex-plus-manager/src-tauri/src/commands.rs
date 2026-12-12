@@ -5598,7 +5598,9 @@ fn save_settings_inner(
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
     // 导入草稿使用预览时的版本，最终由 SettingsStore 在写锁内校验。
-    if !importing {
+    if importing {
+        settings.session_retention_policies = previous.session_retention_policies.clone();
+    } else {
         settings.session_source_rules = previous.session_source_rules.clone();
     }
     if let Err(error) = codex_plus_core::connect::outbound::validate_settings_change(&previous, &settings) {
@@ -10770,13 +10772,15 @@ pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
             );
         }
     };
+    // 清理授权仅在本机有效，导入其他配置时保留本机策略，规则变化由保存流程撤销授权。
+    settings.session_retention_policies = current.session_retention_policies;
     if !has_rules {
         settings.session_source_rules = current.session_source_rules;
     }
     settings.settings_revision = current.settings_revision;
     settings.sync_tool_shards();
     ok(
-        "配置已读入草稿，请检查后点击“保存设置”写入本机。",
+        "配置已读入草稿，自动清理策略保留本机设置。请检查后点击“保存设置”写入本机。",
         SettingsPayload {
             revision: settings.settings_revision.clone(),
             settings,
@@ -14060,7 +14064,10 @@ cwd = \"/tmp\"
         let store = SettingsStore::default();
         let input = temp.path().join("import.json");
         let rules = vec![session_source_test_rule()];
+        let mut foreign = session_retention_test_policy();
+        foreign.enabled = false;
         fs::write(&input, json!({"settings": {"sessionSourceRules": rules,
+            "sessionRetentionPolicies": [foreign],
             "enhancementsEnabled": false, "codexAppAutoTakeover": false}}).to_string()).unwrap();
         let preview = || preview_import_settings(input.to_string_lossy().into_owned()).payload;
         let initial = preview();
@@ -14073,6 +14080,7 @@ cwd = \"/tmp\"
         codex_plus_core::paths::set_settings_path_for_tests(previous);
         assert_eq!(saved.status, "ok", "{}", saved.message);
         assert_eq!(loaded.session_source_rules, rules);
+        assert!(loaded.session_retention_policies.is_empty());
         assert!(conflict.message.contains("revision_conflict"));
         assert!(latest.session_source_rules.is_empty());
     }
@@ -15601,7 +15609,7 @@ base_url = "https://example.invalid/v1"
         };
         assert_eq!(save(rule.clone()).status, "ok");
         let policy = session_retention_test_policy();
-        store.save_session_retention_policy(policy.clone(), None).unwrap();
+        store.save_session_retention_policy(policy.clone(), Some(&store.revision().unwrap())).unwrap();
         rule.label = "Renamed label".into();
         let saved = save(rule.clone());
         assert_eq!(saved.status, "ok", "{}", saved.message);
@@ -15643,6 +15651,10 @@ base_url = "https://example.invalid/v1"
         }
         let initial_revision = store.revision().unwrap();
         let mut policy = session_retention_test_policy();
+        let missing = serde_json::from_value(json!({"policy": policy})).unwrap();
+        let rejected = save_session_retention_policy_with_store(missing, &store);
+        assert!(rejected.message.contains("settings_revision_conflict"));
+        assert_eq!(store.revision().unwrap(), initial_revision);
         let request = serde_json::from_value(json!({
             "policy": policy,
             "expectedRevision": initial_revision,

@@ -11,7 +11,7 @@ use crate::retention_state::{
     checked_entry, metadata_is_link, now_ms, valid_normalized_id,
 };
 use anyhow::{Context, ensure};
-use codex_plus_core::codex_sqlite::checked_session_db_paths_from_home;
+use codex_plus_core::codex_sqlite::{checked_session_db_paths_from_home, retention_writable_db_paths};
 use codex_plus_core::session_retention::{
     DEFAULT_RETENTION_QUIET_MS, DEFAULT_UNDO_PROTECTION_MS, SessionRetentionPolicy,
     session_source_rules_match_digest, validate_session_retention_policies,
@@ -86,14 +86,17 @@ fn open_read(path: &Path) -> anyhow::Result<Connection> {
 }
 
 fn plan(
+    home: &Path,
     paths: &[PathBuf],
     policies: &[SessionRetentionPolicy],
     rules: &[SessionSourceRule],
     now: i64,
 ) -> anyhow::Result<Plan> {
+    let writable = retention_writable_db_paths(home)?;
     let mut by_id = BTreeMap::<String, Vec<CopyRow>>::new();
     let mut unknown_schema = false;
     for path in paths {
+        let native = writable.contains(&fs::canonicalize(path)?);
         let db = open_read(path)?;
         if !has_table(&db, "threads")? {
             continue;
@@ -144,7 +147,7 @@ fn plan(
                 archived: archived.unwrap_or_default(),
                 updated: row.get(4).unwrap_or_default(),
                 rollout: row.get(5).unwrap_or_default(),
-                visible: verified && row.get::<_, bool>(6)?,
+                visible: native && verified && row.get::<_, bool>(6)?,
             });
         }
     }
@@ -348,8 +351,8 @@ fn run_sweep(
     }
     // Running GC before capacity checks permits settled, expired recoveries to age out,
     // even if no new backup can be written while the state is at capacity.
-    backups.prune_retained_backups(None, || store.protected_backup_tokens())?;
-    let mut initial = plan(&databases, &policies, &rules, start)?;
+    backups.prune_retained_backups(None)?;
+    let mut initial = plan(home, &databases, &policies, &rules, start)?;
     summary.status = SweepStatus::Completed;
     summary.scanned = initial.scanned;
     summary.eligible = initial.candidates.len() as u64;
@@ -389,15 +392,11 @@ fn run_sweep(
             &sidebar_paths,
             &candidate,
             start,
-            remaining,
+            limits.max_backup_bytes,
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(reason) = error.downcast_ref::<SkipCandidate>() {
-                    if *reason == SkipCandidate::Budget {
-                        defer(&mut summary, "retention_backup_byte_limit");
-                        break;
-                    }
                     skip(&mut summary.skipped, reason.as_str());
                 } else {
                     skip(&mut summary.skipped, "candidate_unverified");
@@ -416,6 +415,10 @@ fn run_sweep(
                 break;
             }
         };
+        if needed > limits.max_backup_bytes {
+            skip(&mut summary.skipped, SkipCandidate::Budget.as_str());
+            continue;
+        }
         if needed > remaining {
             defer(&mut summary, "retention_backup_byte_limit");
             break;
@@ -512,6 +515,7 @@ fn run_sweep(
                 return Err(SkipCandidate::Protected.into());
             }
             let current_plan = plan(
+                home,
                 &live_paths,
                 &live.session_retention_policies,
                 &live.session_source_rules,
@@ -809,12 +813,17 @@ fn prepare(
                 error
             }
         })?;
-    let catalog_dbs = sidebar["catalog"]
+    let catalog_dbs: Vec<_> = sidebar["catalog"]
         .as_array()
         .unwrap()
         .iter()
         .map(|entry| PathBuf::from(entry["db_path"].as_str().unwrap()))
         .collect();
+    let writable = retention_writable_db_paths(home)?;
+    ensure!(
+        catalog_dbs.iter().all(|path| writable.contains(path)),
+        "unverified sidebar database"
+    );
     let index = strict_index_lines(home, &candidate.id)?;
     ensure!(
         index.len() <= 1,
@@ -1302,6 +1311,111 @@ enum Presence {
     Mixed,
 }
 
+// 清理可能停在任意一次提交之后。即使主行已删，也要读取关联表，包含备份时为空的表。
+fn retention_db_rows(
+    db: &Connection,
+    id: &str,
+    manifest: Option<&Value>,
+) -> anyhow::Result<Map<String, Value>> {
+    let mut tables = Map::new();
+    if has_table(db, "threads")? {
+        let rows = select_retention_dicts(
+            db,
+            "SELECT * FROM threads WHERE id IN (?1, ?2)",
+            &[&id, &format!("local:{id}")],
+        )?;
+        tables.insert("threads".into(), Value::Array(rows));
+    } else {
+        ensure!(manifest.is_none(), "source threads table disappeared");
+    }
+    for (table, clause) in CODEX_THREAD_RELATED_ROWS {
+        if has_table(db, table)? {
+            let rows = select_retention_dicts(
+                db,
+                &format!("SELECT * FROM {table} WHERE {clause}"),
+                &[&id],
+            )?;
+            tables.insert(table.into(), Value::Array(rows));
+        } else {
+            ensure!(
+                manifest.is_none_or(|m| m["tables"].get(table).is_none()),
+                "backed-up table disappeared"
+            );
+        }
+    }
+    Ok(tables)
+}
+
+// 按完整行逐条抵扣，保留重复次数。SQLite 未指定 ORDER BY，补回缺失行后顺序可能不同。
+fn missing_rows(expected: &[Value], present: &[Value]) -> Option<Vec<Value>> {
+    let mut counts = std::collections::HashMap::new();
+    for row in present {
+        *counts.entry(row).or_insert(0usize) += 1;
+    }
+    let mut missing = Vec::new();
+    for row in expected {
+        match counts.get_mut(row) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => missing.push(row.clone()),
+        }
+    }
+    counts.values().all(|count| *count == 0).then_some(missing)
+}
+
+// None 表示存在多余行或行内容已变。不要用通用撤销的近似键判断同一线程下的多条记录。
+fn missing_db_rows(
+    db: &Connection,
+    manifest: &Value,
+) -> anyhow::Result<Option<Map<String, Value>>> {
+    let id = manifest["session_id"]
+        .as_str()
+        .context("missing session ID")?;
+    let mut missing = Map::new();
+    for (table, rows) in retention_db_rows(db, id, Some(manifest))? {
+        let present = rows.as_array().unwrap();
+        let expected = manifest["tables"][&table]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let Some(remaining) = missing_rows(expected, present) else {
+            return Ok(None);
+        };
+        if !remaining.is_empty() {
+            missing.insert(table, Value::Array(remaining));
+        }
+    }
+    Ok(Some(missing))
+}
+
+pub(super) fn verify_partial_restore_rows(
+    db: &Connection,
+    manifest: &Value,
+    planned: &Map<String, Value>,
+) -> anyhow::Result<()> {
+    let missing = missing_db_rows(db, manifest)?.context("retention restore row conflict")?;
+    ensure!(
+        missing
+            .iter()
+            .eq(planned.iter().filter(|(table, _)| !table.starts_with("__"))),
+        "retention restore rows changed after inspection"
+    );
+    Ok(())
+}
+
+fn original_rollout(backups: &BackupStore, path: &Path, file: &Value) -> anyhow::Result<bool> {
+    let identity = rollout_file_identity(path)?;
+    ensure!(identity.links == 1, "aliased rollout file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if file["unix_mode"].as_u64() != Some(u64::from(mode)) {
+            return Ok(false);
+        }
+    }
+    Ok(file["size_bytes"].as_u64() == Some(identity.bytes)
+        && backups.source_file_unchanged(file).is_ok())
+}
+
 fn record_presence(
     home: &Path,
     databases: &[PathBuf],
@@ -1320,44 +1434,28 @@ fn record_presence(
         let manifest = manifests
             .iter()
             .find(|manifest| manifest["source_db"].as_str() == Some(path_str));
-        if has_table(&db, "threads")? {
-            let rows = select_retention_dicts(
-                &db,
-                "SELECT * FROM threads WHERE id IN (?1, ?2)",
-                &[&id, &format!("local:{id}")],
-            )?;
+        for (table, rows) in retention_db_rows(&db, id, manifest)? {
+            let rows = rows.as_array().unwrap();
+            let expected = manifest.and_then(|m| m["tables"][&table].as_array());
             removed &= rows.is_empty();
-            original &= match manifest {
-                Some(manifest) => manifest["tables"]["threads"] == json!(rows),
-                None => rows.is_empty(),
-            };
-        } else {
-            ensure!(manifest.is_none(), "source threads table disappeared");
-        }
-        for (table, clause) in CODEX_THREAD_RELATED_ROWS {
-            let expected = manifest.and_then(|manifest| manifest["tables"].get(table));
-            if has_table(&db, table)? {
-                let rows = select_retention_dicts(
-                    &db,
-                    &format!("SELECT * FROM {table} WHERE {clause}"),
-                    &[&id],
-                )?;
-                removed &= rows.is_empty();
-                original &= expected.map_or(rows.is_empty(), |expected| *expected == json!(rows));
-            } else {
-                ensure!(expected.is_none(), "backed-up table disappeared");
-            }
+            original &= expected.map_or(rows.is_empty(), |expected| {
+                expected.len() == rows.len() && missing_rows(expected, rows).is_some()
+            });
         }
     }
     for file in &targets.files {
         let path = Path::new(file["path"].as_str().unwrap());
         let present = checked_entry(path, false)?.is_some();
         removed &= !present;
-        original &= present && backups.source_file_unchanged(file).is_ok();
+        original &= present && original_rollout(backups, path, file)?;
     }
     let index = strict_index_lines(home, id)?;
     let sidebar = snapshot_local_retention_sidebar(home, sidebar_paths, id)?;
-    original &= index == targets.index && &sidebar == targets.sidebar;
+    let mut remaining = targets.sidebar.clone();
+    original &= index == targets.index
+        && subtract_sidebar(&mut remaining, &sidebar)
+        && remaining["catalog"].as_array().is_some_and(Vec::is_empty)
+        && remaining["global_state"].as_object().is_some_and(Map::is_empty);
     removed &= index.is_empty()
         && sidebar["catalog"].as_array().unwrap().is_empty()
         && sidebar["global_state"].as_object().unwrap().is_empty();
@@ -1467,7 +1565,13 @@ pub fn inspect_retention_undo(
     let record = find_record(store, operation_id)?;
     // A bad DB must not prevent displaying every token (including intact manifests).
     let discovery = checked_session_db_paths_from_home(codex_home);
-    Ok(inspect_record(codex_home, store, &record, discovery.as_deref()).0)
+    Ok(inspect_record(codex_home, store, &record, discovery.as_deref()).inspection)
+}
+
+struct InspectedRecord {
+    inspection: UndoInspection,
+    manifests: Vec<Value>,
+    missing: Option<Vec<Map<String, Value>>>,
 }
 
 fn inspect_record(
@@ -1475,14 +1579,19 @@ fn inspect_record(
     store: &RetentionStateStore,
     record: &RetentionRecord,
     discovery: Result<&[PathBuf], &anyhow::Error>,
-) -> (UndoInspection, Vec<Value>) {
+) -> InspectedRecord {
     let mut manifests = Vec::new();
+    let mut missing = (record.status == RetentionRecordStatus::Partial).then(Vec::new);
     let backups = BackupStore::new(store.backup_root());
     let mut parts = Vec::new();
     for token in &record.tokens {
         let (mut part, backup) = backups.inspect_manifest(token, discovery.unwrap_or(&[]));
         if let Some(backup) = backup {
-            match inspect_manifest_conflicts(home, record, &backup) {
+            let delta = missing.as_mut().map(|plans| {
+                plans.push(Map::new());
+                plans.last_mut().unwrap()
+            });
+            match inspect_manifest_conflicts(home, record, &backup, &backups, delta) {
                 Ok(true) => {
                     part.status = UndoStatus::Conflict;
                     part.reason = Some("restore target already exists".into());
@@ -1520,7 +1629,27 @@ fn inspect_record(
                 &retention_sidebar_paths(home)?,
                 &record.thread_id,
             )?;
-            Ok(!strict_index_lines(home, &record.thread_id)?.is_empty()
+            let index = strict_index_lines(home, &record.thread_id)?;
+            if let Some(plans) = &mut missing {
+                for path in discovery.map_err(|error| anyhow::anyhow!("{error}"))? {
+                    if !manifests.iter().any(|m| m["source_db"].as_str() == path.to_str())
+                        && retention_db_rows(&open_read(path)?, &record.thread_id, None)?
+                            .values()
+                            .any(|rows| !rows.as_array().unwrap().is_empty())
+                    {
+                        return Ok(true);
+                    }
+                }
+                let owner = plans.iter_mut().find(|p| p.contains_key("__sidebar")).unwrap();
+                if !index.is_empty() {
+                    if index != targets.index {
+                        return Ok(true);
+                    }
+                    owner.remove("__session_index");
+                }
+                return Ok(!subtract_sidebar(owner.get_mut("__sidebar").unwrap(), &sidebar));
+            }
+            Ok(!index.is_empty()
                 || !sidebar["catalog"].as_array().unwrap().is_empty()
                 || !sidebar["global_state"].as_object().unwrap().is_empty())
         })();
@@ -1528,7 +1657,7 @@ fn inspect_record(
             Ok(false) => {}
             Ok(true) => {
                 parts[0].status = UndoStatus::Conflict;
-                parts[0].reason = Some("session index or sidebar references already exist".into());
+                parts[0].reason = Some("conflicting session, index or sidebar references".into());
             }
             Err(error) => {
                 parts[0].status = UndoStatus::Unverified;
@@ -1555,8 +1684,8 @@ fn inspect_record(
     } else {
         UndoStatus::Available
     };
-    (
-        UndoInspection {
+    InspectedRecord {
+        inspection: UndoInspection {
             operation_id: record.operation_id.clone(),
             thread_id: record.thread_id.clone(),
             status,
@@ -1564,13 +1693,45 @@ fn inspect_record(
             can_undo,
         },
         manifests,
-    )
+        missing,
+    }
+}
+
+// 全局状态按文件原子更新，侧栏数据库按库提交。保留快照外壳以便恢复后清除墓碑。
+fn subtract_sidebar(expected: &mut Value, present: &Value) -> bool {
+    if !present["global_state"].as_object().unwrap().is_empty() {
+        if expected["global_state"] != present["global_state"] {
+            return false;
+        }
+        expected["global_state"] = json!({});
+    }
+    let Some(entries) = expected["catalog"].as_array_mut() else {
+        return false;
+    };
+    for current in present["catalog"].as_array().unwrap() {
+        let Some(entry) = entries.iter_mut().find(|entry| {
+            entry["db_path"] == current["db_path"] && entry["table"] == current["table"]
+        }) else {
+            return false;
+        };
+        let Some(rows) = missing_rows(
+            entry["rows"].as_array().unwrap(),
+            current["rows"].as_array().unwrap(),
+        ) else {
+            return false;
+        };
+        entry["rows"] = Value::Array(rows);
+    }
+    entries.retain(|entry| !entry["rows"].as_array().unwrap().is_empty());
+    true
 }
 
 fn inspect_manifest_conflicts(
     home: &Path,
     record: &RetentionRecord,
     manifest: &Value,
+    backups: &BackupStore,
+    missing: Option<&mut Map<String, Value>>,
 ) -> anyhow::Result<bool> {
     ensure!(
         manifest["session_id"].as_str() == Some(&record.thread_id),
@@ -1593,26 +1754,44 @@ fn inspect_manifest_conflicts(
         for row in rows.as_array().unwrap() {
             let row = row.as_object().unwrap();
             ensure!(
-                row.keys().all(|key| columns.contains(key)),
+                (missing.is_none() || row.len() == columns.len())
+                    && row.keys().all(|key| columns.contains(key)),
                 "restore columns changed: {table}"
             );
             ensure!(
                 !restore_conflict_key_columns(table, row).is_empty(),
                 "unverified restore key: {table}"
             );
-            if restore_row_conflicts(&db, table, row)? {
+            if missing.is_none() && restore_row_conflicts(&db, table, row)? {
                 return Ok(true);
             }
         }
     }
+    let mut files = Vec::new();
     for file in manifest["tables"]["__files"]
         .as_array()
         .into_iter()
         .flatten()
     {
         let path = checked_rollout_path(home, file["path"].as_str().unwrap())?;
-        if checked_entry(&path, false)?.is_some() {
+        if checked_entry(&path, false)?.is_none() {
+            files.push(file.clone());
+        } else if missing.is_none() || !original_rollout(backups, &path, file)? {
             return Ok(true);
+        }
+    }
+    if let Some(missing) = missing {
+        let Some(rows) = missing_db_rows(&db, manifest)? else {
+            return Ok(true);
+        };
+        *missing = rows;
+        if !files.is_empty() {
+            missing.insert("__files".into(), Value::Array(files));
+        }
+        for key in ["__session_index", "__sidebar"] {
+            if let Some(value) = manifest["tables"].get(key) {
+                missing.insert(key.into(), value.clone());
+            }
         }
     }
     Ok(false)
@@ -1636,7 +1815,11 @@ pub fn undo_retention_record(
     let sidebar = retention_sidebar_paths(codex_home)?;
     let backups = BackupStore::new(store.backup_root());
     let _backup_lock = backups.lock_writes()?;
-    let (inspection, manifests) = inspect_record(codex_home, store, &record, Ok(&databases));
+    let InspectedRecord {
+        inspection,
+        manifests,
+        missing,
+    } = inspect_record(codex_home, store, &record, Ok(&databases));
     if !inspection.can_undo {
         return Ok(inspection);
     }
@@ -1648,6 +1831,7 @@ pub fn undo_retention_record(
             &databases,
             Some(codex_home),
             &backups,
+            missing.as_deref(),
         )?;
         ensure!(
             record_presence(
@@ -1825,7 +2009,7 @@ mod tests {
                     .unwrap();
             let settings = SettingsStore::new(home.join("app-settings.json"));
             settings
-                .save_session_retention_policy(policy(Some(2), None, false), None)
+                .save_session_retention_policy(policy(Some(2), None, false), Some("missing"))
                 .unwrap();
             Self {
                 _temp: temp,
@@ -1869,6 +2053,7 @@ mod tests {
         }
         let select = |days, count, archive| {
             plan(
+                dir.path(),
                 std::slice::from_ref(&path),
                 &[policy(days, count, archive)],
                 &[],
@@ -1924,7 +2109,8 @@ mod tests {
     #[test]
     fn ambiguous_copy_defers_every_affected_count_group() {
         let fx = Fixture::new();
-        let copy_path = fx.home.join("second.sqlite");
+        fs::create_dir_all(fx.home.join("sqlite")).unwrap();
+        let copy_path = fx.home.join("sqlite/state_5.sqlite");
         let copy = Connection::open(&copy_path).unwrap();
         copy.execute_batch(SCHEMA).unwrap();
         insert(
@@ -1938,10 +2124,56 @@ mod tests {
         insert(&copy, "older", "cli", 0, Some(now_ms() - 5 * DAY_MS), "");
         insert(&copy, "old", "cli", 0, Some(now_ms() - 4 * DAY_MS), "");
         let policies = [policy(None, Some(1), false)];
-        let ranked = plan(&[fx.db.clone(), copy_path], &policies, &[], now_ms()).unwrap();
+        let ranked = plan(&fx.home, &[fx.db.clone(), copy_path], &policies, &[], now_ms()).unwrap();
         assert!(ranked.candidates.is_empty());
         assert_eq!(ranked.skipped["ambiguous_copies"], 1);
         assert_eq!(ranked.skipped["ranking_unverified"], 2);
+    }
+
+    #[test]
+    fn retention_never_writes_user_copies_or_their_rollouts() {
+        for location in ["state_backup.sqlite", "sqlite/archive.db"] {
+            let fx = Fixture::new();
+            let backup = fx.home.join(location);
+            fs::create_dir_all(backup.parent().unwrap()).unwrap();
+            fs::copy(&fx.db, &backup).unwrap();
+            let before = fs::read(&backup).unwrap();
+            assert_eq!(fx.sweep().deleted, 0);
+            assert_eq!(fx.rows(), 1);
+            Connection::open(&fx.db).unwrap().execute("DELETE FROM threads", []).unwrap();
+            assert_eq!(fx.sweep().deleted, 0);
+            assert_eq!(fs::read(&backup).unwrap(), before);
+            assert!(fx.rollout.exists());
+        }
+    }
+
+    #[test]
+    fn oversized_rollout_or_manifest_does_not_block_smaller_sessions() {
+        for large_manifest in [false, true] {
+            let fx = Fixture::new();
+            let older = "01924aa3-c9e8-7222-8333-0123456789ac";
+            let path = fx.home.join(format!("sessions/rollout-{older}.jsonl"));
+            let mut contents = fs::read_to_string(&fx.rollout).unwrap().replace(ID, older);
+            if !large_manifest {
+                contents.push_str(&" ".repeat(32_768));
+            }
+            fs::write(&path, contents).unwrap();
+            File::options().write(true).open(&path).unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(5 * 86_400)).unwrap();
+            let db = Connection::open(&fx.db).unwrap();
+            insert(&db, older, "cli", 0, Some(now_ms() - 5 * DAY_MS), path.to_str().unwrap());
+            if large_manifest {
+                db.execute("UPDATE threads SET title=? WHERE id=?", ["x".repeat(32_768), older.into()]).unwrap();
+            }
+            let summary = run_sweep(
+                &fx.home, &fx.settings, &fx.store,
+                RetentionSweepLimits { max_backup_bytes: 16_384, ..Default::default() },
+                || Ok(()), || Ok(()),
+            ).unwrap();
+            assert_eq!(summary.skipped.get("retention_backup_byte_limit"), Some(&1), "{summary:?}");
+            assert_eq!(summary.deleted, 1, "{summary:?}");
+            assert!(path.exists() && !fx.rollout.exists());
+        }
     }
 
     #[test]
@@ -1959,7 +2191,8 @@ mod tests {
     #[test]
     fn crash_after_commit_reconciles_and_undo_restores_shared_rollout_once() {
         let fx = Fixture::new();
-        let copy_path = fx.home.join("second.sqlite");
+        fs::create_dir_all(fx.home.join("sqlite")).unwrap();
+        let copy_path = fx.home.join("sqlite/state_5.sqlite");
         let copy = Connection::open(&copy_path).unwrap();
         copy.execute_batch(SCHEMA).unwrap();
         insert(
@@ -2056,44 +2289,46 @@ mod tests {
         assert!(restarted.load().unwrap().protected_until_ms[ID] > now_ms());
     }
 
+    fn prepare_pending(fx: &Fixture) -> RetentionRecord {
+        let databases = checked_session_db_paths_from_home(&fx.home).unwrap();
+        let sidebar = retention_sidebar_paths(&fx.home).unwrap();
+        let now = now_ms();
+        let candidates = plan(&fx.home, &databases, &[policy(Some(2), None, false)], &[], now)
+            .unwrap()
+            .candidates;
+        let prepared = prepare(&fx.home, &databases, &sidebar, &candidates[0], now, u64::MAX)
+            .unwrap();
+        let backups = BackupStore::new(fx.store.backup_root());
+        let mut tokens = Vec::new();
+        for (db, tables, files) in prepared.parts {
+            let token = backups.reserve_token();
+            backups
+                .write_backup_with_reserved_token(&token, ID, &db, tables, &files)
+                .unwrap();
+            tokens.push(token);
+        }
+        let record = RetentionRecord {
+            operation_id: "no-final-status".into(),
+            thread_id: ID.into(),
+            group_key: candidates[0].group.clone(),
+            created_at_ms: now,
+            tokens,
+            status: RetentionRecordStatus::Pending,
+        };
+        fx.store
+            .update(|state| {
+                state.records.push(record.clone());
+                Ok(())
+            })
+            .unwrap();
+        record
+    }
+
     #[test]
     fn reconciliation_drops_a_noop_and_keeps_a_mixed_operation_partial() {
         for mixed in [false, true] {
             let fx = Fixture::new();
-            let databases = checked_session_db_paths_from_home(&fx.home).unwrap();
-            let sidebar = retention_sidebar_paths(&fx.home).unwrap();
-            let now = now_ms();
-            let candidates = plan(&databases, &[policy(Some(2), None, false)], &[], now)
-                .unwrap()
-                .candidates;
-            let prepared = prepare(
-                &fx.home,
-                &databases,
-                &sidebar,
-                &candidates[0],
-                now,
-                u64::MAX,
-            )
-            .unwrap();
-            let backups = BackupStore::new(fx.store.backup_root());
-            let (db, tables, files) = &prepared.parts[0];
-            let token = backups.reserve_token();
-            backups
-                .write_backup_with_reserved_token(&token, ID, db, tables.clone(), files)
-                .unwrap();
-            fx.store
-                .update(|state| {
-                    state.records.push(RetentionRecord {
-                        operation_id: "no-final-status".into(),
-                        thread_id: ID.into(),
-                        group_key: candidates[0].group.clone(),
-                        created_at_ms: now,
-                        tokens: vec![token.clone()],
-                        status: RetentionRecordStatus::Pending,
-                    });
-                    Ok(())
-                })
-                .unwrap();
+            let pending = prepare_pending(&fx);
             if mixed {
                 Connection::open(&fx.db)
                     .unwrap()
@@ -2103,8 +2338,10 @@ mod tests {
             let state = reconcile_pending_retention_records(&fx.home, &fx.store).unwrap();
             if mixed {
                 assert_eq!(state.records[0].status, RetentionRecordStatus::Partial);
-                assert_eq!(state.records[0].tokens, [token]);
+                assert_eq!(state.records[0].tokens, pending.tokens);
                 assert_eq!(fx.rows(), 0);
+                assert_partial_undo(&fx, &pending.operation_id);
+                assert_eq!(fx.rows(), 1);
             } else {
                 assert!(state.records.is_empty());
                 assert_eq!(fx.rows(), 1);
@@ -2114,9 +2351,185 @@ mod tests {
         }
     }
 
+    fn assert_partial_undo(fx: &Fixture, operation: &str) {
+        let before = fs::read(fx.store.path()).unwrap();
+        let inspection = inspect_retention_undo(&fx.home, &fx.store, operation).unwrap();
+        assert_eq!(inspection.status, UndoStatus::Partial, "{inspection:?}");
+        assert!(inspection.can_undo, "{inspection:?}");
+        assert_eq!(fs::read(fx.store.path()).unwrap(), before);
+        let restored = undo_retention_record(&fx.home, &fx.store, operation).unwrap();
+        assert_eq!(restored.status, UndoStatus::AlreadyRestored);
+        let state = fx.store.load().unwrap();
+        assert!(state.pending_restore_ids.is_empty());
+        assert!(state.protected_until_ms[ID] > now_ms());
+    }
+
+    #[test]
+    fn partial_undo_preserves_intact_database_rollout_index_and_sidebar() {
+        let fx = Fixture::new();
+        fs::create_dir_all(fx.home.join("sqlite")).unwrap();
+        let copy = Connection::open(fx.home.join("sqlite/state_5.sqlite")).unwrap();
+        copy.execute_batch(SCHEMA).unwrap();
+        insert(
+            &copy,
+            ID,
+            "cli",
+            0,
+            Some(now_ms() - 4 * DAY_MS),
+            fx.rollout.to_str().unwrap(),
+        );
+        let catalog = create_catalog(&fx);
+        catalog
+            .execute(
+                "INSERT INTO local_thread_catalog VALUES ('local', ?1)",
+                [ID],
+            )
+            .unwrap();
+        let index = fx.home.join("session_index.jsonl");
+        let global = fx.home.join(".codex-global-state.json");
+        let unchanged = || {
+            [&fx.rollout, &index, &global].map(|path| {
+                (
+                    fs::read(path).unwrap(),
+                    fs::metadata(path).unwrap().modified().unwrap(),
+                )
+            })
+        };
+        let before = unchanged();
+        let record = prepare_pending(&fx);
+        assert_eq!(record.tokens.len(), 2);
+        Connection::open(&fx.db)
+            .unwrap()
+            .execute("DELETE FROM threads WHERE id=?1", [ID])
+            .unwrap();
+        reconcile_pending_retention_records(&fx.home, &fx.store).unwrap();
+        assert_partial_undo(&fx, &record.operation_id);
+        assert_eq!(fx.rows(), 1);
+        assert_eq!(unchanged(), before);
+        for (db, table) in [(&copy, "threads"), (&catalog, "local_thread_catalog")] {
+            let sql = format!("SELECT count(*) FROM {table}");
+            let count: i64 = db.query_row(&sql, [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn partial_undo_restores_missing_rollout_and_only_missing_related_rows() {
+        let fx = Fixture::new();
+        let db = Connection::open(&fx.db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE thread_dynamic_tools(thread_id TEXT, position INTEGER, name TEXT)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO thread_dynamic_tools VALUES (?1, 1, 'first'), (?1, 2, 'second')",
+            [ID],
+        )
+        .unwrap();
+        let original = fs::read(&fx.rollout).unwrap();
+        let record = prepare_pending(&fx);
+        db.execute("DELETE FROM thread_dynamic_tools WHERE position = 1", [])
+            .unwrap();
+        fs::rename(&fx.rollout, fx.home.join("saved-rollout")).unwrap();
+        reconcile_pending_retention_records(&fx.home, &fx.store).unwrap();
+        assert_partial_undo(&fx, &record.operation_id);
+        assert_eq!(fx.rows(), 1);
+        assert_eq!(fs::read(&fx.rollout).unwrap(), original);
+        let rows = select_retention_dicts(
+            &db,
+            "SELECT * FROM thread_dynamic_tools ORDER BY position",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "first");
+        assert_eq!(rows[1]["name"], "second");
+    }
+
+    #[test]
+    fn partial_undo_rejects_changed_rows_files_references_links_and_corrupt_blobs() {
+        for case in [
+            "row",
+            "extra",
+            "file",
+            "index",
+            "sidebar",
+            "hardlink",
+            "blob",
+            #[cfg(unix)]
+            "symlink",
+        ] {
+            let fx = Fixture::new();
+            let db = Connection::open(&fx.db).unwrap();
+            db.execute_batch(
+                "CREATE TABLE thread_goals(thread_id TEXT, goal TEXT, progress INTEGER)",
+            )
+            .unwrap();
+            db.execute("INSERT INTO thread_goals VALUES (?1, 'goal', 0)", [ID])
+                .unwrap();
+            let record = prepare_pending(&fx);
+            db.execute("DELETE FROM threads WHERE id=?1", [ID]).unwrap();
+            reconcile_pending_retention_records(&fx.home, &fx.store).unwrap();
+            match case {
+                "row" => {
+                    db.execute("UPDATE thread_goals SET progress=1", []).unwrap();
+                }
+                "extra" => {
+                    db.execute("INSERT INTO thread_goals SELECT * FROM thread_goals", [])
+                        .unwrap();
+                }
+                "file" => {
+                    let mut bytes = fs::read(&fx.rollout).unwrap();
+                    bytes[0] ^= 1;
+                    fs::write(&fx.rollout, bytes).unwrap();
+                }
+                "index" => {
+                    let path = fx.home.join("session_index.jsonl");
+                    let line = fs::read_to_string(&path).unwrap();
+                    fs::write(path, line.replace("test", "changed")).unwrap();
+                }
+                "sidebar" => fs::write(
+                    fx.home.join(".codex-global-state.json"),
+                    json!({"projectless-thread-ids":[format!("local:{ID}")]}).to_string(),
+                )
+                .unwrap(),
+                "hardlink" => fs::hard_link(&fx.rollout, fx.home.join("alias")).unwrap(),
+                #[cfg(unix)]
+                "symlink" => {
+                    let other = fx.home.join("other");
+                    fs::rename(&fx.rollout, &other).unwrap();
+                    std::os::unix::fs::symlink(other, &fx.rollout).unwrap();
+                }
+                "blob" => {
+                    let root = fx.store.backup_root();
+                    let manifest = BackupStore::new(root)
+                        .read_backup(&record.tokens[0])
+                        .unwrap();
+                    let blob = manifest["tables"]["__files"][0]["blob_ref"].as_str().unwrap();
+                    fs::write(root.join(blob), b"changed").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = fs::read(fx.store.path()).unwrap();
+            let inspection =
+                inspect_retention_undo(&fx.home, &fx.store, &record.operation_id).unwrap();
+            assert!(!inspection.can_undo, "{case}: {inspection:?}");
+            let expected = match case {
+                "hardlink" | "symlink" => UndoStatus::Unverified,
+                "blob" => UndoStatus::Corrupt,
+                _ => UndoStatus::Conflict,
+            };
+            assert_eq!(inspection.status, expected, "{case}: {inspection:?}");
+            let result = undo_retention_record(&fx.home, &fx.store, &record.operation_id).unwrap();
+            assert!(!result.can_undo, "{case}");
+            assert_eq!(fx.rows(), 0, "{case}");
+            assert_eq!(fs::read(fx.store.path()).unwrap(), before, "{case}");
+        }
+    }
+
     fn create_catalog(fx: &Fixture) -> Connection {
         fs::create_dir_all(fx.home.join("sqlite")).unwrap();
-        let catalog = Connection::open(fx.home.join("sqlite/catalog-only.db")).unwrap();
+        let catalog = Connection::open(fx.home.join("sqlite/codex-dev.db")).unwrap();
         catalog.execute_batch("CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, PRIMARY KEY(host_id,thread_id));
             CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT);
             INSERT INTO local_thread_catalog_hosts VALUES ('local','local'), ('remote','remote');").unwrap();
