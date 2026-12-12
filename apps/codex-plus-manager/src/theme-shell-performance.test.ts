@@ -22,8 +22,7 @@ for (const platform of ["windows"]) {
   });
 }
 
-it("keeps the popup parent rule installed only while the manager page is open", async () => {
-  const styleSource = await asset("renderer-inject/10-style.js");
+it("removes the old popup parent rule during reinjection", async () => {
   const pageSource = await asset("renderer-inject/40-backend-settings.js");
   const extract = (source: string, name: string) => {
     const match = source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"));
@@ -31,19 +30,12 @@ it("keeps the popup parent rule installed only while the manager page is open", 
     return match[0];
   };
   let open = false;
-  let writes = 0;
-  type StyleNode = { id: string; textContent: string; setAttribute(): void; remove(): void };
-  const nodes = new Map<string, StyleNode>();
+  const nodes = new Map([["codex-delete-style-page-popups", { remove() { nodes.delete("codex-delete-style-page-popups"); } }]]);
   const attributes = new Map<string, string>();
   const document = {
     getElementById: (id: string) => nodes.get(id),
     querySelector: (selector: string) => selector === ".codex-plus-page-overlay" && open ? {} : null,
-    createElement: (): StyleNode => ({
-      id: "", textContent: "", setAttribute() {},
-      remove() { nodes.delete(this.id); },
-    }),
     documentElement: {
-      appendChild(node: StyleNode) { nodes.set(node.id, node); writes++; },
       setAttribute: (name: string, value: string) => attributes.set(name, value),
       removeAttribute: (name: string) => attributes.delete(name),
       style: { setProperty() {}, removeProperty() {} },
@@ -55,7 +47,6 @@ it("keeps the popup parent rule installed only while the manager page is open", 
     const codexPlusPageClass = "codex-plus-page-overlay";
     const codexPlusRailSelector = "nav[data-app-navigation-rail]";
     const codexPlusRailDestinationSelector = "[data-sidebar-destination]";
-    ${extract(styleSource, "syncCodexPlusPagePopupStyle")}
     ${extract(pageSource, "syncCodexPlusRailNativeSelection")}
     return syncCodexPlusRailNativeSelection;
   `)(document);
@@ -64,19 +55,18 @@ it("keeps the popup parent rule installed only while the manager page is open", 
   open = true;
   sync();
   sync();
-  assert.equal(writes, 1, "repeated scans must not recreate the stylesheet");
+  assert.equal(nodes.size, 0, "repeated scans must not recreate the stylesheet");
   assert.equal(attributes.has("data-codex-plus-page-open"), true);
-  assert.match(nodes.get("codex-delete-style-page-popups")!.textContent, /div:has\(/);
   open = false;
   sync();
-  assert.equal(nodes.size, 0, "closing removes the CSS rule, not just its root condition");
+  assert.equal(nodes.size, 0);
   assert.equal(attributes.has("data-codex-plus-page-open"), false);
   open = true;
   sync();
-  assert.equal(nodes.size, 1, "reopening restores popup stacking");
+  assert.equal(nodes.size, 0);
 });
 
-it("keeps the original popup stylesheet behavior on non-Windows platforms", async () => {
+it("leaves native popup stacking untouched on every platform", async () => {
   const source = await asset("renderer-inject/10-style.js");
   const install = source.match(/^  function installStyle\([^]*?^  \}/m)![0];
   const names = [...new Set(["styleId", "codexDeleteStyleVersion",
@@ -90,7 +80,6 @@ it("keeps the original popup stylesheet behavior on non-Windows platforms", asyn
     };
     new Function("document", ...names, `${install}\ninstallStyle();`)(document,
       ...names.map(name => name === "codexPlusIsWindowsPlatform" ? windows : name === "selectors" ? {} : name));
-    assert.equal(text.includes("div:has("), !windows,
-      "only Windows should stop installing the persistent parent rule");
+    assert.doesNotMatch(text, /html\[data-codex-plus-page-open\] div:has\(/);
   }
 });

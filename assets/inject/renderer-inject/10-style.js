@@ -759,20 +759,21 @@
       }
       /*
        * 我们的页面是叠加在 Codex 之上的，Codex 并不知道，所以它自己那个
-       * destination 的选中态会一直留着，看起来像 rail 上同时亮两个。
+       * 原生入口的选中态会一直留着，看起来像 rail 上同时亮两个。
+       * 「探索」入口没有 data-sidebar-destination，也要一起处理。
        * 页面打开时给根节点打标记，用 CSS 把原生选中项压成未选中；
        * 关掉页面即移除标记，原生状态自动恢复——比改它的按钮属性稳，
        * 不会和 React 的重渲染打架。
        * 颜色取自当前主题下真实未选中项（见 syncCodexPlusRailNativeSelection），
        * 主题切换时下次同步会重算。
        */
-      html[data-codex-plus-page-open] nav[data-app-navigation-rail] [data-sidebar-destination][aria-current="page"] {
+      html[data-codex-plus-page-open] nav[data-app-navigation-rail] button[aria-current="page"]:not([data-codex-plus-rail] button, :hover, [aria-expanded="true"], [data-state="open"]) {
         color: var(--codex-plus-rail-dim, var(--codex-plus-text-tertiary, currentColor)) !important;
       }
-      html[data-codex-plus-page-open] nav[data-app-navigation-rail] [data-sidebar-destination][aria-current="page"]::before {
+      html[data-codex-plus-page-open] nav[data-app-navigation-rail] button[aria-current="page"]:not([data-codex-plus-rail] button, :hover, [aria-expanded="true"], [data-state="open"])::before {
         opacity: 0 !important;
       }
-      html[data-codex-plus-page-open] nav[data-app-navigation-rail] [data-sidebar-destination][aria-current="page"] * {
+      html[data-codex-plus-page-open] nav[data-app-navigation-rail] button[aria-current="page"]:not([data-codex-plus-rail] button, :hover, [aria-expanded="true"], [data-state="open"]) * {
         color: var(--codex-plus-rail-dim, var(--codex-plus-text-tertiary, currentColor)) !important;
       }
       /*
@@ -802,15 +803,29 @@
         height: calc(100vh / var(--codex-plus-zoom, 1) - var(--codex-plus-page-top, 0px) - var(--codex-plus-page-bottom, 0px));
         border-radius: var(--codex-plus-page-radius, 0px) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius-end, var(--codex-plus-page-radius, 0px)) var(--codex-plus-page-radius, 0px);
         overflow: hidden;
-        /*
-         * 功能页是覆盖在 Codex 内容区上的基础层，不能压过原生侧栏/顶部栏
-         * 的 tooltip 和 menu；原生弹出层在页面打开时由下方规则提升。
-         */
+        /* 旧外壳直接挂到 body，保留原来的覆盖层级。 */
         z-index: 2147482000;
         display: block;
         background: var(--codex-plus-bg-primary, #fff);
         pointer-events: auto;
         -webkit-app-region: no-drag;
+      }
+      .${codexPlusPageClass}[data-codex-plus-workspace-page] {
+        position: absolute;
+        /* 原生工作区内只占内容层，浮层由宿主排序。 */
+        z-index: 1;
+        width: auto;
+        height: auto;
+      }
+      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) [data-app-shell-titlebar] {
+        visibility: visible !important;
+        z-index: 2147482001 !important;
+      }
+      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])):has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
+        z-index: 2147482002 !important;
+      }
+      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) .codex-plus-rail-peek {
+        z-index: 2147482003;
       }
       /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */
       .codex-plus-rail-tooltip-fallback {
@@ -827,29 +842,14 @@
         letter-spacing: -0.15px;
         white-space: nowrap;
       }
-      ${codexPlusIsWindowsPlatform ? "" : `
-      html[data-codex-plus-page-open] div:has(> [data-radix-popper-content-wrapper], > [role="tooltip"], > [role="menu"]):not(.${codexPlusPageClass} *) {
-        z-index: 2147483645 !important;
-      }
-      `}
-      html[data-codex-plus-page-open] [data-radix-popper-content-wrapper]:not(.${codexPlusPageClass} *),
-      html[data-codex-plus-page-open] [role="tooltip"]:not(.${codexPlusPageClass} *),
-      html[data-codex-plus-page-open] [role="menu"]:not(.${codexPlusPageClass} *),
-      html[data-codex-plus-page-open] [class*="ApplicationMenuTopBar"],
-      html[data-codex-plus-page-open] .app-header-tint {
-        z-index: 2147483645 !important;
-      }
       /*
        * 新外壳下页面从窗口顶边铺起（positionCodexPlusPage 量到标题栏叠在原生面板上时打 inset 标记）：
-       * 原生标题栏本身透明、只有按钮接收点击，抬到页面之上就和原生面板上一样浮着；
+       * 原生标题栏本身透明，按宿主原有叠层浮在工作区内容上；
        * 只比页面高一级，仍在我们的弹窗、提示之下。
        * 页面内容让出标题栏的高度；让出的那条不能再声明 no-drag，否则会盖掉标题栏的拖动区，
        * 页面开着时就拖不动窗口了，所以 no-drag 只给内容区里的元素。
        * 清掉要写 initial：Chromium 把写出来的 none 也算成 no-drag，只有 initial / unset 才真是「不声明」。
        */
-      html[data-codex-plus-page-open] [data-app-shell-titlebar] {
-        z-index: 2147482001 !important;
-      }
       .${codexPlusPageClass}[data-codex-plus-titlebar="inset"],
       .${codexPlusPageClass}[data-codex-plus-titlebar="inset"] > .codex-plus-modal-content {
         -webkit-app-region: initial;
@@ -1638,12 +1638,17 @@
         flex-basis: var(--codex-plus-native-sidebar-width) !important;
         background: transparent !important;
       }
-      html:has(.${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]) :is([data-sidebar-navigation-root], [data-app-shell-active-page]) {
+      html[data-codex-plus-page-open] [data-app-shell-active-page="true"] {
         visibility: hidden !important;
       }
-      /* 标题栏（侧栏开关、前进后退）挂在原生页面里面，单独放出来。 */
-      html:has(.${codexPlusPageClass}[data-codex-plus-surface="native"][data-codex-plus-sidebar="open"]) [data-app-shell-titlebar] {
-        visibility: visible !important;
+      html[data-codex-plus-page-sidebar="open"] aside.app-shell-left-panel {
+        pointer-events: none;
+      }
+      html[data-codex-plus-page-sidebar="open"] aside.app-shell-left-panel nav[data-app-navigation-rail] {
+        pointer-events: auto;
+      }
+      html[data-codex-plus-page-sidebar="open"] [data-sidebar-navigation-root] {
+        visibility: hidden !important;
       }
       /*
        * 侧栏收起时原生侧栏是悬浮的：内容铺满，鼠标停在图标栏入口（或窗口左边缘）上才浮出一张圆角卡片，移开就收起。
@@ -1684,7 +1689,7 @@
        */
       .codex-plus-rail-peek {
         position: fixed;
-        z-index: 2147482003;
+        z-index: 40;
         box-sizing: border-box;
         display: flex;
         overflow: hidden;
@@ -1712,10 +1717,6 @@
         flex: 1 1 auto !important;
         border-right: 0 !important;
         background: transparent !important;
-      }
-      /* 页面开着时鼠标停在原生入口上，原生悬浮侧栏（带 popover 底色的那张卡）要浮在页面之上，和在原生页面上一样。 */
-      html[data-codex-plus-page-open]:has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
-        z-index: 2147482002 !important;
       }
       /*
        * 梦皮（Dream Skin）壁纸模式（#3152）：原生设置页在梦皮下是一层半透明遮罩叠在壁纸上，
@@ -3443,26 +3444,6 @@
     document.documentElement.appendChild(style);
   }
 
-  function syncCodexPlusPagePopupStyle(open) {
-    const id = `${styleId}-page-popups`;
-    const existing = document.getElementById(id);
-    if (!codexPlusIsWindowsPlatform || !open) {
-      existing?.remove();
-      return;
-    }
-    if (existing) return;
-    // Windows 仅在管理页打开时提升原生弹层的直接定位容器。即使根条件不命中，
-    // 常驻的 :has() 仍会增加聊天 DOM 变化时的样式失效开销。
-    const style = document.createElement("style");
-    style.id = id;
-    style.setAttribute("data-codex-plus-ext", "page-popup-style");
-    style.textContent = `
-      html[data-codex-plus-page-open] div:has(> [data-radix-popper-content-wrapper], > [role="tooltip"], > [role="menu"]):not(.${codexPlusPageClass} *) {
-        z-index: 2147483645 !important;
-      }
-    `;
-    document.documentElement.appendChild(style);
-  }
 
   function defaultCodexPlusSettings() {
     // capacityAutoRetry* 必须写成字面量：多个测试（agent-pet、
