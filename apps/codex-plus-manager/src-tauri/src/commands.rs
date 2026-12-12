@@ -5483,9 +5483,25 @@ pub fn load_settings() -> CommandResult<SettingsPayload> {
 }
 
 #[tauri::command]
+pub fn save_imported_settings(
+    settings: BackendSettings,
+    expected_revision: String,
+) -> CommandResult<SettingsPayload> {
+    save_settings_inner(settings, Some(expected_revision), true)
+}
+
+#[tauri::command]
 pub fn save_settings(
+    settings: BackendSettings,
+    expected_revision: Option<String>,
+) -> CommandResult<SettingsPayload> {
+    save_settings_inner(settings, expected_revision, false)
+}
+
+fn save_settings_inner(
     mut settings: BackendSettings,
     expected_revision: Option<String>,
+    importing: bool,
 ) -> CommandResult<SettingsPayload> {
     if let Some(revision) = expected_revision {
         settings.settings_revision = revision;
@@ -5537,7 +5553,10 @@ pub fn save_settings(
     };
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
-    settings.session_source_rules = previous.session_source_rules.clone();
+    // 导入草稿使用预览时的版本，最终由 SettingsStore 在写锁内校验。
+    if !importing {
+        settings.session_source_rules = previous.session_source_rules.clone();
+    }
     if let Err(error) = codex_plus_core::connect::outbound::validate_settings_change(&previous, &settings) {
         return failed(
             &error.to_string(),
@@ -6686,7 +6705,13 @@ fn list_source_group_sessions_with_store_and_home(
             },
         );
     }
-    let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home);
+    let db_paths = match codex_plus_core::codex_sqlite::session_db_paths_for_selection(home) {
+        Ok(paths) => paths,
+        Err(error) => return failed(
+            &format!("读取来源组会话时出现部分错误：{error:#}"),
+            LocalSessionsPayload::empty(0, 1),
+        ),
+    };
     let page = local_session_page(home, &db_paths, &filter, 0, usize::MAX, &rules);
     let errors = page.errors.clone();
     let mut payload = local_sessions_payload(&db_paths, page, &filter, 0, 1, revision);
@@ -10480,6 +10505,7 @@ pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
             );
         }
     };
+    let has_rules = value.get("settings").unwrap_or(&value).get("sessionSourceRules").is_some();
     let mut settings: BackendSettings = if value.get("settings").is_some() {
         match serde_json::from_value(value.get("settings").cloned().unwrap_or_default()) {
             Ok(settings) => settings,
@@ -10510,6 +10536,9 @@ pub fn preview_import_settings(path: String) -> CommandResult<SettingsPayload> {
             );
         }
     };
+    if !has_rules {
+        settings.session_source_rules = current.session_source_rules;
+    }
     settings.settings_revision = current.settings_revision;
     settings.sync_tool_shards();
     ok(
@@ -13788,6 +13817,33 @@ cwd = \"/tmp\"
     }
 
     #[test]
+    fn manager_imports_session_source_rules_only_at_preview_revision() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(
+            Some(temp.path().join("settings.json")),
+        );
+        let store = SettingsStore::default();
+        let input = temp.path().join("import.json");
+        let rules = vec![session_source_test_rule()];
+        fs::write(&input, json!({"settings": {"sessionSourceRules": rules,
+            "enhancementsEnabled": false, "codexAppAutoTakeover": false}}).to_string()).unwrap();
+        let preview = || preview_import_settings(input.to_string_lossy().into_owned()).payload;
+        let initial = preview();
+        let saved = save_imported_settings(initial.settings, initial.revision);
+        let loaded = store.load().unwrap();
+        let stale = preview();
+        store.update(json!({"sessionSourceRules": []})).unwrap();
+        let conflict = save_imported_settings(stale.settings, stale.revision);
+        let latest = store.load().unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        assert_eq!(saved.status, "ok", "{}", saved.message);
+        assert_eq!(loaded.session_source_rules, rules);
+        assert!(conflict.message.contains("revision_conflict"));
+        assert!(latest.session_source_rules.is_empty());
+    }
+
+    #[test]
     fn manager_stale_save_returns_latest_snapshot_without_overwriting_patch() {
         let _guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
@@ -15205,6 +15261,15 @@ base_url = "https://example.invalid/v1"
         assert_eq!(partial.status, "failed");
         assert!(partial.message.contains("部分错误"));
         assert_eq!(partial.payload.sessions.len(), 4);
+
+        fs::write(home.join("sqlite/broken.db"), b"not a database").unwrap();
+        let request = serde_json::from_value(json!({
+            "sourceGroupKey": auto_group_key(Some("cli"), Some("integration")),
+        })).unwrap();
+        let failed = list_source_group_sessions_with_store_and_home(request, &store, &home);
+        assert_eq!(failed.status, "failed");
+        assert!(failed.message.contains("broken.db"));
+        assert!(failed.payload.sessions.is_empty());
     }
 
     #[test]

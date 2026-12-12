@@ -666,6 +666,10 @@ export function App() {
 
   const call = <T,>(command: string, args?: Record<string, unknown>) => {
     const snapshot = args?.settings as BackendSettings | undefined;
+    // 导入时保留预览版本，禁止冲突后用最新版本自动重试旧规则。
+    if (command === "save_settings" && snapshot?.importPreviewRevision) {
+      return invoke<T>("save_imported_settings", { settings: snapshot, expectedRevision: snapshot.importPreviewRevision });
+    }
     return invoke<T>(command, command === "save_settings"
       ? { ...args, expectedRevision: snapshot?.revision || "" }
       : args).then(async (result) => {
@@ -1254,8 +1258,9 @@ export function App() {
     const result = await run(() => requestDeleteLocalSession(session));
     const deleted = !!result && sessionDeleteSucceeded(result.status);
     if (result) {
-      showNotice(t("会话删除"), result.message, deleted ? "ok" : "failed", undoDeleteAction(result.undo_token));
-      await refreshLocalSessions(true, localSessions?.offset ?? 0);
+      const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+      const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+      showNotice(t("会话删除"), error ? `${result.message}\n${error}` : result.message, deleted && !error ? "ok" : "failed", undoDeleteAction(result.undo_token));
     }
     return deleted;
   };
@@ -1280,8 +1285,11 @@ export function App() {
     const result = await run(() => call<DeleteLocalSessionsResult>("delete_local_sessions", {
       request: { sessions: uniqueSessions.map((session) => ({ sessionId: session.id, title: session.title, dbPath: session.dbPath })) },
     }));
-    if (result) showNotice(t("批量删除会话"), result.message, result.status, undoDeleteAction(result.undoToken));
-    await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    const refreshed = await refreshLocalSessions(true, localSessions?.offset ?? 0);
+    if (result) {
+      const error = refreshed && !isSuccessStatus(refreshed.status) ? refreshed.message : "";
+      showNotice(t("批量删除会话"), error ? `${result.message}\n${error}` : result.message, error ? "failed" : result.status, undoDeleteAction(result.undoToken));
+    }
     return true;
   };
 
@@ -2161,7 +2169,7 @@ export function App() {
         return;
       }
       setSettings(settings ?? result);
-      setSettingsForm(normalizeSettings(result.settings));
+      setSettingsForm({ ...normalizeSettings(result.settings), importPreviewRevision: result.settings.revision });
       showNotice(t("导入 Codex++ 配置"), result.message, "ok");
     } catch (error) {
       showNotice(t("导入 Codex++ 配置"), stringifyError(error), "failed");
