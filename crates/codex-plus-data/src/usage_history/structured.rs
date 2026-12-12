@@ -125,6 +125,15 @@ struct RequestEvidenceUsage {
     cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cached_tokens_known: Option<bool>,
+    #[serde(deserialize_with = "observed_reasoning", skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
+}
+
+fn observed_reasoning<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    // 网关也用 0 表示上游未提供推理计数。
+    Ok(Option::<u64>::deserialize(deserializer)?.filter(|&count| count > 0))
 }
 
 #[derive(Clone, Hash, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -264,6 +273,7 @@ impl RequestEvidence {
         projection.final_response_id = None;
         if let Some(usage) = &mut projection.usage {
             usage.cached_tokens_known = None;
+            usage.reasoning_tokens = None;
         }
         projection
     }
@@ -279,11 +289,11 @@ impl RequestEvidence {
             .then_some(cached)
     }
 
-    // 同一次完成请求跨格式重读：只补缺失的回执和缓存计数，不覆盖已知证据。
+    // 同一次完成请求跨格式重读：只补缺失的回执和附加计数，不覆盖已知证据。
     fn merge_observation<'a>(&'a self, other: &Self) -> Option<std::borrow::Cow<'a, Self>> {
         use std::borrow::Cow;
-        if !self.valid_capture()
-            || !other.valid_capture()
+        if !self.valid_observation()
+            || !other.valid_observation()
             || self.id != other.id
             || self.thread_id != other.thread_id
             || self.model != other.model
@@ -308,13 +318,28 @@ impl RequestEvidence {
         {
             return None;
         }
-        let (left, right) = (self.known_cached(), other.known_cached());
-        if left.zip(right).is_some_and(|(a, b)| a != b) {
-            return None;
-        }
         let mut merged = Cow::Borrowed(self);
-        if left.is_none() && right.is_some() {
-            merged.to_mut().usage = other.usage;
+        if let (Some(saved), Some(incoming)) = (self.usage, other.usage) {
+            let (left, right) = (self.known_cached(), other.known_cached());
+            if left.zip(right).is_some_and(|(a, b)| a != b)
+                || saved
+                    .reasoning_tokens
+                    .zip(incoming.reasoning_tokens)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return None;
+            }
+            let usage = RequestEvidenceUsage {
+                reasoning_tokens: saved.reasoning_tokens.or(incoming.reasoning_tokens),
+                ..if left.is_none() && right.is_some() {
+                    incoming
+                } else {
+                    saved
+                }
+            };
+            if usage != saved {
+                merged.to_mut().usage = Some(usage);
+            }
         }
         if self.final_response_id.is_none() && other.final_response_id.is_some() {
             merged
@@ -351,26 +376,36 @@ impl RequestEvidence {
     }
 
     fn valid_request(&self) -> bool {
-        if self.id.is_empty()
-            || self.thread_id.is_empty()
-            || !self.agent.is_empty()
-            || !self.success
-            || self.state != "success"
-            || !(200..300).contains(&self.status_code)
-            || self
+        self.success
+            && self.state == "success"
+            && (200..300).contains(&self.status_code)
+            && self.valid_proxy_identity()
+    }
+
+    fn valid_proxy_identity(&self) -> bool {
+        !self.id.is_empty()
+            && !self.thread_id.is_empty()
+            && self.agent.is_empty()
+            && self
                 .attempts
                 .zip(self.auto_retries)
-                .is_none_or(|(attempts, retries)| attempts == 0 || retries >= attempts)
-            || self.started_at_ms <= 0
-            || self.timestamp_ms < self.started_at_ms
-        {
-            return false;
-        }
-        true
+                .is_some_and(|(attempts, retries)| retries < attempts)
+            && self.started_at_ms > 0
+            && self.timestamp_ms >= self.started_at_ms
     }
 
     fn valid_capture(&self) -> bool {
-        if !self.valid_request()
+        self.success && self.valid_observation()
+    }
+
+    fn valid_observation(&self) -> bool {
+        // 中断请求可能已有上游计量；留存原始事实，但不得用作成功回执。
+        let metered_failure = !self.success
+            && self.state == "failed"
+            && self.usage.is_some()
+            && self.final_response_evidence.is_none()
+            && self.final_response_id.is_none();
+        if !(self.valid_request() || metered_failure && self.valid_proxy_identity())
             || self.actual_model().is_none()
             || self
                 .final_response_id
@@ -386,6 +421,7 @@ impl RequestEvidence {
             output_tokens: Some(output),
             cached_tokens,
             cached_tokens_known,
+            ..
         } = usage
         else {
             return false;
@@ -466,6 +502,8 @@ struct RequestEvidenceCache {
     records: Vec<RequestEvidence>,
     context_records: Vec<RequestEvidence>,
     replay_window: Option<(i64, i64)>,
+    capture_gap: Option<i64>,
+    capture_snapshot: Option<codex_plus_core::request_log::RequestLogSnapshot>,
     captured_start: Option<usize>,
     captured_complete: Option<HashSet<[u8; 32]>>,
     legacy_uncovered: HashSet<[u8; 32]>,
@@ -587,6 +625,19 @@ impl RequestEvidenceCache {
     }
 
     fn refresh(&mut self, path: &Path) {
+        if let Err(error) = self.refresh_log(path, false) {
+            self.stamp = None;
+            self.records.clear();
+            self.replay_window = None;
+            if let Err(log_error) = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "usage.request_log.read_failed", json!({ "message": error.to_string() }),
+            ) {
+                eprintln!("request log read failed: {error}; diagnostic log failed: {log_error}");
+            }
+        }
+    }
+
+    fn refresh_log(&mut self, path: &Path, capturing: bool) -> io::Result<()> {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
@@ -605,46 +656,68 @@ impl RequestEvidenceCache {
             };
         }
         self.bytes_read = 0;
-        let Ok(guard) = codex_plus_core::request_log::lock_request_log() else {
-            self.records.clear();
-            self.replay_window = None;
-            self.stamp = None;
-            return;
+        let guard = codex_plus_core::request_log::lock_request_log()?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Some(metadata),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "request log is not a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
         };
-        let metadata = fs::symlink_metadata(path).ok().filter(|m| m.is_file());
         let stamp = metadata
             .as_ref()
             .map(|m| (m.len(), m.modified().ok(), file_identity(m)));
         if self.stamp == stamp {
-            return;
+            return Ok(());
         }
-        self.stamp = stamp;
+        self.stamp = None;
         self.records.clear();
         self.replay_window = None;
+        self.capture_gap = None;
+        self.capture_snapshot = None;
         let Some(metadata) = metadata else {
-            return;
+            return Ok(());
         };
-        let Ok(mut file) = File::open(path) else {
-            self.stamp = None;
-            return;
-        };
-        if file
-            .metadata()
-            .ok()
-            .is_none_or(|m| file_identity(&m) != file_identity(&metadata))
-        {
-            self.stamp = None;
-            return;
+        let file = File::open(path)?;
+        if file_identity(&file.metadata()?) != file_identity(&metadata) {
+            return Err(io::Error::other("request log changed before read"));
         }
         self.reads += 1;
-        let mut contents = Vec::new();
-        let read_result = (&mut file).take(metadata.len()).read_to_end(&mut contents);
-        drop(guard);
-        if read_result.is_err() {
-            self.stamp = None;
-            return;
+        // 分批拷贝后在锁外解析；提交并轮转后继续处理剩余完整行。
+        let read_len = if capturing { metadata.len().min(16 * 1024 * 1024) } else { metadata.len() };
+        let mut contents = Vec::with_capacity(read_len as usize);
+        let mut reader = BufReader::new(file);
+        (&mut reader).take(read_len).read_to_end(&mut contents)?;
+        if contents.len() as u64 != read_len {
+            return Err(io::Error::other("request log changed during read"));
         }
+        if read_len < metadata.len() && !contents.ends_with(b"\n") {
+            reader.read_until(b'\n', &mut contents)?;
+        }
+        if capturing {
+            self.capture_snapshot = codex_plus_core::request_log::RequestLogSnapshot::new(
+                path, &guard, reader.get_ref(), &contents,
+            )?;
+        }
+        drop(reader);
+        drop(guard);
         self.bytes_read = contents.len() as u64;
+        let (records, replay, gap) = Self::parse_log(&contents);
+        // 采集器保留固定长度快照；之后的追加留给下一轮采集。
+        if !capturing && fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok(), file_identity(&m))) != stamp
+        {
+            self.stamp = None;
+            return Ok(());
+        }
+        self.records = records;
+        self.replay_window = replay;
+        self.capture_gap = gap;
+        self.stamp = stamp;
+        Ok(())
+    }
+
+    fn parse_log(contents: &[u8]) -> (Vec<RequestEvidence>, Option<(i64, i64)>, Option<i64>) {
         #[derive(Deserialize)]
         struct Identity {
             id: String,
@@ -656,10 +729,23 @@ impl RequestEvidenceCache {
             request: RequestEvidence,
             appended_at_ms: Option<i64>,
         }
-        let mut timed_rows = contents.ends_with(b"\n") && contents.len() as u64 == metadata.len();
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CaptureGap {
+            capture_gap_before_ms: i64,
+        }
+        let mut lines = contents.split_inclusive(|&byte| byte == b'\n').peekable();
+        let gap = lines.peek().filter(|line| line.starts_with(b"{\"captureGapBeforeMs\":"))
+            .and_then(|line| serde_json::from_slice::<CaptureGap>(line).ok())
+            .map(|gap| gap.capture_gap_before_ms);
+        if gap.is_some() {
+            lines.next();
+        }
+        let mut timed_rows = contents.ends_with(b"\n");
         let mut first_append = None;
         let mut last_append = None;
-        for line in contents.split_inclusive(|&byte| byte == b'\n') {
+        let mut records = Vec::new();
+        for line in lines {
             if !line.ends_with(b"\n") {
                 break;
             }
@@ -687,22 +773,18 @@ impl RequestEvidenceCache {
                 });
             timed_rows &= record.as_ref().is_some_and(|r| !r.id.is_empty() && r.timestamp_ms > 0);
             if let Some(record) = record {
-                self.records.push(record);
+                records.push(record);
             }
         }
-        // 未换行的尾记录不接受；读取期间被替换或追加时，下轮重新投影。
-        let after = fs::symlink_metadata(path)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok(), file_identity(&m)));
-        if after != stamp {
-            self.records.clear();
-            self.stamp = None;
-        } else if timed_rows && let (Some(first), Some(last)) = (first_append, last_append) {
+        let replay = if timed_rows && let (Some(first), Some(last)) = (first_append, last_append) {
             // 首尾毫秒允许同刻追加；旧格式单份尾部无法证明何时裁去了前缀。
             let first = first.saturating_add(1);
             let last = last.saturating_sub(1);
-            self.replay_window = (first <= last).then_some((first, last));
-        }
+            (first <= last).then_some((first, last))
+        } else {
+            None
+        };
+        (records, replay, gap)
     }
 
     fn supplement_captured(
@@ -772,6 +854,11 @@ impl RequestEvidenceCache {
                 return (0, true);
             }
         };
+        if let Some(gap) = self.capture_gap {
+            for (first, _) in &mut coverage {
+                *first = (*first).max(gap.saturating_add(1));
+            }
+        }
         coverage.extend(self.replay_window);
         // refresh 每轮丢弃旧补充；文件 stamp 不承担完成缓存的更新通知。
         self.captured_start = Some(self.records.len());
