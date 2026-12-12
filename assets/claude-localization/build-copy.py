@@ -343,6 +343,60 @@ def patch_asar(copy):
     print("已改写 asar 里的 Computer Use 门禁：" + "; ".join(changed), flush=True)
 
 
+RESTRICTED_ENTITLEMENTS = {
+    "com.apple.application-identifier",
+    "com.apple.developer.team-identifier",
+    "com.apple.developer.associated-domains",
+    "com.apple.security.application-groups",
+    "keychain-access-groups",
+    "aps-environment",
+    "beta-reports-active",
+}
+RESTRICTED_ENTITLEMENT_PREFIXES = (
+    "com.apple.developer.",
+    "com.apple.vm.",
+    "com.apple.private.",
+    "com.apple.managed.",
+)
+
+
+def _is_restricted_entitlement(key):
+    return key in RESTRICTED_ENTITLEMENTS or any(
+        key.startswith(prefix) for prefix in RESTRICTED_ENTITLEMENT_PREFIXES
+    )
+
+
+def _restricted_entitlements_in_copy(copy):
+    """检查副本及嵌套应用是否仍带有本机签名无法通过 AMFI 校验的受限权限（#3653）。"""
+    targets = [copy]
+    for subdir in ("Contents/Frameworks", "Contents/Helpers"):
+        base = copy / subdir
+        if base.is_dir():
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and not child.is_symlink() and child.name.endswith((".app", ".appex", ".xpc")):
+                    targets.append(child)
+    found = set()
+    for target in targets:
+        r = subprocess.run(
+            ["/usr/bin/codesign", "-d", "--entitlements", ":-", "--xml", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        raw = (r.stdout or "").strip()
+        if not raw:
+            continue
+        try:
+            ent = plistlib.loads(raw.encode())
+        except Exception:
+            continue
+        if isinstance(ent, dict):
+            for key in ent:
+                if _is_restricted_entitlement(key):
+                    found.add(key)
+    return sorted(found)
+
+
 def check(source, copy):
     _, _, flags = fuses(copy)[0]
     if flags[3] != ord("1"):
@@ -370,6 +424,13 @@ def check(source, copy):
         # 签名本身有效，这种情况不放行的话每次构建都会被自己的证书挡下来。
         if verify.returncode != 0 and "CSSMERR_TP_NOT_TRUSTED" not in verify_text:
             raise RuntimeError("副本签名校验失败：" + verify_text.strip()[:300])
+        restricted = _restricted_entitlements_in_copy(copy)
+        if restricted:
+            raise RuntimeError(
+                "副本签名包含本机证书无法通过系统校验的受限权限（"
+                + ", ".join(restricted)
+                + "），请重新制作补丁版"
+            )
     source_asar, copy_asar = app_asar(root_for(source)), app_asar(root_for(copy))
     if COMPUTER_USE and cu_marker(copy).is_file():
         # CU 增强副本按设计会改 asar（并关掉 asar 完整性 fuse），这里只校验产物能解析。
@@ -476,6 +537,12 @@ def build(source, copy):
         except RuntimeError:
             # ditto 可补全非 APFS 上的部分复制；不删除任何现有目录。
             run(["/usr/bin/ditto", str(source), str(copy)])
+        subprocess.run(
+            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(copy)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     fuse_sites = fuses(copy)
     flags = fuse_sites[0][2]
     if flags[3] not in (ord("0"), ord("1")):

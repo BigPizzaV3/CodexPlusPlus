@@ -2218,4 +2218,271 @@ print(found.name if found else "dir")
         assert!(voice_input_needs_helper_at(dir.path(), true));
         assert!(!voice_input_needs_helper_at(dir.path(), false));
     }
+
+    #[test]
+    fn sign_and_check_scripts_guard_restricted_macos_entitlements() {
+        let sign = std::str::from_utf8(
+            ASSETS.iter().find(|(name, _)| *name == "sign-copy.py").unwrap().1,
+        )
+        .unwrap();
+        let build = std::str::from_utf8(
+            ASSETS.iter().find(|(name, _)| *name == "build-copy.py").unwrap().1,
+        )
+        .unwrap();
+        let inject = std::str::from_utf8(
+            ASSETS.iter().find(|(name, _)| *name == "inject-cn.js").unwrap().1,
+        )
+        .unwrap();
+        for prefix in ["com.apple.developer.", "com.apple.vm.", "com.apple.private."] {
+            assert!(sign.contains(prefix), "sign-copy.py 应剥离 {prefix}");
+            assert!(build.contains(prefix), "build-copy.py --check 应拦截 {prefix}");
+        }
+        assert!(
+            inject.contains("Launchd job spawn failed"),
+            "inject-cn.js 应对 Launchd job spawn failed 给出重建提示"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_synthetic_macos_app(app: &Path, entitlements_xml: &str, helper_entitlements_xml: Option<&str>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let macos_dir = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        let exe = macos_dir.join("Claude");
+        fs::copy("/usr/bin/true", &exe).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Claude</string>
+<key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop</string>
+<key>CFBundleName</key><string>Claude</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>19.9903.1</string>
+<key>CFBundleVersion</key><string>19.9903.1</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(app.join("Contents/embedded.provisionprofile"), b"dummy-profile").unwrap();
+
+        let sign_with = |target: &Path, xml: &str| {
+            let ent = target.with_extension("entitlements.plist");
+            fs::write(&ent, xml).unwrap();
+            let out = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", "--entitlements"])
+                .arg(&ent)
+                .arg(target)
+                .output()
+                .unwrap();
+            let _ = fs::remove_file(&ent);
+            assert!(out.status.success(), "codesign {:?} failed: {}", target, String::from_utf8_lossy(&out.stderr));
+        };
+
+        if let Some(helper_xml) = helper_entitlements_xml {
+            let helper = app.join("Contents/Frameworks/Claude Helper.app");
+            let helper_macos = helper.join("Contents/MacOS");
+            fs::create_dir_all(&helper_macos).unwrap();
+            let helper_exe = helper_macos.join("Claude Helper");
+            fs::copy("/usr/bin/true", &helper_exe).unwrap();
+            fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(
+                helper.join("Contents/Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Claude Helper</string>
+<key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop.helper</string>
+<key>CFBundleName</key><string>Claude Helper</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>19.9903.1</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            fs::write(helper.join("Contents/embedded.provisionprofile"), b"dummy-helper-profile").unwrap();
+            sign_with(&helper, helper_xml);
+        }
+
+        sign_with(app, entitlements_xml);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sign_copy_strips_restricted_entitlements_and_launches_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets_dir = dir.path().join("assets");
+        install_assets(&assets_dir).unwrap();
+
+        let outer_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.application-identifier</key><string>Q6L2SF6YDW.com.anthropic.claudefordesktop</string>
+<key>com.apple.developer.team-identifier</key><string>Q6L2SF6YDW</string>
+<key>com.apple.developer.associated-domains</key><array><string>applinks:claude.ai</string></array>
+<key>com.apple.vm.networking</key><true/>
+<key>keychain-access-groups</key><array><string>Q6L2SF6YDW.com.anthropic.claude.webauthn</string></array>
+<key>com.apple.security.automation.apple-events</key><true/>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.virtualization</key><true/>
+</dict></plist>"#;
+        let helper_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.vm.networking</key><true/>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.virtualization</key><true/>
+</dict></plist>"#;
+
+        let source = dir.path().join("Claude.app");
+        let copy = dir.path().join("Claude Enhanced.app");
+        create_synthetic_macos_app(&source, outer_ent, Some(helper_ent));
+        let cp = Command::new("/bin/cp").args(["-R"]).arg(&source).arg(&copy).output().unwrap();
+        assert!(cp.status.success(), "cp failed: {}", String::from_utf8_lossy(&cp.stderr));
+
+        let sign = Command::new("/usr/bin/python3")
+            .arg(assets_dir.join("sign-copy.py"))
+            .arg(&source)
+            .arg(&copy)
+            .env("CODEX_PLUS_CLAUDE_SIGN_IDENTITY", "-")
+            .output()
+            .unwrap();
+        assert!(
+            sign.status.success(),
+            "sign-copy.py 失败:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&sign.stdout),
+            String::from_utf8_lossy(&sign.stderr)
+        );
+
+        // 原包的 embedded.provisionprofile 不动，副本里的必须移除。
+        assert!(source.join("Contents/embedded.provisionprofile").is_file());
+        assert!(!copy.join("Contents/embedded.provisionprofile").exists());
+        assert!(!copy.join("Contents/Frameworks/Claude Helper.app/Contents/embedded.provisionprofile").exists());
+
+        let dump = |target: &Path| -> String {
+            let out = Command::new("/usr/bin/codesign")
+                .args(["-d", "--entitlements", ":-", "--xml"])
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let copy_ent = dump(&copy);
+        for forbidden in [
+            "com.apple.developer.associated-domains",
+            "com.apple.developer.team-identifier",
+            "com.apple.application-identifier",
+            "com.apple.vm.networking",
+            "keychain-access-groups",
+        ] {
+            assert!(!copy_ent.contains(forbidden), "外层副本不应保留受限权限 {forbidden}: {copy_ent}");
+        }
+        for required in [
+            "com.apple.security.virtualization",
+            "com.apple.security.cs.allow-jit",
+            "com.apple.security.automation.apple-events",
+            "com.apple.security.cs.disable-library-validation",
+        ] {
+            assert!(copy_ent.contains(required), "外层副本应保留正常权限 {required}: {copy_ent}");
+        }
+
+        let helper_copy_ent = dump(&copy.join("Contents/Frameworks/Claude Helper.app"));
+        assert!(!helper_copy_ent.contains("com.apple.vm.networking"), "嵌套 Helper 不应保留受限权限: {helper_copy_ent}");
+        assert!(helper_copy_ent.contains("com.apple.security.virtualization"));
+
+        // 真正走 LaunchServices / RunningBoard / AMFI 启动，验证不再报 Launchd job spawn failed。
+        let open = Command::new("/usr/bin/open")
+            .args(["-n", "-W", "-a"])
+            .arg(&copy)
+            .output()
+            .unwrap();
+        assert!(
+            open.status.success(),
+            "open 启动重签副本失败: {}",
+            String::from_utf8_lossy(&open.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_check_copy_rejects_existing_copy_with_restricted_entitlements() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets_dir = dir.path().join("assets");
+        install_assets(&assets_dir).unwrap();
+
+        let restricted_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.developer.associated-domains</key><array><string>applinks:claude.ai</string></array>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>"#;
+
+        let source = dir.path().join("Claude.app");
+        let copy = dir.path().join("Claude Enhanced.app");
+        for app in [&source, &copy] {
+            let fw_root = app.join("Contents/Frameworks/Electron Framework.framework");
+            let ef = fw_root.join("Versions/A");
+            fs::create_dir_all(ef.join("Resources")).unwrap();
+            let mut fuse_blob = Vec::from(&b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"[..]);
+            fuse_blob.push(1);
+            fuse_blob.push(6);
+            fuse_blob.extend_from_slice(b"000100");
+            fs::write(ef.join("Electron Framework"), fuse_blob).unwrap();
+            fs::write(
+                ef.join("Resources/Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Electron Framework</string>
+<key>CFBundleIdentifier</key><string>com.github.Electron.framework</string>
+<key>CFBundleName</key><string>Electron Framework</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1.0</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("A", fw_root.join("Versions/Current")).unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Electron Framework", fw_root.join("Electron Framework")).unwrap();
+            std::os::unix::fs::symlink("Versions/Current/Resources", fw_root.join("Resources")).unwrap();
+
+            let ion = app.join("Contents/Resources/ion-dist");
+            fs::create_dir_all(ion.join("i18n/dynamic")).unwrap();
+            fs::create_dir_all(ion.join("assets")).unwrap();
+            fs::write(ion.join("assets/app.js"), b"console.log(1);").unwrap();
+            fs::write(ion.join("i18n/zh-Hans.json"), b"{}").unwrap();
+            fs::write(ion.join("i18n/dynamic/zh-Hans.json"), b"{}").unwrap();
+            fs::write(ion.join("index.html"), r#"<head><meta name="i18n-catalogs" data-i18n-catalogs="zh-Hans:1.1.1"></head>"#).unwrap();
+
+            let sign_fw = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(&fw_root)
+                .output()
+                .unwrap();
+            assert!(sign_fw.status.success(), "codesign framework failed: {}", String::from_utf8_lossy(&sign_fw.stderr));
+
+            create_synthetic_macos_app(app, restricted_ent, None);
+        }
+
+        let check = Command::new("/usr/bin/python3")
+            .arg(assets_dir.join("build-copy.py"))
+            .arg("--check")
+            .env("CODEX_PLUS_CLAUDE_SOURCE", &source)
+            .env("CODEX_PLUS_CLAUDE_COPY", &copy)
+            .output()
+            .unwrap();
+        assert!(
+            !check.status.success(),
+            "包含受限权限的旧副本必须被 --check 拦下，stdout={}",
+            String::from_utf8_lossy(&check.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert!(stderr.contains("受限权限"), "错误信息应提示受限权限: {stderr}");
+        assert!(
+            stderr.contains("com.apple.developer.associated-domains"),
+            "错误信息应列出具体受限权限名: {stderr}"
+        );
+    }
 }
