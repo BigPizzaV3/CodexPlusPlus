@@ -70,6 +70,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   revision?: string;
   sessionSourceRules?: SessionSourceRule[];
   sessionRetentionPolicies?: SessionRetentionPolicy[];
+  importPreviewRevision?: string;
   /** 旧版内置桌宠的设置（与 Rust `agent_pet` 对应）。桌宠已改成拓展、设置在拓展配置里，这里只原样带回给后端。 */
   agentPet?: unknown;
   codexAppPath: string;

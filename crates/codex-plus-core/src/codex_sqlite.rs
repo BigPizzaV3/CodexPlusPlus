@@ -232,6 +232,44 @@ fn legacy_state_db_path(home: &Path) -> PathBuf {
     home.join("state_5.sqlite")
 }
 
+/// 全选时不能把未能探测的数据库当成空库，否则会错误报告整组读取成功。
+pub fn session_db_paths_for_selection(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use anyhow::Context;
+    let home = resolve_sqlite_home_home_or_default(home);
+    let mut paths = Vec::new();
+    match fs::read_dir(home.join("sqlite")) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                if !is_sqlite_candidate(&path) || !path.metadata()?.is_file() {
+                    continue;
+                }
+                let has_sessions = Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+                         AND name IN ('threads', 'automation_runs', 'inbox_items'))",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .with_context(|| format!("无法检查会话数据库 {}", path.display()))?;
+                if has_sessions {
+                    paths.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    sort_sqlite_candidates(&mut paths);
+    paths.push(legacy_state_db_path(&home));
+    Ok(paths)
+}
+
 fn codex_sqlite_dir_session_dbs(home: &Path) -> Vec<PathBuf> {
     codex_sqlite_dir_dbs_with_tables(home, &["threads", "automation_runs", "inbox_items"])
 }
@@ -267,6 +305,11 @@ fn codex_sqlite_dir_dbs_with_tables(home: &Path, tables: &[&str]) -> Vec<PathBuf
         .filter(|path| is_sqlite_candidate(path))
         .filter(|path| has_any_table(path, tables))
         .collect::<Vec<_>>();
+    sort_sqlite_candidates(&mut candidates);
+    candidates
+}
+
+fn sort_sqlite_candidates(candidates: &mut [PathBuf]) {
     candidates.sort_by_key(|path| {
         (
             path.file_name()
@@ -275,7 +318,6 @@ fn codex_sqlite_dir_dbs_with_tables(home: &Path, tables: &[&str]) -> Vec<PathBuf
             path.file_name().map(|name| name.to_os_string()),
         )
     });
-    candidates
 }
 
 fn is_sqlite_candidate(path: &Path) -> bool {

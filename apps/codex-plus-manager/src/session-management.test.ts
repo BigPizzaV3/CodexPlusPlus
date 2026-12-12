@@ -379,7 +379,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function manualDeleteFixture(result: object, confirmation: boolean | Promise<boolean> = true) {
+function manualDeleteFixture(result: object, confirmation: boolean | Promise<boolean> = true, refreshFails = false) {
   const app = parseTsx("App.tsx");
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
   const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions"];
@@ -398,7 +398,13 @@ function manualDeleteFixture(result: object, confirmation: boolean | Promise<boo
     t: (value: string) => value,
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index: string) => String(args[Number(index)])),
     localSessions: null,
-    refreshLocalSessions: async () => {},
+    isSuccessStatus: (status: string) => status === "ok",
+    refreshLocalSessions: async () => {
+      if (!refreshFails) return;
+      const error = { title: "会话管理", message: "refresh failed", status: "failed" };
+      notices.push(error);
+      return error;
+    },
     run: (work: () => unknown) => work(),
     call: async (command: string, args: unknown) => {
       calls.push({ command, args: clone(args) });
@@ -418,6 +424,17 @@ function manualDeleteFixture(result: object, confirmation: boolean | Promise<boo
 }
 
 for (const mode of ["single", "batch"] as const) {
+  test(`manual ${mode} keeps a working undo after refresh fails`, async () => {
+    const deletion = manualDeleteFixture({ status: "failed", message: "partial", undo_token: "one", undoToken: "many" }, true, true);
+    if (mode === "single") await deletion.deleteLocalSession(firstSourceRow);
+    else await deletion.deleteLocalSessions([firstSourceRow]);
+    const final = deletion.notices.at(-1)!;
+    assert.equal(final.message, "partial\nrefresh failed");
+    final.action!.run();
+    await flushActions();
+    assert.deepEqual(deletion.calls[1], { command: "undo_delete_local_sessions", args: { token: mode === "single" ? "one" : "many" } });
+  });
+
   test(`manual ${mode} cancellation makes no delete call or notice`, async () => {
     const deletion = manualDeleteFixture({}, false);
     const completed = mode === "single" ? await deletion.deleteLocalSession(firstSourceRow) : await deletion.deleteLocalSessions([firstSourceRow]);
