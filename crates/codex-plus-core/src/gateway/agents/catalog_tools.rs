@@ -301,7 +301,7 @@ fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
             efforts.insert(level.to_string(), json!(level));
         }
     }
-    if !has("max") && has("ultra") {
+    if !has("max") && (has("ultra") || has("persistent")) {
         efforts.insert("max".to_string(), json!("max"));
     }
     let thinking = efforts.keys().any(|level| level != "off");
@@ -315,7 +315,7 @@ fn dsh_default_effort_candidates(level: &str) -> &'static [&'static str] {
         "minimal" | "low" => &["low", "minimal", "medium", "high"],
         "medium" => &["medium", "high", "low"],
         "high" => &["high", "medium", "low"],
-        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
+        "xhigh" | "max" | "ultra" | "persistent" => &["max", "xhigh", "high", "medium", "low"],
         _ => &["medium"],
     }
 }
@@ -330,7 +330,7 @@ fn dsh_fallback_effort_candidates(level: &str) -> &'static [&'static str] {
         "minimal" | "low" => &["low", "minimal", "medium", "high"],
         "medium" => &["medium", "low", "high"],
         "high" => &["high", "low", "medium"],
-        "xhigh" | "max" | "ultra" => &["max", "low", "medium", "high", "xhigh"],
+        "xhigh" | "max" | "ultra" | "persistent" => &["max", "low", "medium", "high", "xhigh"],
         _ => &["medium", "low", "high"],
     }
 }

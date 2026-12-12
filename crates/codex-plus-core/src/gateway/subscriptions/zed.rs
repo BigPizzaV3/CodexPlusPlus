@@ -1190,7 +1190,7 @@ fn responses_request(request: &Value) -> Value {
     }
     if let Some(effort) = reasoning_effort(request).filter(|effort| effort != "off") {
         let effort = match effort.as_str() {
-            "max" | "ultra" => "xhigh".to_string(),
+            "max" | "ultra" | "persistent" => "xhigh".to_string(),
             other => other.to_string(),
         };
         body["reasoning"] = json!({ "effort": effort, "summary": "auto" });

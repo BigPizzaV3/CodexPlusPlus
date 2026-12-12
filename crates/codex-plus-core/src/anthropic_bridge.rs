@@ -184,7 +184,7 @@ pub fn effort_to_thinking_budget(effort: &str) -> Option<u64> {
         "minimal" | "low" => Some(2048),
         "medium" => Some(8192),
         "high" => Some(16384),
-        "xhigh" | "max" | "ultra" => Some(24576),
+        "xhigh" | "max" | "ultra" | "persistent" => Some(24576),
         _ => None,
     }
 }
@@ -198,7 +198,7 @@ pub fn effort_to_anthropic_effort(effort: &str) -> Option<&'static str> {
         "minimal" | "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
-        "xhigh" | "max" | "ultra" => Some("max"),
+        "xhigh" | "max" | "ultra" | "persistent" => Some("max"),
         _ => None,
     }
 }

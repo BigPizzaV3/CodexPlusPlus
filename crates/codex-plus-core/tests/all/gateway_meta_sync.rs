@@ -829,3 +829,55 @@ async fn checking_upstream_models_records_the_declared_reasoning() {
     assert_eq!(declared["gpt-x"].levels, vec!["low", "xhigh"]);
     assert!(!declared.contains_key("plain"), "{declared:?}");
 }
+
+#[test]
+fn parses_and_syncs_persistent_reasoning_level_from_relay() {
+    // #3656：中转站 /models 返回 gpt-6.3-astra 的 persistent 循环思考档位时，
+    // 解析与同步不能将其当作 UnknownLevel 丢弃。
+    let payload = json!({
+        "object": "list",
+        "data": [{
+            "id": "gpt-6.3-astra",
+            "object": "model",
+            "supported_reasoning_levels": [
+                { "effort": "low" },
+                { "effort": "medium" },
+                { "effort": "high" },
+                { "effort": "xhigh" },
+                { "effort": "max" },
+                { "effort": "ultra" },
+                { "effort": "persistent" }
+            ],
+            "default_reasoning_level": "medium"
+        }]
+    });
+    let metas = parse_upstream_model_metas(&payload);
+    assert_eq!(metas.len(), 1);
+    assert_eq!(
+        metas[0].reasoning_levels,
+        vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    );
+    assert!(metas[0].ignored.is_empty(), "persistent 不应被判为未知档位：{:?}", metas[0].ignored);
+
+    let (_temp, store) = store_with(provider("relay", "gpt-6.3-astra"));
+    apply_reasoning_sync(
+        &store,
+        "relay",
+        &[ReasoningPick {
+            model: "gpt-6.3-astra".into(),
+            levels: metas[0].reasoning_levels.clone(),
+            default_level: metas[0].default_reasoning_level.clone(),
+        }],
+    )
+    .unwrap();
+    let saved = store.load().unwrap();
+    let meta: Value = serde_json::from_str(&saved.providers[0].relay.model_metadata).unwrap();
+    let levels = meta["gpt-6.3-astra"]["supported_reasoning_levels"]
+        .as_array()
+        .unwrap();
+    let persistent = levels.iter().find(|item| item["effort"] == "persistent");
+    assert_eq!(
+        persistent.and_then(|item| item["description"].as_str()),
+        Some("Keep working on long-running tasks")
+    );
+}

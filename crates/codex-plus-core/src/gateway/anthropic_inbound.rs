@@ -94,7 +94,11 @@ fn reasoning_effort(request: &Value) -> Option<&'static str> {
 pub fn fit_reasoning_effort(wanted: &str, levels: &[String]) -> String {
     const ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
     let rank = |level: &str| ORDER.iter().position(|known| *known == level);
-    let wanted = if wanted == "ultra" { "max" } else { wanted };
+    let wanted = if matches!(wanted, "ultra" | "persistent") {
+        "max"
+    } else {
+        wanted
+    };
     let Some(at) = rank(wanted) else {
         return wanted.to_string();
     };

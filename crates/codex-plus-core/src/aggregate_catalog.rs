@@ -1170,7 +1170,7 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
             let Some(defaults) = fast_defaults.get(&slug) else {
                 continue;
             };
-            if crate::model_suffix::requires_bundled_metadata_catalog(&slug) {
+            if crate::model_suffix::builtin_model_has_service_tiers(&slug) {
                 continue;
             }
             let fields = metadata.entry(slug).or_insert_with(|| json!({}));

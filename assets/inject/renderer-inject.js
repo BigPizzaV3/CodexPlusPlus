@@ -32606,6 +32606,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             xhigh: "极高",
             max: "Max",
             ultra: "Ultra",
+            persistent: "Persistent",
           },
         }
       : {
@@ -32641,6 +32642,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             xhigh: "Extra High",
             max: "Max",
             ultra: "Ultra",
+            persistent: "Persistent",
           },
         };
   }
@@ -34137,6 +34139,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (text === "high" || text === "高") return "high";
     if (text === "max" || text === "maximum" || text === "最大") return "max";
     if (text === "ultra" || text === "极致") return "ultra";
+    if (text === "persistent" || text === "循环思考" || text === "持续" || text === "持续思考" || text === "持久") return "persistent";
     return "";
   }
 

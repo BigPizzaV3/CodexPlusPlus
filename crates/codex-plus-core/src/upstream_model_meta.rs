@@ -11,8 +11,16 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 /// Codex 支持的思考档位（由低到高），与前端 `REASONING_LEVELS` 一致。
-pub const REASONING_LEVELS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+pub const REASONING_LEVELS: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 /// 档位写进模型目录时带的说明，与前端 `REASONING_LEVEL_DESCRIPTIONS` 一致。
@@ -26,6 +34,7 @@ pub fn reasoning_level_description(level: &str) -> &'static str {
         "xhigh" => "Extra high reasoning depth for complex problems",
         "max" => "Maximum reasoning depth for the hardest problems",
         "ultra" => "Maximum reasoning with automatic task delegation",
+        "persistent" => "Keep working on long-running tasks",
         _ => "",
     }
 }
