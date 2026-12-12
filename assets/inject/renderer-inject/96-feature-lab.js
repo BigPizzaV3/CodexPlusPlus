@@ -322,7 +322,8 @@
 
   /**
    * 26.1201 实测确认的高价值客户端隐藏设置（persisted-atom，写 electron-persisted-atom-state）。
-   * 通过原生 persisted-atom-update 消息热写入，即时同步到所有窗口并落盘 .codex-global-state.json。
+   * 优先通过宿主服务 applicationState.updatePersistedAtom 热写入，即时同步到所有窗口并落盘；
+   * 旧版回退 persisted-atom-update 桥接消息，兜底读改写 electron-persisted-atom-state。
    */
   const codexPlusFeatureLabHiddenSettingSpecs = [
     // —— 模型与推理 ——
@@ -881,11 +882,48 @@
     return await bridge.sendMessageFromView(message);
   }
 
+  /** 释放宿主服务 RPC 操作对象（Cap'n Web stub 返回值带 Symbol.dispose）。 */
+  async function codexPlusFeatureLabSettleRpc(operation) {
+    try {
+      return await operation;
+    } finally {
+      try {
+        const disposeKey = typeof Symbol === "function" ? Symbol.dispose : undefined;
+        if (disposeKey && typeof operation?.[disposeKey] === "function") {
+          operation[disposeKey]();
+        }
+      } catch {}
+    }
+  }
+
+  /** 获取 Codex 宿主服务 applicationState（26.1201+ Electron 原生 RPC）。 */
+  async function codexPlusFeatureLabApplicationStateService() {
+    if (typeof codexHostServices !== "function") return null;
+    try {
+      const host = await codexHostServices();
+      return host?.applicationState || null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * 读取 Codex 客户端持久化原子状态（electron-persisted-atom-state）。
-   * 优先走原生 persisted-atom-sync-request，超时后回退到 getCodexGlobalState。
+   * 优先走 26.1201+ 宿主服务 applicationState.read（避免触发已废弃的 persisted-atom-sync-request），
+   * 不可用时再回退旧版 persisted-atom-sync-request 桥接消息与 getCodexGlobalState。
    */
   async function codexPlusFeatureLabReadPersistedAtoms() {
+    const appState = await codexPlusFeatureLabApplicationStateService();
+    if (appState && typeof appState.read === "function") {
+      try {
+        const result = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
+        const raw = result && Object.prototype.hasOwnProperty.call(result, "value") ? result.value : result;
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
+        if (raw == null) return {};
+      } catch {
+        // 宿主服务读取异常时继续走旧桥接与全局状态回退。
+      }
+    }
     const bridge = window.electronBridge;
     if (bridge && typeof bridge.sendMessageFromView === "function" && typeof window.addEventListener === "function") {
       const fromSync = await new Promise((resolve) => {
@@ -916,13 +954,70 @@
     return {};
   }
 
-  /** 热写入单个 persisted-atom；deleted=true 时重置为默认值。 */
+  /**
+   * 热写入单个 persisted-atom；deleted=true 时重置为默认值。
+   * 26.1201+ Electron 已移除 message-from-view 的 persisted-atom-update，优先走宿主服务
+   * applicationState.updatePersistedAtom(key, deleted ? undefined : value)，
+   * 不可用时再依次回退旧版桥接消息与全局状态读改写。
+   */
   async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false } = {}) {
     if (!key || typeof key !== "string") throw new Error("配置键不合法");
-    const payload = deleted
-      ? { type: "persisted-atom-update", key, deleted: true }
-      : { type: "persisted-atom-update", key, value };
-    await codexPlusFeatureLabSendHostMessage(payload);
+    const nextValue = deleted
+      ? undefined
+      : (typeof structuredClone === "function" ? structuredClone(value) : value);
+    const errors = [];
+
+    const appState = await codexPlusFeatureLabApplicationStateService();
+    if (appState && typeof appState.updatePersistedAtom === "function") {
+      try {
+        await codexPlusFeatureLabSettleRpc(appState.updatePersistedAtom(key, nextValue));
+        return;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    const bridge = window.electronBridge;
+    if (bridge && typeof bridge.sendMessageFromView === "function") {
+      const payload = deleted
+        ? { type: "persisted-atom-update", key, deleted: true }
+        : { type: "persisted-atom-update", key, value };
+      try {
+        await bridge.sendMessageFromView(payload);
+        return;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    const canWriteViaAppState = appState && typeof appState.read === "function" && typeof appState.write === "function";
+    const canWriteViaGlobalState = typeof setCodexGlobalState === "function";
+    if (canWriteViaAppState || canWriteViaGlobalState) {
+      try {
+        let current = null;
+        if (canWriteViaAppState) {
+          const readRes = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
+          current = readRes && Object.prototype.hasOwnProperty.call(readRes, "value") ? readRes.value : readRes;
+        } else if (typeof getCodexGlobalState === "function") {
+          current = await getCodexGlobalState("electron-persisted-atom-state");
+        }
+        const nextAtoms = current && typeof current === "object" && !Array.isArray(current) ? { ...current } : {};
+        if (deleted) delete nextAtoms[key];
+        else nextAtoms[key] = nextValue;
+        const writeRes = canWriteViaAppState
+          ? await codexPlusFeatureLabSettleRpc(appState.write("electron-persisted-atom-state", nextAtoms))
+          : await setCodexGlobalState("electron-persisted-atom-state", nextAtoms);
+        if (writeRes && writeRes.success === false) {
+          throw new Error("Codex 全局状态拒绝写入 electron-persisted-atom-state");
+        }
+        return;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    if (errors.length) throw errors[0];
+    throw new Error("当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）");
   }
 
   /** 查询 Mini / 刘海浮窗当前是否打开。 */
