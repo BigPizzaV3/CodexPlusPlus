@@ -327,12 +327,12 @@ test("Skills 与 MCP 同一种行：每个 Skill 一行，右侧每个 Agent 一
   const extra = readSource("./SkillsPage.tsx");
   const css = readSource("./ManagementPages.css");
   assert.match(extra, /<CxRow className="cx-skill-row"/);
-  // 列数组是每一行的属性，按隐藏设置过滤并用 useMemo 保持引用稳定。
-  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents, showGrok\)/);
+  // 列数组是每一行的属性，按隐藏设置过滤并追加探测到的扩展 Agent，用 useMemo 保持引用稳定。
+  assert.match(extra, /const agentColumns = useMemo<string\[\]>\(\n\s*\(\) => resolveSkillAgentColumns\(filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents, showGrok\), data\?\.agentSkillsDirs, MCP_AGENTS\)/);
   // 行里每个 Agent 一枚开关；分组标题同一列是这一组的批量开关。
   assert.match(extra, /agentColumns\.map\(\(agent\) => \{[\s\S]*?return <AgentToggle /);
   assert.match(extra, /agentColumns\.map\(\(agent\) => <GroupAgentSelect /);
-  assert.doesNotMatch(extra, /mg-agent-toggle|mg-skill-group-select/);
+  assert.doesNotMatch(extra, /mg-agent-toggle|mg-skill-group-select|cx-agent-pill/);
   assert.doesNotMatch(css, /\.dark \.mg-skills-page|\.mg-skills-page \.mg-primary|\.mg-skills-page :is\(\.mg-button/);
 });
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeSkillAgentResult, skillBatchHasPending, skillBatchState, skillBatchTargets, SkillBatchRegistry } from "./skill-agent-batch.ts";
+import { mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillBatchHasPending, skillBatchState, skillBatchTargets, SkillBatchRegistry } from "./skill-agent-batch.ts";
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const deferred = () => {
@@ -344,4 +344,32 @@ test("mutation queue serializes concurrent requests and continues after rejectio
   await assert.rejects(first, /failure/);
   assert.equal(await second, 2);
   assert.deepEqual(events, ["first start", "first end", "second"]);
+});
+
+test("resolveSkillAgentColumns appends installed extra agents in stable order without leaking hidden core agents", () => {
+  assert.deepEqual(
+    resolveSkillAgentColumns(["codex", "claude"], {
+      claude: "~/.claude/skills",
+      grok: "~/.grok/skills",
+      windsurf: "~/.codeium/windsurf/skills",
+      dsh: "~/.dsh/skills",
+      opencode: "~/.config/opencode/skills",
+      cursor: "~/.cursor/skills",
+    }),
+    ["codex", "claude", "dsh", "opencode", "cursor", "windsurf"],
+  );
+  assert.deepEqual(
+    resolveSkillAgentColumns(["codex"], { claude: "~/.claude/skills", grok: "~/.grok/skills", dsh: "~/.dsh/skills" }),
+    ["codex", "dsh"],
+  );
+  assert.deepEqual(
+    resolveSkillAgentColumns(["codex", "claude", "grok"], { claude: "~/.claude/skills", grok: "~/.grok/skills", dsh: "~/.dsh/skills" }),
+    ["codex", "claude", "grok", "dsh"],
+  );
+  assert.equal(skillAgentLabel("dsh"), "DeepSeek Harness");
+  assert.equal(skillAgentLabel("opencode"), "OpenCode");
+  assert.equal(skillAgentLabel("cursor"), "Cursor");
+  assert.equal(skillAgentLabel("windsurf"), "Windsurf");
+  assert.equal(skillAgentLabel("grok"), "Grok");
+  assert.equal(skillAgentLabel("custom-agent"), "custom-agent");
 });

@@ -4,6 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { Eye, EyeOff, Globe, ImageIcon, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
@@ -15,6 +16,7 @@ import { MCP_AGENTS, editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type A
 import { filterVisibleMcpAgents } from "./sidebar-agents";
 import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
 import { IMAGE_RATIO_PRESETS, IMAGE_SERVER_ID, IMAGE_SIZE_PRESETS, imageBodies, imageMcpAgents, isImageRow, type ImageExtraParam, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
+import { skillAgentLabel } from "./skill-agent-batch";
 import { Switch } from "./gateway-ui";
 import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
@@ -178,9 +180,9 @@ export function ManagementDrawer({ title, onClose, children, footer, modal, dism
   }, []);
   return <div className={"mg-drawer-backdrop" + (modal ? " mg-modal-backdrop" : "")} onMouseDown={(e) => { if (dismissOnBackdrop && !closeDisabled && e.target === e.currentTarget) onClose(); }}><section className={"mg-drawer" + (modal ? ` mg-modal mg-modal-${modal}` : "")} role="dialog" aria-modal="true" aria-label={title} ref={ref}><header><h2>{title}</h2><IconAction disabled={closeDisabled} label={t("关闭窗口")} onClick={onClose}><X size={18} /></IconAction></header><div className="mg-drawer-body">{children}</div>{footer && <footer>{footer}</footer>}</section></div>;
 }
-const agentLabel = (agent: McpAgentId) => (agent === "codex" ? "Codex" : agent === "claude" ? "Claude Code" : "Grok");
+const agentLabel = (agent: string) => skillAgentLabel(agent);
 /** 行内的一个 Agent 开关胶囊：图标 + 名字，开了是实心。悬停显示它的配置文件位置。 */
-export function AgentToggle({ name, enabled, disabled, onToggle, agent, title, hint, statusUnknown }: { name: string; enabled: boolean; disabled?: boolean; onToggle: () => void; agent: McpAgentId; title?: string; hint?: string; statusUnknown?: boolean }) {
+export function AgentToggle({ name, enabled, disabled, onToggle, agent, title, hint, statusUnknown }: { name: string; enabled: boolean; disabled?: boolean; onToggle: () => void; agent: string; title?: string; hint?: string; statusUnknown?: boolean }) {
   return <button className="cx-agent-toggle" type="button" aria-pressed={statusUnknown ? undefined : enabled} aria-label={tf("{0} · {1}：{2}", [name, agentLabel(agent), statusUnknown ? t("状态未知") : enabled ? t("已启用") : t("已停用")])} title={hint ? tf("{0}：{1}", [agentLabel(agent), hint]) : title ? `${agentLabel(agent)} · ${title}` : agentLabel(agent)} disabled={disabled} onClick={(event) => { event.stopPropagation(); onToggle(); }}><AgentGlyph agent={agent} /><span>{agentLabel(agent)}</span></button>;
 }
 async function copyValue(text: string, notify: Notify) {
@@ -540,6 +542,21 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const pickOutputDir = async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: outputDir.trim() || status.defaultOutputDir || status.outputDir || undefined,
+        title: t("选择默认图片保存目录"),
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        setOutputDir(selected.trim());
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
   const modelOptions = [
     { value: "", label: status.autoChoice ? tf("自动（{0}）", [status.autoChoice]) : t("自动") },
     ...(status.imageOptions ?? []).map((opt) => ({
@@ -656,6 +673,7 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
     <Field label={t("默认图片保存目录")} hint={tf("MCP 生图未指定 output_dir 时写入此处；留空使用系统默认：{0}", [status.defaultOutputDir ?? status.outputDir])}>
       <div className="mg-input-action">
         <input spellCheck={false} value={outputDir} onChange={(e) => setOutputDir(e.target.value)} placeholder={status.defaultOutputDir ?? status.outputDir} />
+        <Action disabled={saving} onClick={() => void pickOutputDir()}>{t("选择目录")}</Action>
         {outputDir.trim() ? <Action disabled={saving} onClick={() => setOutputDir("")}>{t("恢复默认")}</Action> : null}
       </div>
     </Field>

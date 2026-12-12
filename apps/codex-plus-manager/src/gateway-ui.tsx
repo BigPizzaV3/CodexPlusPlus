@@ -85,6 +85,7 @@ const AGENT_BRANDS: Record<string, string> = {
   "copilot-cli": "githubcopilot",
   "copilot-jetbrains": "githubcopilot",
   dsh: "deepseek-color",
+  cursor: "cursor",
   "command-code": "commandcode",
   hermes: "hermesagent",
   "kimi-code": "kimi-color",

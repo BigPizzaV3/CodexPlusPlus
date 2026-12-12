@@ -33,3 +33,12 @@ test("后端命令已注册，MCP 页把生图行放在「Codex++ 提供」一�
   const shim = readFileSync(new URL("../web-preview/tauri-web-shim.ts", import.meta.url), "utf8");
   assert.ok(shim.includes('case "image_mcp_request"'), "浏览器预览要模拟这个命令，否则页面空白");
 });
+
+test("生图设置抽屉为默认图片保存目录提供原生文件夹选择框", () => {
+  const page = readFileSync(new URL("./ManagementPages.tsx", import.meta.url), "utf8");
+  assert.match(page, /from "@tauri-apps\/plugin-dialog"/, "ManagementPages 应引入系统对话框插件以选择保存目录");
+  assert.match(page, /directory:\s*true,\s*multiple:\s*false[\s\S]{0,160}选择默认图片保存目录/, "生图设置应调用原生目录选择对话框");
+  assert.match(page, /pickOutputDir[\s\S]{0,120}t\("选择目录"\)/, "默认图片保存目录输入框旁应提供选择目录按钮");
+  const en = readFileSync(new URL("./i18n-en.ts", import.meta.url), "utf8");
+  assert.match(en, /"选择默认图片保存目录":/, "新增的目录选择对话框标题应有英文翻译");
+});
