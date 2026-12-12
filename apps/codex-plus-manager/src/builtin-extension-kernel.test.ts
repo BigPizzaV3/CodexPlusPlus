@@ -194,6 +194,39 @@ test("粘贴修复读到设置前按启动时注入的开关，读到之后按�
   assert.deepEqual(inserted, ["word text", "word text"]);
 });
 
+test("多行 Markdown 仅交给当前输入框一次，找不到可用控制器时交回原生粘贴", () => {
+  const inserted: string[] = [];
+  const editor = { parentElement: {} as Record<string, unknown> };
+  const controller = {
+    view: { dom: editor, editable: true, composing: false },
+    insertTextAtSelection(text: string) { inserted.push(text); },
+  };
+  const handler = new Function("window", "document", "codexPlusBackendSettingsLoaded",
+    `${paste}\n return codexPlusPasteFixHandler;`)(
+      { __CODEX_PLUS_PASTE_FIX__: { enabled: true } },
+      { execCommand() { assert.fail("不能通过 DOM 逐行插入"); } }, false);
+  const markdown = "## 标题\r\n\r\n- **内容**\r\n```js\r\n  x()\r\n```\r\n".repeat(400);
+  const run = (text = markdown) => {
+    const calls: string[] = [];
+    handler({
+      target: { closest: () => editor },
+      clipboardData: { getData: () => text },
+      preventDefault() { calls.push("prevent"); },
+      stopImmediatePropagation() { calls.push("stop"); },
+    });
+    return calls;
+  };
+  assert.deepEqual(run(), []);
+  const other = { ...controller, view: { ...controller.view, dom: {} } };
+  const fiber = { memoizedProps: { editor: other }, return: { memoizedProps: { composerController: controller } } };
+  editor.parentElement.__reactFiber$test = fiber;
+  assert.deepEqual(run(), ["prevent", "stop"]);
+  assert.deepEqual(run("x".repeat(20001)), []);
+  controller.view.composing = true;
+  assert.deepEqual(run(), []);
+  assert.deepEqual(inserted, [markdown.replace(/\r\n/g, "\n")]);
+});
+
 test("改了设置（settings/changed）时跟着设置走的内置拓展立即对齐；心跳只叫醒对齐便宜的那几项", async () => {
   (globalThis as any).__codexPlusScanSteps = undefined;
   (globalThis as any).__codexPlusBuiltinInactive = undefined;
