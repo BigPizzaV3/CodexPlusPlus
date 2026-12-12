@@ -1930,7 +1930,7 @@ fn responses_to_chat_completions_with_context(
             .map(str::to_string)
         {
             match effort.to_ascii_lowercase().as_str() {
-                "max" | "xhigh" => result["reasoning_effort"] = json!("high"),
+                "max" | "xhigh" | "persistent" => result["reasoning_effort"] = json!("high"),
                 "minimal" => result["reasoning_effort"] = json!("low"),
                 _ => {}
             }
@@ -13432,7 +13432,7 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
         // DeepSeek 只有 low / high / max 三档（Codex++ 自己的 catalog 也是这么写的）。
         // 只把上游没有的 medium 收敛到 high；low 必须留在 low，否则选了「低」也按 high 跑。
         ChatReasoningStyle::DeepSeek => match effort.as_str() {
-            "max" | "xhigh" => Some("max"),
+            "max" | "xhigh" | "persistent" => Some("max"),
             "minimal" | "low" => Some("low"),
             _ => Some("high"),
         },
@@ -13441,7 +13441,7 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
             _ => Some("high"),
         },
         ChatReasoningStyle::OpenRouter => match effort.as_str() {
-            "max" | "xhigh" => Some("xhigh"),
+            "max" | "xhigh" | "persistent" => Some("xhigh"),
             "high" => Some("high"),
             "medium" => Some("medium"),
             "low" => Some("low"),
@@ -13453,7 +13453,7 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
         ChatReasoningStyle::Thinking => match effort.as_str() {
             "minimal" | "low" => Some("low"),
             "medium" | "high" => Some("high"),
-            "xhigh" | "max" => Some("max"),
+            "xhigh" | "max" | "persistent" => Some("max"),
             _ => None,
         },
         _ => match effort.as_str() {
@@ -13463,6 +13463,7 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
             "high" => Some("high"),
             "xhigh" => Some("xhigh"),
             "max" => Some("max"),
+            "persistent" => Some("persistent"),
             _ => None,
         },
     }
@@ -13878,6 +13879,30 @@ mod response_compatibility_tests {
             .map(|message| message["content"].clone())
             .collect();
         assert_eq!(outputs, vec![json!("turn1-output"), json!("turn2-output")], "{converted}");
+    }
+
+    #[test]
+    fn gpt63_astra_persistent_reaches_chat_relay_request() {
+        for standard_openai_protocol in [false, true] {
+            let relay = crate::settings::RelayProfile {
+                standard_openai_protocol,
+                ..Default::default()
+            };
+            let body = responses_to_chat_completions_for_relay(
+                json!({"model":"gpt-6.3-astra", "input":"hi", "reasoning":{"effort":"persistent"}}),
+                &relay,
+            )
+            .unwrap();
+            assert_eq!(body["reasoning_effort"], "persistent");
+        }
+        for (style, expected) in [
+            (ChatReasoningStyle::OpenRouter, "xhigh"),
+            (ChatReasoningStyle::DeepSeek, "max"),
+            (ChatReasoningStyle::Thinking, "max"),
+            (ChatReasoningStyle::LowHigh, "high"),
+        ] {
+            assert_eq!(map_chat_reasoning_effort("persistent", style), Some(expected));
+        }
     }
 
     #[test]
