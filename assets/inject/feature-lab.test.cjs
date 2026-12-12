@@ -51,7 +51,11 @@ function loadFeatureLab(overrides = {}) {
     Number,
     Boolean,
     Error,
+    Symbol,
+    structuredClone,
+    codexHostServices: overrides.codexHostServices,
     getCodexGlobalState: overrides.getCodexGlobalState,
+    setCodexGlobalState: overrides.setCodexGlobalState,
   };
   vm.createContext(sandbox);
   vm.runInContext(
@@ -167,6 +171,104 @@ test("persisted-atom read uses host sync message, falls back to global state, an
   });
   const atoms2 = await fallback.lab.readPersistedAtoms();
   assert.equal(atoms2["latex-auto-compile"], false);
+});
+
+test("persisted-atom prefers host applicationState RPC when Electron bridge rejects persisted-atom messages (#3677)", async () => {
+  const rpcCalls = [];
+  let disposedCount = 0;
+  const makeRpcOp = (value) => {
+    const p = Promise.resolve(value);
+    p[Symbol.dispose] = () => {
+      disposedCount += 1;
+    };
+    return p;
+  };
+  const { lab, sentMessages } = loadFeatureLab({
+    electronBridge: {
+      sendMessageFromView: async (msg) => {
+        sentMessages.push(msg);
+        throw new Error(`"${msg.type}" is not implemented in Electron.`);
+      },
+    },
+    codexHostServices: async () => ({
+      applicationState: {
+        read(key) {
+          rpcCalls.push(["read", key]);
+          return makeRpcOp({ value: { "show-ultra-in-model-picker-slider": false, existing: 1 } });
+        },
+        updatePersistedAtom(key, value) {
+          rpcCalls.push(["updatePersistedAtom", key, value]);
+          return makeRpcOp(undefined);
+        },
+      },
+    }),
+  });
+
+  const atoms = await lab.readPersistedAtoms();
+  assert.deepEqual(plain(atoms), { "show-ultra-in-model-picker-slider": false, existing: 1 });
+  assert.equal(sentMessages.length, 0, "should not call deprecated persisted-atom-sync-request when host applicationState is available");
+
+  await lab.writePersistedAtom("show-ultra-in-model-picker-slider", true);
+  await lab.writePersistedAtom("show-ultra-in-model-picker-slider", undefined, { deleted: true });
+  assert.equal(sentMessages.length, 0, "should not call deprecated persisted-atom-update when host applicationState is available");
+  assert.deepEqual(rpcCalls, [
+    ["read", "electron-persisted-atom-state"],
+    ["updatePersistedAtom", "show-ultra-in-model-picker-slider", true],
+    ["updatePersistedAtom", "show-ultra-in-model-picker-slider", undefined],
+  ]);
+  assert.equal(disposedCount, 3, "each host RPC operation should be disposed via Symbol.dispose");
+});
+
+test("persisted-atom write falls back to global state read-modify-write when bridge rejects and updatePersistedAtom is unavailable (#3677)", async () => {
+  // 场景 A：host.applicationState 存在但 updatePersistedAtom 失败，回退到 applicationState.read/write
+  let stored = { "latex-auto-compile": true, "show-ultra-in-model-picker-slider": false };
+  const bridgeTried = [];
+  const { lab } = loadFeatureLab({
+    electronBridge: {
+      sendMessageFromView: async (msg) => {
+        bridgeTried.push(msg.type);
+        throw new Error(`"${msg.type}" is not implemented in Electron.`);
+      },
+    },
+    codexHostServices: async () => ({
+      applicationState: {
+        read: async (key) => (key === "electron-persisted-atom-state" ? { value: { ...stored } } : { value: null }),
+        write: async (key, value) => {
+          assert.equal(key, "electron-persisted-atom-state");
+          stored = { ...value };
+          return { success: true };
+        },
+        updatePersistedAtom: async () => {
+          throw new Error("updatePersistedAtom is not supported");
+        },
+      },
+    }),
+  });
+
+  await lab.writePersistedAtom("show-ultra-in-model-picker-slider", true);
+  assert.deepEqual(stored, { "latex-auto-compile": true, "show-ultra-in-model-picker-slider": true });
+  assert.deepEqual(bridgeTried, ["persisted-atom-update"]);
+
+  await lab.writePersistedAtom("show-ultra-in-model-picker-slider", undefined, { deleted: true });
+  assert.deepEqual(stored, { "latex-auto-compile": true });
+
+  // 场景 B：无 codexHostServices，bridge 报未实现，回退到 getCodexGlobalState/setCodexGlobalState
+  let legacyStore = { keep: "ok" };
+  const fallback = loadFeatureLab({
+    electronBridge: {
+      sendMessageFromView: async (msg) => {
+        throw new Error(`"${msg.type}" is not implemented in Electron.`);
+      },
+    },
+    getCodexGlobalState: async (key) => (key === "electron-persisted-atom-state" ? { ...legacyStore } : null),
+    setCodexGlobalState: async (key, value) => {
+      assert.equal(key, "electron-persisted-atom-state");
+      legacyStore = { ...value };
+      return { success: true };
+    },
+  });
+  await fallback.lab.writePersistedAtom("show-ultra-in-model-picker-slider", true);
+  assert.deepEqual(legacyStore, { keep: "ok", "show-ultra-in-model-picker-slider": true });
 });
 
 test("Mini overlay state query and host commands dispatch expected messages", async () => {
