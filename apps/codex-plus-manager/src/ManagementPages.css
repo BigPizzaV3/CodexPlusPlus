@@ -254,8 +254,27 @@
 .mg-deepseek-capability strong { color:hsl(var(--foreground)); font-size:12.5px; font-weight:600; }
 .mg-deepseek-capability small { color:hsl(var(--muted-foreground)); font-size:11.5px; line-height:1.45; }
 
-.mg-session-source-filter { min-width:0; max-width:min(100%, 260px); }
+:root .shell .mg-session-page .cx-toolbar { flex-wrap:wrap; row-gap:8px; }
+:root .shell .mg-session-page .cx-toolbar .cx-search { flex:1 1 220px; min-width:180px; }
+:root .shell .mg-session-page .cx-toolbar-actions { flex:0 1 auto; flex-wrap:wrap; }
+:root .shell .mg-session-page .cx-session-mode { flex:none; }
+:root .shell .mg-session-page .cx-session-mode button { white-space:nowrap; flex:none; }
+:root .shell .mg-session-page .cx-toolbar-actions :is(.cx-secondary,.cx-primary) { white-space:nowrap; flex:none; height:34px; border-radius:999px; }
+
+:root .shell .cx-session-source-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+:root .shell .cx-session-source-bar-spacer { flex:1 1 auto; }
+:root .shell .cx-session-source-bar .cx-secondary { height:34px; border-radius:999px; white-space:nowrap; flex:none; }
+.mg-session-source-filter { flex:0 1 300px; width:min(100%, 300px); min-width:180px; }
+:root .shell .mg-session-page .mg-session-source-filter .app-select-trigger { height:34px; min-height:34px; border-radius:999px; padding:0 12px; font-size:12.5px; }
 .mg-session-source-value { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+:root .shell .mg-session-page .mg-session-source-filter .app-select-trigger .mg-session-source-value { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.mg-session-source-detail { display:contents; }
+.mg-session-source-detail dd { display:flex; flex-direction:column; align-items:flex-start; gap:6px; }
+.mg-session-source-rules { display:flex; flex-direction:column; gap:12px; }
+.mg-session-source-rule { display:flex; flex-direction:column; gap:10px; margin:0; padding:12px 14px; border:1px solid hsl(var(--border)); border-radius:10px; background:hsl(var(--card)); }
+.mg-session-source-rule legend { padding:0 6px; font-size:12px; font-weight:600; color:hsl(var(--foreground)); }
+.mg-session-source-rule > .mg-button { align-self:flex-start; }
+.mg-session-source-error { margin:0; font-size:12px; color:hsl(var(--destructive)); }
 :root .shell .cx-session-group-head[data-mode="source"] { flex-wrap:wrap; }
 :root .shell .cx-session-group-head[data-mode="source"] .cx-session-group-toggle { flex-wrap:wrap; min-width:0; }
 :root .shell .cx-session-group-head[data-mode="source"] .cx-session-group-toggle :is(strong, small) { max-width:100%; white-space:pre-wrap; overflow-wrap:anywhere; }

@@ -341,14 +341,18 @@ export function ProjectSessionPage({
         <button type="button" data-active={mode === "time"} aria-pressed={mode === "time"} onClick={() => changeMode("time")}>{t("按时间")}</button>
         <button type="button" data-active={mode === "source"} aria-pressed={mode === "source"} onClick={() => changeMode("source")}>{t("按来源")}</button>
       </div>
+      <Button className={selection ? "cx-primary" : "cx-secondary"} aria-pressed={selection} onClick={() => { setSelection((old) => !old); clearSelection(); }}>{selection ? t("完成") : t("选择多个…")}</Button>
+    </CxToolbar>
+    <div className="cx-session-source-bar">
       <AppSelect className="mg-session-source-filter" size="sm" ariaLabel={t("按来源筛选")} value={sourceGroupKey} placeholder={t("已筛选来源")}
         options={[{ value: "", label: t("全部来源") }, ...sourceGroups.map((summary) => {
           const identity = sessionSourceIdentity(summary);
           return { value: summary.key, label: <span className="mg-session-source-value">{sessionSourceLabel(summary)} · {summary.count}</span>, hint: identity ? <span className="mg-session-source-value">{identity}</span> : undefined, title: identity };
         })]} onChange={(key) => { if (key !== sourceGroupKey) showSource(key); }} />
+      {sourceGroupKey ? <Button className="cx-secondary" onClick={() => showSource("")}>{t("清除来源筛选")}</Button> : null}
+      <span className="cx-session-source-bar-spacer" />
       <Button className="cx-secondary" disabled={!settingsRevision} onClick={() => { cancelGroupSelection(); setRulesOpen(true); }}><SlidersHorizontal size={14} aria-hidden="true" />{t("会话来源分组规则")}</Button>
-      <Button className={selection ? "cx-primary" : "cx-secondary"} aria-pressed={selection} onClick={() => { setSelection((old) => !old); clearSelection(); }}>{selection ? t("完成") : t("选择多个…")}</Button>
-    </CxToolbar>
+    </div>
     {selection ? <div className="cx-session-selection">
       <span className="mg-session-selected-count" role="status" aria-live="polite">{tf("已选择 {0}", [selectedRows.length])}</span>
       <Button className="cx-secondary" onClick={selectCurrentPage}>{t("全选当前列表")}</Button>
