@@ -258,7 +258,7 @@
     {
       "name": "96-paste-fix.js",
       "description": "内置拓展「粘贴修复」：Word 粘贴降级为纯文本（监听随拓展装卸）",
-      "lines": 41
+      "lines": 69
     },
     {
       "name": "96-prompt-args.js",
