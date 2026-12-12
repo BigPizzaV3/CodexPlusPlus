@@ -3786,6 +3786,24 @@ pub fn run_auto_takeover_launch(request: LaunchRequest) -> Result<(), String> {
     codex_plus_launcher::start(launch_options).map_err(|error| error.to_string())
 }
 
+#[tauri::command(async)]
+pub fn weixin_connect_check_import_directory(
+    work_dir: String,
+    allow_from: String,
+    allow_outbound_attachments: bool,
+) -> Result<(), String> {
+    let path = Path::new(work_dir.trim());
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("该工作目录不存在或无法访问，请选择其他目录。".into());
+    }
+    codex_plus_core::connect::outbound::validate_settings(
+        allow_outbound_attachments,
+        &allow_from,
+        &work_dir,
+    )
+    .map_err(|error| error.to_string())
+}
+
 // 界面会轮询 / 聚焦时读：不占主线程。
 #[tauri::command(async)]
 pub fn load_auto_takeover_state() -> CommandResult<crate::auto_takeover::AutoTakeoverPayload> {
@@ -13440,6 +13458,17 @@ fn default_log_lines() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weixin_import_directory_checks_local_path_and_outbound_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_string_lossy().into_owned();
+        let check = super::weixin_connect_check_import_directory;
+        assert!(check(path.clone(), String::new(), false).is_ok());
+        assert!(check(root.path().join("missing").to_string_lossy().into_owned(), String::new(), false)
+            .unwrap_err().contains("不存在或无法访问"));
+        assert!(check(path, "*".into(), true).unwrap_err().contains("允许的微信用户 ID"));
+    }
+
     #[test]
     fn claude_sensevoice_entry_asks_before_replacing_a_remote_dictation_setup() {
         use codex_plus_core::settings::{DictationProvider, DictationSettings};

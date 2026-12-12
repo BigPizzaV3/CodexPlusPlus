@@ -215,6 +215,50 @@ test("管理器带入项目保留原生项目 ID，带入会话只改目录", as
   assert.doesNotMatch(source, /id: `session:\$\{session\.id\}`,\s+projectId:/);
 });
 
+test("带入目录的校验不能覆盖新策略、已卸载页面或更新的项目", async () => {
+  const source = await read("./WeixinPage.tsx");
+  const { transpile, ScriptTarget } = await import("typescript");
+  const logic = source.slice(source.indexOf("const importRequest ="), source.indexOf("const gatewayPayload ="));
+  const form = { weixinConnectWorkDir: "before", weixinConnectProjectId: "old",
+    weixinConnectAllowFrom: "user", weixinConnectAllowOutboundAttachments: false };
+  let current = { ...form };
+  let cleanup!: () => void;
+  let finish!: () => void;
+  let fail!: (error: string) => void;
+  const errors: unknown[] = [];
+  const select = new Function("form", "onFormChange", "useLayoutEffect", "invoke", "setImportError", `
+    const useRef = current => ({current}), t = value => value;
+    const setImportPending = () => {}, setSelectedSessionId = () => {};
+    ${transpile(logic, { target: ScriptTarget.ES2022 })}
+    return importWorkDir;
+  `)(form, (update: (value: typeof form) => typeof form) => { current = update(current); },
+    (effect: () => () => void, deps: unknown[]) => {
+      assert.deepEqual(deps, Object.values(form));
+      cleanup = effect();
+    },
+    () => new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; }),
+    (error: unknown) => { if (error) errors.push(error); });
+  const sourceDir = { id: "session:a", cwd: "new" };
+  const pending = select(sourceDir);
+  current.weixinConnectAllowOutboundAttachments = true;
+  finish();
+  await pending;
+  assert.equal(current.weixinConnectWorkDir, "before");
+  current = { ...form };
+  const stale = select(sourceDir);
+  await select({ id: "project:b", projectId: "b", cwd: "" });
+  fail("stale");
+  await stale;
+  assert.deepEqual(errors, []);
+  assert.deepEqual(current, { ...form, weixinConnectProjectId: "b" });
+  current = { ...form };
+  const leaving = select(sourceDir);
+  cleanup();
+  finish();
+  await leaving;
+  assert.deepEqual(current, form);
+});
+
 test("样式：引用 Codex 变量、长文本省略号截断、行内控件可收缩", async () => {
   const style = await read("../../../assets/inject/renderer-inject/10-style.js");
   assert.match(style, /\.codex-plus-weixin-ellipsis \{ display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/);
