@@ -47,18 +47,102 @@
     return button;
   }
 
-  function dailyUiApplyPlan(root) {
+  const dailyUiPlanLabelPattern = /^(?:Plan|Plan mode|计划|计划模式|规划|方案|計劃|計畫|規劃)$/i;
+  const dailyUiPlanRetryDelaysMs = [350, 500, 800, 1200, 1800];
+  const dailyUiPlanPending = new WeakMap();
+
+  function dailyUiDispatchHostMessage(data) {
+    // Codex 宿主消息桥校验 source === window 与同源 origin，缺少时会被静默丢弃。
+    window.dispatchEvent(new MessageEvent("message", {
+      data,
+      source: window,
+      origin: window.location?.origin || "",
+    }));
+  }
+
+  function dailyUiHasActivePlan(root) {
+    return [...root.querySelectorAll("button[aria-label]")].some((button) =>
+      dailyUiPlanLabelPattern.test((button.getAttribute("aria-label") || "").trim()));
+  }
+
+  function dailyUiClearPendingPlan(root, markSeen = false) {
+    const state = dailyUiPlanPending.get(root);
+    if (state) {
+      if (state.timer) clearTimeout(state.timer);
+      state.cleanup?.();
+      dailyUiPlanPending.delete(root);
+    }
+    if (markSeen && root) root.dataset.codexPlusDailyDraftSeen = "true";
+  }
+
+  function dailyUiApplyPlan(root, isEnabled) {
     if (!root || root.dataset.codexPlusDailyDraftSeen === "true") return;
+    if (typeof isEnabled === "function" && !isEnabled()) {
+      dailyUiClearPendingPlan(root, false);
+      return;
+    }
     const editor = root.querySelector('[data-codex-composer][contenteditable="true"]');
-    const controls = root.querySelector('[data-composer-leading-controls]');
-    if (!editor || !controls || root.closest('[data-app-shell-active-page="false"]') || !root.getClientRects().length) return;
-    root.dataset.codexPlusDailyDraftSeen = "true";
+    const controls = root.querySelector('[data-composer-leading-controls], button[aria-label]');
+    if (!editor || !controls || root.closest('[data-app-shell-active-page="false"], [data-codex-inactive-chat-pane], [inert]') || !root.getClientRects().length) {
+      dailyUiClearPendingPlan(root, false);
+      return;
+    }
     const locale = String(document.documentElement.lang || navigator.language || "");
-    if (!/^(?:en|zh)(?:-|$)/i.test(locale)) return;
-    const activePlan = [...controls.querySelectorAll("button[aria-label]")].some((button) =>
-      /^(?:Plan|Plan mode|计划|计划模式|规划|方案|計劃|計畫|規劃)$/i.test(button.getAttribute("aria-label").trim()));
-    if (activePlan || editor.textContent.trim() || root.querySelector('[data-above-composer-conversation-id]')) return;
-    window.dispatchEvent(new MessageEvent("message", { data: { type: "run-command", id: "composer.togglePlanMode" } }));
+    if (!/^(?:en|zh)(?:-|$)/i.test(locale)) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    if (dailyUiHasActivePlan(root) || editor.textContent.trim() || root.querySelector('[data-above-composer-conversation-id]')) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    let state = dailyUiPlanPending.get(root);
+    // 等待上一轮切换提交生效期间不重复派发 toggle，防止连续触发把刚开启的 Plan 切回关闭。
+    if (state?.timer) return;
+    if (!state) {
+      const cancelOnUserIntent = (event) => {
+        if (event && event.isTrusted === false) return;
+        dailyUiClearPendingPlan(root, true);
+      };
+      const cancelOnPlanShortcut = (event) => {
+        if (event && event.isTrusted === false) return;
+        if (event?.key === "Tab" && event.shiftKey) dailyUiClearPendingPlan(root, true);
+      };
+      root.addEventListener?.("pointerdown", cancelOnUserIntent, { capture: true, once: true });
+      root.addEventListener?.("keydown", cancelOnUserIntent, { capture: true, once: true });
+      window.addEventListener?.("keydown", cancelOnPlanShortcut, { capture: true });
+      state = {
+        attempts: 0,
+        timer: 0,
+        cleanup: () => {
+          root.removeEventListener?.("pointerdown", cancelOnUserIntent, { capture: true });
+          root.removeEventListener?.("keydown", cancelOnUserIntent, { capture: true });
+          window.removeEventListener?.("keydown", cancelOnPlanShortcut, { capture: true });
+        },
+      };
+      dailyUiPlanPending.set(root, state);
+    }
+    // 启动初期模式列表尚未返回时 composer.togglePlanMode 还未注册，需要按冷却退避重试直到徽章生效或达到上限。
+    dailyUiDispatchHostMessage({ type: "run-command", id: "composer.togglePlanMode" });
+    if (dailyUiPlanPending.get(root) !== state) return;
+    if (dailyUiHasActivePlan(root) || editor.textContent.trim() || root.querySelector('[data-above-composer-conversation-id]')) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    const delay = dailyUiPlanRetryDelaysMs[state.attempts];
+    state.attempts += 1;
+    if (delay === undefined) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    state.timer = setTimeout(() => {
+      state.timer = 0;
+      if (!root.isConnected) {
+        dailyUiClearPendingPlan(root, false);
+        return;
+      }
+      dailyUiApplyPlan(root, isEnabled);
+    }, delay);
   }
 
   function dailyUiSidebarSelector(id) {
@@ -175,7 +259,7 @@
   function dailyUiNavigateToMark(mark) {
     if (dailyUiMountedThread(currentThreadScroller()) === mark.thread) return true;
     if (mark.host === "local") {
-      window.dispatchEvent(new MessageEvent("message", { data: { type: "navigate-to-route", path: `/local/${mark.thread}` } }));
+      dailyUiDispatchHostMessage({ type: "navigate-to-route", path: `/local/${mark.thread}` });
       return true;
     }
     for (const row of sessionRows()) {
@@ -255,9 +339,24 @@
       if (content && !sidebarStyle.isConnected) document.head.appendChild(sidebarStyle);
       if (!content && sidebarStyle.isConnected) sidebarStyle.remove();
     }
+    const pendingPlanRoots = new Set();
+    const clearAllPendingPlans = () => {
+      for (const root of pendingPlanRoots) dailyUiClearPendingPlan(root, false);
+      pendingPlanRoots.clear();
+    };
+    const isPlanEnabled = () => ctx.storage.get("defaultPlan", false) === true;
     const plan = () => {
-      if (ctx.storage.get("defaultPlan", false) === true) {
-        for (const root of document.querySelectorAll('main [data-codex-composer-root][data-composer-placement="home"]')) dailyUiApplyPlan(root);
+      if (!isPlanEnabled()) {
+        clearAllPendingPlans();
+        return;
+      }
+      for (const root of pendingPlanRoots) {
+        if (!root.isConnected || !dailyUiPlanPending.has(root)) pendingPlanRoots.delete(root);
+      }
+      for (const root of document.querySelectorAll('main [data-codex-composer-root][data-composer-placement="home"]')) {
+        dailyUiApplyPlan(root, isPlanEnabled);
+        if (dailyUiPlanPending.has(root)) pendingPlanRoots.add(root);
+        else pendingPlanRoots.delete(root);
       }
     };
     let pendingJump;
@@ -348,5 +447,5 @@
     ctx.listen(window, "wheel", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "touchstart", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "keydown", () => pendingJump?.(), { capture: true });
-    ctx.effect(() => { syncSidebar(); syncActions(); plan(); return () => { sidebarStyle.remove(); pendingJump?.(); }; });
+    ctx.effect(() => { syncSidebar(); syncActions(); plan(); return () => { sidebarStyle.remove(); pendingJump?.(); clearAllPendingPlans(); }; });
   }
