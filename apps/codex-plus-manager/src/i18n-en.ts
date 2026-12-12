@@ -1410,6 +1410,7 @@ export const EN_PLAIN: Record<string, string> = {
   "值（如 2K / false / 30）": "Value (e.g. 2K / false / 30)",
   "移除参数": "Remove parameter",
   "默认图片保存目录": "Default image save directory",
+  "选择默认图片保存目录": "Choose default image save directory",
   "MCP 生图未指定 output_dir 时写入此处；留空使用系统默认：{0}": "Used when MCP generate_image omits output_dir; leave empty for default: {0}",
   "默认尺寸 {0}": "Default size {0}",
   "比例 {0}": "Ratio {0}",

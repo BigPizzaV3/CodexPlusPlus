@@ -113,6 +113,49 @@ export function skillAgents(skill: SkillAgentState): string[] {
   return skill.agents ?? (skill.enabled ? ["codex"] : []);
 }
 
+const SKILL_AGENT_LABELS: Record<string, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  grok: "Grok",
+  dsh: "DeepSeek Harness",
+  opencode: "OpenCode",
+  cursor: "Cursor",
+  windsurf: "Windsurf",
+};
+
+const EXTRA_SKILL_AGENT_ORDER = ["dsh", "opencode", "cursor", "windsurf"] as const;
+
+/** Skills / MCP 胶囊上展示的 Agent 名称（兼容扩展 Agent，如 DeepSeek Harness、OpenCode 等）。 */
+export function skillAgentLabel(agent: string): string {
+  return SKILL_AGENT_LABELS[agent] ?? agent;
+}
+
+/**
+ * 合并 Skills 页可见的 Agent 列：
+ * - 先保留按通用隐藏设置与 Grok 接入状态过滤后的核心列（`coreColumns`，保持 #3516 行为）；
+ * - 再追加后端 `agentSkillsDirs` 探测到的非核心扩展 Agent（如 `dsh` / `opencode` / `cursor` / `windsurf`），
+ *   排除属于 `coreAgents` 但已被过滤掉的项，避免未接入本地服务的 Grok 或用户隐藏的核心 Agent 泄漏回行内。
+ */
+export function resolveSkillAgentColumns(
+  coreColumns: readonly string[],
+  agentSkillsDirs?: Record<string, string> | null,
+  coreAgents: readonly string[] = ["codex", "claude", "grok"],
+): string[] {
+  const coreSet = new Set(coreAgents);
+  const seen = new Set(coreColumns);
+  const extra = Object.keys(agentSkillsDirs ?? {})
+    .filter((agent) => !seen.has(agent) && !coreSet.has(agent))
+    .sort((left, right) => {
+      const leftRank = EXTRA_SKILL_AGENT_ORDER.indexOf(left as (typeof EXTRA_SKILL_AGENT_ORDER)[number]);
+      const rightRank = EXTRA_SKILL_AGENT_ORDER.indexOf(right as (typeof EXTRA_SKILL_AGENT_ORDER)[number]);
+      if (leftRank >= 0 && rightRank >= 0) return leftRank - rightRank;
+      if (leftRank >= 0) return -1;
+      if (rightRank >= 0) return 1;
+      return left.localeCompare(right);
+    });
+  return [...coreColumns, ...extra];
+}
+
 export function skillCodexStatusError(skill: SkillAgentState): string | undefined {
   return skill.locations?.find((location) => location.statusError)?.statusError || undefined;
 }

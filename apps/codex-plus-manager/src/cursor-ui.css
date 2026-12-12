@@ -1359,9 +1359,23 @@
 }
 
 :root .shell .cx-agent-toggle svg,
-:root .shell .cx-agent-toggle img {
+:root .shell .cx-agent-toggle img,
+:root .shell .cx-agent-toggle .hub-agent-glyph {
   width: 13px;
   height: 13px;
+}
+
+/* 彩色品牌图标（如 DeepSeek Harness）在未启用态降低饱和度与不透明度，与单色图标保持一致的启用加深/未启用浅色对比。 */
+:root .shell .cx-agent-toggle[aria-pressed="false"] img.hub-agent-glyph-plain {
+  opacity: 0.52;
+  filter: saturate(0.35);
+}
+
+:root .shell .cx-agent-toggle[aria-pressed="true"] img.hub-agent-glyph-plain,
+:root .shell .cx-agent-toggle[aria-pressed="mixed"] img.hub-agent-glyph-plain,
+:root .shell .cx-agent-toggle:hover:not(:disabled) img.hub-agent-glyph-plain {
+  opacity: 1;
+  filter: none;
 }
 
 /* 用骨架重排过的页面：一列，块与块之间统一 16px。 */
