@@ -37,6 +37,16 @@ const providerAwareFixtures = () => inlineFixtures().map(({ key, source }) => ({
     .replace(/^(Request|Queue)\(/, "function("),
 }));
 
+const interactivePrepFixtures = () => providerAwareFixtures().map(({ key, source }) => ({
+  key,
+  source: key === "Queue"
+    ? source.replace(
+      "return async(conversation,message)=>{let options=message.submissionOptions",
+      'return async(conversation,message)=>{if((0,n.prep)(message.context))return{status:"paused",reason:"interactive-preparation-required"};let options=message.submissionOptions',
+    )
+    : source,
+}));
+
 function load(source, window, dependency) {
   const factory = source.startsWith("function(")
     ? vm.runInNewContext(`(${source})`, { window })
@@ -138,7 +148,7 @@ test("Rspack rejects invalid, shadowed and already patched factories", () => {
   }
 });
 
-for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures]]) {
+for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures], ["interactive-prep", interactivePrepFixtures]]) {
   test(`Rspack ${shape} UI and request access preserve auth, host and opt-in boundaries`, async () => {
     const factories = rspack.planFactories(makeFixtures()).factories;
     for (const enabled of [true, false]) for (const localApi of [true, false]) {
@@ -161,7 +171,7 @@ for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFix
   test(`Rspack ${shape} queue gates preserve Standard, priority, ultrafast, Copilot and remote behavior`, async () => {
     const source = rspack.planFactories(makeFixtures()).factories.find(f => f.key === "Queue").source;
     for (const enabled of [true, false]) for (const copilot of [true, false]) for (const host of ["local", "remote"]) {
-      const queue = load(source, context(enabled), { read: async (client, logger, model, eligible) => await eligible() ? "priority" : null });
+      const queue = load(source, context(enabled), { read: async (client, logger, model, eligible) => await eligible() ? "priority" : null, prep: ctx => Boolean(ctx?.needsPrep) });
       let reads = 0;
       const manager = {
         getHostId: () => host,
@@ -182,7 +192,7 @@ for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFix
       }
       assert.equal(await submit({}, { context: {} }), "inherited");
     }
-    const queue = load(source, context(true, true), { read: async (client, logger, model, eligible) => await eligible() ? "priority" : null });
+    const queue = load(source, context(true, true), { read: async (client, logger, model, eligible) => await eligible() ? "priority" : null, prep: ctx => Boolean(ctx?.needsPrep) });
     for (const auth of ["chatgpt", "amazonBedrock", null]) {
       const manager = {
         getHostId: () => "local",
@@ -456,4 +466,120 @@ test("Rspack document preparation finds the runtime after four leading entry scr
   assert.ok(fetched.includes(runtimeUrl));
   assert.equal(result.modules[0].url, "app://-/assets/782259.abcdef.js");
   assert.deepEqual(Object.values(result.diagnostics.matches), [1, 1, 1, 1]);
+});
+
+test("Rspack queue-explicit-access supports leading interactive-preparation guard and preserves pause behavior", async () => {
+  const result = rspack.planFactories(interactivePrepFixtures());
+  assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+  assert.deepEqual(result.diagnostics.matches, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 1,
+  });
+
+  const queueSource = result.factories.find(f => f.key === "Queue").source;
+  let accountReads = 0;
+  const queue = load(queueSource, context(true), {
+    read: async (client, logger, model, eligible) => await eligible() ? "priority" : null,
+    prep: ctx => Boolean(ctx?.needsPrep),
+  });
+  const manager = {
+    getHostId: () => "local",
+    getAccount: async () => { accountReads++; return { account: { type: "apiKey" } }; },
+    getConversation: () => ({ latestModel: "model" }),
+    getThreadModelProvider: () => "provider",
+  };
+  const deps = { runtime: { isUsingCopilotInference: async () => false }, settings: { readPermissionRefreshEnabled: () => true } };
+  const submit = queue.explicit(manager, deps, async () => "inherited");
+
+  assert.deepEqual(
+    { ...(await submit({}, { submissionOptions: { serviceTier: "priority" }, context: { needsPrep: true } })) },
+    { status: "paused", reason: "interactive-preparation-required" },
+  );
+  assert.equal(accountReads, 0, "前置暂停守卫必须保留且短路后续读取");
+  assert.equal(await submit({}, { submissionOptions: { serviceTier: "priority" }, context: {} }), "priority");
+  assert.equal(accountReads, 1);
+
+  // 非暂停声明语句（例如可能遮蔽变量的 let）仍安全拒绝。
+  const shadowed = providerAwareFixtures();
+  shadowed[2].source = shadowed[2].source.replace(
+    "return async(conversation,message)=>{let options=message.submissionOptions",
+    "return async(conversation,message)=>{let message={};let options=message.submissionOptions",
+  );
+  const shadowedPlan = rspack.planFactories(shadowed);
+  assert.equal(shadowedPlan.ok, false);
+  assert.equal(shadowedPlan.diagnostics.reason, "incomplete-gates");
+  assert.equal(shadowedPlan.diagnostics.matches["queue-explicit-access"], 0);
+
+  // 同时命中旧版与新版队列工厂时必须判为 ambiguous-gates。
+  const duplicated = [...providerAwareFixtures(), { key: "Queue2", source: interactivePrepFixtures()[2].source }];
+  const duplicatedPlan = rspack.planFactories(duplicated);
+  assert.equal(duplicatedPlan.ok, false);
+  assert.equal(duplicatedPlan.diagnostics.reason, "ambiguous-gates");
+  assert.equal(duplicatedPlan.diagnostics.matches["queue-explicit-access"], 2);
+});
+
+test("Rspack prepare preserves gate match counts on incomplete-gates and ambiguous-gates failures", async () => {
+  const missingExplicit = providerAwareFixtures();
+  missingExplicit[2].source = missingExplicit[2].source.replace(
+    "settings.readPermissionRefreshEnabled()",
+    "settings.otherRefreshEnabled()",
+  );
+  const incomplete = rspack.prepare(
+    chunkSource,
+    "app://-/assets/782259.abcdef.js",
+    missingExplicit,
+    source => ({ source }),
+    source => source,
+  );
+  assert.equal(incomplete.ok, false);
+  assert.deepEqual(incomplete.modules, []);
+  assert.equal(incomplete.diagnostics.reason, "incomplete-gates");
+  assert.equal(incomplete.diagnostics.rewriters.fast, "incomplete-gates");
+  assert.deepEqual(incomplete.diagnostics.matches, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 0,
+  });
+
+  const duplicateUi = [...providerAwareFixtures(), { key: "UI2", source: providerAwareFixtures()[0].source.replace(/^UI/, "UI2") }];
+  const ambiguous = rspack.prepare(
+    chunkSource,
+    "app://-/assets/782259.abcdef.js",
+    duplicateUi,
+    source => ({ source }),
+    source => source,
+  );
+  assert.equal(ambiguous.ok, false);
+  assert.deepEqual(ambiguous.modules, []);
+  assert.equal(ambiguous.diagnostics.reason, "ambiguous-gates");
+  assert.equal(ambiguous.diagnostics.rewriters.fast, "ambiguous-gates");
+  assert.deepEqual(ambiguous.diagnostics.matches, {
+    "ui-access": 2,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 1,
+  });
+
+  // 验证端到端 prepareDocumentModules 失败分支也保留 matches 计数，便于桥接诊断日志输出。
+  const window = context();
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "native-fast-rspack.js"), "utf8"), { window, Error, URL });
+  const api = window.__codexPlusNativeFastUnlock;
+  const runtimeUrl = "app://-/assets/348410.abcdef.js";
+  const docFailed = await api.prepareDocumentModules({
+    location: new URL("app://-/index.html"),
+    document: { scripts: [{ src: runtimeUrl }] },
+    fetchText: async value => value === runtimeUrl ? reorderedRuntimeSource : chunkSource,
+    readRspackFactories: async () => missingExplicit,
+  });
+  assert.equal(docFailed.ok, false);
+  assert.equal(docFailed.diagnostics.reason, "incomplete-gates");
+  assert.deepEqual({ ...docFailed.diagnostics.matches }, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 0,
+  });
 });
