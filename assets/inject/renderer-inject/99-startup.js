@@ -14,6 +14,16 @@
   window.addEventListener("resize", window.__codexPlusResizeHandler);
   window.__codexSessionDeleteObserver?.disconnect();
   window.__codexSessionDeleteObserver = new MutationObserver((mutations) => {
+    // 工作区被直接卸载时可能没有下一页的路由标记。
+    if (window.__codexPlusPageLayoutTargets?.overlay?.isConnected === false) runScanStep(closeCodexPlusPage);
+    // 原生工作区也可能整块替换；新节点的初始属性不会产生属性变更事件。
+    if (mutations.some(({ attributeName, addedNodes }) =>
+      attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page" ||
+      Array.from(addedNodes).some((node) => node.nodeType === 1 &&
+        (node.matches(codexPlusNativeActivePage) ||
+          (node.childElementCount > 0 && node.querySelector(codexPlusNativeActivePage)))))) {
+      runScanStep(installCodexPlusPageNavigationCloseHandler);
+    }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
@@ -34,7 +44,7 @@
       // persisted UUID without replacing the DOM node. Re-scan those rows so the
       // action button and its delete reference are rebuilt from the canonical ID.
       attributes: true,
-      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id"],
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-rail-home-visit", "data-app-shell-active-page"],
     });
   };
   startSessionDeleteObserver();
