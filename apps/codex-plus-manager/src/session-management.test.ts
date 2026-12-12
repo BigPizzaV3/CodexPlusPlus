@@ -5,7 +5,8 @@ import vm from "node:vm";
 import ts from "typescript";
 import { matchesManagementQuery, normalizeProjectPath, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceIdentity, sessionSourceSuggestions, validateSessionSourceRules, type ListSourceGroupSessionsRequest, type ManagedSession, type SessionSourceGroupSummary } from "./management-model.ts";
 import { relativeTime } from "./gateway-model.ts";
-import { EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
+import { EN_BACKEND, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
+import { findEnhancementDataSetting } from "./enhancement-catalog.ts";
 
 type Tree = { type: string; props: Record<string, any>; children: unknown[] };
 const readSource = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
@@ -19,6 +20,7 @@ const componentCode = (name: string) => {
 };
 const code = componentCode("ProjectSessionPage.tsx");
 const ruleDrawerCode = componentCode("SessionSourceRulesDrawer.tsx");
+const retentionDrawerCode = componentCode("SessionRetentionDrawer.tsx");
 const isSuccessStatus = (status: string) => status === "ok" || status === "accepted";
 
 function nodes(tree: unknown): Tree[] {
@@ -41,8 +43,10 @@ function button(tree: Tree, label: string | RegExp): Tree {
   return found;
 }
 
-function fixture(overrides: Record<string, any> = {}, options: { drawer?: boolean; translate?: (text: string) => string; copy?: (text: string) => Promise<void> } = {}) {
+function fixture(overrides: Record<string, any> = {}, options: { drawer?: boolean | "retention"; translate?: (text: string) => string; copy?: (text: string) => Promise<void>; invoke?: (command: string, args?: unknown) => Promise<unknown> } = {}) {
   const slots: any[] = [];
+  const effects: Array<() => unknown> = [];
+  let mounted = false;
   let cursor = 0;
   const jsx = (type: any, props: Record<string, any> | null, ...children: unknown[]): Tree => typeof type === "function"
     ? type({ ...props, children: children.length === 1 ? children[0] : children })
@@ -58,7 +62,7 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: boolea
       return [slots[index], (value: any) => { slots[index] = typeof value === "function" ? value(slots[index]) : value; }];
     },
     useMemo: (create: () => unknown) => create(),
-    useEffect: () => {},
+    useEffect: (effect: () => unknown) => { if (!mounted && options.drawer === "retention") effects.push(effect); },
     useRef: (current: unknown) => {
       const index = cursor++;
       if (!(index in slots)) slots[index] = { current };
@@ -68,8 +72,10 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: boolea
     Archive: "Archive", ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight", ChevronDown: "ChevronDown", Copy: "Copy", History: "History", Info: "Info",
     RefreshCw: "RefreshCw", Search: "Search", Trash2: "Trash2", Check: "Check", ManagementDrawer: "ManagementDrawer",
     FolderInput: "FolderInput", FolderSymlink: "FolderSymlink", SessionRelocateDrawer: "SessionRelocateDrawer",
-    AppSelect: "AppSelect", SlidersHorizontal: "SlidersHorizontal", Plus: "Plus", Save: "Save",
+    AppSelect: "AppSelect", SlidersHorizontal: "SlidersHorizontal", Plus: "Plus", Save: "Save", Undo2: "Undo2",
+    invoke: options.invoke,
     findEnhancementDataSetting: (id: string) => {
+      if (options.drawer === "retention") return findEnhancementDataSetting(id);
       assert.equal(id, "sessionSourceRules");
       return { title: "会话来源分组规则", description: "catalog description" };
     },
@@ -82,16 +88,25 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: boolea
   });
   context.PageButton = context.Button;
   if (!options.drawer) context.SessionSourceRulesDrawer = "SessionSourceRulesDrawer";
-  vm.runInContext(options.drawer ? ruleDrawerCode : code, context);
+  context.SessionRetentionDrawer = "SessionRetentionDrawer";
+  vm.runInContext(options.drawer === "retention" ? retentionDrawerCode : options.drawer ? ruleDrawerCode : code, context);
   let props = {
     sessions: { sessions: [session("first", "/projects/alpha"), session("second", "/projects/beta")], totalCount: 4, hasMore: true, offset: 0, limit: 2 },
     onRefresh: async () => {}, onFilterChange: () => {}, onDelete: async () => true, onDeleteMany: async () => true,
     onArchiveMany: async () => true, onListProjectSessions: async () => [],
     onPickFolder: async () => null, onRelocated: async () => {},
-    sourceRules: [], onListSourceGroupSessions: async () => null, onSaveSourceRules: async () => null,
+    sourceRules: [], retentionPolicies: [], onListSourceGroupSessions: async () => null, onSaveSourceRules: async () => null,
     ...overrides,
   };
-  return { render: (update: Record<string, any> = {}) => { props = { ...props, ...update }; cursor = 0; return (options.drawer ? context.SessionSourceRulesDrawer : context.ProjectSessionPage)(props) as Tree; } };
+  return { render: (update: Record<string, any> = {}) => {
+    props = { ...props, ...update };
+    cursor = 0;
+    const render = options.drawer === "retention" ? context.SessionRetentionDrawer : options.drawer ? context.SessionSourceRulesDrawer : context.ProjectSessionPage;
+    const tree = render(props) as Tree;
+    mounted = true;
+    effects.splice(0).forEach((effect) => effect());
+    return tree;
+  } };
 }
 
 function session(id: string, cwd: string): ManagedSession {
@@ -688,23 +703,29 @@ test("after rules are saved, the page closes the drawer, clears selection, and r
   assert.equal(nodes(f.render()).some((node) => node.type === "SessionSourceRulesDrawer"), false);
   assert.equal(button(f.render(), "删除已选 (0)").props.disabled, true);
   assert.deepEqual(offsets, [0]);
-  assert.doesNotMatch(readSource("ProjectSessionPage.tsx") + readSource("SessionSourceRulesDrawer.tsx"), /自动清理|保留天数|保留数量|导入规则|导出规则|即将推出/);
+  assert.doesNotMatch(readSource("SessionSourceRulesDrawer.tsx"), /自动清理|保留天数|保留数量|导入规则|导出规则|即将推出/);
 });
 
-test("App drops stale list results and syncs narrow rule saves into both settings states", async () => {
+test("App drops stale list results and syncs narrow rule and retention saves into both settings states", async () => {
   const app = parseTsx("App.tsx");
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
-  const exposure = ["localSessionFilter", "localSessionRequest", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules"];
+  const exposure = ["localSessionFilter", "localSessionRequest", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => exposure.includes(decl.name.getText(app))));
   const calls: { command: string; args: any; result: ReturnType<typeof deferred<any>> }[] = [];
   const lists: unknown[] = [];
-  let loaded = { settings: { revision: "settings-1", unchanged: true } };
-  let form = { revision: "settings-1", unsaved: true };
+  const notices: unknown[] = [];
+  const policy = { groupKey: '["auto","cli",null]', enabled: true, olderThanDays: 30, keepLatestCount: null, includeArchived: false };
+  const enabledPolicy = { ...policy, approvedRulesDigest: "rules-before" };
+  const orphan = { ...enabledPolicy, groupKey: '["rule","originator","removed-originator"]' };
+  const unaffected = { ...policy, enabled: false, groupKey: '["auto","app",null]' };
+  const before = [enabledPolicy, orphan, unaffected];
+  let loaded = { settings: { revision: "settings-1", unchanged: true, sessionRetentionPolicies: before } };
+  let form = { revision: "settings-1", unsaved: true, sessionRetentionPolicies: before };
   const context = vm.createContext({
     useRef: (current: unknown) => ({ current }), sameLocalSessionFilter, isSuccessStatus,
-    run: (work: () => unknown) => work(), showResultNotice: () => {}, t: (value: string) => value,
+    run: (work: () => unknown) => work(), showResultNotice: (_title: string, result: { message: string }) => notices.push(result.message), t: (value: string) => value,
     call: (command: string, args: unknown) => {
-      assert.match(command, /^(list_local_sessions|list_source_group_sessions|save_session_source_rules)$/);
+      assert.match(command, /^(list_local_sessions|list_source_group_sessions|save_session_source_rules|save_session_retention_policy)$/);
       const result = deferred<any>();
       calls.push({ command, args: clone(args), result });
       return result.promise;
@@ -748,11 +769,231 @@ test("App drops stale list results and syncs narrow rule saves into both setting
   const preSave = api.refreshLocalSessions(true, 50);
   const preSaveCall = calls.at(-1)!;
   const saved = api.saveSessionSourceRules(rules, "settings-1");
-  calls.at(-1)!.result.resolve({ status: "ok", rules, sourceRulesRevision: "rules-2", settingsRevision: "settings-2" });
+  calls.at(-1)!.result.resolve({ status: "ok", rules, sourceRulesRevision: "rules-2", settingsRevision: "settings-2", disabledPolicyGroupKeys: [policy.groupKey, orphan.groupKey] });
   await saved;
   preSaveCall.result.resolve(sourcePage);
   assert.equal(await preSave, null);
-  assert.deepEqual(clone(loaded.settings), { revision: "settings-2", unchanged: true, sessionSourceRules: rules });
-  assert.deepEqual(clone(form), { revision: "settings-2", unsaved: true, sessionSourceRules: rules });
+  const sessionRetentionPolicies = [{ ...policy, enabled: false }, unaffected];
+  assert.deepEqual(clone(loaded.settings), { revision: "settings-2", unchanged: true, sessionSourceRules: rules, sessionRetentionPolicies });
+  assert.deepEqual(clone(form), { revision: "settings-2", unsaved: true, sessionSourceRules: rules, sessionRetentionPolicies });
   assert.deepEqual(lists, [sourcePage, null]);
+  assert.match(String(notices.at(-1)), /匹配条件已更改.*自动停用.*再手动启用/);
+
+  const failedPolicy = api.saveSessionRetentionPolicy(policy, "settings-2");
+  assert.equal(calls.at(-1)!.command, "save_session_retention_policy");
+  assert.deepEqual(calls.at(-1)!.args, { request: { policy, expectedRevision: "settings-2" } });
+  calls.at(-1)!.result.resolve({ status: "failed", policies: [], settingsRevision: "" });
+  await failedPolicy;
+  assert.deepEqual(clone(form.sessionRetentionPolicies), sessionRetentionPolicies);
+  assert.equal(loaded.settings.revision, "settings-2");
+  const savedPolicy = api.saveSessionRetentionPolicy(policy, "settings-2");
+  const policies = [{ ...policy, approvedRulesDigest: "backend-stamped" }, unaffected];
+  calls.at(-1)!.result.resolve({ status: "ok", policies, settingsRevision: "settings-3" });
+  await savedPolicy;
+  assert.deepEqual(clone(loaded.settings), { revision: "settings-3", unchanged: true, sessionSourceRules: rules, sessionRetentionPolicies: policies });
+  assert.deepEqual(clone(form), { revision: "settings-3", unsaved: true, sessionSourceRules: rules, sessionRetentionPolicies: policies });
+});
+
+const retentionCli = { key: '["auto","cli",null]', kind: "auto", label: "Codex CLI", source: "cli", count: 15 };
+const retentionApp = { key: '["auto","app",null]', kind: "auto", label: "Desktop", source: "app", count: 20 };
+const retentionUnknown = { key: '["unknown"]', kind: "unknown", label: "未知来源", count: 8 };
+const healthyRetention = { status: "ok", message: "", running: false, records: [], protectedCount: 0 };
+
+test("automatic cleanup opens beside source rules in row two and refreshes the filtered list after undo", async () => {
+  const offsets: unknown[] = [];
+  const f = fixture({ sessions: sourcePage, settingsRevision: "settings-1", onRefresh: async (...args: unknown[]) => { offsets.push(args); } });
+  const tree = f.render();
+  const toolbar = nodes(tree).find((node) => node.type === "CxToolbar")!;
+  assert.ok(!text(toolbar).includes("会话自动清理"));
+  const sourceBar = nodes(tree).find((node) => node.props.className === "cx-session-source-bar")!;
+  const buttons = nodes(sourceBar).filter((node) => node.type === "button");
+  assert.deepEqual(buttons.slice(-2).map(text), ["会话来源分组规则", "会话自动清理"]);
+  assert.match(readSource("ManagementPages.css"), /\.cx-session-source-bar \.cx-secondary\s*\{[^}]*white-space:nowrap;\s*flex:none;/);
+  button(sourceBar, "会话自动清理").props.onClick();
+  const drawer = nodes(f.render()).find((node) => node.type === "SessionRetentionDrawer")!;
+  assert.equal(drawer.props.expectedRevision, "settings-1");
+  assert.deepEqual(drawer.props.sourceGroups, sourcePage.sourceGroups);
+  await drawer.props.onRestored();
+  assert.deepEqual(offsets, [[undefined, undefined]]);
+  drawer.props.onClose();
+  assert.ok(!nodes(f.render()).some((node) => node.type === "SessionRetentionDrawer"));
+});
+
+test("retention takes independent per-group drafts, rejects invalid conditions, and preserves failed edits", async () => {
+  const calls: any[] = [];
+  const savedOnly = { groupKey: '["auto","other",null]', enabled: true, olderThanDays: null, keepLatestCount: 3, includeArchived: true, approvedRulesDigest: "backend" };
+  const bogusUnknown = { ...savedOnly, groupKey: retentionUnknown.key };
+  const f = fixture({
+    policies: [savedOnly, bogusUnknown], sourceGroups: [retentionCli, retentionApp, retentionUnknown], expectedRevision: "settings-1",
+    onSave: async (policy: object, expectedRevision: string) => {
+      calls.push(clone({ policy, expectedRevision }));
+      return calls.length === 1 ? { status: "failed", message: "revision conflict" }
+        : { status: "ok", policies: [{ ...policy, approvedRulesDigest: "backend" }, savedOnly], settingsRevision: `saved-${calls.length}` };
+    },
+  }, { drawer: "retention", invoke: async () => healthyRetention });
+  const card = (index: number) => nodes(f.render()).filter((node) => node.type === "fieldset")[index];
+  const input = (index: number, field: number) => nodes(card(index)).filter((node) => node.type === "input")[field];
+  const edit = (index: number, field: number, value: string | boolean) => input(index, field).props.onChange({ currentTarget: typeof value === "boolean" ? { checked: value } : { value } });
+  const save = (index: number) => button(card(index), "保存").props.onClick();
+
+  const tree = f.render();
+  assert.equal(nodes(tree).filter((node) => node.type === "fieldset").length, 3);
+  assert.equal(nodes(tree).filter((node) => node.type === "input" && node.props.type === "checkbox").length, 6);
+  assert.match(text(tree), /未知来源受保护.*早于指定天数、且不在最近 N 个之内.*不会立即等量释放/);
+  assert.match(text(card(0)), /Codex CLI.*source = cli/);
+  assert.match(text(card(2)), /当前列表未显示.*\["auto","other",null\]/);
+  assert.equal(input(2, 0).props.checked, true);
+  assert.equal(input(2, 2).props.value, "3");
+
+  assert.equal(input(0, 0).props.checked, false);
+  assert.equal(input(0, 3).props.checked, false);
+  edit(0, 0, true);
+  assert.equal(input(1, 0).props.checked, false);
+  save(0);
+  assert.match(text(card(0)), /至少设置一个保留条件/);
+  for (const value of ["0", "-1", "1.5", "36501", "1e2"]) {
+    edit(0, 1, value); save(0);
+    assert.match(text(card(0)), /天数须为/);
+  }
+  edit(0, 1, "36500");
+  for (const value of ["0", "-3", "3.2", "1000001"]) {
+    edit(0, 2, value); save(0);
+    assert.match(text(card(0)), /保留数量须为/);
+  }
+  assert.deepEqual(calls, []);
+  edit(0, 2, "1000000");
+  edit(0, 3, true);
+  edit(1, 1, "1");
+  save(0);
+  await flushActions();
+  assert.match(text(card(0)), /revision conflict/);
+  assert.equal(input(0, 0).props.checked, true);
+  assert.equal(input(0, 1).props.value, "36500");
+  assert.equal(input(0, 2).props.value, "1000000");
+  assert.equal(input(0, 3).props.checked, true);
+  f.render({ expectedRevision: "external-revision" });
+  save(0);
+  await flushActions();
+  const both = { groupKey: retentionCli.key, enabled: true, olderThanDays: 36500, keepLatestCount: 1000000, includeArchived: true };
+  assert.deepEqual(calls, [
+    { policy: both, expectedRevision: "settings-1" },
+    { policy: both, expectedRevision: "settings-1" },
+  ]);
+  assert.match(text(card(0)), /已保存/);
+  assert.equal(input(1, 1).props.value, "1");
+  edit(1, 0, true); save(1);
+  await flushActions();
+  assert.deepEqual(calls[2], {
+    policy: { groupKey: retentionApp.key, enabled: true, olderThanDays: 1, keepLatestCount: null, includeArchived: false },
+    expectedRevision: "saved-2",
+  });
+});
+
+test("retention status distinguishes read errors, deferred sweeps, counts, and partial deletion", async () => {
+  const replies = [
+    { ...healthyRetention, status: "failed", stateError: "invalid retention state" },
+    { ...healthyRetention, protectedCount: 4, deferredReason: "codex_not_idle", lastSweep: { status: "deferred", finishedAtMs: 1, deleted: 2, skipped: { first: 3, second: 5 }, failed: 1 } },
+    { ...healthyRetention, lastSweep: { status: "partial", finishedAtMs: 2, deleted: 1, skipped: {}, failed: 1 }, records: [{ operationId: "op-partial", threadId: "partial-thread", status: "partial" }] },
+    { ...healthyRetention, lastSweep: { status: "disabled", finishedAtMs: 3, deleted: 0, skipped: {}, failed: 0 } },
+  ];
+  const f = fixture({ policies: [], sourceGroups: [], expectedRevision: "v1" }, { drawer: "retention", invoke: async (command, args) => {
+    assert.equal(command, "get_session_retention_status");
+    assert.equal(args, undefined);
+    return replies.shift();
+  } });
+  assert.match(text(f.render()), /正在读取清理状态/);
+  await flushActions();
+  let tree = f.render();
+  assert.equal(nodes(tree).find((node) => node.type === "CxBanner")?.props.detail, "invalid retention state");
+  assert.doesNotMatch(text(tree), /暂无清理记录|尚无清理结果|受撤销保护的会话：0/);
+  button(tree, "刷新状态").props.onClick(); await flushActions();
+  tree = f.render();
+  assert.match(text(tree), /上次清理：已延期.*删除 2 · 跳过 8 · 失败 1.*codex_not_idle.*受撤销保护的会话：4/);
+  button(tree, "刷新状态").props.onClick(); await flushActions();
+  tree = f.render();
+  assert.match(text(tree), /上次清理：部分完成.*部分完成.*partial-thread.*op-partial/);
+  button(tree, "刷新状态").props.onClick(); await flushActions();
+  assert.match(text(f.render()), /上次清理：未启用/);
+  assert.equal(replies.length, 0);
+});
+
+test("undo requires a matching live inspection, reports each part, and refreshes after partial and complete restoration", async () => {
+  const records = [
+    { operationId: "op-old", threadId: "old-thread", status: "deleted", createdAtMs: 0 },
+    { operationId: "op-new", threadId: "new-thread", status: "deleted", createdAtMs: Date.now() },
+  ];
+  let reads = 0; let refreshes = 0; let undoCalls = 0;
+  let inspectionStatus = "missing";
+  const f = fixture({ policies: [], sourceGroups: [], expectedRevision: "v1", onRestored: async () => { refreshes++; } }, {
+    drawer: "retention", invoke: async (command, args) => {
+      if (command === "get_session_retention_status") {
+        reads++;
+        if (reads === 2) throw new Error("offline after undo");
+        return { ...healthyRetention, records: records.map((record) => record.operationId === "op-old" && undoCalls
+          ? { ...record, status: undoCalls === 1 ? "partial" : "restored" } : record) };
+      }
+      assert.deepEqual(clone(args), { request: { operationId: "op-old" } });
+      if (command === "inspect_session_retention_undo") {
+        return {
+          status: "ok", message: "", operationId: "op-old", threadId: "old-thread", undoStatus: inspectionStatus,
+          parts: [{ token: "part-1", dbPath: "state_5.sqlite", status: inspectionStatus, reason: `reason-${inspectionStatus}` }],
+          canUndo: inspectionStatus === "available",
+        };
+      }
+      assert.equal(command, "undo_session_retention");
+      undoCalls++;
+      return {
+        status: undoCalls === 1 ? "failed" : "ok", message: undoCalls === 1 ? "restore not verified" : "会话已恢复。",
+        operationId: "op-old", threadId: "old-thread", undoStatus: undoCalls === 1 ? "partial" : "alreadyRestored",
+        parts: [{ token: "part-1", status: undoCalls === 1 ? "conflict" : "alreadyRestored", reason: undoCalls === 1 ? "unrestored rows" : undefined }],
+        canUndo: undoCalls === 1,
+      };
+    },
+  });
+  const row = (id: string) => nodes(f.render()).find((node) => node.type === "li" && text(node).includes(`操作 ID：${id}`))!;
+  f.render(); await flushActions();
+  assert.equal(button(row("op-new"), "撤销恢复").props.disabled, true);
+  button(row("op-new"), "撤销恢复").props.onClick();
+  for (const [status, label] of [["missing", "备份缺失"], ["corrupt", "备份损坏"], ["conflict", "恢复冲突"]]) {
+    inspectionStatus = status;
+    button(row("op-old"), "检查可撤销").props.onClick(); await flushActions();
+    assert.ok(text(row("op-old")).includes(label));
+    assert.ok(text(row("op-old")).includes(`reason-${status}`));
+    const blocked = button(row("op-old"), "撤销恢复");
+    assert.equal(blocked.props.disabled, true);
+    blocked.props.onClick();
+  }
+  assert.equal(undoCalls, 0);
+  inspectionStatus = "available";
+  button(row("op-old"), "检查可撤销").props.onClick(); await flushActions();
+  assert.equal(button(row("op-old"), "撤销恢复").props.disabled, false, "old age does not veto verified backups");
+  assert.equal(button(row("op-new"), "撤销恢复").props.disabled, true, "inspection does not authorize another record");
+  button(row("op-old"), "撤销恢复").props.onClick(); await flushActions();
+  assert.equal(refreshes, 1);
+  assert.equal(reads, 2);
+  assert.match(text(f.render()), /部分恢复.*恢复冲突.*unrestored rows/, "refresh failure does not erase recovery details");
+  assert.deepEqual(nodes(f.render()).filter((node) => node.type === "CxBanner").map((node) => node.props.title), ["清理状态不可用", "未确认完整恢复"]);
+  button(f.render(), "刷新状态").props.onClick(); await flushActions();
+  assert.match(text(row("op-old")), /部分完成/);
+  assert.equal(button(row("op-old"), "撤销恢复").props.disabled, true, "undo response is not a new inspection");
+  button(row("op-old"), "检查可撤销").props.onClick(); await flushActions();
+  button(row("op-old"), "撤销恢复").props.onClick(); await flushActions();
+  assert.equal(refreshes, 2);
+  assert.equal(reads, 4);
+  assert.match(text(row("op-old")), /已恢复/);
+  assert.equal(nodes(f.render()).find((node) => node.type === "CxBanner")?.props.title, "已确认恢复");
+  assert.equal(undoCalls, 2);
+});
+
+test("the retention drawer's Chinese copy has English translations", () => {
+  const source = parseTsx("SessionRetentionDrawer.tsx");
+  const untranslated: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isStringLiteral(node) && /\p{Script=Han}/u.test(node.text) && !(EN_PLAIN[node.text] || EN_TEMPLATE[node.text] || EN_BACKEND[node.text])) {
+      untranslated.push(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  assert.deepEqual(untranslated, []);
 });

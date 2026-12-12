@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronDown, Copy, FolderInput, FolderSymlink, Loader2, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronDown, Copy, FolderInput, FolderSymlink, History, Loader2, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import { t, tf } from "./i18n";
 import { matchesManagementQuery, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceIdentity, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionArchiveView, type SessionProjectCount, type SessionSourceGroupSummary, type SessionSourceRule } from "./management-model";
-import type { LocalSessionsResult, SaveSessionSourceRulesResult } from "./app-types";
+import type { LocalSessionsResult, SaveSessionRetentionPolicyResult, SaveSessionSourceRulesResult, SessionRetentionPolicy, SessionRetentionPolicyInput } from "./app-types";
 import { isSuccessStatus } from "./app-shared";
 import { AppSelect } from "./AppSelect";
 import { relativeTime } from "./gateway-model";
 import { ManagementDrawer, PageButton as Button } from "./ManagementPages";
 import { SessionRelocateDrawer, type SessionRelocationRequest } from "./SessionRelocateDrawer";
 import { SessionSourceRulesDrawer } from "./SessionSourceRulesDrawer";
+import { SessionRetentionDrawer } from "./SessionRetentionDrawer";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxToolbar } from "./cx-layout";
 import { TopbarActions } from "./TopbarActions";
 import "./ManagementPages.css";
@@ -88,8 +89,10 @@ export function ProjectSessionPage({
   onListProjectSessions,
   onListSourceGroupSessions,
   sourceRules,
+  retentionPolicies,
   settingsRevision,
   onSaveSourceRules,
+  onSaveRetentionPolicy,
   onPickFolder,
   onRelocated,
   repairPanel,
@@ -106,8 +109,10 @@ export function ProjectSessionPage({
   onListProjectSessions: (cwd: string) => Promise<ManagedSession[]>;
   onListSourceGroupSessions: (request: ListSourceGroupSessionsRequest) => Promise<LocalSessionsResult | null>;
   sourceRules: SessionSourceRule[];
+  retentionPolicies: SessionRetentionPolicy[];
   settingsRevision?: string;
   onSaveSourceRules: (rules: SessionSourceRule[], expectedRevision: string) => Promise<SaveSessionSourceRulesResult | null>;
+  onSaveRetentionPolicy: (policy: SessionRetentionPolicyInput, expectedRevision: string) => Promise<SaveSessionRetentionPolicyResult>;
   // 让用户选一个文件夹，取消时返回 null。
   onPickFolder: (title: string) => Promise<string | null>;
   // 会话目录改完（或没改成）之后：提示结果并刷新列表。
@@ -130,6 +135,7 @@ export function ProjectSessionPage({
   const [sourceLoading, setSourceLoading] = useState<string | null>(null);
   const [sourceNotice, setSourceNotice] = useState<{ empty: boolean; detail?: string } | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [retentionOpen, setRetentionOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -352,6 +358,7 @@ export function ProjectSessionPage({
       {sourceGroupKey ? <Button className="cx-secondary" onClick={() => showSource("")}>{t("清除来源筛选")}</Button> : null}
       <span className="cx-session-source-bar-spacer" />
       <Button className="cx-secondary" disabled={!settingsRevision} onClick={() => { cancelGroupSelection(); setRulesOpen(true); }}><SlidersHorizontal size={14} aria-hidden="true" />{t("会话来源分组规则")}</Button>
+      <Button className="cx-secondary" disabled={!settingsRevision} onClick={() => setRetentionOpen(true)}><History size={14} aria-hidden="true" />{t("会话自动清理")}</Button>
     </div>
     {selection ? <div className="cx-session-selection">
       <span className="mg-session-selected-count" role="status" aria-live="polite">{tf("已选择 {0}", [selectedRows.length])}</span>
@@ -416,6 +423,11 @@ export function ProjectSessionPage({
         clearSelection();
         setExpanded(new Map());
         void refreshList(0);
+      }} /> : null}
+    {retentionOpen && settingsRevision ? <SessionRetentionDrawer policies={retentionPolicies} expectedRevision={settingsRevision} sourceGroups={sourceGroups}
+      onSave={onSaveRetentionPolicy} onClose={() => setRetentionOpen(false)} onRestored={async () => {
+        clearSelection();
+        await refreshList();
       }} /> : null}
     {relocation ? <SessionRelocateDrawer request={relocation} onClose={() => setRelocation(null)} onDone={(message, ok) => void relocated(message, ok)} /> : null}
     {detail ? <ManagementDrawer title={detail.title || t("未命名会话")} onClose={() => setDetail(null)} footer={<>

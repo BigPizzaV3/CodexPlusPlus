@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codex_plus_core::models::{DeleteResult, SessionRef};
 use codex_plus_core::relay_environment::RelayEnvironmentReport;
 use codex_plus_core::script_market::{self, MarketScript, ScriptMarketManifest};
+use codex_plus_core::session_retention::SessionRetentionPolicy;
 use codex_plus_core::session_sources::{
     SessionSourceRule, session_source_rules_revision, validate_session_source_rules,
     validate_source_group_key,
@@ -18,11 +19,13 @@ use codex_plus_core::settings::{
 };
 use codex_plus_core::status::{LaunchStatus, StatusStore};
 use codex_plus_core::user_scripts::UserScriptManager;
+use codex_plus_data::{RetentionStateStore, UndoInspection, UndoPartInspection, UndoStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::Emitter;
 
 use crate::install::{self, InstallActionResult};
+use crate::session_retention::{self, SessionRetentionStatusPayload};
 
 // 扫描快照仅驻留后端内存，不接受前端指定磁盘路径，不开放给扩展路由。
 static AGENT_CACHE_PLAN: OnceLock<Mutex<Option<codex_plus_core::agent_cache::CachePlan>>> =
@@ -834,6 +837,47 @@ pub struct SaveSessionSourceRulesPayload {
     pub rules: Vec<SessionSourceRule>,
     pub source_rules_revision: String,
     pub settings_revision: String,
+    #[serde(default)]
+    pub disabled_policy_group_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveSessionRetentionPolicyRequest {
+    pub policy: SessionRetentionPolicy,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionRetentionPolicyPayload {
+    pub policies: Vec<SessionRetentionPolicy>,
+    pub settings_revision: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionRetentionOperationRequest {
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionRetentionUndoPayload {
+    #[serde(flatten, with = "UndoInspectionWire")]
+    inspection: UndoInspection,
+}
+
+// CommandResult owns the top-level `status`; keep the undo status distinct on the wire.
+#[derive(Serialize)]
+#[serde(remote = "UndoInspection", rename_all = "camelCase")]
+struct UndoInspectionWire {
+    operation_id: String,
+    thread_id: String,
+    #[serde(rename = "undoStatus")]
+    status: UndoStatus,
+    parts: Vec<UndoPartInspection>,
+    can_undo: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -6709,20 +6753,17 @@ fn save_session_source_rules_with_store(
     request: SaveSessionSourceRulesRequest,
     store: &SettingsStore,
 ) -> CommandResult<SaveSessionSourceRulesPayload> {
-    let saved = validate_session_source_rules(&request.rules).and_then(|()| {
-        let mut patch = json!({"sessionSourceRules": request.rules});
-        if let Some(revision) = request.expected_revision {
-            patch["revision"] = Value::String(revision);
-        }
-        store.update(patch)
-    });
-    match saved {
-        Ok(saved) => ok(
+    match store.save_session_source_rules_and_sync_retention(
+        request.rules,
+        request.expected_revision.as_deref(),
+    ) {
+        Ok((saved, disabled_policy_group_keys)) => ok(
             "已保存会话来源规则。",
             SaveSessionSourceRulesPayload {
                 source_rules_revision: session_source_rules_revision(&saved.session_source_rules),
                 rules: saved.session_source_rules,
                 settings_revision: saved.settings_revision,
+                disabled_policy_group_keys,
             },
         ),
         Err(error) => failed(
@@ -6731,8 +6772,158 @@ fn save_session_source_rules_with_store(
                 rules: Vec::new(),
                 source_rules_revision: String::new(),
                 settings_revision: String::new(),
+                disabled_policy_group_keys: Vec::new(),
             },
         ),
+    }
+}
+
+#[tauri::command]
+pub fn save_session_retention_policy(
+    request: SaveSessionRetentionPolicyRequest,
+) -> CommandResult<SaveSessionRetentionPolicyPayload> {
+    save_session_retention_policy_with_store(request, &SettingsStore::default())
+}
+
+fn save_session_retention_policy_with_store(
+    request: SaveSessionRetentionPolicyRequest,
+    store: &SettingsStore,
+) -> CommandResult<SaveSessionRetentionPolicyPayload> {
+    match store.save_session_retention_policy(request.policy, request.expected_revision.as_deref()) {
+        Ok((policies, settings_revision)) => ok(
+            "已保存会话保留策略。",
+            SaveSessionRetentionPolicyPayload {
+                policies,
+                settings_revision,
+            },
+        ),
+        Err(error) => failed(
+            &format!("保存会话保留策略失败：{error:#}"),
+            SaveSessionRetentionPolicyPayload::default(),
+        ),
+    }
+}
+
+#[tauri::command]
+pub async fn get_session_retention_status() -> CommandResult<SessionRetentionStatusPayload> {
+    match tauri::async_runtime::spawn_blocking(session_retention::status).await {
+        Ok(payload) => retention_status_result(payload),
+        Err(error) => retention_status_result(SessionRetentionStatusPayload {
+            state_error: Some(error.to_string()),
+            ..SessionRetentionStatusPayload::default()
+        }),
+    }
+}
+
+pub(super) fn retention_status_result(
+    payload: SessionRetentionStatusPayload,
+) -> CommandResult<SessionRetentionStatusPayload> {
+    if let Some(error) = &payload.state_error {
+        failed(&format!("读取会话保留状态失败：{error}"), payload)
+    } else {
+        ok("已读取会话保留状态。", payload)
+    }
+}
+
+fn failed_retention_undo(
+    operation_id: String,
+    message: &str,
+) -> CommandResult<SessionRetentionUndoPayload> {
+    failed(
+        message,
+        SessionRetentionUndoPayload {
+            inspection: UndoInspection {
+                operation_id,
+                thread_id: String::new(),
+                status: UndoStatus::Unverified,
+                parts: Vec::new(),
+                can_undo: false,
+            },
+        },
+    )
+}
+
+#[tauri::command]
+pub async fn inspect_session_retention_undo(
+    request: SessionRetentionOperationRequest,
+) -> CommandResult<SessionRetentionUndoPayload> {
+    run_retention_operation(request, inspect_session_retention_undo_with_store).await
+}
+
+pub(super) fn inspect_session_retention_undo_with_store(
+    request: SessionRetentionOperationRequest,
+    home: &Path,
+    store: &RetentionStateStore,
+) -> CommandResult<SessionRetentionUndoPayload> {
+    match codex_plus_data::inspect_retention_undo(home, store, &request.operation_id) {
+        Ok(inspection) => ok("已检查撤销记录。", SessionRetentionUndoPayload { inspection }),
+        Err(error) => failed_retention_undo(
+            request.operation_id,
+            &format!("检查撤销记录失败：{error:#}"),
+        ),
+    }
+}
+
+#[tauri::command]
+pub async fn undo_session_retention(
+    request: SessionRetentionOperationRequest,
+) -> CommandResult<SessionRetentionUndoPayload> {
+    run_retention_operation(request, undo_session_retention_with_store).await
+}
+
+async fn run_retention_operation(
+    request: SessionRetentionOperationRequest,
+    operation: impl FnOnce(
+        SessionRetentionOperationRequest,
+        &Path,
+        &RetentionStateStore,
+    ) -> CommandResult<SessionRetentionUndoPayload>
+    + Send
+    + 'static,
+) -> CommandResult<SessionRetentionUndoPayload> {
+    let fallback = request.operation_id.clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        match RetentionStateStore::for_codex_home(&home) {
+            Ok(store) => operation(request, &home, &store),
+            Err(error) => failed_retention_undo(
+                request.operation_id,
+                &format!("无法读取撤销记录：{error:#}"),
+            ),
+        }
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => failed_retention_undo(fallback, &format!("会话撤销后台任务失败：{error}")),
+    }
+}
+
+pub(super) fn undo_session_retention_with_store(
+    request: SessionRetentionOperationRequest,
+    home: &Path,
+    store: &RetentionStateStore,
+) -> CommandResult<SessionRetentionUndoPayload> {
+    let _mutation = match session_retention::lock_session_mutation() {
+        Ok(guard) => guard,
+        Err(message) => return failed_retention_undo(request.operation_id, message),
+    };
+    match codex_plus_data::undo_retention_record(home, store, &request.operation_id) {
+        Ok(inspection) if inspection.status == UndoStatus::AlreadyRestored => {
+            ok("会话已恢复。", SessionRetentionUndoPayload { inspection })
+        }
+        Ok(inspection) => failed(
+            "未能确认会话完整恢复，请查看撤销记录。",
+            SessionRetentionUndoPayload { inspection },
+        ),
+        Err(error) => {
+            let message = format!("恢复会话失败：{error:#}");
+            // A failed write can leave an operation partially restored. Read back its real status.
+            match codex_plus_data::inspect_retention_undo(home, store, &request.operation_id) {
+                Ok(inspection) => failed(&message, SessionRetentionUndoPayload { inspection }),
+                Err(_) => failed_retention_undo(request.operation_id, &message),
+            }
+        }
     }
 }
 
@@ -6794,6 +6985,20 @@ pub async fn delete_local_sessions(
 fn delete_local_sessions_blocking(
     request: DeleteLocalSessionsRequest,
 ) -> CommandResult<DeleteLocalSessionsPayload> {
+    let _mutation = match session_retention::lock_session_mutation() {
+        Ok(guard) => guard,
+        Err(message) => {
+            return failed(
+                message,
+                DeleteLocalSessionsPayload {
+                    results: Vec::new(),
+                    succeeded: 0,
+                    failed: 0,
+                    undo_token: None,
+                },
+            );
+        }
+    };
     let mut seen = std::collections::HashSet::new();
     let mut results = Vec::new();
     let mut tokens = Vec::new();
@@ -6806,7 +7011,7 @@ fn delete_local_sessions_blocking(
         } else {
             session.title.clone()
         };
-        let result = delete_local_session_blocking(session);
+        let result = delete_local_session_under_guard(session);
         if let Some(token) = result.payload.undo_token.as_deref() {
             tokens.extend(
                 serde_json::from_str::<Vec<String>>(token)
@@ -6875,6 +7080,12 @@ pub async fn undo_delete_local_sessions(token: String) -> CommandResult<DeleteRe
 }
 
 fn undo_delete_local_sessions_blocking(token: &str) -> CommandResult<DeleteResult> {
+    let _mutation = match session_retention::lock_session_mutation() {
+        Ok(guard) => guard,
+        Err(message) => {
+            return failed_delete_result(message.into(), String::new(), Some(token.into()));
+        }
+    };
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
     let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
     let Some(primary) = db_paths.first().cloned() else {
@@ -6914,6 +7125,16 @@ fn undo_delete_local_sessions_blocking(token: &str) -> CommandResult<DeleteResul
 }
 
 fn delete_local_session_blocking(request: DeleteLocalSessionRequest) -> CommandResult<DeleteResult> {
+    let _mutation = match session_retention::lock_session_mutation() {
+        Ok(guard) => guard,
+        Err(message) => return failed_delete_result(message.into(), request.session_id, None),
+    };
+    delete_local_session_under_guard(request)
+}
+
+fn delete_local_session_under_guard(
+    request: DeleteLocalSessionRequest,
+) -> CommandResult<DeleteResult> {
     let session_id = request.session_id.trim();
     if session_id.is_empty() {
         return failed(
@@ -7003,6 +7224,10 @@ pub async fn archive_local_sessions(request: ArchiveLocalSessionsRequest) -> Com
 }
 
 fn archive_local_sessions_blocking(request: ArchiveLocalSessionsRequest) -> CommandResult<Value> {
+    let _mutation = match session_retention::lock_session_mutation() {
+        Ok(guard) => guard,
+        Err(message) => return failed(message, json!({ "succeeded": 0, "failed": 0 })),
+    };
     if request.sessions.is_empty() {
         return failed(
             "没有选择要归档的会话。",
@@ -7010,6 +7235,15 @@ fn archive_local_sessions_blocking(request: ArchiveLocalSessionsRequest) -> Comm
         );
     }
     let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let _lifecycle = match codex_plus_data::try_acquire_provider_sync_lifecycle_guard(Some(&home)) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return failed(
+                &format!("会话同步正在进行或锁不可用，未归档：{error}"),
+                json!({ "succeeded": 0, "failed": 0 }),
+            );
+        }
+    };
     let allowed_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home)
         .into_iter()
         .filter_map(|path| std::fs::canonicalize(path).ok())
@@ -15286,6 +15520,108 @@ base_url = "https://example.invalid/v1"
         assert_eq!(result.payload.source_rules_revision, session_source_rules_revision(&[]));
     }
 
+    #[test]
+    fn save_session_source_rules_reports_disabled_policies_only_for_match_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(temp.path().join("settings.json"));
+        let mut rule = session_source_test_rule();
+        let save = |rule: SessionSourceRule| {
+            save_session_source_rules_with_store(
+                SaveSessionSourceRulesRequest {
+                    rules: vec![rule],
+                    expected_revision: Some(store.revision().unwrap()),
+                },
+                &store,
+            )
+        };
+        assert_eq!(save(rule.clone()).status, "ok");
+        let policy = session_retention_test_policy();
+        store.save_session_retention_policy(policy.clone(), None).unwrap();
+        rule.label = "Renamed label".into();
+        let saved = save(rule.clone());
+        assert_eq!(saved.status, "ok", "{}", saved.message);
+        assert_eq!(serde_json::to_value(saved).unwrap()["disabledPolicyGroupKeys"], json!([]));
+        assert!(store.load().unwrap().session_retention_policies[0].enabled);
+
+        rule.value = "new-condition".into();
+        let saved = save(rule);
+        assert_eq!(saved.status, "ok", "{}", saved.message);
+        assert_eq!(serde_json::to_value(saved).unwrap()["disabledPolicyGroupKeys"], json!([policy.group_key]));
+        assert!(!store.load().unwrap().session_retention_policies[0].enabled);
+    }
+
+    fn session_retention_test_policy() -> SessionRetentionPolicy {
+        SessionRetentionPolicy {
+            group_key: codex_plus_core::session_sources::auto_group_key(Some("cli"), None),
+            enabled: true,
+            older_than_days: Some(7),
+            keep_latest_count: None,
+            include_archived: false,
+            approved_rules_digest: None,
+        }
+    }
+
+    #[test]
+    fn save_session_retention_policy_is_revisioned_and_only_updates_retention_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let initial = json!({
+            "enhancementsEnabled": true,
+            "codexAppDreamSkinEnabled": true,
+            "futureField": {"preserve": [1,2]}
+        });
+        fs::write(&path, initial.to_string()).unwrap();
+        let unrelated = ["config.toml", "model-catalog.json", "launch-status.json", "dream-skin.json"];
+        for name in unrelated {
+            fs::write(temp.path().join(name), name).unwrap();
+        }
+        let initial_revision = store.revision().unwrap();
+        let mut policy = session_retention_test_policy();
+        let request = serde_json::from_value(json!({
+            "policy": policy,
+            "expectedRevision": initial_revision,
+        })).unwrap();
+        let saved = save_session_retention_policy_with_store(request, &store);
+        assert_eq!(saved.status, "ok", "{}", saved.message);
+        assert!(saved.payload.policies[0].enabled);
+        assert!(saved.payload.policies[0].approved_rules_digest.is_some());
+        assert_eq!(serde_json::to_value(&saved).unwrap()["settingsRevision"], store.revision().unwrap());
+        let committed = fs::read(&path).unwrap();
+        let mut invalid = policy.clone();
+        invalid.older_than_days = Some(0);
+        for (policy, revision, reason) in [
+            (policy.clone(), initial_revision, "settings_revision_conflict"),
+            (invalid, saved.payload.settings_revision.clone(), "olderThanDays is out of range"),
+        ] {
+            let rejected = save_session_retention_policy_with_store(
+                SaveSessionRetentionPolicyRequest { policy, expected_revision: Some(revision) },
+                &store,
+            );
+            assert_eq!(rejected.status, "failed");
+            assert!(rejected.message.contains(reason), "{}", rejected.message);
+            assert_eq!(fs::read(&path).unwrap(), committed);
+        }
+        policy.enabled = false;
+        let disabled = save_session_retention_policy_with_store(
+            SaveSessionRetentionPolicyRequest {
+                policy,
+                expected_revision: Some(saved.payload.settings_revision),
+            },
+            &store,
+        );
+        assert_eq!(disabled.status, "ok", "{}", disabled.message);
+        assert!(!disabled.payload.policies[0].enabled);
+        assert_eq!(store.load().unwrap().session_retention_policies, disabled.payload.policies);
+        let mut after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        after.as_object_mut().unwrap().remove("sessionRetentionPolicies");
+        after.as_object_mut().unwrap().remove("_sessionRetentionApproval");
+        assert_eq!(after, initial);
+        for name in unrelated {
+            assert_eq!(fs::read_to_string(temp.path().join(name)).unwrap(), name);
+        }
+    }
+
     fn session_source_test_rule() -> SessionSourceRule {
         SessionSourceRule {
             field: codex_plus_core::session_sources::SessionSourceRuleField::Originator,
@@ -15524,7 +15860,7 @@ base_url = "https://example.invalid/v1"
     }
 
     #[test]
-    fn batch_delete_reports_each_session_and_one_token_undoes_them_all() {
+    fn session_retention_batch_delete_reports_each_session_and_one_token_undoes_them_all() {
         let _codex_home_guard = lock_codex_home_for_test();
         let temp = tempfile::tempdir().unwrap();
         let previous_codex_home = std::env::var_os("CODEX_HOME");

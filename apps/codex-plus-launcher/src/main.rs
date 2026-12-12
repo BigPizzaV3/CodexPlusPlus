@@ -1701,12 +1701,14 @@ impl BridgeDataService for LauncherDataService {
         session.require_local_delete()?;
         let db_paths = self.candidate_db_paths();
         let backup_store = codex_plus_data::BackupStore::new(self.backup_dir.clone());
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
         tokio::task::spawn_blocking(move || {
+            // 数据层入口持有共享生命周期锁，覆盖备份、删除以及索引回退。
             codex_plus_data::delete_local_from_paths(
                 db_paths,
                 backup_store,
                 &session,
-                Some(&codex_plus_core::codex_sqlite::default_codex_home_dir()),
+                Some(&home),
             )
         })
         .await
@@ -1715,6 +1717,7 @@ impl BridgeDataService for LauncherDataService {
 
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult> {
         let adapter = self.storage_adapter();
+        // 同一个数据层入口持锁并在写入前登记所有备份的恢复保护。
         tokio::task::spawn_blocking(move || adapter.undo(&undo_token))
             .await
             .map_err(|error| anyhow::anyhow!("undo task failed: {error}"))

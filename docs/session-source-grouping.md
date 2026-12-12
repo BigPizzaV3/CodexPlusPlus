@@ -9,25 +9,37 @@
 
 ## 动态设置登记
 
-`sessionSourceRules` 是动态规则数组，不能用 `enhancement-settings.json` 现有 `items[].control` 的布尔或单选控件表达。清单新增可选 `dataSettings`，以 `surface: "manager"` 和 `editor: "sessionSourceRules"` 登记管理器专用的规则抽屉及其文案。`items`、`builtins` 和 Codex 注入页的控件契约不变；不加虚设的总开关，也不引入通用表单引擎。
+`sessionSourceRules` 和 `sessionRetentionPolicies` 是动态数组，分别在 `enhancement-settings.json` 的 `dataSettings` 登记管理器专用抽屉及双语文案。`groups`、`items`、`builtins` 和 Codex 注入页的控件契约不变；没有自动清理总开关。
 
-## PR 2：未来工作，尚未验证
+## PR 2：本地会话自动清理
 
-PR 1 不包含任何自动清理、清理定时器、保留配置或后台删除，也不预留开关或运行态。PR 2 在 PR 1 合入后再设计：仅限本地 Codex，每组独立启用且默认关闭；可按时间或数量筛选清理候选，两者同时配置时取 AND；默认不含归档，未知来源默认不自动清理。候选集合不取自当前搜索或当前页；不绕过保护、备份和撤销。
+- 管理器的「会话自动清理」与「会话来源分组规则」并列。仅支持本地 Codex，按来源组独立启用，默认关闭、不含归档。未知来源不可配置。至少设置一项条件才能启用：早于指定天数（1–36500）或不在最近 N 个内（1–1000000）。两项同时设置取 AND；保留数量不是硬性上限。候选从本地数据库计算，不受当前搜索、筛选或分页限制。
+- 保存策略仅更新 Codex++ 设置，相同版本内由后端登记对当前规则匹配条件的批准。只改规则标签不影响批准；匹配条件变更会停用受影响的策略并移除孤立规则组策略，管理器会提示重新确认。版本冲突时不覆盖已保存设置，保留草稿。
+- 后台轮次默认在管理器启动约 2 分钟后开始尝试，随后约每小时尝试一次；无启用策略时不扫描。只在能够验证原生 `thread-writer-locks/.coordination.lock` 协议和候选会话锁、Codex 全局空闲及会话变更互斥时清理。不创建缺失的原生协议锁；探测失败、写入冲突或数据不明时延期或跳过。删除前复查设置版本、来源、归档状态及目标完整性。
+- 跨主机和跨库均默认拒绝不明确的目标：远端或未核实主机记录、非本地或不安全路径不处理；同一会话 ID 的跨库副本来源、归档状态或完整性有冲突时跳过，不以列表显示的一份为准。恢复只接受记录关联的可核实 Codex home、数据库及备份，不接受前端提供路径或 token。
+- 清理前核实空间与批次预算，并创建可审计的备份和持久操作记录。备份失败不继续对应删除；净磁盘空间不会立即等量释放。重启时核对中断记录，跨库清理或恢复不承诺全局原子，部分结果与状态读取失败会单独显示。撤销只根据实际备份、冲突与目标检查，不根据备份年龄猜测。已恢复会话跨重启保护 7 天；未确认完成的恢复继续受保护。手动删除与原有撤销入口不变。
 
-| 待验证阻塞 | PR 2 验收条件 |
-|---|---|
-| P2-B1 活跃与并发 | 覆盖 Desktop、CLI、exec、App Server、长工具调用、暂停和跨客户端续接；删除前复查，无法确认则跳过或延期。 |
-| P2-B2 持久撤销与中断 | 复用 token / `BackupStore`，逐次持久记录实际改动的恢复信息；验证备份发布、数据库删除和状态记录之间的崩溃恢复。 |
-| P2-B3 备份与空间 | 按实际字节数和可用空间判断；失败时早停或跳过，不绕过备份，不承诺立即净释放空间。 |
-| P2-B4 撤销可用性与部分恢复 | 检查实际 manifest / blob，覆盖合并 token 缺项、恢复冲突和跨库部分恢复；不承诺全局原子。 |
-| P2-B5 规则和来源变化 | 执行前重读原值、策略和归档状态；跨库同 ID 来源冲突不能用列表胜出记录授权删除；规则覆盖变化须重新确认或停用。 |
-| P2-B6 撤销后再删除 | 为已恢复会话保留跨重启的最小排除或暂停状态，避免下一轮立即再次删除。 |
-| P2-B7 生命周期与手动操作竞争 | 验证手动删除、恢复、定时轮次、退出及重入的互斥；候选已不存在时应跳过，不进入侧栏或索引清理路径。 |
+### PR 2 验证命令
+
+从仓库根目录运行（Windows 使用 VS 2026 x64 开发环境）：
+
+```sh
+cargo test -p codex-plus-core --test all settings_catalog
+cargo test -p codex-plus-core --test all session_retention
+cargo test -p codex-plus-data session_retention
+cargo test -p codex-plus-manager --lib session_retention
+git diff --check
+```
+
+在 `apps/codex-plus-manager` 运行：
+
+```sh
+node --test --test-isolation=none src/session-management.test.ts src/enhancement-settings.test.ts src/i18n-appended.test.ts src/session-delete-runtime.test.ts
+npm run check
+npm run vite:build
+```
 
 ## PR 1 验证命令
-
-以下为评审第 5.2 节的待执行命令，本次文档任务未执行，不代表测试通过。从仓库根目录运行：
 
 ```sh
 cargo test -p codex-plus-core --test all session_sources::

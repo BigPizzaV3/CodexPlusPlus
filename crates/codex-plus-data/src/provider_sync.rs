@@ -3634,6 +3634,212 @@ pub fn snapshot_thread_sidebar_references(
     }))
 }
 
+// The checked core discovery probes all SQLite files, but returns only session DBs.
+// Catalog-only DBs in the same roots must also participate in the host veto.
+pub(crate) fn retention_sidebar_paths(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use crate::retention_state::checked_entry;
+    let mut roots = vec![home.to_path_buf()];
+    if let Some(value) = std::env::var_os("CODEX_SQLITE_HOME") {
+        let value = value.to_str().ok_or_else(|| anyhow::anyhow!("invalid CODEX_SQLITE_HOME"))?.trim();
+        if !value.is_empty() {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    let config = home.join("config.toml");
+    if checked_entry(&config, false)?.is_some() {
+        let text = fs::read_to_string(config)?;
+        let config: toml::Value = text.trim_start_matches('\u{feff}').parse()?;
+        if let Some(value) = config.get("sqlite_home") {
+            roots.push(PathBuf::from(value.as_str().ok_or_else(|| anyhow::anyhow!("invalid sqlite_home"))?));
+        }
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for root in roots {
+        for dir in [root.clone(), root.join("sqlite")] {
+            if checked_entry(&dir, true)?.is_none() {
+                anyhow::ensure!(dir != root, "SQLite root disappeared");
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    ["db", "sqlite", "sqlite3"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+                }) {
+                    anyhow::ensure!(checked_entry(&path, false)?.is_some(), "SQLite database disappeared");
+                    for sidecar in codex_plus_core::codex_sqlite::codex_sqlite_sidecar_paths(&path) {
+                        checked_entry(&sidecar, false)?;
+                    }
+                    paths.insert(fs::canonicalize(path)?);
+                }
+            }
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn verified_sidebar_host(db: &Connection, host_id: &str) -> anyhow::Result<bool> {
+    let columns = table_columns(db, "local_thread_catalog_hosts")?;
+    if host_id.trim().is_empty() || !columns.contains("host_id") {
+        return Ok(false);
+    }
+    let scope = if columns.contains("host_kind") {
+        " AND lower(host_kind) = 'local'"
+    } else if host_id == "local" {
+        ""
+    } else {
+        return Ok(false);
+    };
+    let count: bool = db.query_row(
+        &format!("SELECT count(*) = 1 AND sum(CASE WHEN 1 = 1{scope} THEN 1 ELSE 0 END) = 1
+                  FROM local_thread_catalog_hosts WHERE host_id = ?1"),
+        [host_id],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+fn retention_catalog_rows(
+    db: &Connection,
+    table: &str,
+    thread_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let columns = table_columns(db, table)?;
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(columns.contains("thread_id"), "unverified sidebar schema");
+    let rows = crate::storage::select_retention_dicts(
+        db,
+        &format!("SELECT * FROM {table} WHERE thread_id IN (?1, ?2)"),
+        &[&thread_id, &format!("local:{thread_id}")],
+    )?;
+    for row in &rows {
+        let Some(host_id) = row["host_id"].as_str() else {
+            anyhow::bail!("sidebar_host_unverified");
+        };
+        anyhow::ensure!(
+            row["thread_id"].as_str() == Some(thread_id) && verified_sidebar_host(db, host_id)?,
+            "sidebar_host_unverified"
+        );
+    }
+    Ok(rows)
+}
+
+pub(crate) fn snapshot_local_retention_sidebar(
+    home: &Path,
+    paths: &[PathBuf],
+    thread_id: &str,
+) -> anyhow::Result<Value> {
+    let path = home.join(".codex-global-state.json");
+    if crate::retention_state::checked_entry(&path, false)?.is_some() {
+        let state: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let root = state.as_object().ok_or_else(|| anyhow::anyhow!("invalid global sidebar state"))?;
+        let check_key = |key: &str| {
+            let decoded = key.replace("%3A", ":").replace("%3a", ":");
+            anyhow::ensure!(
+                !decoded.strip_suffix(thread_id).is_some_and(|prefix| prefix.ends_with(':'))
+                    || thread_key_matches(key, thread_id) || sidebar_atom_key_matches(key, thread_id),
+                "sidebar_host_unverified"
+            );
+            Ok(())
+        };
+        if let Some(ids) = root.get("projectless-thread-ids") {
+            for id in ids.as_array().ok_or_else(|| anyhow::anyhow!("invalid projectless thread list"))? {
+                check_key(id.as_str().ok_or_else(|| anyhow::anyhow!("invalid projectless thread ID"))?)?;
+            }
+        }
+        for name in ["thread-projectless-output-directories", "thread-workspace-root-hints",
+            "thread-writable-roots", "electron-persisted-atom-state"] {
+            if let Some(value) = root.get(name) {
+                for key in value.as_object().ok_or_else(|| anyhow::anyhow!("invalid global sidebar map"))?.keys() {
+                    check_key(key)?;
+                }
+            }
+        }
+    }
+    let mut catalog = Vec::new();
+    for path in paths {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        for table in SIDEBAR_CATALOG_TABLES {
+            let rows = retention_catalog_rows(&db, table, thread_id)?;
+            if !rows.is_empty() {
+                catalog.push(json!({"db_path": path, "table": table, "rows": rows}));
+            }
+        }
+    }
+    let global = snapshot_thread_from_global_state(home, thread_id)?;
+    if let Some(ids) = global["projectless-thread-ids"].as_array() {
+        anyhow::ensure!(
+            ids.iter().map(|id| id.as_str().unwrap()).collect::<HashSet<_>>().len() == ids.len(),
+            "duplicate sidebar references cannot be restored exactly"
+        );
+    }
+    Ok(json!({"thread_id": thread_id, "local_only": true,
+        "global_state": global, "catalog": catalog}))
+}
+
+pub(crate) fn remove_local_retention_sidebar(
+    home: &Path,
+    paths: &[PathBuf],
+    thread_id: &str,
+    expected: &Value,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        &snapshot_local_retention_sidebar(home, paths, thread_id)? == expected,
+        "sidebar changed before retention cleanup"
+    );
+    for path in paths {
+        let entries = expected["catalog"].as_array().unwrap().iter().filter(|entry| {
+            entry["db_path"].as_str().is_some_and(|p| Path::new(p) == path)
+        }).collect::<Vec<_>>();
+        if entries.is_empty() {
+            continue;
+        }
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before: usize = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        let mut removed = 0;
+        for entry in entries {
+            let table = entry["table"].as_str().unwrap();
+            let rows = retention_catalog_rows(&tx, table, thread_id)?;
+            anyhow::ensure!(entry["rows"] == json!(rows), "sidebar catalog changed before cleanup");
+            let mut hosts = std::collections::BTreeMap::new();
+            for row in &rows {
+                *hosts.entry(row["host_id"].as_str().unwrap()).or_insert(0) += 1;
+            }
+            for (host, count) in hosts {
+                let affected = tx.execute(
+                    &format!("DELETE FROM {table} WHERE thread_id = ?1 AND host_id = ?2"),
+                    [thread_id, host],
+                )?;
+                anyhow::ensure!(affected == count, "sidebar catalog delete conflict");
+                removed += affected;
+            }
+        }
+        let after: usize = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
+        anyhow::ensure!(after - before == removed, "unexpected sidebar catalog delete side effects");
+        let metadata_columns = table_columns(&tx, "local_thread_catalog_metadata")?;
+        update_local_catalog_metadata(&tx, &metadata_columns, removed)?;
+        tx.commit()?;
+    }
+    remove_thread_from_global_state(home, thread_id)?;
+    crate::retention_state::checked_entry(&thread_tombstone_path(home), false)?;
+    record_thread_tombstone(home, thread_id)?;
+    Ok(())
+}
+
+fn snapshot_catalog_paths(home: &Path, snapshot: &Value) -> anyhow::Result<HashSet<PathBuf>> {
+    if snapshot["local_only"] == true {
+        codex_plus_core::codex_sqlite::checked_session_db_paths_from_home(home)?;
+        Ok(retention_sidebar_paths(home)?.into_iter().collect())
+    } else {
+        sidebar_catalog_db_paths(home)
+    }
+}
+
 /// Restore a previously captured sidebar snapshot. Existing values are kept so
 /// an undo cannot overwrite changes made after deletion.
 pub fn restore_thread_sidebar_references(
@@ -3671,7 +3877,7 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
         let entries = catalog
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("sidebar snapshot catalog must be an array"))?;
-        let allowed_paths = sidebar_catalog_db_paths(codex_home)?;
+        let allowed_paths = snapshot_catalog_paths(codex_home, snapshot)?;
         for entry in entries {
             let table = entry
                 .get("table")
@@ -3693,6 +3899,11 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                 .get("rows")
                 .and_then(Value::as_array)
                 .ok_or_else(|| anyhow::anyhow!("sidebar catalog entry rows must be an array"))?;
+            let strict_db = if snapshot["local_only"] == true {
+                Some(Connection::open_with_flags(&canonical, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?)
+            } else {
+                None
+            };
             for row in rows {
                 let row_id = row
                     .get("thread_id")
@@ -3700,6 +3911,15 @@ pub fn validate_thread_sidebar_snapshot(codex_home: &Path, snapshot: &Value) -> 
                     .ok_or_else(|| anyhow::anyhow!("sidebar catalog row is missing thread_id"))?;
                 if row_id != thread_id {
                     anyhow::bail!("sidebar catalog row thread_id does not match snapshot");
+                }
+                if let Some(db) = &strict_db {
+                    let host = row["host_id"].as_str().ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
+                    let columns = table_columns(db, table)?;
+                    anyhow::ensure!(
+                        columns.contains("host_id") && columns.contains("thread_id") && verified_sidebar_host(db, host)?
+                            && row.as_object().is_some_and(|row| row.keys().all(|key| columns.contains(key))),
+                        "sidebar restore scope is no longer verified"
+                    );
                 }
             }
         }
@@ -3894,7 +4114,7 @@ fn restore_thread_to_catalog_dbs(
     let Some(entries) = snapshot.get("catalog").and_then(Value::as_array) else {
         return Ok(0);
     };
-    let allowed_paths = sidebar_catalog_db_paths(codex_home)?;
+    let allowed_paths = snapshot_catalog_paths(codex_home, snapshot)?;
     let mut restored_total = 0usize;
     for entry in entries {
         let path = PathBuf::from(entry["db_path"].as_str().unwrap_or_default());
@@ -3918,7 +4138,13 @@ fn restore_thread_to_catalog_dbs(
         let mut restored = 0usize;
         for row in rows {
             if let Some(row) = row.as_object() {
-                restored += insert_row_ignore(&tx, table, row)?;
+                if snapshot["local_only"] == true {
+                    let host = row.get("host_id").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("sidebar_host_unverified"))?;
+                    anyhow::ensure!(verified_sidebar_host(&tx, host)?, "sidebar_host_unverified");
+                }
+                let inserted = insert_row_ignore(&tx, table, row)?;
+                anyhow::ensure!(snapshot["local_only"] != true || inserted == 1, "sidebar restore conflict");
+                restored += inserted;
             }
         }
         if restored > 0 {

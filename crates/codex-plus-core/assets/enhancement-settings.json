@@ -709,6 +709,16 @@
       "descriptionEn": "Match and name session groups by exact native Codex Source or Originator values; stored only in Codex++ settings without modifying original session metadata.",
       "surface": "manager",
       "editor": "sessionSourceRules"
+    },
+    {
+      "key": "sessionRetentionPolicies",
+      "group": "chat",
+      "title": "会话自动清理",
+      "description": "按来源组分别设置本地 Codex 会话的保留条件，默认关闭。清理前创建可撤销备份。",
+      "titleEn": "Automatic session cleanup",
+      "descriptionEn": "Set retention conditions for each local Codex session source group. Disabled by default. A backup is created before cleanup.",
+      "surface": "manager",
+      "editor": "sessionRetentionPolicies"
     }
   ]
 }

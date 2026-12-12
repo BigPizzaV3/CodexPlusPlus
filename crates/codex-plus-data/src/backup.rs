@@ -1,6 +1,12 @@
-use anyhow::Context;
+use crate::retention_state::{
+    RetentionStateStore, UndoStatus, checked_entry, metadata_is_link, private_lock,
+    valid_normalized_id,
+};
+use anyhow::{Context, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,14 +25,25 @@ const BACKUP_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 pub struct BackupStore {
     root: PathBuf,
     file_byte_limit: Option<u64>,
+    codex_home: Option<PathBuf>,
     #[cfg(test)]
     fail_before_manifest: bool,
 }
 
-#[derive(Debug)]
-pub(crate) struct BackupFileSource {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFileSource {
     pub path: PathBuf,
     pub original_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupTokenInspection {
+    pub token: String,
+    pub db_path: Option<String>,
+    pub session_id: Option<String>,
+    pub status: UndoStatus,
+    pub reason: Option<String>,
 }
 
 struct PendingBackupFiles {
@@ -49,9 +66,23 @@ impl BackupStore {
         Self {
             root: root.into(),
             file_byte_limit: None,
+            codex_home: None,
             #[cfg(test)]
             fail_before_manifest: false,
         }
+    }
+
+    pub(crate) fn in_codex_home(mut self, home: &Path) -> Self {
+        self.codex_home = Some(home.to_path_buf());
+        self
+    }
+
+    pub(crate) fn lock_writes(&self) -> anyhow::Result<File> {
+        private_lock(&self.root.join(".session-backups.lock"))
+    }
+
+    pub(crate) fn retention_state(&self, home: &Path) -> anyhow::Result<RetentionStateStore> {
+        RetentionStateStore::in_backup_dir(&self.root, home)
     }
 
     /// 默认保留原有撤销能力；显式预算超限时拒绝删除，不自动清理历史备份。
@@ -75,17 +106,74 @@ impl BackupStore {
         &self,
         session_id: &str,
         source_db: &Path,
-        mut tables: Value,
+        tables: Value,
         files: &[BackupFileSource],
     ) -> anyhow::Result<(String, Vec<Value>)> {
+        let token = self.reserve_token();
+        let _guard = self.lock_writes()?;
+        let result = self.publish(&token, session_id, source_db, tables, files, false)?;
+        self.prune_for_manual_write(&token);
+        Ok(result)
+    }
+
+    pub fn reserve_token(&self) -> String {
         let epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let token = format!("{epoch}-{}", Uuid::new_v4().simple());
-        private_directory(&self.root, false).with_context(|| {
-            format!("failed to create backup directory {}", self.root.display())
-        })?;
+        format!("{epoch}-{}", Uuid::new_v4().simple())
+    }
+
+    pub fn write_backup_with_reserved_token(
+        &self,
+        token: &str,
+        session_id: &str,
+        source_db: &Path,
+        tables: Value,
+        files: &[BackupFileSource],
+    ) -> anyhow::Result<(String, Vec<Value>)> {
+        let guard = self.lock_writes()?;
+        let result = self.publish_reserved(&guard, token, session_id, source_db, tables, files)?;
+        self.prune_for_manual_write(token);
+        Ok(result)
+    }
+
+    fn prune_for_manual_write(&self, token: &str) {
+        let _ = self.prune_retained_backups(Some(token), || {
+            if checked_entry(&self.root.join("session-retention.json"), false)?.is_none() {
+                return Ok(HashSet::new());
+            }
+            let home = self.codex_home.clone().unwrap_or_else(
+                codex_plus_core::codex_sqlite::default_codex_home_dir,
+            );
+            self.retention_state(&home)?.protected_backup_tokens()
+        });
+    }
+
+    pub(crate) fn publish_reserved(
+        &self,
+        _guard: &File,
+        token: &str,
+        session_id: &str,
+        source_db: &Path,
+        tables: Value,
+        files: &[BackupFileSource],
+    ) -> anyhow::Result<(String, Vec<Value>)> {
+        self.publish(token, session_id, source_db, tables, files, true)
+    }
+
+    fn publish(
+        &self,
+        token: &str,
+        session_id: &str,
+        source_db: &Path,
+        mut tables: Value,
+        files: &[BackupFileSource],
+        reserved: bool,
+    ) -> anyhow::Result<(String, Vec<Value>)> {
+        ensure!(backup_token_epoch(token).is_some(), "invalid reserved backup token");
+        let manifest = self.path_for(token);
+        ensure!(checked_entry(&manifest, false)?.is_none(), "backup token already published");
         let estimated = files
             .iter()
             .try_fold(0_u64, |size, file| -> anyhow::Result<u64> {
@@ -155,17 +243,30 @@ impl BackupStore {
         }
         let payload = json!({"version": 2, "token": token, "session_id": session_id, "source_db": source_db, "tables": tables});
         // blob 完整并持久化后再发布 manifest；调用方只有拿到 token 才可删除数据库行。
-        private_atomic_write(
-            &self.path_for(&token),
-            &serde_json::to_vec_pretty(&payload)?,
-        )?;
-        pending.committed = true;
-        sync_file(&self.path_for(&token))?;
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        if reserved {
+            let staging = self.root.join(format!(".manifest-{}", Uuid::new_v4().simple()));
+            let mut output = new_private_file(&staging)?;
+            let publication = (|| -> anyhow::Result<()> {
+                output.write_all(&bytes)?;
+                output.sync_all()?;
+                drop(output);
+                fs::hard_link(&staging, &manifest).context("cannot publish reserved backup")?;
+                pending.committed = true;
+                sync_directory(&self.root)?;
+                Ok(())
+            })();
+            let _ = fs::remove_file(&staging);
+            publication?;
+        } else {
+            private_atomic_write(&manifest, &bytes)?;
+            pending.committed = true;
+            sync_file(&manifest)?;
+        }
         // 删除会话的撤销只发生在删除之后，旧备份没有长期价值；但历史上这里
         // 从不清理，单份会话备份含全部消息时可以到 GB 级（issue #2544）。
         // 清理失败不影响本次备份：调用方已拿到可用 token。
-        let _ = self.prune_retained_backups(&token);
-        Ok((token, entries))
+        Ok((token.to_owned(), entries))
     }
 
     /// 回收旧的会话备份（manifest + blob 目录）。
@@ -176,7 +277,12 @@ impl BackupStore {
     /// - 刚写出的 `current` 永远保留；其余只有既不在最新 N 份、又超过保留时长才删除。
     ///
     /// 逐条删除而不 `remove_dir_all`：目录里若混入了别的条目，不应连带删除。
-    fn prune_retained_backups(&self, current: &str) -> anyhow::Result<()> {
+    pub(crate) fn prune_retained_backups(
+        &self,
+        current: Option<&str>,
+        load_protected: impl FnOnce() -> anyhow::Result<HashSet<String>>,
+    ) -> anyhow::Result<()> {
+        let protected = load_protected()?;
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Ok(());
         };
@@ -190,7 +296,7 @@ impl BackupStore {
                 let name = entry.file_name().to_string_lossy().to_string();
                 let token = name.strip_suffix(".json")?;
                 let epoch = backup_token_epoch(token)?;
-                (token != current).then(|| (epoch, token.to_string()))
+                (Some(token) != current).then(|| (epoch, token.to_string()))
             })
             .collect();
         if manifests.len() < RETAINED_BACKUP_MANIFESTS {
@@ -202,12 +308,13 @@ impl BackupStore {
             .as_secs();
         manifests.sort_by(|left, right| right.0.cmp(&left.0));
         // current 占用一个保留名额。
-        for (epoch, token) in manifests.into_iter().skip(RETAINED_BACKUP_MANIFESTS - 1) {
-            if now.saturating_sub(epoch) < BACKUP_RETENTION_SECS {
+        for (epoch, token) in manifests.into_iter().skip(RETAINED_BACKUP_MANIFESTS - usize::from(current.is_some())) {
+            if protected.contains(&token) || now.saturating_sub(epoch) < BACKUP_RETENTION_SECS {
                 continue;
             }
-            let _ = fs::remove_file(self.path_for(&token));
-            remove_backup_blob_directory(&self.root, &token);
+            if fs::remove_file(self.path_for(&token)).is_ok() {
+                remove_backup_blob_directory(&self.root, &token);
+            }
         }
         Ok(())
     }
@@ -216,6 +323,74 @@ impl BackupStore {
         let text = fs::read_to_string(self.path_for(token))
             .with_context(|| format!("Backup token not found: {token}"))?;
         Ok(serde_json::from_str(&text)?)
+    }
+
+    pub fn inspect_backup_token(
+        &self,
+        token: &str,
+        allowed_db_paths: &[PathBuf],
+    ) -> BackupTokenInspection {
+        self.inspect_manifest(token, allowed_db_paths).0
+    }
+
+    pub(crate) fn inspect_manifest(
+        &self,
+        token: &str,
+        allowed_db_paths: &[PathBuf],
+    ) -> (BackupTokenInspection, Option<Value>) {
+        let mut part = BackupTokenInspection {
+            token: token.into(),
+            db_path: None,
+            session_id: None,
+            status: UndoStatus::Corrupt,
+            reason: None,
+        };
+        let read = (|| -> anyhow::Result<Option<Value>> {
+            ensure!(backup_token_epoch(token).is_some(), "invalid backup token");
+            let path = self.path_for(token);
+            if checked_entry(&path, false)?.is_none() {
+                return Ok(None);
+            }
+            let backup: Value = serde_json::from_slice(&fs::read(path)?)?;
+            ensure!(matches!(backup["version"].as_u64(), Some(1 | 2)), "unsupported backup version");
+            ensure!(backup["token"].as_str() == Some(token), "backup token does not match manifest");
+            let session_id = backup["session_id"].as_str().context("missing backup session ID")?;
+            ensure!(
+                valid_normalized_id(session_id.strip_prefix("local:").unwrap_or(session_id)),
+                "invalid backup session ID"
+            );
+            part.session_id = Some(session_id.into());
+            let db_path = PathBuf::from(backup["source_db"].as_str().context("missing backup DB path")?);
+            part.db_path = db_path.to_str().map(str::to_owned);
+            ensure!(
+                db_path.is_absolute() && checked_entry(&db_path, false)?.is_some()
+                    && allowed_db_paths.iter().any(|path| path == &db_path),
+                "backup database is missing or not allowed"
+            );
+            crate::storage::validate_restore_backup(&backup)?;
+            if let Some(files) = backup["tables"]["__files"].as_array() {
+                for file in files {
+                    ensure!(backup["version"] != 2 || file.get("content_b64").is_none(), "version 2 requires a hashed blob");
+                    self.validate_file_backup(token, file)?;
+                }
+            }
+            Ok(Some(backup))
+        })();
+        match read {
+            Ok(Some(backup)) => {
+                part.status = UndoStatus::Available;
+                (part, Some(backup))
+            }
+            Ok(None) => {
+                part.status = UndoStatus::Missing;
+                part.reason = Some("backup manifest is missing".into());
+                (part, None)
+            }
+            Err(err) => {
+                part.reason = Some(err.to_string());
+                (part, None)
+            }
+        }
     }
 
     pub fn path_for(&self, token: &str) -> PathBuf {
@@ -250,8 +425,8 @@ impl BackupStore {
         }
         let directory = self.root.join(format!("{token}.files"));
         let path = self.root.join(relative);
-        if fs::symlink_metadata(&directory)?.file_type().is_symlink()
-            || fs::symlink_metadata(&path)?.file_type().is_symlink()
+        if checked_entry(&directory, true)?.is_none()
+            || checked_entry(&path, false)?.is_none()
         {
             anyhow::bail!("blob symlinks are not supported");
         }
@@ -421,6 +596,41 @@ pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) struct RolloutFileIdentity {
+    key: (u64, u64),
+    pub bytes: u64,
+    pub links: u64,
+}
+
+pub(crate) fn rollout_file_identity(path: &Path) -> anyhow::Result<RolloutFileIdentity> {
+    checked_entry(path, false)?.context("rollout file disappeared")?;
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && !metadata_is_link(&metadata), "invalid rollout file");
+    #[cfg(unix)]
+    let (key, links) = {
+        use std::os::unix::fs::MetadataExt;
+        ((metadata.dev(), metadata.ino()), metadata.nlink())
+    };
+    #[cfg(windows)]
+    let (key, links) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+        (
+            (u64::from(info.dwVolumeSerialNumber), u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)),
+            u64::from(info.nNumberOfLinks),
+        )
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (key, links) = anyhow::bail!("rollout identity is unsupported on this platform");
+    Ok(RolloutFileIdentity { key, bytes: metadata.len(), links })
+}
+
 fn copy_hashed(
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -450,9 +660,11 @@ fn hash_file(path: &Path) -> anyhow::Result<(u64, String)> {
 }
 
 /// 解析 `write_backup_with_files` 生成的 token：`{epoch}-{uuid 简写}`。
-fn backup_token_epoch(token: &str) -> Option<u64> {
+pub(crate) fn backup_token_epoch(token: &str) -> Option<u64> {
     let (epoch, id) = token.split_once('-')?;
-    if id.len() != 32 || !id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if epoch.is_empty() || !epoch.bytes().all(|ch| ch.is_ascii_digit())
+        || id.len() != 32 || !id.bytes().all(|ch| ch.is_ascii_hexdigit())
+    {
         return None;
     }
     epoch.parse().ok()
@@ -464,7 +676,7 @@ fn remove_backup_blob_directory(root: &Path, token: &str) {
     let Ok(metadata) = fs::symlink_metadata(&directory) else {
         return;
     };
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || metadata_is_link(&metadata) {
         return;
     }
     if let Ok(entries) = fs::read_dir(&directory) {
@@ -475,6 +687,62 @@ fn remove_backup_blob_directory(root: &Path, token: &str) {
         }
     }
     let _ = fs::remove_dir(&directory);
+}
+
+/// Includes manifest payloads and slack for atomic writes and SQLite journals.
+/// Each part contains its DB, tables (including index/sidebar), and rollout files.
+pub fn preflight_retention_disk_space(
+    backup_root: &Path,
+    parts: &[(PathBuf, Value, Vec<BackupFileSource>)],
+    additional_db_paths: &[PathBuf],
+) -> anyhow::Result<u64> {
+    const MIN_HEADROOM: u64 = 64 * 1024 * 1024;
+    checked_entry(backup_root, true)?.context("retention backup directory is missing")?;
+    let mut needed = 0_u64;
+    let mut files = HashSet::new();
+    let mut dbs = BTreeSet::new();
+    for (db, tables, rollouts) in parts {
+        dbs.insert(db.as_path());
+        let mut metadata = Vec::new();
+        for rollout in rollouts {
+            let identity = rollout_file_identity(&rollout.path)?;
+            let size = identity.bytes;
+            if files.insert(identity.key) {
+                needed = needed.checked_add(size).context("backup size overflow")?;
+            }
+            metadata.push(json!({
+                "path": rollout.path, "source_path": rollout.original_path,
+                "size_bytes": size, "sha256": "f".repeat(64), "unix_mode": u32::MAX,
+                "blob_ref": format!("{}-{}.files/{}.blob", u64::MAX, "f".repeat(32), "f".repeat(32))
+            }));
+        }
+        let mut tables = tables.as_object().context("backup tables must be an object")?.clone();
+        tables.insert("__files".into(), json!(metadata));
+        let tables = Value::Object(tables);
+        let id = tables["threads"][0]["id"].as_str().context("missing retention thread ID")?;
+        let manifest = json!({"version": 2, "token": "f".repeat(53), "source_db": db,
+            "session_id": id, "tables": tables});
+        needed = needed.checked_add(serde_json::to_vec_pretty(&manifest)?.len() as u64)
+            .context("backup size overflow")?;
+    }
+    dbs.extend(additional_db_paths.iter().map(PathBuf::as_path));
+    // Sum worst-case journal sizes even if the databases span multiple volumes.
+    let synced = dbs.iter().try_fold(0_u64, |sum, path| {
+        let size = checked_entry(path, false)?.context("source database disappeared")?.len();
+        sum.checked_add(size).context("database space overflow")
+    })?;
+    let backup_headroom = needed.checked_add(MIN_HEADROOM.max(needed / 10))
+        .and_then(|bytes| bytes.checked_add(synced)).context("backup space overflow")?;
+    ensure!(fs2::available_space(backup_root)? >= backup_headroom, "insufficient backup disk space");
+    let db_headroom = needed.checked_add(synced).and_then(|bytes| bytes.checked_add(MIN_HEADROOM))
+        .context("database space overflow")?;
+    for db in dbs {
+        ensure!(
+            fs2::available_space(db.parent().context("database has no parent directory")?)? >= db_headroom,
+            "insufficient SQLite volume headroom"
+        );
+    }
+    Ok(needed)
 }
 
 #[cfg(test)]
@@ -557,6 +825,9 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"synthetic source");
         for entry in fs::read_dir(&root).unwrap() {
             let path = entry.unwrap().path();
+            if path.file_name().unwrap() == ".session-backups.lock" {
+                continue;
+            }
             assert!(path.is_dir());
             assert_eq!(fs::read_dir(path).unwrap().count(), 0);
         }
@@ -640,5 +911,98 @@ mod tests {
         }
         let token = store.write_backup("fixture", Path::new("fake.db"), json!({})).unwrap();
         assert!(store.read_backup(&token).is_ok());
+    }
+
+    #[test]
+    fn reserved_backup_is_no_replace_and_inspection_detects_blob_corruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BackupStore::new(temp.path().join("backups"));
+        let path = temp.path().join("rollout.jsonl");
+        let db = temp.path().join("state.sqlite");
+        fs::write(&path, b"source").unwrap();
+        fs::write(&db, b"fixture database").unwrap();
+        let token = store.reserve_token();
+        let args = [BackupFileSource { path: path.clone(), original_path: path.to_str().unwrap().into() }];
+        let tables = json!({"threads":[{"id":"test","rollout_path":path}]});
+        let (_, entries) = store.write_backup_with_reserved_token(&token, "test", &db, tables.clone(), &args).unwrap();
+        let original = fs::read(store.path_for(&token)).unwrap();
+        assert!(store.write_backup_with_reserved_token(&token, "test", &db, tables.clone(), &args).is_err());
+        assert!(store.write_backup_with_reserved_token("../escape", "test", &db, tables, &args).is_err());
+        assert_eq!(fs::read(store.path_for(&token)).unwrap(), original);
+        let allowed = [db];
+        assert_eq!(store.inspect_backup_token(&token, &allowed).status, UndoStatus::Available);
+        assert_eq!(store.inspect_backup_token(&token, &[]).status, UndoStatus::Corrupt);
+        fs::write(store.root.join(entries[0]["blob_ref"].as_str().unwrap()), b"broken").unwrap();
+        assert_eq!(store.inspect_backup_token(&token, &allowed).status, UndoStatus::Corrupt);
+    }
+
+    #[test]
+    fn retention_gc_protects_unsettled_only_and_skips_corrupt_or_other_home_state() {
+        use crate::retention_state::{RetentionRecord, RetentionRecordStatus};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("backups");
+        let home = temp.path().join("home");
+        let other = temp.path().join("other");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&other).unwrap();
+        let store = BackupStore::new(&root).in_codex_home(&home);
+        let state = store.retention_state(&home).unwrap();
+        state.update(|_| Ok(())).unwrap();
+        let valid = fs::read(state.path()).unwrap();
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - BACKUP_RETENTION_SECS - 100;
+        let tokens = (0..16).map(|index| {
+            let token = format!("{}-{index:032x}", epoch + index);
+            fs::write(store.path_for(&token), b"{}").unwrap();
+            token
+        }).collect::<Vec<_>>();
+        fs::write(state.path(), b"{").unwrap();
+        store.write_backup("test", Path::new("fake.db"), json!({})).unwrap();
+        assert!(tokens.iter().all(|token| store.path_for(token).exists()));
+        fs::write(state.path(), valid).unwrap();
+        store.clone().in_codex_home(&other).write_backup("test", Path::new("fake.db"), json!({})).unwrap();
+        assert!(tokens.iter().all(|token| store.path_for(token).exists()));
+        state.update(|state| {
+            for (index, status) in [RetentionRecordStatus::Pending, RetentionRecordStatus::Partial, RetentionRecordStatus::Deleted].into_iter().enumerate() {
+                state.records.push(RetentionRecord {
+                    operation_id: format!("op-{index}"), thread_id: format!("thread-{index}"),
+                    group_key: "test".into(), created_at_ms: 0, tokens: vec![tokens[index].clone()],
+                    status,
+                });
+            }
+            Ok(())
+        }).unwrap();
+        store.write_backup("test", Path::new("fake.db"), json!({})).unwrap();
+        assert!(store.path_for(&tokens[0]).exists());
+        assert!(store.path_for(&tokens[1]).exists());
+        assert!(!store.path_for(&tokens[2]).exists());
+    }
+
+    #[test]
+    fn retention_preflight_counts_physical_bytes_once_and_checks_volumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("session.sqlite");
+        let a = temp.path().join("a.jsonl");
+        let b = temp.path().join("b.jsonl");
+        let c = temp.path().join("c.jsonl");
+        let bytes = vec![0_u8; 4096];
+        fs::write(&db, b"fixture").unwrap();
+        fs::write(&a, &bytes).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        fs::write(&c, &bytes).unwrap();
+        let files = |second: &Path| {
+            [a.as_path(), second].into_iter().map(|path| BackupFileSource {
+                path: path.to_owned(),
+                original_path: path.to_str().unwrap().into(),
+            }).collect::<Vec<_>>()
+        };
+        let tables = json!({"threads":[{"id":"test"}]});
+        let shared = [(db.clone(), tables.clone(), files(&b))];
+        let distinct = [(db, tables, files(&c))];
+        let needed = preflight_retention_disk_space(temp.path(), &shared, &[]).unwrap();
+        let not_shared = preflight_retention_disk_space(temp.path(), &distinct, &[]).unwrap();
+        assert_eq!(not_shared - needed, bytes.len() as u64);
+        assert!(needed > bytes.len() as u64); // manifests also consume space
+        assert!(preflight_retention_disk_space(&temp.path().join("missing"), &shared, &[]).is_err());
+        assert!(preflight_retention_disk_space(temp.path(), &shared, &[temp.path().join("missing.db")]).is_err());
     }
 }

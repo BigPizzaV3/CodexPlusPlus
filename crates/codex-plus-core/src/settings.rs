@@ -11,6 +11,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
 
+use crate::session_retention::{
+    SessionRetentionPolicy, disable_enabled_policies_on_rule_change, remove_orphaned_rule_policies,
+    session_source_rules_match_digest, validate_session_retention_policies,
+};
 use crate::session_sources::{SessionSourceRule, validate_session_source_rules};
 use crate::tools::{ToolConfig, ToolId};
 
@@ -1367,6 +1371,8 @@ pub struct BackendSettings {
     pub session_index_repair_enabled: bool,
     #[serde(rename = "sessionSourceRules", default)]
     pub session_source_rules: Vec<SessionSourceRule>,
+    #[serde(rename = "sessionRetentionPolicies", default)]
+    pub session_retention_policies: Vec<SessionRetentionPolicy>,
     /// 切换供应商/默认模型后，下次启动前把仍停在旧默认模型的会话迁到新默认（#2081）。
     /// 默认关闭；用户手动改过模型的会话不受影响。
     #[serde(rename = "threadModelFollowSwitchEnabled", default)]
@@ -1946,6 +1952,7 @@ impl Default for BackendSettings {
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
             session_source_rules: Vec::new(),
+            session_retention_policies: Vec::new(),
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
             chatgpt_compat_enabled: false,
@@ -2947,6 +2954,104 @@ pub struct SettingsStore {
     path: PathBuf,
 }
 
+const RETENTION_POLICIES_KEY: &str = "sessionRetentionPolicies";
+// 后端回执绑定完整的已启用策略，前端可见的规则摘要不能单独授权。
+const RETENTION_APPROVAL_KEY: &str = "_sessionRetentionApproval";
+
+fn retention_approval(policies: &[SessionRetentionPolicy]) -> Option<String> {
+    let enabled: Vec<_> = policies.iter().filter(|policy| policy.enabled).collect();
+    (!enabled.is_empty()).then(|| {
+        let bytes = serde_json::to_vec(&enabled).expect("serialize approved retention scope");
+        format!("{:x}", Sha256::digest(bytes))
+    })
+}
+
+fn verify_retention_approval(settings: &mut BackendSettings, receipt: Option<&str>) {
+    if receipt.is_none()
+        || receipt != retention_approval(&settings.session_retention_policies).as_deref()
+        || validate_session_retention_policies(
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )
+        .is_err()
+    {
+        for policy in &mut settings.session_retention_policies {
+            policy.enabled = false;
+            policy.approved_rules_digest = None;
+        }
+    }
+}
+
+fn committed_retention_settings(raw: &Map<String, Value>) -> anyhow::Result<BackendSettings> {
+    let mut settings = serde_json::from_value(Value::Object(raw.clone()))?;
+    verify_retention_approval(
+        &mut settings,
+        raw.get(RETENTION_APPROVAL_KEY).and_then(Value::as_str),
+    );
+    Ok(settings)
+}
+
+fn write_retention_fields(
+    raw: &mut Map<String, Value>,
+    policies: &[SessionRetentionPolicy],
+) -> anyhow::Result<()> {
+    raw.insert(RETENTION_POLICIES_KEY.into(), serde_json::to_value(policies)?);
+    if let Some(approval) = retention_approval(policies) {
+        raw.insert(RETENTION_APPROVAL_KEY.into(), Value::String(approval));
+    } else {
+        raw.remove(RETENTION_APPROVAL_KEY);
+    }
+    Ok(())
+}
+
+fn sync_retention_rules(
+    policies: &mut Vec<SessionRetentionPolicy>,
+    previous_rules: &[SessionSourceRule],
+    next_rules: &[SessionSourceRule],
+) -> anyhow::Result<Vec<String>> {
+    let disabled = disable_enabled_policies_on_rule_change(policies, previous_rules, next_rules);
+    if !disabled.is_empty() {
+        remove_orphaned_rule_policies(policies, next_rules);
+    }
+    validate_session_retention_policies(policies, next_rules)?;
+    Ok(disabled)
+}
+
+fn generic_retention_policies(
+    raw: &Map<String, Value>,
+    requested: &[SessionRetentionPolicy],
+    next_rules: &[SessionSourceRule],
+) -> anyhow::Result<Vec<SessionRetentionPolicy>> {
+    let previous = committed_retention_settings(raw)?;
+    let mut policies = previous.session_retention_policies;
+    validate_session_retention_policies(requested, &previous.session_source_rules)?;
+    for policy in requested {
+        let committed = policies
+            .iter_mut()
+            .find(|old| old.group_key == policy.group_key);
+        if let Some(committed) = committed {
+            let mut disabled = committed.clone();
+            disabled.enabled = false;
+            disabled.approved_rules_digest = None;
+            let mut requested = policy.clone();
+            if !requested.enabled
+                && requested.approved_rules_digest == committed.approved_rules_digest
+            {
+                requested.approved_rules_digest = None;
+            }
+            anyhow::ensure!(
+                requested == *committed || requested == disabled,
+                "retention_policy_authorization_required"
+            );
+            *committed = requested;
+        } else {
+            anyhow::bail!("retention_policy_authorization_required");
+        }
+    }
+    sync_retention_rules(&mut policies, &previous.session_source_rules, next_rules)?;
+    Ok(policies)
+}
+
 struct SettingsFileLock(File);
 
 impl Drop for SettingsFileLock {
@@ -3077,6 +3182,96 @@ impl SettingsStore {
         operation()
     }
 
+    /// 读取同一已提交快照的版本和设置；回调不可再次获取设置锁。
+    pub fn with_revision_lock<T>(
+        &self,
+        f: impl FnOnce(&str, &BackendSettings) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _lock = self.write_lock()?;
+        let contents = self.read_contents()?;
+        let revision = settings_revision(contents.as_deref().map(str::as_bytes));
+        let mut settings = match contents {
+            Some(contents) => self.parse_contents(&contents)?,
+            None => BackendSettings::default(),
+        };
+        settings.settings_revision.clone_from(&revision);
+        f(&revision, &settings)
+    }
+
+    pub fn save_session_retention_policy(
+        &self,
+        mut policy: SessionRetentionPolicy,
+        expected_revision: Option<&str>,
+    ) -> anyhow::Result<(Vec<SessionRetentionPolicy>, String)> {
+        let settings = self.update_retention_settings(expected_revision, |settings| {
+            policy.approved_rules_digest = policy
+                .enabled
+                .then(|| session_source_rules_match_digest(&settings.session_source_rules));
+            if let Some(previous) = settings
+                .session_retention_policies
+                .iter_mut()
+                .find(|previous| previous.group_key == policy.group_key)
+            {
+                *previous = policy;
+            } else {
+                settings.session_retention_policies.push(policy);
+            }
+            Ok(())
+        })?;
+        Ok((settings.session_retention_policies, settings.settings_revision))
+    }
+
+    pub fn save_session_source_rules_and_sync_retention(
+        &self,
+        rules: Vec<SessionSourceRule>,
+        expected_revision: Option<&str>,
+    ) -> anyhow::Result<(BackendSettings, Vec<String>)> {
+        validate_session_source_rules(&rules)?;
+        let mut disabled = Vec::new();
+        let settings = self.update_retention_settings(expected_revision, |settings| {
+            disabled = sync_retention_rules(
+                &mut settings.session_retention_policies,
+                &settings.session_source_rules,
+                &rules,
+            )?;
+            settings.session_source_rules = rules;
+            Ok(())
+        })?;
+        Ok((settings, disabled))
+    }
+
+    fn update_retention_settings(
+        &self,
+        expected_revision: Option<&str>,
+        edit: impl FnOnce(&mut BackendSettings) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BackendSettings> {
+        let _lock = self.write_lock()?;
+        if let Some(expected) = expected_revision {
+            anyhow::ensure!(self.revision()? == expected, "settings_revision_conflict");
+        }
+        let mut raw = self.load_raw_object()?;
+        let mut settings = committed_retention_settings(&raw)?;
+        let previous_rules = settings.session_source_rules.clone();
+        edit(&mut settings)?;
+        validate_session_source_rules(&settings.session_source_rules)?;
+        validate_session_retention_policies(
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )?;
+        if previous_rules != settings.session_source_rules {
+            raw.insert(
+                "sessionSourceRules".into(),
+                serde_json::to_value(&settings.session_source_rules)?,
+            );
+        }
+        write_retention_fields(&mut raw, &settings.session_retention_policies)?;
+        raw.remove("revision");
+        let bytes = serialize_settings_bounded(&raw)?;
+        atomic_write(&self.path, &bytes)?;
+        settings.settings_revision = settings_revision(Some(&bytes));
+        Ok(settings)
+    }
+
     fn parse_contents(&self, contents: &str) -> anyhow::Result<BackendSettings> {
         let mut settings: BackendSettings = serde_json::from_str(contents).with_context(|| {
             format!(
@@ -3084,6 +3279,17 @@ impl SettingsStore {
                 self.path.display()
             )
         })?;
+        if !settings.session_retention_policies.is_empty() {
+            #[derive(Deserialize)]
+            struct Receipt<'a> {
+                #[serde(rename = "_sessionRetentionApproval")]
+                approval: Option<&'a str>,
+            }
+            let receipt = serde_json::from_str::<Receipt<'_>>(contents)
+                .ok()
+                .and_then(|value| value.approval);
+            verify_retention_approval(&mut settings, receipt);
+        }
         settings.usage_history_enabled &= settings.usage_execution_detail_consent;
         Ok(settings)
     }
@@ -3187,6 +3393,11 @@ impl SettingsStore {
         let raw = self.load_raw_object()?;
         validate_profile_updates(settings, &raw)?;
         validate_session_source_rules(&settings.session_source_rules)?;
+        let policies = generic_retention_policies(
+            &raw,
+            &settings.session_retention_policies,
+            &settings.session_source_rules,
+        )?;
         let existing_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)
@@ -3219,6 +3430,7 @@ impl SettingsStore {
         next.remove("revision");
         // 完整表单不能擦除新版本或拓展写入的未知字段；profile 以稳定 ID 对齐。
         preserve_unknown_settings_fields(&mut next, &raw)?;
+        write_retention_fields(&mut next, &policies)?;
         next.remove("revision");
         update_weixin_outbound_revision(&mut next, &raw);
         serialize_settings_bounded(&Value::Object(next))
@@ -3301,6 +3513,17 @@ impl SettingsStore {
         serialize_settings_bounded(&raw)?;
         let mut candidate: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
         validate_session_source_rules(&candidate.session_source_rules)?;
+        anyhow::ensure!(
+            !payload.contains_key(RETENTION_APPROVAL_KEY),
+            "retention_policy_authorization_required"
+        );
+        let requested = payload
+            .get(RETENTION_POLICIES_KEY)
+            .map(|value| serde_json::from_value::<Vec<SessionRetentionPolicy>>(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        candidate.session_retention_policies =
+            generic_retention_policies(&original_raw, &requested, &candidate.session_source_rules)?;
         candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
         raw.insert(
             "usageHistoryEnabled".into(),
@@ -3334,6 +3557,7 @@ impl SettingsStore {
                 .unwrap_or_else(|_| Value::Object(Map::new())),
         );
         preserve_unknown_settings_fields(&mut raw, &original_raw)?;
+        write_retention_fields(&mut raw, &settings.session_retention_policies)?;
         let new_profile_count = raw
             .get("relayProfiles")
             .and_then(Value::as_array)

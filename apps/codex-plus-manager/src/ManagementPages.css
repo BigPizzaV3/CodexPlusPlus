@@ -287,3 +287,17 @@
 .mg-session-source-error { margin:0; font-size:12px; color:hsl(var(--destructive)); }
 .mg-session-source-rules button:not(.app-select-trigger) { justify-self:start; }
 .mg-session-source-error { margin:0; color:hsl(var(--destructive)); }
+.mg-session-retention, .mg-session-retention-policy, .mg-session-retention-status { display:grid; min-width:0; gap:10px; }
+.mg-session-retention p, .mg-session-retention h3, .mg-session-retention ul { margin:0; }
+.mg-session-retention-notes, .mg-session-retention-inspection ul { padding-inline-start:18px; }
+.mg-session-retention-notes > li + li { margin-top:5px; }
+.mg-session-retention-policy { margin:0; padding:10px 12px; border:1px solid hsl(var(--border)); border-radius:8px; }
+.mg-session-retention-policy legend { max-width:100%; padding-inline:4px; font-weight:600; overflow-wrap:anywhere; }
+.mg-session-retention-conditions { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr)); gap:8px; }
+.mg-session-retention-conditions .mg-field { min-width:0; }
+.mg-session-retention-check, .mg-session-retention-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.mg-session-retention-actions > h3 { margin-inline-end:auto; font-size:14px; }
+.mg-session-retention-status { padding-top:12px; border-top:1px solid hsl(var(--border)); }
+.mg-session-retention-records { padding:0; list-style:none; }
+.mg-session-retention-records > li { display:grid; min-width:0; gap:5px; padding:9px 0; border-top:1px solid hsl(var(--border)); }
+.mg-session-retention-inspection { display:grid; gap:4px; overflow-wrap:anywhere; }

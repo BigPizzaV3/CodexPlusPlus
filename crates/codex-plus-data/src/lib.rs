@@ -1,6 +1,7 @@
 pub mod backup;
 pub mod markdown;
 pub mod provider_sync;
+pub mod retention_state;
 pub mod session_index_repair;
 mod session_index_scan;
 pub mod session_relocate;
@@ -14,7 +15,12 @@ pub use session_index_repair::{
     SessionIndexRepairReport, load_session_index_repair_report, repair_session_index,
 };
 
-pub use backup::BackupStore;
+pub use backup::{BackupFileSource, BackupStore, BackupTokenInspection, preflight_retention_disk_space};
+pub use retention_state::{
+    MAX_RETENTION_RECORDS, RETENTION_STATE_VERSION, RetentionRecord, RetentionRecordStatus,
+    RetentionState, RetentionStateStore, SweepStatus, SweepSummary, UndoInspection,
+    UndoPartInspection, UndoStatus,
+};
 pub use codex_plus_core::session_sources::SessionSourceGroupSummary;
 pub use markdown::{MarkdownExportService, export_markdown_from_paths};
 pub use provider_sync::{
@@ -40,6 +46,10 @@ pub use storage::{
     LocalSession, LocalSessionFilter, LocalSessionPage, LocalSessionPager, SQLiteStorageAdapter,
     delete_local_from_paths, normalized_project_path,
     local_session_titles,
+};
+pub use storage::session_retention::{
+    RetentionSweepLimits, inspect_retention_undo, reconcile_pending_retention_records,
+    run_retention_sweep, undo_retention_record,
 };
 
 /// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
