@@ -41,6 +41,7 @@ fn final_upstream() -> crate::protocol_proxy::UpstreamProxyResponse {
         exec_adapted: false,
         exec_outcome: None,
         websocket: None,
+        web_search_context: None,
         response: None,
     }
 }

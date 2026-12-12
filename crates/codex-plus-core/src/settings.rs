@@ -1040,6 +1040,58 @@ impl DictationSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchProvider {
+    #[default]
+    Exa,
+    Tavily,
+}
+
+/// 服务端 Web 搜索配置。默认关闭，不影响既有 Chat/Responses 行为。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WebSearchSettings {
+    pub enabled: bool,
+    pub provider: WebSearchProvider,
+    pub exa_api_key: String,
+    pub exa_api_key_env: String,
+    pub tavily_api_key: String,
+    pub tavily_api_key_env: String,
+    pub result_limit: u8,
+    /// 单次用户请求内允许执行的最大 web_search 轮数。
+    pub max_rounds: u8,
+    pub timeout_seconds: u64,
+}
+
+impl Default for WebSearchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: WebSearchProvider::Exa,
+            exa_api_key: String::new(),
+            exa_api_key_env: "EXA_API_KEY".to_string(),
+            tavily_api_key: String::new(),
+            tavily_api_key_env: "TAVILY_API_KEY".to_string(),
+            result_limit: 5,
+            max_rounds: 3,
+            timeout_seconds: 20,
+        }
+    }
+}
+
+impl WebSearchSettings {
+    pub fn normalize(&mut self) {
+        self.exa_api_key = self.exa_api_key.trim().to_string();
+        self.exa_api_key_env = self.exa_api_key_env.trim().to_string();
+        self.tavily_api_key = self.tavily_api_key.trim().to_string();
+        self.tavily_api_key_env = self.tavily_api_key_env.trim().to_string();
+        self.result_limit = self.result_limit.clamp(1, 20);
+        self.max_rounds = self.max_rounds.clamp(1, 10);
+        self.timeout_seconds = self.timeout_seconds.clamp(1, 60);
+    }
+}
+
 /// Agent 桌宠目前支持的宿主；其余值保存时过滤掉。
 pub const AGENT_PET_SUPPORTED_AGENTS: &[&str] = &["codex"];
 /// 随启动器内嵌的桌宠音效组。设置里还认可下载音效组 id 和 `custom`，其余值回落到 `duck`。
@@ -1343,6 +1395,8 @@ pub struct BackendSettings {
     pub settings_revision: String,
     #[serde(default)]
     pub dictation: DictationSettings,
+    #[serde(rename = "webSearch", default)]
+    pub web_search: WebSearchSettings,
     #[serde(rename = "codexAppPath", default)]
     pub codex_app_path: String,
     /// 自动接管官方 App：开启后用户自己双击启动官方 App 时由 Codex++ 接管并注入。
@@ -1945,6 +1999,7 @@ impl Default for BackendSettings {
         Self {
             settings_revision: String::new(),
             dictation: DictationSettings::default(),
+            web_search: WebSearchSettings::default(),
             codex_app_path: String::new(),
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
@@ -3695,6 +3750,44 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         }
         target.insert("dictation".to_string(), Value::Object(dictation));
     }
+    if let Some(patch) = source.get("webSearch").and_then(Value::as_object) {
+        let mut web_search = target
+            .get("webSearch")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        merge_bool_setting(&mut web_search, patch, "enabled");
+        if let Some(value @ ("exa" | "tavily")) = patch.get("provider").and_then(Value::as_str) {
+            web_search.insert("provider".to_string(), Value::String(value.to_string()));
+        }
+        for key in [
+            "exaApiKey",
+            "exaApiKeyEnv",
+            "tavilyApiKey",
+            "tavilyApiKeyEnv",
+        ] {
+            if let Some(value) = patch.get(key).and_then(Value::as_str) {
+                web_search.insert(key.to_string(), Value::String(value.trim().to_string()));
+            }
+        }
+        for key in ["resultLimit", "maxRounds", "timeoutSeconds"] {
+            if let Some(value) = patch.get(key).and_then(Value::as_u64) {
+                let (min, max) = match key {
+                    "resultLimit" => (1, 20),
+                    "maxRounds" => (1, 10),
+                    _ => (1, 60),
+                };
+                web_search.insert(key.to_string(), Value::from(value.clamp(min, max)));
+            }
+        }
+        let mut normalized: WebSearchSettings =
+            serde_json::from_value(Value::Object(web_search)).unwrap_or_default();
+        normalized.normalize();
+        target.insert(
+            "webSearch".to_string(),
+            serde_json::to_value(normalized).unwrap_or_default(),
+        );
+    }
     merge_bool_setting(target, source, "claudeAppExtensions");
     merge_bool_setting(target, source, "claudeAppAutoTakeover");
     merge_bool_setting(target, source, "relayPreserveNonproviderSettings");
@@ -4680,6 +4773,7 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         USAGE_HISTORY_MAX_STORAGE_MIB,
     );
     settings.dictation.normalize();
+    settings.web_search.normalize();
     settings.claude_app_bash_timeout.normalize();
     settings.agent_pet.normalize();
     settings.codex_app_whale_balance_protocol =
@@ -5330,6 +5424,71 @@ mod tests {
         assert!(settings.weixin_connect_reasoning_effort.is_empty());
         assert!(settings.weixin_connect_project_id.is_empty());
         assert_eq!(settings.weixin_connect_sandbox, "read-only");
+    }
+
+    #[test]
+    fn web_search_settings_default_off_and_round_trip_per_provider() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let mut settings = BackendSettings::default();
+        assert_eq!(settings.web_search.max_rounds, 3);
+        settings.web_search = WebSearchSettings {
+            enabled: true,
+            provider: WebSearchProvider::Tavily,
+            exa_api_key: " exa-key ".to_string(),
+            exa_api_key_env: "EXA_TEST_KEY".to_string(),
+            tavily_api_key: "tavily-key".to_string(),
+            tavily_api_key_env: "TAVILY_TEST_KEY".to_string(),
+            result_limit: 99,
+            max_rounds: 99,
+            timeout_seconds: 0,
+        };
+
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.web_search.enabled);
+        assert_eq!(loaded.web_search.provider, WebSearchProvider::Tavily);
+        assert_eq!(loaded.web_search.exa_api_key, "exa-key");
+        assert_eq!(loaded.web_search.exa_api_key_env, "EXA_TEST_KEY");
+        assert_eq!(loaded.web_search.tavily_api_key, "tavily-key");
+        assert_eq!(loaded.web_search.tavily_api_key_env, "TAVILY_TEST_KEY");
+        assert_eq!(loaded.web_search.result_limit, 20);
+        assert_eq!(loaded.web_search.max_rounds, 10);
+        assert_eq!(loaded.web_search.timeout_seconds, 1);
+    }
+
+    #[test]
+    fn web_search_update_patch_merges_without_resetting_other_settings() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let initial = BackendSettings::default();
+        store.save(&initial).unwrap();
+
+        let updated = store
+            .update(json!({
+                "webSearch": {
+                    "enabled": true,
+                    "provider": "tavily",
+                    "tavilyApiKey": "tavily-key",
+                    "resultLimit": 99,
+                    "maxRounds": 99,
+                    "timeoutSeconds": 61
+                }
+            }))
+            .unwrap();
+        let raw = store.load_raw_object().unwrap();
+        assert_eq!(raw["webSearch"]["enabled"], json!(true));
+
+        assert!(updated.web_search.enabled);
+        assert_eq!(updated.web_search.provider, WebSearchProvider::Tavily);
+        assert_eq!(updated.web_search.tavily_api_key, "tavily-key");
+        assert_eq!(updated.web_search.tavily_api_key_env, "TAVILY_API_KEY");
+        assert_eq!(updated.web_search.result_limit, 20);
+        assert_eq!(updated.web_search.max_rounds, 10);
+        assert_eq!(updated.web_search.timeout_seconds, 60);
+        assert_eq!(updated.codex_app_path, initial.codex_app_path);
+        assert_eq!(updated.relay_profiles, initial.relay_profiles);
     }
 
     #[test]

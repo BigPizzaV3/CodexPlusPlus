@@ -7,6 +7,7 @@ import { appConfirm } from "./app-dialog";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { defaultWhaleBalanceSettings, normalizeWhaleBalanceSettings } from "./whale-settings";
 import { defaultDictationSettings, normalizeDictationSettings } from "./dictation-settings";
+import { defaultWebSearchSettings, normalizeWebSearchSettings, type WebSearchSettingsIssue } from "./web-search-settings";
 import { providerAvatarText } from "./provider-name";
 import { defaultDreamSkinTheme, normalizeDreamSkinTheme } from "./dream-skin";
 import { normalizeUpstreamHeaderTimeoutSecs } from "./upstream-header-timeout";
@@ -72,6 +73,7 @@ export const defaultSettings: BackendSettings = {
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
   dictation: defaultDictationSettings(),
+  webSearch: defaultWebSearchSettings(),
   providerSyncEnabled: false,
   sessionIndexRepairEnabled: true,
   threadModelFollowSwitchEnabled: false,
@@ -825,6 +827,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     weixinConnectReasoningEffort: (settings.weixinConnectReasoningEffort || "").trim(),
     weixinConnectProjectId: (settings.weixinConnectProjectId || "").trim(),
     dictation: normalizeDictationSettings(settings.dictation),
+    webSearch: normalizeWebSearchSettings(settings.webSearch),
     relayProfilesEnabled: settings.relayProfilesEnabled !== false,
     // 「请求避震」默认关闭：只有显式开启才生效，旧设置里存过 true 的照旧开着。
     protocolProxyAutoRetry: settings.protocolProxyAutoRetry === true,
@@ -858,6 +861,12 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     relayProfiles: profiles,
     activeRelayId,
   });
+}
+
+export function webSearchSettingsValidationMessage(issue: WebSearchSettingsIssue | null): string | null {
+  if (issue === "apiKey") return t("启用 Web 搜索时需要填写 API Key 或环境变量名称。");
+  if (issue === "apiKeyEnv") return t("Web 搜索 API Key 环境变量名称只能包含字母、数字和下划线，且不能以数字开头。");
+  return null;
 }
 
 function normalizeStepwiseProtocol(value: StepwiseProtocol | undefined): StepwiseProtocol {

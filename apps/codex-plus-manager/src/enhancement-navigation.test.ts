@@ -8,6 +8,10 @@ test("old settings links with a service section open the enhancement page", () =
     assert.deepEqual(managerNavigationDestination(intent), { route: "enhance" });
     assert.deepEqual(intent, { page: "settings", section });
   }
+  // fork 的服务端 Web 搜索也属于增强页分节；上游结构只保留页面路由，不返回分节。
+  const webSearch = { page: "settings", section: "webSearch" } as const;
+  assert.deepEqual(managerNavigationDestination(webSearch), { route: "enhance" });
+  assert.deepEqual(webSearch, { page: "settings", section: "webSearch" });
 });
 
 test("enhancement links open the enhancement page whatever the section", () => {
@@ -15,6 +19,7 @@ test("enhancement links open the enhancement page whatever the section", () => {
   for (const section of ["stepwise", "dictation"] as const) {
     assert.deepEqual(managerNavigationDestination({ page: "enhance", section }), { route: "enhance" });
   }
+  assert.deepEqual(managerNavigationDestination({ page: "enhance", section: "webSearch" }), { route: "enhance" });
 });
 
 test("ordinary manager settings links still open settings", () => {
