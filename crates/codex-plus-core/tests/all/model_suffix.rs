@@ -1633,3 +1633,71 @@ fn runtime_cache_family_templates_also_drop_official_only_fields() {
     assert_eq!(relay["base_instructions"], "You are Codex, an agent based on GPT-6 (runtime exact).");
     assert_no_official_only_fields(relay, "gpt-6.2-sol-relay");
 }
+
+#[test]
+fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() {
+    // #3656：中转站提供 gpt-6.3-astra（本机无官方登录缓存）时，
+    // 目录与 UI 元数据应默认包含最新的 persistent（循环思考）档位，
+    // 同时不泄漏官方专属字段（tool_mode / prefer_websockets / Fast service_tiers）。
+    let _lock = runtime_cache_env_lock();
+    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+
+    let catalog = build_catalog_for("gpt-6.3-astra");
+    let model = catalog_model(&catalog, "gpt-6.3-astra");
+    let ui = model_ui_metadata("gpt-6.3-astra").expect("gpt-6.3-astra 应命中内置兼容元数据");
+
+    let expected = vec!["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+    for (levels, key) in [
+        (&model["supported_reasoning_levels"], "effort"),
+        (&ui["supportedReasoningEfforts"], "reasoningEffort"),
+    ] {
+        let efforts: Vec<_> = levels
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level[key].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, expected);
+    }
+    let persistent = model["supported_reasoning_levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|level| level["effort"] == "persistent")
+        .unwrap();
+    assert_eq!(persistent["description"], "Keep working on long-running tasks");
+    assert_eq!(model["display_name"], "GPT-6.3-Astra");
+    assert_eq!(model["service_tiers"], serde_json::json!([]));
+    assert_eq!(model["additional_speed_tiers"], serde_json::json!([]));
+    assert_no_official_only_fields(model, "gpt-6.3-astra");
+
+    // 若本机已有官方运行时缓存的 gpt-6.3-astra，则保留其官方 Fast 档位与多模态字段，不被 compat 覆盖。
+    let temp = tempfile::tempdir().unwrap();
+    let cache = serde_json::json!({
+        "models": [{
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3-Astra",
+            "context_window": 272000u64,
+            "input_modalities": ["text", "image", "audio"],
+            "tool_mode": "code_mode_only",
+            "use_responses_lite": true,
+            "prefer_websockets": true,
+            "service_tiers": [{ "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }],
+            "additional_speed_tiers": ["fast"],
+            "base_instructions": "You are Codex, an agent based on GPT-6 (runtime 6.3).",
+            "model_messages": {
+                "instructions_template": "You are Codex, an agent based on GPT-6 (runtime 6.3)."
+            }
+        }]
+    });
+    std::fs::write(temp.path().join("models_cache.json"), cache.to_string()).unwrap();
+    let _guard_cached = CodexHomeEnvGuard::set(temp.path());
+
+    let cached_catalog = build_catalog_for("gpt-6.3-astra");
+    let cached = catalog_model(&cached_catalog, "gpt-6.3-astra");
+    assert_eq!(cached["service_tiers"][0]["id"], "priority");
+    assert_eq!(cached["additional_speed_tiers"], serde_json::json!(["fast"]));
+    assert_eq!(cached["input_modalities"], serde_json::json!(["text", "image", "audio"]));
+    assert_eq!(cached["use_responses_lite"], true);
+    assert_eq!(cached["tool_mode"], "code_mode_only");
+}

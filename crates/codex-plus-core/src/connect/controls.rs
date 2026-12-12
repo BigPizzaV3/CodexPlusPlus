@@ -264,7 +264,16 @@ pub fn validate_options(catalog: &Value, options: &SessionOptions) -> anyhow::Re
         }
         if levels.is_none()
             && ![
-                "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                "",
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
             ]
             .contains(&options.reasoning_effort.as_str())
         {

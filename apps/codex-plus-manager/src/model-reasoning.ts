@@ -17,6 +17,7 @@ export const REASONING_LEVELS = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ] as const;
 
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
@@ -48,6 +49,7 @@ export const REASONING_LEVEL_DESCRIPTIONS: Record<ReasoningLevel, string> = {
   xhigh: "Extra high reasoning depth for complex problems",
   max: "Maximum reasoning depth for the hardest problems",
   ultra: "Maximum reasoning with automatic task delegation",
+  persistent: "Keep working on long-running tasks",
 };
 
 function isReasoningLevel(value: unknown): value is ReasoningLevel {

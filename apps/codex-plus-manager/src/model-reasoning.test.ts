@@ -125,4 +125,27 @@ describe("model reasoning levels", () => {
     );
     assert.deepStrictEqual(parseModelMetadataMap(preserved), { m1: { display_name: "M1" } });
   });
+
+  it("supports persistent reasoning effort in normalization, folding, and metadata writes", () => {
+    assert.deepStrictEqual(
+      normalizeReasoningLevels(["persistent", "low", "ultra", "high"]),
+      ["low", "high", "ultra", "persistent"],
+    );
+    assert.equal(
+      formatReasoningLevelsLabel(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]),
+      "low → persistent",
+    );
+    const written = setModelReasoningLevelsForSlug(
+      "",
+      "gpt-6.3-astra",
+      ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      "medium",
+    );
+    const entry = parseModelMetadataMap(written)["gpt-6.3-astra"];
+    const levels = Array.isArray(entry.supported_reasoning_levels) ? entry.supported_reasoning_levels : [];
+    assert.deepStrictEqual(
+      levels.slice(-1),
+      [{ effort: "persistent", description: "Keep working on long-running tasks" }],
+    );
+  });
 });

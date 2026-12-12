@@ -691,7 +691,15 @@ const GO_MODELS: &[(&str, &[&str])] = &[
 ];
 const EFF5: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const EFFORT_ORDER: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 /// 把请求的档位对到模型有的最近一档（平局取高的）；模型不在表里原样给，没有档位的模型不给。
@@ -702,7 +710,7 @@ fn fit_effort(model: &str, effort: &str) -> Option<String> {
     if levels.is_empty() {
         return None;
     }
-    let effort = if effort == "ultra" && !levels.contains(&"ultra") {
+    let effort = if matches!(effort, "ultra" | "persistent") && !levels.contains(&effort) {
         "max"
     } else {
         effort
