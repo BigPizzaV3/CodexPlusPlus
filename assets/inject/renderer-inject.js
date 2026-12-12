@@ -547,7 +547,7 @@
   const selectors = {
     sidebarThread: "[data-app-action-sidebar-thread-id]",
     threadTitle: "[data-thread-title]",
-    appHeader: '[class*="ApplicationMenuTopBar"], .app-header-tint',
+    appHeader: '[data-app-shell-titlebar], [class*="ApplicationMenuTopBar"], .app-header-tint',
     archiveNav: 'button[aria-label="已归档对话"], button[aria-label="Archived conversations"]',
     disabledInstallButton: 'button:disabled, button[aria-disabled="true"], [role="button"][aria-disabled="true"], button[data-disabled], [role="button"][data-disabled], button.cursor-not-allowed, [role="button"].cursor-not-allowed, button.pointer-events-none, [role="button"].pointer-events-none',
     pluginNavButton: 'nav[role="navigation"] button.h-token-nav-row.w-full',
@@ -13359,11 +13359,21 @@
     const backingRect = backing?.getBoundingClientRect?.();
     const underTitlebar = Boolean(backingRect && backingRect.height > 0 && backingRect.top <= titlebarRect.top);
     const hasNavigationRail = Boolean(railRect && railRect.width > 0);
+    // 没有图标栏的新外壳下，侧栏收起时 aside.app-shell-left-panel 仍保持原宽占位（仅被裁切隐藏），
+    // 此时原生内容面板 backing 从 0 铺起（或外壳节点显式标明 data-app-shell-sidebar-open="false"）。
+    // 若仍用 aside.right 做左边界，会在左侧留出一整列无法交互的空白（#3664）。
+    const frameSidebarOpen = document.querySelector("[data-app-shell-frame]")?.getAttribute?.("data-app-shell-sidebar-open");
+    const noRailSidebarCollapsed = underTitlebar && !hasNavigationRail && (
+      frameSidebarOpen === "false"
+      || (frameSidebarOpen !== "true" && backingRect.left <= 1)
+    );
     // 有图标栏时从图标栏右边铺起，覆盖中间的原生内容侧栏。
-    // 没有图标栏的降级外壳把原生功能菜单放在宽侧栏里，必须保留它，所以仍从 aside 右边铺起。
+    // 没有图标栏的降级/单栏外壳在侧栏展开时保留原生宽侧栏（从 aside 右边铺起）；收起时贴齐窗口左边缘。
     const left = hasNavigationRail
       ? Math.max(0, railRect.right)
-      : (rect && rect.width > 0 ? Math.max(0, rect.right) : 0);
+      : noRailSidebarCollapsed
+        ? 0
+        : (rect && rect.width > 0 ? Math.max(0, rect.right) : 0);
     // 量出来的是视觉坐标，而 overlay 在缩放空间里布局，所以统一折算成布局坐标。
     // CSS 的 calc(100vw / zoom - left) 用的也是这个空间的量，两边才配得上。
     const layoutLeft = zoom === 1 ? left : left / zoom;
@@ -15075,10 +15085,17 @@
   }
 
   function codexPlusNativeBackButton() {
-    const labels = new Set(["back", "go back", "返回", "后退"]);
+    const labels = new Set(["back", "go back", "navigate back", "返回", "后退", "返回上一页"]);
     const selector = selectors.appHeader.split(",").map((header) => `${header.trim()} button`).join(", ");
-    const buttons = Array.from(document.querySelectorAll(selector))
+    const allButtons = Array.from(document.querySelectorAll(selector))
       .filter((button) => !button.closest(`.${codexPlusPageClass}, [data-codex-plus-ext]`));
+    // 新外壳常在前置 0×0 占位标题栏里也挂一套按钮；优先在真实可见的按钮中查找，避免误选占位节点导致可见返回键保持禁用（#3664）。
+    const visibleButtons = allButtons.filter((button) => {
+      if (typeof button.getBoundingClientRect !== "function") return true;
+      const rect = button.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    const buttons = visibleButtons.length > 0 ? visibleButtons : allButtons;
     // 宿主的前进按钮复用返回箭头并水平翻转；路径识别不依赖界面语言。
     const backIcon = 'svg:not([class~="-scale-x-100"]) path[d^="M6.96231 2.96214C7.16727 2.7574"]';
     return buttons.find((button) => button.querySelector(backIcon)) || buttons.find((button) =>
@@ -15221,6 +15238,7 @@
     if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
     const active = !!document.querySelector(`.${codexPlusPageClass}`);
     setCodexPlusSidebarNavActive(active, codexPlusActiveEntry() || "home");
+    refreshCodexPlusPagePosition();
   }
 
   function removeCodexPlusRailNavigation() {

@@ -158,10 +158,29 @@ it("keeps the native sidebar in a no-rail titlebar shell", () => {
 
     h.nodes["[data-app-shell-surface-backing]"].rect.left = 0;
     add("[data-sidebar-navigation-root]", { left: 0, top: 40, width: 258, height: 760, right: 258 });
+    // 无图标栏新外壳下侧栏收起时（backing 从 0 起、frame 非展开态），aside 仍保持原宽布局，
+    // overlay 必须贴齐窗口左边缘，不能留出一整列空白。
     h.position(h.overlay);
-    assert.equal(h.overlay.style.left, `${320 / zoom}px`);
+    assert.equal(h.overlay.style.left, "0px", "no rail + collapsed sidebar: fill from left edge without leaving a blank gap");
     assert.equal(h.overlay.dataset.codexPlusSidebar, "detached");
     assert.equal(h.overlay.style.values.get("--codex-plus-native-peek-width"), undefined);
+
+    // 若外壳显式声明侧栏处于展开态，即便 backing 从 0 铺满也保守保留原生宽侧栏。
+    add("[data-app-shell-frame]", { left: 0, top: 0, width: 1000, height: 800, right: 1000 }, {
+      getAttribute: (name: string) => (name === "data-app-shell-sidebar-open" ? "true" : null),
+    });
+    h.position(h.overlay);
+    assert.equal(h.overlay.style.left, `${320 / zoom}px`, "explicitly open no-rail sidebar stays visible");
+    assert.equal(h.overlay.dataset.codexPlusSidebar, "detached");
+
+    // 显式收起态时即便 backing 未重置也不留白。
+    h.nodes["[data-app-shell-surface-backing]"].rect.left = 320;
+    add("[data-app-shell-frame]", { left: 0, top: 0, width: 1000, height: 800, right: 1000 }, {
+      getAttribute: (name: string) => (name === "data-app-shell-sidebar-open" ? "false" : null),
+    });
+    h.position(h.overlay);
+    assert.equal(h.overlay.style.left, "0px", "explicitly collapsed no-rail sidebar leaves no gap");
+    assert.equal(h.overlay.dataset.codexPlusSidebar, "detached");
   }
 });
 

@@ -224,3 +224,28 @@ test("both actual close implementations cancel timers before reopening", () => {
     assert.equal(h.button.getAttribute("disabled"), null);
   }
 });
+
+test("selectors.appHeader includes [data-app-shell-titlebar] for new shell back navigation", () => {
+  const prelude = readFileSync(new URL("../../../assets/inject/renderer-inject/00-prelude.js", import.meta.url), "utf8");
+  const match = prelude.match(/appHeader:\s*'([^']+)'/);
+  assert.ok(match, "missing selectors.appHeader in 00-prelude.js");
+  assert.match(match[1], /\[data-app-shell-titlebar\]/);
+});
+
+test("skips zero-sized placeholder titlebar Back button and unlocks the visible one", () => {
+  const h = harness(true, "后退");
+  const ghost = new Element({ "aria-label": "后退", disabled: "", "aria-disabled": "true" });
+  ghost.button = ghost;
+  (ghost as unknown as { getBoundingClientRect: () => Record<string, number> }).getBoundingClientRect =
+    () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 });
+  (h.button as unknown as { getBoundingClientRect: () => Record<string, number> }).getBoundingClientRect =
+    () => ({ left: 48, top: 8, width: 28, height: 28, right: 76, bottom: 36 });
+  h.context.document.querySelectorAll = () => [ghost, h.button];
+  h.install();
+  assert.equal(ghost.getAttribute("disabled"), "", "0x0 ghost titlebar button should remain untouched");
+  assert.equal(h.button.getAttribute("disabled"), null, "visible titlebar Back button should be unlocked");
+  const event = h.click(h.button);
+  assert.ok(event.prevented && event.stopped);
+  assert.deepEqual(h.counts(), { closes: 1, navigations: 0 });
+  assert.equal(h.button.getAttribute("disabled"), "");
+});
