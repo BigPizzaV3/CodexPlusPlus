@@ -260,3 +260,13 @@ pub fn session_source_rules_revision(rules: &[SessionSourceRule]) -> String {
     let bytes = serde_json::to_vec(rules).expect("serialize session source rules");
     format!("{:x}", Sha256::digest(bytes))
 }
+
+pub fn session_source_rules_match_digest(rules: &[SessionSourceRule]) -> String {
+    let mut conditions: Vec<_> = rules
+        .iter()
+        .map(|rule| (rule.field.as_str(), rule.value.as_str()))
+        .collect();
+    conditions.sort_unstable();
+    let bytes = serde_json::to_vec(&conditions).expect("serialize rule match conditions");
+    format!("{:x}", Sha256::digest(bytes))
+}

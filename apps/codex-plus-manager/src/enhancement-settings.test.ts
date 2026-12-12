@@ -247,24 +247,26 @@ test("every catalog string the manager shows has an English translation", () => 
   assert.deepEqual(missing, []);
 });
 
-test("session source rules are manager-only catalog metadata with matching English translations", () => {
-  const setting = findEnhancementDataSetting("sessionSourceRules");
-  assert.ok(setting);
-  assert.deepEqual(enhancementCatalog.dataSettings, [setting]);
-  assert.equal(setting.group, "chat");
-  assert.equal(setting.surface, "manager");
-  assert.equal(setting.editor, "sessionSourceRules");
+test("the two session data settings are manager-only catalog metadata with matching English translations", () => {
+  const keys = ["sessionSourceRules", "sessionRetentionPolicies"];
+  assert.deepEqual(enhancementCatalog.dataSettings?.map(({ key }) => key).sort(), [...keys].sort());
   assert.equal(findEnhancementDataSetting("enhancementsEnabled"), undefined);
-  assert.ok(!enhancementCatalog.items.some((item) => item.key === setting.key));
-  assert.ok(!enhancementCatalog.builtins.some((entry) => entry.id === setting.key || entry.setting === setting.key));
 
   const strings = enhancementCatalogStrings();
-  assert.ok(strings.includes(setting.title));
-  assert.ok(strings.includes(setting.description));
-  assert.ok(setting.titleEn?.trim());
-  assert.ok(setting.descriptionEn?.trim());
-  assert.equal(EN_PLAIN[setting.title], setting.titleEn);
-  assert.equal(EN_PLAIN[setting.description], setting.descriptionEn);
+  for (const key of keys) {
+    const setting = findEnhancementDataSetting(key);
+    assert.ok(setting);
+    assert.equal(enhancementGroup(setting.group).id, "chat");
+    assert.equal(setting.surface, "manager");
+    assert.equal(setting.editor, key);
+    assert.ok(!enhancementCatalog.items.some((item) => item.key === key));
+    assert.ok(!enhancementCatalog.builtins.some((entry) => entry.id === key || entry.setting === key));
+    assert.ok(setting.title.trim() && setting.description.trim());
+    assert.ok(strings.includes(setting.title) && strings.includes(setting.description));
+    assert.ok(setting.titleEn?.trim() && setting.descriptionEn?.trim());
+    assert.equal(EN_PLAIN[setting.title], setting.titleEn);
+    assert.equal(EN_PLAIN[setting.description], setting.descriptionEn);
+  }
 });
 
 test("the injected Codex settings page ignores data settings and preserves its existing catalog", () => {

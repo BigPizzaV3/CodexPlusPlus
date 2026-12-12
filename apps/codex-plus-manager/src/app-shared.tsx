@@ -63,6 +63,7 @@ export const APP_LOGO_URL = new URL("./assets/codex-plus-logo.png", import.meta.
 
 export const defaultSettings: BackendSettings = {
   sessionSourceRules: [],
+  sessionRetentionPolicies: [],
   ...defaultWhaleBalanceSettings(),
   codexAppPath: "",
   codexAppAutoTakeover: false,
@@ -816,6 +817,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     ...defaultSettings,
     ...settings,
     sessionSourceRules: settings.sessionSourceRules ?? [],
+    sessionRetentionPolicies: settings.sessionRetentionPolicies ?? [],
     hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),

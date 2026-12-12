@@ -400,6 +400,32 @@ where
 }
 
 #[cfg(windows)]
+pub(crate) fn checked_process_snapshot() -> anyhow::Result<Vec<(u32, String)>> {
+    use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
+    anyhow::ensure!(!snapshot.is_invalid(), "invalid Windows process snapshot");
+    let _guard = HandleGuard(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe { Process32FirstW(snapshot, &mut entry) }?;
+    let mut processes = Vec::new();
+    loop {
+        processes.push((
+            entry.th32ProcessID,
+            nul_terminated_wide_to_string(&entry.szExeFile),
+        ));
+        match unsafe { Process32NextW(snapshot, &mut entry) } {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(processes),
+            Err(error) => return Err(error).context("incomplete Windows process snapshot"),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn terminate_process(process_id: u32) -> bool {
     let Ok(handle) = (unsafe {
         OpenProcess(

@@ -55,6 +55,13 @@ pub fn enter() -> &'static Path {
         }
         // 测试起子进程时清空了环境（env_clear）、只给了几个变量：Windows 上这时连 TEMP 都没有，
         // `temp_dir()` 会落到不可写的 C:\Windows。这种子进程放在父进程给的 APPDATA 下，也不覆盖它。
+        // macOS 的系统临时目录经 /var 链接到 /private/var。给沙箱和 tempfile
+        // 使用真实路径，保留 SQLite NOFOLLOW 和备份目录逐级拒绝链接的生产行为。
+        #[cfg(target_os = "macos")]
+        if let Ok(temp) = std::fs::canonicalize(std::env::temp_dir()) {
+            // SAFETY: 测试构造器在 main 前单线程运行。
+            unsafe { std::env::set_var("TMPDIR", temp) };
+        }
         let cleared = cleared_environment();
         let root = sandbox_base(cleared).join(format!("codex-plus-test-home-{}", std::process::id()));
         let home = root.join("home");

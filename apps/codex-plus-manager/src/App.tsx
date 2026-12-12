@@ -107,6 +107,8 @@ import type {
   SettingsPayload,
   SettingsResult,
   SaveSessionSourceRulesResult,
+  SaveSessionRetentionPolicyResult,
+  SessionRetentionPolicyInput,
   Status,
   TaskProgress,
   Theme,
@@ -1107,10 +1109,37 @@ export function App() {
     if (result && isSuccessStatus(result.status)) {
       localSessionRequest.current += 1;
       setLocalSessions(null);
-      const savedFields = { sessionSourceRules: result.rules, revision: result.settingsRevision };
+      const disabled = new Set(result.disabledPolicyGroupKeys ?? []);
+      const applySavedRules = (current: BackendSettings): BackendSettings => {
+        const saved = { ...current, sessionSourceRules: result.rules, revision: result.settingsRevision };
+        if (disabled.size) {
+          saved.sessionRetentionPolicies = (current.sessionRetentionPolicies ?? []).flatMap((policy) => {
+            if (!disabled.has(policy.groupKey)) return [policy];
+            // 后端会移除不再有匹配规则的策略，而不只是关闭它。
+            const [kind, field, value] = JSON.parse(policy.groupKey);
+            if (kind === "rule" && !result.rules.some((rule) => rule.field === field && rule.value === value)) return [];
+            const { approvedRulesDigest: _approval, ...retained } = policy;
+            return [{ ...retained, enabled: false }];
+          });
+        }
+        return saved;
+      };
+      setSettings((current) => current && { ...current, settings: applySavedRules(current.settings) });
+      setSettingsForm(applySavedRules);
+      showResultNotice(t("会话来源分组规则"), disabled.size ? {
+        ...result,
+        message: t("规则匹配条件已更改，受影响的自动清理策略已自动停用。请确认新的匹配范围后再手动启用。"),
+      } : result);
+    }
+    return result;
+  };
+
+  const saveSessionRetentionPolicy = async (policy: SessionRetentionPolicyInput, expectedRevision: string) => {
+    const result = await call<SaveSessionRetentionPolicyResult>("save_session_retention_policy", { request: { policy, expectedRevision } });
+    if (result.status === "ok" && result.settingsRevision && result.policies?.some((saved) => saved.groupKey === policy.groupKey)) {
+      const savedFields = { sessionRetentionPolicies: result.policies, revision: result.settingsRevision };
       setSettings((current) => current && { ...current, settings: { ...current.settings, ...savedFields } });
       setSettingsForm((current) => ({ ...current, ...savedFields }));
-      showResultNotice(t("会话来源分组规则"), result);
     }
     return result;
   };
@@ -4064,8 +4093,10 @@ export function App() {
               onListProjectSessions={actions.listProjectSessions}
               onListSourceGroupSessions={listSourceGroupSessions}
               sourceRules={settingsForm.sessionSourceRules ?? []}
+              retentionPolicies={settingsForm.sessionRetentionPolicies ?? []}
               settingsRevision={settingsForm.revision}
               onSaveSourceRules={saveSessionSourceRules}
+              onSaveRetentionPolicy={saveSessionRetentionPolicy}
               onPickFolder={async (title) => {
                 try {
                   const selected = await open({ directory: true, multiple: false, title });

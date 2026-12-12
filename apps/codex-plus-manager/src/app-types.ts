@@ -69,6 +69,7 @@ export type MultiLaunchInstancesResult = CommandResult<{
 export type BackendSettings = WhaleBalanceSettings & {
   revision?: string;
   sessionSourceRules?: SessionSourceRule[];
+  sessionRetentionPolicies?: SessionRetentionPolicy[];
   importPreviewRevision?: string;
   /** 旧版内置桌宠的设置（与 Rust `agent_pet` 对应）。桌宠已改成拓展、设置在拓展配置里，这里只原样带回给后端。 */
   agentPet?: unknown;
@@ -579,6 +580,58 @@ export type SaveSessionSourceRulesResult = CommandResult<{
   rules: SessionSourceRule[];
   sourceRulesRevision: string;
   settingsRevision: string;
+  disabledPolicyGroupKeys: string[];
+}>;
+
+export type SessionRetentionPolicyInput = {
+  groupKey: string;
+  enabled: boolean;
+  olderThanDays: number | null;
+  keepLatestCount: number | null;
+  includeArchived: boolean;
+};
+
+export type SessionRetentionPolicy = SessionRetentionPolicyInput & {
+  approvedRulesDigest?: string;
+};
+
+export type SaveSessionRetentionPolicyResult = CommandResult<{
+  policies: SessionRetentionPolicy[];
+  settingsRevision: string;
+}>;
+
+type SweepSummary = {
+  status: "completed" | "deferred" | "partial" | "failed" | "disabled";
+  deferredReason?: string | null;
+  finishedAtMs: number;
+  deleted: number;
+  skipped: Record<string, number>;
+  failed: number;
+};
+
+type RetentionRecord = {
+  operationId: string;
+  threadId: string;
+  status: "pending" | "deleted" | "partial" | "restored";
+};
+
+export type SessionRetentionStatusResult = CommandResult<{
+  running: boolean;
+  stateError?: string | null;
+  lastSweep?: SweepSummary | null;
+  records: RetentionRecord[];
+  protectedCount: number;
+  deferredReason?: string | null;
+}>;
+
+type UndoStatus = "available" | "missing" | "corrupt" | "conflict" | "partial" | "alreadyRestored" | "unverified";
+
+export type SessionRetentionUndoResult = CommandResult<{
+  operationId: string;
+  threadId: string;
+  undoStatus: UndoStatus;
+  parts: { token: string; dbPath?: string | null; status: UndoStatus; reason?: string | null }[];
+  canUndo: boolean;
 }>;
 
 export type McpImportPreviewResult = CommandResult<{

@@ -88,7 +88,7 @@ export interface EnhancementDataSetting {
   titleEn?: string;
   descriptionEn?: string;
   surface: "manager";
-  editor: "sessionSourceRules";
+  editor: "sessionSourceRules" | "sessionRetentionPolicies";
 }
 
 export interface EnhancementSettingsCatalog {

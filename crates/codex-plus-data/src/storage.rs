@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 mod session_paging;
+pub mod session_retention;
 pub use session_paging::{
     LocalSessionFilter, LocalSessionPage, LocalSessionPager, normalized_project_path,
 };
@@ -74,6 +75,10 @@ pub fn delete_local_from_paths(
     session: &SessionRef,
     codex_home: Option<&Path>,
 ) -> DeleteResult {
+    let _lifecycle = match codex_home.map(session_mutation_guard).transpose() {
+        Ok(guard) => guard,
+        Err(error) => return failed(&session.session_id, error.to_string()),
+    };
     let mut result = failed(
         &session.session_id,
         "Thread not found in local storage".to_string(),
@@ -198,6 +203,17 @@ enum DeleteDisposition {
     Attempted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteIntent {
+    Manual,
+    Retention,
+}
+
+fn session_mutation_guard(home: &Path) -> anyhow::Result<crate::ProviderSyncLifecycleGuard> {
+    crate::try_acquire_provider_sync_lifecycle_guard(Some(home))
+        .map_err(|error| anyhow::anyhow!("local session mutation busy or unavailable: {error}"))
+}
+
 fn codex_thread_filter(db: &Connection) -> anyhow::Result<String> {
     let mut subagent_filters = Vec::new();
     if has_table(db, "thread_spawn_edges")?
@@ -314,6 +330,10 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn delete_local(&self, session: &SessionRef) -> DeleteResult {
+        let _lifecycle = match self.codex_home.as_deref().map(session_mutation_guard).transpose() {
+            Ok(guard) => guard,
+            Err(error) => return failed(&session.session_id, error.to_string()),
+        };
         self.delete_local_classified(session).0
     }
 
@@ -451,15 +471,27 @@ impl SQLiteStorageAdapter {
 
     pub fn undo(&self, token: &str) -> DeleteResult {
         let result = (|| -> anyhow::Result<DeleteResult> {
+            let _lifecycle = self.codex_home.as_deref().map(session_mutation_guard).transpose()?;
+            let _backup_lock = self.backup_store.lock_writes()?;
             let backups = undo_backups(&self.backup_store, token)?;
             let session_id = backups[0]["session_id"].as_str().unwrap_or("").to_string();
+            let mut protection = None;
+            if let Some(home) = self.codex_home.as_deref() {
+                let state = self.backup_store.retention_state(home)?;
+                let ids = session_retention::begin_undo_protection(&state, &backups)?;
+                protection = Some((state, ids));
+            }
             restore_backups(
                 &backups,
                 &self.db_path,
                 &self.allowed_db_paths,
                 self.codex_home.as_deref(),
                 &self.backup_store,
+                None,
             )?;
+            if let Some((state, ids)) = protection {
+                session_retention::finish_undo_protection(&state, &backups, &ids)?;
+            }
             Ok(DeleteResult {
                 status: DeleteStatus::Undone,
                 session_id,
@@ -781,50 +813,13 @@ impl SQLiteStorageAdapter {
         session: &SessionRef,
     ) -> anyhow::Result<DeleteResult> {
         let thread_id = normalize_codex_thread_id(&session.session_id);
-        let thread_rows = select_dicts(db, "SELECT * FROM threads WHERE id = ?1", &[&thread_id])?;
-        if thread_rows.is_empty() {
+        let mut tables = codex_thread_backup_rows(db, &thread_id, DeleteIntent::Manual)?;
+        if tables["threads"].as_array().unwrap().is_empty() {
             return Ok(failed(
                 &session.session_id,
                 "Thread not found in local storage".to_string(),
             ));
         }
-        let mut tables = Map::new();
-        tables.insert("threads".to_string(), Value::Array(thread_rows));
-        backup_related_rows(
-            db,
-            &mut tables,
-            "thread_dynamic_tools",
-            "thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "thread_goals",
-            "thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "thread_spawn_edges",
-            "parent_thread_id = ?1 OR child_thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "stage1_outputs",
-            "thread_id = ?1",
-            &[&thread_id],
-        )?;
-        backup_related_rows(
-            db,
-            &mut tables,
-            "agent_job_items",
-            "assigned_thread_id = ?1",
-            &[&thread_id],
-        )?;
         let (file_sources, unreadable_rollouts) =
             rollout_file_sources(tables.get("threads").and_then(Value::as_array));
         if !unreadable_rollouts.is_empty() {
@@ -838,6 +833,7 @@ impl SQLiteStorageAdapter {
             self.codex_home.as_deref(),
             &thread_id,
             &file_sources,
+            DeleteIntent::Manual,
         )? {
             return Ok(failed(
                 &thread_id,
@@ -857,23 +853,7 @@ impl SQLiteStorageAdapter {
                 self.backup_store.source_file_unchanged(file)?;
             }
             let tx = db.transaction()?;
-            delete_related_rows(&tx, "thread_dynamic_tools", "thread_id = ?1", &[&thread_id])?;
-            delete_related_rows(&tx, "thread_goals", "thread_id = ?1", &[&thread_id])?;
-            delete_related_rows(
-                &tx,
-                "thread_spawn_edges",
-                "parent_thread_id = ?1 OR child_thread_id = ?1",
-                &[&thread_id],
-            )?;
-            delete_related_rows(&tx, "stage1_outputs", "thread_id = ?1", &[&thread_id])?;
-            if has_table(&tx, "agent_job_items")?
-                && has_columns(&tx, "agent_job_items", &["assigned_thread_id"])?
-            {
-                tx.execute(
-                    "UPDATE agent_job_items SET assigned_thread_id = NULL WHERE assigned_thread_id = ?1",
-                    [&thread_id],
-                )?;
-            }
+            delete_codex_thread_related_rows(&tx, &thread_id, None)?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [&thread_id])?;
             tx.commit()?;
             Ok(())
@@ -1450,18 +1430,35 @@ fn restore_backups(
     allowed_db_paths: &[PathBuf],
     codex_home: Option<&Path>,
     backup_store: &BackupStore,
+    missing: Option<&[Map<String, Value>]>,
 ) -> anyhow::Result<()> {
     // 所有清单先完整校验；损坏的后续备份不能在前一份已经恢复后才被发现。
     for backup in backups {
         validate_restore_backup(backup)?;
     }
-    for backup in backups {
-        let tables = backup["tables"].as_object().unwrap();
+    // 只有中断的自动清理会提供差集。即使 threads 行无需插入，文件归属仍以完整清单为准。
+    anyhow::ensure!(
+        missing.is_none_or(|parts| parts.len() == backups.len()),
+        "incomplete restore plan"
+    );
+    let parts = backups.iter().enumerate().map(|(index, backup)| {
+        let tables = missing.map_or_else(
+            || backup["tables"].as_object().unwrap(),
+            |parts| &parts[index],
+        );
+        (backup, tables)
+    });
+    for (backup, tables) in parts.clone() {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        detect_restore_conflicts(&db, tables)?;
+        if missing.is_some() {
+            session_retention::verify_partial_restore_rows(&db, backup, tables)?;
+        } else {
+            detect_restore_conflicts(&db, tables)?;
+        }
         detect_file_restore_conflicts(
             tables,
+            backup["tables"].as_object().unwrap(),
             backup_store,
             backup["token"].as_str().unwrap_or(""),
         )?;
@@ -1484,11 +1481,13 @@ fn restore_backups(
         }
     }
 
-    for backup in backups {
-        let tables = backup["tables"].as_object().unwrap();
+    for (backup, tables) in parts {
         let source_db = backup_source_db(backup, fallback_db_path, allowed_db_paths)?;
         let mut db = Connection::open_with_flags(&source_db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction()?;
+        if missing.is_some() {
+            session_retention::verify_partial_restore_rows(&tx, backup, tables)?;
+        }
         restore_rows(&tx, tables)?;
         tx.commit()?;
         if let Some(files) = tables.get("__files").and_then(Value::as_array) {
@@ -1598,7 +1597,8 @@ pub(crate) fn has_table(db: &Connection, table: &str) -> anyhow::Result<bool> {
             [table],
             |_| Ok(()),
         )
-        .is_ok())
+        .optional()?
+        .is_some())
 }
 
 fn has_columns(db: &Connection, table: &str, columns: &[&str]) -> anyhow::Result<bool> {
@@ -1620,6 +1620,23 @@ pub(crate) fn select_dicts(
     sql: &str,
     params: &[&dyn ToSql],
 ) -> anyhow::Result<Vec<Value>> {
+    select_dicts_with_intent(db, sql, params, DeleteIntent::Manual)
+}
+
+pub(crate) fn select_retention_dicts(
+    db: &Connection,
+    sql: &str,
+    params: &[&dyn ToSql],
+) -> anyhow::Result<Vec<Value>> {
+    select_dicts_with_intent(db, sql, params, DeleteIntent::Retention)
+}
+
+fn select_dicts_with_intent(
+    db: &Connection,
+    sql: &str,
+    params: &[&dyn ToSql],
+    intent: DeleteIntent,
+) -> anyhow::Result<Vec<Value>> {
     let mut stmt = db.prepare(sql)?;
     let columns: Vec<String> = stmt
         .column_names()
@@ -1629,7 +1646,15 @@ pub(crate) fn select_dicts(
     let rows = stmt.query_map(params, |row| {
         let mut data = Map::new();
         for (index, column) in columns.iter().enumerate() {
-            data.insert(column.clone(), sql_value_to_json(row.get_ref(index)?));
+            let value = row.get_ref(index)?;
+            if intent == DeleteIntent::Retention
+                && (matches!(value, ValueRef::Blob(_))
+                    || matches!(value, ValueRef::Text(bytes) if std::str::from_utf8(bytes).is_err())
+                    || matches!(value, ValueRef::Real(value) if !value.is_finite()))
+            {
+                return Err(rusqlite::Error::InvalidColumnType(index, column.clone(), value.data_type()));
+            }
+            data.insert(column.clone(), sql_value_to_json(value));
         }
         Ok(Value::Object(data))
     })?;
@@ -1737,7 +1762,7 @@ fn validate_restore_tables(tables: &Map<String, Value>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_restore_backup(backup: &Value) -> anyhow::Result<()> {
+pub(crate) fn validate_restore_backup(backup: &Value) -> anyhow::Result<()> {
     if backup
         .get("session_id")
         .and_then(Value::as_str)
@@ -1873,7 +1898,8 @@ fn restore_row_conflicts(
             refs.as_slice(),
             |_| Ok(()),
         )
-        .is_ok())
+        .optional()?
+        .is_some())
 }
 
 fn restore_conflict_key_columns<'a>(table: &str, row: &'a Map<String, Value>) -> Vec<&'a String> {
@@ -1902,13 +1928,14 @@ fn restore_conflict_key_columns<'a>(table: &str, row: &'a Map<String, Value>) ->
 
 fn detect_file_restore_conflicts(
     tables: &Map<String, Value>,
+    original: &Map<String, Value>,
     backup_store: &BackupStore,
     token: &str,
 ) -> anyhow::Result<()> {
     let Some(files) = tables.get("__files").and_then(Value::as_array) else {
         return Ok(());
     };
-    let allowed_paths = allowed_backup_file_paths(tables);
+    let allowed_paths = allowed_backup_file_paths(original);
     for file in files {
         if let Some(path) = file.get("path").and_then(Value::as_str) {
             if !allowed_paths.contains(path) {
@@ -2037,6 +2064,64 @@ fn delete_related_rows(
     Ok(())
 }
 
+const CODEX_THREAD_RELATED_ROWS: [(&str, &str); 5] = [
+    ("thread_dynamic_tools", "thread_id = ?1"),
+    ("thread_goals", "thread_id = ?1"),
+    ("thread_spawn_edges", "parent_thread_id = ?1 OR child_thread_id = ?1"),
+    ("stage1_outputs", "thread_id = ?1"),
+    ("agent_job_items", "assigned_thread_id = ?1"),
+];
+
+fn codex_thread_backup_rows(
+    db: &Connection,
+    id: &str,
+    intent: DeleteIntent,
+) -> anyhow::Result<Map<String, Value>> {
+    let threads = select_dicts_with_intent(db, "SELECT * FROM threads WHERE id = ?1", &[&id], intent)?;
+    let empty = threads.is_empty();
+    let mut tables = Map::new();
+    tables.insert("threads".into(), Value::Array(threads));
+    if !empty {
+        for (table, clause) in CODEX_THREAD_RELATED_ROWS {
+            if has_table(db, table)? {
+                let rows = select_dicts_with_intent(
+                    db, &format!("SELECT * FROM \"{table}\" WHERE {clause}"), &[&id], intent,
+                )?;
+                tables.insert(table.into(), Value::Array(rows));
+            }
+        }
+    }
+    Ok(tables)
+}
+
+fn delete_codex_thread_related_rows(
+    db: &Connection,
+    id: &str,
+    expected: Option<&Map<String, Value>>,
+) -> anyhow::Result<()> {
+    for (table, clause) in CODEX_THREAD_RELATED_ROWS {
+        let affected = if table == "agent_job_items" {
+            if has_table(db, table)? && has_columns(db, table, &["assigned_thread_id"])? {
+                db.execute(
+                    "UPDATE agent_job_items SET assigned_thread_id = NULL WHERE assigned_thread_id = ?1",
+                    [id],
+                )?
+            } else {
+                0
+            }
+        } else if has_table(db, table)? {
+            db.execute(&format!("DELETE FROM \"{table}\" WHERE {clause}"), [id])?
+        } else {
+            0
+        };
+        if let Some(expected) = expected {
+            let backed_up = expected.get(table).and_then(Value::as_array).map_or(0, Vec::len);
+            anyhow::ensure!(affected == backed_up, "related retention rows changed: {table}");
+        }
+    }
+    Ok(())
+}
+
 /// 为 threads 行里的每个 rollout 文件生成 `__files` 备份条目。
 ///
 /// issue #162：WSL 模式下 codex 写入 `threads.rollout_path` 的是 WSL 视角路径
@@ -2053,6 +2138,7 @@ fn find_history_base_dependent(
     codex_home: Option<&Path>,
     thread_id: &str,
     file_sources: &[BackupFileSource],
+    intent: DeleteIntent,
 ) -> anyhow::Result<Option<String>> {
     use std::collections::HashMap;
 
@@ -2066,7 +2152,7 @@ fn find_history_base_dependent(
         if let Some(id) = rollout_uuid_from_path(&source.path) {
             targets.insert(id);
         }
-        if let Some((meta_id, _)) = read_rollout_meta_ids(&source.path) {
+        if let Some((meta_id, _)) = history_scan_meta(&source.path, intent)? {
             if let Some(id) = meta_id {
                 targets.insert(id);
             }
@@ -2089,6 +2175,23 @@ fn find_history_base_dependent(
             let (other_id, raw_path) = row?;
             let raw_path = raw_path.trim();
             if raw_path.is_empty() {
+                anyhow::ensure!(intent == DeleteIntent::Manual, "unverified rollout reference");
+                continue;
+            }
+            if intent == DeleteIntent::Retention {
+                let candidate = PathBuf::from(raw_path);
+                anyhow::ensure!(
+                    candidate.is_absolute() && !candidate.components().any(|c| c == std::path::Component::ParentDir)
+                        && crate::retention_state::checked_entry(&candidate, false)?.is_some(),
+                    "unverified rollout reference"
+                );
+                let key = fs::canonicalize(&candidate)?;
+                if target_paths.contains(&key) {
+                    return Ok(Some(other_id));
+                }
+                if seen_paths.insert(key) {
+                    candidates.push((Some(other_id), candidate));
+                }
                 continue;
             }
             for view in std::iter::once(raw_path.to_string()).chain(wsl_path_alternative(raw_path)) {
@@ -2105,7 +2208,11 @@ fn find_history_base_dependent(
     }
     if let Some(home) = codex_home {
         for folder in ["sessions", "archived_sessions"] {
-            collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
+            if intent == DeleteIntent::Retention {
+                session_retention::collect_retention_rollouts(&home.join(folder), &mut seen_paths, &mut candidates)?;
+            } else {
+                collect_rollout_files(&home.join(folder), &mut seen_paths, &mut candidates);
+            }
         }
     }
 
@@ -2113,9 +2220,12 @@ fn find_history_base_dependent(
     let mut parent_of: HashMap<uuid::Uuid, uuid::Uuid> = HashMap::new();
     let mut direct_edges: Vec<(String, uuid::Uuid)> = Vec::new();
     for (db_id, path) in &candidates {
-        let Some((meta_id, history_base)) = read_rollout_meta_ids(path) else {
+        let Some((meta_id, history_base)) = history_scan_meta(path, intent)? else {
             continue;
         };
+        if intent == DeleteIntent::Retention && meta_id.is_some_and(|id| targets.contains(&id)) {
+            return Ok(Some("unowned continuation rollout".into()));
+        }
         let Some(base_uuid) = history_base else {
             continue;
         };
@@ -2163,6 +2273,18 @@ fn find_history_base_dependent(
         }
     }
     Ok(None)
+}
+
+fn history_scan_meta(
+    path: &Path,
+    intent: DeleteIntent,
+) -> anyhow::Result<Option<(Option<uuid::Uuid>, Option<uuid::Uuid>)>> {
+    if intent == DeleteIntent::Manual {
+        Ok(read_rollout_meta_ids(path))
+    } else {
+        let (id, base) = session_retention::strict_rollout_meta(path)?;
+        Ok(Some((Some(id), base)))
+    }
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
