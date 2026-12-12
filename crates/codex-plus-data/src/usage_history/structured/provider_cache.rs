@@ -20,6 +20,8 @@ struct ProxyObservationExtra {
     final_response_id: Option<String>,
     cached_tokens: Option<u64>,
     cached_tokens_known: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
 }
 
 fn apply_proxy_extra(row: &mut RequestEvidence, data: Option<&str>) -> anyhow::Result<()> {
@@ -29,7 +31,11 @@ fn apply_proxy_extra(row: &mut RequestEvidence, data: Option<&str>) -> anyhow::R
         if let Some(usage) = &mut row.usage {
             usage.cached_tokens = extra.cached_tokens;
             usage.cached_tokens_known = extra.cached_tokens_known;
-        } else if extra.cached_tokens.is_some() || extra.cached_tokens_known.is_some() {
+            usage.reasoning_tokens = extra.reasoning_tokens;
+        } else if extra.cached_tokens.is_some()
+            || extra.cached_tokens_known.is_some()
+            || extra.reasoning_tokens.is_some()
+        {
             anyhow::bail!("proxy cache counts without usage");
         }
     }
@@ -48,7 +54,7 @@ fn stored_observation(data: &str, extra: Option<&str>) -> anyhow::Result<Option<
         return Ok(None);
     }
     apply_proxy_extra(&mut row, extra)?;
-    Ok(row.valid_capture().then_some(row))
+    Ok(row.valid_observation().then_some(row))
 }
 
 pub(super) struct Captured<T> {
@@ -667,13 +673,14 @@ impl ProviderCache {
 
     #[cfg(test)]
     pub(super) fn capture_proxy(&mut self, rows: &[RequestEvidence]) -> anyhow::Result<usize> {
-        self.capture_proxy_log(rows, None)
+        self.capture_proxy_log(rows, None, None)
     }
 
     pub(super) fn capture_proxy_log(
         &mut self,
         rows: &[RequestEvidence],
         replay: Option<(i64, i64)>,
+        gap: Option<i64>,
     ) -> anyhow::Result<usize> {
         let db = self
             .db
@@ -729,7 +736,7 @@ impl ProviderCache {
                     .and_then(|saved| saved.merge_observation(row));
                 let denied = denied
                     || duplicates.contains(row.id.as_str())
-                    || !row.valid_capture()
+                    || !row.valid_observation()
                     || old.is_some() && merged.is_none();
                 let at = if row.timestamp_ms > 0 {
                     row.timestamp_ms
@@ -774,11 +781,18 @@ impl ProviderCache {
                             final_response_id: extra.final_response_id.clone(),
                             cached_tokens: extra.usage.and_then(|u| u.cached_tokens),
                             cached_tokens_known: extra.usage.and_then(|u| u.cached_tokens_known),
+                            reasoning_tokens: extra.usage.and_then(|u| u.reasoning_tokens),
                         })?;
                         writes += save_extra.execute(params![row.id, data])?;
                     }
                 }
             }
+        }
+        if let Some(gap) = gap {
+            tx.execute(
+                "UPDATE capture_retention SET floor=max(floor,?1) WHERE kind='proxy_legacy_until'",
+                [gap],
+            )?;
         }
         if let Some((first, last)) = replay {
             let legacy_until: i64 = tx.query_row(
@@ -874,9 +888,9 @@ impl ProviderCache {
             "SELECT data,{extra} FROM completed_proxy_requests AS observed
             WHERE session=?1 AND at>=?4 AND (at BETWEEN ?2 AND ?3
                 OR (?5 AND at=(SELECT max(at) FROM completed_proxy_requests
-                    WHERE session=?1 AND at<?2 AND at>=?4))
+                    WHERE session=?1 AND at<?2 AND at>=?4 AND json_extract(data,'$.success')=1))
                 OR (?5 AND at=(SELECT min(at) FROM completed_proxy_requests
-                    WHERE session=?1 AND at>?3)))
+                    WHERE session=?1 AND at>?3 AND json_extract(data,'$.success')=1)))
             ORDER BY at DESC,id",
         ))?;
         let rows = statement.query_map(params![session, since.max(floor), until, floor, include_neighbors], |row| {
@@ -933,7 +947,7 @@ impl ProviderCache {
             let prior = current
                 .entry(&row.id)
                 .or_insert(std::borrow::Cow::Borrowed(row));
-            if !row.valid_capture() {
+            if !row.valid_observation() {
                 rejected.insert(row.id.clone());
             } else {
                 match prior.merge_observation(row) {
