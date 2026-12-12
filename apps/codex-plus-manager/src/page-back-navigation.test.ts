@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../../../assets/inject/renderer-inject/40-backend-settings.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
 const functions = [
   "codexPlusNativeBackButton", "restoreCodexPlusPageBackButton",
   "syncCodexPlusPageBackButton", "installCodexPlusPageNavigationCloseHandler",
@@ -72,6 +72,7 @@ function harness(disabled = false, label = "返回") {
       context.window.__codexPlusPageNavigationCloseTimer = null;
       vm.runInContext("restoreCodexPlusPageBackButton()", context);
     },
+    codexPlusNativePageContext: () => ({}),
   });
   vm.runInContext(functions, context);
   const install = () => vm.runInContext("installCodexPlusPageNavigationCloseHandler()", context);
@@ -138,10 +139,9 @@ test("missing Back, unrelated clicks and thread navigation keep their existing b
   assert.deepEqual(h.counts(), { closes: 0, navigations: 1 });
 });
 
-test("all page implementations restore Back on close and synchronize it on opening", () => {
-  const extension = readFileSync(new URL("../../../assets/inject/renderer-inject/92-extension-host.js", import.meta.url), "utf8");
-  assert.match(extension.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)?.[0] ?? "", /restoreCodexPlusPageBackButton\(\)/);
-  assert.match(source.match(/^  function observeCodexPlusPageLayout\([^]*?^  \}/m)?.[0] ?? "", /syncCodexPlusPageBackButton\(\)/);
+test("there is one close implementation, including legacy Back restoration", () => {
+  assert.equal([...source.matchAll(/^  function closeCodexPlusPage\(/gm)].length, 1);
+  assert.match(source.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)?.[0] ?? "", /restoreCodexPlusPageBackButton\(\)/);
 });
 
 test("native navigation keeps its new Back state after deferred page close and intervening scans", () => {
@@ -204,9 +204,8 @@ test("localized Back is identified by its native unmirrored arrow", () => {
   }
 });
 
-test("both actual close implementations cancel timers before reopening", () => {
-  const extension = readFileSync(new URL("../../../assets/inject/renderer-inject/92-extension-host.js", import.meta.url), "utf8");
-  for (const implementation of [source, extension]) {
+test("the shared close implementation cancels timers before reopening", () => {
+  for (const implementation of [source]) {
     const h = harness(true);
     const queryAll = h.context.document.querySelectorAll;
     h.context.document.querySelectorAll = (selector: string) => selector === ".page"
@@ -248,4 +247,160 @@ test("skips zero-sized placeholder titlebar Back button and unlocks the visible 
   assert.ok(event.prevented && event.stopped);
   assert.deepEqual(h.counts(), { closes: 1, navigations: 0 });
   assert.equal(h.button.getAttribute("disabled"), "");
+});
+
+test("mounting a legacy page immediately unlocks Back without waiting for another scan", () => {
+  const h = harness(true);
+  const parent = { appendChild() {} };
+  Object.assign(h.context, { markCodexPlusExtensionNode() {}, observeCodexPlusPageLayout() {} });
+  h.context.document.body = parent;
+  h.context.document.querySelector = (selector: string) => selector === ".page" ? {} : null;
+  vm.runInContext(source.match(/^  function mountCodexPlusPage\([^]*?^  \}/m)![0], h.context);
+  h.context.mountCodexPlusPage({ dataset: {}, getAttribute: () => null }, "home");
+  assert.equal(h.button.getAttribute("disabled"), null);
+});
+
+test("removing the entire workspace cleans detached sections once without a new route", () => {
+  const h = harness();
+  h.setPage(false);
+  const detached = { isConnected: false };
+  const cleaned: unknown[] = [];
+  h.context.window.__codexPlusPageLayoutTargets = { overlay: detached };
+  h.context.document.querySelectorAll = () => [];
+  h.context.unmountCodexPlusSettingsSections = (root: unknown) => cleaned.push(root);
+  h.context.setCodexPlusSidebarNavActive = () => {};
+  vm.runInContext(source.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)![0], h.context);
+  const observer = source.match(/window\.__codexSessionDeleteObserver = new MutationObserver\(\(mutations\) => \{([^]*?)\/\/ 先同步藏起/)![1];
+  const notify = new Function("window", "runScanStep", "closeCodexPlusPage", "mutations", observer);
+  for (let i = 0; i < 2; i++) {
+    notify(h.context.window, (step: () => void) => step(), h.context.closeCodexPlusPage, [{ addedNodes: [] }]);
+  }
+  assert.deepEqual(cleaned, [detached]);
+  assert.equal(h.context.window.__codexPlusPageLayoutTargets, null);
+});
+
+test("the active native memory route is the single source of truth for pages", () => {
+  const extract = (name: string) => source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"))![0];
+  let overlay: { dataset: { codexPlusRoute: string } } | null = null;
+  let sequence = 0;
+  let closes = 0;
+  let pageState = false;
+  let location = { pathname: "/", search: "", key: "initial" };
+  const render = (entry: string) => { overlay = { dataset: { codexPlusRoute: entry } }; };
+  const messages: { type: string; path?: string }[] = [];
+  const marker = {
+    dataset: { railHomeVisit: location.key },
+    "__reactFiber$test": { return: { memoizedProps: { value: { location } } } },
+  };
+  const visits: Record<string, unknown>[] = [];
+  const active = { history: { entries: [location], index: 0 } };
+  const history = {
+    active,
+    get location() { return location; },
+    navigationOptions() {},
+    visit(options: Record<string, unknown>, navigate: () => void) { visits.push({ ...options }); return navigate(); },
+  };
+  Object.assign(marker["__reactFiber$test"].return, { return: { memoizedProps: { value: history } } });
+  const context = vm.createContext({
+    URLSearchParams, MessageEvent: class { data: unknown; constructor(_: string, init: { data: unknown }) { this.data = init.data; } },
+    window: { location: { origin: "app://-" }, dispatchEvent(event: MessageEvent) { messages.push(event.data); },
+      removeEventListener() {} },
+    document: { querySelector: (selector: string) => selector === ".page" ? overlay : marker,
+      documentElement: { matches: () => pageState }, removeEventListener() {} },
+    codexPlusPageClass: "page",
+    closeCodexPlusPage: () => { closes++; overlay = null; pageState = false; },
+    restoreCodexPlusPageBackButton: () => {},
+    openCodexPlusPage: () => render("home"), openCodexPlusTaskBoardPage: () => render("tasks"),
+    codexPlusExtensionsTab: "extensions", openCodexPlusModal: () => render("extensions"),
+    openCodexPlusExtensionPage: (id: string) => { render(`ext:${id}`); return true; },
+  });
+  const currentEntry = () => overlay?.dataset.codexPlusRoute ?? null;
+  const routeConstants = source.match(/^  const (?:codexPlusNativeActivePage|codexPlusPageVisitHook|codexPlusPagePath) = .*;$/gm)!;
+  vm.runInContext([...routeConstants, ...["codexPlusNativePageContext", "codexPlusPageRoute", "preserveCodexPlusNativeVisit", "navigateCodexPlusPage",
+    "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler", "returnFromCodexPlusPage"].map(extract)].join("\n"), context);
+  const commit = (path: string) => {
+    const url = new URL(path, "https://example.com");
+    location = { pathname: url.pathname, search: url.search, key: `visit-${++sequence}` };
+    marker.dataset.railHomeVisit = location.key;
+    marker["__reactFiber$test"].return.memoizedProps.value.location = location;
+    vm.runInContext("installCodexPlusPageNavigationCloseHandler()", context);
+  };
+  for (const entry of ["home", "tasks", "extensions", "ext:example"]) {
+    assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), true);
+    assert.deepEqual({ ...messages.at(-1) }, { type: "navigate-to-route", path: `/Plugins?codexPlusPage=${encodeURIComponent(entry)}` });
+    commit(messages.at(-1)!.path!);
+    assert.equal(currentEntry(), entry);
+    assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), false);
+  }
+  for (const [path, entry] of [
+    ["/Plugins?codexPlusPage=tasks", "tasks"],
+    ["/projects", null],
+    ["/Plugins?codexPlusPage=home", "home"],
+    ["/plugins?codexPlusPage=home", null],
+    ["/plugins", null],
+  ] as const) {
+    commit(path);
+    assert.equal(currentEntry(), entry);
+  }
+  commit("/projects");
+  const project = location;
+  commit("/Plugins?codexPlusPage=tasks");
+  const tasks = location;
+  commit("/settings/general-settings");
+  const settings = location;
+  commit("/Plugins?codexPlusPage=extensions");
+  active.history = { entries: [project, tasks, settings, location], index: 3 };
+  const destination = {};
+  history.visit({ target: destination, resume: true }, () => {});
+  history.visit({ target: destination, saveDepartingAtKey: "native" }, () => {});
+  history.visit({ target: active }, () => {});
+  assert.deepEqual(visits, [
+    { target: destination, resume: true, saveDepartingAtKey: project.key },
+    { target: destination, saveDepartingAtKey: "native" },
+    { target: active },
+  ]);
+  assert.equal(active.history.index, 3);
+  assert.equal(active.history.entries[2], settings);
+  commit("/Plugins?codexPlusPage=tasks");
+  vm.runInContext("returnFromCodexPlusPage()", context);
+  assert.equal(messages.at(-1)?.type, "navigate-back");
+  assert.equal(currentEntry(), "tasks", "原生历史提交前不直接拆页");
+  commit("/settings/general-settings");
+  overlay = null;
+  for (const state of ["root", "__codexPlusExtensionPageCleanup", "__codexPlusPageLayoutObserver"]) {
+    const before = closes;
+    pageState = state === "root";
+    if (!pageState) context.window[state] = {};
+    commit("/plugins");
+    assert.equal(closes, before + 1, state);
+    delete context.window[state];
+    commit("/plugins");
+    assert.equal(closes, before + 1, "后续原生扫描不重复清理");
+  }
+  assert.match(source, /runScanStep\(installCodexPlusPageNavigationCloseHandler\)/);
+  assert.match(source, /node\.matches\(codexPlusNativeActivePage\) \|\|\s*\(node\.childElementCount > 0 && node\.querySelector\(codexPlusNativeActivePage\)\)/);
+  assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page"\]/);
+});
+
+test("a failing cleanup callback cannot leave the old page active", () => {
+  const calls: unknown[] = [];
+  const cleanupError = new Error("cleanup");
+  const railError = new Error("rail cleanup");
+  const window = {
+    __codexPlusExtensionPageCleanup: () => { throw cleanupError; },
+    __codexPlusExtensionRailClickCleanup: () => { throw railError; },
+    __codexPlusPageLayoutObserver: { disconnect: () => calls.push("disconnect") },
+    removeEventListener() {},
+  };
+  const close = new Function("window", "document", "console", "codexPlusPageClass",
+    "setCodexPlusSidebarNavActive", "restoreCodexPlusPageBackButton", `
+    ${source.match(/^  function closeCodexPlusPage\([^]*?^  \}/m)![0]}
+    return closeCodexPlusPage;
+  `)(window, { querySelectorAll: () => [] }, { error: (_: string, error: Error) => calls.push(error) },
+    "page", (active: boolean) => calls.push(active), () => calls.push("restore"));
+  close();
+  assert.deepEqual(calls, [cleanupError, railError, "disconnect", false, "restore"]);
+  assert.equal(window.__codexPlusExtensionPageCleanup, null);
+  assert.equal(window.__codexPlusExtensionRailClickCleanup, null);
+  assert.equal(window.__codexPlusPageLayoutObserver, null);
 });

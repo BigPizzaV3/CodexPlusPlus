@@ -8,6 +8,12 @@
       // 不走完整 scan；拓展入口若只在 scan 里补，页面空闲时会一直缺失。
       // 内部靠 id 幂等，每轮调用不会重复插入。
       refreshCodexPlusRailNavigation();
+      // 原生设置页等切换会重建 rail，入口重新挂载后恢复当前页面的选中态。
+      const entry = codexPlusActiveEntry();
+      if (entry && !document.querySelector(`${codexPlusRailSelector} [data-codex-plus-rail] > button[aria-current="page"]`)) {
+        if (entry.startsWith("ext:")) setCodexPlusExtensionNavActive(entry.slice(4));
+        else setCodexPlusSidebarNavActive(true, entry);
+      }
       return;
     }
     removeCodexPlusRailNavigation();
