@@ -2818,8 +2818,12 @@ fn homes() -> &'static HistoryCaches {
     HOMES.get_or_init(Default::default)
 }
 
-type ProviderCollectors =
-    Mutex<HashMap<PathBuf, (PathBuf, provider_capture::ProviderCollector)>>;
+enum ProviderCapture {
+    AwaitingConsent(codex_plus_core::request_log::RequestLogCapture),
+    Running { settings: PathBuf, _worker: provider_capture::ProviderCollector },
+}
+
+type ProviderCollectors = Mutex<HashMap<PathBuf, ProviderCapture>>;
 
 fn collectors() -> &'static ProviderCollectors {
     static COLLECTORS: OnceLock<ProviderCollectors> = OnceLock::new();
@@ -2828,11 +2832,14 @@ fn collectors() -> &'static ProviderCollectors {
 
 fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
     let mut collectors = collectors().lock().unwrap_or_else(|error| error.into_inner());
-    if collectors.get(home).is_some_and(|(path, _)| path == settings) {
+    if matches!(collectors.get(home), Some(ProviderCapture::Running { settings: path, .. }) if path == settings) {
         return Ok(());
     }
-    // 采集独立于查询缓存；设置路径变化时先等待旧写者退出。
-    collectors.remove(home);
+    // 切换写者先等待旧线程退出；授权迁移则直接交接日志保护，避免轮转空档。
+    let retention = match collectors.remove(home) {
+        Some(ProviderCapture::AwaitingConsent(guard)) => Some(guard),
+        _ => None,
+    };
     let sqlite_home = std::env::var_os("CODEX_SQLITE_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -2841,14 +2848,25 @@ fn ensure_provider_capture(home: &Path, settings: &Path) -> io::Result<()> {
         home.to_owned(),
         sqlite_home,
         settings.to_owned(),
+        codex_plus_core::request_log::request_log_path(),
+        retention,
     )?;
-    collectors.insert(home.to_owned(), (settings.to_owned(), collector));
+    collectors.insert(home.to_owned(), ProviderCapture::Running {
+        settings: settings.to_owned(),
+        _worker: collector,
+    });
     Ok(())
 }
 
 pub(super) fn sync_provider_capture(home: &Path, settings: &Path) -> anyhow::Result<()> {
-    if read_history_enabled(settings)? {
+    use codex_plus_core::request_log::{RequestLogCapture, request_log_path};
+    let grants = read_history_settings(settings)?;
+    if grants.usage_history_enabled && grants.execution_detail_enabled {
         ensure_provider_capture(home, settings)?;
+    } else if grants.usage_history_enabled {
+        // 旧授权只保护现有网关日志，沿用应急上限和缺口标记，不启动历史读取或建库。
+        let hold = RequestLogCapture::new(request_log_path())?;
+        stop_history(home, Some(ProviderCapture::AwaitingConsent(hold)));
     } else {
         clear(home);
     }
@@ -2876,16 +2894,21 @@ fn stop_cache(cache: Arc<Mutex<Cache>>) {
 }
 
 pub(super) fn clear(home: &Path) {
+    stop_history(home, None);
+}
+
+fn stop_history(home: &Path, pending: Option<ProviderCapture>) {
     let Ok(mut homes) = homes().lock() else {
         return;
     };
     if let Some(cache) = homes.remove(home) {
         stop_cache(cache);
     }
-    collectors()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .remove(home);
+    let mut captures = collectors().lock().unwrap_or_else(|error| error.into_inner());
+    captures.remove(home);
+    if let Some(pending) = pending {
+        captures.insert(home.to_owned(), pending);
+    }
     // 并发 clear 也须等待已移除缓存的后台任务退出。
     drop(homes);
 }
