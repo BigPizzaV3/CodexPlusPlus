@@ -580,7 +580,7 @@
   font: inherit;
   font-size: 10px;
   line-height: 1;
-  cursor: help;
+  cursor: default;
 }
 
 :root .shell .home-help-tip:focus-visible {
