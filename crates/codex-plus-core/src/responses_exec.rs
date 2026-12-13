@@ -93,7 +93,10 @@ pub(crate) fn rejection_matches(
         return false;
     };
     if error.get("type").and_then(Value::as_str) != Some("invalid_request_error")
-        || error.get("message").and_then(Value::as_str) != Some(EXEC_REJECTION_MESSAGE)
+        || !error
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(exec_rejection_message_matches)
     {
         return false;
     }
@@ -134,6 +137,17 @@ fn parse_tools_index(param: &str) -> Option<usize> {
     (!index.is_empty() && index.chars().all(|ch| ch.is_ascii_digit()))
         .then(|| index.parse().ok())
         .flatten()
+}
+
+/// 兼容 DeepSeek / 中转站在标准拒收文案后追加 `(request_id: ...)` / `[trace_id=...]` 等后缀（#3696）。
+fn exec_rejection_message_matches(message: &str) -> bool {
+    let Some(rest) = message.trim().strip_prefix(EXEC_REJECTION_MESSAGE) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(char::is_whitespace)
+        || rest.starts_with('(')
+        || rest.starts_with('[')
 }
 
 /// 一次请求里做过的工具改写，响应按它还原。
@@ -1205,6 +1219,68 @@ mod tests {
             "application/json",
             body.as_bytes(),
             &json!({"tools": [{"type": "custom", "name": "apply_patch"}]})
+        ));
+    }
+
+    #[test]
+    fn rejection_matches_request_id_suffix_on_exec_error() {
+        let request = request();
+        let with_request_id = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_request_error",
+                "param": null,
+                "message": format!("{EXEC_REJECTION_MESSAGE} (request_id: 854c982a-d0dc-47d6-80f0-d533a2849dd3)")
+            }
+        })
+        .to_string();
+        assert!(rejection_matches(
+            400,
+            "application/json",
+            with_request_id.as_bytes(),
+            &request
+        ));
+
+        let with_trace_bracket = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": format!("  {EXEC_REJECTION_MESSAGE} [trace_id=abc123] ")
+            }
+        })
+        .to_string();
+        assert!(rejection_matches(
+            400,
+            "application/json",
+            with_trace_bracket.as_bytes(),
+            &request
+        ));
+
+        let glued_suffix = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": format!("{EXEC_REJECTION_MESSAGE}extra")
+            }
+        })
+        .to_string();
+        assert!(!rejection_matches(
+            400,
+            "application/json",
+            glued_suffix.as_bytes(),
+            &request
+        ));
+
+        let other_tool = json!({
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Unsupported custom tool: 'other'. Only 'apply_patch' is supported. (request_id: 1)"
+            }
+        })
+        .to_string();
+        assert!(!rejection_matches(
+            400,
+            "application/json",
+            other_tool.as_bytes(),
+            &request
         ));
     }
 

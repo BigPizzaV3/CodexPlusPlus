@@ -4887,6 +4887,27 @@ async fn open_responses_proxy_request_once(
         if native_compaction_degraded > 0 {
             log_foreign_compaction_dropped(&relay, native_compaction_degraded, "bridge_placeholder");
         }
+        // Codex 托管的网关供应商：这一跳的上游就是本机网关，它自己按候选控制超时。
+        let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
+        // 起名/摘要请求只要求返回简短标题或结构化 JSON，不执行任何工具调用；
+        // 但 Codex 26.1209 的临时起名 turn（如 model=gpt-6-luna）仍会随带默认工具列表
+        // （含自定义工具 exec 等），转发给第三方上游时极易被 400 拒收（#3696）。
+        // 对不含工具调用历史的纯消息无状态起名请求，发往非官方上游前直接清掉工具声明。
+        if !via_gateway
+            && !official_member
+            && !preserve_native_request
+            && !local_compaction_request
+            && strip_codex_title_request_tools(&mut logical_body)
+        {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.strip_codex_title_tools",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": relay.name,
+                    "sourceModel": source_model,
+                }),
+            );
+        }
         let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
             match upstream_request_parts(
                 &relay,
@@ -4955,8 +4976,6 @@ async fn open_responses_proxy_request_once(
         request_trace.relay_id = relay.id.clone();
         request_trace.relay_name = relay.name.clone();
         request_trace.wire_api = upstream_wire_api_label(wire_api).to_string();
-        // Codex 托管的网关供应商：这一跳的上游就是本机网关，它自己按候选控制超时。
-        let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
         // 别家签发的加密内容（#2777）：只在发往真实上游时处理（网关那一跳由网关自己处理）；
         // 「严格推理历史」的约定是认证失败不降级，开着时不动。
         // 拓展用 gateway.replaces 关掉 builtin:foreign-reasoning 时同样不动：加密项原样发出，拒收也不重发。
@@ -7502,6 +7521,59 @@ pub fn strip_image_generation_tool(body: &mut Value) -> bool {
         }
         None => {}
     }
+    changed
+}
+
+/// 清理纯消息无状态 Codex 起名请求里附带的工具声明（#3696）：
+/// Codex 26.1209 的临时起名 turn（如 `model=gpt-6-luna`）不会调用任何工具，但仍会附带默认工具表
+/// （含 `custom` 工具 `exec`、`additional_tools` 等）。当起名请求发往第三方上游（如 DeepSeek）时，
+/// 保留这些工具不仅浪费 token，还会直接触发 HTTP 400。
+///
+/// 安全边界：
+/// - 必须命中 [`crate::gateway::route::is_codex_title_request`]；
+/// - 必须无状态（不带 `previous_response_id` / `conversation` / `conversation_id`）；
+/// - `input` 只能包含普通 `message`（以及将被一并移除的 `additional_tools`），
+///   若存在工具调用/返回历史（如分叉线程重新起名），保持原样交由下游兼容链路处理。
+fn strip_codex_title_request_tools(body: &mut Value) -> bool {
+    if !crate::gateway::route::is_codex_title_request(body) {
+        return false;
+    }
+    let has_state_ref = ["previous_response_id", "conversation", "conversation_id"]
+        .iter()
+        .any(|key| {
+            body.get(*key).is_some_and(|value| {
+                !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty())
+            })
+        });
+    if has_state_ref {
+        return false;
+    }
+    let pure_messages_only = match body.get("input") {
+        Some(Value::String(_)) => true,
+        Some(Value::Array(items)) => items.iter().all(|item| {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") | Some("additional_tools") => true,
+                None => item.get("role").is_some(),
+                Some(_) => false,
+            }
+        }),
+        _ => false,
+    };
+    if !pure_messages_only {
+        return false;
+    }
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(Value::Array(items)) = object.get_mut("input") {
+        let before = items.len();
+        items.retain(|item| item.get("type").and_then(Value::as_str) != Some("additional_tools"));
+        changed |= items.len() != before;
+    }
+    changed |= object.remove("tools").is_some();
+    changed |= object.remove("tool_choice").is_some();
+    changed |= object.remove("parallel_tool_calls").is_some();
     changed
 }
 
