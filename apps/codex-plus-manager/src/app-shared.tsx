@@ -124,6 +124,7 @@ export const defaultSettings: BackendSettings = {
   // 「请求避震」默认关闭（#3336），与 Rust 默认值一致。
   protocolProxyAutoRetry: false,
   protocolProxyAutoRetryMaxAttempts: 5,
+  protocolProxyAutoRetryAttemptsVersion: 1,
   protocolProxyAutoRetryIntervalSeconds: 2,
   protocolProxyAutoRetryStatusCodes: [],
   protocolProxyAutoRetryMode: "streaming",

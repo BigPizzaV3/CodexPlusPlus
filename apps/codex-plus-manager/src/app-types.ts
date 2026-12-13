@@ -160,6 +160,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 协议代理内部自动重试（与 Rust `protocol_proxy_auto_retry` 对应）。 */
   protocolProxyAutoRetry: boolean;
   protocolProxyAutoRetryMaxAttempts: number;
+  /** 重试次数 0 的语义版本；缺省仅用于导入旧配置的迁移判断。 */
+  protocolProxyAutoRetryAttemptsVersion?: number;
   protocolProxyAutoRetryIntervalSeconds: number;
   /** 命中这些上游 HTTP 状态码时由代理退避重发；空数组表示不重试。与 Rust `protocol_proxy_auto_retry_status_codes` 对应。 */
   protocolProxyAutoRetryStatusCodes: number[];

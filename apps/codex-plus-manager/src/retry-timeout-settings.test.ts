@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import * as EN from "./i18n-en.ts";
+import { translatePlain } from "./i18n.ts";
 import { normalizeRetryTimeoutSettings } from "./retry-timeout-settings.ts";
 
 test("retry and upstream timeout settings use their documented defaults", () => {
@@ -24,4 +26,12 @@ test("connect timeout allows zero while stream idle timeout remains within 30..3
   assert.equal(normalizeRetryTimeoutSettings({ upstreamStreamIdleTimeoutSecs: 0 }).upstreamStreamIdleTimeoutSecs, 30);
   assert.equal(normalizeRetryTimeoutSettings({ upstreamStreamIdleTimeoutSecs: 9999 }).upstreamStreamIdleTimeoutSecs, 3600);
   assert.equal(normalizeRetryTimeoutSettings({ upstreamStreamIdleTimeoutSecs: Infinity }).upstreamStreamIdleTimeoutSecs, 300);
+});
+
+test("disabled connect-timeout hint uses its exact English dictionary key", () => {
+  const message = "协议代理和网关的模型请求 TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。";
+  assert.equal(
+    translatePlain(EN, message),
+    "No separate TCP/TLS connect deadline is set for protocol proxy and gateway model requests; waiting for upstream response headers is still governed by the setting above.",
+  );
 });

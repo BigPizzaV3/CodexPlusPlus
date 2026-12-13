@@ -4769,7 +4769,7 @@ export const EN_PLAIN: Record<string, string> = {
   "关闭后不再限制流式与非流式模型请求等待上游响应头的时长；默认开启限制（流式 120 秒、非流式与压缩 600 秒）以支持自动换家。": "When enabled, streaming and non-streaming model requests have no response-header timeout. By default limits stay active (120s streaming, 600s non-streaming & compaction) to support automatic provider failover.",
   "未修改时沿用内置默认（流式 120 秒、非流式与压缩 600 秒）；设为 120~86400 秒后同时覆盖流式与非流式模型请求，超时仍会先换其他供应商。保存后立即对本地代理生效。": "When unset, built-in defaults apply (120s streaming, 600s non-streaming & compaction). Custom values from 120–86400s apply to both streaming and non-streaming model requests; timeouts still fail over to other providers first. Takes effect immediately after saving.",
   "上游首字等待上限": "Upstream first-byte timeout",
-  "TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。": "No separate TCP/TLS connect deadline is set; waiting for upstream response headers is still governed by the setting above.",
+  "协议代理和网关的模型请求 TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。": "No separate TCP/TLS connect deadline is set for protocol proxy and gateway model requests; waiting for upstream response headers is still governed by the setting above.",
   "已关闭流式与非流式模型请求的响应头等待上限，也未设置单独的建连时限。": "Response-header timeouts are disabled for streaming and non-streaming model requests, and no separate connect deadline is set.",
   "开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时。建连阶段也未单独设时限。关闭后恢复内置默认或下方自定义秒数。": "Equivalent to setting upstreamStreamHeaderTimeoutSecs to 0 in settings.json: disables response-header timeouts for streaming, non-streaming, compaction, and image model requests. No separate connect deadline is set. Turning this off restores built-in defaults or the custom timeout below.",
   "上游建连超时": "Upstream connect timeout",
