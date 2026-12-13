@@ -99,9 +99,9 @@ pub async fn upstream_models_in(
                 token: prepared.api_key.clone(),
                 expires_at_ms: 0,
                 api_base: prepared.base_url.trim_end_matches('#').to_string(),
-                sku: String::new(),
+                sku: accounts::copilot_token_sku(&prepared),
             };
-            accounts::copilot_models(&token, proxy.as_deref()).await
+            accounts::fetch_copilot_models(&token, proxy.as_deref()).await?
         }
         Some("grok") => {
             let prepared = accounts::prepare_relay(relay).await?;

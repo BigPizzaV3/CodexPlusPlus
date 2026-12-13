@@ -724,28 +724,55 @@ async fn github_login_name(github_token: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Copilot 账号可用的对话模型。`proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn copilot_models(token: &CopilotToken, proxy: Option<&str>) -> Vec<String> {
-    let Ok(client) = http_client(proxy) else {
-        return Vec::new();
-    };
+/// `/models` 解析结果：可手动选择的对话模型，以及因 `model_picker_enabled: false` 被筛掉的对话模型数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopilotModelsParse {
+    pub models: Vec<String>,
+    pub picker_disabled_chat_count: usize,
+}
+
+/// Copilot 账号可用的对话模型（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
+/// `proxy`：所属供应商的代理设置，登录时传 None。
+pub async fn fetch_copilot_models(
+    token: &CopilotToken,
+    proxy: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let client = http_client(proxy)?;
     let mut request = client
         .get(format!("{}/models", token.api_base))
         .bearer_auth(&token.token);
     for (key, value) in copilot_headers() {
         request = request.header(key, value);
     }
-    let Ok(response) = request.send().await else {
-        return Vec::new();
-    };
-    let Ok(value) = response.json::<Value>().await else {
-        return Vec::new();
-    };
-    parse_copilot_models(&value)
+    let response = request.send().await.context("连不上 GitHub Copilot")?;
+    if !response.status().is_success() {
+        bail!(
+            "查询 Copilot 模型列表失败：HTTP {}",
+            response.status().as_u16()
+        );
+    }
+    let value = response
+        .json::<Value>()
+        .await
+        .context("GitHub Copilot 返回的模型列表不是有效 JSON")?;
+    let parsed = parse_copilot_models_outcome(&value);
+    if parsed.models.is_empty() {
+        return Err(copilot_empty_models_error(
+            &token.sku,
+            &token.api_base,
+            parsed.picker_disabled_chat_count,
+        ));
+    }
+    Ok(parsed.models)
 }
 
-pub fn parse_copilot_models(value: &Value) -> Vec<String> {
-    let mut models = Vec::new();
+/// Copilot 账号可用的对话模型（登录流程宽松调用：拉不到时返回空列表，不阻断添加账号）。
+pub async fn copilot_models(token: &CopilotToken, proxy: Option<&str>) -> Vec<String> {
+    fetch_copilot_models(token, proxy).await.unwrap_or_default()
+}
+
+pub fn parse_copilot_models_outcome(value: &Value) -> CopilotModelsParse {
+    let mut parsed = CopilotModelsParse::default();
     for model in value
         .get("data")
         .and_then(Value::as_array)
@@ -763,11 +790,47 @@ pub fn parse_copilot_models(value: &Value) -> Vec<String> {
             .get("model_picker_enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if chat && picker && !models.iter().any(|known: &String| known == id) {
-            models.push(id.to_string());
+        if chat && picker {
+            if !parsed.models.iter().any(|known: &String| known == id) {
+                parsed.models.push(id.to_string());
+            }
+        } else if chat && !picker {
+            parsed.picker_disabled_chat_count += 1;
         }
     }
-    models
+    parsed
+}
+
+pub fn parse_copilot_models(value: &Value) -> Vec<String> {
+    parse_copilot_models_outcome(value).models
+}
+
+/// Copilot 上游未返回可手动选择的独立模型时，按套餐与响应特征给出明确说明。
+pub fn copilot_empty_models_error(
+    sku: &str,
+    api_base: &str,
+    picker_disabled_chat_count: usize,
+) -> anyhow::Error {
+    let plan = copilot_plan_label(sku, api_base);
+    if plan == "Copilot Student" {
+        return anyhow::anyhow!(
+            "当前账号为 Copilot Student 套餐，GitHub 限制了独立模型选择（仅开放 Copilot Fusion 自动路由），上游未返回可手动选择的独立模型；当前版本暂未适配 Copilot Fusion 路由"
+        );
+    }
+    if picker_disabled_chat_count > 0 {
+        return anyhow::anyhow!(
+            "当前 {plan} 套餐或组织策略未开放可手动选择的独立模型（上游返回了 {picker_disabled_chat_count} 个对话模型，但均禁用手动选择，可能仅支持自动路由 / Copilot Fusion）"
+        );
+    }
+    anyhow::anyhow!("上游没有返回模型")
+}
+
+/// 读取 Copilot 凭据里记录的 `sku`（没有或非 Copilot 账号时为空）。
+pub fn copilot_token_sku(relay: &RelayProfile) -> String {
+    account_kind(relay)
+        .filter(|(kind, _)| kind == "copilot")
+        .and_then(|(_, value)| value.get("sku").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Copilot 供应商：Chat Completions 协议，地址是 Copilot 的 API（`#` 表示不再补 `/v1`），Key 是短期 token。
@@ -2056,8 +2119,8 @@ pub fn copilot_plan_label(sku: &str, api_base: &str) -> String {
         "Copilot Business"
     } else if sku.contains("plus") {
         "Copilot Pro+"
-    } else if sku.contains("educational") {
-        "Copilot Pro"
+    } else if sku.contains("student") || sku.contains("educational") {
+        "Copilot Student"
     } else if sku.contains("free") {
         "Copilot Free"
     } else if !sku.is_empty() {
@@ -2666,7 +2729,8 @@ mod tests {
         assert_eq!(copilot("free_limited_copilot", ""), "Copilot Free");
         assert_eq!(copilot("plus_monthly_subscriber_quota", ""), "Copilot Pro+");
         assert_eq!(copilot("monthly_subscriber_quota", ""), "Copilot Pro");
-        assert_eq!(copilot("free_educational_quota", ""), "Copilot Pro");
+        assert_eq!(copilot("free_educational_quota", ""), "Copilot Student");
+        assert_eq!(copilot("copilot_student_quota", ""), "Copilot Student");
         assert_eq!(
             copilot("copilot_for_business_seat_quota", ""),
             "Copilot Business"
