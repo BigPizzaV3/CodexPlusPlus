@@ -2924,6 +2924,10 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         // 多开实例自带 --user-data-dir，与主实例的单实例锁无关，绝不结束主 Codex。
         replace_blocking_main_instance: false,
     };
+    // 多开进程不执行管理器 setup；授权变更后也应立即接续采集，不等首次历史查询。
+    codex_plus_core::settings::set_external_settings_change_listener(
+        codex_plus_launcher::sync_usage_history_capture,
+    );
     let receipt = match crate::remote_control_worker::register_routes()
         .and_then(|()| codex_plus_launcher::start_with_receipt(launch_options))
     {
