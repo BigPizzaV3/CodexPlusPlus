@@ -827,6 +827,7 @@
     "多段推理摘要并行生成。": "Generate multiple reasoning summaries in parallel.",
     "多环境 MCP 支持": "Multi-Environment MCP Support",
     "多进程协调 MCP 的 OAuth 刷新，避免互相顶掉。": "Coordinate MCP OAuth token refreshes across processes to avoid conflicts.",
+    "天": "days",
     "失败": "Failed",
     "失败切换": "Failover",
     "失败切换会保留成员顺序，优先使用第一个可用供应商。": "Failover preserves member order, preferring the first available provider.",
