@@ -3626,7 +3626,15 @@ async fn handle_protocol_proxy_connection_inner(
             let mut gemini_bridge = is_gemini_upstream
                 .then(crate::gemini_bridge::GeminiSseToChatSse::default);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
-            while let Some(chunk) = bytes_stream.next().await {
+            let idle_timeout = upstream_stream_idle_timeout();
+            let mut stream_error = None;
+            while let Some(chunk) = next_upstream_chunk_cancellable(
+                &mut bytes_stream,
+                idle_timeout,
+                Some(&live_request_id),
+            )
+            .await
+            {
                 match chunk {
                     Ok(bytes) => {
                         let payload = if let Some(bridge) = anthropic_bridge.as_mut() {
@@ -3640,8 +3648,9 @@ async fn handle_protocol_proxy_connection_inner(
                             converter.push_upstream_bytes(&payload);
                         }
                     }
-                    Err(error) => {
-                        converter.fail(format!("Stream error: {error}"), None);
+                    Err(reason) => {
+                        stream_error = Some(reason.clone());
+                        converter.fail(reason, Some("stream_error".to_string()));
                         break;
                     }
                 }
@@ -3660,9 +3669,18 @@ async fn handle_protocol_proxy_connection_inner(
                     converter.fail("Gemini 压缩流缺少正常 STOP 结束标记".to_string(), Some("compaction_incomplete".to_string()));
                 }
             }
+            // bridge.finish() may report a generic missing-terminal-event failure. Keep the
+            // actionable transport/idle-timeout/cancellation reason as the final outcome.
+            if let Some(reason) = stream_error.as_ref() {
+                converter.fail(reason.clone(), Some("stream_error".to_string()));
+            }
             let outcome = converter.finish_with_outcome();
             if !outcome.succeeded {
-                request_log.record_stream(Some("compaction stream failed"), None, None);
+                request_log.record_stream(
+                    Some(stream_error.as_deref().unwrap_or("compaction stream failed")),
+                    None,
+                    None,
+                );
             }
             stream.write_all(&outcome.payload).await?;
             log_helper_response(
@@ -3687,19 +3705,34 @@ async fn handle_protocol_proxy_connection_inner(
             let mut phase = (crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client)
                 .then(crate::protocol_proxy::ResponsesSseTransformer::phase_fill_only);
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
+            let idle_timeout = upstream_stream_idle_timeout();
+            let mut stream_error = None;
             // exec 兼容链路同样过拓展的网关响应流中间件。
             let mut extension_filter =
                 crate::extension_gateway::ResponseFilter::start(path, request_json.as_ref()).await;
-            while let Some(chunk) = bytes_stream.next().await {
+            while let Some(chunk) = next_upstream_chunk_cancellable(
+                &mut bytes_stream,
+                idle_timeout,
+                Some(&live_request_id),
+            )
+            .await
+            {
                 let converted = match chunk {
                     Ok(bytes) => match converter.push_bytes(&bytes) {
                         Ok(converted) => converted,
                         Err(_) => converter.fail(),
                     },
-                    Err(_) => converter.fail(),
+                    Err(reason) => {
+                        stream_error = Some(reason);
+                        converter.fail()
+                    }
                 };
                 if converter.is_complete() && !converter.succeeded() {
-                    request_log.record_stream(Some("exec stream failed"), None, None);
+                    request_log.record_stream(
+                        Some(stream_error.as_deref().unwrap_or("exec stream failed")),
+                        None,
+                        None,
+                    );
                 }
                 let converted = match phase.as_mut() {
                     Some(phase) => phase.push_bytes(&converted),
@@ -3710,14 +3743,18 @@ async fn handle_protocol_proxy_connection_inner(
                     None => converted,
                 };
                 stream.write_all(&converted).await?;
-                if converter.is_complete() {
+                if converter.is_complete() || stream_error.is_some() {
                     break;
                 }
             }
             let mut tail = converter.finish()?;
             let exec_succeeded = converter.succeeded();
             if !exec_succeeded && request_log.entry.stream_outcome.is_none() {
-                request_log.record_stream(Some("exec stream failed"), None, None);
+                request_log.record_stream(
+                    Some(stream_error.as_deref().unwrap_or("exec stream failed")),
+                    None,
+                    None,
+                );
             }
             if let Some(phase) = phase.as_mut() {
                 tail = phase.push_bytes(&tail);
@@ -5753,8 +5790,22 @@ async fn handle_chat_completions_proxy_connection(
     if upstream.is_stream && is_success {
         write_http_stream_headers(stream, &status, &content_type).await?;
         let mut bytes_stream = upstream.take_response()?.bytes_stream();
-        while let Some(chunk) = bytes_stream.next().await {
-            stream.write_all(&chunk?).await?;
+        let idle_timeout = upstream_stream_idle_timeout();
+        while let Some(chunk) = next_upstream_chunk(&mut bytes_stream, idle_timeout).await {
+            match chunk {
+                Ok(bytes) => stream.write_all(&bytes).await?,
+                Err(reason) => {
+                    log_helper_proxy_failure(
+                        "helper.chat_completions_proxy_stream_failed",
+                        method,
+                        path,
+                        &reason,
+                        remote_addr_text,
+                    );
+                    stream.shutdown().await?;
+                    return Ok(());
+                }
+            }
         }
         log_helper_response(
             "helper.chat_completions_proxy_stream_ok",
@@ -5915,12 +5966,19 @@ impl<S: SseSink> SseSink for ExtensionResponseSink<'_, S> {
 // 上游流空闲超时：这么久一个字节都没收到就放弃这次转发。挂住的上游流会让网关请求
 // 处理函数永远不结束，InFlight 标记和本地限速名额一起泄漏（#3265）。
 pub(crate) fn upstream_stream_idle_timeout() -> std::time::Duration {
-    let seconds = crate::settings::SettingsStore::default()
+    let settings = crate::settings::SettingsStore::default()
         .load()
-        .unwrap_or_default()
-        .upstream_stream_idle_timeout_secs;
+        .unwrap_or_default();
+    upstream_stream_idle_timeout_for_settings(&settings)
+}
+
+fn upstream_stream_idle_timeout_for_settings(
+    settings: &crate::settings::BackendSettings,
+) -> std::time::Duration {
     std::time::Duration::from_secs(
-        crate::settings::clamp_upstream_stream_idle_timeout_secs(seconds),
+        crate::settings::clamp_upstream_stream_idle_timeout_secs(
+            settings.upstream_stream_idle_timeout_secs,
+        ),
     )
 }
 
@@ -6192,7 +6250,13 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let mut converter = request
             .map(crate::gemini_bridge::GeminiSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(chunk) = chunks.next().await {
+        while let Some(chunk) = next_upstream_chunk_cancellable(
+            &mut chunks,
+            idle_timeout,
+            live_request_id,
+        )
+        .await
+        {
             match chunk {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6214,8 +6278,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         ));
                     }
                 }
-                Err(error) => {
-                    let reason = error.without_url().to_string();
+                Err(reason) => {
                     let failed = converter.fail(
                         "上游响应流读取失败".to_string(),
                         Some("stream_error".to_string()),
@@ -11035,11 +11098,35 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_stream_tests {
-    use super::{forward_protocol_proxy_stream, non_stream_body_to_responses};
+    use super::{
+        forward_protocol_proxy_stream, non_stream_body_to_responses,
+        upstream_stream_idle_timeout_for_settings,
+    };
     use crate::protocol_proxy::UpstreamWireApi;
     use serde_json::Value;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn upstream_stream_idle_timeout_uses_normalized_settings_boundaries() {
+        let defaults = crate::settings::BackendSettings::default();
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&defaults),
+            Duration::from_secs(300)
+        );
+
+        let mut settings = defaults.clone();
+        settings.upstream_stream_idle_timeout_secs = 1;
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&settings),
+            Duration::from_secs(30)
+        );
+        settings.upstream_stream_idle_timeout_secs = 36_000;
+        assert_eq!(
+            upstream_stream_idle_timeout_for_settings(&settings),
+            Duration::from_secs(3_600)
+        );
+    }
 
     async fn forward_fixture(
         body: &str,
@@ -11154,6 +11241,27 @@ mod proxy_stream_tests {
         assert_eq!(usage.cached_tokens, 100);
         assert!(usage.cached_tokens_known);
         assert_eq!(usage.reasoning_tokens, 8);
+    }
+
+    #[tokio::test]
+    async fn upstream_chunk_reader_enforces_idle_timeout_without_changing_eof_behavior() {
+        let mut pending = futures_util::stream::pending::<Result<Vec<u8>, reqwest::Error>>();
+        let error = super::next_upstream_chunk(&mut pending, Duration::from_millis(10))
+            .await
+            .expect("idle timeout is a stream failure, not EOF")
+            .expect_err("pending stream must time out");
+        assert!(error.contains("空闲超时"), "{error}");
+
+        let mut ready = futures_util::stream::iter([Ok::<_, reqwest::Error>(b"chunk".to_vec())]);
+        assert_eq!(
+            super::next_upstream_chunk(&mut ready, Duration::from_secs(1)).await,
+            Some(Ok(b"chunk".to_vec()))
+        );
+        assert_eq!(
+            super::next_upstream_chunk(&mut ready, Duration::from_secs(1)).await,
+            None,
+            "a normally completed stream still reports EOF"
+        );
     }
 
     #[tokio::test]

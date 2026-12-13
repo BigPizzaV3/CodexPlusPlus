@@ -335,8 +335,19 @@ pub fn proxied_client_for_relay(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
-    let connect_timeout = crate::settings::configured_upstream_connect_timeout();
-    cached_relay_client(user_agent, resolve_relay_proxy_choice(relay), connect_timeout)
+    cached_relay_client(user_agent, resolve_relay_proxy_choice(relay), None)
+}
+
+/// 上游模型请求专用 client：应用流量超时配置，但不改变模型目录、余额等供应商辅助请求。
+pub(crate) fn protocol_proxy_client_for_relay(
+    user_agent: &str,
+    relay: &crate::settings::RelayProfile,
+) -> anyhow::Result<reqwest::Client> {
+    cached_relay_client(
+        user_agent,
+        resolve_relay_proxy_choice(relay),
+        crate::settings::configured_upstream_connect_timeout(),
+    )
 }
 
 /// 转发上游的代理：供应商自己的设置优先，没填时按上游地址求系统代理（#3220）。
@@ -489,5 +500,17 @@ mod tests {
             resolve_proxy_choice_with(Some("direct"), Some("https://a.example"), lookup),
             ProxyChoice::Direct
         );
+    }
+
+    #[test]
+    fn protocol_proxy_connect_timeout_is_part_of_relay_client_cache_key() {
+        let proxy = ProxyChoice::Direct;
+        let default = RelayClientKey::current("test-agent", proxy.clone(), None);
+        let configured = RelayClientKey::current(
+            "test-agent",
+            proxy,
+            Some(std::time::Duration::from_secs(5)),
+        );
+        assert_ne!(default, configured);
     }
 }

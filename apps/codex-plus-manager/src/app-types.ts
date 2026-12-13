@@ -160,7 +160,6 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 协议代理内部自动重试（与 Rust `protocol_proxy_auto_retry` 对应）。 */
   protocolProxyAutoRetry: boolean;
   protocolProxyAutoRetryMaxAttempts: number;
-  protocolProxyAutoRetryTotalBudgetSeconds: number;
   protocolProxyAutoRetryIntervalSeconds: number;
   /** 命中这些上游 HTTP 状态码时由代理退避重发；空数组表示不重试。与 Rust `protocol_proxy_auto_retry_status_codes` 对应。 */
   protocolProxyAutoRetryStatusCodes: number[];
@@ -173,7 +172,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   helperMaxRequestBodyMib: number;
   /** 模型请求等上游响应头的上限（秒）：null 沿用内置默认（流式 120s / 非流式与压缩 600s）；0 关闭响应头超时；正数按 120~86400 夹取。建连阶段由 upstreamConnectTimeoutSecs 单独控制（默认 5s，0 关闭）。 */
   upstreamStreamHeaderTimeoutSecs: number | null;
-  /** TCP/TLS 建连超时（秒），0 表示不单独限制连接阶段。 */
+  /** 协议代理和网关模型请求 TCP/TLS 建连超时（秒），不影响模型列表、余额等辅助请求；0 表示不单独限制连接阶段。 */
   upstreamConnectTimeoutSecs: number;
   /** 流式响应相邻数据块之间的空闲超时（秒，30~3600）。 */
   upstreamStreamIdleTimeoutSecs: number;

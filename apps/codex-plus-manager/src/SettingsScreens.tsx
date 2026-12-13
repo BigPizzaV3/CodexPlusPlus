@@ -127,8 +127,8 @@ export function SharedServiceSettings({
   const headerTimeoutDisabled = isUpstreamHeaderTimeoutDisabled(form.upstreamStreamHeaderTimeoutSecs);
   const connectTimeoutDisabled = form.upstreamConnectTimeoutSecs === 0;
   const connectTimeoutDescription = connectTimeoutDisabled
-    ? t("TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。")
-    : tf("TCP/TLS 建连超时为 {0} 秒；响应头等待上限可在上方单独设置。", [form.upstreamConnectTimeoutSecs]);
+    ? t("协议代理和网关的模型请求 TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。")
+    : tf("协议代理和网关的模型请求 TCP/TLS 建连超时为 {0} 秒；响应头等待上限可在上方单独设置。", [form.upstreamConnectTimeoutSecs]);
   const rows = (
     <>
       {health.map((item) => (
@@ -155,12 +155,12 @@ export function SharedServiceSettings({
         detail={headerTimeoutDisabled
           ? connectTimeoutDisabled
             ? t("已关闭流式与非流式模型请求的响应头等待上限，也未设置单独的建连时限。")
-            : tf("已关闭流式与非流式模型请求的响应头等待上限；仍保留 {0} 秒 TCP/TLS 建连超时。", [form.upstreamConnectTimeoutSecs])
+            : tf("已关闭流式与非流式模型请求的响应头等待上限；仍保留模型请求 {0} 秒 TCP/TLS 建连超时。", [form.upstreamConnectTimeoutSecs])
           : t("关闭后不再限制流式与非流式模型请求等待上游响应头的时长；默认开启限制（流式 120 秒、非流式与压缩 600 秒）以支持自动换家。")}
         title={t("关闭模型响应头超时")}
         tooltip={connectTimeoutDisabled
           ? t("开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时。建连阶段也未单独设时限。关闭后恢复内置默认或下方自定义秒数。")
-          : tf("开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时；仍保留 {0} 秒 TCP/TLS 建连超时。关闭后恢复内置默认或下方自定义秒数。", [form.upstreamConnectTimeoutSecs])}
+          : tf("开启后等价于在 settings.json 中将 upstreamStreamHeaderTimeoutSecs 设为 0：对流式、非流式、压缩及图片模型请求不再施加响应头等待超时；仍保留协议代理和网关模型请求 {0} 秒 TCP/TLS 建连超时。关闭后恢复内置默认或下方自定义秒数。", [form.upstreamConnectTimeoutSecs])}
       >
         <Switch
           label={t("关闭模型响应头超时")}
@@ -177,7 +177,7 @@ export function SharedServiceSettings({
           title={t("上游首字等待上限")}
           tooltip={connectTimeoutDisabled
             ? t("模型请求等上游返回响应头的上限（对应 settings.json 的 upstreamStreamHeaderTimeoutSecs），超时后网关报 502。未设置（null）沿用内置默认；填 0 或开启上方开关可关闭超时；正数允许 120~86400 秒。建连阶段也未单独设时限。")
-            : tf("模型请求等上游返回响应头的上限（对应 settings.json 的 upstreamStreamHeaderTimeoutSecs），超时后网关报 502。未设置（null）沿用内置默认；填 0 或开启上方开关可关闭超时；正数允许 120~86400 秒。TCP/TLS 建连超时为 {0} 秒，可在本页单独调整。", [form.upstreamConnectTimeoutSecs])}
+            : tf("模型请求等上游返回响应头的上限（对应 settings.json 的 upstreamStreamHeaderTimeoutSecs），超时后网关报 502。未设置（null）沿用内置默认；填 0 或开启上方开关可关闭超时；正数允许 120~86400 秒。协议代理和网关的模型请求 TCP/TLS 建连超时为 {0} 秒，可在本页单独调整。", [form.upstreamConnectTimeoutSecs])}
         >
           <ClampedUnitNumberInput
             ariaLabel={t("上游首字等待上限")}
@@ -192,7 +192,7 @@ export function SharedServiceSettings({
       <CxRow
         detail={connectTimeoutDescription}
         title={t("上游建连超时")}
-        tooltip={t("TCP/TLS 建连阶段的超时上限（对应 settings.json 的 upstreamConnectTimeoutSecs），默认 5 秒，允许 0~300 秒；0 表示不单独限制建连阶段。建连超时会交给网关处理，并可能触发其他供应商接手。")}
+        tooltip={t("协议代理和网关转发模型请求时的 TCP/TLS 建连超时（对应 settings.json 的 upstreamConnectTimeoutSecs），默认 5 秒，允许 0~300 秒；0 表示不单独限制建连阶段。超时会由本地代理处理，并可能触发其他供应商接手；不影响模型列表、余额等供应商辅助请求。")}
       >
         <ClampedUnitNumberInput
           ariaLabel={t("上游建连超时")}
@@ -265,7 +265,7 @@ export function RequestRetrySettings({
       <CxCard>
         <CxRow
           detail={retry
-            ? t("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数或累计等待预算用尽后把错误交给 Agent。")
+            ? t("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 120 秒后把错误交给 Agent。")
             : t("默认关闭：上游出错时由 Codex 自己重试（request_max_retries / stream_max_retries）或直接报错。")}
           title={t("启用请求避震")}
           tooltip={t("开启后，经本地服务和旧版本地协议代理的请求遇到所选 HTTP 状态码、或 200 之后在流里报过载时，Codex++ 先在本地退避，再对同一个供应商的同一个模型重发；有 Retry-After 时取它和退避间隔里较长的那个。上游明说额度耗尽或登录失效、要求等待超过 30 秒、这个模型或 Key 已在冷却时不重试；聚合里还有别的候选时先换候选，最后一个才在本地退避。这是在 Codex 自己的重试之外又加的一层：重试用尽后 Codex 还会按 request_max_retries / stream_max_retries 再试，两层次数相乘。开启时建议把 Codex 的这两项保持默认或调低。")}
@@ -280,19 +280,17 @@ export function RequestRetrySettings({
                 {[form.protocolProxyAutoRetryMaxAttempts === 0
                   ? t("不限次数")
                   : tf("最多 {0} 次", [form.protocolProxyAutoRetryMaxAttempts]),
-                form.protocolProxyAutoRetryTotalBudgetSeconds === 0
-                  ? t("不限累计等待")
-                  : tf("累计等待 {0} 秒", [form.protocolProxyAutoRetryTotalBudgetSeconds]),
+                t("累计等待上限 120 秒"),
                 tf("间隔 {0} 秒", [form.protocolProxyAutoRetryIntervalSeconds]),
                 retryModeLabel].join(" · ")}
               </span>
             </summary>
             <CxRow
               detail={form.protocolProxyAutoRetryMaxAttempts === 0
-                ? t("不限制次数；仍受累计等待预算、可重试错误分类和取消操作约束。")
+                ? t("不限制次数；仍受 120 秒累计等待上限、可重试错误分类和取消操作约束。")
                 : t("最多 20 次；次数用尽后把错误交给 Agent。")}
               title={t("最多自动重试次数")}
-              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计等待预算可在下方单独设置，设为 0 才不限制累计等待时长。")}
+              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计退避等待最多 120 秒，之后立即把错误交给 Agent。")}
             >
               <ClampedUnitNumberInput
                 ariaLabel={t("最多自动重试次数")}
@@ -301,20 +299,6 @@ export function RequestRetrySettings({
                 onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryMaxAttempts: next })}
                 unit={t("次")}
                 value={form.protocolProxyAutoRetryMaxAttempts}
-              />
-            </CxRow>
-            <CxRow
-              detail={t("默认累计等待预算 120 秒；设为 0 不限制累计等待。只累计代理退避等待，不含上游响应时间。")}
-              title={t("累计等待预算")}
-              tooltip={t("同一请求最多累计等待的退避时间，默认 120 秒，允许 0~86400 秒；0 表示不限制累计等待。次数限制和该预算分别生效。")}
-            >
-              <ClampedUnitNumberInput
-                ariaLabel={t("累计等待预算")}
-                max={86400}
-                min={0}
-                onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryTotalBudgetSeconds: next })}
-                unit={t("秒")}
-                value={form.protocolProxyAutoRetryTotalBudgetSeconds}
               />
             </CxRow>
             <CxRow detail={t("之后按 2 倍指数退避并加入 50%~100% 随机抖动，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>

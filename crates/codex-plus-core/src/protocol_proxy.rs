@@ -543,6 +543,8 @@ const UPSTREAM_STALE_CONNECTION_RETRY_WINDOW: Duration = Duration::from_secs(1);
 const PROXY_AUTO_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// 即使用户把间隔设成 0 秒，也给一个短地板值，避免容量错误被打成热循环。
 const PROXY_AUTO_RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
+/// 自动重试的固定累计等待上限：次数可设为无限，但单个请求不会无限期占住客户端。
+const PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET: Duration = Duration::from_secs(120);
 
 /// HTTP 错误重试前预读错误体的上限：用来认出额度耗尽 / 登录失效并记请求日志；
 /// 不重试时连同原响应头原样交回。
@@ -558,7 +560,6 @@ struct ProxyAutoRetry {
     next_delay: Duration,
     retry_index: u32,
     waited: Duration,
-    total_wait_budget: Option<Duration>,
     status_codes: Vec<u16>,
     /// 网关候选的 Key 与发往上游的模型（冷却表的键）；直连经本地代理时为 None。
     gateway_key: Option<(crate::gateway::key_pool::KeyRef, String)>,
@@ -571,7 +572,6 @@ impl ProxyAutoRetry {
         }
         let attempts = (settings.protocol_proxy_auto_retry_max_attempts > 0)
             .then_some(settings.protocol_proxy_auto_retry_max_attempts);
-        let budget = settings.protocol_proxy_auto_retry_total_budget_seconds;
         let base = Duration::from_secs(settings.protocol_proxy_auto_retry_interval_seconds)
             .max(PROXY_AUTO_RETRY_MIN_DELAY);
         Some(Self {
@@ -579,10 +579,17 @@ impl ProxyAutoRetry {
             next_delay: base,
             retry_index: 0,
             waited: Duration::ZERO,
-            total_wait_budget: (budget > 0).then(|| Duration::from_secs(budget)),
             status_codes: settings.protocol_proxy_auto_retry_status_codes.clone(),
             gateway_key: None,
         })
+    }
+
+    /// 是否还可能安排下一次合法退避。两条流提交分支和 HTTP 错误预读都用同一判断，
+    /// 避免次数不限但累计预算耗尽后还继续等待提交窗口或吞读错误响应体。
+    fn has_budget(&self) -> bool {
+        self.remaining != Some(0)
+            && PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET.saturating_sub(self.waited)
+                >= PROXY_AUTO_RETRY_MIN_DELAY
     }
 
     fn retries_status(&self, status_code: u16) -> bool {
@@ -599,7 +606,7 @@ impl ProxyAutoRetry {
     ///
     /// 指数退避取 50%–100% 的随机抖动；Retry-After 是等待下限，不参与指数序列。
     fn schedule(&mut self, retry_after: Option<Duration>) -> Option<Duration> {
-        if self.remaining == Some(0) {
+        if !self.has_budget() {
             return None;
         }
         if retry_after.is_some_and(|after| after > PROXY_AUTO_RETRY_MAX_DELAY) {
@@ -609,10 +616,7 @@ impl ProxyAutoRetry {
         let delay = retry_after
             .map_or(backoff, |after| after.max(backoff))
             .clamp(PROXY_AUTO_RETRY_MIN_DELAY, PROXY_AUTO_RETRY_MAX_DELAY);
-        if self
-            .total_wait_budget
-            .is_some_and(|budget| self.waited.saturating_add(delay) > budget)
-        {
+        if self.waited.saturating_add(delay) > PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET {
             return None;
         }
         if let Some(remaining) = self.remaining.as_mut() {
@@ -1000,6 +1004,7 @@ impl StreamStartCommitPolicy {
     fn without_retry_budget(self) -> Self {
         Self {
             mode: StreamCommitMode::Immediate,
+            first_visible_grace: Duration::ZERO,
             ..self
         }
     }
@@ -1010,6 +1015,17 @@ impl StreamStartCommitPolicy {
             mode: StreamCommitMode::PreOutputOnly,
             first_visible_grace: Duration::ZERO,
         }
+    }
+}
+
+fn attempt_commit_policy(
+    configured: StreamStartCommitPolicy,
+    auto_retry: Option<&ProxyAutoRetry>,
+) -> StreamStartCommitPolicy {
+    match auto_retry {
+        Some(retry) if retry.has_budget() => configured,
+        Some(_) => configured.without_retry_budget(),
+        None => StreamStartCommitPolicy::pre_output_only(),
     }
 }
 
@@ -5883,7 +5899,7 @@ async fn open_responses_proxy_request_once(
                         && !(gateway_forced && status_code == 429)
                         // 400 / 413 / 422 网关不换候选（请求本身的问题），这几种照常在本地退避。
                         && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
-                        && retry.remaining.is_none_or(|remaining| remaining > 0)
+                        && retry.has_budget()
                 })
             {
                 // 先把错误体读进来：额度耗尽 / 登录失效重试也不会好，按网关同一套分类认出来就不重试。
@@ -5965,7 +5981,7 @@ async fn open_responses_proxy_request_once(
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
-            && auto_retry.is_some()
+            && auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
             && buffered_mode
         {
             match read_responses_stream_for_buffering(&mut upstream, live_request_id).await {
@@ -6132,7 +6148,7 @@ async fn open_responses_proxy_request_once(
             && !is_compaction_request
             && !experimental_local_compaction
             && !exec_adapted
-            && (auto_retry.is_some()
+            && (auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
                 || foreign_compaction_stream_watch
                 || foreign_stream_watch
                 || reasoning_content_watch
@@ -6141,11 +6157,7 @@ async fn open_responses_proxy_request_once(
             // 重试预算已用尽时再缓冲没有收益，直接退回旧提交时机，
             // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容 / 推理明文预读时，
             // 只按住生命周期事件。
-            let attempt_commit_policy = match auto_retry.as_ref() {
-                Some(retry) if retry.remaining.is_none_or(|remaining| remaining > 0) => commit_policy,
-                Some(_) => commit_policy.without_retry_budget(),
-                None => StreamStartCommitPolicy::pre_output_only(),
-            };
+            let attempt_commit_policy = attempt_commit_policy(commit_policy, auto_retry.as_ref());
             match peek_responses_stream_start(
                 &mut upstream,
                 attempt_commit_policy,
@@ -6246,7 +6258,7 @@ async fn open_responses_proxy_request_once(
                     }
                     // 没开「请求避震」时这里只是为 #2777 / #2917 预读，其它失败照旧原样交给 Codex
                     // （过载由 ResponsesSseTransformer 改写成 Codex 认得的 server_overloaded，交给 Codex 自己重试）。
-                    let retryable = auto_retry.is_some()
+                    let retryable = auto_retry.as_ref().is_some_and(ProxyAutoRetry::has_budget)
                         && stream_failure_is_retryable(code.as_deref(), message.as_deref());
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "protocol_proxy.upstream_stream_failed",
@@ -7325,7 +7337,7 @@ pub async fn open_chat_completions_proxy_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let request = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let request = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?
@@ -7951,7 +7963,7 @@ fn build_responses_upstream_request_with_zstd(
         effective_user_agent(&relay.user_agent, original_user_agent)
     };
     let (mut builder, compressed) = upstream_request_builder_with_zstd(
-        crate::http_client::proxied_client_for_relay(&user_agent, &relay)?,
+        crate::http_client::protocol_proxy_client_for_relay(&user_agent, &relay)?,
         endpoint,
         relay,
         is_stream,
@@ -14893,7 +14905,7 @@ mod proxy_auto_retry_tests {
         let state = ProxyAutoRetry::from_settings(&enabled_settings()).expect("打开后生效");
         assert_eq!(state.remaining, Some(5));
         assert_eq!(state.next_delay, Duration::from_secs(2));
-        assert_eq!(state.total_wait_budget, Some(Duration::from_secs(120)));
+        assert_eq!(PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET, Duration::from_secs(120));
         assert!(state.gateway_key.is_none());
     }
 
@@ -14922,17 +14934,18 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
-    fn unlimited_retry_count_is_still_backed_off_and_has_no_wait_budget() {
+    fn unlimited_retry_count_is_still_backed_off_and_cannot_exceed_fixed_wait_budget() {
         let mut settings = enabled_settings();
         settings.protocol_proxy_auto_retry_max_attempts = 0;
-        settings.protocol_proxy_auto_retry_total_budget_seconds = 0;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        for _ in 0..100 {
-            assert!(state.schedule(None).is_some());
+        for _ in 0..4 {
+            assert_eq!(state.schedule(Some(Duration::from_secs(30))), Some(Duration::from_secs(30)));
         }
         assert_eq!(state.remaining, None);
-        assert_eq!(state.retry_index, 100);
-        assert_eq!(state.next_delay, PROXY_AUTO_RETRY_MAX_DELAY);
+        assert_eq!(state.retry_index, 4);
+        assert_eq!(state.waited, PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET);
+        assert!(!state.has_budget());
+        assert_eq!(state.schedule(None), None);
     }
 
     #[test]
@@ -15029,15 +15042,37 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
-    fn schedule_respects_configurable_total_wait_budget() {
+    fn exhausted_unlimited_retry_budget_commits_stream_without_retry_grace() {
         let mut settings = enabled_settings();
-        settings.protocol_proxy_auto_retry_interval_seconds = 2;
         settings.protocol_proxy_auto_retry_max_attempts = 0;
-        settings.protocol_proxy_auto_retry_total_budget_seconds = 1;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        let _ = state.schedule(None);
-        assert_eq!(state.schedule(None), None);
-        assert!(state.waited <= Duration::from_secs(1));
+        for _ in 0..4 {
+            assert_eq!(state.schedule(Some(Duration::from_secs(30))), Some(Duration::from_secs(30)));
+        }
+
+        let configured = StreamStartCommitPolicy::from_settings(&settings);
+        assert_eq!(configured.mode, StreamCommitMode::VisibleGrace);
+        let expired = attempt_commit_policy(configured, Some(&state));
+        assert_eq!(expired.mode, StreamCommitMode::Immediate);
+        assert_eq!(expired.first_visible_grace, Duration::ZERO);
+        assert!(!state.has_budget());
+    }
+
+    #[test]
+    fn retry_budget_requires_minimum_delay_and_attempts_remaining() {
+        let mut settings = enabled_settings();
+        settings.protocol_proxy_auto_retry_max_attempts = 1;
+        let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
+        assert!(state.has_budget());
+        assert!(state.schedule(None).is_some());
+        assert!(!state.has_budget(), "次数耗尽时不能再预读或等待提交窗口");
+
+        settings.protocol_proxy_auto_retry_max_attempts = 0;
+        let mut unlimited = ProxyAutoRetry::from_settings(&settings).unwrap();
+        unlimited.waited = PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET
+            .saturating_sub(PROXY_AUTO_RETRY_MIN_DELAY)
+            .saturating_add(Duration::from_nanos(1));
+        assert!(!unlimited.has_budget(), "剩余预算不足以进行最短退避时应视为耗尽");
     }
 
     #[test]
