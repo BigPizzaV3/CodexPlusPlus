@@ -1377,6 +1377,13 @@ export function App() {
     }
   };
 
+  const revealDiagnosticLog = async () => {
+    const result = await run(() => call<CommandResult<unknown>>("reveal_log_file", { kind: "diagnostic" }));
+    if (result) {
+      showResultNotice(t("显示诊断日志文件"), result, { silentSuccess: true });
+    }
+  };
+
   const refreshDiagnostics = async (silent = false) => {
     const result = await run(() => call<DiagnosticsResult>("copy_diagnostics"));
     if (result) {
@@ -3267,6 +3274,7 @@ export function App() {
       switchPureApiMode,
       refreshLogs,
       clearLogs,
+      revealDiagnosticLog,
       refreshDiagnostics,
       showMessage: async (title: string, message: string, status?: Status) => showNotice(title, message, status),
       copyLogs: () => copyText(logs?.text ?? "", t("日志已复制。")),

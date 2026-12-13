@@ -976,6 +976,7 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
           <button className="cx-secondary" onClick={() => void actions.copyLogs()} type="button"><Copy />{t("复制")}</button>
           <Menu>
             <MenuItem onClick={() => void actions.refreshLogs()}>{t("刷新")}</MenuItem>
+            <MenuItem onClick={() => void actions.revealDiagnosticLog()}>{t("显示诊断日志文件")}</MenuItem>
             <MenuItem danger onClick={() => void actions.clearLogs()}>{t("清理日志")}</MenuItem>
           </Menu>
         </>
