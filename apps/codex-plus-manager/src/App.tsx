@@ -1103,6 +1103,9 @@ export function App() {
 
   const listSourceGroupSessions = (request: ListSourceGroupSessionsRequest) =>
     run(() => call<LocalSessionsResult>("list_source_group_sessions", { request }));
+  // 组内与管理抽屉的读取不会更新主列表或记住的筛选。
+  const listSessionSourcePage = (offset: number, limit: number, filter: LocalSessionFilter) =>
+    call<LocalSessionsResult>("list_local_sessions", { request: { offset, limit, ...filter } });
 
   const saveSessionSourceRules = async (rules: SessionSourceRule[], expectedRevision: string) => {
     const result = await run(() => call<SaveSessionSourceRulesResult>("save_session_source_rules", { request: { rules, expectedRevision } }));
@@ -4092,6 +4095,7 @@ export function App() {
               onArchiveMany={actions.archiveLocalSessions}
               onListProjectSessions={actions.listProjectSessions}
               onListSourceGroupSessions={listSourceGroupSessions}
+              onListSourcePage={listSessionSourcePage}
               sourceRules={settingsForm.sessionSourceRules ?? []}
               retentionPolicies={settingsForm.sessionRetentionPolicies ?? []}
               settingsRevision={settingsForm.revision}

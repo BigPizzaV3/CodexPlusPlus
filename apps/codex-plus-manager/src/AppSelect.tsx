@@ -33,6 +33,7 @@ export function AppSelect<T extends string>({
   id,
   size = "md",
   menuWidth,
+  triggerIcon,
 }: {
   value: T;
   options: AppSelectOption<T>[];
@@ -50,6 +51,8 @@ export function AppSelect<T extends string>({
   size?: "sm" | "md";
   /** 浮层最小宽度（默认 180）。 */
   menuWidth?: number;
+  /** 有独立选中值提示的工具栏可用图标触发器。 */
+  triggerIcon?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -130,8 +133,10 @@ export function AppSelect<T extends string>({
         title={title}
         type="button"
       >
-        <span className={selected ? undefined : "app-select-placeholder"}>{selected ? selected.label : placeholder}</span>
-        <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+        {triggerIcon ?? <>
+          <span className={selected ? undefined : "app-select-placeholder"}>{selected ? selected.label : placeholder}</span>
+          <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
+        </>}
       </button>
       {open && !disabled ? createPortal(
         <div
