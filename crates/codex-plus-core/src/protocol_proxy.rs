@@ -6972,7 +6972,7 @@ pub async fn open_audio_transcriptions_proxy_request(
             "bodyBytes": body.len()
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let request = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?
@@ -7148,7 +7148,7 @@ async fn open_image_request_with_relay(
             "endpointKind": endpoint_kind.name()
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(&effective_user_agent(
+    let request = crate::http_client::protocol_proxy_client_for_relay(&effective_user_agent(
         &relay.user_agent,
         original_user_agent,
     ), &relay)?
@@ -7233,7 +7233,7 @@ async fn open_official_image_proxy_request(
             "officialLogin": true
         }),
     );
-    let request = crate::http_client::proxied_client_for_relay(
+    let request = crate::http_client::protocol_proxy_client_for_relay(
         &effective_user_agent(&relay.user_agent, original_user_agent),
         &relay
     )?
