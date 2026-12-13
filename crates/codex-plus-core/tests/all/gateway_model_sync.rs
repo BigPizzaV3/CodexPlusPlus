@@ -331,3 +331,118 @@ fn lenient_subscription_models_fall_back_with_a_diagnostic() {
     assert!(log.contains("fetchAvailableModels 返回 503"), "{log}");
     assert!(log.contains("上游没有返回模型"), "{log}");
 }
+
+async fn spawn_mock_models_server(status: &str, body: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let status = status.to_string();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn setup_copilot_provider(sku: &str, api_base: &str) -> (tempfile::TempDir, GatewayStore, String) {
+    use codex_plus_core::gateway::accounts::{CopilotToken, copilot_relay};
+    use codex_plus_core::gateway::apply::add_provider;
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    let token = CopilotToken {
+        token: "tid=mock-copilot-token".to_string(),
+        expires_at_ms: future_ms,
+        api_base: api_base.to_string(),
+        sku: sku.to_string(),
+    };
+    let relay = copilot_relay("student-user", "gho_mock", &token, &[]);
+    let (_, id) = add_provider(&store, relay, "login:copilot", None).unwrap();
+    (temp, store, id)
+}
+
+#[test]
+fn copilot_student_plan_label_is_recognized() {
+    use codex_plus_core::gateway::accounts::{
+        CopilotToken, account_plan, copilot_plan_label, copilot_relay,
+    };
+    assert_eq!(
+        copilot_plan_label("free_educational_quota", ""),
+        "Copilot Student"
+    );
+    assert_eq!(
+        copilot_plan_label("copilot_student_quota", ""),
+        "Copilot Student"
+    );
+    assert_eq!(copilot_plan_label("student", ""), "Copilot Student");
+
+    let token = CopilotToken {
+        token: "tid=stu".into(),
+        expires_at_ms: 0,
+        api_base: "https://api.individual.githubcopilot.com".into(),
+        sku: "free_educational_quota".into(),
+    };
+    let relay = copilot_relay("stu", "gho_x", &token, &[]);
+    assert_eq!(account_plan(&relay), "Copilot Student");
+}
+
+#[tokio::test]
+async fn copilot_student_sync_explains_plan_restriction_when_models_disallow_picker() {
+    let body = serde_json::json!({
+        "data": [
+            { "id": "claude-sonnet-5.5", "model_picker_enabled": false, "capabilities": { "type": "chat" } },
+            { "id": "gpt-6.1-sol", "model_picker_enabled": false, "capabilities": { "type": "chat" } }
+        ]
+    })
+    .to_string();
+    let base = spawn_mock_models_server("200 OK", body).await;
+    let (_temp, store, id) = setup_copilot_provider("free_educational_quota", &base);
+
+    let error = preview_provider_models(&store, &id).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("Copilot Student") && text.contains("Copilot Fusion"),
+        "应明确提示 Copilot Student 套餐限制及 Copilot Fusion：{text}"
+    );
+}
+
+#[tokio::test]
+async fn copilot_sync_explains_picker_disabled_and_http_errors() {
+    // 1) 非 Student 套餐但上游所有对话模型都禁用手动选择时，给出明确原因而非笼统「上游没有返回模型」
+    let body = serde_json::json!({
+        "data": [
+            { "id": "gpt-6-luna", "model_picker_enabled": false, "capabilities": { "type": "chat" } }
+        ]
+    })
+    .to_string();
+    let base = spawn_mock_models_server("200 OK", body).await;
+    let (_temp, store, id) = setup_copilot_provider("free_limited_copilot", &base);
+    let error = preview_provider_models(&store, &id).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("Copilot Free") && text.contains("手动选择"),
+        "应说明模型均禁用手动选择：{text}"
+    );
+
+    // 2) 上游返回非 2xx HTTP 状态码时直接透出状态码，不再吞成「上游没有返回模型」
+    let base_err = spawn_mock_models_server("403 Forbidden", r#"{"message":"forbidden"}"#.into()).await;
+    let (_temp2, store2, id2) = setup_copilot_provider("monthly_subscriber_quota", &base_err);
+    let error = preview_provider_models(&store2, &id2).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("HTTP 403"),
+        "HTTP 错误应直接透出状态码：{text}"
+    );
+}
