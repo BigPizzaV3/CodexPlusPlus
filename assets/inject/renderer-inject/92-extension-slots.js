@@ -176,6 +176,7 @@
       .codex-plus-ui-slot{display:flex;flex-direction:column;gap:6px;min-width:0}
       /* 异步渲染前的空插槽不占间距；:has() 不能嵌套。 */
       .codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}
+      .codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:empty{display:none}
       [data-codex-plus-ui-slot="composer.above"]{margin:0 0 8px}
