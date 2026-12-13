@@ -13,8 +13,8 @@
    * 完整 turn 记录，只在进入会话和收到 `turn/completed` 时读取一次 `/thread-usage-history`，
    * 不参与秒级轮询。
    *
-   * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；没有插槽容器时紧跟在
-   * 输入卡片（[data-composer-surface-variant]）之后。旧版 Codex 没有这个属性，退回旧类名或输入框所在的 form，
+   * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；插槽就绪前挂在同一输入框根节点。
+   * 旧版 Codex 没有 [data-composer-surface-variant]，退回旧类名或输入框所在的 form，
    * 会话 id 退回 Codex++ 认的当前会话，挂不上时写诊断日志（issue #2753）。
    * 节点带 data-codex-plus-ext，扫描调度器会把它排除在
    * 自喂循环之外（issue #1960）。
@@ -464,7 +464,7 @@
 
   /**
    * 状态栏放在哪：main.js 经公开的 composer.below 插槽登记了容器时放进卡片所在输入框的那个容器，
-   * 否则（插槽还没画出来、旧版页面）紧跟在输入卡片后面。
+   * 插槽尚未挂载时也留在其父层，避免临时撑高原生输入卡片、触发消息区重新测量。
    */
   function codexPlusUsageSlotHost(card) {
     const root = card?.closest?.("[data-codex-composer-root]");
@@ -472,7 +472,7 @@
     for (const container of codexPlusUsageState.slotHosts || []) {
       if (container.isConnected && root.contains(container)) return container;
     }
-    return null;
+    return root;
   }
 
   function codexPlusUsageNodePlaced(node, card) {
