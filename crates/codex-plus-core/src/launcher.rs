@@ -5914,7 +5914,15 @@ impl<S: SseSink> SseSink for ExtensionResponseSink<'_, S> {
 
 // 上游流空闲超时：这么久一个字节都没收到就放弃这次转发。挂住的上游流会让网关请求
 // 处理函数永远不结束，InFlight 标记和本地限速名额一起泄漏（#3265）。
-pub(crate) const UPSTREAM_STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) fn upstream_stream_idle_timeout() -> std::time::Duration {
+    let seconds = crate::settings::SettingsStore::default()
+        .load()
+        .unwrap_or_default()
+        .upstream_stream_idle_timeout_secs;
+    std::time::Duration::from_secs(
+        crate::settings::clamp_upstream_stream_idle_timeout_secs(seconds),
+    )
+}
 
 /// 读上游流的下一段：正常返回 `Some(Ok(bytes))`，EOF 返回 `None`；
 /// 读取出错或超过 `idle` 没有任何数据时返回 `Some(Err(原因))`（空闲超时按断流处理）。
@@ -6044,6 +6052,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     Option<u64>,
 )> {
     *final_response_usage = None;
+    let idle_timeout = upstream_stream_idle_timeout();
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
@@ -6065,7 +6074,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             }
             stream.send(&out).await?;
         }
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6121,7 +6130,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
         let mut converter = request
             .map(crate::anthropic_bridge::AnthropicSseToResponsesConverter::with_request)
             .unwrap_or_default();
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
+        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6242,7 +6251,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     let mut converter = request
         .map(crate::protocol_proxy::ChatSseToResponsesConverter::with_request)
         .unwrap_or_default();
-    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, UPSTREAM_STREAM_IDLE, live_request_id).await {
+    while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
         match next {
             Ok(bytes) => {
                 observe_protocol_proxy_output(

@@ -123,6 +123,7 @@ export const defaultSettings: BackendSettings = {
   // 「请求避震」默认关闭（#3336），与 Rust 默认值一致。
   protocolProxyAutoRetry: false,
   protocolProxyAutoRetryMaxAttempts: 5,
+  protocolProxyAutoRetryTotalBudgetSeconds: 120,
   protocolProxyAutoRetryIntervalSeconds: 2,
   protocolProxyAutoRetryStatusCodes: [],
   protocolProxyAutoRetryMode: "streaming",
@@ -130,6 +131,8 @@ export const defaultSettings: BackendSettings = {
   protocolProxyMapUnlistedModels: false,
   helperMaxRequestBodyMib: 128,
   upstreamStreamHeaderTimeoutSecs: null,
+  upstreamConnectTimeoutSecs: 5,
+  upstreamStreamIdleTimeoutSecs: 300,
   codexAppCapacityAutoRetry: false,
   codexAppTurnRewind: false,
   codexAppStepwiseEnabled: false,
@@ -831,6 +834,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     // 默认关闭（opt-in），只有显式开启才生效。
     protocolProxyMapUnlistedModels: settings.protocolProxyMapUnlistedModels === true,
     protocolProxyAutoRetryMaxAttempts: clampNumber(settings.protocolProxyAutoRetryMaxAttempts ?? 5, 0, 20),
+    protocolProxyAutoRetryTotalBudgetSeconds: clampNumber(settings.protocolProxyAutoRetryTotalBudgetSeconds ?? 120, 0, 86400),
     protocolProxyAutoRetryMode:
       settings.protocolProxyAutoRetryMode === "buffered"
         ? "buffered"
@@ -843,6 +847,8 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
     // 未设置（null / 缺失）沿用后端默认（流式 120 / 非流式 600）；0 表示关闭超时；正数按 120~86400 夹取。
     upstreamStreamHeaderTimeoutSecs: normalizeUpstreamHeaderTimeoutSecs(settings.upstreamStreamHeaderTimeoutSecs),
+    upstreamConnectTimeoutSecs: clampNumber(settings.upstreamConnectTimeoutSecs ?? 5, 0, 300),
+    upstreamStreamIdleTimeoutSecs: clampNumber(settings.upstreamStreamIdleTimeoutSecs ?? 300, 30, 3600),
     codexAppDreamSkinPaused: settings.codexAppDreamSkinPaused === true,
     codexAppDreamSkinThemeConfig: normalizeDreamSkinTheme(settings.codexAppDreamSkinThemeConfig),
     codexAppDreamSkinImagePath: (settings.codexAppDreamSkinImagePath || "").trim(),

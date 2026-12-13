@@ -1396,10 +1396,22 @@ pub struct BackendSettings {
     pub chatgpt_compat_email: String,
     /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
     /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
-    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求，仍保留 5s 底层建连兜底）；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求）；建连阶段由 `upstreamConnectTimeoutSecs` 单独控制，默认 5s、设为 0 可关闭；
     /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
+    /// 上游 TCP/TLS 建连超时（秒）：0 表示不单独限制连接阶段，仍受响应头超时约束。
+    #[serde(
+        rename = "upstreamConnectTimeoutSecs",
+        default = "default_upstream_connect_timeout_secs"
+    )]
+    pub upstream_connect_timeout_secs: u64,
+    /// 流式响应相邻数据块之间的最长等待（秒）。
+    #[serde(
+        rename = "upstreamStreamIdleTimeoutSecs",
+        default = "default_upstream_stream_idle_timeout_secs"
+    )]
+    pub upstream_stream_idle_timeout_secs: u64,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
     #[serde(rename = "nativeAuthSelection", default)]
     pub native_auth_selection: Option<NativeAuthSelection>,
@@ -1868,13 +1880,19 @@ pub struct BackendSettings {
     /// 上游明确额度耗尽或登录失效时不重试（#3229）。
     #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 与关闭开关等价。
+    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，仍受总等待预算和错误分类约束。
     #[serde(
         rename = "protocolProxyAutoRetryMaxAttempts",
         default = "default_protocol_proxy_auto_retry_max_attempts"
     )]
     pub protocol_proxy_auto_retry_max_attempts: u32,
-    /// 首次重试等待秒数；之后按 2 倍指数退避，单次上限 30 秒。
+    /// 自动重试的累计等待预算（秒）：0 表示不限制累计等待时长。
+    #[serde(
+        rename = "protocolProxyAutoRetryTotalBudgetSeconds",
+        default = "default_protocol_proxy_auto_retry_total_budget_seconds"
+    )]
+    pub protocol_proxy_auto_retry_total_budget_seconds: u64,
+    /// 首次重试退避基准；之后按 2 倍指数增长并加入 50%~100% 随机抖动，单次上限 30 秒。
     #[serde(
         rename = "protocolProxyAutoRetryIntervalSeconds",
         default = "default_protocol_proxy_auto_retry_interval_seconds"
@@ -1960,6 +1978,8 @@ impl Default for BackendSettings {
             chatgpt_compat_username: String::new(),
             chatgpt_compat_email: String::new(),
             upstream_stream_header_timeout_secs: None,
+            upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
+            upstream_stream_idle_timeout_secs: default_upstream_stream_idle_timeout_secs(),
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
             provider_sync_manual_providers: Vec::new(),
@@ -2092,6 +2112,8 @@ impl Default for BackendSettings {
             protocol_proxy_auto_retry: false,
             protocol_proxy_auto_retry_max_attempts:
                 default_protocol_proxy_auto_retry_max_attempts(),
+            protocol_proxy_auto_retry_total_budget_seconds:
+                default_protocol_proxy_auto_retry_total_budget_seconds(),
             protocol_proxy_auto_retry_interval_seconds:
                 default_protocol_proxy_auto_retry_interval_seconds(),
             protocol_proxy_auto_retry_status_codes:
@@ -2626,6 +2648,14 @@ pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
     value.min(20)
 }
 
+pub fn default_protocol_proxy_auto_retry_total_budget_seconds() -> u64 {
+    120
+}
+
+pub fn clamp_protocol_proxy_auto_retry_total_budget_seconds(value: u64) -> u64 {
+    value.min(86_400)
+}
+
 pub fn default_protocol_proxy_auto_retry_interval_seconds() -> u64 {
     2
 }
@@ -2752,6 +2782,35 @@ pub fn clamp_upstream_header_timeout_secs(secs: u64) -> u64 {
             MAX_UPSTREAM_HEADER_TIMEOUT_SECS,
         )
     }
+}
+
+pub fn default_upstream_connect_timeout_secs() -> u64 {
+    5
+}
+
+pub fn clamp_upstream_connect_timeout_secs(secs: u64) -> u64 {
+    secs.min(300)
+}
+
+fn upstream_connect_timeout_from_secs(secs: u64) -> Option<std::time::Duration> {
+    let secs = clamp_upstream_connect_timeout_secs(secs);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+pub fn configured_upstream_connect_timeout() -> Option<std::time::Duration> {
+    let secs = SettingsStore::default()
+        .load()
+        .unwrap_or_default()
+        .upstream_connect_timeout_secs;
+    upstream_connect_timeout_from_secs(secs)
+}
+
+pub fn default_upstream_stream_idle_timeout_secs() -> u64 {
+    300
+}
+
+pub fn clamp_upstream_stream_idle_timeout_secs(secs: u64) -> u64 {
+    secs.clamp(30, 3_600)
 }
 
 pub fn default_relay_profiles() -> Vec<RelayProfile> {
@@ -3823,6 +3882,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
         );
     }
     if let Some(value) = source
+        .get("protocolProxyAutoRetryTotalBudgetSeconds")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "protocolProxyAutoRetryTotalBudgetSeconds".to_string(),
+            Value::from(clamp_protocol_proxy_auto_retry_total_budget_seconds(value)),
+        );
+    }
+    if let Some(value) = source
         .get("protocolProxyAutoRetryIntervalSeconds")
         .and_then(Value::as_u64)
     {
@@ -3883,6 +3951,21 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
                 Value::from(clamp_upstream_header_timeout_secs(secs)),
             );
         }
+    }
+    if let Some(value) = source.get("upstreamConnectTimeoutSecs").and_then(Value::as_u64) {
+        target.insert(
+            "upstreamConnectTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_connect_timeout_secs(value)),
+        );
+    }
+    if let Some(value) = source
+        .get("upstreamStreamIdleTimeoutSecs")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "upstreamStreamIdleTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_stream_idle_timeout_secs(value)),
+        );
     }
     if let Some(value) = source.get("enhancementsEnabled").and_then(Value::as_bool) {
         target.insert("enhancementsEnabled".to_string(), Value::Bool(value));
@@ -4796,6 +4879,10 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         clamp_stepwise_timeout_ms(settings.codex_app_stepwise_timeout_ms);
     settings.protocol_proxy_auto_retry_max_attempts =
         clamp_protocol_proxy_auto_retry_max_attempts(settings.protocol_proxy_auto_retry_max_attempts);
+    settings.protocol_proxy_auto_retry_total_budget_seconds =
+        clamp_protocol_proxy_auto_retry_total_budget_seconds(
+            settings.protocol_proxy_auto_retry_total_budget_seconds,
+        );
     settings.protocol_proxy_auto_retry_interval_seconds =
         clamp_protocol_proxy_auto_retry_interval_seconds(
             settings.protocol_proxy_auto_retry_interval_seconds,
@@ -4821,6 +4908,10 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
     settings.upstream_stream_header_timeout_secs = settings
         .upstream_stream_header_timeout_secs
         .map(clamp_upstream_header_timeout_secs);
+    settings.upstream_connect_timeout_secs =
+        clamp_upstream_connect_timeout_secs(settings.upstream_connect_timeout_secs);
+    settings.upstream_stream_idle_timeout_secs =
+        clamp_upstream_stream_idle_timeout_secs(settings.upstream_stream_idle_timeout_secs);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
@@ -5020,6 +5111,63 @@ fn temp_path_for(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_and_upstream_timeout_settings_default_clamp_and_round_trip() {
+        let defaults = BackendSettings::default();
+        assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
+        assert_eq!(defaults.protocol_proxy_auto_retry_total_budget_seconds, 120);
+        assert_eq!(defaults.upstream_connect_timeout_secs, 5);
+        assert_eq!(defaults.upstream_stream_idle_timeout_secs, 300);
+        assert_eq!(upstream_connect_timeout_from_secs(0), None);
+        assert_eq!(
+            upstream_connect_timeout_from_secs(5),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            upstream_connect_timeout_from_secs(500),
+            Some(std::time::Duration::from_secs(300))
+        );
+
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        for key in [
+            "protocolProxyAutoRetryTotalBudgetSeconds",
+            "upstreamConnectTimeoutSecs",
+            "upstreamStreamIdleTimeoutSecs",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: BackendSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.protocol_proxy_auto_retry_total_budget_seconds, 120);
+        assert_eq!(legacy.upstream_connect_timeout_secs, 5);
+        assert_eq!(legacy.upstream_stream_idle_timeout_secs, 300);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 0,
+                "protocolProxyAutoRetryTotalBudgetSeconds": 0,
+                "upstreamConnectTimeoutSecs": 0,
+                "upstreamStreamIdleTimeoutSecs": 36_000,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_budget_seconds, 0);
+        assert_eq!(updated.upstream_connect_timeout_secs, 0);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 3_600);
+
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryTotalBudgetSeconds": 90_000,
+                "upstreamConnectTimeoutSecs": 500,
+                "upstreamStreamIdleTimeoutSecs": 1,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_total_budget_seconds, 86_400);
+        assert_eq!(updated.upstream_connect_timeout_secs, 300);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 30);
+    }
 
     #[test]
     fn usage_history_enabled_reads_current_settings_and_retains_validation() {

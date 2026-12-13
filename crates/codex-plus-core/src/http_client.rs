@@ -141,6 +141,7 @@ struct RelayClientKey {
     /// 按目标上游求得的代理（Windows PAC 下不同上游可能不同，#3220）。按结果而不是按上游区分：
     /// 求得同一个代理的上游共用一个 client（连接池本来就按目标主机分），求得不同的各用各的。
     proxy: ProxyChoice,
+    connect_timeout: Option<std::time::Duration>,
     /// 影响 reqwest 代理行为的环境变量：显式代理时的 NO_PROXY，`Auto` 时 reqwest 自己读的 HTTP_PROXY。
     proxy_env: [Option<String>; 4],
     /// CODEX_CA_CERTIFICATE 的值；是文件路径时再带上文件大小和修改时间，证书换了能感知。
@@ -152,7 +153,11 @@ struct RelayClientKey {
 }
 
 impl RelayClientKey {
-    fn current(user_agent: &str, proxy: ProxyChoice) -> Self {
+    fn current(
+        user_agent: &str,
+        proxy: ProxyChoice,
+        connect_timeout: Option<std::time::Duration>,
+    ) -> Self {
         let proxy_env = ["NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy"]
             .map(|name| std::env::var(name).ok());
         let ca_certificate = std::env::var_os("CODEX_CA_CERTIFICATE")
@@ -168,6 +173,7 @@ impl RelayClientKey {
         Self {
             user_agent: user_agent.to_string(),
             proxy,
+            connect_timeout,
             proxy_env,
             ca_certificate,
             runtime: tokio::runtime::Handle::try_current()
@@ -192,8 +198,12 @@ fn relay_client_cache() -> &'static std::sync::Mutex<RelayClientCache> {
 /// 取（或建）可复用的 client。reqwest::Client 自带连接池：每个请求都新建 client，
 /// 连接池随之丢弃，每次都要重新 DNS + TCP + TLS 握手（经代理还要多一次 CONNECT），
 /// 还要重新加载系统根证书；复用后连续请求同一上游只握手一次（#2761）。
-fn cached_relay_client(user_agent: &str, proxy: ProxyChoice) -> anyhow::Result<reqwest::Client> {
-    let key = RelayClientKey::current(user_agent, proxy);
+fn cached_relay_client(
+    user_agent: &str,
+    proxy: ProxyChoice,
+    connect_timeout: Option<std::time::Duration>,
+) -> anyhow::Result<reqwest::Client> {
+    let key = RelayClientKey::current(user_agent, proxy, connect_timeout);
     let lock = || {
         relay_client_cache()
             .lock()
@@ -214,6 +224,7 @@ fn cached_relay_client(user_agent: &str, proxy: ProxyChoice) -> anyhow::Result<r
         user_agent,
         &key.proxy,
         ClientOptions {
+            connect_timeout: key.connect_timeout,
             pool_idle_timeout: Some(RELAY_CLIENT_POOL_IDLE_TIMEOUT),
             ..ClientOptions::default()
         },
@@ -324,7 +335,8 @@ pub fn proxied_client_for_relay(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
-    cached_relay_client(user_agent, resolve_relay_proxy_choice(relay))
+    let connect_timeout = crate::settings::configured_upstream_connect_timeout();
+    cached_relay_client(user_agent, resolve_relay_proxy_choice(relay), connect_timeout)
 }
 
 /// 转发上游的代理：供应商自己的设置优先，没填时按上游地址求系统代理（#3220）。

@@ -513,7 +513,6 @@ pub fn ensure_protocol_proxy_port_available() -> u16 {
     }
 }
 pub const NO_AUTH_PROXY_BEARER_TOKEN: &str = "codex-plus-no-auth";
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const UPSTREAM_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 const UPSTREAM_IMAGE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -542,8 +541,6 @@ const UPSTREAM_STALE_CONNECTION_RETRY_WINDOW: Duration = Duration::from_secs(1);
 /// 「请求避震」单次等待上限，避免把 Agent 的请求挂太久。
 /// 上游的 Retry-After 比它还长时不重试：提前重发只会再挨一次，错误照原样交回。
 const PROXY_AUTO_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
-/// 「请求避震」整个请求的总等待预算；用完后把最后一个上游错误原样交回。
-const PROXY_AUTO_RETRY_TOTAL_BUDGET: Duration = Duration::from_secs(120);
 /// 即使用户把间隔设成 0 秒，也给一个短地板值，避免容量错误被打成热循环。
 const PROXY_AUTO_RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
 
@@ -557,9 +554,11 @@ const PROXY_AUTO_RETRY_ERROR_BODY_LIMIT: usize = 64 * 1024;
 /// 只对这一次请求的当前候选退避重发，不换 Key、不换供应商；网关模式下每次退避前后都查
 /// 这个 Key / 模型是否已冷却（#3229），已冷却就不再重试。
 struct ProxyAutoRetry {
-    remaining: u32,
+    remaining: Option<u32>,
     next_delay: Duration,
+    retry_index: u32,
     waited: Duration,
+    total_wait_budget: Option<Duration>,
     status_codes: Vec<u16>,
     /// 网关候选的 Key 与发往上游的模型（冷却表的键）；直连经本地代理时为 None。
     gateway_key: Option<(crate::gateway::key_pool::KeyRef, String)>,
@@ -570,16 +569,17 @@ impl ProxyAutoRetry {
         if !settings.protocol_proxy_auto_retry {
             return None;
         }
-        let attempts = settings.protocol_proxy_auto_retry_max_attempts;
-        if attempts == 0 {
-            return None;
-        }
+        let attempts = (settings.protocol_proxy_auto_retry_max_attempts > 0)
+            .then_some(settings.protocol_proxy_auto_retry_max_attempts);
+        let budget = settings.protocol_proxy_auto_retry_total_budget_seconds;
         let base = Duration::from_secs(settings.protocol_proxy_auto_retry_interval_seconds)
             .max(PROXY_AUTO_RETRY_MIN_DELAY);
         Some(Self {
             remaining: attempts,
             next_delay: base,
+            retry_index: 0,
             waited: Duration::ZERO,
+            total_wait_budget: (budget > 0).then(|| Duration::from_secs(budget)),
             status_codes: settings.protocol_proxy_auto_retry_status_codes.clone(),
             gateway_key: None,
         })
@@ -597,22 +597,28 @@ impl ProxyAutoRetry {
 
     /// 返回本次应等待的时长；None 表示不再重试（次数或总预算用尽、上游要求等得比单次上限还久）。
     ///
-    /// 有 Retry-After 时取它和本次退避里较大的那个，不比上游要求的更早重发；
-    /// Retry-After 不参与指数序列，下一次仍按设置的间隔翻倍。
+    /// 指数退避取 50%–100% 的随机抖动；Retry-After 是等待下限，不参与指数序列。
     fn schedule(&mut self, retry_after: Option<Duration>) -> Option<Duration> {
-        if self.remaining == 0 {
+        if self.remaining == Some(0) {
             return None;
         }
         if retry_after.is_some_and(|after| after > PROXY_AUTO_RETRY_MAX_DELAY) {
             return None;
         }
+        let backoff = jittered_retry_delay(self.next_delay, self.retry_index);
         let delay = retry_after
-            .map_or(self.next_delay, |after| after.max(self.next_delay))
+            .map_or(backoff, |after| after.max(backoff))
             .clamp(PROXY_AUTO_RETRY_MIN_DELAY, PROXY_AUTO_RETRY_MAX_DELAY);
-        if self.waited.saturating_add(delay) > PROXY_AUTO_RETRY_TOTAL_BUDGET {
+        if self
+            .total_wait_budget
+            .is_some_and(|budget| self.waited.saturating_add(delay) > budget)
+        {
             return None;
         }
-        self.remaining -= 1;
+        if let Some(remaining) = self.remaining.as_mut() {
+            *remaining -= 1;
+        }
+        self.retry_index = self.retry_index.saturating_add(1);
         self.waited += delay;
         self.next_delay = self
             .next_delay
@@ -620,6 +626,17 @@ impl ProxyAutoRetry {
             .min(PROXY_AUTO_RETRY_MAX_DELAY);
         Some(delay)
     }
+}
+
+fn jittered_retry_delay(base: Duration, retry_index: u32) -> Duration {
+    use std::hash::{BuildHasher, Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    retry_index.hash(&mut hasher);
+    let spread = base / 2;
+    let jitter_nanos = spread.as_nanos().max(1);
+    let jitter = Duration::from_nanos((hasher.finish() as u128 % jitter_nanos) as u64);
+    (base / 2).saturating_add(jitter)
 }
 
 /// 网关的 Key / 模型已冷却等情况下放弃重试：诊断日志留痕。
@@ -2783,7 +2800,7 @@ pub fn upstream_stream_header_timeout() -> Option<Duration> {
 
 /// 流式模型请求等上游响应头的上限（#3130 / #3637）：
 /// - 未配置（`None`）：默认 120s（[`UPSTREAM_STREAM_HEADER_TIMEOUT`]）；
-/// - 显式设为 `0`：返回 `None`（不限制响应头等待时长，仍保留 5s 底层建连兜底）；
+/// - 显式设为 `0`：返回 `None`（不限制响应头等待时长）；建连阶段由 `upstreamConnectTimeoutSecs` 单独控制，默认 5s、设为 0 可关闭；
 /// - 正数：按 `120..=86400` 秒夹取。
 pub fn stream_header_timeout() -> Option<Duration> {
     model_response_header_timeout(true)
@@ -2803,9 +2820,11 @@ pub fn model_response_header_timeout(is_stream: bool) -> Option<Duration> {
 }
 
 pub fn upstream_http_client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .user_agent("CodexPlusPlus/ProtocolProxy")
+    let mut builder = reqwest::Client::builder().user_agent("CodexPlusPlus/ProtocolProxy");
+    if let Some(timeout) = crate::settings::configured_upstream_connect_timeout() {
+        builder = builder.connect_timeout(timeout);
+    }
+    builder
         .build()
         .context("failed to build upstream HTTP client")
 }
@@ -5864,7 +5883,7 @@ async fn open_responses_proxy_request_once(
                         && !(gateway_forced && status_code == 429)
                         // 400 / 413 / 422 网关不换候选（请求本身的问题），这几种照常在本地退避。
                         && !(gateway_has_more && !matches!(status_code, 400 | 413 | 422))
-                        && retry.remaining > 0
+                        && retry.remaining.is_none_or(|remaining| remaining > 0)
                 })
             {
                 // 先把错误体读进来：额度耗尽 / 登录失效重试也不会好，按网关同一套分类认出来就不重试。
@@ -6123,7 +6142,7 @@ async fn open_responses_proxy_request_once(
             // 避免为首字白等一个宽限窗口。没开「请求避震」、只为流内拒收加密内容 / 推理明文预读时，
             // 只按住生命周期事件。
             let attempt_commit_policy = match auto_retry.as_ref() {
-                Some(retry) if retry.remaining > 0 => commit_policy,
+                Some(retry) if retry.remaining.is_none_or(|remaining| remaining > 0) => commit_policy,
                 Some(_) => commit_policy.without_retry_budget(),
                 None => StreamStartCommitPolicy::pre_output_only(),
             };
@@ -14872,19 +14891,21 @@ mod proxy_auto_retry_tests {
             "默认关闭"
         );
         let state = ProxyAutoRetry::from_settings(&enabled_settings()).expect("打开后生效");
-        assert_eq!(state.remaining, 5);
+        assert_eq!(state.remaining, Some(5));
         assert_eq!(state.next_delay, Duration::from_secs(2));
+        assert_eq!(state.total_wait_budget, Some(Duration::from_secs(120)));
         assert!(state.gateway_key.is_none());
     }
 
     #[test]
-    fn disabled_switch_or_zero_attempts_disables_retry() {
+    fn disabled_switch_disables_retry_but_zero_attempts_means_unlimited() {
         let mut settings = enabled_settings();
         settings.protocol_proxy_auto_retry = false;
         assert!(ProxyAutoRetry::from_settings(&settings).is_none());
         settings.protocol_proxy_auto_retry = true;
         settings.protocol_proxy_auto_retry_max_attempts = 0;
-        assert!(ProxyAutoRetry::from_settings(&settings).is_none());
+        let state = ProxyAutoRetry::from_settings(&settings).expect("0 表示不限次数");
+        assert_eq!(state.remaining, None);
     }
 
     #[test]
@@ -14893,10 +14914,33 @@ mod proxy_auto_retry_tests {
         settings.protocol_proxy_auto_retry_interval_seconds = 1;
         settings.protocol_proxy_auto_retry_max_attempts = 3;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(1)));
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(2)));
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(4)));
+        assert!(state.schedule(None).is_some_and(|d| (Duration::from_millis(500)..Duration::from_secs(1)).contains(&d)));
+        assert!(state.schedule(None).is_some_and(|d| (Duration::from_secs(1)..Duration::from_secs(2)).contains(&d)));
+        assert!(state.schedule(None).is_some_and(|d| (Duration::from_secs(2)..Duration::from_secs(4)).contains(&d)));
         assert_eq!(state.schedule(None), None);
+        assert_eq!(state.remaining, Some(0));
+    }
+
+    #[test]
+    fn unlimited_retry_count_is_still_backed_off_and_has_no_wait_budget() {
+        let mut settings = enabled_settings();
+        settings.protocol_proxy_auto_retry_max_attempts = 0;
+        settings.protocol_proxy_auto_retry_total_budget_seconds = 0;
+        let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
+        for _ in 0..100 {
+            assert!(state.schedule(None).is_some());
+        }
+        assert_eq!(state.remaining, None);
+        assert_eq!(state.retry_index, 100);
+        assert_eq!(state.next_delay, PROXY_AUTO_RETRY_MAX_DELAY);
+    }
+
+    #[test]
+    fn jitter_stays_between_half_and_all_of_the_backoff() {
+        for retry_index in 0..100 {
+            let delay = jittered_retry_delay(Duration::from_secs(8), retry_index);
+            assert!((Duration::from_secs(4)..Duration::from_secs(8)).contains(&delay));
+        }
     }
 
     #[test]
@@ -14910,11 +14954,8 @@ mod proxy_auto_retry_tests {
             Some(Duration::from_secs(7))
         );
         // Retry-After 比本次退避短：不比退避更早重发；Retry-After 不参与指数序列。
-        assert_eq!(
-            state.schedule(Some(Duration::from_secs(1))),
-            Some(Duration::from_secs(4))
-        );
-        assert_eq!(state.schedule(None), Some(Duration::from_secs(8)));
+        assert!(state.schedule(Some(Duration::from_secs(1))).is_some_and(|d| (Duration::from_secs(2)..Duration::from_secs(4)).contains(&d)));
+        assert!(state.schedule(None).is_some_and(|d| (Duration::from_secs(4)..Duration::from_secs(8)).contains(&d)));
     }
 
     #[test]
@@ -14924,7 +14965,7 @@ mod proxy_auto_retry_tests {
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
         // 上游要求等 2 分钟：提前重发只会再挨一次，不重试，也不占次数。
         assert_eq!(state.schedule(Some(Duration::from_secs(120))), None);
-        assert_eq!(state.remaining, 2);
+        assert_eq!(state.remaining, Some(2));
         assert_eq!(
             state.schedule(Some(PROXY_AUTO_RETRY_MAX_DELAY)),
             Some(PROXY_AUTO_RETRY_MAX_DELAY)
@@ -14988,15 +15029,15 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
-    fn schedule_respects_total_wait_budget() {
+    fn schedule_respects_configurable_total_wait_budget() {
         let mut settings = enabled_settings();
-        settings.protocol_proxy_auto_retry_interval_seconds = 30;
-        settings.protocol_proxy_auto_retry_max_attempts = 20;
+        settings.protocol_proxy_auto_retry_interval_seconds = 2;
+        settings.protocol_proxy_auto_retry_max_attempts = 0;
+        settings.protocol_proxy_auto_retry_total_budget_seconds = 1;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
-        for _ in 0..4 {
-            assert_eq!(state.schedule(None), Some(PROXY_AUTO_RETRY_MAX_DELAY));
-        }
+        let _ = state.schedule(None);
         assert_eq!(state.schedule(None), None);
+        assert!(state.waited <= Duration::from_secs(1));
     }
 
     #[test]
