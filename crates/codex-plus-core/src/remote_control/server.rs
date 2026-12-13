@@ -32,7 +32,12 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// 上传图片 / 文件的大小上限（手机原图常见 3–10 MB，网页端会先把大图压缩）。
 pub const MAX_UPLOAD_BYTES: usize = 30 * 1024 * 1024;
 const PAGE: &str = include_str!("../../assets/remote-control/index.html");
-const MANIFEST: &str = r##"{"name":"Codex++ 远程控制","short_name":"Codex++","start_url":"/","display":"standalone","background_color":"#0f1115","theme_color":"#0f1115"}"##;
+const MANIFEST: &str = r##"{
+    "name":"Codex++ 远程控制", "short_name":"Codex++", "id":"/", "start_url":"/", "display":"standalone",
+    "background_color":"#0f1115", "theme_color":"#0f1115",
+    "icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png"},
+             {"src":"/icon-512.png","sizes":"512x512","type":"image/png"}]
+}"##;
 /// 推送合并窗口：流式输出时状态每秒变几十次，合并后再推。
 const PUSH_COALESCE: Duration = Duration::from_millis(80);
 /// 推送连接每隔多久复查一次设备是否被吊销。
@@ -44,14 +49,17 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Scope {
     Loopback,
     Lan,
+    Tunnel,
 }
 
 pub struct ServerContext {
     pub service: Arc<RemoteService>,
-    /// 主令牌；局域网入口不认它，留空。
+    /// 主令牌；局域网与隧道入口不认它，留空。
     pub token: String,
     pub port: u16,
     pub scope: Scope,
+    /// Cloudflare 隧道状态（仅 `Scope::Tunnel` 用于校验当前公网 Host）。
+    pub tunnel: Option<super::tunnel::State>,
 }
 
 trait Connection: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -236,6 +244,18 @@ pub fn lan_host_allowed(host: Option<&str>, port: u16) -> bool {
     (name.ends_with(".local") || name.ends_with(".ts.net") || name == "localhost") && name.split('.').all(valid_label)
 }
 
+/// Cloudflare 隧道入口的 Host：只允许当前在线的隧道公网域名（忽略默认 `:443` 端口）。
+pub fn tunnel_host_allowed(host: Option<&str>, expected: Option<&str>) -> bool {
+    let (Some(host), Some(expected)) = (host, expected) else {
+        return false;
+    };
+    let normalize = |value: &str| {
+        let lower = value.trim().to_ascii_lowercase();
+        lower.strip_suffix(":443").unwrap_or(&lower).to_string()
+    };
+    !expected.is_empty() && normalize(host) == normalize(expected)
+}
+
 /// 带 Origin 时必须与自身同源。
 pub fn origin_allowed(origin: Option<&str>, host: &str, scheme: &str) -> bool {
     match origin {
@@ -259,13 +279,24 @@ fn provided_token(request: &HttpRequest) -> Option<String> {
     request.query.get("token").cloned()
 }
 
-/// 认出请求方：本机入口认主令牌；两个入口都认设备令牌。
+fn client_source(request: &HttpRequest, context: &ServerContext, peer: &SocketAddr) -> String {
+    if context.scope == Scope::Tunnel {
+        if let Some(ip) = request.header("cf-connecting-ip").map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("Cloudflare ({ip})");
+        }
+        return "Cloudflare".to_string();
+    }
+    peer.ip().to_string()
+}
+
+/// 认出请求方：本机入口认主令牌；所有入口都认设备令牌。
 fn authenticate(request: &HttpRequest, context: &ServerContext, peer: &SocketAddr) -> Option<Principal> {
     let token = provided_token(request)?;
     if context.scope == Scope::Loopback && token_matches(&context.token, &token) {
         return Some(Principal::Master);
     }
-    devices::authorize_device(&token, Some(&peer.ip().to_string()))
+    let source = client_source(request, context, peer);
+    devices::authorize_device(&token, Some(&source))
 }
 
 /// 每个接口需要的最低权限。
@@ -274,11 +305,11 @@ pub fn required_role(method: &str, segments: &[&str]) -> Role {
         // 浏览电脑上的文件夹：新建会话选目录用，和新建会话同一档。
         ("GET", ["fs", ..]) => Role::Message,
         // 桌面镜像能操作 Codex 的一切（设置、审批……），只给完全控制。
-        ("GET", ["mirror"]) => Role::Full,
+        ("GET", ["mirror"] | ["threads", _, "files" | "file"]) => Role::Full,
         ("GET", _) => Role::View,
         // 标记加加的消息已读：只读设备也能看加加。
         ("POST", ["jiajia", "read"]) => Role::View,
-        ("POST", ["threads", _, "settings"] | ["threads", _, "requests", _]) => Role::Full,
+        ("POST", ["threads", _, "settings"] | ["threads", _, "requests", _] | ["automations"]) => Role::Full,
         _ => Role::Message,
     }
 }
@@ -292,6 +323,10 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
     let (host_ok, scheme) = match context.scope {
         Scope::Loopback => (host_allowed(host.as_deref(), context.port), "http"),
         Scope::Lan => (lan_host_allowed(host.as_deref(), context.port), "https"),
+        Scope::Tunnel => {
+            let expected = context.tunnel.as_ref().and_then(super::tunnel::State::allowed_host);
+            (tunnel_host_allowed(host.as_deref(), expected.as_deref()), "https")
+        }
     };
     if !host_ok {
         return write_json(&mut stream, 421, &json!({ "ok": false, "error": "Host 不被允许" })).await;
@@ -303,6 +338,12 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
     if request.method == "GET" && request.path == "/manifest.webmanifest" {
         return write_body(&mut stream, 200, "application/manifest+json", MANIFEST.as_bytes()).await;
     }
+    if request.method == "GET" && request.path == "/icon-192.png" {
+        return write_body(&mut stream, 200, "image/png", include_bytes!("../../assets/remote-control/icon-192.png")).await;
+    }
+    if request.method == "GET" && request.path == "/icon-512.png" {
+        return write_body(&mut stream, 200, "image/png", include_bytes!("../../../../apps/codex-plus-manager/src-tauri/icons/icon.png")).await;
+    }
     if !request.path.starts_with("/api/") {
         return write_json(&mut stream, 404, &json!({ "ok": false, "error": "not found" })).await;
     }
@@ -313,7 +354,8 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
         if let Err(error) = read_body(&mut stream, &mut request, MAX_BODY_BYTES).await {
             return write_json(&mut stream, 400, &json!({ "ok": false, "error": error.to_string() })).await;
         }
-        return pair(&mut stream, &request, &peer).await;
+        let source = client_source(&request, &context, &peer);
+        return pair(&mut stream, &request, &source).await;
     }
     // 加加的 MCP 进程转回来的工具调用：只认本机入口和加加专用令牌（不是主令牌，也不是设备令牌）。
     if request.method == "POST" && request.path == "/api/jiajia/tool" {
@@ -322,7 +364,7 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
     let Some(principal) = authenticate(&request, &context, &peer) else {
         let error = match context.scope {
             Scope::Loopback => "令牌无效，请从 Codex++ 重新打开远程控制页面",
-            Scope::Lan => "这台设备未配对或已被移除，请在 Codex++ 里重新扫码配对",
+            Scope::Lan | Scope::Tunnel => "这台设备未配对或已被移除，请在 Codex++ 里重新扫码配对",
         };
         return write_json(&mut stream, 401, &json!({ "ok": false, "error": error })).await;
     };
@@ -343,6 +385,21 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
                 Err(_) => write_json(&mut stream, 404, &json!({ "ok": false, "error": "文件不存在" })).await,
             },
             Err(error) => write_json(&mut stream, 400, &json!({ "ok": false, "error": error.to_string() })).await,
+        };
+    }
+    // 会话消息里引用的本地图片（仅放行该会话实际出现过的图片文件或上传目录图片）。
+    if request.method == "GET" && matches!(segments.as_slice(), ["threads", _, "image"]) {
+        let id = match valid_thread_id(segments[1]) {
+            Ok(id) => id,
+            Err(error) => return write_json(&mut stream, 400, &json!({ "ok": false, "error": error.to_string() })).await,
+        };
+        let raw_path = request.query.get("path").map(String::as_str).unwrap_or_default();
+        return match context.service.resolve_thread_image(&id, raw_path).await {
+            Ok(path) => match tokio::fs::read(&path).await {
+                Ok(bytes) => write_body(&mut stream, 200, super::uploads::content_type(&path), &bytes).await,
+                Err(_) => write_json(&mut stream, 404, &json!({ "ok": false, "error": "图片不存在" })).await,
+            },
+            Err(error) => write_json(&mut stream, 404, &json!({ "ok": false, "error": error.to_string() })).await,
         };
     }
     // 加加的头像图片（<img> 带不了请求头，令牌走 ?token=）。
@@ -374,7 +431,27 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
         );
         return Ok(());
     }
-    let (status, body) = match route(&request, &segments, &context, &principal).await {
+    let (status, body) = dispatch_authorized(&request, &segments, &context, &principal).await;
+    write_json(&mut stream, status, &body).await
+}
+
+fn action_allowed(role: Role, method: &str, segments: &[&str], body: &[u8]) -> bool {
+    if role < required_role(method, segments) { return false; }
+    if role == Role::Full { return true; }
+    let allowed = match (method, segments) {
+        ("POST", ["threads", _, "actions"]) => "fork",
+        ("POST", ["threads", _, "queue"]) => "add",
+        _ => return true,
+    };
+    serde_json::from_slice::<Value>(body).is_ok_and(|value| value["action"] == allowed)
+}
+
+pub(super) async fn dispatch_authorized(request: &HttpRequest, segments: &[&str], context: &ServerContext, principal: &Principal) -> (u16, Value) {
+    // 多个操作共用同一路径时，再按正文限制写权限。HTTP 和 QUIC 都必须经过这里。
+    if !action_allowed(principal.role(), &request.method, segments, &request.body) {
+        return (403, json!({"ok":false,"error":"此操作需要完全控制权限"}));
+    }
+    let (status, body) = match route(request, segments, context, principal).await {
         Ok(value) => (200, json!({ "ok": true, "data": value })),
         Err(error) => (400, json!({ "ok": false, "error": error.to_string() })),
     };
@@ -384,11 +461,16 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
             json!({ "path": request.path, "ok": status == 200, "error": body.get("error"), "by": principal.describe() }),
         );
     }
-    write_json(&mut stream, status, &body).await
+    (status, body)
 }
 
 /// 用配对码领取设备令牌。
-async fn pair<S: Connection>(stream: &mut S, request: &HttpRequest, peer: &SocketAddr) -> anyhow::Result<()> {
+async fn pair<S: Connection>(stream: &mut S, request: &HttpRequest, source: &str) -> anyhow::Result<()> {
+    let (status, body) = pair_device(request, source);
+    write_json(stream, status, &body).await
+}
+
+pub(super) fn pair_device(request: &HttpRequest, source: &str) -> (u16, Value) {
     let body = json_body(request).unwrap_or_else(|_| json!({}));
     let code = body.get("code").and_then(Value::as_str).unwrap_or_default();
     let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -397,16 +479,14 @@ async fn pair<S: Connection>(stream: &mut S, request: &HttpRequest, peer: &Socke
         "remote_control.pair",
         json!({
             "ok": result.is_ok(),
-            "from": peer.ip().to_string(),
+            "from": source,
             "device": result.as_ref().ok().map(|(device, _)| device.id.clone()),
             "error": result.as_ref().err().map(|error| error.to_string()),
         }),
     );
     match result {
-        Ok((device, token)) => {
-            write_json(stream, 200, &json!({ "ok": true, "data": { "token": token, "device": device.public() } })).await
-        }
-        Err(error) => write_json(stream, 400, &json!({ "ok": false, "error": error.to_string() })).await,
+        Ok((device, token)) => (200, json!({ "ok": true, "data": { "token": token, "device": device.public() } })),
+        Err(error) => (400, json!({ "ok": false, "error": error.to_string() })),
     }
 }
 
@@ -442,7 +522,7 @@ fn principal_name(principal: &Principal) -> Option<String> {
     }
 }
 
-fn valid_thread_id(text: &str) -> anyhow::Result<String> {
+pub(super) fn valid_thread_id(text: &str) -> anyhow::Result<String> {
     Ok(uuid::Uuid::parse_str(text).context("会话 ID 无效")?.to_string())
 }
 
@@ -470,12 +550,35 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
             Ok(me)
         }
         ("GET", ["status"]) => Ok(service.status().await),
-        ("GET", ["fs", "dirs"]) => super::uploads::list_dirs(request.query.get("path").map(String::as_str)),
+        ("GET", ["changes"]) => {
+            // 手机可延长空闲长轮询；有事件仍立即返回，旧客户端保持原来的超时。
+            let idle = request.query.get("idle").is_some_and(|v| v == "1");
+            Ok(service.changes.wait(service, request.query.get("since").map(String::as_str), idle).await)
+        }
+        ("GET", ["automations"]) => service.automations_list().await,
+        ("POST", ["automations"]) => service.automations_mutate(&json_body(request)?).await,
+        ("GET", ["fs", "dirs"]) => service.folders(request.query.get("path").map(String::as_str)).await,
+        ("GET", ["threads", id, kind @ ("file" | "files")]) => {
+            service.project_files(&valid_thread_id(id)?, request.query.get("path").map_or("", String::as_str), *kind == "file").await
+        }
+        ("GET", ["threads", id, "queue"]) => service.queue_operation(&valid_thread_id(id)?, None).await,
+        ("POST", ["threads", id, "queue"]) => service.queue_operation(&valid_thread_id(id)?, Some(&json_body(request)?)).await,
+        ("POST", ["threads", id, "actions"]) => service.thread_action(&valid_thread_id(id)?, &json_body(request)?).await,
+        ("POST", ["threads", id, "read-state"]) => service.set_read_state(&valid_thread_id(id)?, &json_body(request)?).await,
         ("POST", ["uploads"]) => {
             let name = request.header("x-file-name").map(percent_decode_lossy).unwrap_or_default();
             super::uploads::save(&name, request.header("content-type").unwrap_or_default(), &request.body)
         }
-        ("GET", ["threads"]) => service.list_threads(request.query.get("cursor").map(String::as_str)).await,
+        ("GET", ["threads"]) => {
+            let cursor = request.query.get("cursor").map(String::as_str);
+            let query = request.query.get("query").map_or("", String::as_str);
+            let archived = matches!(request.query.get("archived").map(String::as_str), Some("true" | "1"));
+            if request.query.get("index").is_some_and(|v| v == "1") {
+                service.mobile_threads(principal, cursor, query, archived, request.query.get("version").map(String::as_str)).await
+            } else {
+                service.find_threads(cursor, query, archived).await
+            }
+        },
         ("POST", ["threads"]) => {
             let body = json_body(request)?;
             let cwd = text_field(&body, "cwd")?;
@@ -488,8 +591,21 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
             }
             Ok(json!({ "threadId": thread_id }))
         }
-        ("GET", ["threads", id]) => service.thread_view(&valid_thread_id(id)?).await,
-        ("POST", ["threads", id, "open"]) => Ok(service.open_thread(&valid_thread_id(id)?).await?.view()),
+        ("GET", ["threads", id]) => {
+            let mut view = service.thread_view(&valid_thread_id(id)?).await?;
+            if request.query.get("viewer").is_some_and(|v| v == "1") {
+                view["viewerRole"] = json!(principal.role().as_str());
+            }
+            if request.query.get("sync").is_some_and(|s| s == "1") && view["live"] == true {
+                view["prefix"] = json!(super::sync::prefix_id(&view));
+            }
+            Ok(view)
+        }
+        ("GET", ["threads", id, "earlier"]) => {
+            let before = request.query.get("before").filter(|s| !s.is_empty()).context("缺少历史锚点")?;
+            service.earlier_turns(&valid_thread_id(id)?, before, request.query.get("cursor").map(String::as_str)).await
+        }
+        ("POST", ["threads", id, "open"]) => service.open_desktop_view(&valid_thread_id(id)?).await,
         ("POST", ["threads", id, "messages"]) => {
             let body = json_body(request)?;
             let text = body.get("text").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -507,6 +623,9 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
             service.respond(&valid_thread_id(id)?, &request_id, &json_body(request)?).await
         }
         // ---------- 加加 ----------
+        ("GET", ["jiajia"]) if request.query.get("summary").is_some_and(|v| v == "1") => {
+            Ok(json!({ "summary": service.jiajia().summary() }))
+        }
         ("GET", ["jiajia"]) => Ok(service.jiajia().state()),
         ("GET", ["jiajia", "messages"]) => {
             let before = request.query.get("before").and_then(|value| value.parse::<u64>().ok());
@@ -542,7 +661,7 @@ pub fn websocket_accept(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
 }
 
-fn still_authorized(principal: &Principal) -> bool {
+pub(super) fn still_authorized(principal: &Principal) -> bool {
     match principal {
         Principal::Master => true,
         Principal::Device { id, .. } => devices::device_exists(id),
@@ -567,9 +686,22 @@ async fn stream_thread<S: Connection>(
     principal: Principal,
     thread_id: String,
 ) -> anyhow::Result<()> {
-    let mut socket = upgrade_websocket(stream, request).await?;
+    let socket = upgrade_websocket(stream, request).await?;
+    let (output, input) = socket.split();
+    stream_updates(output, input, request, context, principal, thread_id).await
+}
+
+/// WebSocket 与手机 QUIC 流共享快照、增量、确认、撤权和背压逻辑。
+pub(super) async fn stream_updates<S, R, E>(
+    mut socket: S, mut input: R, request: &HttpRequest, context: Arc<ServerContext>, principal: Principal, thread_id: String,
+) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let send = |value: Value| Message::Text(value.to_string().into());
-    // 桌面持有就跟随桌面；否则推后台会话（它跑的时候桌面窗口不动）。
+    // 新版宿主管理器、旧版桌面跟随与后台执行共用同一条增量协议。
     let source = match context.service.stream_source(&thread_id).await {
         Ok(source) => source,
         Err(error) => {
@@ -578,11 +710,13 @@ async fn stream_thread<S: Connection>(
         }
     };
     let (mut updates, alive_reason) = match &source {
+        StreamSource::Native(stream) => (stream.subscribe(), "桌面连接已变化"),
         StreamSource::Desktop(follower) => (follower.subscribe(), "桌面不再持有这个会话"),
         StreamSource::Background(session) => (session.subscribe(), "会话已转到桌面"),
     };
     let current_view = || async {
         match &source {
+            StreamSource::Native(stream) => stream.snapshot(),
             StreamSource::Desktop(follower) => follower.is_alive().then(|| follower.view()),
             StreamSource::Background(session) => match session.is_alive() {
                 true => Some(session.view().await),
@@ -590,14 +724,22 @@ async fn stream_thread<S: Connection>(
             },
         }
     };
+    let mut sync = request.query.get("sync").is_some_and(|s| s == "1").then(super::sync::ViewStream::default);
+    let frame = |sync: &mut Option<super::sync::ViewStream>, view: Value| {
+        context.service.register_thread_images(&thread_id, &view);
+        match sync {
+            Some(session) => send(session.frame(view, request.query.get("have").map(String::as_str))),
+            None => send(json!({ "type": "view", "view": view })),
+        }
+    };
     match current_view().await {
-        Some(view) => socket.send(send(json!({ "type": "view", "view": view }))).await?,
+        Some(view) => socket.send(frame(&mut sync, view)).await?,
         None => return Ok(()),
     }
     let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
     loop {
         tokio::select! {
-            changed = updates.changed() => {
+            changed = updates.changed(), if sync.as_ref().is_none_or(|s| s.ready()) => {
                 if changed.is_err() {
                     break;
                 }
@@ -608,7 +750,7 @@ async fn stream_thread<S: Connection>(
                     break;
                 }
                 match current_view().await {
-                    Some(view) => socket.send(send(json!({ "type": "view", "view": view }))).await?,
+                    Some(view) => socket.send(frame(&mut sync, view)).await?,
                     None => {
                         // reconnect：网页重新连一次，就会接到新的来源（例如转到桌面后的跟随）。
                         let _ = socket.send(send(json!({ "type": "closed", "reason": alive_reason, "reconnect": true }))).await;
@@ -621,28 +763,57 @@ async fn stream_thread<S: Connection>(
                     let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
                     break;
                 }
+                if sync.as_ref().is_some_and(|s| s.stalled()) {
+                    break;
+                }
             }
-            incoming = socket.next() => {
+            incoming = input.next() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Text(text))) if sync.is_some() && text.len() < 80 => {
+                        if text == "ping" {
+                            socket.send(send(json!({"type":"pong"}))).await?;
+                        } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            if let (Some(s), Some(seq)) = (&mut sync, value["ack"].as_u64()) {
+                                s.ack(seq);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
     }
-    let _ = socket.close(None).await;
+    let _ = SinkExt::close(&mut socket).await;
     Ok(())
 }
 
 /// 加加的推送：连上先给完整状态，之后每次变化推摘要和新增 / 改动的聊天记录。
 async fn stream_jiajia<S: Connection>(stream: S, request: &HttpRequest, context: Arc<ServerContext>, principal: Principal) -> anyhow::Result<()> {
-    let mut socket = upgrade_websocket(stream, request).await?;
+    let socket = upgrade_websocket(stream, request).await?;
+    let (output, input) = socket.split();
+    stream_jiajia_channel(output, input, context, principal).await
+}
+
+/// WebSocket 与手机 QUIC 流共用的加加实时推送。
+pub(super) async fn stream_jiajia_channel<O, I, E>(
+    mut output: O,
+    mut input: I,
+    context: Arc<ServerContext>,
+    principal: Principal,
+) -> anyhow::Result<()>
+where
+    O: futures_util::Sink<Message> + Unpin,
+    I: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
     let send = |value: Value| Message::Text(value.to_string().into());
     let jiajia = context.service.jiajia();
     let mut updates = jiajia.subscribe();
     let state = jiajia.state();
     let mut last_rev = state.pointer("/summary/rev").and_then(Value::as_u64).unwrap_or(0);
-    socket.send(send(json!({ "type": "state", "state": state }))).await?;
+    if output.send(send(json!({ "type": "state", "state": state }))).await.is_err() {
+        return Ok(());
+    }
     let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
     loop {
         tokio::select! {
@@ -653,22 +824,24 @@ async fn stream_jiajia<S: Connection>(stream: S, request: &HttpRequest, context:
                 tokio::time::sleep(PUSH_COALESCE).await;
                 updates.borrow_and_update();
                 if !still_authorized(&principal) {
-                    let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+                    let _ = output.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
                     break;
                 }
                 let messages = jiajia.changed_since(last_rev);
                 // 以发出去的记录为准推进：摘要和增量分两次取，中间新增的那条下次还会发。
                 last_rev = messages.iter().map(|message| message.rev).max().unwrap_or(last_rev);
                 let summary = jiajia.summary();
-                socket.send(send(json!({ "type": "update", "summary": summary, "messages": messages }))).await?;
-            }
-            _ = revalidate.tick() => {
-                if !still_authorized(&principal) {
-                    let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+                if output.send(send(json!({ "type": "update", "summary": summary, "messages": messages }))).await.is_err() {
                     break;
                 }
             }
-            incoming = socket.next() => {
+            _ = revalidate.tick() => {
+                if !still_authorized(&principal) {
+                    let _ = output.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+                    break;
+                }
+            }
+            incoming = input.next() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
@@ -676,7 +849,7 @@ async fn stream_jiajia<S: Connection>(stream: S, request: &HttpRequest, context:
             }
         }
     }
-    let _ = socket.close(None).await;
+    let _ = output.close().await;
     Ok(())
 }
 
@@ -694,7 +867,7 @@ fn status_text(status: u16) -> &'static str {
 
 async fn write_body<S: Connection>(stream: &mut S, status: u16, content_type: &str, body: &[u8]) -> anyhow::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status_text(status),
         body.len()
     );

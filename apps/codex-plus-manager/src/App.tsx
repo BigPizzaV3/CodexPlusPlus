@@ -4204,7 +4204,7 @@ export function App() {
           {route === "agentCache" ? <AgentCachePanel /> : null}
           {route === "agentCollaboration" ? <AgentCollaborationPage /> : null}
           {route === "computerUse" ? <ComputerUsePage /> : null}
-          {route === "remoteControl" ? <RemoteControlPage /> : null}
+          {route === "remoteControl" ? <RemoteControlPage running={codexAppRunning} pending={launchPending} onConnect={() => codexAppRunning ? restart() : launch()} /> : null}
           {route === "hub" ? (
             <HubOverview
               codex={{ running: codexAppRunning, providerName: toolEntries.find((entry) => entry.id === "codex")?.activeRelayName ?? null }}

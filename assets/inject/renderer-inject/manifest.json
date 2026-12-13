@@ -186,6 +186,16 @@
       "lines": 1763
     },
     {
+      "name": "91-remote-events.js",
+      "description": "远控索引变更订阅、原生历史分页和会话操作白名单",
+      "lines": 109
+    },
+    {
+      "name": "91-remote-sessions.js",
+      "description": "远控使用本机桌面原生会话管理器，固定动作与实时订阅",
+      "lines": 492
+    },
+    {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
       "lines": 1217

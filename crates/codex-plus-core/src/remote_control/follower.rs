@@ -20,7 +20,7 @@ const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 const FOLLOWER_TIMEOUT: Duration = Duration::from_secs(20);
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(8);
 /// 视图里最多带多少轮，避免长会话每次推送都很大。
-const VIEW_TURN_LIMIT: usize = 40;
+pub(super) const VIEW_TURN_LIMIT: usize = 40;
 
 #[derive(Default)]
 struct FollowState {
@@ -157,13 +157,17 @@ impl Follower {
     /// `turnStart.context.attachments`；不带的话桌面上这条消息只显示原话，看不到附的文件。
     pub async fn start_turn(&self, input: Vec<Value>, attachments: Vec<Value>) -> anyhow::Result<Value> {
         let client_user_message_id = uuid::Uuid::new_v4().to_string();
+        let state = self.state();
         let mut request = json!({
             "threadId": self.thread_id,
             "input": input,
             "clientUserMessageId": client_user_message_id,
         });
-        if let Some(mode) = self.state().as_ref().and_then(collaboration_mode_of) {
+        if let Some(mode) = state.as_ref().and_then(collaboration_mode_of) {
             request["collaborationMode"] = mode;
+        }
+        if let Some(tier) = state.as_ref().and_then(|s| current_controls(s).get("serviceTier").and_then(Value::as_str).map(str::to_string)) {
+            request["serviceTier"] = json!(tier);
         }
         self.call("thread-follower-start-turn", json!({ "turnStart": { "request": request, "context": { "attachments": attachments } } }))
             .await
@@ -173,51 +177,21 @@ impl Follower {
     /// 走 owner 的 `thread-follower-update-thread-settings`，桌面界面同步显示。
     pub async fn update_settings(&self, change: &SettingsChange) -> anyhow::Result<Value> {
         let state = self.state().context("还没有会话状态")?;
-        let current = current_controls(&state);
-        let model = change.model.clone().or_else(|| current.get("model").and_then(Value::as_str).map(str::to_string));
-        let effort = match &change.effort {
-            Some(effort) => effort.clone(),
-            None => current.get("effort").and_then(Value::as_str).map(str::to_string),
-        };
-        let mut settings = serde_json::Map::new();
-        if let Some(model) = &change.model {
-            settings.insert("model".into(), json!(model));
-        }
-        if change.effort.is_some() {
-            settings.insert("effort".into(), json!(effort));
-        }
-        if let Some(mode) = &change.permission_mode {
-            let preset = permission_preset(mode).with_context(|| format!("未知的权限模式：{mode}"))?;
-            settings.insert("permissions".into(), json!(preset.profile));
-            settings.insert("approvalPolicy".into(), json!(preset.approval_policy));
-            settings.insert("approvalsReviewer".into(), json!(preset.reviewer));
-        }
-        let collaboration = change
-            .collaboration_mode
-            .clone()
-            .or_else(|| (change.model.is_some() || change.effort.is_some()).then(|| current.get("collaborationMode").and_then(Value::as_str).map(str::to_string)).flatten());
-        if let Some(mode) = collaboration {
-            if mode != "plan" && mode != "default" {
-                bail!("未知的协作模式：{mode}");
-            }
-            settings.insert(
-                "collaborationMode".into(),
-                json!({ "mode": mode, "settings": { "model": model, "reasoning_effort": effort, "developer_instructions": null } }),
-            );
-        }
-        if settings.is_empty() {
-            bail!("没有要改的设置");
-        }
-        self.call("thread-follower-update-thread-settings", json!({ "threadSettings": Value::Object(settings) }))
+        let settings = change.desktop_settings(&state)?;
+        self.call("thread-follower-update-thread-settings", json!({ "threadSettings": settings }))
             .await
     }
 
     /// 运行中插话。`restoreMessage` 不能为 null：owner 会读它的 cwd 与 context.commentAttachments。
     pub async fn steer(&self, text: &str, input: Vec<Value>, attachments: Vec<Value>) -> anyhow::Result<Value> {
-        let cwd = self
-            .state()
+        let state = self.state();
+        let cwd = state
+            .as_ref()
             .and_then(|state| state.get("cwd").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
+        let service_tier = state
+            .as_ref()
+            .and_then(|state| current_controls(state).get("serviceTier").and_then(Value::as_str).map(str::to_string));
         let id = uuid::Uuid::new_v4().to_string();
         self.call(
             "thread-follower-steer-turn",
@@ -236,7 +210,7 @@ impl Follower {
                     },
                 },
                 "attachments": attachments,
-                "serviceTier": null,
+                "serviceTier": service_tier,
             }),
         )
         .await
@@ -280,6 +254,12 @@ impl Follower {
             .await;
     }
 
+    pub(super) fn earlier(&self, before: &str) -> anyhow::Result<Value> {
+        let inner = self.lock();
+        let state = inner.state.as_ref().context("会话已关闭")?;
+        earlier_page(&turns_of(state), before)
+    }
+
     /// 给网页用的精简视图。
     pub fn view(&self) -> Value {
         let inner = self.lock();
@@ -290,21 +270,78 @@ impl Follower {
     }
 }
 
-/// 远程改会话设置的入参；没给的字段保持不变。`effort: Some(None)` 表示改回模型默认档位。
+/// 远程改会话设置的入参；没给的字段保持不变。`effort: Some(None)` 表示改回模型默认档位；
+/// `service_tier: Some(None)` 表示切回标准速度（关闭 Fast 模式）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsChange {
     pub model: Option<String>,
     pub effort: Option<Option<String>>,
+    pub service_tier: Option<Option<String>>,
     pub permission_mode: Option<String>,
     pub collaboration_mode: Option<String>,
 }
 
+/// 规范化服务档位：标准速度统一为 `None`，`priority` 归一到 `fast`。
+pub(super) fn normalize_service_tier(value: Option<&str>) -> Option<String> {
+    let raw = value?.trim();
+    match raw {
+        "" | "standard" | "default" => None,
+        "priority" | "fast" => Some("fast".to_string()),
+        "ultrafast" | "flex" => Some(raw.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
 impl SettingsChange {
+    /// 新版宿主管理器与旧版 follower 使用相同的权限预设与协作模式。
+    pub(super) fn desktop_settings(&self, state: &Value) -> anyhow::Result<Value> {
+        let current = current_controls(state);
+        let model = self.model.clone().or_else(|| current.get("model").and_then(Value::as_str).map(str::to_string));
+        let effort = match &self.effort {
+            Some(effort) => effort.clone(),
+            None => current.get("effort").and_then(Value::as_str).map(str::to_string),
+        };
+        let mut settings = serde_json::Map::new();
+        if let Some(model) = &self.model {
+            settings.insert("model".into(), json!(model));
+        }
+        if self.effort.is_some() {
+            settings.insert("effort".into(), json!(effort));
+        }
+        if let Some(service_tier) = &self.service_tier {
+            settings.insert("serviceTier".into(), json!(service_tier));
+        }
+        if let Some(mode) = &self.permission_mode {
+            let preset = permission_preset(mode).with_context(|| format!("未知的权限模式：{mode}"))?;
+            settings.insert("permissions".into(), json!(preset.profile));
+            settings.insert("approvalPolicy".into(), json!(preset.approval_policy));
+            settings.insert("approvalsReviewer".into(), json!(preset.reviewer));
+        }
+        let collaboration = self
+            .collaboration_mode
+            .clone()
+            .or_else(|| (self.model.is_some() || self.effort.is_some()).then(|| current.get("collaborationMode").and_then(Value::as_str).map(str::to_string)).flatten());
+        if let Some(mode) = collaboration {
+            if mode != "plan" && mode != "default" {
+                bail!("未知的协作模式：{mode}");
+            }
+            settings.insert(
+                "collaborationMode".into(),
+                json!({ "mode": mode, "settings": { "model": model, "reasoning_effort": effort, "developer_instructions": null } }),
+            );
+        }
+        if settings.is_empty() {
+            bail!("没有要改的设置");
+        }
+        Ok(Value::Object(settings))
+    }
+
     /// 当前设置里是否已经是改后的值。
     pub fn is_reflected_in(&self, controls: &Value) -> bool {
         let text = |key: &str| controls.get(key).and_then(Value::as_str);
         self.model.as_deref().is_none_or(|model| text("model") == Some(model))
             && self.effort.as_ref().is_none_or(|effort| text("effort") == effort.as_deref())
+            && self.service_tier.as_ref().is_none_or(|tier| text("serviceTier") == tier.as_deref())
             && self.permission_mode.as_deref().is_none_or(|mode| text("permissionMode") == Some(mode))
             && self.collaboration_mode.as_deref().is_none_or(|mode| text("collaborationMode") == Some(mode))
     }
@@ -323,9 +360,25 @@ impl SettingsChange {
             Some(Value::String(value)) if !value.trim().is_empty() => Some(Some(value.trim().to_string())),
             Some(other) => bail!("effort 无效：{other}"),
         };
+        let service_tier = match body.get("serviceTier") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(value)) => {
+                let normalized = match value.trim() {
+                    "" | "standard" | "default" => None,
+                    "priority" | "fast" => Some("fast".to_string()),
+                    "ultrafast" => Some("ultrafast".to_string()),
+                    "flex" => Some("flex".to_string()),
+                    other => bail!("serviceTier 无效：{other}"),
+                };
+                Some(normalized)
+            }
+            Some(other) => bail!("serviceTier 无效：{other}"),
+        };
         Ok(Self {
             model: text("model")?,
             effort,
+            service_tier,
             permission_mode: text("permissionMode")?,
             collaboration_mode: text("collaborationMode")?,
         })
@@ -373,7 +426,7 @@ pub fn permission_mode_of(settings: &Value) -> &'static str {
     }
 }
 
-/// 会话当前的模型、推理强度、权限模式、协作模式。
+/// 会话当前的模型、推理强度、速度档位（Fast）、权限模式、协作模式。
 pub fn current_controls(state: &Value) -> Value {
     let settings = state.get("latestThreadSettings").cloned().unwrap_or(Value::Null);
     let model = settings
@@ -385,9 +438,16 @@ pub fn current_controls(state: &Value) -> Value {
         .get("effort")
         .and_then(Value::as_str)
         .or_else(|| state.get("latestReasoningEffort").and_then(Value::as_str));
+    let service_tier = normalize_service_tier(
+        settings
+            .get("serviceTier")
+            .and_then(Value::as_str)
+            .or_else(|| state.get("latestServiceTier").and_then(Value::as_str)),
+    );
     json!({
         "model": model,
         "effort": effort,
+        "serviceTier": service_tier,
         "permissionMode": permission_mode_of(&settings),
         "collaborationMode": state.pointer("/latestCollaborationMode/mode").and_then(Value::as_str).unwrap_or("default"),
     })
@@ -458,22 +518,32 @@ pub fn turns_of(state: &Value) -> Vec<&Value> {
     state.get("turns").and_then(Value::as_array).map(|turns| turns.iter().collect()).unwrap_or_default()
 }
 
+/// 按轮次 ID 翻页：新消息追加不会挤乱位置；分叉或回退导致锚点消失时不拼接旧历史。
+pub(super) fn earlier_page(turns: &[&Value], before: &str) -> anyhow::Result<Value> {
+    let end = turns.iter().position(|t| t.get("turnId").or_else(|| t.get("id")).and_then(Value::as_str) == Some(before))
+        .context("会话历史已变化，请重新打开会话")?;
+    let start = end.saturating_sub(VIEW_TURN_LIMIT);
+    Ok(json!({
+        "truncatedTurns": start,
+        "turns": turns[start..end].iter().map(|turn| history_turn(turn)).collect::<Vec<_>>()
+    }))
+}
+
+pub(super) fn history_turn(turn: &Value) -> Value {
+    json!({
+        "turnId": turn.get("turnId").or_else(|| turn.get("id")),
+        "status": turn.get("status"),
+        "error": turn_error(turn.get("error")),
+        "startedAtMs": turn.get("turnStartedAtMs").and_then(Value::as_i64)
+            .or_else(|| turn.get("startedAt").and_then(Value::as_i64)?.checked_mul(1000)),
+        "items": turn.get("items").and_then(Value::as_array).map(|items| items.iter().map(view_item).collect::<Vec<_>>()).unwrap_or_default(),
+    })
+}
+
 pub fn build_view(thread_id: &str, state: &Value, revision: Option<u64>) -> Value {
     let turns = turns_of(state);
     let skip = turns.len().saturating_sub(VIEW_TURN_LIMIT);
-    let turns: Vec<Value> = turns
-        .into_iter()
-        .skip(skip)
-        .map(|turn| {
-            json!({
-                "turnId": turn.get("turnId"),
-                "status": turn.get("status"),
-                "error": turn_error(turn.get("error")),
-                "startedAtMs": turn.get("turnStartedAtMs"),
-                "items": turn.get("items").and_then(Value::as_array).map(|items| items.iter().map(view_item).collect::<Vec<_>>()).unwrap_or_default(),
-            })
-        })
-        .collect();
+    let turns: Vec<Value> = turns.into_iter().skip(skip).map(history_turn).collect();
     json!({
         "threadId": thread_id,
         "live": true,
@@ -492,7 +562,7 @@ pub fn build_view(thread_id: &str, state: &Value, revision: Option<u64>) -> Valu
 
 /// 侧车 `thread/read` 的结果转成同样的视图（会话没在桌面打开时用）。
 pub fn build_offline_view(thread: &Value) -> Value {
-    let turns = thread.get("turns").and_then(Value::as_array).cloned().unwrap_or_default();
+    let turns = turns_of(thread);
     let skip = turns.len().saturating_sub(VIEW_TURN_LIMIT);
     json!({
         "threadId": thread.get("id"),
@@ -502,13 +572,7 @@ pub fn build_offline_view(thread: &Value) -> Value {
         "model": thread.get("model"),
         "runtime": "notLoaded",
         "truncatedTurns": skip,
-        "turns": turns.iter().skip(skip).map(|turn| json!({
-            "turnId": turn.get("id"),
-            "status": turn.get("status"),
-            "error": turn_error(turn.get("error")),
-            "startedAtMs": turn.get("startedAt").and_then(Value::as_i64).map(|seconds| seconds * 1000),
-            "items": turn.get("items").and_then(Value::as_array).map(|items| items.iter().map(view_item).collect::<Vec<_>>()).unwrap_or_default(),
-        })).collect::<Vec<_>>(),
+        "turns": turns.into_iter().skip(skip).map(history_turn).collect::<Vec<_>>(),
         "requests": [],
     })
 }

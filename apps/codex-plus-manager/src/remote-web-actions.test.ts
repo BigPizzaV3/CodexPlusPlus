@@ -1,0 +1,361 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+
+const html = await readFile(new URL("../../../crates/codex-plus-core/assets/remote-control/index.html", import.meta.url), "utf8");
+const script = html.split("<script>")[1].split("</script>")[0];
+function section(start: string, end: string) {
+  const from = script.indexOf(start);
+  const to = script.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, start);
+  return script.slice(from, to);
+}
+const noop = () => {};
+const turns = (...ids: string[]) => ids.map(turnId => ({ turnId }));
+
+test("原生游标分页按 turnId 去重，实时窗口移动仍保留旧页，到 null 停止", async () => {
+  const state = { current: "t", view: { threadId: "t", earlierCursor: "a+b", turns: turns("3", "4"), truncatedTurns: 0 } };
+  const pages: { earlierCursor: string | null; turns: ReturnType<typeof turns>; truncatedTurns?: number }[] = [
+    { earlierCursor: "c/d", turns: turns("2", "3") },
+    { earlierCursor: null, turns: turns("1", "2") },
+  ];
+  const paths: string[] = [];
+  const history = new Function("state", "api", "applyView", "el", "toast", `
+    ${section("let olderTurns =", "let desktopNodes =")}
+    return {
+      button: () => earlierButton(state.view, {scrollHeight: 100, scrollTop: 0})[0],
+      update(view) { mergeHistory(state.view, view); state.view = view; },
+      ids: () => visibleTurns(state.view).map(t => t.turnId)
+    };
+  `)(state, async (_: string, path: string) => { paths.push(path); return pages.shift(); }, noop, () => ({}), assert.fail);
+  const pending = history.button().onclick();
+  history.update({ threadId: "t", earlierCursor: "new", turns: turns("4", "5"), truncatedTurns: 100 });
+  await pending;
+  assert.deepEqual(history.ids(), ["2", "3", "4", "5"]);
+  await history.button().onclick();
+  assert.deepEqual(paths, ["/threads/t/earlier?before=3&cursor=a%2Bb", "/threads/t/earlier?before=2&cursor=c%2Fd"]);
+  history.update({ threadId: "t", earlierCursor: "newer", turns: turns("3", "4", "5", "6"), truncatedTurns: 95 });
+  assert.deepEqual(history.ids(), ["1", "2", "3", "4", "5", "6"]);
+  assert.equal(history.button(), undefined);
+  state.current = "other";
+  history.update({ threadId: "other", earlierCursor: null, truncatedTurns: 99, turns: turns("8") });
+  assert.equal(history.button(), undefined);
+  history.update({ threadId: "other", truncatedTurns: 1, turns: turns("8") });
+  pages.push({ earlierCursor: null, turns: turns("7"), truncatedTurns: 0 });
+  await history.button().onclick();
+  assert.equal(paths.at(-1), "/threads/other/earlier?before=8");
+  assert.deepEqual(history.ids(), ["7", "8"]);
+});
+
+test("已读只发前台看到的版本，冲突不重放，也不覆盖列表更新", async () => {
+  const log = { clientHeight: 200, scrollHeight: 500, scrollTop: 0, addEventListener: noop };
+  const state = { current: "t", view: { threadId: "t", readState: { revision: "seen", unread: true } },
+    threads: [{ id: "t", readState: { revision: "newest", unread: true } }] };
+  const document = { hidden: true };
+  const posts: unknown[] = [];
+  const read = new Function("state", "api", "$", "document", "requestAnimationFrame", "toast", "renderThreads", `
+    const can = () => true, listActive = () => !document.hidden, styleNow = () => 'chat';
+    ${section("function nearBottom(", "let olderTurns =")}
+    return scheduleRead;
+  `)(state, async (_: string, path: string, body: unknown) => {
+    posts.push([path, body]);
+    if (posts.length === 1) throw Error("conflict");
+    return { revision: "next", unread: false };
+  }, (id: string) => id === "mSheetMask" ? null : log, document, (fn: () => void) => fn(), noop, noop);
+  read();
+  document.hidden = false;
+  read();
+  assert.equal(posts.length, 0);
+  log.scrollTop = 300;
+  read();
+  await Promise.resolve();
+  read();
+  assert.deepEqual(posts, [["/threads/t/read-state", { unread: false, revision: "seen" }]]);
+  state.view.readState.revision = "next";
+  read();
+  await Promise.resolve();
+  assert.equal(state.view.readState.unread, false);
+  assert.equal(state.threads[0].readState.unread, true);
+});
+
+test("全文搜索与归档条件随游标翻页，保留仅正文命中的结果并去重", async () => {
+  const paths: string[] = [];
+  const state = { threads: [], query: "路径 & +", archived: true };
+  const load = new Function("state", "api", "renderThreads", `
+    let searchTimer, changeRequest, changeTimer = 1, listRequest, nextCursor, paged, refreshPending;
+    const listActive = () => true;
+    ${section("async function loadThreads(", "const isRunning =")}
+    return loadThreads;
+  `)(state, async (_: string, path: string) => {
+    paths.push(path);
+    const one = { id: "one", snippet: "正文" };
+    return paths.length === 1 ? { threads: [one], nextCursor: "x+/" } : { threads: [one, { id: "two" }] };
+  }, noop);
+  await load();
+  await load(true);
+  assert.deepEqual(state.threads, [{ id: "one", snippet: "正文" }, { id: "two" }]);
+  assert.deepEqual(paths.map(path => Object.fromEntries(new URL(path, "http://localhost").searchParams)), [
+    { query: state.query, archived: "true" }, { query: state.query, archived: "true", cursor: "x+/" },
+  ]);
+});
+
+test("列表监听单飞，超时无变化不刷新，事件游标转义，失败回退慢轮询", async () => {
+  const paths: string[] = [];
+  let loads = 0, delay = 0;
+  const watch = new Function("api", "loadThreads", "setTimeout", "clearTimeout", "toast", `
+    const listActive = () => true;
+    let changeCursor, changeRequest, changeTimer, fallback = false;
+    ${section("async function watchChanges()", "function moreThreads()")}
+    return watchChanges;
+  `)(async (_: string, path: string) => {
+    paths.push(path);
+    if (paths.length === 3) throw Error("offline");
+    return { cursor: "x&y", changed: paths.length === 2 };
+  }, () => loads++, (_: unknown, ms: number) => { delay = ms; }, noop, noop);
+  await Promise.all([watch(), watch()]);
+  assert.equal(loads, 0);
+  await watch();
+  assert.deepEqual(paths, ["/changes", "/changes?since=x%26y"]);
+  assert.equal(loads, 1);
+  await watch();
+  assert.ok(delay >= 15000);
+});
+
+test("回退必须确认，绑定选中轮与最新轮，权限不足和过期快照都不发请求", async () => {
+  const state = { current: "t", view: { turns: turns("a", "b") } };
+  const calls: unknown[] = [];
+  let allowed = false, confirmed = false;
+  const action = new Function("state", "api", "can", "confirm", "toast", "loadThreads", "selectThread", `
+    ${section("const pendingActions =", "function openRevertSheet(")}
+    return threadAction;
+  `)(state, (...args: unknown[]) => { calls.push(args); return { ok: true }; }, () => allowed, () => confirmed, noop, noop, noop);
+  const payload = { beforeTurnId: "a", expectedLastTurnId: "b" };
+  await action("t", "revert", payload);
+  allowed = true;
+  await action("t", "revert", payload);
+  confirmed = true;
+  await action("t", "revert", { ...payload, expectedLastTurnId: "old" });
+  assert.equal(calls.length, 0);
+  await action("t", "revert", payload);
+  assert.deepEqual(calls, [["POST", "/threads/t/actions", { action: "revert", ...payload }]]);
+});
+
+test("聊天和 Codex 排版都不把待回答占位项标成已回答", () => {
+  const answered = new Function(`${section("function answeredQuestion(", "function pendingQuestion(")} return answeredQuestion;`)();
+  assert.equal(answered({ completed: false, answers: {} }), false);
+  assert.equal(answered({ completed: false, answers: { color: ["蓝色"] } }), false);
+  assert.equal(answered({ answers: {} }), false);
+  assert.equal(answered({ completed: true, answers: { color: ["蓝色"] } }), true);
+  assert.equal(answered({ answers: { color: ["蓝色"] } }), true);
+  assert.equal(answered({ type: "userInputResponse" }), true);
+  assert.equal(script.match(/if \(answeredQuestion\(item\)\)/g)?.length, 2);
+});
+
+test("异步提问选项只在运行中的最新一轮且未回答时出现", () => {
+  const ask = { type: "agentMessage", delivery: "async", questions: [{ options: ["苹果", "香蕉"] }] };
+  const activeTurn = { turnId: "t2", items: [ask] };
+  const state = { view: { runtime: "active", turns: [{ turnId: "t1", items: [ask] }, activeTurn] } };
+  const check = new Function("state", `
+    ${section("function pendingQuestion(", "function questionOptions(")}
+    return pendingQuestion;
+  `)(state);
+  assert.equal(check(state.view.turns[0], ask), false);
+  assert.equal(check(activeTurn, ask), true);
+  activeTurn.items.push({ type: "steeringUserMessage", text: "苹果" } as never);
+  assert.equal(check(activeTurn, ask), false);
+  activeTurn.items.pop();
+  state.view.runtime = "idle";
+  assert.equal(check(activeTurn, ask), false);
+});
+
+test("电脑控制、浏览器控制与系统权限审批解析出正确按钮与载荷", () => {
+  const describe = new Function(`
+    ${section("function describeExtraApproval(", "function renderRequest(")}
+    return describeExtraApproval;
+  `)();
+  const cu = describe({
+    method: "mcpServer/elicitation/request",
+    params: {
+      serverName: "cua_repl",
+      mode: "form",
+      message: "Allow click",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: {
+        connector_id: "computer-use",
+        tool_name: "click",
+        tool_params_display: [{ name: "app", value: "Finder" }],
+        persist: ["session", "always"],
+      },
+    },
+  });
+  assert.equal(cu.title, "请求使用电脑控制");
+  assert.deepEqual(cu.buttons.map((b: { label: string }) => b.label), ["仅本次同意", "本会话允许", "始终允许", "拒绝"]);
+  assert.deepEqual(cu.buttons[1].body, { response: { action: "accept", content: {}, _meta: { persist: "session" } } });
+  assert.deepEqual(cu.buttons[3].body, { response: { action: "decline", content: null } });
+
+  const urlForm = describe({
+    method: "mcpServer/elicitation/request",
+    params: { serverName: "browser_use", mode: "url", url: "https://example.com", message: "Sign in" },
+  });
+  assert.equal(urlForm.title, "请求使用浏览器控制");
+  assert.deepEqual(urlForm.buttons.map((b: { label: string }) => b.label), ["拒绝"]);
+
+  const perm = describe({
+    method: "item/permissions/requestApproval",
+    params: { reason: "需要联网", permissions: { network: { enabled: true } } },
+  });
+  assert.equal(perm.title, "请求额外系统权限");
+  assert.deepEqual(perm.buttons[0].body, { response: { permissions: { network: { enabled: true } }, scope: "turn" } });
+  assert.deepEqual(perm.buttons[2].body, { response: { permissions: {}, scope: "turn" } });
+});
+
+test("助手内联指令拆分与 Markdown 渲染正确处理粗体、斜体、代码块且不执行 HTML", () => {
+  type FakeNode = { tag: string; className: string; children: (string | FakeNode)[]; href?: string; target?: string; rel?: string; append: (...items: (string | FakeNode)[]) => void };
+  const el = (tag: string, className = "", text?: string): FakeNode => {
+    const node: FakeNode = { tag, className, children: text ? [text] : [], append(...items) { this.children.push(...items); } };
+    return node;
+  };
+  const fakeDoc = { createElement: (tag: string) => el(tag) };
+  const helpers = new Function("el", "document", `
+    ${section("function splitAgentDirectives(", "function shownCommand(")}
+    return { splitAgentDirectives, markdown };
+  `)(el, fakeDoc);
+
+  assert.deepEqual(helpers.splitAgentDirectives('::browser-complete{title="发现 Mac 处于锁屏状态"}'), [
+    { kind: "directive", name: "browser-complete", title: "发现 Mac 处于锁屏状态" },
+  ]);
+  assert.deepEqual(helpers.splitAgentDirectives('::browser-complete{title="已读取 \\"计算器\\""}\n\n结果是 **122,877**'), [
+    { kind: "directive", name: "browser-complete", title: '已读取 "计算器"' },
+    { kind: "text", text: "结果是 **122,877**" },
+  ]);
+  assert.deepEqual(helpers.splitAgentDirectives('```\n::browser-complete{title="示例"}\n```'), [
+    { kind: "text", text: '```\n::browser-complete{title="示例"}\n```' },
+  ]);
+  assert.deepEqual(helpers.splitAgentDirectives('::internal-flag{id="1"}'), [
+    { kind: "directive", name: "internal-flag", title: "" },
+  ]);
+
+  const bubble = helpers.markdown('123 * 999 = **122,877**，*注意* ~~旧值~~ `cmd` <script>x</script>');
+  assert.equal(bubble.className, "cx-agent");
+  assert.equal(bubble.children.length, 1);
+  const p = bubble.children[0] as FakeNode;
+  assert.equal(p.tag, "p");
+  assert.equal(p.children[0], "123 * 999 = ");
+  assert.deepEqual((p.children[1] as FakeNode).tag, "strong");
+  assert.deepEqual((p.children[1] as FakeNode).children, ["122,877"]);
+  assert.deepEqual((p.children[3] as FakeNode).tag, "em");
+  assert.deepEqual((p.children[3] as FakeNode).children, ["注意"]);
+  assert.deepEqual((p.children[5] as FakeNode).tag, "del");
+  assert.deepEqual((p.children[5] as FakeNode).children, ["旧值"]);
+  assert.deepEqual((p.children[7] as FakeNode).tag, "code");
+  assert.deepEqual((p.children[7] as FakeNode).children, ["cmd"]);
+  assert.equal(p.children[8], " <script>x</script>");
+});
+
+test("移动端助手头像 SVG 具备显式尺寸且无重复 stroke-width 属性", () => {
+  assert.match(html, /\.m-msg\s+\.who\s+svg\s*\{[^}]*width:\s*\d+px[^}]*height:\s*\d+px/);
+  const iconSection = section("const svg =", "// 附件：");
+  const icon = new Function(`${iconSection}; return ICON;`)();
+  assert.match(icon.bot, /width="24"\s+height="24"/);
+  assert.equal((icon.bot.match(/stroke-width=/g) || []).length, 1);
+  assert.equal((icon.send.match(/stroke-width=/g) || []).length, 1);
+});
+
+test("Markdown 本地图片支持尖括号路径与普通路径并经会话图片接口加载，行内代码与外链不越权", () => {
+  type FakeNode = {
+    tag: string; className: string; children: (string | FakeNode)[];
+    src?: string; alt?: string; href?: string; target?: string; rel?: string; loading?: string;
+    onclick?: (event?: { stopPropagation?: () => void }) => void;
+    append: (...items: (string | FakeNode)[]) => void;
+  };
+  const el = (tag: string, className = "", text?: string): FakeNode => {
+    const node: FakeNode = { tag, className, children: text ? [text] : [], append(...items) { this.children.push(...items); } };
+    return node;
+  };
+  const opened: string[] = [];
+  const helpers = new Function("el", "document", "state", "token", "m", `
+    ${section("function splitAgentDirectives(", "function shownCommand(")}
+    return { markdown };
+  `)(el, { createElement: (tag: string) => el(tag) }, { current: "tid-1", view: { threadId: "tid-1" } }, "tok+1", {
+    openViewer: (src: string) => opened.push(src),
+  });
+
+  const md = [
+    "可以了，计算结果是 **123 × 999 = 122,877**。",
+    "",
+    "![计算器截图](</Users/huangmo/Desktop/鹈鹕/计算器-123×999.jpg>)",
+    "",
+    '![桌面图](/tmp/shot.png "标题") `![代码里](/tmp/code.png)` ![外链](https://example.com/a.png)',
+  ].join("\n");
+  const root = helpers.markdown(md);
+  assert.equal(root.children.length, 3);
+
+  const imgP = root.children[1] as FakeNode;
+  assert.equal(imgP.children.length, 1);
+  const img = imgP.children[0] as FakeNode;
+  assert.equal(img.tag, "img");
+  assert.equal(img.className, "md-img");
+  assert.equal(img.alt, "计算器截图");
+  assert.equal(
+    img.src,
+    `/api/threads/tid-1/image?path=${encodeURIComponent("/Users/huangmo/Desktop/鹈鹕/计算器-123×999.jpg")}&token=tok%2B1`,
+  );
+  img.onclick?.({ stopPropagation: noop });
+  assert.deepEqual(opened, [img.src]);
+
+  const mixedP = root.children[2] as FakeNode;
+  const img2 = mixedP.children[0] as FakeNode;
+  assert.equal(img2.tag, "img");
+  assert.equal(img2.src, `/api/threads/tid-1/image?path=${encodeURIComponent("/tmp/shot.png")}&token=tok%2B1`);
+  const code = mixedP.children[2] as FakeNode;
+  assert.equal(code.tag, "code");
+  assert.deepEqual(code.children, ["![代码里](/tmp/code.png)"]);
+  const extLink = mixedP.children[4] as FakeNode;
+  assert.equal(extLink.tag, "a");
+  assert.equal(extLink.href, "https://example.com/a.png");
+});
+
+test("定时会话 RRULE 格式化与表单构建往返一致", () => {
+  const auto = new Function(`
+    ${section("const autoDayNames =", "function formatAutoTime(")}
+    return { formatRrule, parseRruleForm, buildRruleFromForm };
+  `)();
+  assert.equal(auto.formatRrule("FREQ=MINUTELY;INTERVAL=30"), "每 30 分钟");
+  assert.equal(auto.formatRrule("FREQ=HOURLY;INTERVAL=1;BYMINUTE=0"), "每小时");
+  assert.equal(auto.formatRrule("FREQ=DAILY;BYHOUR=9;BYMINUTE=5"), "每天 09:05");
+  assert.equal(auto.formatRrule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=30"), "工作日 08:30");
+  assert.equal(auto.formatRrule("FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=20;BYMINUTE=0"), "每周一、三 20:00");
+
+  const parsed = auto.parseRruleForm("FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=20;BYMINUTE=15");
+  assert.equal(parsed.preset, "weekly");
+  assert.equal(parsed.time, "20:15");
+  assert.deepEqual(parsed.days, ["MO", "WE"]);
+  assert.equal(auto.buildRruleFromForm(parsed), "FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=20;BYMINUTE=15");
+});
+
+test("推理强度滑块 Max/Persistent 档位判定与 Fast 模式切换逻辑正确", () => {
+  const ps = new Function(`
+    ${section("const PS_INFINITY_PATH =", "function mountMaxFillShader(")}
+    return { isOrbitEffortLevel, isMaxEffortLevel, psMetaballLensPath, normalizeServiceTier, isFastTier, serviceTierLabel, nextServiceTierForModel };
+  `)();
+  assert.equal(ps.isOrbitEffortLevel("persistent"), true);
+  assert.equal(ps.isOrbitEffortLevel("xhigh"), false);
+  assert.equal(ps.isMaxEffortLevel("persistent", 4, 5), false);
+  assert.equal(ps.isMaxEffortLevel("xhigh", 3, 4), true);
+  assert.equal(ps.isMaxEffortLevel("high", 2, 4), false);
+  assert.equal(ps.isMaxEffortLevel("high", 2, 3), false);
+  assert.equal(ps.isMaxEffortLevel("ultra", 1, 2), true);
+  assert.match(ps.psMetaballLensPath(35, 0), /^M-35 /);
+  assert.match(ps.psMetaballLensPath(18, 0), /A/);
+
+  assert.equal(ps.normalizeServiceTier("priority"), "fast");
+  assert.equal(ps.normalizeServiceTier("standard"), null);
+  assert.equal(ps.isFastTier("fast"), true);
+  assert.equal(ps.isFastTier("ultrafast"), true);
+  assert.equal(ps.isFastTier(null), false);
+
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: [] }, null), "fast");
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: [] }, "fast"), null);
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: [{ id: "fast" }, { id: "ultrafast" }] }, "fast"), "ultrafast");
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: [{ id: "fast" }, { id: "ultrafast" }] }, "ultrafast"), null);
+});

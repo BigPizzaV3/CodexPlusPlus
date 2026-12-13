@@ -1,0 +1,492 @@
+  // 远控只接本机的新版桌面管理器。不挂到 window.codexPlus，不接受外部 RPC 方法名。
+  // 只有尚未派发时才能返回 unavailable；一旦进入操作，出错也不能让后台再写一次。
+  async function codexPlusRemoteSession(action, params) {
+    let client;
+    try {
+      if (!codexPlusInjectionStillCurrent() || !(await codexRspackRuntime())) return { unavailable: true };
+      client = await codexPlusAppServerClient("local");
+      // RPC stub 上的 hostId 也是代理，必须调用方法核对，不能直接和字符串比较。
+      if (await client.getHostId() !== "local") return { unavailable: true };
+    } catch {
+      return { unavailable: true };
+    }
+    const value = await codexPlusDesktopSessionAction(client, action, params);
+    return { value: value ?? null };
+  }
+
+  // 通知只用来唤醒读取。短租约到期后重取一次快照，以覆盖换窗口、漏帧和审批状态变化。
+  async function codexPlusWaitForDesktopChange(client, threadId, active) {
+    let timer, subscription, handle;
+    const event = Promise.withResolvers();
+    const wake = () => event.resolve(true);
+    try {
+      timer = setTimeout(() => event.resolve(false), active ? 450 : 2400);
+      subscription = client.subscribe({ type: "notification", key: { hostId: "local", threadId },
+        methods: ["turn/started", "turn/completed", "thread/status/changed", "thread/settings/updated",
+          "item/started", "item/completed", "item/agentMessage/delta", "item/commandExecution/outputDelta",
+          "serverRequest/resolved", "thread/tokenUsage/updated", "thread/name/updated", "thread/readState/changed", "thread/reverted"],
+        listener: ({ params }) => { if (params?.threadId === threadId) wake(); },
+      });
+      handle = await subscription;
+      return await event.promise;
+    } finally {
+      clearTimeout(timer);
+      handle?.[Symbol.dispose]?.();
+      subscription?.[Symbol.dispose]?.();
+    }
+  }
+
+  async function codexPlusRemoteReadThread(client, threadId, includeTurns) {
+    try {
+      return (await client.sendRequest("thread/read", { threadId, includeTurns })).thread;
+    } catch (error) {
+      if (!includeTurns || !/includeTurns is unavailable before first user message/.test(String(error))) throw error;
+      return codexPlusRemoteReadThread(client, threadId, false);
+    }
+  }
+
+  async function codexPlusRemoteConversation(client, threadId) {
+    const state = await client.getConversation(threadId);
+    if (state && (state.id !== threadId || state.hostId !== "local" || state.threadAccess === "shared")) {
+      throw Error("不是本机可操作的会话");
+    }
+    return state;
+  }
+
+  // thread/read 能补齐不在窗口缓存里的历史，但尚未完成的助手增量只在管理器中。
+  async function codexPlusDesktopSessionState(client, { threadId, before, cursor, wait, active, limit, idleStamp }) {
+    const notified = wait && await codexPlusWaitForDesktopChange(client, threadId, active);
+    const state = await codexPlusRemoteConversation(client, threadId);
+    const live = !before && state?.threadRuntimeStatus?.type === "active";
+    // 空闲窗口不必每次心跳都从磁盘读全部历史。戳仅用于本机去重，定期强制重读。
+    const stamp = !live && state && !state.requests?.length ? JSON.stringify([state.updatedAt, state.title,
+      state.turnHistory?.generation, state.threadRuntimeStatus?.type, state.latestModel, state.latestReasoningEffort,
+      state.latestThreadSettings?.serviceTier ?? state.latestServiceTier ?? null]) : null;
+    if (wait && !notified && !active && stamp && idleStamp === stamp) return { unchanged: true };
+    const cached = live ? await client.getLoadedConversationHistory(threadId) : null;
+    // 流式期间只取尾部；历史不完整时，由 Rust 沿用上一次快照中不重叠的前缀。
+    const tailOnly = !!(wait && live && active && cached?.turns?.at(-1)?.status === "inProgress");
+    if (before && cursor) return codexPlusRemoteTurns(client, threadId, before, cursor, limit);
+    const header = tailOnly ? null : await client.sendRequest("thread/read", { threadId, includeTurns: false });
+    const thread = header?.thread;
+    if (!tailOnly && (thread?.id !== threadId || thread?.ephemeral)) throw Error("找不到这个会话");
+    let page = null;
+    if (!tailOnly && !before && thread.historyMode) {
+      try {
+        page = await codexPlusRemoteTurns(client, threadId, null, null, limit);
+      } catch (error) {
+        if (!/unknown variant|method not found|not supported|unrecognized/i.test(String(error))) throw error;
+      }
+    }
+    // 旧客户端和不支持 turns/list 的桌面仍可按轮次 ID 翻页。
+    let turns = tailOnly ? [] : page?.turns ?? (thread.turns?.length ? thread.turns : (await codexPlusRemoteReadThread(client, threadId, true)).turns ?? []);
+    if (cached?.turns?.length) {
+      const last = cached.turns.at(-1);
+      const index = turns.findIndex(t => t.id === last.turnId);
+      if (tailOnly) turns = [last];
+      else if (index >= 0 && turns[index].status === "inProgress" && last.status === "inProgress") turns = [...turns.slice(0, index), last, ...turns.slice(index + 1)];
+      else if (index < 0 && last.status === "inProgress") turns = [...turns, last];
+    }
+    if (before) {
+      const end = turns.findIndex(t => (t.turnId ?? t.id) === before);
+      if (end < 0) throw Error("会话历史已变化，请重新打开会话");
+      const start = Math.max(0, end - limit);
+      return { truncatedTurns: start, turns: turns.slice(start, end) };
+    }
+    const settings = state?.latestThreadSettings;
+    const status = thread?.status?.type === "active" ? thread.status : state?.threadRuntimeStatus ?? thread?.status;
+    return {
+      threadId, title: state?.title || thread?.name || thread?.preview || "", cwd: state?.cwd ?? thread?.cwd,
+      latestModel: settings?.model ?? state?.latestModel ?? thread?.model,
+      latestReasoningEffort: state?.latestReasoningEffort ?? thread?.reasoningEffort,
+      latestServiceTier: settings?.serviceTier ?? state?.latestServiceTier ?? thread?.serviceTier ?? null,
+      latestCollaborationMode: settings?.collaborationMode ?? state?.latestCollaborationMode,
+      latestThreadSettings: settings, latestTokenUsageInfo: state?.latestTokenUsageInfo,
+      threadRuntimeStatus: status, requests: state?.requests || [],
+      readState: header?.readState, earlierCursor: page?.earlierCursor,
+      tailOnly, idleStamp: stamp, truncatedTurns: (page?.truncatedTurns ?? 0) + Math.max(0, turns.length - limit),
+      turns: turns.slice(-limit).map(t => ({ turnId: t.turnId ?? t.id, status: t.status, error: t.error,
+        turnStartedAtMs: t.turnStartedAtMs ?? (t.startedAt == null ? null : t.startedAt * 1000), items: t.items || [] })),
+    };
+  }
+
+  // 仅管理器读取。只返回本机正在等待的应用确认卡，不传会话正文、表单或其他 MCP 的请求。
+  // 页面重建会清空临时编号。重新列举和回复串行，提交前还要核对原会话和原请求。
+  let cuPendingCards = new Map();
+  let cuPendingOperation = Promise.resolve();
+  // 结果不明确的请求保留手动入口，不自动重试。
+  const cuAttempted = new Set();
+  const cuAppTools = new Set(["get_app_state", "click", "scroll", "drag", "press_key", "type_text", "paste", "select_text", "set_value", "perform_secondary_action"]);
+
+  function cuAppRequest(state, request) {
+    const p = request?.params, meta = p?._meta;
+    if (!state || state.hostId !== "local" || state.threadAccess === "shared" || request?.completed
+        || request?.method !== "mcpServer/elicitation/request" || request.id == null
+        || p?.threadId !== state.id || p.serverName !== "cua_repl" || p.mode !== "form"
+        || meta?.connector_id !== "computer-use" || meta.codex_approval_kind !== "mcp_tool_call"
+        || !Array.isArray(meta.persist) || !meta.persist.includes("session")
+        || !p.requestedSchema || Object.keys(p.requestedSchema.properties ?? {}).length || p.requestedSchema.required?.length) return null;
+    const bundleId = meta.tool_params?.app;
+    if (typeof bundleId !== "string" || !bundleId.trim() || !p.turnId) return null;
+    const label = meta.tool_params_display?.find?.(item => item.name === "app")?.value;
+    const card = {
+      app: typeof label === "string" && label.trim() ? label.trim() : bundleId,
+      bundleId, title: state.title?.trim() || "",
+      warning: typeof meta.subtitle === "string" ? meta.subtitle : "",
+      highRisk: meta.riskLevel === "high", canAlways: meta.persist.includes("always"),
+      // 额外确认、风险未识别、带警告或需要用户输入的请求始终保留给用户。
+      autoEligible: meta.riskLevel === "low" && !meta.subtitle && !meta.codex_request_type
+        && cuAppTools.has(meta.tool_name) && Object.keys(meta.tool_params).length === 1
+        && !p.requestedSchema.oneOf && !p.requestedSchema.anyOf && !p.requestedSchema.allOf,
+    };
+    const key = JSON.stringify([state.id, request.id, p.turnId, meta.callId, meta.tool_name, card.bundleId,
+      card.app, card.warning, card.highRisk, card.canAlways, card.autoEligible]);
+    return { key, card, threadId: state.id, requestId: request.id };
+  }
+
+  async function cuReadPending(client) {
+    const ids = new Set(), cursors = new Set();
+    let cursor = null;
+    do {
+      const page = await client.sendRequest("thread/loaded/list", { cursor, limit: 100 });
+      if (!Array.isArray(page?.data) || cursors.has(page.nextCursor) || cursors.size >= 100) throw Error("无法读取已加载的会话");
+      for (const id of page.data) if (typeof id === "string" && id) ids.add(id);
+      cursor = page.nextCursor;
+      cursors.add(cursor);
+    } while (cursor);
+    const next = new Map(), list = [...ids];
+    for (let i = 0; i < list.length; i += 4) {
+      const batch = list.slice(i, i + 4);
+      const states = await Promise.all(batch.map(id => client.getConversation(id)));
+      for (const [index, state] of states.entries()) {
+        if (state?.id !== batch[index]) continue;
+        for (const req of state.requests ?? []) {
+          const item = cuAppRequest(state, req);
+          if (!item) continue;
+          const previous = cuPendingCards.get(item.key);
+          item.id = previous?.id ?? crypto.randomUUID();
+          // 新会话的缓存可能还没标题。只为有审批的会话取标题，不拿首条提示词代替。
+          if (!item.card.title) {
+            item.card.title = previous?.card.title || "";
+            if (!item.card.title) {
+              const header = await codexPlusRemoteReadThread(client, state.id, false).catch(() => null);
+              item.card.title = (header?.id === state.id && header?.name?.trim()) || `#${state.id.slice(-8)}`;
+            }
+          }
+          item.card.title = item.card.title.slice(0, 160);
+          next.set(item.key, item);
+        }
+      }
+    }
+    cuPendingCards = next;
+    for (const key of cuAttempted) if (!next.has(key)) cuAttempted.delete(key);
+    return [...next.values()].map(({ id, key, card }) => ({ id, ...card, autoEligible: card.autoEligible && !cuAttempted.has(key) }));
+  }
+
+  async function cuReplyPending(client, { id, decision, bundleId }, automatic) {
+    const item = [...cuPendingCards.values()].find(entry => entry.id === id);
+    if (!item) return { stale: true };
+    const state = await codexPlusRemoteConversation(client, item.threadId);
+    const request = state?.requests?.find(req => req.id === item.requestId);
+    const current = cuAppRequest(state, request);
+    if (!current || current.key !== item.key || !codexPlusInjectionStillCurrent()) {
+      cuPendingCards.delete(item.key);
+      return { stale: true };
+    }
+    if (automatic) {
+      if (!current.card.autoEligible || current.card.bundleId !== bundleId || cuAttempted.has(item.key)) return { stale: true };
+      decision = "session";
+    }
+    if (!["decline", "session", "always"].includes(decision) || (decision === "always" && !current.card.canAlways)) {
+      throw Error("该请求不支持此授权范围");
+    }
+    const reply = decision === "decline" ? { action: "decline", content: null }
+      : { action: "accept", content: {}, _meta: { persist: decision } };
+    cuPendingCards.delete(item.key);
+    cuAttempted.add(item.key);
+    await client.replyWithMcpServerElicitationResponse(item.threadId, item.requestId, reply);
+    return { ok: true };
+  }
+
+  function cuPendingAction(client, action, params) {
+    const operation = cuPendingOperation.then(() => {
+      if (!codexPlusInjectionStillCurrent()) throw Error("桌面会话已更新");
+      return action === "cuPending" ? cuReadPending(client) : cuReplyPending(client, params, action === "cuAutoSession");
+    });
+    cuPendingOperation = operation.catch(() => {});
+    return operation;
+  }
+
+  async function codexPlusLocalAutomationsService() {
+    const runtime = await codexRspackRuntime();
+    if (!runtime?.c) return null;
+    for (const entry of Object.values(runtime.c)) {
+      const mod = entry?.exports;
+      if (mod && typeof mod === "object" && Object.hasOwn(mod, "appServices") && Object.hasOwn(mod, "setAppServices")) {
+        const svc = mod.appServices?.localAutomations;
+        if (svc && typeof svc.list === "function") return svc;
+      }
+    }
+    return null;
+  }
+
+  function codexPlusFormatAutomation(item, unreadCounts) {
+    if (!item || typeof item !== "object") return null;
+    const cwds = Array.isArray(item.cwds) ? item.cwds.filter(v => typeof v === "string" && v) : [];
+    const targetProjectId = item.target?.type === "project" ? item.target.projectId : (item.projectId ?? null);
+    return {
+      id: item.id,
+      kind: item.kind === "heartbeat" ? "heartbeat" : "cron",
+      name: String(item.name || ""),
+      prompt: String(item.prompt || ""),
+      status: item.status === "PAUSED" ? "PAUSED" : "ACTIVE",
+      rrule: String(item.rrule || ""),
+      cwds,
+      projectId: targetProjectId,
+      model: item.model ?? null,
+      reasoningEffort: item.reasoningEffort ?? null,
+      targetThreadId: item.targetThreadId ?? null,
+      executionEnvironment: item.executionEnvironment ?? null,
+      autoArchive: item.autoArchive === true,
+      nextRunAt: item.nextRunAt ?? null,
+      lastRunAt: item.lastRunAt ?? null,
+      createdAt: item.createdAt ?? null,
+      updatedAt: item.updatedAt ?? null,
+      unreadCount: Number(unreadCounts?.[item.id] ?? 0) || 0,
+    };
+  }
+
+  function codexPlusFormatAutomationRun(run) {
+    if (!run || typeof run !== "object") return null;
+    return {
+      threadId: run.threadId ?? run.thread_id ?? null,
+      automationId: run.automationId ?? run.automation_id ?? null,
+      status: String(run.status || ""),
+      title: String(run.inboxTitle || run.threadTitle || run.title || ""),
+      description: String(run.description || ""),
+      cwd: run.sourceCwd ?? run.source_cwd ?? null,
+      createdAt: run.createdAt ?? run.created_at ?? null,
+      readAt: run.readAt ?? run.read_at ?? null,
+    };
+  }
+
+  async function codexPlusResolveAutomationModel(client, requested) {
+    const chosen = typeof requested === "string" ? requested.trim() : "";
+    if (chosen) return chosen;
+    try {
+      const page = await client.sendRequest("model/list", { cursor: null, includeHidden: false, limit: 100 });
+      const list = Array.isArray(page?.data) ? page.data : [];
+      const fallback = list.find(m => m?.isDefault) || list[0];
+      return fallback?.model || fallback?.id || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function codexPlusRemoteAutomations(client, params) {
+    const svc = await codexPlusLocalAutomationsService();
+    const op = String(params?.op || "list");
+    if (!svc) {
+      if (op === "list") return { available: false, items: [], runs: [] };
+      throw Error("当前 Codex 桌面未开启本地定时任务服务");
+    }
+    if (op === "list") {
+      const listed = await svc.list();
+      const hist = typeof svc.readHistory === "function" ? await svc.readHistory({ limit: 50 }).catch(() => null) : null;
+      const unreadCounts = hist?.unreadRunCounts || {};
+      const items = (Array.isArray(listed?.items) ? listed.items : [])
+        .map(item => codexPlusFormatAutomation(item, unreadCounts))
+        .filter(Boolean);
+      const runs = (Array.isArray(hist?.items) ? hist.items : [])
+        .map(codexPlusFormatAutomationRun)
+        .filter(run => run && run.threadId);
+      return { available: true, items, runs };
+    }
+    if (op === "create") {
+      const name = String(params.name || "").trim();
+      const prompt = String(params.prompt || "").trim();
+      const rrule = String(params.rrule || "").trim();
+      if (!name) throw Error("请填写任务名称");
+      if (!prompt) throw Error("请填写提示词");
+      if (!rrule) throw Error("请填写定时规则");
+      const kind = params.kind === "heartbeat" ? "heartbeat" : "cron";
+      let payload;
+      if (kind === "heartbeat") {
+        const targetThreadId = String(params.targetThreadId || "").trim();
+        if (!targetThreadId) throw Error("缺少目标会话 ID");
+        payload = { kind: "heartbeat", name, prompt, rrule, status: "ACTIVE", targetThreadId, model: null, reasoningEffort: null };
+      } else {
+        const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : null;
+        const model = await codexPlusResolveAutomationModel(client, params.model);
+        if (!model) throw Error("无法确定默认模型，请先在设置中指定模型");
+        const reasoningEffort = typeof params.reasoningEffort === "string" && params.reasoningEffort.trim() ? params.reasoningEffort.trim() : null;
+        payload = {
+          kind: "cron",
+          name,
+          prompt,
+          rrule,
+          status: "ACTIVE",
+          cwds: cwd ? [cwd] : [],
+          projectId: null,
+          executionEnvironment: "local",
+          localEnvironmentConfigPath: null,
+          pluginTemplateId: null,
+          autoArchive: false,
+          model,
+          reasoningEffort,
+        };
+      }
+      const created = await svc.create(payload);
+      return { item: codexPlusFormatAutomation(created?.item ?? created, {}) };
+    }
+    const id = String(params.id || "").trim();
+    if (!id) throw Error("缺少定时任务 ID");
+    if (op === "delete") {
+      await svc.delete({ id });
+      return { ok: true };
+    }
+    if (op === "runNow") {
+      await svc.runNow({ id });
+      return { ok: true };
+    }
+    if (op === "update" || op === "toggle") {
+      const listed = await svc.list();
+      const existing = (Array.isArray(listed?.items) ? listed.items : []).find(item => item?.id === id);
+      if (!existing) throw Error("找不到这个定时任务");
+      const nextStatus = params.status === "PAUSED" ? "PAUSED" : params.status === "ACTIVE" ? "ACTIVE" : (existing.status === "PAUSED" ? "PAUSED" : "ACTIVE");
+      const nextName = typeof params.name === "string" && params.name.trim() ? params.name.trim() : existing.name;
+      const nextPrompt = typeof params.prompt === "string" && params.prompt.trim() ? params.prompt.trim() : existing.prompt;
+      const nextRrule = typeof params.rrule === "string" && params.rrule.trim() ? params.rrule.trim() : existing.rrule;
+      let payload;
+      if (existing.kind === "heartbeat") {
+        payload = {
+          id: existing.id,
+          kind: "heartbeat",
+          name: nextName,
+          prompt: nextPrompt,
+          status: nextStatus,
+          targetThreadId: existing.targetThreadId,
+          model: null,
+          reasoningEffort: null,
+          notificationPolicy: existing.notificationPolicy ?? null,
+          rrule: nextRrule,
+        };
+      } else {
+        const nextCwds = typeof params.cwd === "string"
+          ? (params.cwd.trim() ? [params.cwd.trim()] : [])
+          : (Array.isArray(existing.cwds) ? existing.cwds : []);
+        const nextModel = typeof params.model === "string" && params.model.trim() ? params.model.trim() : existing.model;
+        const nextEffort = params.reasoningEffort !== undefined
+          ? (typeof params.reasoningEffort === "string" && params.reasoningEffort.trim() ? params.reasoningEffort.trim() : null)
+          : (existing.reasoningEffort ?? null);
+        const existingProjectId = existing.target?.type === "project" ? existing.target.projectId : (existing.projectId ?? null);
+        payload = {
+          id: existing.id,
+          kind: "cron",
+          autoArchive: existing.autoArchive === true,
+          name: nextName,
+          prompt: nextPrompt,
+          status: nextStatus,
+          cwds: nextCwds,
+          projectId: typeof params.cwd === "string" ? null : existingProjectId,
+          executionEnvironment: existing.executionEnvironment ?? "local",
+          localEnvironmentConfigPath: existing.localEnvironmentConfigPath ?? null,
+          model: nextModel,
+          reasoningEffort: nextEffort,
+          notificationPolicy: existing.notificationPolicy ?? null,
+          rrule: nextRrule,
+        };
+      }
+      const updated = await svc.update(payload);
+      return { item: codexPlusFormatAutomation(updated?.item ?? updated, {}) };
+    }
+    throw Error(`不支持的定时任务操作：${op}`);
+  }
+
+  async function codexPlusDesktopSessionAction(client, action, params) {
+    const { threadId } = params;
+    switch (action) {
+      case "probe": return true;
+      case "automations": return codexPlusRemoteAutomations(client, params);
+      case "cuPending":
+      case "cuAutoSession":
+      case "cuReply": return cuPendingAction(client, action, params);
+      case "list": return client.sendRequest(params.searchTerm && params.titleSearch !== true ? "thread/search" : "thread/list", {
+        limit: 50, cursor: params.cursor ?? null, archived: params.archived === true,
+        ...(params.searchTerm ? { searchTerm: params.searchTerm } : {}),
+      });
+      case "operation": return codexPlusRemoteOperation(client, params);
+      case "directories": return client.sendRequest("fs/readDirectory", { path: params.path });
+      case "changes": return codexPlusIndexChanges(client, params.since);
+      case "projects": {
+        const projects = [], cursors = new Set();
+        let cursor = null;
+        do {
+          const page = await client.sendRequest("project/list", { cursor, limit: 100 });
+          if (!Array.isArray(page?.data)) throw Error("桌面项目列表响应无效");
+          projects.push(...page.data);
+          cursor = page.nextCursor;
+          if (cursors.has(cursor) || projects.length > 10000) throw Error("桌面项目列表分页异常");
+          cursors.add(cursor);
+        } while (cursor);
+        return projects;
+      }
+      case "models": return client.sendRequest("model/list", { cursor: null, includeHidden: false, limit: 100 });
+      case "modes": return client.sendRequest("collaborationMode/list", {});
+      case "create": {
+        const { thread } = await client.sendRequest("thread/start", {
+          historyMode: "paginated", ...(params.cwd ? { cwd: params.cwd } : {}), ...(params.projectId ? { projectId: params.projectId } : {}),
+        });
+        if (!thread?.id) throw Error("桌面未确认新会话 ID，请刷新会话列表");
+        if (params.projectId && thread.projectId !== params.projectId) throw Error("桌面未确认新会话的项目归属");
+        await client.sendRequest("thread/name/set", { threadId: thread.id, name: params.name });
+        return thread.id;
+      }
+      case "view": return codexPlusDesktopSessionState(client, params);
+    }
+    if (!["send", "interrupt", "settings", "respond"].includes(action)) throw Error("不支持的远控操作");
+    const state = await codexPlusRemoteConversation(client, threadId);
+    if (action === "respond") {
+      const req = state?.requests?.find(request => request.id === params.requestId);
+      if (!req || (req.params?.threadId && req.params.threadId !== threadId)) throw Error("此请求已被处理或不属于该会话");
+      const { decision, answers, response } = params.body;
+      if ((req.method === "item/commandExecution/requestApproval" || req.method === "item/fileChange/requestApproval") && decision == null) throw Error("缺少审批决定");
+      if (req.method === "item/tool/requestUserInput" && !answers) throw Error("缺少回答");
+      if ((req.method === "item/permissions/requestApproval" || req.method === "mcpServer/elicitation/request") && !response) throw Error("缺少响应");
+      switch (req.method) {
+        case "item/commandExecution/requestApproval": await client.replyWithCommandExecutionApprovalDecision(threadId, req.id, decision); break;
+        case "item/fileChange/requestApproval": await client.replyWithFileChangeApprovalDecision(threadId, req.id, decision); break;
+        case "item/tool/requestUserInput": await client.replyWithUserInputResponse(threadId, req.id, { answers }); break;
+        case "item/permissions/requestApproval": await client.replyWithPermissionsRequestApprovalResponse(threadId, req.id, response); break;
+        case "mcpServer/elicitation/request": await client.replyWithMcpServerElicitationResponse(threadId, req.id, response); break;
+        default: throw Error("此请求需在电脑上处理");
+      }
+      return { ok: true };
+    }
+    const thread = await codexPlusRemoteReadThread(client, threadId, false);
+    if (thread?.id !== threadId || thread.canAcceptDirectInput === false) throw Error("桌面会话不可直接操作");
+    if (thread.status?.type === "notLoaded" && action !== "interrupt") {
+      await client.sendRequest("thread/resume", { threadId, excludeTurns: true });
+    }
+    if (action === "settings") {
+      const ok = await client.updateThreadSettingsForNextTurn(threadId, params.settings);
+      if (ok === false) throw Error("桌面未接受会话设置");
+      return codexPlusDesktopSessionState(client, params);
+    }
+    const execution = await client.getThreadExecutionState(threadId);
+    let turnId = execution?.activeTurnId;
+    if (!turnId && (execution?.inProgress || thread.status?.type === "active")) {
+      const current = await codexPlusRemoteReadThread(client, threadId, true);
+      turnId = current?.turns?.findLast(t => t.status === "inProgress")?.id;
+      if (!turnId) throw Error("桌面会话运行状态已变化，请刷新后重试");
+    }
+    if (action === "interrupt") {
+      if (!turnId) throw Error("会话没有在运行");
+      return client.sendRequest("turn/interrupt", { threadId, turnId });
+    }
+    const input = params.input;
+    if (turnId) return { kind: "steer", result: await client.sendRequest("turn/steer", { threadId, input, expectedTurnId: turnId }) };
+    return { kind: "start", result: await client.sendRequest("turn/start", { threadId, input }) };
+  }
+
+  window.__codexPlusRemoteSession = codexPlusRemoteSession;
