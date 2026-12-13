@@ -49,6 +49,7 @@
       "support_verbosity": true,
       "supports_parallel_tool_calls": true,
       "supports_image_detail_original": true,
+      "input_modalities": ["text", "image", "audio"],
       "supports_search_tool": true
     }
   ]

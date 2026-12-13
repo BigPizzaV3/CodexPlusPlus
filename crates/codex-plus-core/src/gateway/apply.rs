@@ -795,6 +795,24 @@ fn codex_model_metadata(
             continue;
         };
         let mut fields = catalog_ui_fields(&entry);
+        let auto_members = if shared_bare {
+            route::codex_model_members(gateway, binding, &model)
+        } else {
+            Vec::new()
+        };
+        // Astra 的 audio() 由 Code Mode 提供。混合路由不能强制第三方中转只接收 exec。
+        if upstream.eq_ignore_ascii_case("gpt-6.3-astra")
+            && crate::official_login::member_uses_official_login_transport(relay)
+            && auto_members.iter().all(|(member, slug)| {
+                slug.eq_ignore_ascii_case(&upstream)
+                    && crate::official_login::member_uses_official_login_transport(member)
+            })
+        {
+            fields.insert(
+                "tool_mode".into(),
+                entry.get("tool_mode").cloned().unwrap_or_else(|| json!("code_mode_only")),
+            );
+        }
         // 没有元数据的模型，成员目录的显示名就是原始 ID：换成规范写法（gpt-6.1-sol → GPT-6.1-Sol）。
         let display = fields
             .get("display_name")
@@ -818,7 +836,6 @@ fn codex_model_metadata(
                 fields.insert("codex_plus_group".into(), json!("自动组"));
                 fields.insert("codex_plus_group_id".into(), json!(CODEX_AUTO_GROUP_ID));
                 // 按顺序切到的每一家都可能接这次请求：图片能力取各家的交集，子代理协议收敛防 409。
-                let auto_members = route::codex_model_members(gateway, binding, &model);
                 let distinct_providers = auto_members
                     .iter()
                     .map(|(member, _)| member.id.as_str())
@@ -861,7 +878,7 @@ fn codex_model_metadata(
                         .any(|known| known.eq_ignore_ascii_case(&model))
                 })
                 .any(|candidate| crate::relay_config::upstream_rejects_tool_search(*candidate))
-                || route::codex_model_members(gateway, binding, &model)
+                || auto_members
                     .iter()
                     .any(|(candidate, _)| {
                         crate::relay_config::upstream_rejects_tool_search(candidate)
@@ -5923,6 +5940,8 @@ mod tests {
 
         let metadata = catalog(&gateway);
         assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"][0]["id"], "priority");
+        assert_eq!(metadata["gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(metadata["gpt-6.3-astra"]["tool_mode"], "code_mode_only");
         assert_eq!(
             metadata["gpt-6.3-astra"]["additional_speed_tiers"],
             json!(["fast"])
@@ -5938,6 +5957,23 @@ mod tests {
         relay.relay_mode = RelayMode::PureApi;
         relay.model_metadata.clear();
         assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["service_tiers"], json!([]));
+        assert!(catalog(&gateway)["gpt-6.3-astra"].get("tool_mode").is_none());
+
+        gateway.providers[0].relay.relay_mode = RelayMode::Official;
+        let mut second = gateway.providers[0].clone();
+        second.relay.id = "second".into();
+        gateway.providers.push(second);
+        assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["tool_mode"], "code_mode_only");
+
+        gateway.providers[1].relay.relay_mode = RelayMode::PureApi;
+        gateway.providers[1].relay.model_metadata =
+            r#"{"gpt-6.3-astra":{"input_modalities":["text","image"]}}"#.into();
+        let mixed = catalog(&gateway);
+        assert_eq!(mixed["official/gpt-6.3-astra"]["tool_mode"], "code_mode_only");
+        assert_eq!(mixed["official/gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(mixed["second/gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert_eq!(mixed["gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
+        assert!(mixed["gpt-6.3-astra"].get("tool_mode").is_none());
     }
 
     #[test]
