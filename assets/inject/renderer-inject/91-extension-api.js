@@ -328,16 +328,17 @@
     if (typeof refreshCodexPlusSettingsNav === "function") refreshCodexPlusSettingsNav();
   }
 
-  /** 会话行按钮重画：让扫描在下一轮把这些行重建，从而带上拓展的项。 */
+  /** 会话行按钮重画：按最新行操作指纹批量重建（或摘掉）按钮组并合并测量布局。 */
   function refreshExtensionSessionRows() {
     try {
-      sessionRows().forEach((row) => {
-        const group = actionGroupFromRow(row);
-        if (group) delete group.dataset.codexActionLayoutStable;
+      const layouts = [];
+      for (const row of sessionRows()) {
         // 「…」按钮只在有菜单项时出现：拓展注册 / 注销会话行操作后立刻按新指纹
-        // 重建（或摘掉）这一行的按钮组，不用等下一次扫描。
-        tryAttachButton(row);
-      });
+        // 重建（或摘掉）这一行的按钮组，不用等下一次扫描；布局统一入队批量测量，
+        // 避免逐行读写样式触发布局抖动（#3686）。
+        tryAttachButton(row, layouts);
+      }
+      if (layouts.length) syncActionGroupLayouts(layouts);
       archivedPageRows().forEach(attachArchivedPageDeleteButton);
     } catch {}
   }
