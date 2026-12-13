@@ -44436,7 +44436,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function pruneRemovedCodexPlusUiSlots(mutations) {
     if (!codexPlusUiSlotsRendered && !codexPlusUiSlotCleanups.size) return false;
     const repairs = new Map();
+    let composerFallback = false;
     for (const mutation of mutations || []) {
+      // 回切缓存的会话不会新增输入框。拓展暂挂在原生卡片后时，首帧前恢复上下插槽。
+      composerFallback ||= !document.hidden && mutation.previousSibling?.hasAttribute?.("data-composer-surface-variant")
+        && mutation.addedNodes[0]?.hasAttribute?.("data-codex-plus-ext");
       for (const node of mutation.removedNodes || []) {
         if (node.nodeType !== 1 || node.isConnected) continue;
         const containers = node.matches?.("[data-codex-plus-slot-item]") ? [node] : [];
@@ -44453,6 +44457,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         }
       }
     }
+    if (composerFallback) refreshCodexPlusUiSlots(["composer.above", "composer.below"]);
     for (const [slot, parents] of repairs) {
       if (!codexPlusExtensionItems(codexPlusRegistry.slots).some((item) => item.slot === slot)) continue;
       if (codexPlusUiSlotAnchors(slot).some((anchor) => parents.has(anchor.parent))) return true;
@@ -44462,7 +44467,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   let codexPlusUiSlotsRendered = false;
 
-  function refreshCodexPlusUiSlots() {
+  function refreshCodexPlusUiSlots(slots = codexPlusUiSlotNames) {
     for (const [node, item] of [...codexPlusUiSlotCleanups]) {
       if (!node.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(node);
     }
@@ -44479,7 +44484,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     codexPlusUiSlotsRendered = true;
     installCodexPlusSlotStyle();
-    for (const slot of codexPlusUiSlotNames) {
+    for (const slot of slots) {
       const slotItems = items.filter((item) => item.slot === slot);
       const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));

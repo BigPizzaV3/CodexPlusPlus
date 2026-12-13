@@ -4688,6 +4688,23 @@ describe("拓展运行时内核", () => {
       return { get api() { return api; }, get registry() { return registry; }, load, body, anchor, window, timers, failures, document };
     }
 
+    it("切换会话后在延迟扫描前恢复输入框插槽", async () => {
+      const h = await slotRuntime();
+      let renders = 0;
+      h.api.register({ slot: "composer.below", render: () => { renders++; } });
+      const old = h.anchor.firstChild!;
+      old.remove();
+      const card = h.anchor.appendChild(new SlotNode());
+      card.setAttribute("data-composer-surface-variant", "default");
+      const status = h.anchor.appendChild(new SlotNode());
+      status.setAttribute("data-codex-plus-ext", "user:slot-test");
+      h.api.prune([{ target: h.anchor, previousSibling: card, addedNodes: [status] }]);
+      assert.equal(renders, 2);
+      assert.notEqual(h.anchor.firstChild, old);
+      h.api.refresh();
+      assert.equal(renders, 2);
+    });
+
     it("父树脱离后清理一次，已清理 DOM 再插回会重新渲染", async () => {
       const h = await slotRuntime();
       let renders = 0;
