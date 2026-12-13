@@ -209,7 +209,7 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
             },
         );
     }
-    // 强调色跟着账号走：改的时候存下来、原样回写（见 [`account_settings`]）。
+    // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
         let settings_user = recordings()
             .get(&format!("GET {SETTINGS_USER_PATH}"))
@@ -249,8 +249,8 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
     if let Some((canonical_path, recording)) = matched_recording {
         let mut body = personalize(canonical_path, recording.body);
         if canonical_path == SETTINGS_USER_PATH {
-            // 录制里的强调色是录制那个账号的（black），换成本机记的，没改过是 default。
-            body = account_settings::with_saved_theme(&body, &account_settings::store().chat_theme());
+            // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
+            body = account_settings::with_saved_settings(&body, &account_settings::store());
         }
         return (
             ReplySource::Recorded,
@@ -1495,5 +1495,59 @@ mod tests {
             "accounts/check 变体路径必须返回 accounts 对象（#3618）"
         );
         set_profile(Profile::default());
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_reasoning_effort_visibility_to_settings_user() {
+        let _state_guard = crate::paths::settings_path_test_guard();
+        let state_dir = tempfile::tempdir().unwrap();
+        struct RestoreStateDir(Option<std::ffi::OsString>);
+        impl Drop for RestoreStateDir {
+            fn drop(&mut self) {
+                // SAFETY: 整个用例持着 settings_path_test_guard，不与其他用例并发读写 STATE_DIR_ENV。
+                unsafe {
+                    match self.0.take() {
+                        Some(previous) => std::env::set_var(crate::paths::STATE_DIR_ENV, previous),
+                        None => std::env::remove_var(crate::paths::STATE_DIR_ENV),
+                    }
+                }
+            }
+        }
+        let _restore = {
+            let previous = std::env::var_os(crate::paths::STATE_DIR_ENV);
+            // SAFETY: 同上。
+            unsafe { std::env::set_var(crate::paths::STATE_DIR_ENV, state_dir.path()) };
+            RestoreStateDir(previous)
+        };
+
+        let (patch_source, patch_reply) = reply_for(
+            "PATCH",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Atrue%2C%22low%22%3Atrue%2C%22medium%22%3Atrue%2C%22high%22%3Atrue%2C%22xhigh%22%3Atrue%2C%22max%22%3Atrue%2C%22ultra%22%3Atrue%2C%22persistent%22%3Atrue%7D",
+        );
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            })
+        );
+
+        let (get_source, get_reply) = reply_for("GET", "/backend-api/settings/user");
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            }),
+            "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
+        );
     }
 }
