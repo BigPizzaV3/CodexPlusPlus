@@ -25,13 +25,7 @@ const MAX_CAPTURE_LOG_BYTES: u64 = 128 * 1024 * 1024;
 static ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_PATH_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
-#[doc(hidden)]
-pub struct RequestLogState {
-    captures: BTreeMap<PathBuf, CapturePositions>,
-    next_capture_id: u64,
-}
-
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 struct CapturePositions {
     generation: u64,
     identity: Option<(u64, u64)>,
@@ -39,20 +33,59 @@ struct CapturePositions {
 }
 
 impl CapturePositions {
-    fn trimmed(&mut self, bytes: u64) {
+    fn load(path: &Path) -> std::io::Result<Self> {
+        let data = match std::fs::read(path.with_added_extension("captures")) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let mut state: Self = serde_json::from_slice(&data)?;
+        // 每个槽位由采集器持锁到退出。进程异常退出后可重新取得锁，旧进度即失效。
+        for id in state.committed.keys().copied().collect::<Vec<_>>() {
+            let lease = open_log_lock(path, &format!("capture-{id}"))?;
+            match fs2::FileExt::try_lock_exclusive(&lease) {
+                Ok(()) => { state.committed.remove(&id); }
+                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(state)
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::settings::atomic_write(&path.with_added_extension("captures"), &serde_json::to_vec(self)?)
+            .map_err(std::io::Error::other)
+    }
+
+    fn invalidate(&mut self, path: &Path) -> std::io::Result<()> {
         self.generation += 1;
         for offset in self.committed.values_mut() {
-            *offset = offset.saturating_sub(bytes);
+            *offset = 0;
         }
+        self.save(path)
     }
 }
 
-static REQUEST_LOG_WRITE_LOCK: std::sync::Mutex<RequestLogState> =
-    std::sync::Mutex::new(RequestLogState { captures: BTreeMap::new(), next_capture_id: 0 });
+fn open_log_lock(path: &Path, suffix: &str) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_added_extension(suffix))
+}
 
-/// 同进程读取器只在复制日志字节时持锁，解析应在释放锁后进行。
+// 锁文件独立于会被原子替换的日志。固定先取进程内锁，再取路径锁。
 #[doc(hidden)]
-pub fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, RequestLogState>> {
+pub fn lock_request_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = open_log_lock(path, "lock")?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+static REQUEST_LOG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[doc(hidden)]
+pub fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
     REQUEST_LOG_WRITE_LOCK
         .lock()
         .map_err(|_| std::io::Error::other("request log lock poisoned"))
@@ -63,15 +96,20 @@ pub fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, Requ
 pub struct RequestLogCapture {
     path: PathBuf,
     id: u64,
+    _lease: std::fs::File,
 }
 
 impl RequestLogCapture {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
-        let mut state = lock_request_log()?;
-        let id = state.next_capture_id;
-        state.next_capture_id += 1;
-        state.captures.entry(path.clone()).or_default().committed.insert(id, 0);
-        Ok(Self { path, id })
+        let _guard = lock_request_log()?;
+        let _lock = lock_request_log_file(&path)?;
+        let mut positions = CapturePositions::load(&path)?;
+        let id = (0..).find(|id| !positions.committed.contains_key(id)).unwrap();
+        let lease = open_log_lock(&path, &format!("capture-{id}"))?;
+        fs2::FileExt::try_lock_exclusive(&lease)?;
+        positions.committed.insert(id, 0);
+        positions.save(&path)?;
+        Ok(Self { path, id, _lease: lease })
     }
 
     /// SQLite 提交后才更新可回收位置，按所有采集器已保存的前缀裁剪。
@@ -79,8 +117,9 @@ impl RequestLogCapture {
         use crate::codex_sqlite::opened_file_identity;
         use std::io::{Read, Seek, SeekFrom};
 
-        let mut state = lock_request_log()?;
-        let positions = state.captures.get_mut(&self.path).expect("registered request log capture");
+        let _guard = lock_request_log()?;
+        let _lock = lock_request_log_file(&self.path)?;
+        let mut positions = CapturePositions::load(&self.path)?;
         if positions.generation != snapshot.generation {
             return Ok(true);
         }
@@ -106,7 +145,8 @@ impl RequestLogCapture {
                 *offset = 0;
             }
         }
-        let offset = positions.committed.get_mut(&self.id).expect("registered capture position");
+        let offset = positions.committed.get_mut(&self.id)
+            .ok_or_else(|| std::io::Error::other("missing request log capture lease"))?;
         *offset = (*offset).max(snapshot.len);
         let committed = *positions.committed.values().min().expect("registered request log capture");
         if committed > MAX_LOG_BYTES {
@@ -115,22 +155,14 @@ impl RequestLogCapture {
                 start = start.min(len - snapshot.anchor.len() as u64);
             }
             if start > 0 {
-                positions.trimmed(trim_request_log(&self.path, file, start, None)?);
+                positions.invalidate(&self.path)?;
+                trim_request_log(&self.path, file, start, None)?;
             }
+        } else if snapshot.len > MAX_LOG_BYTES {
+            positions.save(&self.path)?;
         }
         // 若首批还在等其他采集器，不要每 250 ms 重放相同的 16 MiB。
         Ok(len > snapshot.read_len && (snapshot.len <= MAX_LOG_BYTES || committed > MAX_LOG_BYTES))
-    }
-}
-
-impl Drop for RequestLogCapture {
-    fn drop(&mut self) {
-        let mut state = REQUEST_LOG_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let positions = state.captures.get_mut(&self.path).expect("registered request log capture");
-        positions.committed.remove(&self.id);
-        if positions.committed.is_empty() {
-            state.captures.remove(&self.path);
-        }
     }
 }
 
@@ -608,7 +640,8 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
         entry: &'a RequestLogEntry,
         appended_at_ms: u64,
     }
-    let mut guard = lock_request_log()?;
+    let guard = lock_request_log()?;
+    let lock = lock_request_log_file(path)?;
     // 完成时间取在锁外；只有这里的时间才能界定被轮转的物理前缀。
     let mut line = serde_json::to_vec(&PhysicalEntry {
         entry,
@@ -616,9 +649,6 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
     })
     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     line.push(b'\n');
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -637,14 +667,19 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
     let len = file.metadata()?.len();
     drop(file);
     let last_line_start = len.saturating_sub(line.len() as u64);
-    if let Some(positions) = guard.captures.get_mut(path) {
-        if len > MAX_CAPTURE_LOG_BYTES && last_line_start > 0 {
+    if len > MAX_LOG_BYTES && last_line_start > 0 {
+        let mut positions = CapturePositions::load(path)?;
+        if positions.committed.is_empty() {
+            let start = (len - KEEP_LOG_BYTES).min(last_line_start);
+            trim_request_log(path, std::fs::File::open(path)?, start, None)?;
+        } else if len > MAX_CAPTURE_LOG_BYTES {
             let start = (len - MAX_CAPTURE_LOG_BYTES / 2).min(last_line_start);
             let gap = crate::launcher::current_time_ms();
             let file = std::fs::File::open(path)?;
-            let removed = trim_request_log(path, file, start, Some(gap))?;
             // 文件头保留缺口标记，采集器下次不能按完整覆盖确认这段证据。
-            positions.trimmed(len);
+            positions.invalidate(path)?;
+            let removed = trim_request_log(path, file, start, Some(gap))?;
+            drop(lock);
             drop(guard);
             if let Err(error) = crate::diagnostic_log::append_diagnostic_log(
                 "request_log.capture_overflow",
@@ -653,9 +688,6 @@ pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::R
                 eprintln!("request evidence buffer overflowed; diagnostic log failed: {error}");
             }
         }
-    } else if len > MAX_LOG_BYTES && last_line_start > 0 {
-        let start = (len - KEEP_LOG_BYTES).min(last_line_start);
-        trim_request_log(path, std::fs::File::open(path)?, start, None)?;
     }
     Ok(())
 }
@@ -673,7 +705,7 @@ pub struct RequestLogSnapshot {
 impl RequestLogSnapshot {
     pub fn new(
         path: &Path,
-        state: &RequestLogState,
+        _lock: &std::fs::File,
         file: &std::fs::File,
         contents: &[u8],
     ) -> std::io::Result<Option<Self>> {
@@ -686,7 +718,7 @@ impl RequestLogSnapshot {
             .map_or(0, |position| position + 1);
         Ok(Some(Self {
             identity: crate::codex_sqlite::opened_file_identity(file)?,
-            generation: state.captures[path].generation,
+            generation: CapturePositions::load(path)?.generation,
             read_len: contents.len() as u64,
             len: end as u64 + 1,
             anchor: contents[start..=end].to_vec(),
@@ -712,6 +744,11 @@ fn trim_request_log(
                 writeln!(output, "{}", serde_json::json!({ "captureGapBeforeMs": gap }))?;
             }
             std::io::copy(&mut reader, output)?;
+            #[cfg(test)]
+            if std::env::var_os("CPP_LOG_ROTATION_CHILD").as_deref() == Some(path.as_os_str()) {
+                std::fs::write(path.with_added_extension("copied"), [])?;
+                tests::wait_for(&path.with_added_extension("contended"));
+            }
             Ok(())
         },
         true,
@@ -990,14 +1027,16 @@ pub fn clear_request_logs() -> std::io::Result<()> {
 }
 
 pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
-    let mut guard = lock_request_log()?;
+    let _guard = lock_request_log()?;
+    let _lock = lock_request_log_file(path)?;
+    let mut positions = CapturePositions::load(path)?;
+    if !positions.committed.is_empty() {
+        positions.invalidate(path)?;
+    }
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
-    }
-    if let Some(positions) = guard.captures.get_mut(path) {
-        positions.trimmed(u64::MAX);
     }
     Ok(())
 }
@@ -1820,6 +1859,61 @@ mod tests {
     }
 
     #[test]
+    fn shared_log_honors_foreign_capture_and_serializes_append_with_replace() {
+        const TEST: &str = "request_log::tests::shared_log_honors_foreign_capture_and_serializes_append_with_replace";
+        if let Some(path) = std::env::var_os("CPP_LOG_ROTATION_CHILD").map(PathBuf::from) {
+            let capture = RequestLogCapture::new(path.clone()).unwrap();
+            std::fs::write(&path, b"old\n".repeat(600_000)).unwrap();
+            std::fs::write(path.with_added_extension("ready"), []).unwrap();
+            wait_for(&path.with_added_extension("appended"));
+            let contents = std::fs::read(&path).unwrap();
+            assert!(contents.len() as u64 > MAX_LOG_BYTES);
+            capture.commit(&capture_snapshot(&path, &contents).unwrap()).unwrap();
+            return;
+        }
+        if let Some(path) = std::env::var_os("CPP_LOG_APPEND_CHILD").map(PathBuf::from) {
+            wait_for(&path.with_added_extension("ready"));
+            append_request_log_at(&path, &entry("before")).unwrap();
+            let contents = std::fs::read(&path).unwrap();
+            assert!(contents.len() as u64 > MAX_LOG_BYTES);
+            let capture = RequestLogCapture::new(path.clone()).unwrap();
+            capture.commit(&capture_snapshot(&path, &contents).unwrap()).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), contents.len() as u64);
+            std::fs::write(path.with_added_extension("appended"), []).unwrap();
+            wait_for(&path.with_added_extension("copied"));
+            let probe = open_log_lock(&path, "lock").unwrap();
+            let error = fs2::FileExt::try_lock_exclusive(&probe).unwrap_err();
+            assert_eq!(error.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+            std::fs::write(path.with_added_extension("contended"), []).unwrap();
+            append_request_log_at(&path, &entry("after")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let spawn = |role: &str| std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"]).env(role, &path).spawn().unwrap();
+        let mut rotate = spawn("CPP_LOG_ROTATION_CHILD");
+        let mut append = spawn("CPP_LOG_APPEND_CHILD");
+        let results = [rotate.wait().unwrap(), append.wait().unwrap()];
+        assert!(results.iter().all(|status| status.success()));
+        assert!(std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES);
+        let entries = read_request_logs_at(&path, 10).unwrap();
+        assert_eq!(entries.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["after", "before"]);
+        // 子进程退出后，即使槽位记录还在，也不再阻止普通轮转。
+        std::fs::write(&path, b"old\n".repeat(600_000)).unwrap();
+        append_request_log_at(&path, &entry("ordinary")).unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() <= KEEP_LOG_BYTES);
+    }
+
+    pub(super) fn wait_for(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "timeout: {path:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn captured_rotation_keeps_every_concurrent_append() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(REQUEST_LOG_FILE);
@@ -1880,8 +1974,9 @@ mod tests {
     }
 
     fn capture_snapshot(path: &Path, contents: &[u8]) -> Option<RequestLogSnapshot> {
-        let guard = lock_request_log().unwrap();
-        RequestLogSnapshot::new(path, &guard, &std::fs::File::open(path).unwrap(), contents).unwrap()
+        let _guard = lock_request_log().unwrap();
+        let lock = lock_request_log_file(path).unwrap();
+        RequestLogSnapshot::new(path, &lock, &std::fs::File::open(path).unwrap(), contents).unwrap()
     }
 
     #[test]
@@ -2084,6 +2179,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::settings::atomic_write_stream(&path, |file| {
+            use std::io::Write;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+            file.write_all(&std::fs::read(&path)?)
+        }, true).unwrap();
 
         append_request_log_at(&path, &entry("trigger")).unwrap();
 
