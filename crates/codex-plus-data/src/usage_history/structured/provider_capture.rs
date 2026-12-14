@@ -230,6 +230,10 @@ impl Collector {
         settings: &Path,
         request_log: &Path,
     ) -> anyhow::Result<bool> {
+        // 已取得采集所有权；首次开库失败和后续重试期间也不能丢弃未提交的回执。
+        if self.retention.is_none() {
+            self.retention = Some(RequestLogCapture::new(request_log.to_owned())?);
+        }
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         self.cache
             .open(&provider_cache::storage_dir(home, settings), cutoff)?;
@@ -242,10 +246,6 @@ impl Collector {
     }
 
     fn capture_requests(&mut self, request_log: &Path) -> anyhow::Result<bool> {
-        // 此处已有采集所有权和可用的证据库。失败时只沿用已提交的位置。
-        if self.retention.is_none() {
-            self.retention = Some(RequestLogCapture::new(request_log.to_owned())?);
-        }
         // 代理完成日志已实时落盘；在轮转前留存其最小匹配元数据。
         let before = self.requests.reads;
         if let Err(error) = self.requests.refresh_log(request_log, true) {
@@ -543,6 +543,46 @@ mod backend_recovery_tests {
         let complete = collector.cache.captured_native(session, at - 1, at).unwrap();
         assert_eq!(complete.rows.len(), 4097);
         assert!(complete.complete);
+    }
+
+    #[test]
+    fn first_database_open_failure_keeps_proxy_log_until_retry() {
+        use codex_plus_core::request_log::{RequestLogEntry, append_request_log_at};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let settings = home.join("settings.json");
+        fs::write(&settings, r#"{"relayProfiles":[]}"#).unwrap();
+        let log = home.join("requests.jsonl");
+        let storage = provider_cache::storage_dir(home, &settings);
+        fs::create_dir_all(&storage).unwrap();
+        let db = provider_cache::database_path(&storage).unwrap();
+        fs::create_dir(&db).unwrap();
+        let mut collector = Collector::default();
+        let at = Local::now().timestamp_millis();
+        let mut row: RequestLogEntry = serde_json::from_value(json!({
+            "id":"first","threadId":"session-a","model":"model","upstreamModel":"model",
+            "relayId":"supplier","relayName":"Supplier","success":true,"state":"success",
+            "method":"POST","path":"/v1/responses","stream":false,"wireApi":"responses",
+            "statusCode":200,"startedAtMs":at,"timestampMs":at,"durationMs":0,
+            "attempts":1,"autoRetries":0,"usage":{"inputTokens":100,"outputTokens":10}
+        })).unwrap();
+        assert!(collector.tick(home, home, &settings, &log).is_err());
+        append_request_log_at(&log, &row).unwrap();
+        row.id = "padding".into();
+        row.relay_name = "x".repeat(2 * 1024 * 1024);
+        append_request_log_at(&log, &row).unwrap();
+        assert!(collector.tick(home, home, &settings, &log).is_err());
+        row.id = "last".into();
+        row.relay_name = "Supplier".into();
+        append_request_log_at(&log, &row).unwrap();
+        assert!(fs::metadata(&log).unwrap().len() > 2 * 1024 * 1024);
+        fs::remove_dir(&db).unwrap();
+        collector.tick(home, home, &settings, &log).unwrap();
+        let count: i64 = Connection::open(db).unwrap().query_row(
+            "SELECT count(*) FROM completed_proxy_requests WHERE id IN ('first','last')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

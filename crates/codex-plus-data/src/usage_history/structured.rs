@@ -657,6 +657,7 @@ impl RequestEvidenceCache {
         }
         self.bytes_read = 0;
         let guard = codex_plus_core::request_log::lock_request_log()?;
+        let log_lock = capturing.then(|| codex_plus_core::request_log::lock_request_log_file(path)).transpose()?;
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => Some(metadata),
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "request log is not a regular file")),
@@ -693,12 +694,13 @@ impl RequestEvidenceCache {
         if read_len < metadata.len() && !contents.ends_with(b"\n") {
             reader.read_until(b'\n', &mut contents)?;
         }
-        if capturing {
+        if let Some(lock) = &log_lock {
             self.capture_snapshot = codex_plus_core::request_log::RequestLogSnapshot::new(
-                path, &guard, reader.get_ref(), &contents,
+                path, lock, reader.get_ref(), &contents,
             )?;
         }
         drop(reader);
+        drop(log_lock);
         drop(guard);
         self.bytes_read = contents.len() as u64;
         let (records, replay, gap) = Self::parse_log(&contents);

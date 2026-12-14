@@ -5072,8 +5072,17 @@ pub(crate) fn atomic_write_stream(
         }
     };
     let temp_path = temp_path_for(target);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = &existing_permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o600);
+    }
+    // 创建失败时临时路径不属于本次写入，不能进入下方的失败清理。
+    let mut temp_file = options.open(&temp_path)
+        .with_context(|| format!("failed to create temp file {}", temp_path.display()))?;
     let write_result = (|| -> std::io::Result<()> {
-        let mut temp_file = File::create(&temp_path)?;
         #[cfg(windows)]
         if _preserve_windows_dacl && let Err(error) = copy_file_dacl(target, &temp_path) {
             use std::os::windows::io::AsRawHandle;
@@ -5107,6 +5116,7 @@ pub(crate) fn atomic_write_stream(
         temp_file.sync_all()?;
         Ok(())
     })();
+    drop(temp_file);
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temp_path);
         return Err(error)
