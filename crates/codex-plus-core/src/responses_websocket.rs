@@ -655,11 +655,30 @@ async fn open_request(
             opencode_session: headers.opencode.as_deref(), client_identity: &headers.identity };
         let body_text = body.to_string();
         let result = match &opener {
-            crate::launcher::ProxyOpener::Legacy => crate::protocol_proxy::open_responses_proxy_request_for_path_with_session_headers_and_live_id(
-                &body_text, headers.user_agent.as_deref(), &path, headers.beta.as_deref(), session, Some(&log.entry.id)).await.map(|r| (r, None)),
+            crate::launcher::ProxyOpener::Legacy => Box::pin(
+                crate::protocol_proxy::open_responses_proxy_request_for_path_with_session_headers_and_live_id(
+                    &body_text,
+                    headers.user_agent.as_deref(),
+                    &path,
+                    headers.beta.as_deref(),
+                    session,
+                    Some(&log.entry.id),
+                ),
+            )
+            .await
+            .map(|r| (r, None)),
             crate::launcher::ProxyOpener::Gateway(agent) => {
                 log.set_agent(agent);
-                crate::gateway::server::open_responses_for_agent(agent, &path, &body_text, headers.user_agent.as_deref(), session, Some(&log.entry.id), None).await
+                Box::pin(crate::gateway::server::open_responses_for_agent(
+                    agent,
+                    &path,
+                    &body_text,
+                    headers.user_agent.as_deref(),
+                    session,
+                    Some(&log.entry.id),
+                    None,
+                ))
+                .await
             }
         };
         let (mut upstream, slot) = match result {
@@ -702,6 +721,19 @@ async fn open_request(
         response.filter = crate::extension_gateway::ResponseFilter::start(&path, Some(&body)).await;
         Ok(Opened { lane, response })
     })).await
+}
+
+/// 网关准备链会内联协议代理与 Web Search 编排，整条 future 在 debug 构建下
+/// 超过默认 worker 线程的 2 MiB 栈。任务入口先装箱，避免展开到栈上。
+async fn prepare_request(
+    lane: String,
+    body: Value,
+    headers: ClientHeaders,
+    path: String,
+    opener: crate::launcher::ProxyOpener,
+    registry: Arc<Mutex<Registry>>,
+) -> Result<Opened, OpenFailure> {
+    Box::pin(open_request(lane, body, headers, path, opener, registry)).await
 }
 
 const HTTP_FALLBACK_MESSAGE: &str = "上游需要使用 HTTP，本连接即将关闭；请重连并改用 HTTP";
@@ -933,7 +965,7 @@ pub(crate) async fn handle(
                 lane,
                 tokio::spawn(async move {
                     let result =
-                        open_request(task_lane, body, headers, path, opener, registry).await;
+                        prepare_request(task_lane, body, headers, path, opener, registry).await;
                     let _ = sender.send(result).await;
                 }),
             );

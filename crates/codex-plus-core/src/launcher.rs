@@ -3336,6 +3336,11 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
+mod proxy_stream;
+mod web_search_stream;
+pub(crate) use proxy_stream::forward_buffered_protocol_proxy_stream;
+pub(crate) use web_search_stream::forward_web_search_protocol_proxy_stream;
+
 pub(crate) async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
     request_body: &str,
@@ -3349,10 +3354,11 @@ pub(crate) async fn handle_protocol_proxy_connection(
 ) -> anyhow::Result<()> {
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
-    let future = handle_protocol_proxy_connection_inner(
+    // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。
+    let future = Box::pin(handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
         method, path, remote_addr_text, opener, hops_through_gateway,
-    );
+    ));
     if hops_through_gateway {
         crate::extension_gateway::with_codex_response_plan(future).await
     } else {
@@ -3553,6 +3559,45 @@ async fn handle_protocol_proxy_connection_inner(
         );
         stream.shutdown().await?;
         request_log.record_stream(None, None, None);
+        return Ok(());
+    }
+    if let Some(web_search_context) = upstream.web_search_context.take() {
+        let (failure, usage, failure_detail, first_output_at_ms) =
+            forward_web_search_protocol_proxy_stream(
+                stream,
+                &mut upstream,
+                web_search_context,
+                session_headers,
+            )
+            .await?;
+        if let Some(first_output_at_ms) = first_output_at_ms {
+            request_log.mark_first_token_at(first_output_at_ms);
+        }
+        request_log.record_stream(failure.as_deref(), usage, failure_detail);
+        if let Some(reason) = failure {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "helper.protocol_proxy_stream_failed",
+                serde_json::json!({
+                    "method": method,
+                    "path": path,
+                    "status": "200 OK",
+                    "stream_outcome": "failed",
+                    "wireApi": crate::protocol_proxy::UpstreamWireApi::ChatCompletions,
+                    "webSearch": true,
+                    "error": reason,
+                    "remote_addr": remote_addr_text
+                }),
+            );
+        } else {
+            log_helper_response(
+                "helper.protocol_proxy_stream_ok",
+                method,
+                path,
+                "200 OK",
+                remote_addr_text,
+            );
+        }
+        stream.shutdown().await?;
         return Ok(());
     }
     if upstream.is_stream {
@@ -3779,8 +3824,22 @@ async fn handle_protocol_proxy_connection_inner(
         let mut sink = ExtensionResponseSink::new(stream, path, request_json.as_ref()).await;
         let response_unmodified = sink.filter.is_none();
         let mut final_usage = None;
-        let (failure, failure_detail, first_output_at_ms) =
-            forward_protocol_proxy_stream_for_client_with_live_request(
+        let forwarded = match upstream.buffered_body.take() {
+            // Web 搜索编排会先读完第一轮 Chat 流再判断是否出现工具调用。
+            // 没有工具调用时，protocol_proxy 已经把完整 Responses SSE 放进缓冲；
+            // 这里必须直接下发，不能再要求一个仍可流式读取的 reqwest response。
+            Some(body) => forward_buffered_protocol_proxy_stream(
+                &mut sink,
+                &body,
+                upstream.wire_api,
+                request_json.as_ref(),
+                session_headers.thread_id,
+                foreign_client,
+                Some(live_request_id.as_str()),
+                &mut final_usage,
+            )
+            .await?,
+            None => forward_protocol_proxy_stream_for_client_with_live_request(
                 &mut sink,
                 &stream_prefix,
                 upstream.take_response()?,
@@ -3792,7 +3851,13 @@ async fn handle_protocol_proxy_connection_inner(
                 &mut final_usage,
                 &mut request_log,
             )
-            .await?;
+            .await
+            .map(|(failure, failure_detail, first_output_at_ms)| {
+                let usage = request_log.entry.usage.take();
+                (failure, usage, failure_detail, first_output_at_ms)
+            })?,
+        };
+        let (failure, _usage, failure_detail, first_output_at_ms) = forwarded;
         if let Some(first_output_at_ms) = first_output_at_ms {
             request_log.mark_first_token_at(first_output_at_ms);
         }
@@ -6371,6 +6436,8 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     // 流式 Chat 上游的用量也要进请求日志和网关用量统计（#2803）。
     Ok((None, None, first_output_at_ms))
 }
+
+
 
 // 沿用普通转发的首字口径：第一段非空上游 body；HTTP 头和空块不算。
 // 在写给下游之前发布，避免下游背压或长流让实时状态一直停在等待。
@@ -9060,6 +9127,7 @@ mod tests {
         };
         trace.bind_upstream_model(&serde_json::json!({"model":"after-middleware"}));
         let mut upstream = crate::protocol_proxy::UpstreamProxyResponse {
+            web_search_context: None,
             status_code: 200,
             is_stream: true,
             content_type: "text/event-stream".to_string(),
@@ -11099,8 +11167,8 @@ mod tests {
 #[cfg(test)]
 mod proxy_stream_tests {
     use super::{
-        forward_protocol_proxy_stream, non_stream_body_to_responses,
-        upstream_stream_idle_timeout_for_settings,
+        forward_buffered_protocol_proxy_stream, forward_protocol_proxy_stream,
+        non_stream_body_to_responses, upstream_stream_idle_timeout_for_settings,
     };
     use crate::protocol_proxy::UpstreamWireApi;
     use serde_json::Value;
@@ -11127,6 +11195,13 @@ mod proxy_stream_tests {
             Duration::from_secs(3_600)
         );
     }
+
+    #[path = "common.rs"]
+    mod common;
+    #[path = "helpers.rs"]
+    mod helpers;
+    #[path = "web_search.rs"]
+    mod web_search;
 
     async fn forward_fixture(
         body: &str,
@@ -11214,6 +11289,37 @@ mod proxy_stream_tests {
         let (result, first_output_at_ms, usage) = forwarded.await.unwrap();
         upstream_task.await.unwrap();
         (result, String::from_utf8(bytes).unwrap(), first_output_at_ms, usage)
+    }
+
+    #[tokio::test]
+    async fn buffered_web_search_response_is_sent_without_live_response() {
+        let mut final_usage = None;
+        let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut writer, _) = downstream.accept().await.unwrap();
+        let forwarded = tokio::spawn(async move {
+            forward_buffered_protocol_proxy_stream(
+                &mut writer,
+                b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                UpstreamWireApi::Responses,
+                None,
+                None,
+                false,
+                None,
+                &mut final_usage,
+            )
+            .await
+            .unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut response = Vec::new();
+        reader.read_to_end(&mut response).await.unwrap();
+        forwarded.await.unwrap();
+
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.contains("event: response.completed"));
     }
 
     #[tokio::test]

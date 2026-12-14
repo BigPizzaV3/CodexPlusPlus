@@ -128,7 +128,7 @@ pub async fn open(
         crate::request_log::update_running_context(id, &request.responses_body);
     }
     let mut recorder = RouteRecorder::new(plan, request.live_request_id);
-    let mut result = open_candidates(settings, plan, request, &mut recorder).await;
+    let mut result = Box::pin(open_candidates(settings, plan, request, &mut recorder)).await;
     if let Ok(outcome) = &mut result
         && let GatewayUpstream::Pipeline(response) = &mut outcome.upstream
         && let Some(ready) = response.websocket.as_mut()
@@ -316,7 +316,9 @@ async fn open_candidates(
                             trace.wire_api = "AnthropicMessages".to_string();
                             attempt_native(candidate, passthrough, &request).await
                         }
-                        None => attempt_pipeline(settings, candidate, &request, has_more).await,
+                        None => {
+                            Box::pin(attempt_pipeline(settings, candidate, &request, has_more)).await
+                        }
                     }
                 } => res,
                 _ = client_gone(request.client) => {
@@ -954,14 +956,16 @@ async fn attempt_pipeline(
             has_more_candidates: has_more,
         }),
     };
-    let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
-        &body,
-        settings.clone(),
-        forced,
-        request.user_agent,
-        request.upstream_path,
-        session_headers,
-        request.live_request_id,
+    let mut response = match Box::pin(
+        crate::protocol_proxy::open_responses_proxy_request_for_relay(
+            &body,
+            settings.clone(),
+            forced,
+            request.user_agent,
+            request.upstream_path,
+            session_headers,
+            request.live_request_id,
+        ),
     )
     .await
     {
