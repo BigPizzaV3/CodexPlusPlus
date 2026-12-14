@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 2997
+      "lines": 3035
     },
     {
       "name": "01-registry.js",
@@ -188,7 +188,7 @@
     {
       "name": "91-remote-events.js",
       "description": "远控索引变更订阅、原生历史分页和会话操作白名单",
-      "lines": 109
+      "lines": 116
     },
     {
       "name": "91-remote-sessions.js",

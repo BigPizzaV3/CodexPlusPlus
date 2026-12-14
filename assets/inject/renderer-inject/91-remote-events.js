@@ -1,6 +1,13 @@
+  function codexPlusRemoteUuid() {
+    if (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
+    return `fallback-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
   // 同一管理器只保留一个索引订阅。最后一次等待结束后限时释放，页面重注入后不再续租。
   const codexPlusRemoteIndex = {
-    version: 0, epoch: crypto.randomUUID(), ids: new Set(), listeners: new Set(),
+    version: 0, epoch: codexPlusRemoteUuid(), ids: new Set(), listeners: new Set(),
     lease: null, pending: null, timer: null,
   };
 

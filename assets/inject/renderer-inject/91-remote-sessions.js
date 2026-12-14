@@ -164,7 +164,7 @@
           const item = cuAppRequest(state, req);
           if (!item) continue;
           const previous = cuPendingCards.get(item.key);
-          item.id = previous?.id ?? crypto.randomUUID();
+          item.id = previous?.id ?? (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : `remote-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
           // 新会话的缓存可能还没标题。只为有审批的会话取标题，不拿首条提示词代替。
           if (!item.card.title) {
             item.card.title = previous?.card.title || "";
