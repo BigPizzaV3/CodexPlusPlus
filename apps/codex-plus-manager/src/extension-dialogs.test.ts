@@ -50,7 +50,10 @@ test("社区和精选重装保留同源拓展现有开关，首次安装默认�
 
 test("「版本已存在」按后端的 errorCode 判断，不匹配中文错误文案", () => {
   const body = functionSource(read("./ExtensionPublishDialog.tsx"), "ExtensionPublishDialog");
-  assert.match(body, /const versionTaken = result\?\.errorCode === "version_taken";/);
+  assert.match(body, /if \(result\.errorCode === "version_taken"\) setTaken\(/);
+  assert.match(body, /const versionTaken = taken\?\.version === version\.trim\(\) && taken\.repo === repoName\.trim\(\)\.toLowerCase\(\)/);
+  assert.match(body, /const canPublish = .*&& !versionTaken && !locked/);
+  assert.doesNotMatch(body, /request.*"bump"/);
   assert.doesNotMatch(body, /已经有 v/);
   const backend = read("../../../crates/codex-plus-core/src/extension_publish.rs");
   assert.match(backend, /error\.downcast_ref::<VersionTaken>\(\)\.map\(\|_\| "version_taken"\)/);

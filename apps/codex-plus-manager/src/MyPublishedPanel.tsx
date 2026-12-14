@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ArchiveRestore, Check, Copy, ExternalLink, EyeOff, Loader2, RefreshCw, Trash2, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
@@ -53,20 +54,27 @@ export function MyPublishedPanel({ onOpenUrl, search = "", installedCards, byRep
   const [detailEntry, setDetailEntry] = useAvailableDetail(listing?.entries, installedCards);
   const [remix, setRemix] = useState<PublishedEntry | null>(null);
 
+  const sequence = useRef(0);
   const load = useCallback(async () => {
+    const current = ++sequence.current;
     setLoading(true);
     setError("");
     try {
-      setListing(await request<Listing>("mine"));
+      const result = await request<Listing>("mine");
+      if (current === sequence.current) setListing(result);
     } catch (failure) {
-      setError(errorText(failure));
+      if (current === sequence.current) setError(errorText(failure));
     } finally {
-      setLoading(false);
+      if (current === sequence.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    const listener = listen<boolean>("codex-plus-user-scripts-changed", ({ payload }) => {
+      if (payload) void load();
+    });
     void load();
+    return () => { void listener.then((unlisten) => unlisten()); };
   }, [load]);
 
   const run = async (entry: PublishedEntry, action: "unlist" | "relist" | "deleteRepo", done: string) => {

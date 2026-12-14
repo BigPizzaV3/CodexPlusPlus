@@ -263,7 +263,6 @@
       return;
     }
     const field = control.getAttribute("data-codex-ext-config-field");
-    const next = { ...(local.package?.config || {}), [field]: value };
     const isBoolean = control.getAttribute("data-codex-ext-config-type") === "boolean";
     const previousEnabled = isBoolean ? control.getAttribute("data-enabled") : null;
     if (isBoolean) {
@@ -272,7 +271,7 @@
     }
     setStatus("正在保存…", "pending");
     try {
-      await saveCodexPlusExtensionConfig(key, next);
+      await saveCodexPlusExtensionConfig(key, { [field]: value }, true);
       setStatus("已保存", "ok");
     } catch (error) {
       if (isBoolean && previousEnabled !== null) {

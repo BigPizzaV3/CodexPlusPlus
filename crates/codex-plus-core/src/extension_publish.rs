@@ -3,7 +3,7 @@
 //!
 //! 鉴权全部交给 `gh`：Codex++ 不读、不存 token，也不改用户的全局 git 配置；推送时只在那一条
 //! git 命令上临时指定 `gh auth git-credential` 作凭据助手。每一步失败都停下并给出原始输出，
-//! 已完成的步骤不回滚（仓库已建、提交已推都可以安全重试）。
+//! 已完成的远端步骤不回滚。本地版本和仓库仅在发布成功后写回。
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, bail};
-use serde::Serialize;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::extension_discovery::{CommunityStore, manifest_repository, resolve_github_asset_url};
@@ -48,6 +49,7 @@ pub struct CheckReport {
     pub has_readme: bool,
     pub has_license: bool,
     pub has_preview: bool,
+    pub has_screenshots: bool,
     pub preview: String,
     /// 之前发布过的仓库（`owner/repo`）。
     pub published_repo: Option<String>,
@@ -55,6 +57,8 @@ pub struct CheckReport {
     pub suggested_repo_name: String,
     #[serde(skip)]
     source_repo: Option<String>,
+    #[serde(skip)]
+    screenshots: Vec<String>,
 }
 
 impl CheckReport {
@@ -76,7 +80,9 @@ fn package_dir(manager: &UserScriptManager, id: &str) -> anyhow::Result<(PathBuf
     validate_extension_id(id)?;
     let dir = manager.user_dir().join(id);
     let manifest_path = dir.join(EXTENSION_MANIFEST_FILE);
-    if std::fs::symlink_metadata(&dir).map(|meta| !meta.is_dir()).unwrap_or(true) || !manifest_path.is_file() {
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+        || !std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.is_file())
+    {
         bail!("{id} 不是用户拓展包（单文件脚本请先转成拓展包，内置拓展不能发布）");
     }
     if dir.join(DSH_COMPANION_MARKER).exists() {
@@ -91,9 +97,25 @@ fn package_dir(manager: &UserScriptManager, id: &str) -> anyhow::Result<(PathBuf
 }
 
 fn is_semver(version: &str) -> bool {
-    let core = version.split(['-', '+']).next().unwrap_or("");
+    // 版本还会成为 tag 和发布包文件名，预发布和构建后缀也必须是合法标识符。
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
+    let leading_zero = |part: &str| part.len() > 1 && part.starts_with('0');
+    let valid_suffix = |suffix: &str, pre: bool| suffix.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && !(pre && digits(part) && leading_zero(part))
+    });
+    let without_build = match version.split_once('+') {
+        Some((release, build)) if valid_suffix(build, false) => release,
+        Some(_) => return false,
+        None => version,
+    };
+    let core = match without_build.split_once('-') {
+        Some((core, pre)) if valid_suffix(pre, true) => core,
+        Some(_) => return false,
+        None => without_build,
+    };
     let parts = core.split('.').collect::<Vec<_>>();
-    parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+    parts.len() == 3 && parts.iter().all(|part| digits(part) && !leading_zero(part))
 }
 
 /// 包内文件（相对路径、大小），不跟随软链；遇到软链记一条错误。
@@ -189,17 +211,28 @@ fn load_publish_state(config_dir: &Path) -> BTreeMap<String, Value> {
 
 /// 发布前检查。
 pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow::Result<CheckReport> {
+    let mut report = check_draft(manager, config_dir, id)?;
+    if report.version.is_empty() {
+        report.errors.push("清单缺少版本号（version）".into());
+    } else if !is_semver(&report.version) {
+        report.errors.push(format!("版本号 {} 不是 x.y.z 形式", report.version));
+    }
+    Ok(report)
+}
+
+/// 发布对话框可以手动修正版本，最终校验的是用户提交的草稿版本。
+pub fn check_draft(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow::Result<CheckReport> {
     let (dir, manifest) = package_dir(manager, id)?;
+    Ok(check_package(&dir, &manifest, config_dir, id))
+}
+
+fn check_package(dir: &Path, manifest: &Value, config_dir: &Path, id: &str) -> CheckReport {
     let text = |key: &str| manifest.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-    for (key, label) in [("name", "名称"), ("description", "描述"), ("version", "版本号")] {
+    for (key, label) in [("name", "名称"), ("description", "描述")] {
         if text(key).is_empty() {
             errors.push(format!("清单缺少{label}（{key}）"));
         }
-    }
-    if !text("version").is_empty() && !is_semver(&text("version")) {
-        errors.push(format!("版本号 {} 不是 x.y.z 形式", text("version")));
     }
     let engine = manifest.pointer("/engines/codexpp").and_then(Value::as_u64).unwrap_or(1);
     if engine > EXTENSION_API_VERSION {
@@ -213,7 +246,7 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
             errors.push(format!("配置项 {key} 标了 secret，default 必须为空"));
         }
     }
-    let files = package_files(&dir, &mut errors);
+    let files = package_files(dir, &mut errors);
     let bytes = files.iter().map(|(_, size)| size).sum::<u64>();
     if files.len() > MAX_FILES {
         errors.push(format!("文件超过 {MAX_FILES} 个"));
@@ -221,45 +254,45 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
     if bytes > MAX_BYTES {
         errors.push(format!("总大小超过 {} MiB", MAX_BYTES / 1024 / 1024));
     }
-    let secrets = scan_secrets(&dir, &files);
+    let secrets = scan_secrets(dir, &files);
     if !secrets.is_empty() {
         errors.push(format!("发现 {} 处疑似密钥或敏感文件，移除后再发布", secrets.len()));
     }
     let has = |names: &[&str]| files.iter().any(|(file, _)| names.iter().any(|name| file.eq_ignore_ascii_case(name)));
-    let has_readme = has(&["README.md", "README", "README.zh.md"]);
+    let has_readme = has(&["README.md", "README", "README.zh.md", "README.zh-CN.md", "README.markdown"]);
     let has_license = has(&["LICENSE", "LICENSE.md", "LICENSE.txt"]);
-    let preview = {
-        let direct = text("preview");
-        if !direct.is_empty() {
-            direct
-        } else {
-            manifest
-                .get("screenshots")
-                .and_then(Value::as_array)
-                .and_then(|items| items.first())
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string()
+    // 图片按实际打包的相对路径（区分大小写）核对；GitHub 图片仅检查地址，不发网络请求。
+    let mut warnings = Vec::new();
+    let mut media = |field: &str, path: &str| {
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
         }
+        let relative = path.trim_start_matches("./");
+        if path.starts_with("https://") && !resolve_github_asset_url(path, "", "", "").is_empty() {
+            return Some(path.to_string());
+        }
+        if crate::user_scripts::extension_asset_mime(relative).is_some_and(|mime| mime.starts_with("image/"))
+            && files.iter().any(|(file, size)| file == relative && *size != 0)
+        {
+            return Some(relative.to_string());
+        }
+        let warning = format!("{field}：发布包中未找到有效图片或地址不受支持：{path}");
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+        None
     };
-    let has_preview = !preview.is_empty();
-    if !has_readme {
-        warnings.push("没有 README，发布时会按清单生成一份".into());
-    }
-    if !has_license {
-        warnings.push("没有 LICENSE，可以在发布时选择许可证".into());
-    }
-    if !has_preview {
-        warnings.push("未设置预览图（preview / screenshots），带效果图在拓展市场更容易被发现".into());
-    }
+    let preview = media("preview", &text("preview")).unwrap_or_default();
+    let screenshots = manifest["screenshots"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter_map(|path| media("screenshots", path)).take(6).collect::<Vec<_>>();
     // 优先当前包；仅在旧包没有清单来源或安装记录时，兼容本机的历史发布记录。
     let published = load_publish_state(config_dir);
     let previous = published.get(id).and_then(|record| record["repo"].as_str()).and_then(manifest_repository);
-    let source_repo = CommunityStore::new(config_dir).source_repo(id, &manifest)
+    let source_repo = CommunityStore::new(config_dir).source_repo(id, manifest)
         .or_else(|| previous.map(str::to_owned));
     let published_repo = previous.filter(|repo| source_repo.as_deref().is_some_and(|source| source.eq_ignore_ascii_case(repo)));
-    Ok(CheckReport {
+    CheckReport {
         id: id.to_string(),
         name: text("name"),
         version: text("version"),
@@ -271,34 +304,15 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
         bytes,
         has_readme,
         has_license,
-        has_preview,
+        has_preview: !preview.is_empty(),
+        has_screenshots: !screenshots.is_empty(),
         preview,
+        screenshots,
         suggested_repo_name: published_repo.and_then(|repo| repo.split_once('/'))
             .map(|(_, name)| name.to_string()).unwrap_or_else(|| format!("codexpp-{id}")),
         published_repo: published_repo.map(str::to_owned),
         source_repo,
-    })
-}
-
-/// 版本号 +1：`part` 为 `patch` 或 `minor`。直接改本地 codexpp.json，返回新版本。
-pub fn bump_version(manager: &UserScriptManager, id: &str, part: &str) -> anyhow::Result<String> {
-    let (dir, mut manifest) = package_dir(manager, id)?;
-    let current = manifest.get("version").and_then(Value::as_str).unwrap_or("0.0.0").to_string();
-    let core = current.split(['-', '+']).next().unwrap_or("0.0.0");
-    let mut numbers = core.split('.').map(|part| part.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    numbers.resize(3, 0);
-    match part {
-        "patch" => numbers[2] += 1,
-        "minor" => {
-            numbers[1] += 1;
-            numbers[2] = 0;
-        }
-        other => bail!("不认识的版本部分 {other}"),
     }
-    let next = format!("{}.{}.{}", numbers[0], numbers[1], numbers[2]);
-    manifest["version"] = json!(next);
-    crate::settings::atomic_write(&dir.join(EXTENSION_MANIFEST_FILE), serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-    Ok(next)
 }
 
 /// 按清单生成 README：名称、描述、安装方式与能力表。
@@ -472,11 +486,17 @@ pub fn locate_tool(name: &str) -> Option<PathBuf> {
 }
 
 /// 发布选项。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublishOptions {
+    /// 仅本次发布使用的版本及预检时的本地版本、账号、发布仓库。
+    pub version: String,
+    pub base_version: String,
+    pub account: String,
+    pub published_repo: Option<String>,
     /// 仓库名（不含 owner），默认 `codexpp-<id>`。
     pub repo_name: String,
-    /// 没有 LICENSE 时加的许可证：`mit` / `apache-2.0`；None 不加。
+    /// 没有 LICENSE 时加的许可证：`mit` / `apache-2.0`；None 或 `none` 不加。
     pub license: Option<String>,
     /// 没有 README 时生成。
     pub generate_readme: bool,
@@ -554,9 +574,18 @@ impl StepLog<'_> {
 }
 
 impl Publisher {
+    /// 管理器、侧栏和其他实例共用工作副本和发布记录；写操作不排队重放。
+    fn lock_publication(&self) -> anyhow::Result<std::fs::File> {
+        std::fs::create_dir_all(&self.config_dir)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(self.config_dir.join("extension_publish.lock"))?;
+        lock.try_lock_exclusive().context("无法锁定发布目录，请确认没有其他发布操作正在进行")?;
+        Ok(lock)
+    }
+
     pub fn new(config_dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
         Ok(Self {
-            gh: locate_tool("gh").context("没有找到 GitHub CLI（gh）：先安装 gh（brew install gh），再运行 gh auth login 登录")?,
+            gh: locate_tool("gh").context("请先安装 GitHub CLI，再运行 gh auth login 登录")?,
             git: locate_tool("git").context("没有找到 git")?,
             config_dir: config_dir.into(),
             remote_template: "https://github.com/{repo}.git".into(),
@@ -614,7 +643,7 @@ impl Publisher {
 
     /// gh 是否登录、当前账号。
     pub fn account(&self) -> anyhow::Result<String> {
-        self.gh(&["auth", "status"]).context("gh 没有登录：在终端运行 gh auth login")?;
+        self.gh(&["auth", "status"]).context("GitHub CLI 未登录或凭据已失效，请在终端运行 gh auth login")?;
         let login = self.gh(&["api", "user", "--jq", ".login"])?;
         if login.is_empty() {
             bail!("读不到 gh 当前账号");
@@ -655,24 +684,53 @@ impl Publisher {
         options: &PublishOptions,
         steps: &mut StepLog,
     ) -> anyhow::Result<(String, String)> {
-        let report = check(manager, &self.config_dir, id)?;
+        let _lock = self.lock_publication()?;
+        let (dir, original) = package_dir(manager, id)?;
+        let report = check_package(&dir, &original, &self.config_dir, id);
+        let version = options.version.clone();
         steps.run("发布前检查", || {
             if !report.errors.is_empty() {
                 bail!("{}", report.errors.join("；"));
             }
+            if options.base_version != report.version {
+                bail!("本地版本已变更，请重新检查后发布");
+            }
+            if !is_semver(&version) {
+                bail!("发布版本号不是有效的语义化版本（x.y.z）");
+            }
             Ok(format!("{} 个文件，{} 字节", report.files, report.bytes))
         })?;
-        let (dir, mut manifest) = package_dir(manager, id)?;
-        let version = report.version.clone();
+        let license = match options.license.as_deref().filter(|_| !report.has_license) {
+            None | Some("none") => None,
+            Some("mit" | "MIT") => Some("mit"),
+            Some("apache-2.0" | "Apache-2.0") => Some("apache-2.0"),
+            Some(other) => bail!("不支持的许可证 {other}"),
+        };
         let tag = format!("v{version}");
-        let owner = steps.run("确认 GitHub 账号", || self.account())?;
+        let owner = steps.run("确认 GitHub 账号", || {
+            let owner = self.account()?;
+            if !owner.eq_ignore_ascii_case(&options.account) {
+                bail!("GitHub 登录账号已变更，请重新检查后发布");
+            }
+            Ok(owner)
+        })?;
         let report = report.for_account(&owner);
         let name = if options.repo_name.trim().is_empty() { report.suggested_repo_name.clone() } else { options.repo_name.trim().to_string() };
-        if name.is_empty() || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')) {
+        if name.is_empty() || name == "." || name == ".." || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')) {
             bail!("仓库名只能包含字母、数字、- _ .");
         }
         let repo = format!("{owner}/{name}");
-        std::fs::create_dir_all(&self.config_dir)?;
+        if report.published_repo != options.published_repo
+            || report.published_repo.as_ref().is_some_and(|known| !known.eq_ignore_ascii_case(&repo))
+        {
+            bail!("拓展来源或发布仓库已变更，请重新检查后发布");
+        }
+        let ensure_unchanged = || -> anyhow::Result<()> {
+            if package_dir(manager, id)?.1 != original {
+                bail!("发布期间本地清单已变更，未覆盖本地修改");
+            }
+            Ok(())
+        };
         steps.run("确认 git 身份", || {
             self.git(&["config", "--get", "user.name"], &self.config_dir)
                 .and_then(|_| self.git(&["config", "--get", "user.email"], &self.config_dir))
@@ -694,6 +752,7 @@ impl Publisher {
             }
             Ok(format!("{repo} 已存在，发布 {tag}"))
         })?;
+        ensure_unchanged()?;
         let work_root = self.config_dir.join(PUBLISH_DIR);
         std::fs::create_dir_all(&work_root)?;
         let work = work_root.join(id);
@@ -703,7 +762,21 @@ impl Publisher {
         let remote = self.remote_template.replace("{repo}", &repo);
         let work_text = work.to_string_lossy().to_string();
         if exists {
-            steps.run("取回仓库", || self.git(&["clone", &remote, &work_text], &work_root))?;
+            steps.run("取回仓库", || {
+                let output = self.git(&["clone", &remote, &work_text], &work_root)?;
+                // 允许重试上次创建后未推送的空仓库，已有内容的仓库必须是同一个拓展。
+                for entry in std::fs::read_dir(&work)? {
+                    if entry?.file_name() != ".git" {
+                        let remote_manifest = self.git(&["show", "HEAD:codexpp.json"], &work)
+                            .context("目标仓库已有其他内容，未找到拓展清单，停止发布")?;
+                        if serde_json::from_str::<Value>(&remote_manifest)?["id"] != id {
+                            bail!("目标仓库的拓展 id 不一致，停止发布");
+                        }
+                        break;
+                    }
+                }
+                Ok(output)
+            })?;
         } else {
             let description = report.description.clone();
             steps.run("创建仓库", || self.gh(&["repo", "create", &repo, "--public", "--description", &description]))?;
@@ -734,24 +807,19 @@ impl Publisher {
             }
             std::fs::copy(dir.join(relative), &target)?;
         }
-        // 清单写回 repository，本地包也写一份，下次「发布新版本」用。
+        // 提交、标签与 release 都使用同一份草稿。远端步骤完成前不修改本地拓展目录。
+        let mut manifest = original.clone();
         manifest["repository"] = json!(repo);
+        manifest["version"] = json!(version);
         let manifest_text = serde_json::to_string_pretty(&manifest)?;
         std::fs::write(work.join(EXTENSION_MANIFEST_FILE), &manifest_text)?;
-        crate::settings::atomic_write(&dir.join(EXTENSION_MANIFEST_FILE), manifest_text.as_bytes())?;
         let mut extras = Vec::new();
         if !report.has_readme && options.generate_readme {
             let readme = generate_readme(&manifest, &repo);
             std::fs::write(work.join("README.md"), &readme)?;
-            std::fs::write(dir.join("README.md"), &readme)?;
-            extras.push("生成 README.md");
+            extras.push("README.md");
         }
-        if let Some(license) = options.license.as_deref().filter(|_| !report.has_license) {
-            let key = match license {
-                "mit" | "MIT" => "mit",
-                "apache-2.0" | "Apache-2.0" => "apache-2.0",
-                other => bail!("不支持的许可证 {other}"),
-            };
+        if let Some(key) = license {
             let mut body = String::new();
             steps.run("取许可证文本", || {
                 body = self.gh(&["api", &format!("licenses/{key}"), "--jq", ".body"])?;
@@ -762,17 +830,19 @@ impl Publisher {
             let author = manifest.get("author").and_then(Value::as_str).filter(|author| !author.is_empty()).unwrap_or(&owner).to_string();
             let body = body.replace("[year]", &year.to_string()).replace("[fullname]", &author);
             std::fs::write(work.join("LICENSE"), &body)?;
-            std::fs::write(dir.join("LICENSE"), &body)?;
-            extras.push("添加 LICENSE");
+            extras.push("LICENSE");
         }
-        steps.run("整理文件", || Ok(format!("{} 个文件{}", files.len(), if extras.is_empty() { String::new() } else { format!("，{}", extras.join("、")) })))?;
+        steps.run("整理文件", || Ok(format!("{} 个文件{}", files.len(), if extras.is_empty() { String::new() } else { format!("，生成 {}", extras.join("、")) })))?;
 
         let message = format!("release {tag}");
         steps.run("提交", || self.git(&["add", "-A"], &work).and_then(|_| self.git(&["commit", "--allow-empty", "-m", &message], &work)))?;
         steps.run("打标签", || self.git(&["tag", "-a", &tag, "-m", &tag], &work))?;
         let helper = format!("credential.helper=!'{}' auth git-credential", self.gh.display());
         let tag_ref = format!("refs/tags/{tag}");
-        steps.run("推送", || self.git(&["-c", "credential.helper=", "-c", &helper, "push", "origin", "HEAD", &tag_ref], &work))?;
+        steps.run("推送", || {
+            ensure_unchanged()?;
+            self.git(&["-c", "credential.helper=", "-c", &helper, "push", "origin", "HEAD", &tag_ref], &work)
+        })?;
 
         let archive = work_root.join(crate::extension_discovery::asset_name(id, &tag));
         let archive_text = archive.to_string_lossy().to_string();
@@ -782,14 +852,25 @@ impl Publisher {
         })?;
         steps.run("添加 topic", || self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC]))?;
 
-        let mut state = load_publish_state(&self.config_dir);
-        let preview = resolve_github_asset_url(&report.preview, "https://raw.githubusercontent.com", &repo, &tag);
-        state.insert(id.to_string(), json!({
-            "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs(), "preview": preview,
-        }));
-        crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), serde_json::to_string_pretty(&state)?.as_bytes())?;
-        // 发布成功后这份目录是工作副本，不再用之前的安装快照判定是否需要更新。
-        CommunityStore::new(&self.config_dir).forget_install(id)?;
+        steps.run("同步本地拓展", || {
+            ensure_unchanged()?;
+            for file in extras {
+                let bytes = std::fs::read(work.join(file))?;
+                std::fs::File::create_new(dir.join(file)).with_context(|| format!("无法新建 {file}"))?.write_all(&bytes)?;
+            }
+            let mut state = load_publish_state(&self.config_dir);
+            let resolve = |path: &str| resolve_github_asset_url(path, "https://raw.githubusercontent.com", &repo, &tag);
+            let screenshots = report.screenshots.iter().map(|path| resolve(path)).collect::<Vec<_>>();
+            state.insert(id.to_string(), json!({
+                "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs(),
+                "preview": resolve(&report.preview), "screenshots": screenshots,
+            }));
+            crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), &serde_json::to_vec_pretty(&state)?)?;
+            CommunityStore::new(&self.config_dir).forget_install(id)?;
+            ensure_unchanged()?;
+            crate::settings::atomic_write(&dir.join(EXTENSION_MANIFEST_FILE), manifest_text.as_bytes())?;
+            Ok(format!("{repo} {tag}"))
+        }).with_context(|| format!("{repo} {tag} 已发布，但本地同步未完成"))?;
         Ok((repo, version))
     }
 }
@@ -844,9 +925,10 @@ impl Publisher {
             entries.push(json!({
                 "repo": repo,
                 "name": name.or_else(|| cached.map(|entry| entry.name.as_str())).or_else(|| local.as_ref()?.get("name")?.as_str()),
-                "preview": record.and_then(|(_, r)| r["preview"].as_str()).filter(|url| !url.is_empty())
+                "preview": record.and_then(|(_, r)| r["preview"].as_str())
                     .or_else(|| cached.map(|entry| entry.preview.as_str())).unwrap_or_default(),
-                "screenshots": cached.map(|entry| &entry.screenshots).cloned().unwrap_or_default(),
+                "screenshots": record.and_then(|(_, r)| r["screenshots"].as_array()).map(|images| json!(images))
+                    .unwrap_or_else(|| json!(cached.map(|entry| &entry.screenshots).cloned().unwrap_or_default())),
                 "url": text("url"),
                 "description": text("description"),
                 "stars": item["stargazerCount"].as_u64().unwrap_or(0),
@@ -865,6 +947,7 @@ impl Publisher {
 
     /// 下架：去掉 topic，社区栏不再列出；仓库、release 都保留，可以重新上架。
     pub fn unlist(&self, repo: &str) -> anyhow::Result<()> {
+        let _lock = self.lock_publication()?;
         self.own_repo(repo)?;
         self.gh(&["repo", "edit", repo, "--remove-topic", crate::extension_discovery::TOPIC])?;
         Ok(())
@@ -872,6 +955,7 @@ impl Publisher {
 
     /// 重新上架：加回 topic。
     pub fn relist(&self, repo: &str) -> anyhow::Result<()> {
+        let _lock = self.lock_publication()?;
         self.own_repo(repo)?;
         self.gh(&["repo", "edit", repo, "--add-topic", crate::extension_discovery::TOPIC])?;
         Ok(())
@@ -879,6 +963,7 @@ impl Publisher {
 
     /// 删除 GitHub 仓库（不可恢复），并清掉本机的发布记录。本地拓展包不动。
     pub fn delete_repo(&self, repo: &str) -> anyhow::Result<()> {
+        let _lock = self.lock_publication()?;
         self.own_repo(repo)?;
         if let Err(error) = self.gh(&["repo", "delete", repo, "--yes"]) {
             let message = format!("{error:#}");

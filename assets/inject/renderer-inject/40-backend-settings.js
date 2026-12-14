@@ -963,10 +963,11 @@
   }
 
   /** 拓展设置面板保存配置：后台只收清单里声明过的项；拓展用 onConfigUpdate 接住时原地生效，否则整体热重载。 */
-  /** merge 为 true：只覆盖给出的项，其余已存的值保留；默认整份替换（通用表单逐项保存时传的是整份）。 */
+  /** merge 为 true：只覆盖给出的项，其余已存的值保留。 */
   async function saveCodexPlusExtensionConfig(key, values, merge = false) {
     const result = await postJson("/user-scripts/set-config", { key, values: values && typeof values === "object" ? values : {}, merge });
     if (!result || result.status !== "ok") throw new Error(result?.message || "拓展配置没有保存");
+    codexPlusInventoryRequest = null;
     const config = result.config && typeof result.config === "object" ? result.config : {};
     const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
     if (local?.package) local.package.config = config;
@@ -997,10 +998,20 @@
   }
 
   /** 启停用户脚本：写开关后热重载，页面里的实例才会真的卸下 / 装上。 */
+  const codexPlusPendingScriptToggles = new Set();
   async function setUserScriptEnabled(key, enabled) {
-    if (!key) return;
-    await loadUserScripts("/user-scripts/set-script-enabled", { key, enabled });
-    await reloadUserScriptsAfterChange();
+    if (!key || codexPlusPendingScriptToggles.has(key)) return;
+    codexPlusPendingScriptToggles.add(key);
+    try {
+      const result = await postJson("/user-scripts/set-script-enabled", { key, enabled });
+      if (!result?.scripts) {
+        showToast(result?.message || "拓展开关没有保存", { type: "error" });
+        return;
+      }
+      await reloadUserScriptsAfterChange();
+    } finally {
+      codexPlusPendingScriptToggles.delete(key);
+    }
   }
 
   /**
@@ -1009,11 +1020,22 @@
    * 只改开关不会动已经跑起来的拓展实例：不重载的话关掉的拓展界面还挂着，
    * 打开的拓展也要等下次启动才装上。重载失败时仍刷新清单，开关状态至少准确。
    */
+  let codexPlusPendingScriptReloads = 0;
   async function reloadUserScriptsAfterChange() {
-    const result = await postJson("/user-scripts/reload", {});
-    if (result?.status === "unknown") showToast(result.message, { type: "warn" });
-    else if (!result?.scripts) showToast(`拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
+    codexPlusPendingScriptReloads++;
+    let result;
+    try {
+      result = await postJson("/user-scripts/reload", {});
+    } finally {
+      codexPlusPendingScriptReloads--;
+    }
     codexPlusInventoryRequest = null;
+    if (result?.scripts) {
+      applyCodexPlusUserScripts(result);
+      return;
+    }
+    if (result?.status === "unknown") showToast(result.message, { type: "warn" });
+    else showToast(`拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
     await loadUserScripts("/user-scripts/list", {}, result?.status === "unknown");
   }
 
@@ -1110,11 +1132,44 @@
    */
   let codexPlusInventoryRequest = null;
 
+  function applyCodexPlusUserScripts(result) {
+    const changed = !codexPlusUserScriptsLoaded || result.enabled !== codexPlusUserScripts.enabled
+      || JSON.stringify(result.scripts) !== JSON.stringify(codexPlusUserScripts.scripts);
+    codexPlusUserScripts = result;
+    codexPlusUserScriptsLoaded = true;
+    syncCodexPlusBuiltinExtensionToggles();
+    if (changed && codexPlusActiveEntry() === "extensions") refreshCodexPlusExtensionsView();
+  }
+
+  // 管理器热重载和原地改配置都走这里。侧栏自己发起的请求直接用响应，不再扫描一次磁盘。
+  function codexPlusRuntimeInventoryChanged(key, config) {
+    codexPlusInventoryRequest = null;
+    if (key) {
+      const local = codexPlusUserScripts.scripts.find((script) => script.key === key);
+      if (local?.package) {
+        if (local.package.config === config) return;
+        local.package.config = config;
+        if (codexPlusMountedSettingsPanel?.key === key) unmountCodexPlusSettingsPanel();
+        if (codexPlusActiveEntry() === "extensions" && codexPlusExtensionsSelectionDetail()?.local?.key === key) {
+          refreshCodexPlusExtensionsView();
+        }
+        return;
+      }
+    }
+    if (codexPlusPendingScriptReloads) return;
+    if (codexPlusActiveEntry() === "extensions" || document.querySelector("[data-codex-builtin-extension]")) {
+      void loadUserScripts();
+    } else {
+      codexPlusUserScriptsLoaded = false;
+    }
+  }
+
   async function loadUserScripts(path = "/user-scripts/list", payload = {}, runtimeUnknown = false) {
     const listing = path === "/user-scripts/list";
     if (listing && codexPlusInventoryRequest && !runtimeUnknown) return codexPlusInventoryRequest;
     const requestPayload = listing
-      ? { ...payload, runtime_status: window.__codexPlusUserScripts?.scripts || {} }
+      ? { ...payload, runtime_status: Object.fromEntries(Object.entries(window.__codexPlusUserScripts?.scripts || {})
+        .map(([key, { status, error }]) => [key, { status, error }])) }
       : payload;
     const request = postJson(path, requestPayload);
     codexPlusInventoryRequest = listing ? request : null;
@@ -1127,11 +1182,7 @@
     }
     if (result?.scripts) {
       if (runtimeUnknown) result.scripts.forEach((script) => { script.status = "unknown"; });
-      const changed = !codexPlusUserScriptsLoaded || JSON.stringify(result.scripts) !== JSON.stringify(codexPlusUserScripts.scripts);
-      codexPlusUserScripts = result;
-      codexPlusUserScriptsLoaded = true;
-      syncCodexPlusBuiltinExtensionToggles();
-      if (changed && codexPlusActiveEntry() === "extensions") refreshCodexPlusExtensionsView();
+      applyCodexPlusUserScripts(result);
     } else if (result?.status === "failed") {
       showToast(result.message, { type: "error" });
     }
@@ -1192,14 +1243,7 @@
     if (Array.isArray(result?.scripts)) {
       codexPlusScriptMarket = codexPlusScriptMarketFromPayload(result);
     }
-    // 后端装完会把本地清单一起带回来，省一次往返。
-    if (result?.user_scripts?.scripts) {
-      codexPlusInventoryRequest = null;
-      codexPlusUserScripts = result.user_scripts;
-      codexPlusUserScriptsLoaded = true;
-    } else {
-      await loadUserScripts();
-    }
+    await reloadUserScriptsAfterChange();
     if (codexPlusExtensionsSelected?.kind === "market" && codexPlusExtensionsSelected.key === id) {
       const installed = (codexPlusUserScripts.scripts || []).find((script) => script.market_id === id);
       if (installed) codexPlusExtensionsSelected = { kind: "installed", key: installed.key };

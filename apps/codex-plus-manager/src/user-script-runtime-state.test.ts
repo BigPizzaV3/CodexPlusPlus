@@ -54,6 +54,7 @@ function harness(actionNames: string[] = []) {
     t: (value: string) => value,
     isSuccessStatus: (status: string) => status === "ok",
     marketRequest: { current: null },
+    inventorySequence: { current: 0 },
     setScriptMarket: (update: (previous: unknown) => unknown) => { state.market = update(state.market); },
     syncMarketInstalledState: (current: unknown) => current,
     showResultNotice: () => {},
@@ -150,4 +151,23 @@ test("切回市场保留缓存、合并并发读取，强制刷新不被旧请�
   h.responses.set("refresh_script_market", { status: "failed" });
   await h.actions.refreshScriptMarket(true);
   assert.equal(h.state.market, fresh);
+});
+
+test("侧栏事件只更新拓展清单，晚到的旧刷新不能覆盖热重载结果", async () => {
+  const h = harness(["refreshUserScriptInventory", "reloadUserScripts"]);
+  const saved = result([script("user:a", "disabled")]);
+  saved.settings.revision = "local";
+  h.state.settings = saved;
+  h.responses.set("refresh_user_script_inventory", result([script("user:a", "loaded")]));
+  await h.actions.refreshUserScriptInventory(true);
+  assert.deepEqual(statuses(h.state.settings), { "user:a": "loaded" });
+  assert.equal(h.state.settings.settings.revision, "local");
+  let finish!: (result: Result) => void;
+  h.responses.set("refresh_user_script_inventory", new Promise<Result>((resolve) => { finish = resolve; }));
+  const old = h.actions.refreshUserScriptInventory(true);
+  h.responses.set("reload_user_scripts", saved);
+  await h.actions.reloadUserScripts();
+  finish(result([script("user:a", "loaded")]));
+  await old;
+  assert.equal(h.state.settings, saved);
 });

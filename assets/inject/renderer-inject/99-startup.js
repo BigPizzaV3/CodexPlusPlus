@@ -57,6 +57,16 @@
   // 放在 99-tail 收尾之前，确保 IIFE 结束前 window.codexPlus 已经可用——
   // 用户脚本的注入晚于本脚本，不会撞上这个时间点。
   installCodexPlusBuiltinServices();
+  window.__codexPlusUserScripts.inventoryChanged = codexPlusRuntimeInventoryChanged;
+  window.__codexPlusUserScripts.publishedChanged = () => {
+    const { mine, community } = codexPlusExtensionSources;
+    mine.loading = mine.loaded = community.loaded = false;
+    clearCodexPlusExtensionReadmes();
+    codexPlusRuntimeInventoryChanged();
+    if (codexPlusActiveEntry() === "extensions" && codexPlusExtensionsFilter === "mine") {
+      void loadCodexPlusPublished(true);
+    }
+  };
   window.codexPlus = buildCodexPlusExtensionApi();
   window.dispatchEvent(new Event("codex-plus-extension-api-ready"));
   // 同页重复注入：已经在跑的用户脚本还挂在上一代内核上，请求一次重载把它们搬过来（只在不会整页刷新时才做，

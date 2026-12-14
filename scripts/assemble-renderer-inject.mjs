@@ -22,18 +22,19 @@ const fragmentDir = path.join(root, "assets/inject/renderer-inject");
 const artifactPath = path.join(root, "assets/inject/renderer-inject.js");
 const checkOnly = process.argv.includes("--check");
 
-// 两个宿主共享卡片布局和 README 渲染。注入端是普通 IIFE，不能直接导入模块。
+// 两个宿主共享卡片布局、README 渲染和发布草稿。注入端是普通 IIFE，不能直接导入模块。
 const managerSrc = path.join(root, "apps/codex-plus-manager/src");
-const [cards, markdown] = await Promise.all([
+const [cards, markdown, publish] = await Promise.all([
   readFile(path.join(managerSrc, "extension-cards.css"), "utf8"),
   readFile(path.join(managerSrc, "extension-markdown.js"), "utf8"),
+  readFile(path.join(managerSrc, "extension-publish.js"), "utf8"),
 ]);
 const sharedPath = path.join(fragmentDir, "09-extension-presentation.generated.js");
-const shared = `  // Generated from extension-cards.css and extension-markdown.js by assemble-renderer-inject.mjs.
+const shared = `  // Generated from extension-cards.css, extension-markdown.js and extension-publish.js by assemble-renderer-inject.mjs.
   const codexPlusExtensionCardsCss = ${JSON.stringify(cards.replace(/\r\n/g, "\n"))};
-${markdown.replace(/\r\n/g, "\n").replace(/^export /gm, "")}`;
+${[markdown, publish].join("\n").replace(/\r\n/g, "\n").replace(/^export /gm, "")}`;
 if (checkOnly) {
-  if (await readFile(sharedPath, "utf8") !== shared) throw new Error("拓展共用样式或 README 渲染已更改，请重新组装注入脚本");
+  if (await readFile(sharedPath, "utf8") !== shared) throw new Error("拓展共用代码已更改，请重新组装注入脚本");
 } else {
   await writeFile(sharedPath, shared, "utf8");
 }

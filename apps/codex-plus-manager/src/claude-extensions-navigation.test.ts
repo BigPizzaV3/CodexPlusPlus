@@ -520,18 +520,18 @@ test("Codex 保存动作默认省略 host 参数并保留热重载", async () =>
     await row.context.setUserScriptEnabled("user:both", false, host);
     assert.deepEqual(row.requests, [{ command: "set_user_script_enabled", payload: { key: "user:both", enabled: false } }]);
     assert.ok(row.events.includes("reload"));
-    assert.ok(row.events.includes("refresh"));
+    assert.ok(!row.events.includes("refresh"));
     assert.equal(row.state.form, row.draft);
     assert.equal(row.memo.status, row.originalMemo);
   }
 });
 
-test("Codex 单项开关在热重载待确认时不立即覆盖运行状态", async () => {
+test("Codex 单项开关直接采用热重载结果，不重复扫描或覆盖待确认状态", async () => {
   for (const reloadStatus of ["ok", "failed", "warning"]) {
     const h = extensionActionHarness(extensionActionResult(false), reloadStatus);
     await h.context.setUserScriptEnabled("user:both", false, "codex");
     assert.ok(h.events.includes("reload"));
-    assert.equal(h.events.includes("refresh"), reloadStatus !== "warning");
+    assert.ok(!h.events.includes("refresh"));
   }
 });
 

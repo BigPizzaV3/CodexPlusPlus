@@ -1149,11 +1149,12 @@ function ScriptRow({ host, listing, legacy, source, script, globalEnabled, pageS
       />
     ) : configSchema.length ? (
       <ExtensionConfigForm
+        partial
         fields={configSchema}
         values={script.package?.config ?? {}}
         onCancel={() => setDetailTab(null)}
         onSave={async (values) => {
-          if (await actions.setExtensionConfig(script.key, values)) setDetailTab(null);
+          if (await actions.setExtensionConfig(script.key, values, { merge: true })) setDetailTab(null);
         }}
       />
     ) : null,

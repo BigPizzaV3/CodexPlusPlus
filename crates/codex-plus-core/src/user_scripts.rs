@@ -20,6 +20,20 @@ pub const EXTENSION_API_VERSION: u64 = 1;
 /// 拓展包的清单文件名。目录里有它，目录才被当成拓展包。
 pub const EXTENSION_MANIFEST_FILE: &str = "codexpp.json";
 
+// 只通知管理器重新读取，配置值和运行时对象不经过跨进程事件。
+static USER_SCRIPTS_CHANGED: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn on_user_scripts_changed(listener: impl Fn(bool) + Send + Sync + 'static) {
+    assert!(USER_SCRIPTS_CHANGED.set(Box::new(listener)).is_ok());
+}
+
+pub fn notify_user_scripts_changed(published_changed: bool) {
+    if let Some(listener) = USER_SCRIPTS_CHANGED.get() {
+        listener(published_changed);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("用户脚本热重载请求超时，执行结果尚未确认，请检查实际效果后再操作。")]
 pub struct ReloadOutcomeUnknown;
@@ -45,6 +59,14 @@ pub async fn reload_live_scripts(
         .as_deref()
         .context("Codex renderer has no WebSocket URL")?;
     reload_scripts_at(websocket, manager).await
+}
+
+pub async fn notify_live_publication(debug_port: u16) -> anyhow::Result<()> {
+    let targets = crate::cdp::list_targets(debug_port).await?;
+    let target = live_runtime_target(&targets)?;
+    let websocket = target.web_socket_debugger_url.as_deref().context("Codex renderer has no WebSocket URL")?;
+    crate::bridge::evaluate_script(websocket, "window.__codexPlusUserScripts?.publishedChanged?.()").await?;
+    Ok(())
 }
 
 /// 拓展配置改了以后先试着原地生效：页面里这个拓展的所有实例都用 `ctx.onConfigUpdate` 接住新配置时返回 `"applied"`，
@@ -1756,6 +1778,7 @@ impl UserScriptManager {
   const mode = window.__codexPlusUserScripts.prepareReload();
   if (mode === "page") return JSON.stringify({{ mode }});
   {bundle}
+  window.__codexPlusUserScripts.inventoryChanged?.();
   return JSON.stringify({{ mode, scripts: window.__codexPlusUserScripts.scripts }});
 }})()"#
         ))

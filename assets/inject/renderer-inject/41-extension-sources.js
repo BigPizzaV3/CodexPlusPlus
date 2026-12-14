@@ -1,7 +1,7 @@
   // 拓展页的「社区 / 我发布的 / dsh 插件」分栏，以及精选 / 社区的排序（对齐管理器「拓展」页）。
   // 数据与操作都经桥接交给管理器进程里同一套实现（core 的宿主路由，见 routes::register_host_route）：
   //   /extension-market/community  社区拓展：列表、显示开关、prepare → 确认 → install / discard
-  //   /extension-market/published  我发布的：列表、下架、重新上架、删除仓库（gh 鉴权）
+  //   /extension-market/published  发布检查、发布、列表、下架、重新上架、删除仓库（gh 鉴权）
   //   /extension-market/dsh        dsh 插件：导入、启停、按行停用 / 配置、重新分析、skill、移除、接入 Codex
   // payload 统一是 `{ action, payload }`。状态放在这里，主区重画时从这里读，不缓存 DOM。
 
@@ -688,21 +688,25 @@
 
   // ── 我发布的 ──────────────────────────────────────────────────────────
 
-  async function loadCodexPlusPublished() {
+  async function loadCodexPlusPublished(force = false) {
     const state = codexPlusExtensionSources.mine;
-    if (state.loading) return;
-    state.loading = true;
+    if (state.loading && !force) return;
+    // 新发布成功后必须读新清单；之前的读取即使晚到也不能覆盖它。
+    const request = codexPlusExtensionSourceCall("mine", "mine");
+    state.loading = request;
     state.error = "";
-    codexPlusExtensionSourcesRefresh();
+    if (!state.listing && codexPlusExtensionsFilter === "mine" && !codexPlusExtensionsSelected) codexPlusExtensionSourcesRefresh();
     try {
-      state.listing = await codexPlusExtensionSourceCall("mine", "mine");
+      const listing = await request;
+      if (state.loading !== request) return;
+      state.listing = listing;
     } catch (error) {
+      if (state.loading !== request) return;
       state.error = String(error?.message || error);
-    } finally {
-      state.loading = false;
-      state.loaded = true;
-      codexPlusExtensionSourcesRefresh();
     }
+    state.loading = false;
+    state.loaded = true;
+    if (codexPlusExtensionsFilter === "mine" && !codexPlusExtensionsSelected) codexPlusExtensionSourcesRefresh();
   }
 
   async function runCodexPlusPublished(repo, action, done) {
@@ -715,8 +719,7 @@
     try {
       await codexPlusExtensionSourceCall("mine", action, { repo });
       state.notice = done;
-      state.busy = "";
-      await loadCodexPlusPublished();
+      await loadCodexPlusPublished(true);
       // 下架 / 删除后社区栏的缓存已在后台清掉，下次切过去重新读。
       codexPlusExtensionSources.community.loaded = false;
     } catch (error) {
@@ -793,7 +796,7 @@
     const empty = state.loading || !state.loaded ? "正在读取…"
       : listing?.entries?.length ? "没有匹配的拓展。"
       : state.error ? "读取失败：需要本机装好 gh 并登录。"
-      : "还没有发布过拓展。在管理工具「本地」里点拓展包的「…」→「发布到 GitHub」。";
+      : "还没有发布过拓展。";
     const body = cards.length ? renderCodexPlusExtensionsSection(title, cards) : `<h2 class="codex-plus-discovery-section-title">${escapeHtml(title)}</h2>${renderCodexPlusExtensionSourceEmpty(empty)}`;
     return `${renderCodexPlusExtensionSourceNotices(state)}${hint}${body}`;
   }
@@ -1108,9 +1111,7 @@
       }
       const publish = target.getAttribute("data-codex-extension-publish");
       if (publish) {
-        void postJson("/manager/open", { page: "userScripts", section: `publish:${publish}` }).then((result) => {
-          if (result.status !== "ok") showToast(result.message || "打开管理工具失败", { type: "error" });
-        });
+        void openCodexPlusExtensionPublish(target.closest(".codex-plus-extensions-page"), publish);
         return true;
       }
     }

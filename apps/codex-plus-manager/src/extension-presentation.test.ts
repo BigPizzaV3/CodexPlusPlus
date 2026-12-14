@@ -2,6 +2,26 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { loadExtensionPreview, renderCodexPlusMarkdown } from "./extension-markdown.js";
+import { codexPlusPublishVersion, codexPlusValidPublishVersion, codexPlusValidPublishRepoName, codexPlusPublishPayload } from "./extension-publish.js";
+
+test("发布仓库只接受单个名称，不接受路径或空值", () => {
+  assert.ok(codexPlusValidPublishRepoName(" notes-v2.1_demo "));
+  for (const invalid of [" ", ".", "..", "user/repo", "a b"]) assert.equal(codexPlusValidPublishRepoName(invalid), false);
+});
+
+test("两端共享版本草稿：递增清零、预发布、非法版本及预检基线", () => {
+  const report = Object.freeze({ id: "notes", version: "2.1.65", publishedRepo: "me/notes", suggestedRepoName: "notes", hasLicense: true, gh: { account: "me" } });
+  for (const [part, value] of [["patch", "2.1.66"], ["minor", "2.2.0"], ["major", "3.0.0"]] as const) {
+    assert.equal(codexPlusPublishVersion(report.version, part), value);
+  }
+  assert.equal(codexPlusPublishVersion("1.0.4-rc.2+local", "minor"), "1.1.0");
+  for (const bad of ["", "2.1", "01.0.0", "1.0.0-01", "1.2.3+foo/bar", "2.0.0-alpha..1", "1.2.3-a_b"]) {
+    assert.equal(codexPlusValidPublishVersion(bad), false);
+  }
+  assert.deepEqual(codexPlusPublishPayload(report, { version: " 2.2.0 ", repoName: "other", license: "mit" }), {
+    id: "notes", version: "2.2.0", baseVersion: "2.1.65", account: "me", publishedRepo: "me/notes", repoName: "notes", license: "none", generateReadme: true,
+  });
+});
 
 test("管理器与多开 worker 在启动 helper 前均登记拓展市场和发布路由", () => {
   const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");

@@ -991,8 +991,10 @@
     "Fast 模式": "Fast Mode",
     "GCP 配置向导": "GCP Setup Wizard",
     "Gateway 配置向导": "Gateway Setup Wizard",
+    "GitHub CLI 未登录或凭据已失效，请在终端运行 gh auth login": "GitHub CLI is signed out or its credentials have expired. Run gh auth login in your terminal.",
     "GitHub 仓库": "GitHub repository",
     "GitHub 星数": "GitHub stars",
+    "GitHub 登录账号已变更，请重新检查后发布": "The GitHub account changed. Check again before publishing.",
     "Hooks 编辑器": "Hooks editor",
     "JSON 格式不对": "Invalid JSON format",
     "JSON 格式，失焦后保存。": "JSON format; saves on blur.",
@@ -1166,6 +1168,7 @@
     "不做了，记录保留": "Dropped, record kept",
     "不兼容": "Incompatible",
     "不写 API 文件": "Does not write API files",
+    "不加": "None",
     "不单独指定": "Not set",
     "不可信内容隔离为工具输出": "Isolate Untrusted Content as Tool Output",
     "不可用": "Unavailable",
@@ -1199,6 +1202,7 @@
     "为助手长回复提供逐段聚焦的阅读引导。": "Highlight paragraphs step by step to guide reading in long assistant replies.",
     "主会话可以派生子代理并行干活。": "Allow the main session to spawn Subagents to work in parallel.",
     "主机与本地服务配置不符": "Host does not match the local service",
+    "主版本号 +1": "Major version +1",
     "主页": "Homepage",
     "主题 id 只能是字母、数字、_、-": "Theme ID may only contain letters, numbers, _, and -",
     "主题名称": "Theme name",
@@ -1238,6 +1242,8 @@
     "从模板开始…": "Start from template…",
     "从远端目录加载插件。": "Load Plugins from a remote catalog.",
     "仓库信息": "Repository info",
+    "仓库名": "Repository name",
+    "仓库名只能包含字母、数字、- _ .": "Use only letters, numbers, hyphens, underscores and periods in repository names.",
     "代理可在回合之外主动给用户发消息。": "Allow agents to message the user asynchronously outside an active turn.",
     "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）": "Write the proxy as http://host:port (https:// and socks5:// work too)",
     "代理收到消息时唤醒休眠中的会话。": "Wake sleeping sessions when an agent receives a message.",
@@ -1453,8 +1459,11 @@
     "列出当前 gh 账号名下带 codexpp-extension 标签的仓库，以及从本机发布、已下架的仓库。下架只是去掉标签，仓库保留；删除仓库不可恢复。": "Repositories under the current gh account tagged codexpp-extension, plus repositories published from this machine and later unlisted. Unlisting only removes the tag and keeps the repository; deleting a repository cannot be undone.",
     "刚刚": "Just now",
     "刚记下，还没决定要不要做": "Just captured, not yet triaged",
+    "创建 release": "Create release",
     "创建一份独立的本地草稿，不会覆盖原拓展。": "Create a local draft without changing the original extension.",
     "创建二创草稿": "Create Remix draft",
+    "创建仓库": "Create repository",
+    "初始化工作副本": "Initialize working copy",
     "删除": "Delete",
     "删除 GitHub 仓库": "Delete GitHub repository",
     "删除 Key": "Delete key",
@@ -1523,14 +1532,22 @@
     "原生菜单已变化，请关闭菜单后重新打开再试。": "Native menu changed. Close and reopen the menu to try again.",
     "原生输入预测": "Native Input Predictions",
     "原生输入预测（实验）": "Native composer predictions (experimental)",
+    "发布": "Publish",
     "发布到 GitHub": "Publish to GitHub",
+    "发布前检查": "Preflight checks",
+    "发布新版本": "Publish a new version",
+    "发布时生成": "Generated on publish",
+    "发布期间本地清单已变更，未覆盖本地修改": "The manifest changed during publishing. Local changes were preserved.",
     "发布版本": "Published version",
+    "发布版本号不是有效的语义化版本（x.y.z）": "Enter a valid semantic version (x.y.z).",
+    "取回仓库": "Clone repository",
     "取消": "Cancel",
     "取消即中断": "Cancel as Interrupt",
     "取消归档": "Unarchive",
     "取消登录": "Cancel sign-in",
     "取消请求直接触发中断，不再等当前步骤跑完。": "Treat cancel requests as immediate interrupts instead of waiting for the current step.",
     "取消选中（Esc）": "Deselect (Esc)",
+    "取许可证文本": "Fetch license text",
     "受控标签页的目标网站可收到包含会话标识的 x-browser-agent 请求头。原生扩展会保留开启状态；关闭此兼容选项或恢复服务文件不会关闭扩展已保存的标识设置。\n\n此选项不代替站点授权、企业策略或浏览器操作审批。仅适配指定 Windows 原生运行时的 Edge / Chrome 稳定版扩展。\n\n保存后需由你关闭并重新启动 Codex / Codex++ 才能完成验收，不会自动重启。": "Target sites in controlled tabs may receive an x-browser-agent header containing a session identifier. The native extension retains its enabled state; turning off this compatibility option or restoring service files does not disable the extension's saved setting.\n\nThis option does not replace site authorization, enterprise policies, or browser action approvals. It only applies to stable Edge / Chrome extensions on supported Windows native runtimes.\n\nAfter saving, manually quit and restart Codex / Codex++ to verify—it will not restart automatically.",
     "受管理": "Managed",
     "受管理的 hook 不能在这里切换": "Managed hooks cannot be toggled here",
@@ -1561,6 +1578,7 @@
     "同一回合里按步骤切换模型。": "Switch models step by step within a single turn.",
     "同一对话保持一个成员，不同对话依次分配。": "Keeps one member per conversation; different conversations are assigned in turn.",
     "同步官方登录": "Sync official sign-in",
+    "同步本地拓展": "Sync local extension",
     "名称": "Name",
     "名称（可选）": "Name (optional)",
     "后台事件处理器必须是函数": "Background event handler must be a function",
@@ -1699,8 +1717,10 @@
     "复制 AI 改造提示词": "Copy AI Remix prompt",
     "复制 MCP JSON": "Copy MCP JSON",
     "复制一键安装链接": "Copy one-click install link",
+    "复制发帖介绍": "Copy post snippet",
     "复制失败": "Copy failed",
     "复制失败，请选中识别结果手动复制": "Copy failed. Select the transcript to copy it manually",
+    "复制拓展广场链接": "Copy directory link",
     "复制文字": "Copy text",
     "复制输出": "Copy output",
     "复制链接": "Copy link",
@@ -1816,6 +1836,7 @@
     "导出恢复记录": "Export recovery log",
     "导出成功": "Exported",
     "导出结果不完整": "Export result is incomplete",
+    "封面图": "Cover",
     "将修改": "Will be modified",
     "将创建": "Will be created",
     "将消息位置和简短摘录保存在本机。": "Save message positions and short excerpts locally.",
@@ -1872,6 +1893,7 @@
     "已切换": "Failed over",
     "已切换 Mini 浮窗显示状态。": "Toggled Mini overlay visibility.",
     "已加载": "Loaded",
+    "已包含": "Included",
     "已发送重载指令，正在刷新状态…": "Reload command sent; refreshing status…",
     "已取消": "Cancelled",
     "已取消切换，未改动任何文件。": "Switch canceled; no files were modified.",
@@ -2061,6 +2083,7 @@
     "打开管理工具失败": "Failed to open Manager",
     "打开远程控制": "Open Remote Control",
     "打开远程控制后开始监听任务通知。": "Enable remote control to start watching for task notifications.",
+    "打标签": "Tag version",
     "托管配置已改变": "Managed configuration changed",
     "执行器能力探测": "Executor Capability Probing",
     "执行器能力探测 v2": "Executor Capability Probing v2",
@@ -2095,6 +2118,7 @@
     "拓展想问你": "Extension asks",
     "拓展权限": "Extension permissions",
     "拓展来源": "Extension sources",
+    "拓展来源或发布仓库已变更，请重新检查后发布": "The source or destination repository changed. Check again before publishing.",
     "拓展设置": "Extension settings",
     "拓展详情": "Extension details",
     "拓展配置没有保存": "Extension settings were not saved",
@@ -2144,8 +2168,10 @@
     "推荐内容": "Recommended",
     "推荐内容加载中…": "Loading recommendations…",
     "推荐插件": "Recommended Plugins",
+    "推送": "Push",
     "推送到微信": "Push to WeChat",
     "描述": "Description",
+    "提交": "Commit",
     "提交提问": "Prompt submit",
     "提供官方内置 Plan 技能，强化复杂任务的拆解与分步验收。": "Provides the official built-in Plan Skill for breaking down and verifying complex tasks step by step.",
     "提供的服务": "Provided services",
@@ -2208,6 +2234,7 @@
     "放弃未保存的修改？": "Discard unsaved changes?",
     "故障转移": "Failover",
     "整个会话固定": "Whole conversation",
+    "整理文件": "Prepare files",
     "文件不存在": "File not found",
     "文件内容无需修改": "No file content changes needed",
     "文件型工具音频传递": "File-Based Tool Audio Transfer",
@@ -2273,6 +2300,7 @@
     "无法读取本地模型状态，请重试。": "Unable to read the local model status. Please retry.",
     "无法读取此聊天的完整执行记录，原对话保留。": "Unable to read complete execution history for this chat; original conversation kept.",
     "无法读取目标区间的完整执行记录，未执行回滚。": "Unable to read complete execution history for the target range; rollback skipped.",
+    "无法锁定发布目录，请确认没有其他发布操作正在进行": "Could not lock the publishing directory. Check whether another release is in progress.",
     "无退出码": "No exit code",
     "无限重连": "Unlimited Reconnect",
     "日志与界面里的密钥自动打码。": "Automatically redact secrets in logs and UI.",
@@ -2366,6 +2394,7 @@
     "未找到目标轮次，未执行回滚。": "Target turn not found; rollback skipped.",
     "未找到麦克风": "No microphone found",
     "未接入": "Not connected",
+    "未提供": "Not provided",
     "未登录": "Not signed in",
     "未知": "Unknown",
     "未知作者": "Unknown author",
@@ -2397,6 +2426,7 @@
     "本地模型下载失败，请重试。": "Local model download failed. Please retry.",
     "本地模型尚未下载": "Local model not downloaded",
     "本地模型已下载": "Local model downloaded",
+    "本地版本已变更，请重新检查后发布": "The local version changed. Check again before publishing.",
     "本月": "This month",
     "本期": "This period",
     "本机源码": "Local source",
@@ -2421,6 +2451,7 @@
     "极致": "Ultra",
     "极高": "Extra high",
     "柔和背景壁纸，减少对代码阅读的干扰（0–24px），仅作用于壁纸层不影响文字。": "Soften the background wallpaper to reduce distraction while reading code (0–24px). Applies only to the wallpaper layer.",
+    "查看检查详情": "View check details",
     "查看直连供应商列表，点任一家「使用」即可直接切换过去": "View direct providers and click Use on any provider to switch directly",
     "标签": "Tags",
     "标识符": "Identifier",
@@ -2438,6 +2469,7 @@
     "桥接降级，自动修复中": "Bridge degraded, auto-repairing",
     "梦幻皮肤": "Dream Skin",
     "检查": "Check",
+    "检查仓库与版本": "Check repository and version",
     "检查完成": "Check complete",
     "检查运行状态": "Check status",
     "检测 PowerShell 版本": "Detect PowerShell Version",
@@ -2469,6 +2501,7 @@
     "模式": "Mode",
     "模板": "Templates",
     "次": "times",
+    "次版本号 +1": "Minor version +1",
     "次级强调色": "Alternate accent",
     "次级面板色": "Alternate panel",
     "正在保存…": "Saving…",
@@ -2479,6 +2512,7 @@
     "正在准备…": "Preparing…",
     "正在准备安装…": "Preparing installation…",
     "正在切换…": "Switching…",
+    "正在发布…": "Publishing…",
     "正在启动": "Starting",
     "正在回答…": "answering…",
     "正在回退": "Rolling back",
@@ -2565,6 +2599,7 @@
     "没有已保存的 Key。": "No saved keys.",
     "没有找到 Codex 的 app-server 连接（Codex 版本不兼容）": "Codex app-server connection not found (incompatible Codex version)",
     "没有找到 Node 运行时": "No Node runtime found",
+    "没有找到 git": "Git was not found.",
     "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "No usable network address found. Check that this computer is on Wi-Fi.",
     "没有拿到开关清单（Codex++ 注入配置缺失）。": "Could not load flag catalog (Codex++ inject config missing).",
     "没有选中任务": "No task selected",
@@ -2596,6 +2631,7 @@
     "添加": "Add",
     "添加 ChatGPT 账号": "Add ChatGPT account",
     "添加 Key": "Add key",
+    "添加 topic": "Add topic",
     "添加供应商": "Add provider",
     "添加或移除消息书签": "Add or remove message bookmark",
     "添加设备": "Add device",
@@ -2672,6 +2708,8 @@
     "皮肤设置已保存，重启 Codex 后完整生效。": "Skin settings saved; restart Codex for them to take full effect.",
     "目前只支持保存本地临时旁支": "Only local temporary branches can be saved",
     "目录已被更改，请重新打开设置": "Directory changed. Please reopen settings",
+    "目标仓库已有其他内容，未找到拓展清单，停止发布": "Publishing stopped: the repository contains other files but no extension manifest.",
+    "目标仓库的拓展 id 不一致，停止发布": "Publishing stopped: the repository contains a different extension ID.",
     "目标区间含未确定轮次，未执行回滚。": "Target range contains unresolved turns; rollback skipped.",
     "目标区间过大，暂不自动回滚；原对话保留。": "Target range is too large for automatic rollback; original conversation kept.",
     "目标成员": "Target member",
@@ -2686,6 +2724,8 @@
     "看图工具": "Image Viewer Tool",
     "确定": "OK",
     "确认 Codex 里的皮肤有没有装上、素材有没有加载。": "Verify whether Dream Skin is active in Codex and assets have loaded.",
+    "确认 GitHub 账号": "Verify GitHub account",
+    "确认 git 身份": "Verify Git identity",
     "示例事件 JSON（stdin）": "Sample event JSON (stdin)",
     "社区": "Community",
     "社区拓展": "Community",
@@ -2803,6 +2843,7 @@
     "获取": "Fetch",
     "获取中…": "Fetching…",
     "虚拟账号": "Virtual account",
+    "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
     "被限流": "Rate limited",
     "要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。": "What to do, why, and what done looks like. Supports Markdown and - [ ] checklists.",
@@ -2831,6 +2872,7 @@
     "记忆提取模型": "Memory extraction model",
     "记忆整合模型": "Memory consolidation model",
     "许可": "License",
+    "许可证": "License",
     "设为默认": "Set as default",
     "设为默认模型": "Set as default model",
     "设置": "Settings",
@@ -2866,6 +2908,7 @@
     "请先停止当前回复，再恢复连接": "Stop the current reply before restoring the connection.",
     "请先在 Codex++ 设置中开启轮次回退。": "Enable turn rollback in Codex++ settings first.",
     "请先在管理工具中配置并启用语音服务": "Configure and enable Dictation service in the manager first",
+    "请先安装 GitHub CLI，再运行 gh auth login 登录": "Install GitHub CLI, then run gh auth login.",
     "请先开启实验性轮次回退，原对话保留。": "Enable experimental turn rollback first; original conversation kept.",
     "请先等待当前回复结束，再应用上下文配置": "Please wait for the current response to finish before applying the context configuration",
     "请先结束原生语音输入": "Please stop native Dictation first",
@@ -2894,11 +2937,13 @@
     "请等待旁支本轮回复和工具执行结束后再保存": "Wait for the branch's current reply and tool calls to finish before saving",
     "请等待本地聊天加载完成且任务结束后再回退。": "Wait for the local chat to finish loading and any active tasks to complete before rolling back.",
     "请等待此聊天当前任务结束，再点击回退。": "Wait for the current task in this chat to finish before rolling back.",
+    "请输入有效版本号，例如 1.2.3。": "Enter a valid version, such as 1.2.3.",
     "请输入本机目录的绝对路径": "Enter an absolute path to a local directory",
     "请输入至少 1000 tokens，例如 400K 或 1M。": "Enter at least 1,000 tokens, e.g. 400K or 1M.",
     "请返回目标会话后重新录音": "Return to the target conversation and record again",
     "请选中识别结果手动复制": "Select the transcript to copy it manually",
     "请选择恢复记录的保存位置。": "Choose where to save the recovery log.",
+    "读不到 gh 当前账号": "Could not read the current GitHub CLI account.",
     "读取上下文配置失败，请稍后重新发送": "Failed to read context configuration. Please resend shortly",
     "读取中…": "Loading…",
     "读取主题失败": "Failed to load theme",
@@ -2983,6 +3028,7 @@
     "还没指定默认供应商": "No default provider set",
     "还没有 Key。": "No keys yet.",
     "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。": "No providers yet. Added providers work in both Direct and Aggregate modes and can be shared with Claude and other agents.",
+    "还没有发布过拓展。": "You haven't published any extensions yet.",
     "还没有发布过拓展。在管理工具「本地」里点拓展包的「…」→「发布到 GitHub」。": "No published extensions yet. In Manager under Local, click \"…\" on an extension package → \"Publish to GitHub\".",
     "还没有在 Codex 里用过的项目": "No projects used in Codex yet",
     "还没有导入 dsh 插件。在下面填 npm 包名、git 地址或本地目录。": "No dsh plugins imported yet. Enter an npm package name, Git URL, or local directory below.",
@@ -3094,6 +3140,7 @@
     "重新安装": "Reinstall",
     "重新导入 skill": "Re-import skills",
     "重新显示所有被隐藏的侧栏项目。": "Show all hidden sidebar items again.",
+    "重新检查": "Check again",
     "重新生成": "Regenerate",
     "重新登录": "Sign in again",
     "重新读取": "Reload",
@@ -3148,6 +3195,7 @@
     "项目前缀": "Project prefix",
     "项目按钮文字": "Project button text",
     "预测保留父会话工具": "Keep Parent Tools in Predictions",
+    "预览图": "Screenshots",
     "额度优先": "Most quota first",
     "额度优先：订阅账号里剩余额度最多的先试；没有额度数据的排在后面，额度用完的排最后。": "Most quota first: the subscription with the most quota left goes first; ones without quota data come after, used-up ones last.",
     "额度历史": "Quota History",
@@ -3235,8 +3283,10 @@
     "{0} 请求 {1}，转发到 {2}": "{0} asked for {1}, forwarded to {2}",
     "{0} 项不兼容": "{0} incompatible",
     "{0}（{1}）回答，用时 {2}。": "{0} ({1}) answered in {2}.",
+    "不加": "None",
     "不是有效 JSON：{0}": "Not valid JSON: {0}",
     "事件转成 Codex 钩子 {0}": "events forwarded as Codex hooks {0}",
+    "仓库名": "Repository name",
     "会话 {0}": "Session {0}",
     "余额 {0}": "Balance {0}",
     "供应商 {0}": "Provider {0}",
@@ -3251,7 +3301,9 @@
     "关掉内置网关环节 {0}：由它接管，其中鉴权头会把供应商 Key 交给它": "Turns off built-in gateway stages {0} and takes them over; the auth-header stage hands it the provider key",
     "准备安装 {0} 失败：{1}": "Preparing {0} failed: {1}",
     "包含 skill：{0}": "Contains skills: {0}",
+    "发布": "Publish",
     "发布到 GitHub": "Publish to GitHub",
+    "发布新版本": "Publish new version",
     "只给 {0}": "only {0}",
     "可疑": "Suspicious",
     "后台处理本机 HTTP 请求：本机其它程序可以调用它": "Its background process serves local HTTP requests: other programs on this machine can call it",
@@ -3303,6 +3355,8 @@
     "模型固定绑定 · {0} 个成员": "Fixed model binding · {0} members",
     "模型工具": "Model tools",
     "模型工具：{0}": "Model tools: {0}",
+    "次版本号 +1": "Minor +1",
+    "正在发布…": "Publishing…",
     "用 AI 改造「{0}」": "Remix \"{0}\" with AI",
     "用到 {0}% 先不用": "set aside at {0}%",
     "移除 {0}？下载的包会移入 Codex++ 的备份目录。": "Remove {0}? The downloaded package moves to the Codex++ backup directory.",
@@ -3315,8 +3369,10 @@
     "网关失败重试 {0} 个：请求失败后可改写并重发": "{0} gateway error handlers: can rewrite and resend a request after it fails",
     "网关请求中间件 {0} 个：可读取并改写发往模型的完整请求": "{0} gateway request middleware: can read and rewrite full model requests",
     "聚合供应商 {0}": "Aggregate provider {0}",
+    "补丁号 +1": "Patch +1",
     "被限流 · {0} 后恢复": "rate limited · back in {0}",
     "订阅剩余 {0}": "Subscription left {0}",
+    "许可证": "License",
     "读取管理器数据：{0}": "Reads manager data: {0}",
     "跟随成员默认模型（{0}）": "Follow member default model ({0})",
     "路由规则「{0}」的优先级必须是大于等于 0 的整数。": "Route rule \"{0}\" priority must be an integer greater than or equal to 0.",
@@ -3773,6 +3829,9 @@
     [/^\$ (.+)\n\n以 ! 开头的消息会在当前会话的工作目录里直接运行：不经沙箱，以你的身份拥有完整权限。命令和输出会加入会话上下文。$/, "$$ $1\n\nMessages starting with ! run directly in the current session's working directory without sandboxing, with your full permissions. Both the command and its output are added to the conversation context."],
     [/^没能运行：(.+)$/, "Could not run: $1"],
     [/^退出码 (-?\d+)$/, "Exit code $1"],
+    [/^(preview|screenshots)：发布包中未找到有效图片或地址不受支持：(.+)$/, "$1: Image is missing from the package or the URL is unsupported: $2"],
+    [/^(.+) 已发布，但本地同步未完成$/, "$1 was published, but local sync did not finish."],
+    [/^(.+) 个文件，(.+) 字节$/, "$1 files, $2 bytes"],
     [/^保存会话保留策略失败：(.+)$/, "Couldn't save session retention policy: $1"],
     [/^读取会话保留状态失败：(.+)$/, "Couldn't load session retention status: $1"],
     [/^检查撤销记录失败：(.+)$/, "Couldn't inspect undo record: $1"],
@@ -4172,7 +4231,7 @@
       })?.catch?.(() => {});
     } catch {}
   }
-  // Generated from extension-cards.css and extension-markdown.js by assemble-renderer-inject.mjs.
+  // Generated from extension-cards.css, extension-markdown.js and extension-publish.js by assemble-renderer-inject.mjs.
   const codexPlusExtensionCardsCss = "/* 两个宿主共用布局；颜色随各自的明暗主题。 */\n:root .shell .ext-market-grid {\n  --ext-fg: hsl(var(--foreground));\n  --ext-sub: hsl(var(--muted-foreground));\n  --ext-bg: hsl(var(--card));\n  --ext-line: hsl(var(--border));\n  --ext-accent: hsl(var(--primary));\n  --ext-ok: hsl(var(--status-success));\n  --ext-warn: hsl(var(--status-warning));\n  --ext-danger: hsl(var(--status-error));\n}\n.codex-plus-extensions-grid {\n  --ext-fg: var(--codex-plus-text);\n  --ext-sub: var(--codex-plus-text-secondary);\n  --ext-bg: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary));\n  --ext-line: var(--codex-plus-settings-card-border, var(--codex-plus-border));\n  --ext-accent: var(--codex-plus-switch-on);\n  --ext-ok: var(--codex-plus-success);\n  --ext-warn: var(--codex-plus-warning);\n  --ext-danger: var(--codex-plus-danger);\n}\n:is(:root .shell .ext-market-grid, .codex-plus-extensions-grid) {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(224px, 100%), 1fr));\n  gap: 10px 12px;\n  min-width: 0;\n  align-items: stretch;\n}\n:is(:root .shell .ext-cover-card, .codex-plus-extension-card:not(.codex-plus-dsh-plugin)) {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  padding: 0;\n  border: 1px solid var(--ext-line);\n  border-radius: 8px;\n  color: var(--ext-fg);\n  background: var(--ext-bg);\n  font: 400 13px/18px \"Segoe UI\", system-ui, \"PingFang SC\", \"Microsoft YaHei UI\", sans-serif;\n  letter-spacing: 0;\n  transition: border-color .15s ease, box-shadow .15s ease;\n\n  &:hover, &:focus-within {\n    border-color: color-mix(in srgb, var(--ext-fg) 20%, var(--ext-line));\n    box-shadow: 0 2px 8px rgb(0 0 0 / 7%);\n  }\n  & :is(.ext-market-row-main, .codex-plus-extension-card-select) {\n    display: flex;\n    flex: 1;\n    flex-direction: column;\n    align-items: stretch;\n    gap: 0;\n    min-width: 0;\n    padding: 0;\n    text-align: start;\n    text-decoration: none;\n    border-radius: 7px 7px 0 0;\n    border: 0;\n    background: none;\n    font: inherit;\n    letter-spacing: 0;\n    color: inherit;\n  }\n  & :is(button, a):not(:disabled) { cursor: pointer; }\n  & :is(button, a):focus-visible { outline: 2px solid var(--ext-accent); outline-offset: -2px; }\n  &[data-muted=\"true\"] .ext-market-row-main,\n  &[data-dimmed=\"true\"] .codex-plus-extension-card-select { opacity: .68; }\n\n  & :is(.ext-cover-stage, .codex-plus-extension-cover) {\n    position: relative;\n    display: block;\n    flex: none;\n    overflow: hidden;\n    border-radius: 7px 7px 0 0;\n    width: 100%;\n    aspect-ratio: 5 / 2;\n    min-height: 78px;\n    max-height: 90px;\n    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));\n  }\n  & :is(.ext-cover-img, .codex-plus-extension-cover-img) {\n    position: absolute;\n    inset: 0;\n    width: 100%;\n    height: 100%;\n    object-fit: cover;\n  }\n  & .codex-plus-extension-cover[data-has-image=\"true\"] .codex-plus-extension-cover-auto { display: none; }\n  & :is(.ext-cover-float-badge, .codex-plus-extension-cover-float) {\n    position: absolute;\n    top: 8px;\n    right: 12px;\n  }\n  & :is(.ext-cover-auto, .codex-plus-extension-cover-auto) {\n    --ink: #6f64cb;\n    &[data-palette=\"1\"] { --ink: #008879; }\n    &[data-palette=\"2\"] { --ink: #b87916; }\n    &[data-palette=\"3\"] { --ink: #d4516f; }\n    &[data-palette=\"4\"] { --ink: #227dcc; }\n    &[data-palette=\"5\"] { --ink: #a0569e; }\n    &[data-palette=\"6\"] { --ink: #519049; }\n    &[data-palette=\"7\"] { --ink: #c3592f; }\n    position: absolute;\n    inset: 0;\n    display: flex;\n    flex-direction: column;\n    justify-content: space-between;\n    gap: 3px;\n    padding: 8px 12px;\n    color: color-mix(in srgb, var(--ink) 33%, var(--ext-fg));\n    background: linear-gradient(120deg, color-mix(in srgb, var(--ink) 12%, var(--ext-bg)), color-mix(in srgb, var(--ink) 27%, var(--ext-bg)));\n  }\n  & :is(.ext-cover-watermark, .codex-plus-extension-cover-watermark) {\n    position: absolute;\n    bottom: -16px;\n    right: -4px;\n    color: var(--ink);\n    opacity: .16;\n    font: 800 86px/1 \"Segoe UI\", system-ui, sans-serif;\n  }\n  & :is(.ext-cover-auto-top, .codex-plus-extension-cover-top) {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 6px;\n  }\n  & :is(.ext-cover-auto-bottom, .codex-plus-extension-cover-bottom) { position: relative; }\n  & :is(.ext-cover-eyebrow, .codex-plus-extension-cover-eyebrow, .ext-cover-slug, .codex-plus-extension-cover-slug, .ext-cover-chip, .codex-plus-extension-cover-chip) {\n    display: block;\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 11.5px;\n    line-height: 16px;\n  }\n  & :is(.ext-cover-slug, .codex-plus-extension-cover-slug) { font-size: 15px; line-height: 20px; font-weight: 650; }\n  & :is(.ext-cover-chips, .codex-plus-extension-cover-chips) { display: flex; gap: 8px; margin-top: 1px; }\n  & :is(.ext-cover-auto-badge .cx-badge, .ext-cover-float-badge .cx-badge, .codex-plus-extension-cover-pill) {\n    display: inline-flex;\n    align-items: center;\n    gap: 3px;\n    padding: 0 7px;\n    height: 20px;\n    border: 0;\n    border-radius: 5px;\n    color: var(--ext-fg);\n    background: color-mix(in srgb, var(--ext-bg) 94%, transparent);\n    font-size: 11px;\n    font-weight: 550;\n    white-space: nowrap;\n    box-shadow: 0 1px 3px rgb(0 0 0 / 8%);\n  }\n  & :is(.ext-cover-body, .codex-plus-extension-card-body) {\n    display: grid;\n    grid-template-rows: 38px 36px;\n    gap: 4px;\n    padding: 8px 12px;\n    min-width: 0;\n  }\n  & :is(.ext-cover-head, .codex-plus-extension-card-head) {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n    min-width: 0;\n  }\n  & :is(.ext-local-icon-shell, .ext-market-icon, .codex-plus-extension-card-icon) {\n    position: relative;\n    flex: none;\n    display: inline-grid;\n    place-items: center;\n    width: 32px;\n    height: 32px;\n    box-sizing: border-box;\n  }\n  & .ext-local-status-dot {\n    position: absolute;\n    right: -2px;\n    bottom: -2px;\n    box-sizing: border-box;\n    width: 10px;\n    height: 10px;\n    border-radius: 50%;\n    border: 2px solid var(--ext-bg);\n    background: color-mix(in srgb, var(--ext-sub) 55%, transparent);\n    &[data-tone=\"ok\"] { background: var(--ext-ok); }\n    &[data-tone=\"warn\"] { background: var(--ext-warn); }\n    &[data-tone=\"danger\"] { background: var(--ext-danger); }\n  }\n  & :is(.ext-market-icon, .codex-plus-extension-card-icon) {\n    overflow: hidden;\n    border: 1px solid var(--ext-line);\n    border-radius: 8px;\n    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));\n    color: var(--ext-sub);\n    font-size: 13px;\n    font-weight: 600;\n  }\n  & :is(.ext-market-icon img.ext-row-avatar, .codex-plus-extension-card-icon img):not([data-loading=\"true\"]) {\n    display: block;\n    width: 30px;\n    height: 30px;\n    object-fit: cover;\n  }\n  & .codex-plus-extension-card-icon svg { width: 20px; height: 20px; }\n  & :is(.ext-market-row-text, .codex-plus-extension-card-copy) {\n    display: grid;\n    min-width: 0;\n    gap: 1px;\n  }\n  & :is(.ext-market-row-title, .codex-plus-extension-card-heading) { min-width: 0; }\n  & :is(.ext-market-row-title strong, .codex-plus-extension-card-title) {\n    display: block;\n    color: var(--ext-fg);\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    font-size: 14px;\n    line-height: 19px;\n    font-weight: 600;\n    letter-spacing: 0;\n  }\n  & :is(.ext-market-row-badges, .codex-plus-extension-card-badges) {\n    display: flex;\n    flex-wrap: wrap;\n    align-items: center;\n    gap: 4px;\n    overflow: hidden;\n    max-height: 18px;\n    font-size: 11px;\n    line-height: 17px;\n    color: var(--ext-sub);\n  }\n  & :is(.ext-market-row-description, .codex-plus-extension-card-description) {\n    display: -webkit-box;\n    -webkit-box-orient: vertical;\n    -webkit-line-clamp: 2;\n    overflow: hidden;\n    overflow-wrap: anywhere;\n    font: inherit;\n    color: var(--ext-sub);\n  }\n  & :is(.ext-market-row-controls, .codex-plus-extension-card-actions) {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 4px;\n    height: 40px;\n    box-sizing: border-box;\n    padding: 0 6px 0 12px;\n    border-top: 1px solid color-mix(in srgb, var(--ext-line) 75%, transparent);\n    color: var(--ext-sub);\n  }\n  & :is(.ext-cover-meta, .codex-plus-extension-card-meta) {\n    font-size: 12px;\n    font-variant-numeric: tabular-nums;\n    &:has(span) { display: flex; gap: 4px; }\n    &, & > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n    & > span + span { flex: none; max-width: 64%; }\n  }\n  & :is(.ext-cover-actions, .codex-plus-extension-card-buttons, .ext-market-row-more) {\n    display: inline-flex;\n    align-items: center;\n    gap: 4px;\n    flex: none;\n  }\n  & .toggle-switch-visual { width: 32px; height: 20px; }\n  & .toggle-switch-thumb { top: 2px; left: 2px; }\n  & .relay-bare-switch > input:checked ~ .toggle-switch-visual .toggle-switch-thumb { transform: translateX(12px); }\n  & .codex-plus-toggle[data-enabled=\"true\"] { background: var(--ext-ok); }\n  & :is(.mg-icon-button, .cx-icon-button, .codex-plus-discovery-icon-button, .ext-install-pill) {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    flex: none;\n    width: 30px;\n    height: 30px;\n    padding: 0;\n    border: none;\n    border-radius: 6px;\n    background: none;\n    color: var(--ext-sub);\n    & svg { width: 16px; height: 16px; }\n    &:is(.ext-install-pill, .codex-plus-install-pill) {\n      width: auto;\n      padding: 0 10px;\n      gap: 4px;\n      color: var(--ext-fg);\n      border-radius: 14px;\n      border: 1px solid var(--ext-line);\n      font: 550 12px/18px \"Segoe UI\", system-ui, sans-serif;\n      & svg { width: 14px; height: 14px; }\n    }\n    &:is(button):hover:not(:disabled), &[aria-expanded=\"true\"] {\n      color: var(--ext-fg);\n      background: color-mix(in srgb, var(--ext-fg) 8%, transparent);\n    }\n  }\n}\n\n/* README 的 Markdown 正文。 */\n.codex-plus-markdown { color: var(--codex-plus-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }\n.codex-plus-markdown > :first-child { margin-top: 0; }\n.codex-plus-markdown h1, .codex-plus-markdown h2, .codex-plus-markdown h3, .codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { margin: 1.4em 0 .6em; font-weight: 600; line-height: 1.3; }\n.codex-plus-markdown h1 { font-size: 24px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown h2 { font-size: 19px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown h3 { font-size: 16px; }\n.codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { font-size: 14px; }\n.codex-plus-markdown p, .codex-plus-markdown ul, .codex-plus-markdown ol, .codex-plus-markdown blockquote, .codex-plus-markdown pre, .codex-plus-markdown .codex-plus-markdown-table { margin: 0 0 12px; }\n/* Codex 自己的样式把列表符号清掉了，这里补回。 */\n.codex-plus-markdown ul, .codex-plus-markdown ol { padding-left: 22px; }\n.codex-plus-markdown ul { list-style: disc; }\n.codex-plus-markdown ul ul { list-style: circle; }\n.codex-plus-markdown ol { list-style: decimal; }\n.codex-plus-markdown li { display: list-item; }\n.codex-plus-markdown li + li { margin-top: 2px; }\n.codex-plus-markdown li > ul, .codex-plus-markdown li > ol { margin: 2px 0 0; }\n.codex-plus-markdown li.codex-plus-markdown-task { list-style: none; margin-left: -20px; }\n.codex-plus-markdown li.codex-plus-markdown-task input { margin: 0 6px 0 0; vertical-align: -1px; }\n.codex-plus-markdown a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }\n.codex-plus-markdown a:hover { text-decoration: underline; }\n.codex-plus-markdown code { padding: 1px 5px; border-radius: 4px; background: var(--codex-plus-bg-hover); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }\n.codex-plus-markdown pre { overflow: auto; padding: 12px 14px; border-radius: 8px; background: var(--codex-plus-bg-hover); line-height: 1.5; }\n.codex-plus-markdown pre code { padding: 0; background: transparent; font-size: 12px; white-space: pre; }\n.codex-plus-markdown blockquote { padding: 0 0 0 12px; border-left: 3px solid var(--codex-plus-border); color: var(--codex-plus-text-secondary); }\n.codex-plus-markdown hr { height: 1px; margin: 20px 0; border: 0; background: var(--codex-plus-border-subtle); }\n.codex-plus-markdown img { max-width: 100%; vertical-align: middle; }\n.codex-plus-markdown .codex-plus-markdown-table { overflow-x: auto; }\n.codex-plus-markdown table { border-collapse: collapse; font-size: 13px; }\n.codex-plus-markdown th, .codex-plus-markdown td { padding: 6px 12px; border: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown th { background: var(--codex-plus-bg-hover); font-weight: 600; }\n";
 /**
  * 拓展 README 的 Markdown 渲染。原样先转义，原始 HTML 一律当文字显示（HTML 注释直接去掉）；
@@ -4400,6 +4459,60 @@ async function loadExtensionPreview(src, request) {
     if (extensionPreviews.get(src) === pending) extensionPreviews.delete(src);
     throw error;
   }
+}
+
+// 两端只编辑草稿，发布时带回预检基线，交由后端复核。
+function codexPlusValidPublishVersion(version) {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version);
+  return !!match && !match[4]?.split(".").some(part => /^0\d+$/.test(part));
+}
+
+function codexPlusValidPublishRepoName(value) {
+  const name = value.trim();
+  return name !== "." && name !== ".." && /^[A-Za-z0-9_.-]+$/.test(name);
+}
+
+function codexPlusPublishVersion(version, part) {
+  if (!codexPlusValidPublishVersion(version)) return "";
+  const parts = version.split(/[-+]/, 1)[0].split(".");
+  const index = ["major", "minor", "patch"].indexOf(part);
+  parts[index] = String(BigInt(parts[index]) + 1n);
+  return parts.fill("0", index + 1).join(".");
+}
+
+function codexPlusPublishPayload(report, { version, repoName, license }) {
+  return {
+    id: report.id, version: version.trim(), baseVersion: report.version,
+    account: report.gh.account, publishedRepo: report.publishedRepo,
+    repoName: report.publishedRepo ? report.suggestedRepoName : repoName.trim(),
+    license: report.hasLicense ? "none" : license, generateReadme: true,
+  };
+}
+
+const WEB_PLAZA_BASE_URL = "https://codexpp.cc/extensions.html";
+
+function extensionWebPlazaUrl(repo) {
+  return `${WEB_PLAZA_BASE_URL}?repo=${encodeURIComponent(repo.trim())}`;
+}
+
+function extensionDeepLinkUrl(repo, options) {
+  const params = new URLSearchParams();
+  if (repo.trim()) params.set("repo", repo.trim());
+  if (options?.id) params.set("id", options.id);
+  if (options?.channel) params.set("channel", options.channel);
+  params.set("source", options?.source ?? "share");
+  return `codexplusplus://v1/extension/install?${params.toString()}`;
+}
+
+function buildExtensionShareMarkdown({ name, repo, description, version }, english = false) {
+  const install = extensionDeepLinkUrl(repo, { source: "markdown" });
+  return [
+    `### ${version ? `${name} v${version}` : name}`,
+    description?.trim() && `\n> ${description.trim()}`,
+    `- ${english ? "Marketplace: " : "拓展广场预览与介绍："}${extensionWebPlazaUrl(repo)}`,
+    `- ${english ? "Install in Codex++: " : "Codex++ 一键安装："}\`${install}\``,
+    `- ${english ? "GitHub: " : "源码仓库："}https://github.com/${repo}`,
+  ].filter(Boolean).join("\n");
 }
   /**
    * 原生悬浮侧栏开合用的弹簧（motion 的 spring，bounce 0.1）按同一条曲线采样成 linear()；
@@ -7426,6 +7539,61 @@ async function loadExtensionPreview(src, request) {
       .codex-plus-extensions-detail-shot { display: block; flex: none; width: min(240px, 100%); padding: 0; cursor: zoom-in; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-radius: 8px; background: var(--codex-plus-bg-hover); }
       .codex-plus-extensions-detail-shot img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .2s ease; }
       .codex-plus-extensions-detail-shot:hover img { transform: scale(1.02); }
+      dialog.codex-plus-extension-publish[open] {
+        box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size;
+        position: fixed; inset: 0; margin: auto; padding: 0; width: min(620px, calc(100vw / var(--codex-plus-zoom, 1) - 32px));
+        max-height: calc(100vh / var(--codex-plus-zoom, 1) - 32px); border: 1px solid var(--codex-plus-border); border-radius: 8px;
+        background: var(--codex-plus-bg-elevated); box-shadow: var(--shadow-dropdown-overlay, 0 16px 56px rgb(0 0 0 / 24%));
+        color: var(--codex-plus-text); font: inherit; font-size: 13px; line-height: 1.5; text-align: left; overflow-wrap: anywhere;
+      }
+      .codex-plus-extension-publish::backdrop { background: rgb(0 0 0 / 38%); }
+      .codex-plus-extension-publish :is(header, footer), .codex-plus-publish-package, .codex-plus-publish-line,
+      .codex-plus-publish-options, .codex-plus-publish-repo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .codex-plus-extension-publish :is(header, footer) { flex: none; padding: 12px 20px; justify-content: space-between; }
+      .codex-plus-extension-publish footer { justify-content: flex-end; border-top: 1px solid var(--codex-plus-border); }
+      .codex-plus-extension-publish :is(h2, p, ul, ol, dl, dd, fieldset) { margin: 0; }
+      .codex-plus-extension-publish h2 { font-size: 16px; font-weight: 600; }
+      .codex-plus-extension-publish section {
+        display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 6px 20px 20px;
+        overflow: auto; overscroll-behavior: contain; user-select: text;
+      }
+      .codex-plus-extension-publish :is(p, dt), .codex-plus-publish-package span, .codex-plus-publish-repo span { color: var(--codex-plus-text-secondary); }
+      .codex-plus-publish-package { justify-content: space-between; }
+      .codex-plus-extension-publish section > button { justify-self: start; max-width: 100%; }
+      .codex-plus-extension-publish dl {
+        display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+        padding: 10px 12px; border-radius: 6px; background: var(--codex-plus-bg-hover); font-size: 12px;
+      }
+      .codex-plus-extension-publish fieldset {
+        display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; gap: 12px;
+        min-width: 0; padding: 0; border: none;
+      }
+      .codex-plus-extension-publish input {
+        flex: 1 1 108px; min-width: 0; min-height: 32px; box-sizing: border-box; padding: 4px 9px;
+        border: 1px solid var(--codex-plus-control-border); border-radius: 6px;
+        background: var(--codex-plus-control-bg); color: var(--codex-plus-text); font: inherit;
+      }
+      .codex-plus-extension-publish input:read-only { color: var(--codex-plus-text-secondary); }
+      .codex-plus-publish-options { gap: 4px; }
+      .codex-plus-publish-options button {
+        min-height: 30px; padding: 4px 8px; border-radius: 6px; border: 1px solid transparent;
+        background: transparent; font: inherit; font-size: 12px; color: var(--codex-plus-text-secondary); cursor: pointer;
+      }
+      .codex-plus-publish-options button:is(:enabled:hover, [aria-pressed="true"]) { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); }
+      .codex-plus-publish-options button[aria-pressed="true"] { border-color: var(--codex-plus-control-border); font-weight: 600; }
+      .codex-plus-extension-publish :is(input, button):disabled { opacity: .5; cursor: default; }
+      .codex-plus-extension-publish :is([hidden], p:empty, [data-codex-publish-result]:empty) { display: none; }
+      .codex-plus-extension-publish :is(ul, ol) { padding-left: 18px; list-style: disc; }
+      .codex-plus-extension-publish [data-codex-publish-warnings] { color: var(--codex-plus-warning); }
+      .codex-plus-extension-publish :is([role="alert"], [data-ok="false"]) { color: var(--codex-plus-danger); }
+      .codex-plus-extension-publish [data-codex-publish-feedback], .codex-plus-extension-publish [data-ok="true"]::marker { color: var(--codex-plus-success); }
+      .codex-plus-extension-publish progress { display: block; width: 100%; height: 6px; }
+      .codex-plus-extension-publish summary { cursor: pointer; font-weight: 500; margin: 6px 0; }
+      .codex-plus-extension-publish pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 8px; font-size: 12px; }
+      @container (max-width: 480px) {
+        .codex-plus-extension-publish dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .codex-plus-extension-publish fieldset { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+      }
       dialog.codex-plus-extension-preview {
         position: fixed; inset: 0; margin: auto; padding: 0; border: none;
         background: transparent; max-width: 94vw; max-height: 90vh;
@@ -12706,10 +12874,11 @@ async function loadExtensionPreview(src, request) {
   }
 
   /** 拓展设置面板保存配置：后台只收清单里声明过的项；拓展用 onConfigUpdate 接住时原地生效，否则整体热重载。 */
-  /** merge 为 true：只覆盖给出的项，其余已存的值保留；默认整份替换（通用表单逐项保存时传的是整份）。 */
+  /** merge 为 true：只覆盖给出的项，其余已存的值保留。 */
   async function saveCodexPlusExtensionConfig(key, values, merge = false) {
     const result = await postJson("/user-scripts/set-config", { key, values: values && typeof values === "object" ? values : {}, merge });
     if (!result || result.status !== "ok") throw new Error(result?.message || "拓展配置没有保存");
+    codexPlusInventoryRequest = null;
     const config = result.config && typeof result.config === "object" ? result.config : {};
     const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
     if (local?.package) local.package.config = config;
@@ -12740,10 +12909,20 @@ async function loadExtensionPreview(src, request) {
   }
 
   /** 启停用户脚本：写开关后热重载，页面里的实例才会真的卸下 / 装上。 */
+  const codexPlusPendingScriptToggles = new Set();
   async function setUserScriptEnabled(key, enabled) {
-    if (!key) return;
-    await loadUserScripts("/user-scripts/set-script-enabled", { key, enabled });
-    await reloadUserScriptsAfterChange();
+    if (!key || codexPlusPendingScriptToggles.has(key)) return;
+    codexPlusPendingScriptToggles.add(key);
+    try {
+      const result = await postJson("/user-scripts/set-script-enabled", { key, enabled });
+      if (!result?.scripts) {
+        showToast(result?.message || "拓展开关没有保存", { type: "error" });
+        return;
+      }
+      await reloadUserScriptsAfterChange();
+    } finally {
+      codexPlusPendingScriptToggles.delete(key);
+    }
   }
 
   /**
@@ -12752,11 +12931,22 @@ async function loadExtensionPreview(src, request) {
    * 只改开关不会动已经跑起来的拓展实例：不重载的话关掉的拓展界面还挂着，
    * 打开的拓展也要等下次启动才装上。重载失败时仍刷新清单，开关状态至少准确。
    */
+  let codexPlusPendingScriptReloads = 0;
   async function reloadUserScriptsAfterChange() {
-    const result = await postJson("/user-scripts/reload", {});
-    if (result?.status === "unknown") showToast(result.message, { type: "warn" });
-    else if (!result?.scripts) showToast(`拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
+    codexPlusPendingScriptReloads++;
+    let result;
+    try {
+      result = await postJson("/user-scripts/reload", {});
+    } finally {
+      codexPlusPendingScriptReloads--;
+    }
     codexPlusInventoryRequest = null;
+    if (result?.scripts) {
+      applyCodexPlusUserScripts(result);
+      return;
+    }
+    if (result?.status === "unknown") showToast(result.message, { type: "warn" });
+    else showToast(`拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
     await loadUserScripts("/user-scripts/list", {}, result?.status === "unknown");
   }
 
@@ -12853,11 +13043,44 @@ async function loadExtensionPreview(src, request) {
    */
   let codexPlusInventoryRequest = null;
 
+  function applyCodexPlusUserScripts(result) {
+    const changed = !codexPlusUserScriptsLoaded || result.enabled !== codexPlusUserScripts.enabled
+      || JSON.stringify(result.scripts) !== JSON.stringify(codexPlusUserScripts.scripts);
+    codexPlusUserScripts = result;
+    codexPlusUserScriptsLoaded = true;
+    syncCodexPlusBuiltinExtensionToggles();
+    if (changed && codexPlusActiveEntry() === "extensions") refreshCodexPlusExtensionsView();
+  }
+
+  // 管理器热重载和原地改配置都走这里。侧栏自己发起的请求直接用响应，不再扫描一次磁盘。
+  function codexPlusRuntimeInventoryChanged(key, config) {
+    codexPlusInventoryRequest = null;
+    if (key) {
+      const local = codexPlusUserScripts.scripts.find((script) => script.key === key);
+      if (local?.package) {
+        if (local.package.config === config) return;
+        local.package.config = config;
+        if (codexPlusMountedSettingsPanel?.key === key) unmountCodexPlusSettingsPanel();
+        if (codexPlusActiveEntry() === "extensions" && codexPlusExtensionsSelectionDetail()?.local?.key === key) {
+          refreshCodexPlusExtensionsView();
+        }
+        return;
+      }
+    }
+    if (codexPlusPendingScriptReloads) return;
+    if (codexPlusActiveEntry() === "extensions" || document.querySelector("[data-codex-builtin-extension]")) {
+      void loadUserScripts();
+    } else {
+      codexPlusUserScriptsLoaded = false;
+    }
+  }
+
   async function loadUserScripts(path = "/user-scripts/list", payload = {}, runtimeUnknown = false) {
     const listing = path === "/user-scripts/list";
     if (listing && codexPlusInventoryRequest && !runtimeUnknown) return codexPlusInventoryRequest;
     const requestPayload = listing
-      ? { ...payload, runtime_status: window.__codexPlusUserScripts?.scripts || {} }
+      ? { ...payload, runtime_status: Object.fromEntries(Object.entries(window.__codexPlusUserScripts?.scripts || {})
+        .map(([key, { status, error }]) => [key, { status, error }])) }
       : payload;
     const request = postJson(path, requestPayload);
     codexPlusInventoryRequest = listing ? request : null;
@@ -12870,11 +13093,7 @@ async function loadExtensionPreview(src, request) {
     }
     if (result?.scripts) {
       if (runtimeUnknown) result.scripts.forEach((script) => { script.status = "unknown"; });
-      const changed = !codexPlusUserScriptsLoaded || JSON.stringify(result.scripts) !== JSON.stringify(codexPlusUserScripts.scripts);
-      codexPlusUserScripts = result;
-      codexPlusUserScriptsLoaded = true;
-      syncCodexPlusBuiltinExtensionToggles();
-      if (changed && codexPlusActiveEntry() === "extensions") refreshCodexPlusExtensionsView();
+      applyCodexPlusUserScripts(result);
     } else if (result?.status === "failed") {
       showToast(result.message, { type: "error" });
     }
@@ -12935,14 +13154,7 @@ async function loadExtensionPreview(src, request) {
     if (Array.isArray(result?.scripts)) {
       codexPlusScriptMarket = codexPlusScriptMarketFromPayload(result);
     }
-    // 后端装完会把本地清单一起带回来，省一次往返。
-    if (result?.user_scripts?.scripts) {
-      codexPlusInventoryRequest = null;
-      codexPlusUserScripts = result.user_scripts;
-      codexPlusUserScriptsLoaded = true;
-    } else {
-      await loadUserScripts();
-    }
+    await reloadUserScriptsAfterChange();
     if (codexPlusExtensionsSelected?.kind === "market" && codexPlusExtensionsSelected.key === id) {
       const installed = (codexPlusUserScripts.scripts || []).find((script) => script.market_id === id);
       if (installed) codexPlusExtensionsSelected = { kind: "installed", key: installed.key };
@@ -16206,7 +16418,6 @@ async function loadExtensionPreview(src, request) {
       return;
     }
     const field = control.getAttribute("data-codex-ext-config-field");
-    const next = { ...(local.package?.config || {}), [field]: value };
     const isBoolean = control.getAttribute("data-codex-ext-config-type") === "boolean";
     const previousEnabled = isBoolean ? control.getAttribute("data-enabled") : null;
     if (isBoolean) {
@@ -16215,7 +16426,7 @@ async function loadExtensionPreview(src, request) {
     }
     setStatus("正在保存…", "pending");
     try {
-      await saveCodexPlusExtensionConfig(key, next);
+      await saveCodexPlusExtensionConfig(key, { [field]: value }, true);
       setStatus("已保存", "ok");
     } catch (error) {
       if (isBoolean && previousEnabled !== null) {
@@ -16494,7 +16705,7 @@ async function loadExtensionPreview(src, request) {
   // 拓展页的「社区 / 我发布的 / dsh 插件」分栏，以及精选 / 社区的排序（对齐管理器「拓展」页）。
   // 数据与操作都经桥接交给管理器进程里同一套实现（core 的宿主路由，见 routes::register_host_route）：
   //   /extension-market/community  社区拓展：列表、显示开关、prepare → 确认 → install / discard
-  //   /extension-market/published  我发布的：列表、下架、重新上架、删除仓库（gh 鉴权）
+  //   /extension-market/published  发布检查、发布、列表、下架、重新上架、删除仓库（gh 鉴权）
   //   /extension-market/dsh        dsh 插件：导入、启停、按行停用 / 配置、重新分析、skill、移除、接入 Codex
   // payload 统一是 `{ action, payload }`。状态放在这里，主区重画时从这里读，不缓存 DOM。
 
@@ -17181,21 +17392,25 @@ async function loadExtensionPreview(src, request) {
 
   // ── 我发布的 ──────────────────────────────────────────────────────────
 
-  async function loadCodexPlusPublished() {
+  async function loadCodexPlusPublished(force = false) {
     const state = codexPlusExtensionSources.mine;
-    if (state.loading) return;
-    state.loading = true;
+    if (state.loading && !force) return;
+    // 新发布成功后必须读新清单；之前的读取即使晚到也不能覆盖它。
+    const request = codexPlusExtensionSourceCall("mine", "mine");
+    state.loading = request;
     state.error = "";
-    codexPlusExtensionSourcesRefresh();
+    if (!state.listing && codexPlusExtensionsFilter === "mine" && !codexPlusExtensionsSelected) codexPlusExtensionSourcesRefresh();
     try {
-      state.listing = await codexPlusExtensionSourceCall("mine", "mine");
+      const listing = await request;
+      if (state.loading !== request) return;
+      state.listing = listing;
     } catch (error) {
+      if (state.loading !== request) return;
       state.error = String(error?.message || error);
-    } finally {
-      state.loading = false;
-      state.loaded = true;
-      codexPlusExtensionSourcesRefresh();
     }
+    state.loading = false;
+    state.loaded = true;
+    if (codexPlusExtensionsFilter === "mine" && !codexPlusExtensionsSelected) codexPlusExtensionSourcesRefresh();
   }
 
   async function runCodexPlusPublished(repo, action, done) {
@@ -17208,8 +17423,7 @@ async function loadExtensionPreview(src, request) {
     try {
       await codexPlusExtensionSourceCall("mine", action, { repo });
       state.notice = done;
-      state.busy = "";
-      await loadCodexPlusPublished();
+      await loadCodexPlusPublished(true);
       // 下架 / 删除后社区栏的缓存已在后台清掉，下次切过去重新读。
       codexPlusExtensionSources.community.loaded = false;
     } catch (error) {
@@ -17286,7 +17500,7 @@ async function loadExtensionPreview(src, request) {
     const empty = state.loading || !state.loaded ? "正在读取…"
       : listing?.entries?.length ? "没有匹配的拓展。"
       : state.error ? "读取失败：需要本机装好 gh 并登录。"
-      : "还没有发布过拓展。在管理工具「本地」里点拓展包的「…」→「发布到 GitHub」。";
+      : "还没有发布过拓展。";
     const body = cards.length ? renderCodexPlusExtensionsSection(title, cards) : `<h2 class="codex-plus-discovery-section-title">${escapeHtml(title)}</h2>${renderCodexPlusExtensionSourceEmpty(empty)}`;
     return `${renderCodexPlusExtensionSourceNotices(state)}${hint}${body}`;
   }
@@ -17601,9 +17815,7 @@ async function loadExtensionPreview(src, request) {
       }
       const publish = target.getAttribute("data-codex-extension-publish");
       if (publish) {
-        void postJson("/manager/open", { page: "userScripts", section: `publish:${publish}` }).then((result) => {
-          if (result.status !== "ok") showToast(result.message || "打开管理工具失败", { type: "error" });
-        });
+        void openCodexPlusExtensionPublish(target.closest(".codex-plus-extensions-page"), publish);
         return true;
       }
     }
@@ -17785,6 +17997,210 @@ async function loadExtensionPreview(src, request) {
   }
 
   // ── 拓展页分栏到此为止 ──
+  async function openCodexPlusExtensionPublish(page, id) {
+    const t = codexPlusL;
+    const message = (text) => escapeHtml(codexPlusUiIsEnglish() ? codexPlusTranslatePlainText(text) : text);
+    const mine = codexPlusExtensionSources.mine;
+    if (mine.busy) {
+      showToast(t("GitHub 操作仍在进行中。", "A GitHub operation is still in progress."), { type: "warn" });
+      return;
+    }
+    const dialog = document.createElement("dialog");
+    dialog.className = "codex-plus-extension-publish";
+    dialog.setAttribute("data-codex-plus-ext", "builtin-extension-publish");
+    dialog.setAttribute("closedby", "any");
+    dialog.setAttribute("aria-labelledby", "codex-plus-publish-title");
+    dialog.innerHTML = `
+      <header><h2 id="codex-plus-publish-title">${t("发布到 GitHub", "Publish to GitHub")}</h2>
+        <button type="button" class="codex-plus-discovery-icon-button" data-codex-publish-close aria-label="${t("关闭", "Close")}">${codexPlusDiscoveryIcons.close}</button></header>
+      <section data-codex-publish-body></section>
+      <footer><button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-cancel>${t("取消", "Cancel")}</button>
+        <button type="button" class="codex-plus-extensions-detail-button codex-plus-extensions-detail-primary" data-codex-publish-submit disabled>${t("发布", "Publish")}</button></footer>`;
+    const body = dialog.querySelector("[data-codex-publish-body]");
+    const close = dialog.querySelector("[data-codex-publish-close]");
+    const cancel = dialog.querySelector("[data-codex-publish-cancel]");
+    const submit = dialog.querySelector("[data-codex-publish-submit]");
+    close.onclick = cancel.onclick = () => dialog.close();
+    dialog.oncancel = (event) => { if (cancel.disabled) event.preventDefault(); };
+    dialog.onclose = () => dialog.remove();
+    page.appendChild(dialog);
+    dialog.showModal();
+
+    const check = async () => {
+      submit.disabled = true;
+      body.innerHTML = `<p role="status">${t("正在检查…", "Checking…")}</p>`;
+      let report;
+      try {
+        report = await codexPlusExtensionSourceCall("mine", "check", { id });
+      } catch (error) {
+        if (!dialog.open || !dialog.isConnected) return;
+        body.innerHTML = `<p role="alert">${message(error.message)}</p><button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-recheck>${t("重试", "Retry")}</button>`;
+        return;
+      }
+      if (!dialog.open || !dialog.isConnected) return;
+      const { gh, files, bytes, errors, secrets, warnings, publishedRepo } = report;
+      dialog.querySelector("h2").textContent = publishedRepo ? t("发布新版本", "Publish a new version") : t("发布到 GitHub", "Publish to GitHub");
+      const assets = [
+        [t("封面图", "Cover"), report.hasPreview], [t("预览图", "Screenshots"), report.hasScreenshots],
+        ["README", report.hasReadme], ["LICENSE", report.hasLicense],
+      ];
+      const issues = [
+        ...(!gh.ready ? [gh.message] : []),
+        ...errors,
+        ...secrets.map(({ file, line, kind }) => `${file}${line ? `:${line}` : ""} · ${kind}`),
+      ];
+      const bumps = [["patch", t("补丁号 +1", "Patch +1")], ["minor", t("次版本号 +1", "Minor +1")], ["major", t("主版本号 +1", "Major +1")]];
+      const licenses = [["mit", "MIT"], ["apache-2.0", "Apache-2.0"], ["none", t("不加", "None")]];
+      body.innerHTML = `
+        <div class="codex-plus-publish-package"><strong>${escapeHtml(report.name)}</strong>
+          <span>v${escapeHtml(report.version)} · ${t(`${files} 个文件`, `${files} files`)} · ${Math.ceil(bytes / 1024)} KB</span></div>
+        <dl>${assets.map(([label, present]) => `<div><dt>${label}</dt><dd>${present ? t("已包含", "Included") : label === "README" ? t("发布时生成", "Generated on publish") : t("未提供", "Missing")}</dd></div>`).join("")}</dl>
+        ${issues.length ? `<div role="alert">${issues.length === 1 ? message(issues[0]) : `<ul>${issues.map((text) => `<li>${message(text)}</li>`).join("")}</ul>`}
+          ${gh.detail ? `<details><summary>${t("查看检查详情", "View check details")}</summary><pre>${escapeHtml(gh.detail)}</pre></details>` : ""}</div>
+          <button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-recheck>${t("重新检查", "Check again")}</button>` : ""}
+        ${warnings.length ? `<ul data-codex-publish-warnings>${warnings.map((text) => `<li>${message(text)}</li>`).join("")}</ul>` : ""}
+        <fieldset>
+          <label for="codex-plus-publish-repo">${t("仓库名", "Repository name")}</label>
+          <div class="codex-plus-publish-repo">${gh.ready ? `<span>${escapeHtml(gh.account)}/</span>` : ""}
+            <input id="codex-plus-publish-repo" data-codex-publish-repo spellcheck="false" autocomplete="off" value="${escapeHtml(report.suggestedRepoName)}"${publishedRepo ? " readonly" : ""} /></div>
+          <label for="codex-plus-publish-version">${t("发布版本", "Release version")}</label>
+          <div class="codex-plus-publish-line"><input id="codex-plus-publish-version" data-codex-publish-version spellcheck="false" autocomplete="off" value="${escapeHtml(report.version)}" />
+            <div class="codex-plus-publish-options">${bumps.map(([part, label]) => `<button type="button" data-codex-publish-bump="${part}">${label}</button>`).join("")}</div></div>
+          <span id="codex-plus-publish-license">${t("许可证", "License")}</span>
+          ${report.hasLicense ? `<span>${t("保留现有 LICENSE", "Keep existing LICENSE")}</span>` : `
+            <div class="codex-plus-publish-options" role="group" aria-labelledby="codex-plus-publish-license">${licenses.map(([key, label]) => `<button type="button" data-codex-publish-license="${key}" aria-pressed="${key === "none"}">${label}</button>`).join("")}</div>`}
+        </fieldset>
+        ${gh.ready ? `<p>${publishedRepo
+          ? t("将更新当前来源仓库，并在 GitHub 发布新版本。", "This will update the source repository and publish a new GitHub release.")
+          : t("将创建公开的 GitHub 仓库，并发布到社区拓展市场。", "This will create a public GitHub repository and list the extension in the community marketplace.")}</p>` : ""}
+        <p data-codex-publish-validation role="alert"></p><div data-codex-publish-result aria-live="polite"></div>`;
+      const repo = body.querySelector("[data-codex-publish-repo]");
+      const version = body.querySelector("[data-codex-publish-version]");
+      const fieldset = body.querySelector("fieldset");
+      const validation = body.querySelector("[data-codex-publish-validation]");
+      const output = body.querySelector("[data-codex-publish-result]");
+      const licenseButtons = body.querySelectorAll("[data-codex-publish-license]");
+      const bumpButtons = body.querySelectorAll("[data-codex-publish-bump]");
+      let license = "none";
+      let taken;
+      const validate = () => {
+        const valid = codexPlusValidPublishVersion(version.value.trim());
+        const repoName = repo.value.trim();
+        const repoValid = codexPlusValidPublishRepoName(repoName);
+        const conflict = taken?.version === version.value.trim() && taken.repoName.toLowerCase() === repoName.toLowerCase();
+        bumpButtons.forEach((button) => { button.disabled = !valid; });
+        version.setAttribute("aria-invalid", String(!valid || conflict));
+        repo.setAttribute("aria-invalid", String(!repoValid));
+        validation.textContent = !repoValid
+          ? t("仓库名只能包含字母、数字、-、_ 和 .", "Use only letters, numbers, -, _ and . in the repository name.")
+          : !valid ? t("请输入有效版本号，例如 1.2.3。", "Enter a valid version, such as 1.2.3.")
+          : conflict ? t("这个版本已发布，请换一个版本号。", "This version is already published. Choose another version.") : "";
+        submit.disabled = issues.length > 0 || !!validation.textContent || fieldset.disabled;
+      };
+      repo.oninput = version.oninput = validate;
+      bumpButtons.forEach((button) => {
+        button.onclick = () => {
+          version.value = codexPlusPublishVersion(version.value.trim(), button.dataset.codexPublishBump);
+          validate();
+        };
+      });
+      licenseButtons.forEach((button) => {
+        button.onclick = () => {
+          license = button.dataset.codexPublishLicense;
+          licenseButtons.forEach((item) => item.setAttribute("aria-pressed", String(item === button)));
+        };
+      });
+      validate();
+      submit.onclick = async () => {
+        if (submit.disabled || mine.busy) return;
+        const payload = codexPlusPublishPayload(report, { version: version.value, repoName: repo.value, license });
+        // 关闭等待窗口不会取消发布，结果返回前不能再次提交或修改远端仓库。
+        mine.busy = `publish:${id}`;
+        submit.disabled = fieldset.disabled = close.disabled = cancel.disabled = true;
+        submit.textContent = t("正在发布…", "Publishing…");
+        output.innerHTML = `<progress aria-label="${submit.textContent}"></progress>`;
+        output.scrollIntoView({ block: "nearest" });
+        const waiting = setTimeout(() => {
+          if (!dialog.open || !dialog.isConnected) return;
+          close.disabled = cancel.disabled = false;
+          cancel.textContent = t("关闭", "Close");
+          output.textContent = t("GitHub 仍在处理。关闭窗口不会取消发布，请勿重复提交。", "GitHub is still processing. Closing this dialog won't cancel the release. Do not submit it again.");
+        }, 60000);
+        let result;
+        try {
+          result = await codexPlusExtensionSourceCall("mine", "publish", payload);
+        } catch (error) {
+          if (dialog.open && dialog.isConnected) {
+            output.innerHTML = `<p role="alert">${message(error.message)}<br>${t("未能确认发布结果，请先检查 GitHub 仓库。", "The release could not be confirmed. Check the GitHub repository before retrying.")}</p>`;
+            output.scrollIntoView({ block: "nearest" });
+            submit.hidden = true;
+          }
+          return;
+        } finally {
+          clearTimeout(waiting);
+          mine.busy = "";
+          if (dialog.open && dialog.isConnected) {
+            close.disabled = cancel.disabled = false;
+            cancel.textContent = t("关闭", "Close");
+          }
+        }
+        if (result.ok) {
+          clearCodexPlusExtensionReadmes();
+          mine.loading = false;
+          mine.loaded = codexPlusExtensionSources.community.loaded = false;
+          codexPlusInventoryRequest = null;
+          if (!dialog.open || !dialog.isConnected) codexPlusUserScriptsLoaded = false;
+        }
+        if (!dialog.open || !dialog.isConnected) return;
+        const steps = result.steps.map((step) => `<li data-ok="${step.ok}"><strong>${message(step.step)}</strong>${step.output ? `<pre>${message(step.output)}</pre>` : ""}</li>`).join("");
+        const log = steps ? `<details><summary>${t("发布记录", "Release log")}</summary><ol>${steps}</ol></details>` : "";
+        if (!result.ok) {
+          if (result.errorCode === "version_taken") taken = payload;
+          output.innerHTML = taken === payload ? log : `<p role="alert">${message(result.error)}</p>${log}`;
+          fieldset.disabled = false;
+          submit.textContent = t("发布", "Publish");
+          cancel.textContent = t("取消", "Cancel");
+          validate();
+          if (taken === payload) version.focus();
+          else output.scrollIntoView({ block: "nearest" });
+          return;
+        }
+        submit.hidden = true;
+        cancel.textContent = t("完成", "Done");
+        dialog.querySelector("h2").textContent = t("发布成功", "Published");
+        body.innerHTML = `
+          <strong>${escapeHtml(report.name)} v${escapeHtml(result.version)}</strong>
+          <button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-open>${escapeHtml(result.repo)}</button>
+          <p>${t("社区市场可能需要最多 10 分钟显示新版本。", "It may take up to 10 minutes for the release to appear in the community marketplace.")}</p>
+          <div class="codex-plus-publish-line">
+            <button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-copy="plaza">${t("复制拓展广场链接", "Copy marketplace link")}</button>
+            <button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-copy="install">${t("复制一键安装链接", "Copy install link")}</button>
+            <button type="button" class="codex-plus-extensions-detail-button" data-codex-publish-copy="post">${t("复制发帖介绍", "Copy post")}</button>
+          </div><p data-codex-publish-feedback role="status"></p>${log}`;
+        body.querySelector("[data-codex-publish-open]").onclick = () => window.open(`https://github.com/${result.repo}`, "_blank", "noopener,noreferrer");
+        const plaza = extensionWebPlazaUrl(result.repo);
+        const install = extensionDeepLinkUrl(result.repo, { source: "publish" });
+        const post = buildExtensionShareMarkdown({ ...report, repo: result.repo, version: result.version }, codexPlusUiIsEnglish());
+        body.querySelectorAll("[data-codex-publish-copy]").forEach((button) => {
+          button.onclick = async () => {
+            const feedback = body.querySelector("[data-codex-publish-feedback]");
+            try {
+              await navigator.clipboard.writeText({ plaza, install, post }[button.dataset.codexPublishCopy]);
+              feedback.textContent = t("已复制", "Copied");
+            } catch (error) {
+              feedback.textContent = error.message;
+            }
+          };
+        });
+        cancel.focus();
+        await Promise.all([loadUserScripts(), loadCodexPlusPublished(true)]);
+      };
+    };
+    body.onclick = (event) => {
+      if (event.target.closest("[data-codex-publish-recheck]")) void check();
+    };
+    await check();
+  }
   // 生成文件，勿手改：node scripts/assemble-provider-editing.mjs
   // 来源：apps/codex-plus-manager/src/relay-profile-editing.ts（与管理器共用的供应商编辑纯函数）
 var codexPlusProviderEditing = (() => {
@@ -40471,6 +40887,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     const script = window.__codexPlusUserScripts?.scripts?.[scriptKey];
     if (script?.manifest) script.manifest = { ...script.manifest, config: nextConfig };
+    window.__codexPlusUserScripts.inventoryChanged?.(scriptKey, nextConfig);
     return "applied";
   }
   if (typeof window !== "undefined") {
@@ -55449,6 +55866,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   // 放在 99-tail 收尾之前，确保 IIFE 结束前 window.codexPlus 已经可用——
   // 用户脚本的注入晚于本脚本，不会撞上这个时间点。
   installCodexPlusBuiltinServices();
+  window.__codexPlusUserScripts.inventoryChanged = codexPlusRuntimeInventoryChanged;
+  window.__codexPlusUserScripts.publishedChanged = () => {
+    const { mine, community } = codexPlusExtensionSources;
+    mine.loading = mine.loaded = community.loaded = false;
+    clearCodexPlusExtensionReadmes();
+    codexPlusRuntimeInventoryChanged();
+    if (codexPlusActiveEntry() === "extensions" && codexPlusExtensionsFilter === "mine") {
+      void loadCodexPlusPublished(true);
+    }
+  };
   window.codexPlus = buildCodexPlusExtensionApi();
   window.dispatchEvent(new Event("codex-plus-extension-api-ready"));
   // 同页重复注入：已经在跑的用户脚本还挂在上一代内核上，请求一次重载把它们搬过来（只在不会整页刷新时才做，

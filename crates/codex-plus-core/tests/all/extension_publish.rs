@@ -1,6 +1,6 @@
 //! 拓展一键发布：发布前检查、版本号、README 与打包，以及用假 gh + 本地裸仓库跑通的完整发布。
 
-use codex_plus_core::extension_publish::{Publisher, PublishOptions, build_archive, bump_version, check, generate_readme};
+use codex_plus_core::extension_publish::{Publisher, PublishOptions, build_archive, check, check_draft, generate_readme};
 use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
 use std::fs;
@@ -91,15 +91,87 @@ fn publish_target_tracks_current_source_and_account_while_preserving_legacy_reco
 }
 
 #[test]
-fn bumps_versions_and_builds_readme_and_archive() {
+fn checking_a_draft_never_writes_files_and_reports_media_and_license_separately() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    let mut manifest = good_manifest();
+    manifest["version"] = json!("not-versioned");
+    manifest["screenshots"] = json!(["", "assets/demo.png"]);
+    write_package(root, "notes", manifest.clone(), &[("assets/demo.png", "demo")]);
+    let directory = manager.user_dir().join("notes");
+    let original = fs::read(directory.join("codexpp.json")).unwrap();
+    let checked = check_draft(&manager, root, "notes").unwrap();
+    assert!(checked.errors.is_empty() && checked.warnings.is_empty());
+    assert!(checked.has_screenshots && !checked.has_preview && !checked.has_license);
+    assert_eq!(checked.preview, "");
+    assert_eq!(checked.version, "not-versioned");
+    assert!(check(&manager, root, "notes").unwrap().errors.join("").contains("版本号"));
+    assert_eq!(fs::read(directory.join("codexpp.json")).unwrap(), original);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+
+    manifest["preview"] = json!("./assets/cover.png");
+    manifest["screenshots"] = json!([null, "  "]);
+    write_package(root, "notes", manifest.clone(), &[("LICENSE", "MIT"), ("README.zh-CN.md", "# notes"), ("assets/cover.png", "cover")]);
+    let checked = check_draft(&manager, root, "notes").unwrap();
+    assert!(checked.has_preview && checked.has_license && checked.has_readme && !checked.has_screenshots);
+    assert_eq!(checked.preview, "assets/cover.png");
+    assert_eq!(serde_json::to_value(checked).unwrap()["hasScreenshots"], false);
+
+    manifest["preview"] = json!("assets/missing.png");
+    manifest["screenshots"] = json!(["assets/absent.jpg", "assets/absent.jpg"]);
+    write_package(root, "notes", manifest.clone(), &[]);
+    let checked = check_draft(&manager, root, "notes").unwrap();
+    assert!(!checked.has_preview && !checked.has_screenshots);
+    assert_eq!(checked.warnings.len(), 2);
+    assert!(checked.warnings[0].contains("preview") && checked.warnings[0].contains("assets/missing.png"));
+    assert!(checked.warnings[1].contains("screenshots") && checked.warnings[1].contains("assets/absent.jpg"));
+    manifest["preview"] = json!("https://raw.githubusercontent.com/alice/notes/main/assets/cover.png");
+    manifest["screenshots"] = json!(["https://example.org/foreign.png", "assets/demo.png"]);
+    write_package(root, "notes", manifest, &[]);
+    let checked = check_draft(&manager, root, "notes").unwrap();
+    assert!(checked.has_preview && checked.has_screenshots);
+    assert_eq!(checked.warnings.len(), 1);
+    assert!(checked.warnings[0].contains("https://example.org/foreign.png"));
+}
+
+#[test]
+fn invalid_or_stale_drafts_fail_before_accessing_github() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    write_package(root, "notes", good_manifest(), &[]);
+    let original = fs::read(manager.user_dir().join("notes/codexpp.json")).unwrap();
+    let publisher = Publisher {
+        gh: root.join("unused-gh"), git: root.join("unused-git"), config_dir: root.to_owned(),
+        remote_template: String::new(), git_env: Vec::new(),
+    };
+    let mut options: PublishOptions = serde_json::from_value(json!({
+        "id": "notes", "repoName": "codexpp-notes", "account": "tester", "publishedRepo": null,
+        "baseVersion": "1.0.0", "version": "1.0.1", "license": "none", "generateReadme": true,
+    })).unwrap();
+    for version in ["", "1.2", "1.2.3.4", "1.2.3-../other", "1.2.3-a b", "1.2.3-01", "01.2.3", "1.2.3+abc+def", "1.2.3+abc..def"] {
+        options.version = version.into();
+        let result = publisher.publish(&manager, "notes", &options);
+        assert_eq!(result["ok"], false, "{version}");
+        assert!(result["error"].as_str().unwrap().contains("语义化版本"), "{result}");
+    }
+    options.version = "1.2.3-beta.1+build.01".into();
+    options.base_version = "0.9.0".into();
+    let result = publisher.publish(&manager, "notes", &options);
+    assert!(result["error"].as_str().unwrap().contains("本地版本已变更"), "{result}");
+    assert_eq!(fs::read(manager.user_dir().join("notes/codexpp.json")).unwrap(), original);
+    assert!(!root.join("extension_publish.json").exists());
+}
+
+#[test]
+fn builds_readme_and_archive() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let manager = manager(root);
     write_package(root, "word-count", good_manifest(), &[("main.js", "x"), ("hooks/guard.mjs", "y")]);
-    assert_eq!(bump_version(&manager, "word-count", "patch").unwrap(), "1.0.1");
-    assert_eq!(bump_version(&manager, "word-count", "minor").unwrap(), "1.1.0");
-    let manifest: Value = serde_json::from_str(&fs::read_to_string(root.join("user_scripts/word-count/codexpp.json")).unwrap()).unwrap();
-    assert_eq!(manifest["version"], "1.1.0");
+    let manifest: Value = serde_json::from_slice(&fs::read(manager.user_dir().join("word-count/codexpp.json")).unwrap()).unwrap();
 
     let readme = generate_readme(&manifest, "alice/codexpp-word-count");
     assert!(readme.starts_with("# 字数统计") && readme.contains("PreToolUse") && readme.contains("alice/codexpp-word-count/releases"));
@@ -113,6 +185,7 @@ fn bumps_versions_and_builds_readme_and_archive() {
 }
 
 /// 假 gh：记录参数；repo create 建本地裸仓库，release / topic 只记录，tag 查询读裸仓库。
+#[cfg(unix)]
 fn fake_gh(dir: &Path, remotes: &Path, log: &Path) -> std::path::PathBuf {
     let script = format!(
         r#"#!/bin/bash
@@ -124,7 +197,7 @@ case "$1 $2" in
   "repo view") [ -d "$REMOTES/$3.git" ] && echo '{{"name":"x"}}' && exit 0; exit 1;;
   "repo create") mkdir -p "$REMOTES/$3.git" && git init -q --bare --initial-branch=main "$REMOTES/$3.git" && exit 0;;
   "release create") [ -f "$4" ] && exit 0; echo "missing asset $4" >&2; exit 1;;
-  "repo edit") exit 0;;
+  "repo edit") [ ! -f "$REMOTES/fail-topic" ]; exit $?;;
   "auth git-credential") exit 0;;
 esac
 if [ "$1" = api ]; then
@@ -142,20 +215,57 @@ exit 1
     );
     let path = dir.join("gh");
     fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn fake_gh(dir: &Path, remotes: &Path, log: &Path) -> std::path::PathBuf {
+    let path = dir.join("gh.cmd");
+    let script = format!(r#"@echo off
+set "REMOTES=%~dp0{}"
+set "LOG=%~dp0{}"
+if "%~1 %~2"=="auth status" exit /b 0
+if "%~1 %~2"=="api user" (
+  echo tester
+  exit /b 0
+)
+if "%~1 %~2"=="repo view" (
+  if exist "%REMOTES%\%~3.git" exit /b 0
+  exit /b 1
+)
+if "%~1 %~2"=="repo create" (
+  git init -q --bare --initial-branch=main "%REMOTES%\%~3.git"
+  exit /b
+)
+if "%~1 %~2"=="release create" if exist "%~4" (
+  echo release create %~3 %~nx4 >> "%LOG%"
+  exit /b 0
+)
+if "%~1 %~2"=="repo edit" (
+  echo repo edit %~3 %~4 %~5 >> "%LOG%"
+  if not exist "%REMOTES%\fail-topic" exit /b 0
+)
+if "%~1 %~2"=="api licenses/mit" (
+  echo MIT License
+  echo Copyright ^(c^) [year] [fullname]
+  exit /b 0
+)
+if "%~1"=="api" (
+  for /f "tokens=2,3,7 delims=/" %%A in ("%~2") do (
+    if exist "%REMOTES%\%%A\%%B.git\refs\tags\%%C" exit /b 0
+  )
+)
+exit /b 1
+"#, remotes.strip_prefix(dir).unwrap().display(), log.strip_prefix(dir).unwrap().display());
+    fs::write(&path, script.replace('\n', "\r\n")).unwrap();
+    path
+}
+
 #[test]
 fn publishes_end_to_end_against_a_local_remote() {
-    let Some(git) = codex_plus_core::extension_publish::locate_tool("git") else {
-        return;
-    };
+    let git = codex_plus_core::extension_publish::locate_tool("git").expect("本地发布测试需要 git");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let remotes = root.join("remotes");
@@ -164,7 +274,9 @@ fn publishes_end_to_end_against_a_local_remote() {
     let gitconfig = root.join("gitconfig");
     fs::write(&gitconfig, "[user]\n\tname = Tester\n\temail = tester@example.com\n[init]\n\tdefaultBranch = main\n").unwrap();
     let manager = manager(root);
-    write_package(root, "word-count", good_manifest(), &[("main.js", "codexPlus.extension(() => {});"), ("hooks/guard.mjs", "export default () => null;")]);
+    let mut original = good_manifest();
+    original["version"] = json!("invalid");
+    write_package(root, "word-count", original, &[("main.js", "codexPlus.extension(() => {});"), ("hooks/guard.mjs", "export default () => null;")]);
     let publisher = Publisher {
         gh: fake_gh(root, &remotes, &log),
         git,
@@ -172,9 +284,32 @@ fn publishes_end_to_end_against_a_local_remote() {
         remote_template: format!("{}/{{repo}}.git", remotes.display()),
         git_env: vec![("GIT_CONFIG_GLOBAL".into(), gitconfig.to_string_lossy().to_string()), ("GIT_CONFIG_NOSYSTEM".into(), "1".into())],
     };
-    let options = PublishOptions { repo_name: String::new(), license: Some("mit".into()), generate_readme: true };
+    let mut options = PublishOptions {
+        repo_name: String::new(), license: Some("mit".into()), generate_readme: true,
+        version: "1.0.0".into(), base_version: "invalid".into(), account: "switched".into(), published_repo: None,
+    };
+    let file = manager.user_dir().join("word-count/codexpp.json");
+    let initial = fs::read(&file).unwrap();
+    let switched = publisher.publish(&manager, "word-count", &options);
+    assert!(switched["error"].as_str().unwrap().contains("登录账号已变更"), "{switched:#}");
+    options.account = "tester".into();
+    options.published_repo = Some("tester/other".into());
+    let stale = publisher.publish(&manager, "word-count", &options);
+    assert!(stale["error"].as_str().unwrap().contains("发布仓库已变更"), "{stale:#}");
+    assert_eq!(fs::read(&file).unwrap(), initial);
+    options.published_repo = None;
 
-    let first = publisher.publish(&manager, "word-count", &options);
+    let first = publisher.publish_with_progress(&manager, "word-count", &options, &|event| {
+        if event.step == "发布前检查" && event.state == "running" {
+            let duplicate = publisher.publish(&manager, "word-count", &options);
+            assert!(duplicate["error"].as_str().unwrap().contains("无法锁定发布目录"), "{duplicate:#}");
+        }
+        if event.step == "添加 topic" && event.state == "ok" {
+            assert_eq!(fs::read(&file).unwrap(), initial);
+            assert!(!manager.user_dir().join("word-count/README.md").exists());
+            assert!(!manager.user_dir().join("word-count/LICENSE").exists());
+        }
+    });
     assert_eq!(first["ok"], true, "{first:#}");
     assert_eq!(first["repo"], "tester/codexpp-word-count");
     let steps = first["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();
@@ -185,6 +320,12 @@ fn publishes_end_to_end_against_a_local_remote() {
         String::from_utf8_lossy(&output.stdout).to_string()
     };
     assert!(show("v1.0.0:codexpp.json").contains("\"repository\": \"tester/codexpp-word-count\""), "推送了带 repository 的清单和 tag");
+    assert!(show("v1.0.0:codexpp.json").contains("\"version\": \"1.0.0\""));
+    let archive = fs::File::open(root.join("extension_publish/word-count-v1.0.0.zip")).unwrap();
+    let mut zip = zip::ZipArchive::new(archive).unwrap();
+    let packaged: Value = serde_json::from_reader(zip.by_name("codexpp.json").unwrap()).unwrap();
+    assert_eq!(packaged["version"], "1.0.0");
+    assert_eq!(packaged, serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap());
     assert!(show("v1.0.0:README.md").starts_with("# 字数统计"));
     assert!(show("v1.0.0:LICENSE").contains("Copyright (c) 20") && show("v1.0.0:LICENSE").contains("tester"));
     let gh_log = fs::read_to_string(&log).unwrap();
@@ -194,6 +335,8 @@ fn publishes_end_to_end_against_a_local_remote() {
     let report = check(&manager, root, "word-count").unwrap();
     assert_eq!(report.published_repo.as_deref(), Some("tester/codexpp-word-count"));
     assert!(report.has_readme && report.has_license);
+    options.published_repo = report.published_repo;
+    options.base_version = report.version;
 
     // 同一个版本再发：远端已有 tag，停在检查版本。
     let again = publisher.publish(&manager, "word-count", &options);
@@ -203,7 +346,7 @@ fn publishes_end_to_end_against_a_local_remote() {
     assert_eq!(again["errorCode"], "version_taken", "{again:#}");
 
     // 升版本后再发：走「取回仓库」，不再新建；进度逐步推送，每步先 running 再 ok。
-    bump_version(&manager, "word-count", "patch").unwrap();
+    options.version = "1.0.1".into();
     let events = std::cell::RefCell::new(Vec::new());
     let second = publisher.publish_with_progress(&manager, "word-count", &options, &|event| events.borrow_mut().push((event.index, event.step.clone(), event.state)));
     assert_eq!(second["ok"], true, "{second:#}");
@@ -218,14 +361,38 @@ fn publishes_end_to_end_against_a_local_remote() {
     assert!(steps.contains(&"取回仓库") && !steps.contains(&"创建仓库"), "{steps:?}");
     assert!(show("v1.0.1:codexpp.json").contains("\"version\": \"1.0.1\""));
 
+    options.base_version = "1.0.1".into();
+    options.version = "1.0.2-beta.1+build.01".into();
+    let previous = fs::read(&file).unwrap();
+    let previous_state = fs::read(root.join("extension_publish.json")).unwrap();
+    let concurrent = publisher.publish_with_progress(&manager, "word-count", &options, &|event| {
+        if event.step == "推送" && event.state == "running" {
+            let mut edited: Value = serde_json::from_slice(&previous).unwrap();
+            edited["description"] = json!("concurrent edit");
+            fs::write(&file, edited.to_string()).unwrap();
+        }
+    });
+    assert!(concurrent["error"].as_str().unwrap().contains("本地清单已变更"), "{concurrent:#}");
+    assert!(fs::read_to_string(&file).unwrap().contains("concurrent edit"));
+    fs::write(&file, &previous).unwrap();
+    fs::write(remotes.join("fail-topic"), "").unwrap();
+    let failed = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(failed["ok"], false, "{failed:#}");
+    assert_eq!(failed["steps"].as_array().unwrap().last().unwrap()["step"], "添加 topic", "{failed:#}");
+    assert_eq!(fs::read(&file).unwrap(), previous);
+    assert_eq!(fs::read(root.join("extension_publish.json")).unwrap(), previous_state);
+
     let mut other = good_manifest();
     other["repository"] = json!("other/codexpp-word-count");
     other["version"] = json!("2.0.0");
     write_package(root, "word-count", other, &[]);
+    options.base_version = "2.0.0".into();
+    options.version = "2.0.0".into();
+    options.published_repo = None;
     let conflict = publisher.publish(&manager, "word-count", &options);
     assert_eq!(conflict["ok"], false);
     assert!(conflict["error"].as_str().unwrap().contains("避免覆盖"), "{conflict:#}");
-    assert!(show("main:codexpp.json").contains("\"version\": \"1.0.1\""));
+    assert!(show("main:codexpp.json").contains("\"version\": \"1.0.2-beta.1+build.01\""));
 }
 
 /// 「我发布的」用的假 gh：tester 名下三个仓库，一个上架、一个已下架但本机有发布记录、一个无关仓库；
@@ -367,7 +534,10 @@ async fn live_publish_and_install_from_github() {
         "renderer": "main.js",
     }), &[("main.js", "codexPlus.extension((ctx) => { ctx.registerCommand({ name: \"publish-smoke\", description: \"发布流程测试\", run: (args, { toast }) => toast(\"发布流程测试\") }); });")]);
     let publisher = Publisher::new(root).expect("需要本机 gh 与 git");
-    let options = PublishOptions { repo_name: String::new(), license: Some("mit".into()), generate_readme: true };
+    let options = PublishOptions {
+        repo_name: String::new(), license: Some("mit".into()), generate_readme: true,
+        base_version: "0.1.0".into(), version: "0.1.0".into(), account: publisher.account().unwrap(), published_repo: None,
+    };
     let result = publisher.publish(&manager, "publish-smoke-test", &options);
     println!("{}", serde_json::to_string_pretty(&result).unwrap());
     assert_eq!(result["ok"], true);

@@ -1598,12 +1598,21 @@ ${segment(renderer, "  let codexPlusInventoryRequest =", "  /**\n   * 拉市场�
 return { calls, toasts, toastOptions, setUserScriptEnabled, uninstallUserScript, selected: () => codexPlusExtensionsSelected, scripts: () => codexPlusUserScripts.scripts };`);
     const ok = harness(async (path: string) => (path === "/user-scripts/delete" ? {} : { scripts: [] }));
     await ok.setUserScriptEnabled("user:pomodoro", false);
-    assert.deepEqual(ok.calls, ["/user-scripts/set-script-enabled", "/user-scripts/reload", "/user-scripts/list"]);
+    assert.deepEqual(ok.calls, ["/user-scripts/set-script-enabled", "/user-scripts/reload"]);
     assert.deepEqual(ok.toasts, []);
+
+    const refused = harness(async () => ({ status: "failed", message: "写入被拒绝" }));
+    await refused.setUserScriptEnabled("user:pomodoro", true);
+    assert.deepEqual(refused.calls, ["/user-scripts/set-script-enabled"]);
+    assert.deepEqual(refused.toasts, ["写入被拒绝"]);
+
+    const toggles = harness(async () => ({ scripts: [] }));
+    await Promise.all([toggles.setUserScriptEnabled("user:pomodoro", true), toggles.setUserScriptEnabled("user:pomodoro", true)]);
+    assert.deepEqual(toggles.calls, ["/user-scripts/set-script-enabled", "/user-scripts/reload"]);
 
     const uninstall = harness(async () => ({ scripts: [] }));
     await uninstall.uninstallUserScript("user:pomodoro");
-    assert.deepEqual(uninstall.calls, ["/user-scripts/delete", "/user-scripts/reload", "/user-scripts/list"]);
+    assert.deepEqual(uninstall.calls, ["/user-scripts/delete", "/user-scripts/reload"]);
     assert.equal(uninstall.selected(), null);
 
     // 页面没连上时重载失败：提示用户，清单照样刷新，开关状态不至于错。
@@ -1621,6 +1630,41 @@ return { calls, toasts, toastOptions, setUserScriptEnabled, uninstallUserScript,
     assert.deepEqual(unknown.toasts, ["热重载超时，执行结果尚未确认"]);
     assert.equal(unknown.toastOptions[0].type, "warn");
     assert.deepEqual(unknown.scripts().map((script: { status: string }) => script.status), ["unknown", "unknown"]);
+  });
+
+  it("管理器重载和配置更新会刷新已打开的侧栏，不上传完整脚本对象", async () => {
+    const renderer = await readFile(rendererPath, "utf8");
+    const rt = new Function(`
+let codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
+const replies = [], updates = [], codexPlusMountedSettingsPanel = null;
+const codexPlusExtensionSources = { mine: { loaded: true }, community: { loaded: true } };
+const codexPlusExtensionsFilter = "mine";
+const clearCodexPlusExtensionReadmes = () => updates.push("clear");
+const loadCodexPlusPublished = force => updates.push(force);
+const window = { __codexPlusUserScripts: { scripts: { "user:demo": { status: "loaded", error: "", manifest: { config: { label: "hidden" } } } } } };
+const codexPlusActiveEntry = () => "extensions";
+const codexPlusExtensionsSelectionDetail = () => ({ local: codexPlusUserScripts.scripts[0] });
+const refreshCodexPlusExtensionsView = () => updates.push(codexPlusUserScripts.scripts[0].package.config.label);
+const syncCodexPlusBuiltinExtensionToggles = () => {};
+const postJson = async (path, payload) => {
+  replies.push([path, payload]);
+  return { enabled: true, scripts: [{ key: "user:demo", enabled: true, status: "loaded", package: { config: { label: "first" } } }] };
+};
+${segment(renderer, "  async function uninstallUserScript(", "  /** 左面板的导航项。")}
+${segment(renderer, "  let codexPlusInventoryRequest =", "  /**\n   * 拉市场清单。")}
+${segment(renderer, "  window.__codexPlusUserScripts.inventoryChanged =", "  window.codexPlus = buildCodexPlusExtensionApi();")}
+return { changed: window.__codexPlusUserScripts.inventoryChanged, published: window.__codexPlusUserScripts.publishedChanged, replies, updates };`)();
+    rt.changed();
+    await Promise.resolve();
+    assert.deepEqual(rt.updates, ["first"]);
+    assert.deepEqual(rt.replies, [["/user-scripts/list", { runtime_status: { "user:demo": { status: "loaded", error: "" } } }]]);
+    rt.changed("user:demo", { label: "next" });
+    assert.deepEqual(rt.updates, ["first", "next"]);
+    assert.equal(rt.replies.length, 1);
+    rt.published();
+    await Promise.resolve();
+    assert.deepEqual(rt.updates, ["first", "next", "clear", true, "first"]);
+    assert.equal(rt.replies.length, 2);
   });
 
   it("keeps the 拓展 page nav when extension hosts refresh it without a tab", async () => {
@@ -5149,6 +5193,8 @@ describe("拓展运行时内核", () => {
       ctx.onConfigUpdate((next: any, prev: any) => { seen.push(`${prev.size}->${next.size}`); return true; });
     });
     const update = (k.window as any).__codexPlusUserScripts.updateConfig;
+    const changed: unknown[] = [];
+    (k.window as any).__codexPlusUserScripts.inventoryChanged = (...args: unknown[]) => changed.push(args);
     assert.equal(update("user:demo", { size: 2 }), "applied");
     assert.equal(ctx.config.size, 2, "ctx.config 换成新值");
     assert.deepEqual(seen, ["1->2"]);
@@ -5156,6 +5202,7 @@ describe("拓展运行时内核", () => {
     k.create(() => {});
     assert.equal(update("user:demo", { size: 3 }), "reload", "有实例没接就整体热重载");
     assert.equal(update("user:nobody", { size: 3 }), "reload");
+    assert.deepEqual(changed, [["user:demo", { size: 2 }]]);
   });
 
   it("内置 sessionQuery 服务：方法名对齐会话查询，参数经桥接转给 /extensions/history", async () => {

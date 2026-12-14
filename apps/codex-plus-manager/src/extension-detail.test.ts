@@ -15,7 +15,7 @@ type Script = Record<string, any>;
 
 function runtime(options: { scripts?: Script[]; panels?: Record<string, unknown>; post?: (path: string, payload: any) => Promise<any> } = {}) {
   const posts: Array<[string, any]> = [];
-  const saved: Array<[string, any]> = [];
+  const saved: Array<[string, any, boolean]> = [];
   const readmeNodes: Array<{ key: string; innerHTML: string; getAttribute: (name: string) => string }> = [];
   const document = {
     querySelectorAll(selector: string) {
@@ -45,8 +45,8 @@ return { renderCodexPlusMarkdown, renderCodexPlusExtensionDetailTabs, codexPlusE
     (key: string) => options.panels?.[key] || null,
     { extensionAttribute: "data-codex-plus-ext" },
     (status: string) => ({ loaded: "已加载", disabled: "已禁用" } as Record<string, string>)[status] || status,
-    async (key: string, values: any) => {
-      saved.push([key, values]);
+    async (key: string, values: any, merge: boolean) => {
+      saved.push([key, values, merge]);
       return values;
     },
   );
@@ -246,7 +246,7 @@ test("设置页签：按清单 config 生成表单，值与类型都对；运行
   assert.match(disabledHtml, /data-codex-ext-config-field="title"/);
 });
 
-test("改一项就把整份配置存回去；JSON 写错不保存并提示", async () => {
+test("逐项保存不覆盖其它窗口写入的字段；JSON 写错不保存并提示", async () => {
   const local = structuredClone(pkgScript);
   const rt = runtime({ scripts: [local] });
   const status = { textContent: "", dataset: {} as Record<string, string> };
@@ -256,7 +256,7 @@ test("改一项就把整份配置存回去；JSON 写错不保存并提示", asy
     return { value, closest: () => form, getAttribute: (name: string) => all[name] ?? null, setAttribute: (name: string, next: string) => { all[name] = next; } };
   };
   await rt.saveCodexPlusExtensionConfigField(control("count", "number", "7"));
-  assert.deepEqual(rt.saved.at(-1), ["user:notes", { ...local.package.config, count: 7 }]);
+  assert.deepEqual(rt.saved.at(-1), ["user:notes", { count: 7 }, true]);
   assert.equal(status.textContent, "已保存");
 
   const toggle = control("dark", "boolean", "", { "data-enabled": "true" });

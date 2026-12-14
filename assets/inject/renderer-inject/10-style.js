@@ -3023,6 +3023,61 @@
       .codex-plus-extensions-detail-shot { display: block; flex: none; width: min(240px, 100%); padding: 0; cursor: zoom-in; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-radius: 8px; background: var(--codex-plus-bg-hover); }
       .codex-plus-extensions-detail-shot img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .2s ease; }
       .codex-plus-extensions-detail-shot:hover img { transform: scale(1.02); }
+      dialog.codex-plus-extension-publish[open] {
+        box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size;
+        position: fixed; inset: 0; margin: auto; padding: 0; width: min(620px, calc(100vw / var(--codex-plus-zoom, 1) - 32px));
+        max-height: calc(100vh / var(--codex-plus-zoom, 1) - 32px); border: 1px solid var(--codex-plus-border); border-radius: 8px;
+        background: var(--codex-plus-bg-elevated); box-shadow: var(--shadow-dropdown-overlay, 0 16px 56px rgb(0 0 0 / 24%));
+        color: var(--codex-plus-text); font: inherit; font-size: 13px; line-height: 1.5; text-align: left; overflow-wrap: anywhere;
+      }
+      .codex-plus-extension-publish::backdrop { background: rgb(0 0 0 / 38%); }
+      .codex-plus-extension-publish :is(header, footer), .codex-plus-publish-package, .codex-plus-publish-line,
+      .codex-plus-publish-options, .codex-plus-publish-repo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .codex-plus-extension-publish :is(header, footer) { flex: none; padding: 12px 20px; justify-content: space-between; }
+      .codex-plus-extension-publish footer { justify-content: flex-end; border-top: 1px solid var(--codex-plus-border); }
+      .codex-plus-extension-publish :is(h2, p, ul, ol, dl, dd, fieldset) { margin: 0; }
+      .codex-plus-extension-publish h2 { font-size: 16px; font-weight: 600; }
+      .codex-plus-extension-publish section {
+        display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 6px 20px 20px;
+        overflow: auto; overscroll-behavior: contain; user-select: text;
+      }
+      .codex-plus-extension-publish :is(p, dt), .codex-plus-publish-package span, .codex-plus-publish-repo span { color: var(--codex-plus-text-secondary); }
+      .codex-plus-publish-package { justify-content: space-between; }
+      .codex-plus-extension-publish section > button { justify-self: start; max-width: 100%; }
+      .codex-plus-extension-publish dl {
+        display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+        padding: 10px 12px; border-radius: 6px; background: var(--codex-plus-bg-hover); font-size: 12px;
+      }
+      .codex-plus-extension-publish fieldset {
+        display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; gap: 12px;
+        min-width: 0; padding: 0; border: none;
+      }
+      .codex-plus-extension-publish input {
+        flex: 1 1 108px; min-width: 0; min-height: 32px; box-sizing: border-box; padding: 4px 9px;
+        border: 1px solid var(--codex-plus-control-border); border-radius: 6px;
+        background: var(--codex-plus-control-bg); color: var(--codex-plus-text); font: inherit;
+      }
+      .codex-plus-extension-publish input:read-only { color: var(--codex-plus-text-secondary); }
+      .codex-plus-publish-options { gap: 4px; }
+      .codex-plus-publish-options button {
+        min-height: 30px; padding: 4px 8px; border-radius: 6px; border: 1px solid transparent;
+        background: transparent; font: inherit; font-size: 12px; color: var(--codex-plus-text-secondary); cursor: pointer;
+      }
+      .codex-plus-publish-options button:is(:enabled:hover, [aria-pressed="true"]) { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); }
+      .codex-plus-publish-options button[aria-pressed="true"] { border-color: var(--codex-plus-control-border); font-weight: 600; }
+      .codex-plus-extension-publish :is(input, button):disabled { opacity: .5; cursor: default; }
+      .codex-plus-extension-publish :is([hidden], p:empty, [data-codex-publish-result]:empty) { display: none; }
+      .codex-plus-extension-publish :is(ul, ol) { padding-left: 18px; list-style: disc; }
+      .codex-plus-extension-publish [data-codex-publish-warnings] { color: var(--codex-plus-warning); }
+      .codex-plus-extension-publish :is([role="alert"], [data-ok="false"]) { color: var(--codex-plus-danger); }
+      .codex-plus-extension-publish [data-codex-publish-feedback], .codex-plus-extension-publish [data-ok="true"]::marker { color: var(--codex-plus-success); }
+      .codex-plus-extension-publish progress { display: block; width: 100%; height: 6px; }
+      .codex-plus-extension-publish summary { cursor: pointer; font-weight: 500; margin: 6px 0; }
+      .codex-plus-extension-publish pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 8px; font-size: 12px; }
+      @container (max-width: 480px) {
+        .codex-plus-extension-publish dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .codex-plus-extension-publish fieldset { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+      }
       dialog.codex-plus-extension-preview {
         position: fixed; inset: 0; margin: auto; padding: 0; border: none;
         background: transparent; max-width: 94vw; max-height: 90vh;
