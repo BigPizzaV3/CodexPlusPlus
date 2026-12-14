@@ -285,6 +285,49 @@ mod tests {
         assert_eq!(models, vec!["gemini-3.9-pro-high", "claude-opus-5-5"]);
     }
 
+    #[tokio::test]
+    async fn fetch_models_sends_modern_antigravity_user_agent() {
+        use crate::codex_cli_version::CodexVersion;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:fetchAvailableModels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": {
+                    "gemini-4-neon-high": { "displayName": "Gemini 4 Neon (High)" },
+                    "gemini-4-carbon-high": { "displayName": "Gemini 4 Carbon (High)" },
+                },
+                "agentModelSorts": [{ "groups": [{ "modelIds": ["gemini-4-neon-high", "gemini-4-carbon-high"] }] }],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let models = fetch_models(&http(), &server.uri(), &ready_credentials())
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["gemini-4-neon-high", "gemini-4-carbon-high"]);
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let ua = requests[0]
+            .headers
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok())
+            .expect("user-agent header");
+        let version = ua
+            .strip_prefix("antigravity/hub/")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(CodexVersion::parse)
+            .expect("valid antigravity UA semver");
+        let minimum = CodexVersion::parse("2.40.0").expect("valid minimum semver");
+        assert!(
+            version >= minimum,
+            "fetchAvailableModels 发送了过旧的 Antigravity User-Agent：{ua}"
+        );
+    }
+
     /// #3221：照实拉取失败要报错（「从上游同步」据此提示原因），不能悄悄换成默认列表。
     #[tokio::test]
     async fn failed_fetch_reports_the_upstream_error() {
