@@ -748,9 +748,46 @@ impl CommunityStore {
     }
 
     fn load_cache(&self) -> Option<DiscoveryCache> {
-        std::fs::read(self.config_dir.join(CACHE_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        let bytes = std::fs::read(self.config_dir.join(CACHE_FILE)).ok()?;
+        let mut cache = serde_json::from_slice(&bytes).ok()?;
+        self.apply_publications(&mut cache);
+        Some(cache)
+    }
+
+    // 发布记录来自已成功的 release，不用尚未发布的工作副本替换市场信息。
+    fn apply_publications(&self, cache: &mut DiscoveryCache) {
+        let published = crate::extension_publish::load_publish_state(&self.config_dir);
+        for entry in &mut cache.entries {
+            let Some(record) = published.get(&entry.id) else { continue };
+            let Some(version) = record["version"].as_str() else { continue };
+            let Some(at) = record["publishedAt"].as_u64() else { continue };
+            if !record["repo"].as_str().is_some_and(|repo| repo.eq_ignore_ascii_case(&entry.repo))
+                || cache.fetched_at.saturating_sub(at) > CACHE_TTL_SECS {
+                continue;
+            }
+            // 较晚完成的刷新可能仍读到旧索引；不降级远端更高的版本或猜测预发布顺序。
+            if version != entry.version {
+                let stable = |v: &str| parse_version_tag(&format!("v{v}")).filter(|v| v.3.is_none());
+                let (Some(local), Some(remote)) = (stable(version), stable(&entry.version)) else { continue };
+                if local <= remote {
+                    continue;
+                }
+            }
+            entry.version = version.to_owned();
+            if let Some(name) = record["name"].as_str().filter(|name| !name.is_empty()) {
+                entry.name = name.to_owned();
+            }
+            if let Some(images) = record["screenshots"].as_array() {
+                entry.screenshots = images.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            }
+            if let Some(preview) = record["preview"].as_str() {
+                entry.preview = if preview.is_empty() {
+                    entry.screenshots.first().cloned().unwrap_or_default()
+                } else {
+                    preview.to_owned()
+                };
+            }
+        }
     }
 
     fn save_cache(&self, cache: &DiscoveryCache) -> anyhow::Result<()> {
@@ -801,8 +838,11 @@ impl CommunityStore {
         } else {
             match search(endpoints).await {
                 Ok((entries, problems)) => {
-                    let cache = DiscoveryCache { fetched_at: now, entries, problems };
-                    let _ = self.save_cache(&cache);
+                    let mut cache = DiscoveryCache { fetched_at: now, entries, problems };
+                    self.apply_publications(&mut cache);
+                    if let Err(error) = self.save_cache(&cache) {
+                        cache.problems.push(format!("无法保存社区拓展缓存：{error:#}"));
+                    }
                     (cache, false, String::new())
                 }
                 Err(error) => match cached {

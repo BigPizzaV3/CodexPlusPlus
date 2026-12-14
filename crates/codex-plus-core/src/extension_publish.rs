@@ -160,7 +160,7 @@ fn secret_kind(line: &str) -> Option<&'static str> {
     None
 }
 
-fn load_publish_state(config_dir: &Path) -> BTreeMap<String, Value> {
+pub(crate) fn load_publish_state(config_dir: &Path) -> BTreeMap<String, Value> {
     std::fs::read(config_dir.join(PUBLISH_STATE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
