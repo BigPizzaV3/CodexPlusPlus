@@ -2928,6 +2928,7 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
     codex_plus_core::settings::set_external_settings_change_listener(
         codex_plus_launcher::sync_usage_history_capture,
     );
+    crate::register_extension_market_routes();
     let receipt = match crate::remote_control_worker::register_routes()
         .and_then(|()| codex_plus_launcher::start_with_receipt(launch_options))
     {

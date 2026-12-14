@@ -1,12 +1,18 @@
 export type ManagerNavigationIntent = {
-  page: "settings" | "enhance" | "pluginMarket" | "weixin" | "sessions";
+  page: "settings" | "enhance" | "pluginMarket" | "weixin" | "sessions" | "userScripts";
   /** 旧版悬浮球 / Codex 设置页发出的分节（stepwise / dictation）。服务配置已搬进 Codex，管理器忽略它。 */
   section?: string;
 };
 
 export function managerNavigationDestination(intent: ManagerNavigationIntent): {
   route: ManagerNavigationIntent["page"];
+  publishId?: string;
 } {
+  if (intent.page === "userScripts") {
+    return intent.section?.startsWith("publish:")
+      ? { route: "userScripts", publishId: intent.section.slice("publish:".length) }
+      : { route: "userScripts" };
+  }
   if (intent.page === "pluginMarket") return { route: "pluginMarket" };
   // Codex 里「微信连接」页的「在 Codex++ 管理工具里打开更多设置」。
   if (intent.page === "weixin") return { route: "weixin" };

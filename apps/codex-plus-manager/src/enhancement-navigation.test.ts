@@ -25,6 +25,11 @@ test("pending provider recovery opens session maintenance", () => {
   assert.deepEqual(managerNavigationDestination({ page: "sessions" }), { route: "sessions" });
 });
 
+test("侧栏发布只把目标包交给拓展页的确认框", () => {
+  assert.deepEqual(managerNavigationDestination({ page: "userScripts", section: "publish:my-notes" }), { route: "userScripts", publishId: "my-notes" });
+  assert.deepEqual(managerNavigationDestination({ page: "userScripts" }), { route: "userScripts" });
+});
+
 test("plugin market navigation opens its own page", () => {
   assert.deepEqual(managerNavigationDestination({ page: "pluginMarket" }), { route: "pluginMarket" });
   assert.deepEqual(managerNavigationDestination({ page: "pluginMarket", section: "dictation" }), { route: "pluginMarket" });

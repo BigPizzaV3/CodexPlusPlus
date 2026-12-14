@@ -41,7 +41,7 @@ function request<T>(action: string, payload: unknown): Promise<T> {
 }
 
 /** 本地拓展包「发布到 GitHub」：检查 → 选仓库名与许可证 → 发布，逐步显示 gh / git 的输出。 */
-export function ExtensionPublishDialog({ id, onClose, onOpenUrl }: { id: string; onClose: () => void; onOpenUrl: (url: string) => void }) {
+export function ExtensionPublishDialog({ id, onClose, onOpenUrl, onPublished }: { id: string; onClose: () => void; onOpenUrl: (url: string) => void; onPublished?: () => Promise<void> }) {
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<"check" | "bump" | "publish" | null>(null);
@@ -98,7 +98,9 @@ export function ExtensionPublishDialog({ id, onClose, onOpenUrl }: { id: string;
       });
     });
     try {
-      setResult(await request<PublishResult>("publish", { id, repoName: repoName.trim(), license: report?.hasLicense ? "none" : license, generateReadme: true }));
+      const result = await request<PublishResult>("publish", { id, repoName: repoName.trim(), license: report?.hasLicense ? "none" : license, generateReadme: true });
+      setResult(result);
+      if (result.ok) void onPublished?.();
     } catch (failure) {
       setError(errorText(failure));
     } finally {

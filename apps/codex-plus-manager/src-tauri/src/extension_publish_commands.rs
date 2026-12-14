@@ -89,9 +89,12 @@ fn handle(app: &tauri::AppHandle, action: &str, payload: &Value) -> anyhow::Resu
 
 /// 检查结果加上 gh 状态：没装或没登录时给出指引，界面据此禁用发布按钮。
 fn check(manager: &codex_plus_core::user_scripts::UserScriptManager, config_dir: &std::path::Path, id: &str) -> anyhow::Result<Value> {
-    let report = extension_publish::check(manager, config_dir, id)?;
+    let mut report = extension_publish::check(manager, config_dir, id)?;
     let gh = match Publisher::new(config_dir).and_then(|publisher| publisher.account()) {
-        Ok(account) => json!({ "ready": true, "account": account }),
+        Ok(account) => {
+            report = report.for_account(&account);
+            json!({ "ready": true, "account": account })
+        }
         Err(error) => json!({ "ready": false, "message": format!("{error:#}") }),
     };
     let mut value = serde_json::to_value(report)?;

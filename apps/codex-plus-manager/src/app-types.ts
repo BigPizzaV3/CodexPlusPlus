@@ -429,6 +429,8 @@ export type UserScriptInventory = {
     kind?: "script" | "package";
     package?: {
       id: string; version: string; description: string; icon?: string | null; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
+      author?: string; repo?: string; preview?: string; screenshots?: string[]; readme?: boolean;
+      channel?: "community" | "curated" | "official" | "local";
       configSchema?: ExtensionConfigField[]; config?: Record<string, unknown>; backend?: boolean;
       gatewayRequest?: number; gatewayResponse?: number; gatewayError?: number; services?: string[];
       providers?: Array<{ id: string; name: string; models: string[] }>;
@@ -1015,7 +1017,7 @@ export type Actions = {
   refreshLiveContextEntries: () => Promise<LiveContextEntriesResult | null>;
   syncLiveContextEntries: (settings: BackendSettings, silent?: boolean) => Promise<LiveContextEntriesResult | null>;
   refreshAds: () => Promise<void>;
-  refreshScriptMarket: (silent?: boolean, preserveRuntime?: boolean, force?: boolean) => Promise<void>;
+  refreshScriptMarket: (silent?: boolean, force?: boolean) => Promise<void>;
   refreshUserScriptInventory: () => Promise<SettingsResult | null>;
   reloadUserScripts: () => Promise<void>;
   installMarketScript: (id: string) => Promise<void>;

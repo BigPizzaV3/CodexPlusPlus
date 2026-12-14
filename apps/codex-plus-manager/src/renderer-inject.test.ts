@@ -1539,21 +1539,26 @@ describe("native-style extension and sponsor discovery", () => {
 const postJson = async (path, body) => { calls.push([path, body]); const reply = responses[path + ":" + body.action]; return typeof reply === "function" ? reply(body) : reply ?? { status: "failed", message: "no stub" }; };
 // 主区重画走真实的 refreshCodexPlusExtensionsView；不在拓展页时它直接返回，这里不需要画。
 const codexPlusActiveEntry = () => "";
+const navigator = { clipboard: { writeText: async (url) => calls.push(["copy", url]) } };
 let askAnswer = null; const asks = []; const codexPlusAsk = async (question) => { asks.push(question); return askAnswer; };
 const showToast = () => {}; const reloadUserScriptsAfterChange = async () => { calls.push(["reload"]); };
 // 排序菜单开合会挂 / 摘 window 上的按键监听、找菜单节点；这里只需要它们存在。
-const window = { addEventListener() {}, removeEventListener() {} }; const document = { querySelector: () => null };
+const window = { addEventListener() {}, removeEventListener() {} };
 const codexPlusConfirmPreparedInstall = async (prepared) => { asks.push(prepared); return askAnswer; };
 ${segment(renderer, "  const codexPlusExtensionSources = {", "  // ── 事件 ──")}
 ${segment(renderer, "  function codexPlusDshPluginById(", "  // ── 拓展页分栏到此为止 ──")}`
-      : `const codexPlusExtensionSources = null, calls = [], responses = {}, asks = []; let askAnswer = null;`;
+      : `const codexPlusExtensionSources = { community: { preparing: "" } }, calls = [], responses = {}, asks = []; let askAnswer = null;
+const codexPlusExtensionSourceCall = async () => ({ status: "ok", markdown: "" });`;
     return new Function(`${icon}\n${escapeSource(renderer)}
+const document = { querySelector: () => null, querySelectorAll: () => [] };
 let codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
 let codexPlusScriptMarket = { scripts: [], packages: [], loaded: false, loading: false, message: "" };
 let codexPlusExtensionsQuery = "", codexPlusExtensionsFilter = "market", codexPlusExtensionsSelected = null;
 let codexPlusPackageInstalling = "";
+const codexPlusUiIsEnglish = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
 ${segment(renderer, "  function userScriptStatusLabel(", "  async function uninstallUserScript(")}
 ${segment(renderer, "  function codexPlusExtensionsEntries()", "  const codexPlusAdsUrl =")}
+${segment(renderer, "  let codexPlusExtensionsDetailTab =", "  // 拓展页的「社区 / 我发布的 / dsh 插件」")}
 ${sources}
 return {
   nav: renderCodexPlusExtensionsNav, overview: renderCodexPlusExtensionsOverview, detail: renderCodexPlusExtensionsDetail,
@@ -1587,9 +1592,9 @@ const window = { __codexPlusUserScripts: { scripts: {} } };
 const postJson = async (path, payload) => { calls.push(path); return bridge(path, payload); };
 const showToast = (message, options) => { toasts.push(message); toastOptions.push(options); };
 const refreshCodexPlusExtensionsView = () => calls.push("refresh");
-const renderUserScripts = () => {}, syncCodexPlusBuiltinExtensionToggles = () => {}, codexPlusActiveEntry = () => null;
+const syncCodexPlusBuiltinExtensionToggles = () => {}, codexPlusActiveEntry = () => null;
 ${segment(renderer, "  async function uninstallUserScript(", "  /** 左面板的导航项。")}
-${segment(renderer, "  async function loadUserScripts(", "  /**\n   * 拉市场清单。")}
+${segment(renderer, "  let codexPlusInventoryRequest =", "  /**\n   * 拉市场清单。")}
 return { calls, toasts, toastOptions, setUserScriptEnabled, uninstallUserScript, selected: () => codexPlusExtensionsSelected, scripts: () => codexPlusUserScripts.scripts };`);
     const ok = harness(async (path: string) => (path === "/user-scripts/delete" ? {} : { scripts: [] }));
     await ok.setUserScriptEnabled("user:pomodoro", false);
@@ -1598,7 +1603,7 @@ return { calls, toasts, toastOptions, setUserScriptEnabled, uninstallUserScript,
 
     const uninstall = harness(async () => ({ scripts: [] }));
     await uninstall.uninstallUserScript("user:pomodoro");
-    assert.deepEqual(uninstall.calls, ["/user-scripts/delete", "/user-scripts/reload", "/user-scripts/list", "refresh"]);
+    assert.deepEqual(uninstall.calls, ["/user-scripts/delete", "/user-scripts/reload", "/user-scripts/list"]);
     assert.equal(uninstall.selected(), null);
 
     // 页面没连上时重载失败：提示用户，清单照样刷新，开关状态不至于错。
@@ -1679,19 +1684,22 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.ok(overview.includes("Available &lt;script&gt;"));
     assert.ok(overview.includes("Catalog &lt;docs&gt; &amp; &quot;more&quot;"));
     assert.ok(overview.includes('src="https://example.test/logo.png?x=1&amp;y=2"'));
-    assert.doesNotMatch(overview, /<script>|data-codex-market-install="owned"|Builtin/);
+    assert.doesNotMatch(overview, /<script>|Builtin/);
     // 精选和管理器一样分「已安装」「可安装」两节：装过的市场脚本列在已安装里，点开看本地详情。
     const [installedPart, availablePart] = overview.split("可安装");
     assert.match(installedPart, /已安装 <span class="codex-plus-discovery-section-count">1<\/span>/);
     assert.ok(installedPart.includes("Owned market"));
     assert.ok(installedPart.includes('data-codex-extensions-select="installed:user&quot;&amp;"'));
     assert.ok(installedPart.includes("已安装"));
+    assert.match(installedPart, /data-codex-user-script-key="user&quot;&amp;"/);
+    assert.match(installedPart, /role="menuitem" data-codex-market-install="owned">重新安装/);
+    assert.match(installedPart, /role="menuitem" data-codex-extensions-uninstall="user&quot;&amp;" data-danger="true">删除本地拓展/);
     assert.doesNotMatch(availablePart, /Owned market/);
     const cards = Array.from(overview.matchAll(/<article class="codex-plus-extension-card">([\s\S]*?)<\/article>/g));
     assert.equal(cards.length, 2);
     for (const [, card] of cards) {
-      assert.match(card, /<\/button>\s*<div class="codex-plus-extension-card-actions"><button/);
-      assert.equal(Array.from(card.matchAll(/<button\b/g)).length, 2);
+      assert.match(card, /<\/button>\s*<div class="codex-plus-extension-card-actions"><span class="codex-plus-extension-card-meta"/);
+      assert.match(card, /class="codex-plus-extension-card-buttons"><button/);
       assert.doesNotMatch(card, /<button\b(?:(?!<\/button>)[\s\S])*<button\b/);
     }
     assert.equal(runtime.detail(), overview, "opening extensions initially displays the browse results");
@@ -1720,6 +1728,38 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.doesNotMatch(runtime.detail(), /data-codex-extensions-uninstall/);
   });
 
+  it("大图按键只在多图预览中接管左右键，保留组合键和退出操作", async () => {
+    const renderer = await readFile(rendererPath, "utf8");
+    const keydown = new Function(`${segment(renderer, "  function codexPlusPreviewKeydown(", "  function handleCodexPlusExtensionDetailClick(")}
+      return codexPlusPreviewKeydown;`)();
+    const actions: string[] = [];
+    const event = {
+      target: { closest: (selector: string) => {
+        assert.equal(selector, "dialog.codex-plus-extension-preview[open]");
+        return { querySelector: (step: string) => ({ click: () => actions.push(step) }) };
+      } },
+      preventDefault: () => actions.push("prevent"),
+      stopImmediatePropagation: () => actions.push("stop"),
+    };
+    keydown({ ...event, key: "ArrowLeft", altKey: true });
+    keydown({ ...event, key: "Escape" });
+    keydown({ ...event, key: "ArrowRight", target: { closest: () => null } });
+    keydown({ ...event, key: "ArrowLeft", target: { closest: () => ({ querySelector: () => null }) } });
+    assert.equal(actions.length, 0);
+    for (const key of ["ArrowRight", "ArrowLeft"]) keydown({ ...event, key });
+    assert.deepEqual(actions, ["prevent", "stop", '[data-preview-step="1"]', "prevent", "stop", '[data-preview-step="-1"]']);
+  });
+
+  it("侧栏实际加载管理器的拓展卡片样式，宽屏容器排五列", async () => {
+    const css = installRendererStyle(await readFile(rendererPath, "utf8"))[0].textContent!;
+    const cards = await readFile(new URL("./extension-cards.css", import.meta.url), "utf8");
+    assert.ok(css.includes(cards.replace(/\r\n/g, "\n").trim()));
+    const grid = cards.match(/grid-template-columns: repeat\(auto-fill, minmax\(min\((\d+)px, 100%\), 1fr\)\);\s*gap: \d+px (\d+)px;/);
+    assert.ok(grid);
+    const [, min, gap] = grid.map(Number);
+    assert.deepEqual([604, 846, 994, 1344].map(width => Math.floor((width + gap) / (min + gap))), [2, 3, 4, 5]);
+  });
+
   it("lists curated packages like the manager's 精选: official first, badge, GitHub avatars, pinned install", async () => {
     const runtime = extensionRuntime(await readFile(rendererPath, "utf8"));
     const packages = [
@@ -1731,13 +1771,14 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
       { id: "relay", name: "Codex Relay Balance", homepage: "https://github.com/BigPizzaV3/CodexPlusPlusScriptMarket", version: "1", tags: [] },
       { id: "matrix", name: "Codex Model Matrix", homepage: "https://github.com/Xiazhixuan119748/Codex-Model-Matrix", version: "1", tags: [] },
     ];
-    const scripts = [{ key: "user:rice-maid-pet", name: "Agent 桌宠", source: "user", enabled: true, status: "loaded", package: { id: "rice-maid-pet" } }];
+    const scripts = [{ key: "user:rice-maid-pet", kind: "package", name: "Agent 桌宠", source: "user", enabled: true, status: "loaded", package: { id: "rice-maid-pet", repo: "bigpizzav3/codexpp-rice-maid-pet", channel: "local", version: "1.0.3" } }];
     runtime.configure(scripts, market, { packages });
     const overview = runtime.overview();
     const names = Array.from(overview.matchAll(/codex-plus-extension-card-title">([^<]+)</g)).map((match) => match[1]);
     // 「已安装」一节先列本机已装的（含本机源码）；「可安装」里拓展包排在单文件脚本前面。
-    assert.deepEqual(names, ["大肥鱼吃米饭桌宠", "请求滚动提示", "冰红茶语音按钮", "Codex Relay Balance", "Codex Model Matrix"]);
-    assert.ok(overview.includes("本机源码 1.0.2"));
+    assert.deepEqual(names, ["Agent 桌宠", "请求滚动提示", "冰红茶语音按钮", "Codex Relay Balance", "Codex Model Matrix"]);
+    assert.match(overview, /本机源码/);
+    assert.match(overview, /class="ext-cover-version">· v1\.0\.3/);
     assert.ok(overview.includes('data-codex-package-install="request-toasts"'));
     assert.doesNotMatch(overview, /data-codex-market-install="request-toasts"|data-codex-package-install="relay"/);
     assert.equal(overview.match(/codex-plus-extension-official/g)?.length, 2, "only official packages carry the badge");
@@ -1755,7 +1796,10 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     let html = sortRuntime.overview();
     assert.doesNotMatch(html, /<select/);
     assert.match(html, /<button type="button" class="codex-plus-menu-trigger" data-codex-extensions-sort-toggle="market" aria-haspopup="menu" aria-expanded="false"[^>]*><span>名称<\/span>/);
-    assert.doesNotMatch(html, /role="menu"/, "the menu stays closed until the trigger is clicked");
+    assert.doesNotMatch(html, /codex-plus-extensions-sort-menu/, "the sort menu stays closed until the trigger is clicked");
+    sortRuntime.click(fakeTarget({ "data-codex-copy-install-link": "BigPizzaV3/codexpp-request-toasts" }));
+    await settle();
+    assert.deepEqual(sortRuntime.calls.at(-1), ["copy", "codexplusplus://v1/extension/install?repo=BigPizzaV3%2Fcodexpp-request-toasts&id=request-toasts&channel=official&source=codex"]);
     assert.equal(sortRuntime.click(fakeTarget({ "data-codex-extensions-sort-toggle": "market" })), true);
     html = sortRuntime.overview();
     assert.match(html, /aria-expanded="true"/);
@@ -1765,7 +1809,7 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     // 选一项：改排序并收起菜单。
     assert.equal(sortRuntime.click(fakeTarget({ "data-codex-extensions-sort-value": "updated" })), true);
     assert.equal(sortRuntime.sources.marketSort, "updated");
-    assert.doesNotMatch(sortRuntime.overview(), /role="menu"/);
+    assert.doesNotMatch(sortRuntime.overview(), /codex-plus-extensions-sort-menu/);
     // 点菜单外面：收起，但不吞这次点击（交给后面的处理）。
     sortRuntime.click(fakeTarget({ "data-codex-extensions-sort-toggle": "market" }));
     const outside = { closest: (selector: string) => (selector === "[data-codex-extensions-browse]" ? {} : null), getAttribute: () => null };
@@ -1784,6 +1828,9 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.doesNotMatch(runtime.detail(), /可更新|data-codex-package-install/);
     const updatable = packages.map((item) => item.id === "rice-maid-pet" ? { ...item, localSource: false, updateAvailable: true, tag: "v1.1.0" } : item);
     runtime.configure(scripts, market, { packages: updatable, selected: { kind: "installed", key: "user:rice-maid-pet" } });
+    assert.doesNotMatch(runtime.detail(), /可更新|data-codex-package-install/, "本机源码优先于市场里的历史安装记录");
+    const downloaded = scripts.map((script) => ({ ...script, package: { ...script.package, channel: "official" } }));
+    runtime.configure(downloaded, market, { packages: updatable, selected: { kind: "installed", key: "user:rice-maid-pet" } });
     assert.match(runtime.detail(), /data-codex-package-install="rice-maid-pet"[^>]*>更新/);
     assert.match(runtime.detail(), /有新版本 v1\.1\.0 可更新/);
   });
@@ -1814,7 +1861,10 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     ] }; };
     runtime.load("community");
     await settle();
-    runtime.configure([], [], { filter: "community" });
+    runtime.configure([
+      { key: "user:mine", name: "mine", source: "user", kind: "package", package: { repo: "me/mine", id: "mine", channel: "local", version: "0.3.1", settingsPage: true } },
+      { key: "user:done", name: "done", source: "user", kind: "package", package: { repo: "carol/done", id: "done", channel: "community", version: "1.0.0" } },
+    ], [], { filter: "community" });
     const html = runtime.overview();
     assert.match(html, /社区拓展未经 Codex\+\+ 审核/);
     assert.match(html, /列表更新于 2 分钟前/);
@@ -1824,10 +1874,13 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.ok(html.includes("bob/high &lt;desc&gt;"));
     assert.match(html, /data-tone="danger" title="名字仿冒官方">可疑/);
     assert.match(html, />需要更新 Codex\+\+</);
-    assert.match(html, />后台进程</);
-    assert.match(html, /本机源码 0\.3\.0/);
-    assert.match(html, /已安装 v1\.0\.0/);
-    assert.doesNotMatch(html, /data-codex-community-install="me\/mine"/, "local sources are managed in 本地");
+    assert.match(html, /后台进程/);
+    assert.match(html, /本机源码/);
+    assert.match(html, /class="ext-cover-version">· v0\.3\.1/);
+    assert.match(html, /class="ext-cover-version">· v1\.0\.0/);
+    assert.match(html, /data-codex-extensions-settings="user:mine"/);
+    assert.match(html, /data-codex-user-script-key="user:mine"/);
+    assert.match(html, /role="menuitem" data-codex-community-install="me\/mine">重新安装/);
     assert.match(html, /data-codex-community-install="eve\/old"[^>]*disabled/);
     assert.match(html, /<a class="codex-plus-extension-card-select" href="https:\/\/github.com\/bob\/high" target="_blank"/);
     // 排序：名称。
@@ -1837,6 +1890,7 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
 
     runtime.responses["/extension-market/community:prepare"] = { token: "t-1", repo: "bob/high", name: "high", channel: "community", permissions, conflict: null, sha: "f".repeat(40) };
     runtime.responses["/extension-market/community:install"] = { hooksAdded: true };
+    runtime.responses["/extension-market/community:discard"] = { status: "ok" };
     runtime.answer({ value: "enable" });
     assert.equal(runtime.click(fakeTarget({ "data-codex-community-install": "bob/high" })), true);
     await settle(); await settle();
@@ -1887,9 +1941,112 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     // 点社区卡片主区在应用内展开详情（带预览图、安全体检和一键安装链接），不用直接跳出浏览器。
     assert.equal(runtime.click(fakeTarget({ "data-codex-community-select": "alice/community-only" })), true);
     const communityDetail = runtime.detail();
-    assert.match(communityDetail, /安全体检/);
+    assert.match(communityDetail, /aria-selected="true" data-codex-extensions-tab="readme"/);
+    assert.match(communityDetail.split("<aside ")[1], /安全体检/);
     assert.match(communityDetail, /data-codex-copy-install-link="alice\/community-only"/);
     assert.match(communityDetail, /data-codex-community-install="alice\/community-only"/);
+  });
+
+  it("keeps cached market cards during refresh, coalesces requests and ignores stale responses", async () => {
+    const renderer = await readFile(rendererPath, "utf8");
+    const replies: Array<(value: unknown) => void> = [];
+    const runtime = new Function("postJson", `
+let codexPlusExtensionsFilter = "market", codexPlusExtensionsSelected = null;
+let renders = 0;
+const codexPlusActiveEntry = () => "extensions", refreshCodexPlusExtensionsView = () => renders++;
+${segment(renderer, "  function codexPlusScriptMarketFromPayload(", "  async function installScriptFromMarket(")}
+${segment(renderer, "  const codexPlusExtensionSources = {", "  // ── 排序 ──")}
+${segment(renderer, "  async function loadCodexPlusCommunity(", "  async function setCodexPlusCommunityEnabled(")}
+let codexPlusScriptMarket = codexPlusScriptMarketFromPayload({ scripts: [{ name: "cached" }] });
+return {
+  renders: () => renders, market: () => codexPlusScriptMarket, refresh: loadScriptMarket,
+  install() { codexPlusScriptMarket = codexPlusScriptMarketFromPayload({ scripts: [{ name: "installed" }] }); },
+  community: codexPlusExtensionSources.community, loadCommunity: loadCodexPlusCommunity,
+  select() { codexPlusExtensionsSelected = { kind: "installed", key: "user:notes" }; }
+};`)(() => new Promise((resolve) => replies.push(resolve)));
+    const first = runtime.refresh();
+    await runtime.refresh();
+    assert.equal(replies.length, 1);
+    assert.equal(runtime.market().scripts[0].name, "cached");
+    assert.equal(runtime.renders(), 0);
+    replies[0]({ scripts: [{ name: "cached" }] });
+    await first;
+    assert.equal(runtime.renders(), 0);
+    const second = runtime.refresh();
+    replies[1]({ scripts: [{ name: "updated" }] });
+    await second;
+    assert.equal(runtime.renders(), 1);
+    const stale = runtime.refresh();
+    runtime.install();
+    replies[2]({ scripts: [{ name: "old" }] });
+    await stale;
+    assert.equal(runtime.market().scripts[0].name, "installed");
+    assert.equal(runtime.renders(), 1);
+    const community = { enabled: true, entries: [{ repo: "me/notes" }], fetchedAt: 1 };
+    runtime.community.listing = community;
+    const loading = runtime.loadCommunity();
+    await runtime.loadCommunity();
+    assert.equal(replies.length, 4);
+    assert.equal(runtime.community.listing, community);
+    replies[3]({ ...community, fetchedAt: 2 });
+    await loading;
+    assert.equal(runtime.renders(), 1, "时间戳更新不替换卡片");
+    const disabled = runtime.loadCommunity();
+    runtime.community.listing = { enabled: false, entries: [] };
+    replies[4](community);
+    await disabled;
+    assert.equal(runtime.community.listing.enabled, false);
+    runtime.select();
+    const background = runtime.loadCommunity();
+    replies[5]({ ...community, entries: [{ repo: "alice/notes" }] });
+    await background;
+    assert.equal(runtime.renders(), 1, "后台变更不重绘已进入的详情");
+  });
+
+  it("opens 我的发布 details, uses local changes and binds actions only to a matching repo, id and user key", async () => {
+    const runtime = extensionRuntime(await readFile(rendererPath, "utf8"), { sources: true });
+    const entry = { repo: "me/notes", name: "Published", id: "notes", listed: true, version: "1.0.0", description: "Published notes", preview: "https://example.test/published.png" };
+    runtime.sources.mine.listing = { entries: [entry] };
+    const local = {
+      key: "user:notes", name: "Local", source: "user", kind: "package", enabled: true, status: "loaded",
+      package: {
+        id: "notes", repo: "ME/Notes", channel: "local", version: "1.1.0", author: "Me",
+        description: "Private changes", preview: "codexpp-preview:notes", readme: true, settingsPage: true,
+      },
+    };
+    const options = { filter: "mine", selected: { kind: "mine", key: entry.repo } };
+    runtime.configure([local], [], options);
+    const card = runtime.overview();
+    assert.match(card, /data-codex-extensions-select="mine:me\/notes"/);
+    assert.match(card, /data-codex-preview-src="codexpp-preview:notes"/);
+    assert.doesNotMatch(card, / src="codexpp-preview:/);
+    assert.match(card, /data-codex-extensions-settings="user:notes"/);
+    assert.match(card, /data-codex-user-script-key="user:notes"/);
+    assert.match(card, /data-codex-remix-local="notes"/);
+    assert.match(card, /data-codex-extension-publish="notes"/);
+    assert.match(card, /data-codex-extensions-uninstall="user:notes"/);
+    assert.match(card, /class="ext-cover-author">Me<\/span><span class="ext-cover-version">· v1\.1\.0/);
+    const detail = runtime.detail();
+    assert.match(detail, /本机源码/);
+    assert.match(detail, /Private changes/);
+    const [main, published] = detail.split("<aside ");
+    assert.doesNotMatch(main, /<dt>|发布版本/);
+    assert.match(published, /<dt>版本<\/dt><dd>1\.1\.0/);
+    assert.match(published, /<dt>发布版本<\/dt><dd>v1\.0\.0/);
+    assert.match(published, /本机源码/);
+    assert.match(detail, /data-codex-extension-preview disabled><img data-codex-preview-src="codexpp-preview:notes"/);
+    assert.match(detail, /src="https:\/\/example\.test\/published\.png"/);
+    assert.match(detail, /data-codex-extensions-tab="settings"/);
+    for (const mismatch of [
+      { ...local, key: "user:wrong" },
+      { ...local, package: { ...local.package, repo: "other/notes" } },
+      { ...local, key: "user:unrelated", package: { ...local.package, id: "unrelated" } },
+    ]) {
+      runtime.configure([mismatch], [], options);
+      assert.doesNotMatch(runtime.overview(), /data-codex-(?:user-script-key|extensions-uninstall|extensions-settings|remix-local|extension-publish)=/);
+      assert.doesNotMatch(runtime.detail(), /Private changes|codexpp-preview:notes/);
+      assert.match(runtime.overview(), /src="https:\/\/example\.test\/published\.png"/);
+    }
   });
 
   it("renders 我发布的 and only deletes a repo after its name is typed back", async () => {
@@ -2009,13 +2166,15 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
 const calls = [], toasts = [], asks = [];
 let codexPlusScriptMarket = { scripts: [], packages: [{ kind: "package", id: "request-toasts", name: "请求滚动提示" }], loaded: true };
 let codexPlusPackageInstalling = "", codexPlusExtensionsSelected = { kind: "market", key: "request-toasts" };
-let codexPlusUserScripts = { scripts: [{ key: "user:request-toasts" }] };
+const codexPlusExtensionSources = { community: { preparing: "" } };
+let codexPlusUserScripts = { scripts: [{ key: "user:request-toasts", source: "user", enabled: false, package: { id: "request-toasts", repo: "BigPizzaV3/codexpp-request-toasts" } }] };
 const postJson = async (path, payload) => { calls.push([path, payload]); return bridge(path, payload); };
 const showToast = (message) => toasts.push(message);
 const codexPlusAsk = async (question) => { asks.push(question); return answer; };
 const reloadUserScriptsAfterChange = async () => calls.push(["reload"]);
 const refreshCodexPlusExtensionsView = () => {}, codexPlusActiveEntry = () => "extensions";
 ${segment(renderer, "  function codexPlusScriptMarketFromPayload(", "  async function loadScriptMarket(")}
+${segment(renderer, "  const codexPlusLocalByRepo =", "  function codexPlusLocalMarketItem(")}
 ${segment(renderer, "  /** 安装确认框里的能力清单", "  /**\n   * 市场条目与本地脚本合并后的视图。")}
 return { calls, toasts, asks, install: installPackageFromMarket, selected: () => codexPlusExtensionsSelected, busy: () => codexPlusPackageInstalling };`);
     const prepared = { token: "request-toasts-1", repo: "BigPizzaV3/codexpp-request-toasts", id: "request-toasts", name: "请求滚动提示", version: "0.2.0", tag: "v0.2.0", sha: "a".repeat(40), channel: "official", permissions: { backend: null, hooks: [], gatewayRequest: 0, gatewayResponse: 0, tools: [], routes: ["/request-log/recent"], renderer: ["main.js"] }, conflict: null };
@@ -2027,6 +2186,7 @@ return { calls, toasts, asks, install: installPackageFromMarket, selected: () =>
     assert.deepEqual(ok.calls.map((call: unknown[]) => call[0]), ["/script-market/package/prepare", "/script-market/package/install", "reload"]);
     assert.deepEqual(ok.calls[1][1], { token: "request-toasts-1", enable: true, replace: false });
     assert.match(ok.asks[0].message, /官方拓展[\s\S]*锁定提交 aaaaaaa[\s\S]*本地路由 \/request-log\/recent[\s\S]*在 Codex 页面里运行脚本：main\.js/);
+    assert.equal(ok.asks[0].options.at(-1).value, "install", "已停用的拓展重装时，默认选项保留原状态");
     assert.deepEqual(ok.selected(), { kind: "installed", key: "user:request-toasts" });
     assert.equal(ok.busy(), "");
 
@@ -2075,6 +2235,7 @@ return { calls, toasts, asks, install: installPackageFromMarket, selected: () =>
       `let codexPlusExtensionsSelected = { kind: "market", key: "removed" };
 function renderCodexPlusExtensionsNav() { return renderNav(codexPlusExtensionsSelected); }
 function renderCodexPlusExtensionsDetail() { return renderDetail(codexPlusExtensionsSelected); }
+function mountCodexPlusExtensionDetail() {}
 ${segment(renderer, "  function refreshCodexPlusExtensionsView()", "  function codexPlusExtensionsSelectionDetail()")}
 return { refresh: refreshCodexPlusExtensionsView, selection: () => codexPlusExtensionsSelected };`,
     )(

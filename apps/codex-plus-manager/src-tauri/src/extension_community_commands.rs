@@ -27,6 +27,20 @@ async fn handle(action: &str, payload: Value) -> anyhow::Result<Value> {
     let manager = crate::commands::default_user_script_manager();
     let endpoints = Endpoints::github();
     match action {
+        "preview" => {
+            let src = text(&payload, "src")?.to_owned();
+            let url = tauri::async_runtime::spawn_blocking(move || manager.extension_preview(&src)).await??;
+            Ok(json!({ "url": url }))
+        }
+        "readme" => {
+            if let Some(key) = payload.get("key").and_then(Value::as_str) {
+                let key = key.to_owned();
+                return tauri::async_runtime::spawn_blocking(move || manager.extension_readme(&key)).await?;
+            }
+            let repo = text(&payload, "repo")?;
+            let sha = payload.get("sha").and_then(Value::as_str).filter(|sha| !sha.is_empty());
+            codex_plus_core::extension_discovery::repository_readme(&endpoints, repo, sha).await
+        }
         "list" => {
             let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
             Ok(store.list_filtered(&endpoints, &manager, force, &curated_filter().await).await)

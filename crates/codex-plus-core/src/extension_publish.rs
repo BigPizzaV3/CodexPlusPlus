@@ -14,6 +14,7 @@ use anyhow::{Context, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::extension_discovery::{CommunityStore, manifest_repository, resolve_github_asset_url};
 use crate::user_scripts::{EXTENSION_API_VERSION, EXTENSION_MANIFEST_FILE, UserScriptManager, validate_extension_id};
 
 /// dsh 导入生成的配套包带这个标记文件，不提供发布入口。
@@ -52,6 +53,22 @@ pub struct CheckReport {
     pub published_repo: Option<String>,
     /// 默认仓库名。
     pub suggested_repo_name: String,
+    #[serde(skip)]
+    source_repo: Option<String>,
+}
+
+impl CheckReport {
+    /// 同一个包可以安装在不同账号下。只在当前账号拥有来源仓库时按「发布新版本」处理。
+    pub fn for_account(mut self, account: &str) -> Self {
+        self.published_repo = self.source_repo.as_ref().filter(|repo| {
+            repo.split_once('/').is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(account))
+        }).cloned();
+        self.suggested_repo_name = self.published_repo.as_deref()
+            .and_then(|repo| repo.split_once('/'))
+            .map(|(_, name)| name.to_string())
+            .unwrap_or_else(|| format!("codexpp-{}", self.id));
+        self
+    }
 }
 
 /// 拓展包目录与清单；不是可发布的用户拓展包时报错。
@@ -67,6 +84,9 @@ fn package_dir(manager: &UserScriptManager, id: &str) -> anyhow::Result<(PathBuf
     }
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)
         .with_context(|| format!("{EXTENSION_MANIFEST_FILE} 不是合法的 JSON"))?;
+    if manifest["id"] != id {
+        bail!("拓展目录 {id} 与清单 id 不一致");
+    }
     Ok((dir, manifest))
 }
 
@@ -181,9 +201,6 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
     if !text("version").is_empty() && !is_semver(&text("version")) {
         errors.push(format!("版本号 {} 不是 x.y.z 形式", text("version")));
     }
-    if text("id") != id {
-        errors.push(format!("清单 id 应为 {id}"));
-    }
     let engine = manifest.pointer("/engines/codexpp").and_then(Value::as_u64).unwrap_or(1);
     if engine > EXTENSION_API_VERSION {
         errors.push(format!("清单要求拓展 API v{engine}，高于本机 v{EXTENSION_API_VERSION}"));
@@ -236,13 +253,12 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
     if !has_preview {
         warnings.push("未设置预览图（preview / screenshots），带效果图在拓展市场更容易被发现".into());
     }
-    let state = load_publish_state(config_dir);
-    let published_repo = state
-        .get(id)
-        .and_then(|record| record.get("repo"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| Some(text("repository")).filter(|repo| repo.split('/').count() == 2));
+    // 优先当前包；仅在旧包没有清单来源或安装记录时，兼容本机的历史发布记录。
+    let published = load_publish_state(config_dir);
+    let previous = published.get(id).and_then(|record| record["repo"].as_str()).and_then(manifest_repository);
+    let source_repo = CommunityStore::new(config_dir).source_repo(id, &manifest)
+        .or_else(|| previous.map(str::to_owned));
+    let published_repo = previous.filter(|repo| source_repo.as_deref().is_some_and(|source| source.eq_ignore_ascii_case(repo)));
     Ok(CheckReport {
         id: id.to_string(),
         name: text("name"),
@@ -257,12 +273,10 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
         has_license,
         has_preview,
         preview,
-        suggested_repo_name: published_repo
-            .as_deref()
-            .and_then(|repo| repo.split('/').nth(1))
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("codexpp-{id}")),
-        published_repo,
+        suggested_repo_name: published_repo.and_then(|repo| repo.split_once('/'))
+            .map(|(_, name)| name.to_string()).unwrap_or_else(|| format!("codexpp-{id}")),
+        published_repo: published_repo.map(str::to_owned),
+        source_repo,
     })
 }
 
@@ -652,6 +666,7 @@ impl Publisher {
         let version = report.version.clone();
         let tag = format!("v{version}");
         let owner = steps.run("确认 GitHub 账号", || self.account())?;
+        let report = report.for_account(&owner);
         let name = if options.repo_name.trim().is_empty() { report.suggested_repo_name.clone() } else { options.repo_name.trim().to_string() };
         if name.is_empty() || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')) {
             bail!("仓库名只能包含字母、数字、- _ .");
@@ -670,6 +685,9 @@ impl Publisher {
             exists = self.gh(&["repo", "view", &repo, "--json", "name"]).is_ok();
             if !exists {
                 return Ok(format!("{repo} 还不存在，将新建"));
+            }
+            if report.source_repo.as_ref().is_some_and(|source| !source.eq_ignore_ascii_case(&repo)) {
+                bail!("仓库 {repo} 已存在，且不是当前拓展的来源。请换一个仓库名，避免覆盖已有内容。");
             }
             if self.gh(&["api", &format!("repos/{repo}/git/ref/tags/{tag}")]).is_ok() {
                 return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
@@ -765,8 +783,13 @@ impl Publisher {
         steps.run("添加 topic", || self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC]))?;
 
         let mut state = load_publish_state(&self.config_dir);
-        state.insert(id.to_string(), json!({ "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs() }));
+        let preview = resolve_github_asset_url(&report.preview, "https://raw.githubusercontent.com", &repo, &tag);
+        state.insert(id.to_string(), json!({
+            "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs(), "preview": preview,
+        }));
         crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), serde_json::to_string_pretty(&state)?.as_bytes())?;
+        // 发布成功后这份目录是工作副本，不再用之前的安装快照判定是否需要更新。
+        CommunityStore::new(&self.config_dir).forget_install(id)?;
         Ok((repo, version))
     }
 }
@@ -790,6 +813,8 @@ impl Publisher {
         ])?;
         let repos: Vec<Value> = serde_json::from_str(&raw).context("gh repo list 返回的不是 JSON")?;
         let state = load_publish_state(&self.config_dir);
+        let community: BTreeMap<_, _> = CommunityStore::new(&self.config_dir).cached_entries()
+            .into_iter().map(|entry| (entry.repo.to_ascii_lowercase(), entry)).collect();
         let topic = crate::extension_discovery::TOPIC;
         let mut entries = Vec::new();
         for item in &repos {
@@ -805,20 +830,23 @@ impl Publisher {
             if !listed && record.is_none() {
                 continue;
             }
-            // 旧发布记录没有名称；只读本机清单，不为列表逐个请求 GitHub。
-            // 本机清单读不出来（写坏了、是 dsh 配套包等）时退回显示 ID，不让整个列表报错。
-            let mut name = record.and_then(|(_, record)| record["name"].as_str().map(str::to_owned));
-            if let Some((id, _)) = record
-                && name.is_none()
-                && manager.has_extension_package(id)
-                && let Ok((_, manifest)) = package_dir(manager, id)
-            {
-                name = manifest["name"].as_str().map(str::to_owned);
-            }
+            // 旧记录只补同仓库的缓存或本地清单，不逐项请求 GitHub，也不把本地版本当成发布版本。
+            let cached = community.get(&repo.to_ascii_lowercase())
+                .filter(|entry| record.is_none_or(|(id, _)| id == &entry.id));
+            let name = record.and_then(|(_, record)| record["name"].as_str());
+            let local = record.filter(|_| name.is_none() && cached.is_none())
+                .and_then(|(id, _)| package_dir(manager, id).ok())
+                .map(|(_, manifest)| manifest)
+                .filter(|manifest| manifest["repository"].as_str().is_none_or(|value| {
+                    manifest_repository(value).is_some_and(|r| r.eq_ignore_ascii_case(repo))
+                }));
             let text = |key: &str| item[key].as_str().unwrap_or("");
             entries.push(json!({
                 "repo": repo,
-                "name": name,
+                "name": name.or_else(|| cached.map(|entry| entry.name.as_str())).or_else(|| local.as_ref()?.get("name")?.as_str()),
+                "preview": record.and_then(|(_, r)| r["preview"].as_str()).filter(|url| !url.is_empty())
+                    .or_else(|| cached.map(|entry| entry.preview.as_str())).unwrap_or_default(),
+                "screenshots": cached.map(|entry| &entry.screenshots).cloned().unwrap_or_default(),
                 "url": text("url"),
                 "description": text("description"),
                 "stars": item["stargazerCount"].as_u64().unwrap_or(0),
@@ -826,8 +854,8 @@ impl Publisher {
                 "visibility": text("visibility"),
                 "archived": item["isArchived"].as_bool().unwrap_or(false),
                 "listed": listed,
-                "id": record.map(|(id, _)| id),
-                "version": record.and_then(|(_, r)| r.get("version")),
+                "id": record.map(|(id, _)| id).or_else(|| cached.map(|entry| &entry.id)),
+                "version": record.and_then(|(_, r)| r["version"].as_str()).or_else(|| cached.map(|entry| entry.version.as_str())),
                 "publishedAt": record.and_then(|(_, r)| r.get("publishedAt")),
             }));
         }

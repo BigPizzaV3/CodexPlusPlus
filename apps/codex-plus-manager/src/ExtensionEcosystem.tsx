@@ -1,5 +1,7 @@
-import { useId, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Copy, Image as ImageIcon, Loader2, Wand2 } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { loadExtensionPreview } from "./extension-markdown.js";
+import { Check, ChevronLeft, ChevronRight, Copy, Image as ImageIcon, Loader2, Wand2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
@@ -28,34 +30,91 @@ export {
   type SafetyProfile,
 };
 
+/** 本地图片在接近可见区域时再取内容，远程图片保留浏览器原生懒加载。 */
+export function ExtensionPreviewImage({ src, alt = "", className, loading, onStatus }: {
+  src: string;
+  alt?: string;
+  className?: string;
+  loading?: boolean;
+  onStatus?: (status: "loaded" | "failed") => void;
+}) {
+  const image = useRef<HTMLImageElement>(null);
+  const [error, setError] = useState("");
+  const local = src.startsWith("codexpp-preview:");
+  useEffect(() => {
+    if (!local) return;
+    const node = image.current!;
+    let active = true;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      void loadExtensionPreview(src, (action, payload) => invoke("extension_community_request", { action, payload })).then((url) => {
+        if (active) node.src = url;
+      }, (reason) => {
+        if (!active) return;
+        setError(errorText(reason));
+        onStatus?.("failed");
+      });
+    }, { rootMargin: "200px" });
+    observer.observe(node.parentElement!);
+    return () => { active = false; observer.disconnect(); };
+  }, [local, src, onStatus]);
+
+  if (error) return <span role="status" title={error}>{t("加载失败")}</span>;
+  return (
+    <img
+      ref={image}
+      alt={alt}
+      className={className}
+      data-loading={loading || undefined}
+      decoding="async"
+      loading={local ? "eager" : "lazy"}
+      onError={() => { setError(t("加载失败")); onStatus?.("failed"); }}
+      onLoad={() => onStatus?.("loaded")}
+      referrerPolicy="no-referrer"
+      src={local ? undefined : src}
+    />
+  );
+}
+
 /** 预览图高清灯箱（支持单图或多张 screenshots 切换）。 */
 export function ExtensionPreviewModal({
   name,
   images,
+  initialIndex = 0,
   onClose,
 }: {
   name: string;
   images: string[];
+  initialIndex?: number;
   onClose: () => void;
 }) {
-  const [index, setIndex] = useState(0);
+  const [index, setIndex] = useState(initialIndex);
   const titleId = useId();
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const current = images[index] ?? images[0] ?? "";
   return (
     <div className="modal-backdrop app-dialog-backdrop" {...backdropProps}>
-      <div className="modal-card confirm-modal app-dialog ext-preview-modal" {...dialogProps}>
+      <div
+        className="modal-card confirm-modal app-dialog ext-preview-modal"
+        {...dialogProps}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          setIndex((i) => (i + (event.key === "ArrowLeft" ? -1 : 1) + images.length) % images.length);
+        }}
+      >
         <div className="modal-head">
           <div className="ext-preview-head-title">
             <ImageIcon size={15} />
             <h2 id={titleId}>{tf("{0} · 效果预览", [name])}</h2>
             {images.length > 1 ? <span className="ext-preview-counter">{index + 1} / {images.length}</span> : null}
           </div>
-          <button aria-label={t("关闭")} className="toast-close" onClick={onClose} type="button">×</button>
+          <button aria-label={t("关闭")} className="toast-close" onClick={onClose} type="button"><X size={16} /></button>
         </div>
         <div className="ext-preview-stage">
           {current ? (
-            <img alt={name} className="ext-preview-full" referrerPolicy="no-referrer" src={current} />
+            <ExtensionPreviewImage key={current} alt={name} className="ext-preview-full" src={current} />
           ) : null}
         </div>
         {images.length > 1 ? (

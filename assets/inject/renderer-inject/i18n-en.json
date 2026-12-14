@@ -923,6 +923,8 @@
     "把留言板以 MCP 工具的形式暴露给代理。": "Expose the agent message board as MCP tools.",
     "把这段对话总结成交接说明，读者是接手的模型，它看不到之前的对话。": "Summarize this conversation as handoff notes for an incoming model that cannot see prior messages.",
     "拓展": "Extensions",
+    "创建一份独立的本地草稿，不会覆盖原拓展。": "Create a local draft without changing the original extension.",
+    "想改成什么样子？（可选）": "What would you like to change? (Optional)",
     "拓展分区加载失败": "Failed to load extension section",
     "拓展加载失败": "Failed to load extension",
     "拓展已安装，尚未启用，可在「本地」里启用。": "Extension installed but not enabled yet. Enable it under Local.",
@@ -1845,6 +1847,14 @@
     [
       "^已被 (.+) 顶替$",
       "Superseded by $1"
+    ],
+    [
+      "^(.+) 的更多操作$",
+      "More actions for $1"
+    ],
+    [
+      "^(.+) 的设置$",
+      "Settings for $1"
     ],
     [
       "^(.+) 预览图$",

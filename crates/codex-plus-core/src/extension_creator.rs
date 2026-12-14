@@ -1290,9 +1290,13 @@ fn summarize_items(inventory: &Value, only: Option<&str>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// 清单里的拓展配置交给模型前把 secret 项打码。
+/// 对话摘要不复制卡片上的图片数据，拓展配置里的 secret 项打码。
 fn mask_package_secrets(package: &Value) -> Value {
-    let mut package = package.clone();
+    let Some(fields) = package.as_object() else { return Value::Null };
+    let mut package = Value::Object(fields.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "preview" | "screenshots"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect());
     if package.get("config").is_some() {
         package["config"] = user_scripts::mask_secret_config(&package["configSchema"], &package["config"]);
     }

@@ -1,3 +1,42 @@
+import type { UserScriptInventory } from "./app-types";
+
+export type LocalExtension = NonNullable<UserScriptInventory["scripts"]>[number];
+export type ExtensionListing = {
+  id?: string | null;
+  repo: string;
+  author?: string;
+  icon?: string;
+  preview?: string;
+  screenshots?: string[];
+  version?: string | null;
+  description: string;
+};
+
+// 仓库名不区分大小写；同 id 不同仓库不能共享开关、配置或删除操作。
+export function installedExtensions(scripts: LocalExtension[]) {
+  const byRepository = new Map<string, LocalExtension[]>();
+  const byMarketId = new Map<string, LocalExtension>();
+  for (const script of scripts) {
+    if (script.source !== "user") continue;
+    if (script.market_id) byMarketId.set(script.market_id, script);
+    const repo = script.package?.repo?.toLowerCase();
+    if (repo && script.key === `user:${script.package!.id}`) byRepository.set(repo, [...(byRepository.get(repo) ?? []), script]);
+  }
+  return {
+    byMarketId,
+    forPackage({ id, repo }: Pick<ExtensionListing, "id" | "repo">) {
+      const matches = byRepository.get(repo.toLowerCase());
+      if (!matches) return;
+      return id ? matches.find((script) => script.package!.id === id) : matches.length === 1 ? matches[0] : undefined;
+    },
+  };
+}
+
+export function extensionImages(...sources: Array<{ preview?: string; screenshots?: string[] } | null | undefined>) {
+  return [...new Set(sources.flatMap((source) => source ? [source.preview, ...(source.screenshots ?? [])] : [])
+    .filter((image): image is string => !!image && /^(codexpp-preview:|https:\/\/|data:image\/(?:png|jpe?g|webp|gif|svg\+xml|avif);base64,)/i.test(image)))];
+}
+
 export type SafetyLevel = "appearance" | "readonly" | "standard" | "elevated";
 
 export type SafetyProfile = {

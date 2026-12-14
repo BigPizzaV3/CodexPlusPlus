@@ -190,6 +190,7 @@ const RemoteControlPage = lazyNamed(() => import("./RemoteControlPage"), "Remote
 const ClaudeLocalizationScreen = lazyNamed(() => import("./ClaudeDesktopPage"), "ClaudeLocalizationScreen");
 const WeixinConnectScreen = lazyNamed(() => import("./WeixinPage"), "WeixinConnectScreen");
 const UserScriptsScreen = lazyNamed(() => import("./ExtensionsPage"), "UserScriptsScreen");
+const ExtensionPublishDialog = lazyNamed(() => import("./ExtensionPublishDialog"), "ExtensionPublishDialog");
 const EnhanceScreen = lazyNamed(() => import("./ExtensionsPage"), "EnhanceScreen");
 const ExtensionManagerPanel = lazyNamed(() => import("./ExtensionManagerPanel"), "ExtensionManagerPanel");
 const GlobalSettingsScreen = lazyNamed(() => import("./SettingsScreens"), "GlobalSettingsScreen");
@@ -584,6 +585,8 @@ export function App() {
   });
   const [ads, setAds] = useState<AdsResult | null>(() => loadCachedAds());
   const [scriptMarket, setScriptMarket] = useState<ScriptMarketResult | null>(null);
+  const marketRequest = useRef<Promise<ScriptMarketResult | null> | null>(null);
+  const [publishExtensionId, setPublishExtensionId] = useState("");
   const [launchForm, setLaunchForm] = useState({
     appPath: "",
     debugPort: "9229",
@@ -849,16 +852,24 @@ export function App() {
   });
 
   /// force 只在「刷新列表」时为 true：后端跳过清单缓存重新下载；其余时候用缓存。
-  const refreshScriptMarket = async (silent = false, preserveRuntime = false, force = false) => {
-    const result = await run(() => call<ScriptMarketResult>("refresh_script_market", { force }));
-    if (result) {
-      setScriptMarket(result);
-      setSettings((current) => (current ? {
-        ...current,
-        user_scripts: preserveRuntime ? current.user_scripts : result.user_scripts,
-      } : current));
-      if (!silent || !isSuccessStatus(result.status)) showResultNotice(t("拓展"), result, { silentSuccess: true });
+  const refreshScriptMarket = async (silent = false, force = false) => {
+    if (!force && marketRequest.current) {
+      await marketRequest.current;
+      return;
     }
+    const request = run(() => call<ScriptMarketResult>("refresh_script_market", { force }));
+    marketRequest.current = request;
+    const result = await request;
+    if (marketRequest.current !== request) return;
+    marketRequest.current = null;
+    if (!result) return;
+    const success = isSuccessStatus(result.status);
+    // 后台刷新只更新市场，不用网络请求开始时的清单覆盖刚切换的开关或设置。
+    setScriptMarket((current) => {
+      if (current && (!success || JSON.stringify(current.market) === JSON.stringify(result.market))) return current;
+      return result;
+    });
+    if (!silent || !success) showResultNotice(t("拓展"), result, { silentSuccess: true });
   };
 
   const refreshUserScriptInventory = async () => {
@@ -885,8 +896,11 @@ export function App() {
   const installMarketScript = async (id: string) => {
     const result = await run(() => call<ScriptMarketResult>("install_market_script", { id }));
     if (result) {
-      setScriptMarket(result);
-      setSettings((current) => (current ? { ...current, user_scripts: result.user_scripts } : current));
+      if (isSuccessStatus(result.status)) {
+        marketRequest.current = null;
+        setScriptMarket(result);
+        setSettings((current) => (current ? { ...current, user_scripts: result.user_scripts } : current));
+      }
       showResultNotice(t("拓展"), result);
     }
   };
@@ -1192,7 +1206,7 @@ export function App() {
       }>("takePendingLink");
       const link = response?.pending;
       if (!link || (!link.repo && !link.id)) return;
-      setRoute("userScripts");
+      void navigate("userScripts");
       showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
       const prepared = (link.channel === "curated" || link.channel === "official") && link.id
         ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
@@ -1525,14 +1539,7 @@ export function App() {
         break;
       case "userScripts":
       case "claudeExtensions":
-        loads.push((async () => {
-          // 市场和本地清单一起读；清单是最新的本地状态，两个都回来后以它为准。
-          const [, inventory] = await Promise.all([refreshScriptMarket(true), refreshUserScriptInventory()]);
-          if (inventory) {
-            setSettingsWithRuntime(inventory);
-            setScriptMarket((current) => syncMarketInstalledState(current, inventory.user_scripts));
-          }
-        })());
+        loads.push(refreshScriptMarket(true), refreshUserScriptInventory());
         break;
       case "home":
         loads.push(refreshAds(true));
@@ -1559,6 +1566,7 @@ export function App() {
       const navigation = await invoke<ManagerNavigationIntent | null>("consume_pending_manager_navigation");
       if (!navigation) return false;
       const destination = managerNavigationDestination(navigation);
+      if (destination.publishId) setPublishExtensionId(destination.publishId);
       if (destination.route === "enhance" || destination.route === "pluginMarket" || destination.route === "weixin" || destination.route === "sessions") {
         setActiveTool("codex");
       }
@@ -4341,6 +4349,14 @@ export function App() {
           onUpdate={() => void performUpdate(updatePrompt)}
           onOpenUrl={(url) => void openExternalUrl(url)}
         />
+      ) : null}
+      {publishExtensionId ? (
+        <Suspense fallback={null}>
+          <ExtensionPublishDialog key={publishExtensionId} id={publishExtensionId} onClose={() => {
+            setPublishExtensionId("");
+            void refreshUserScriptInventory();
+          }} onOpenUrl={(url) => void openExternalUrl(url)} />
+        </Suspense>
       ) : null}
       {notice ? (
         <NoticeDialog

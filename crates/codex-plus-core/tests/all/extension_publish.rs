@@ -59,6 +59,35 @@ fn checks_manifest_secrets_and_package_shape() {
     assert!(check(&manager, root, "dsh-companion").unwrap_err().to_string().contains("dsh"));
     fs::write(root.join("user_scripts/single.js"), "// 单文件").unwrap();
     assert!(check(&manager, root, "single").is_err());
+    fs::write(root.join("user_scripts/clean/codexpp.json"), r#"{"id":"other"}"#).unwrap();
+    assert!(check(&manager, root, "clean").unwrap_err().to_string().contains("不一致"));
+}
+
+#[test]
+fn publish_target_tracks_current_source_and_account_while_preserving_legacy_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    fs::write(root.join("extension_publish.json"), r#"{"notes":{"repo":"Alice/my-notes"}}"#).unwrap();
+    let mut manifest = good_manifest();
+    write_package(root, "notes", manifest.clone(), &[]);
+    let old = check(&manager, root, "notes").unwrap().for_account("alice");
+    assert_eq!(old.published_repo.as_deref(), Some("Alice/my-notes"));
+    assert_eq!(old.suggested_repo_name, "my-notes");
+    let switched = old.for_account("bob");
+    assert_eq!(switched.published_repo, None);
+    assert_eq!(switched.suggested_repo_name, "codexpp-notes");
+
+    manifest["repository"] = json!("https://github.com/bob/other.git/");
+    write_package(root, "notes", manifest, &[]);
+    let current = check(&manager, root, "notes").unwrap();
+    assert_eq!(current.published_repo, None);
+    let foreign = current.clone().for_account("alice");
+    assert_eq!(foreign.published_repo, None);
+    assert_eq!(foreign.suggested_repo_name, "codexpp-notes");
+    let owner = current.for_account("BOB");
+    assert_eq!(owner.published_repo.as_deref(), Some("bob/other"));
+    assert_eq!(owner.suggested_repo_name, "other");
 }
 
 #[test]
@@ -188,6 +217,15 @@ fn publishes_end_to_end_against_a_local_remote() {
     let steps = second["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();
     assert!(steps.contains(&"取回仓库") && !steps.contains(&"创建仓库"), "{steps:?}");
     assert!(show("v1.0.1:codexpp.json").contains("\"version\": \"1.0.1\""));
+
+    let mut other = good_manifest();
+    other["repository"] = json!("other/codexpp-word-count");
+    other["version"] = json!("2.0.0");
+    write_package(root, "word-count", other, &[]);
+    let conflict = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(conflict["ok"], false);
+    assert!(conflict["error"].as_str().unwrap().contains("避免覆盖"), "{conflict:#}");
+    assert!(show("main:codexpp.json").contains("\"version\": \"1.0.1\""));
 }
 
 /// 「我发布的」用的假 gh：tester 名下三个仓库，一个上架、一个已下架但本机有发布记录、一个无关仓库；
@@ -254,7 +292,8 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
     fs::write(
         root.join("extension_publish.json"),
         serde_json::to_string(&json!({
-            "unlisted": { "repo": "tester/codexpp-unlisted", "name": "已发布名称", "version": "0.2.0", "publishedAt": 1 },
+            "unlisted": { "repo": "tester/codexpp-unlisted", "name": "已发布名称", "version": "0.2.0", "publishedAt": 1,
+                "preview": "https://raw.githubusercontent.com/tester/codexpp-unlisted/v0.2.0/assets/cover.png" },
             "listed": { "repo": "tester/codexpp-listed", "version": "1.0.0", "publishedAt": 2 },
         }))
         .unwrap(),
@@ -278,6 +317,7 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
     assert_eq!(entries[0]["id"], "unlisted");
     assert_eq!(entries[0]["name"], "已发布名称");
     assert_eq!(entries[0]["version"], "0.2.0");
+    assert_eq!(entries[0]["preview"], "https://raw.githubusercontent.com/tester/codexpp-unlisted/v0.2.0/assets/cover.png");
     assert_eq!(entries[1]["listed"], true);
     assert_eq!(entries[1]["name"], "字数统计");
     assert_eq!(entries[1]["stars"], 3);

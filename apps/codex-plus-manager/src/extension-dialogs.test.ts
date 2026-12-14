@@ -39,6 +39,15 @@ test("社区拓展不能替换已装的官方 / 精选版本时，安装确认�
   assert.match(backend, /if channel == CHANNEL_COMMUNITY \{\s*if let Some\(existing\) = state\.installs\.get\(&id\)\.filter\(\|record\| record\.channel != CHANNEL_COMMUNITY\)/);
 });
 
+test("社区和精选重装保留同源拓展现有开关，首次安装默认启用", () => {
+  for (const file of ["./CommunityExtensionsPanel.tsx", "./CuratedPackages.tsx"]) {
+    assert.match(read(file), /<InstallDialog initialEnabled=\{installedCards\.find\(prepared\)\?\.enabled\}/);
+  }
+  const dialog = functionSource(read("./CommunityExtensionsPanel.tsx"), "InstallDialog");
+  assert.match(dialog, /initialEnabled = true/);
+  assert.match(dialog, /const \[enable, setEnable\] = useState\(initialEnabled\)/);
+});
+
 test("「版本已存在」按后端的 errorCode 判断，不匹配中文错误文案", () => {
   const body = functionSource(read("./ExtensionPublishDialog.tsx"), "ExtensionPublishDialog");
   assert.match(body, /const versionTaken = result\?\.errorCode === "version_taken";/);

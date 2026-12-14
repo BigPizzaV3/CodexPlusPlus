@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { claudeParts, extensionEnabledForHost, extensionStateForHost } from "./extension-host-model.ts";
+import { extensionImages } from "./extension-ecosystem-model.ts";
 import { managerExtensionPages, managerPageOverrideConflicts } from "./extension-manager-pages.ts";
 import { EN_TEMPLATE } from "./i18n-en.ts";
 
@@ -27,7 +28,8 @@ type Element = { type: string; props: Record<string, any> };
 function elements(node: any): Element[] {
   if (!node || typeof node !== "object") return [];
   if (Array.isArray(node)) return node.flatMap(elements);
-  return [node, ...elements(node.props?.children), ...elements(node.props?.badges), ...elements(node.props?.detail)];
+  return [node, ...elements(node.props?.children), ...elements(node.props?.badges), ...elements(node.props?.menu),
+    ...elements(node.props?.primary), ...elements(node.props?.detail?.manager), ...elements(node.props?.detail?.settings)];
 }
 const textOf = (node: any): string => (node == null || typeof node === "boolean" ? "" : typeof node !== "object" ? String(node) : Array.isArray(node) ? node.map(textOf).join("") : textOf(node.props?.children));
 
@@ -52,7 +54,8 @@ function renderRow(props: Record<string, unknown>) {
       return [states[index], (next: unknown) => { states[index] = typeof next === "function" ? (next as (value: unknown) => unknown)(states[index]) : next; }];
     },
     useEffect: () => {},
-    claudeParts, extensionEnabledForHost, extensionStateForHost,
+    claudeParts, extensionEnabledForHost, extensionStateForHost, extensionImages,
+    githubAvatar: (repo: string) => repo,
     isKnownRoute: (id: string) => Object.hasOwn(routeLabels, id),
     routeTitle: (id: string) => routeLabels[id],
     localServiceRoutes: ["gatewayProviders", "gatewayRouting", "gateway", "gatewaySettings"],
@@ -69,6 +72,30 @@ const extension = (extra: Record<string, unknown> = {}) => ({
 });
 const actions = new Proxy({}, { get: () => () => Promise.resolve() });
 const openPanel = (nodes: Element[]) => nodes.find((node) => node.type === "MenuItem" && /打开面板|收起面板/.test(textOf(node)));
+
+test("本地、市场已安装和我发布的卡片都取本机版本与 README，设置直达详情页而非拉伸卡片", () => {
+  const listing = { repo: "alice/board", id: "board", version: "1.0.0", preview: "https://example.test/market.png", author: "Alice" };
+  const script = extension({ package: { ...extension().package, repo: listing.repo, channel: "local", version: "1.2.0-dev", preview: "codexpp-preview:user:board:1", readme: true, settingsPage: true } });
+  for (const source of [undefined, { listing }, { listing, published: true }]) {
+    const row = renderRow({ host: "codex", script, globalEnabled: true, actions, source, listing });
+    const initial = row.render();
+    const card = initial.find((node) => node.type === "ExtensionCard")!;
+    assert.equal(card.props.preview, "codexpp-preview:user:board:1");
+    assert.equal(card.props.footMeta, "Alice");
+    assert.equal(card.props.footVersion, "1.2.0-dev");
+    assert.ok(initial.some((node) => node.type === "MenuItem" && textOf(node).includes("发布到 GitHub")));
+    assert.ok(!initial.some((node) => node.type === "ExtensionManagerPanel"));
+    initial.find((node) => node.props["aria-label"] === "看板 设置")!.props.onClick();
+    const detail = row.render().find((node) => node.type === "ExtensionDetailDialog")!;
+    assert.equal(detail.props.initialTab, "settings");
+    assert.equal(detail.props.detail.settings.props.kind, "settings");
+    assert.equal(detail.props.detail.settings.props.scriptKey, "user:board");
+    assert.equal(detail.props.detail.readme.key, "user:board");
+    detail.props.onClose();
+    card.props.onOpenDetail();
+    assert.equal(row.render().find((node) => node.type === "ExtensionDetailDialog")!.props.initialTab, "info");
+  }
+});
 
 test("行菜单「打开面板」和侧栏入口同一个条件：运行出错不影响，清单有错或不可用时没有", () => {
   // 拓展在 Codex 页面里运行出错（status failed + error），清单没问题：页面可用，面板能打开。
@@ -101,9 +128,9 @@ test("顶替被别的拓展抢先时，行上有警告标签：说清哪一页�
   // 没有冲突：只有来源标签；能力说明里的路由 id 换成了页面名，本地服务的页签带上分组名。
   let nodes = renderRow({ host: "codex", script: extension(), globalEnabled: true, actions, managerPageAvailable: true }).render();
   assert.deepEqual(warnBadges(nodes), []);
-  const detail = nodes.find((node) => node.type === "span" && typeof node.props.title === "string" && node.props.title.includes("顶替管理器页面"));
+  const detail = nodes.find((node) => node.type === "ExtensionCard");
   assert.ok(detail);
-  assert.match(detail.props.title, /顶替管理器页面：用量、本地服务 · 设置/);
+  assert.match(detail.props.meta, /顶替管理器页面：用量、本地服务 · 设置/);
   // 有冲突：从清单一路算出来的结果交给这一行。
   const first = { ...extension(), key: "user:first", name: "先来的" };
   const second = extension();
