@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4444
+      "lines": 4448
     },
     {
       "name": "20-menu.js",
@@ -78,7 +78,7 @@
     {
       "name": "43-provider-page.js",
       "description": "左侧图标栏「供应商」页：在 Codex 里增删改切供应商，经 /providers/* 走管理器的保存与切换",
-      "lines": 1938
+      "lines": 1946
     },
     {
       "name": "44-provider-gateway.js",
@@ -193,7 +193,7 @@
     {
       "name": "91-remote-sessions.js",
       "description": "远控使用本机桌面原生会话管理器，固定动作与实时订阅",
-      "lines": 492
+      "lines": 530
     },
     {
       "name": "91-extension-rpc.js",

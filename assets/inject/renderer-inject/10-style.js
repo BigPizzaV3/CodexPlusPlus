@@ -1641,6 +1641,10 @@
       html[data-codex-plus-page-open] [data-app-shell-active-page="true"] {
         visibility: hidden !important;
       }
+      /* 新外壳把标题栏也放在活动页内。只露出原生导航，避免同时露出被覆盖的会话标题和操作。 */
+      html[data-codex-plus-page-open] [data-app-shell-active-page="true"] [data-app-shell-titlebar] :is([data-app-shell-sidebar-history], [data-app-shell-sidebar-trigger]) {
+        visibility: visible !important;
+      }
       html[data-codex-plus-page-sidebar="open"] aside.app-shell-left-panel {
         pointer-events: none;
       }

@@ -673,7 +673,7 @@
   .auto-sec { font-size: 12px; color: var(--m-sub); font-weight: 600; margin: 4px 2px 0; }
   .auto-card { background: var(--m-row); border: 1px solid var(--m-line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
   .auto-card-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .auto-card-top b { font-size: 15px; font-weight: 600; }
+  .auto-card-top b { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-size: 15px; font-weight: 600; }
   .auto-badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--m-text) 8%, transparent); color: var(--m-sub); }
   .auto-badge.on { background: color-mix(in srgb, #07c160 15%, transparent); color: #07c160; }
   .auto-meta { font-size: 12.5px; color: var(--m-sub); line-height: 1.5; word-break: break-word; }
@@ -1847,15 +1847,31 @@
     if (norm === "fast") return "Fast";
     return "标准";
   }
+  // 只接受当前模型明确声明的加速档位。目录外模型不能借用列表首项的能力。
+  function fastTierOption(model, tier) {
+    const id = normalizeServiceTier(tier);
+    if (!isFastTier(id) || !Array.isArray(model?.serviceTiers)) return null;
+    return model.serviceTiers.find(t => normalizeServiceTier(t?.id ?? t) === id) ?? null;
+  }
   function nextServiceTierForModel(model, currentTier) {
-    const norm = normalizeServiceTier(currentTier);
-    const hasUltrafast = Array.isArray(model?.serviceTiers) && model.serviceTiers.some((t) => (t?.id || t) === "ultrafast");
-    if (hasUltrafast) {
-      if (!norm) return "fast";
-      if (norm === "fast") return "ultrafast";
-      return null;
-    }
-    return norm === "fast" ? null : "fast";
+    const current = normalizeServiceTier(currentTier);
+    if (current === "ultrafast") return null;
+    if (current !== "fast" && fastTierOption(model, "fast")) return "fast";
+    return fastTierOption(model, "ultrafast") ? "ultrafast" : null;
+  }
+  function fastUsageTip(model, tier) {
+    const description = fastTierOption(model, tier)?.description || "";
+    const speed = description.match(/\b(\d+(?:\.\d+)?)\s*[x×]\s*(?:speed|速度)/i)?.[1];
+    return `${serviceTierLabel(tier)} 模式 · ${speed ? `${speed}× 速度，` : ""}消耗额度更快`;
+  }
+  function threadModelState(view, options) {
+    const current = view?.controls || options?.current || {};
+    const id = current.model || view?.model || null;
+    const model = options?.models?.find(item => item.id === id);
+    return {
+      id, label: model?.label || id || "模型", effort: current.effort || null,
+      tier: fastTierOption(model, current.serviceTier) ? normalizeServiceTier(current.serviceTier) : null,
+    };
   }
   function mountMaxFillShader(canvas, isActiveFn) {
     let gl;
@@ -1917,7 +1933,7 @@
 
     const defaultEffort = model?.defaultEffort && rawEfforts.includes(model.defaultEffort) ? model.defaultEffort : rawEfforts[Math.min(1, rawEfforts.length - 1)];
     let explicitEffort = currentEffort || null;
-    let activeTier = normalizeServiceTier(serviceTier);
+    let activeTier = fastTierOption(model, serviceTier) ? normalizeServiceTier(serviceTier) : null;
     let fastDotTimer = 0;
     const resolveIndex = (eff) => {
       const idx = rawEfforts.indexOf(eff || defaultEffort);
@@ -1957,14 +1973,20 @@
     const controls = el("div", "ps-controls");
 
     let fastBtn = null;
-    if (showFastToggle) {
+    if (showFastToggle && nextServiceTierForModel(model, null)) {
       fastBtn = el("button", "ps-fast");
       fastBtn.type = "button";
       fastBtn.innerHTML = FAST_BOLT_SVG;
-      fastBtn.onclick = (e) => {
+      fastBtn.onclick = async (e) => {
         e.stopPropagation();
         const wasFast = isFastTier(activeTier);
         const next = nextServiceTierForModel(model, activeTier);
+        fastBtn.disabled = true;
+        try {
+          if (!await onToggleFast(next)) return;
+        } finally {
+          fastBtn.disabled = false;
+        }
         const nowFast = isFastTier(next);
         activeTier = next;
         clearTimeout(fastDotTimer);
@@ -1976,7 +1998,6 @@
         }
         syncMeta();
         onHeightChange?.();
-        onToggleFast?.(next);
       };
       controls.append(fastBtn);
     }
@@ -2392,7 +2413,7 @@
         ? "向右拉住保持 1 秒以启用 Persistent 持久思考"
         : orbitOn
           ? (fastOn ? "Persistent 持久思考 + Fast 模式 · 消耗额度更快" : "Persistent 持久思考 · 消耗额度更快")
-          : (fastOn && maxOn ? "Fast 模式 + 极高思考 · 消耗额度更快" : fastOn ? "Fast 模式 · 1.5× 速度，消耗额度更快" : "消耗额度更快");
+          : (fastOn && maxOn ? "Fast 模式 + 极高思考 · 消耗额度更快" : fastOn ? fastUsageTip(model, activeTier) : "消耗额度更快");
       if (tipChanged) onHeightChange?.();
       tickEls.forEach((tick, i) => { tick.dataset.selected = i <= Math.min(previewIdx, mainEfforts.length - 1) ? "true" : "false"; });
       legendBtns.forEach((btn, i) => {
@@ -2586,14 +2607,18 @@
 
     let sliderEl = null;
     const renderSimple = () => {
-      const model = models.find((m) => m.id === selectedModelId) || models[0] || { id: selectedModelId, label: selectedModelId || "默认模型", efforts: ["low", "medium", "high"] };
+      const model = models.find(m => m.id === selectedModelId) || { id: selectedModelId, label: selectedModelId || "默认模型" };
       sliderEl = createPowerSlider({
         model,
         currentEffort: effortValue,
         serviceTier: tierValue,
         showFastToggle,
         onCommitEffort: (effort) => { effortValue = effort; onCommitEffort?.(effort); },
-        onToggleFast: (tier) => { tierValue = tier; onToggleFast?.(tier); },
+        onToggleFast: async (tier) => {
+          if (!await onToggleFast(tier)) return false;
+          tierValue = tier;
+          return true;
+        },
         onOpenModelList: () => setView("advanced"),
         onHeightChange: syncHeight,
       });
@@ -2627,11 +2652,13 @@
           label: item.label || item.id,
           desc: item.description,
           checked: item.id === selectedModelId,
-          onClick: () => {
+          onClick: async () => {
             if (item.id !== selectedModelId) {
+              const clearFast = isFastTier(tierValue) && !fastTierOption(item, tierValue);
+              if (await onSelectModel?.(item.id, clearFast) === false) return;
+              if (clearFast) tierValue = null;
               selectedModelId = item.id;
               effortValue = null;
-              onSelectModel?.(item.id);
               renderSimple();
               renderList();
             }
@@ -2694,18 +2721,20 @@
   }
 
   async function changeSettings(change, confirmText) {
-    if (!state.current || state.applying) return;
-    if (confirmText && !confirm(confirmText)) { renderControls(); return; }
+    if (!state.current || state.applying) return false;
+    if (confirmText && !confirm(confirmText)) { renderControls(); return false; }
     const target = state.current;
     state.applying = true;
     renderControls();
     try {
       const view = await api("POST", `/threads/${target}/settings`, change);
-      if (state.current !== target) return;
+      if (state.current !== target) return false;
       applyView(view);
       if (!state.socket && !state.poller) connectSocket(state.current);
+      return true;
     } catch (error) {
       toast(error.message);
+      return false;
     } finally {
       state.applying = false;
       renderControls();
@@ -3289,12 +3318,10 @@
         ring.title = `上下文已用 ${usage.used.toLocaleString()} / ${usage.window.toLocaleString()}`;
         nodes.push(ring);
       }
-      const models = options?.models || [];
-      const modelId = current.model || state.view?.model;
-      const modelLabel = models.find((item) => item.id === modelId)?.label || modelId || "模型";
-      const effort = current.effort ? ` ${effortLabels[current.effort] || current.effort}` : "";
-      const fastOn = isFastTier(current.serviceTier);
-      const modelPill = pill("", `${modelLabel}${effort}`, "", (event) => modelMenu(event.currentTarget), { disabled: state.applying || !can("full") || !options, title: fastOn ? "模型、推理强度与 Fast 模式（已开启）" : "模型、推理强度与 Fast 模式" });
+      const model = threadModelState(state.view, options);
+      const effort = model.effort ? ` ${effortLabels[model.effort] || model.effort}` : "";
+      const fastOn = !!model.tier;
+      const modelPill = pill("", `${model.label}${effort}`, "", (event) => modelMenu(event.currentTarget), { disabled: state.applying || !can("full") || !options, title: fastOn ? "模型、推理强度与 Fast 模式（已开启）" : "模型、推理强度与 Fast 模式" });
       if (fastOn) {
         const bolt = el("span", "fast-ico");
         bolt.innerHTML = FAST_BOLT_SVG;
@@ -3409,25 +3436,22 @@
     });
   }
 
+  function threadModelPicker(options) {
+    const { id, label, effort, tier } = threadModelState(state.view, options);
+    const models = [...options.models];
+    if (id && !models.some(item => item.id === id)) models.unshift({ id, label, efforts: [] });
+    return createModelPickerMenu({
+      models, currentModelId: id, currentEffort: effort, serviceTier: tier,
+      onSelectModel: (model, clearFast) => changeSettings(clearFast ? { model, serviceTier: null } : { model }),
+      onCommitEffort: (effort) => changeSettings({ effort }),
+      onToggleFast: (serviceTier) => changeSettings({ serviceTier }),
+    });
+  }
+
   function modelMenu(anchor) {
     const options = state.optionsFor === state.current ? state.options : null;
     if (!options) return;
-    const current = state.view?.controls || options.current || {};
-    const models = [...options.models];
-    if (current.model && !models.some((model) => model.id === current.model)) models.unshift({ id: current.model, label: current.model, efforts: [] });
-    const model = models.find((item) => item.id === current.model);
-    openMenu(anchor, (menu) => {
-      menu.node(createModelPickerMenu({
-        models,
-        currentModelId: current.model || null,
-        currentEffort: current.effort || null,
-        serviceTier: current.serviceTier || null,
-        showFastToggle: true,
-        onSelectModel: (modelId) => changeSettings({ model: modelId }),
-        onCommitEffort: (effort) => changeSettings({ effort }),
-        onToggleFast: (serviceTier) => changeSettings({ serviceTier }),
-      }));
-    });
+    openMenu(anchor, (menu) => menu.node(threadModelPicker(options)));
   }
 
   function hostMenu(anchor) {
@@ -4521,12 +4545,10 @@
       const { options, current } = currentControls();
       const plan = current.collaborationMode === "plan";
       const mode = options?.permissionModes?.find((item) => item.id === current.permissionMode);
-      const model = options?.models?.find((item) => item.id === current.model);
-      const modelId = current.model || state.view.model;
-      const modelLabel = model?.label || options?.models?.find((item) => item.id === modelId)?.label || modelId || "模型";
-      const effort = current.effort ? effortLabels[current.effort] || current.effort : "";
-      const fastOn = isFastTier(current.serviceTier);
-      const modelChip = chip(ICON.spark, effort ? `${modelLabel} · ${effort}` : modelLabel, "model", openModelSheet);
+      const model = threadModelState(state.view, options);
+      const effort = model.effort ? effortLabels[model.effort] || model.effort : "";
+      const fastOn = !!model.tier;
+      const modelChip = chip(ICON.spark, effort ? `${model.label} · ${effort}` : model.label, "model", openModelSheet);
       if (fastOn) {
         const bolt = el("span", "fast-ico");
         bolt.innerHTML = FAST_BOLT_SVG;
@@ -4659,23 +4681,9 @@
     }
 
     function openModelSheet() {
-      const { options, current } = currentControls();
+      const { options } = currentControls();
       if (!options) return toast("还在读取可选项…");
-      const models = [...options.models];
-      if (current.model && !models.some((model) => model.id === current.model)) models.unshift({ id: current.model, label: current.model, efforts: [] });
-      const model = models.find((item) => item.id === current.model);
-      openSheet("模型、推理强度与速度", (body) => {
-        body.append(createModelPickerMenu({
-          models,
-          currentModelId: current.model || null,
-          currentEffort: current.effort || null,
-          serviceTier: current.serviceTier || null,
-          showFastToggle: true,
-          onSelectModel: (modelId) => changeSettings({ model: modelId }),
-          onCommitEffort: (effort) => changeSettings({ effort }),
-          onToggleFast: (serviceTier) => changeSettings({ serviceTier }),
-        }));
-      });
+      openSheet("模型、推理强度与速度", body => body.append(threadModelPicker(options)));
     }
 
     // 两种样式都从会话顶栏进入。写入绑定打开菜单时的会话，切走后不接管新视图。
@@ -5915,19 +5923,23 @@
   }
 
   async function mutateAutomation(payload, successTip) {
+    if (autoState.busy) return;
     autoState.busy = true;
     renderAutomations();
     try {
-      await api("POST", "/automations", payload);
+      const result = await api("POST", "/automations", payload);
+      if (result?.needsProject) {
+        if (!confirm(`该目录没有对应的独立项目。要将它添加为 Codex 本地项目并保存定时会话吗？电脑上可能还需要确认文件夹信任。\n${payload.cwd}`)) return;
+        await api("POST", "/automations", { ...payload, createProject: true });
+      }
       if (successTip) toast(successTip);
       autoState.editing = null;
       await loadAutomations();
     } catch (error) {
       toast(error.message);
-      autoState.busy = false;
-      renderAutomations();
     } finally {
       autoState.busy = false;
+      renderAutomations();
     }
   }
 

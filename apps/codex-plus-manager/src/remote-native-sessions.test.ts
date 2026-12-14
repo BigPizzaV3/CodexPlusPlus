@@ -5,7 +5,7 @@ import { test } from "node:test";
 const source = await readFile(new URL("../../../assets/inject/renderer-inject/91-remote-sessions.js", import.meta.url), "utf8");
 
 type Args = Record<string, unknown>;
-function bind(client: Args, ready = true) {
+function bind(client: Args, ready: boolean | Args = true) {
   const page: { __codexPlusRemoteSession?: (action: string, params: Args) => Promise<{ unavailable?: boolean; value?: any }> } = {};
   new Function("window", "codexPlusInjectionStillCurrent", "codexRspackRuntime", "codexPlusAppServerClient", source)(
     page, () => true, () => ready, (host: string) => {
@@ -15,6 +15,48 @@ function bind(client: Args, ready = true) {
   );
   return page.__codexPlusRemoteSession!;
 }
+
+function automationBridge(projects: Args, existing: Args = {}) {
+  const writes: Args[] = [];
+  const save = (data: Args) => { writes.push(data); return data; };
+  const localAutomations = { list: () => ({ items: [{ id: "job", kind: "cron", ...existing }] }), create: save, update: save };
+  const call = bind({}, { c: [{ exports: { appServices: { localAutomations, projects }, setAppServices: () => {} } }] });
+  return { writes, run: async (params: Args) => (await call("automations", { id: "job", name: "QA", prompt: "check", model: "m", rrule: "FREQ=DAILY", ...params })).value };
+}
+
+test("定时任务按独立项目根目录绑定原生 ID，改目录后不能仍指向旧项目", async () => {
+  const projects = { getLocalProjects: () => ({ a: { rootPaths: ["/a"] }, b: { rootPaths: ["C:\\QA"] }, multi: { rootPaths: ["/a", "/b"] } }) };
+  const { run, writes } = automationBridge(projects, { target: { type: "project", projectId: "a" }, cwds: ["/a"] });
+  await run({ op: "create", cwd: "/a/" });
+  await run({ op: "update", cwd: "c:/qa" });
+  await run({ op: "toggle", status: "PAUSED" });
+  await run({ op: "update", cwd: "" });
+  assert.deepEqual(writes.map(w => [w.projectId, w.cwds]), [["a", ["/a"]], ["b", ["C:\\QA"]], ["a", ["/a"]], [null, []]]);
+});
+
+test("未知目录先确认；桌面拒绝、返回不同目录或项目重名时不写任务", async () => {
+  let added = 0;
+  const projects = { getLocalProjects: () => ({}), createLocal: (input: Args) => {
+    assert.equal(input.setActive, false);
+    assert.equal(input.initializeDefaultWorkspaceGitRepository, false);
+    assert.deepEqual(input.sources, ["/qa"]);
+    added++;
+    return added === 1 ? null : { projectId: "new", rootPaths: [added === 2 ? "/elsewhere" : "/qa"] };
+  } };
+  const { run, writes } = automationBridge(projects);
+  const create = { op: "create", cwd: "/qa" };
+  assert.deepEqual(await run(create), { needsProject: true });
+  assert.equal(added, 0);
+  const confirmed = { ...create, createProject: true };
+  await assert.rejects(run(confirmed), /未确认工作目录/);
+  await assert.rejects(run(confirmed), /未确认工作目录/);
+  assert.equal(writes.length, 0);
+  await run(confirmed);
+  assert.equal(writes[0].projectId, "new");
+  projects.getLocalProjects = () => ({ a: { rootPaths: ["/qa"] }, b: { rootPaths: ["/qa"] } });
+  await assert.rejects(run(confirmed), /多个 Codex 项目/);
+  assert.equal(writes.length, 1);
+});
 
 const threadId = "session-1";
 const input = [{ type: "text", text: "测试" }];

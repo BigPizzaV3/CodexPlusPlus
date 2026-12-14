@@ -13,6 +13,45 @@ function section(start: string, end: string) {
 const noop = () => {};
 const turns = (...ids: string[]) => ids.map(turnId => ({ turnId }));
 
+test("定时任务：刷新完成后重新启用按钮；取消登记、失败和重复点击不丢草稿", async () => {
+  const state = { busy: false, editing: null as object | null };
+  const posts: Array<Record<string, unknown>> = [];
+  let disabled = false, confirmed = false, fail = false;
+  const render = () => { disabled = state.busy; };
+  const api = async (method: string, path: string, body: Record<string, unknown>) => {
+    assert.equal(path, "/automations");
+    if (method === "GET") return { items: [] };
+    posts.push(body);
+    if (fail) throw Error("busy");
+    return { needsProject: body.cwd && !body.createProject };
+  };
+  const mutate = new Function("autoState", "renderAutomations", "api", "confirm", "toast", `
+    ${section("async function loadAutomations()", "function renderAutomationForm()")}
+    return mutateAutomation;
+  `)(state, render, api, () => confirmed, noop);
+  const draft = { action: "create", cwd: "/qa" };
+  state.editing = draft;
+  await mutate(draft);
+  assert.equal(state.editing, draft);
+  assert.equal(disabled, false);
+  assert.deepEqual(posts.splice(0), [draft]);
+  confirmed = true;
+  await Promise.all([mutate(draft), mutate(draft)]);
+  assert.deepEqual(posts.splice(0), [draft, { ...draft, createProject: true }]);
+  assert.equal(state.editing, null);
+  assert.equal(disabled, false);
+  for (const action of ["update", "toggle", "toggle"]) {
+    await mutate({ action });
+    assert.equal(disabled, false);
+  }
+  assert.equal(posts.length, 3);
+  state.editing = draft;
+  fail = true;
+  await mutate(draft);
+  assert.equal(state.editing, draft);
+  assert.equal(disabled, false);
+});
+
 test("原生游标分页按 turnId 去重，实时窗口移动仍保留旧页，到 null 停止", async () => {
   const state = { current: "t", view: { threadId: "t", earlierCursor: "a+b", turns: turns("3", "4"), truncatedTurns: 0 } };
   const pages: { earlierCursor: string | null; turns: ReturnType<typeof turns>; truncatedTurns?: number }[] = [
@@ -333,6 +372,38 @@ test("定时会话 RRULE 格式化与表单构建往返一致", () => {
   assert.equal(auto.buildRruleFromForm(parsed), "FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=20;BYMINUTE=15");
 });
 
+test("历史会话的底栏与两种选择器共享模型，目录外不借用第一项的 Fast 能力", () => {
+  const first = { id: "first", label: "First", serviceTiers: [{ id: "priority", description: "2x speed, increased usage" }] };
+  const options = { models: [first], current: null };
+  const state = { view: { model: "private-relay", controls: { serviceTier: "fast" } } };
+  const picker = new Function("state", "createModelPickerMenu", `
+    ${section("function normalizeServiceTier(", "function mountMaxFillShader(")}
+    ${section("function threadModelPicker(", "function modelMenu(")}
+    return { threadModelPicker, threadModelState, fastUsageTip };
+  `)(state, (args: unknown) => args);
+  const view = picker.threadModelState(state.view, options);
+  const menu = picker.threadModelPicker(options);
+  assert.equal(view.id, "private-relay");
+  assert.equal(menu.currentModelId, view.id);
+  assert.equal(menu.models[0].id, view.id);
+  assert.equal(menu.serviceTier, null);
+  assert.deepEqual(options.models, [first]);
+  assert.equal(picker.threadModelState({ model: "private-relay" }, options).id, "private-relay");
+  assert.equal(picker.threadModelState({}, options).id, null);
+  assert.equal(picker.threadModelState({ controls: { model: "first", serviceTier: "priority" } }, options).tier, "fast");
+  assert.equal(picker.threadModelState({ model: "first", controls: { serviceTier: "ultrafast" } }, options).tier, null);
+  assert.match(picker.fastUsageTip(first, "fast"), /2×/);
+  assert.doesNotMatch(picker.fastUsageTip({ serviceTiers: ["fast"] }, "fast"), /×/);
+  assert.match(section("function modelMenu(", "function hostMenu("), /threadModelPicker\(options\)/);
+  assert.match(section("function openModelSheet(", "function openNewSheet("), /threadModelPicker\(options\)/);
+});
+
+test("定时任务长标题可在卡片内折行，不撑宽手机列表", () => {
+  const title = /\.auto-card-top b\s*\{([^}]*)\}/.exec(html)?.[1] || "";
+  assert.match(title, /overflow-wrap:\s*anywhere/);
+  assert.match(title, /max-width:\s*100%/);
+});
+
 test("推理强度滑块 Max/Persistent 档位判定与 Fast 模式切换逻辑正确", () => {
   const ps = new Function(`
     ${section("const PS_INFINITY_PATH =", "function mountMaxFillShader(")}
@@ -354,7 +425,10 @@ test("推理强度滑块 Max/Persistent 档位判定与 Fast 模式切换逻辑�
   assert.equal(ps.isFastTier("ultrafast"), true);
   assert.equal(ps.isFastTier(null), false);
 
-  assert.equal(ps.nextServiceTierForModel({ serviceTiers: [] }, null), "fast");
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: [] }, null), null);
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: ["flex"] }, null), null);
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: ["priority"] }, null), "fast");
+  assert.equal(ps.nextServiceTierForModel({ serviceTiers: ["ultrafast"] }, null), "ultrafast");
   assert.equal(ps.nextServiceTierForModel({ serviceTiers: [] }, "fast"), null);
   assert.equal(ps.nextServiceTierForModel({ serviceTiers: [{ id: "fast" }, { id: "ultrafast" }] }, "fast"), "ultrafast");
   assert.equal(ps.nextServiceTierForModel({ serviceTiers: [{ id: "fast" }, { id: "ultrafast" }] }, "ultrafast"), null);

@@ -30,6 +30,14 @@ test("all built-in and extension pages mount into one native workspace content l
   assert.doesNotMatch(source, /html\[data-codex-plus-page-open\][^{]*(?:data-radix-popper-content-wrapper|ApplicationMenuTopBar)[^{]*\{[^}]*z-index:/);
 });
 
+test("活动页内的标题栏只恢复原生返回、前进和侧栏开关，不露出会话标题", () => {
+  const active = 'html[data-codex-plus-page-open] [data-app-shell-active-page="true"]';
+  assert.ok(source.includes(`${active} {\n        visibility: hidden !important;`));
+  const header = `${active} [data-app-shell-titlebar]`;
+  assert.ok(source.includes(`${header} :is([data-app-shell-sidebar-history], [data-app-shell-sidebar-trigger]) {\n        visibility: visible !important;`));
+  assert.ok(!source.includes(`${header} {\n        visibility: visible`));
+});
+
 test("native selection styling includes Explore without suppressing registered rail entries", () => {
   const selector = 'html[data-codex-plus-page-open] nav[data-app-navigation-rail] button[aria-current="page"]:not([data-codex-plus-rail] button, :hover, [aria-expanded="true"], [data-state="open"])';
   assert.ok(source.includes(`${selector}::before`));

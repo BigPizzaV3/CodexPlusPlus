@@ -815,3 +815,80 @@ fn pure_official_snapshot_that_sanitizes_to_empty_is_valid() {
         .unwrap();
     assert!(config.get("model_provider").is_none());
 }
+
+#[test]
+fn official_profile_sanitizes_foreign_openai_and_chatgpt_base_urls_on_backfill_and_apply() {
+    let dirty = r#"openai_base_url = "http://127.0.0.1:3425/backend-api/codex"
+chatgpt_base_url = "https://localhost:57322/backend-api/"
+approval_policy = "never"
+
+[profiles.work]
+openai_base_url = "https://third-party.example/v1"
+chatgpt_base_url = "https://third-party.example/backend-api/"
+sandbox_mode = "workspace-write"
+"#;
+    let sanitized = sanitize_official_profile_config(dirty).unwrap();
+    assert!(sanitized.contains("approval_policy"));
+    assert!(sanitized.contains("sandbox_mode"));
+    assert!(!sanitized.contains("openai_base_url"), "{sanitized}");
+    assert!(!sanitized.contains("chatgpt_base_url"), "{sanitized}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.toml"), dirty).unwrap();
+    std::fs::write(
+        home.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-oauth"}}"#,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT, model_provider TEXT); INSERT INTO threads VALUES ('legacy', 'codex_plus_managed');",
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. 回填纯官方供应商时，不把第三方工具写入的回环地址带进快照。
+    let mut backfilled = RelayProfile {
+        id: "official".to_string(),
+        relay_mode: RelayMode::Official,
+        ..RelayProfile::default()
+    };
+    let mut common = String::new();
+    backfill_relay_profile_from_home_with_common(&home, &mut backfilled, &mut common).unwrap();
+    assert!(
+        !backfilled.config_contents.contains("openai_base_url"),
+        "{}",
+        backfilled.config_contents
+    );
+    assert!(
+        !backfilled.config_contents.contains("chatgpt_base_url"),
+        "{}",
+        backfilled.config_contents
+    );
+    assert!(backfilled.config_contents.contains("approval_policy"));
+
+    // 2. 即使历史 settings.json 里的纯官方快照已经被污染，切换应用时也必须清干净，
+    //    且同步生成的 codex_plus_managed 不能再继承旧的 base_url。
+    let polluted = RelayProfile {
+        id: "official".to_string(),
+        relay_mode: RelayMode::Official,
+        config_contents: dirty.to_string(),
+        auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-oauth"}}"#
+            .to_string(),
+        ..RelayProfile::default()
+    };
+    apply_relay_profile_to_home_with_switch_rules(&home, &polluted, "").unwrap();
+    let live = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!live.contains("openai_base_url"), "{live}");
+    assert!(!live.contains("chatgpt_base_url"), "{live}");
+    assert!(!live.contains("127.0.0.1:3425"), "{live}");
+    assert!(live.contains("approval_policy"), "{live}");
+    let parsed: toml::Value = live.parse().unwrap();
+    let managed = parsed
+        .get("model_providers")
+        .and_then(|providers| providers.get("codex_plus_managed"))
+        .expect("legacy managed alias should remain for historical threads");
+    assert!(managed.get("base_url").is_none(), "{live}");
+}
