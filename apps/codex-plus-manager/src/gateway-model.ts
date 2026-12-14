@@ -76,6 +76,14 @@ export type GatewaySettings = {
     builtinPatterns?: boolean;
     rules?: Array<{ id: string; name: string; pattern: string; isRegex?: boolean; enabled?: boolean }>;
   };
+  /** 多智能体 Coordinator/Worker/Reviewer 角色模型组，默认关闭。 */
+  multiAgentRouting?: {
+    enabled: boolean;
+    routeCodexCliTasks: boolean;
+    coordinatorGroup: string;
+    workerGroup: string;
+    reviewerGroup: string;
+  };
 };
 
 export type GatewayPoolEntry = {

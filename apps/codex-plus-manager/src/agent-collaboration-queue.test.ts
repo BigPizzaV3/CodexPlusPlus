@@ -11,8 +11,8 @@ test("同一 Agent 繁忙时可以继续提交，只统计该 Agent 未结束的
     task("deepseek", "completed"),
     task("claude", "running"),
   ], "deepseek", 8);
-  assert.deepEqual(state, { active: 2, running: 1, queued: 1, limit: 8, concurrency: 1, willQueue: true, full: false });
-  assert.deepEqual(agentQueueState([], "codex", 8), { active: 0, running: 0, queued: 0, limit: 8, concurrency: 1, willQueue: false, full: false });
+  assert.deepEqual(state, { active: 2, running: 1, queued: 1, awaitingApproval: 0, limit: 8, concurrency: 1, willQueue: true, full: false });
+  assert.deepEqual(agentQueueState([], "codex", 8), { active: 0, running: 0, queued: 0, awaitingApproval: 0, limit: 8, concurrency: 1, willQueue: false, full: false });
 });
 
 test("排队数达到上限时表单应禁止提交，取消或结束的任务不占位", () => {
@@ -20,6 +20,23 @@ test("排队数达到上限时表单应禁止提交，取消或结束的任务�
   assert.equal(agentQueueState(tasks, "codex", 8).full, true);
   tasks[1] = task("codex", "cancelled");
   assert.equal(agentQueueState(tasks, "codex", 8).full, false);
+});
+
+test("待批准任务占容量，但不会占用正在运行的并发名额", () => {
+  const state = agentQueueState([
+    task("codex", "awaiting_approval"),
+    task("codex", "awaiting_approval"),
+  ], "codex", 2, 1);
+  assert.deepEqual(state, {
+    active: 2,
+    running: 0,
+    queued: 0,
+    awaitingApproval: 2,
+    limit: 2,
+    concurrency: 1,
+    willQueue: false,
+    full: true,
+  });
 });
 
 test("旧版快照没有上限字段时使用默认值", () => {

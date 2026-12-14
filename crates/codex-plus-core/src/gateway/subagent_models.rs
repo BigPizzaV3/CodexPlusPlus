@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -8,20 +8,176 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::route;
-use super::store::GatewaySettings;
+use super::store::{AgentRole, GatewaySettings, MultiAgentRouting};
 use crate::protocol_proxy::ProxySessionHeaders;
 use crate::tools::ToolId;
 
 const POLICY_MARKER: &str = "[Codex++ inherited model]";
+const ROLE_POLICY_MARKER: &str = "[Codex++ managed multi-agent role]";
+const ROLE_AGENT_DESCRIPTION_MARKER: &str = "[Codex++ managed role]";
+const ROLE_MANIFEST_FILE: &str = "gateway-agent-roles.json";
 const RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 const CLEANUP_INTERVAL_SECONDS: u64 = 60 * 60;
 static LAST_CLEANUP: AtomicU64 = AtomicU64::new(0);
 static PENDING_ID: AtomicU64 = AtomicU64::new(1);
 static UNRELIABLE: OnceLock<Mutex<HashMap<IdentityKey, RecordStatus>>> = OnceLock::new();
 static BARRIER_LOCK: Mutex<()> = Mutex::new(());
+
+fn role_config_text(role: AgentRole, group_id: &str) -> String {
+    let developer_instructions = match role {
+        AgentRole::Coordinator => format!(
+            "{ROLE_POLICY_MARKER} You are the coordinator. Decompose difficult work, delegate bounded subtasks, reconcile their results, and report uncertainty."
+        ),
+        AgentRole::Worker => format!(
+            "{ROLE_POLICY_MARKER} You are an execution worker. Complete the assigned implementation or investigation task and report concrete results."
+        ),
+        AgentRole::Reviewer => format!(
+            "{ROLE_POLICY_MARKER} You are a reviewer. Prioritize correctness, security, regressions, and missing tests; report findings before summaries."
+        ),
+    };
+    let description = match role {
+        AgentRole::Coordinator => {
+            format!("{ROLE_AGENT_DESCRIPTION_MARKER} Coordinate difficult tasks and synthesize delegated results.")
+        }
+        AgentRole::Worker => {
+            format!("{ROLE_AGENT_DESCRIPTION_MARKER} Execute bounded implementation and investigation tasks.")
+        }
+        AgentRole::Reviewer => {
+            format!("{ROLE_AGENT_DESCRIPTION_MARKER} Review code, security, correctness, and risky changes.")
+        }
+    };
+    let document = serde_json::json!({
+        "name": role.agent_type(),
+        "description": description,
+        "model": format!("group/{group_id}"),
+        "developer_instructions": developer_instructions,
+    });
+    toml::to_string(&document).expect("static role configuration serializes as TOML")
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagedRoleConfigs {
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+}
+
+/// 注册 Codex 原生可选 agent_type；只管理本功能生成且未被用户修改的角色文件。
+pub fn sync_agent_role_configs(
+    home: &Path,
+    state_dir: &Path,
+    routing: &MultiAgentRouting,
+) -> anyhow::Result<()> {
+    if !home.is_absolute() || !state_dir.is_absolute() {
+        bail!("Codex 主目录和状态目录必须是绝对路径");
+    }
+    let roles = [
+        AgentRole::Coordinator,
+        AgentRole::Worker,
+        AgentRole::Reviewer,
+    ];
+    let role_dir = home.join("agents");
+    let manifest_path = state_dir.join(ROLE_MANIFEST_FILE);
+    let mut manifest = match std::fs::read(&manifest_path) {
+        Ok(bytes) => serde_json::from_slice::<ManagedRoleConfigs>(&bytes)
+            .context("Codex++ 角色配置所有权清单损坏")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ManagedRoleConfigs::default()
+        }
+        Err(error) => return Err(error).context("无法读取 Codex++ 角色配置清单"),
+    };
+    let known_names: HashSet<_> = roles
+        .iter()
+        .map(|role| format!("{}.toml", role.agent_type()))
+        .collect();
+    if manifest.files.keys().any(|name| !known_names.contains(name)) {
+        bail!("Codex++ 角色配置所有权清单包含未知文件");
+    }
+
+    if routing.enabled {
+        let mut desired = BTreeMap::new();
+        for role in roles {
+            let group_id = routing.group_for(role).trim();
+            if group_id.is_empty() {
+                bail!("角色 {} 尚未配置模型组", role.as_str());
+            }
+            desired.insert(
+                format!("{}.toml", role.agent_type()),
+                role_config_text(role, group_id),
+            );
+        }
+        validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
+        std::fs::create_dir_all(state_dir)?;
+        std::fs::create_dir_all(&role_dir)?;
+        validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
+        for (name, contents) in &desired {
+            let path = role_dir.join(name);
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
+                crate::settings::atomic_write(&path, contents.as_bytes())
+                    .with_context(|| format!("写入 Codex 角色配置失败：{}", path.display()))?;
+            }
+        }
+        manifest.files = desired;
+        let contents = serde_json::to_vec_pretty(&manifest)?;
+        crate::settings::atomic_write(&manifest_path, &contents)
+            .context("写入 Codex++ 角色配置所有权清单失败")?;
+    } else {
+        validate_managed_role_directory(&role_dir, &BTreeMap::new(), &manifest.files)?;
+        for name in manifest.files.keys() {
+            let path = role_dir.join(name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("移除 Codex++ 角色配置失败"),
+            }
+        }
+        match std::fs::remove_file(&manifest_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("移除 Codex++ 角色配置清单失败"),
+        }
+    }
+    Ok(())
+}
+
+fn validate_managed_role_directory(
+    role_dir: &Path,
+    desired: &BTreeMap<String, String>,
+    previously_managed: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(role_dir) {
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            bail!("Codex agents 目录不能是符号链接或普通文件")
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("无法检查 Codex agents 目录"),
+    }
+
+    for name in desired.keys().chain(previously_managed.keys()) {
+        let path = role_dir.join(name);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("无法检查 Codex agent 文件"),
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            bail!("Codex agent 文件必须是普通文件：{}", path.display());
+        }
+        let actual = std::fs::read_to_string(&path)
+            .with_context(|| format!("无法读取 Codex agent 文件：{}", path.display()))?;
+        let was_managed = previously_managed.get(name).is_some_and(|old| old == &actual);
+        let is_desired = desired.get(name).is_some_and(|new| new == &actual);
+        if !was_managed && !is_desired {
+            bail!("Codex agent 文件已存在或被用户修改，不会覆盖：{}", path.display());
+        }
+    }
+    Ok(())
+}
 
 fn barrier_path(path: &Path) -> PathBuf {
     path.with_extension("unreliable")
@@ -159,6 +315,7 @@ struct Identity {
     turn: String,
     parent: String,
     parent_turn: String,
+    role: Option<AgentRole>,
     child: bool,
     native_spawn: bool,
 }
@@ -209,6 +366,7 @@ impl Identity {
             turn: checked(None, "turn_id")?,
             parent,
             parent_turn: checked(None, "parent_turn_id")?,
+            role: None,
             child,
             native_spawn,
         })
@@ -217,6 +375,54 @@ impl Identity {
 
 struct PersistedNativeSpawn {
     parent: String,
+    role: Option<AgentRole>,
+}
+
+fn persisted_agent_role(database: &Connection, thread: &str) -> Option<AgentRole> {
+    let has_column = database
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='agent_role')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .ok()?;
+    if !has_column {
+        return None;
+    }
+    let value = database
+        .query_row(
+            "SELECT agent_role FROM threads WHERE id=?1",
+            [thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()??;
+    AgentRole::parse(&value)
+}
+
+fn persisted_spawn_source(database: &Connection, thread: &str) -> Option<(String, Option<AgentRole>)> {
+    let source = database
+        .query_row(
+            "SELECT source FROM threads WHERE id=?1",
+            [thread],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()??;
+    let source = serde_json::from_str::<Value>(&source).ok()?;
+    let thread_spawn = source.pointer("/subagent/thread_spawn")?;
+    let parent = thread_spawn
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let role = thread_spawn
+        .get("agent_role")
+        .or_else(|| thread_spawn.get("agent_type"))
+        .and_then(Value::as_str)
+        .and_then(AgentRole::parse);
+    Some((parent, role))
 }
 
 fn persisted_native_spawn(
@@ -235,6 +441,8 @@ fn persisted_native_spawn(
         if database.busy_timeout(Duration::from_millis(500)).is_err() {
             continue;
         }
+        let role = persisted_agent_role(&database, thread);
+        let source_spawn = persisted_spawn_source(&database, thread);
         if let Ok(Some(parent)) = database
             .query_row(
                 "SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id=?1",
@@ -243,33 +451,46 @@ fn persisted_native_spawn(
             )
             .optional()
         {
-            return Ok(Some(PersistedNativeSpawn { parent }));
+            return Ok(Some(PersistedNativeSpawn {
+                parent,
+                role: role.or_else(|| source_spawn.and_then(|(_, role)| role)),
+            }));
         }
-        let Ok(Some(source)) = database
-            .query_row(
-                "SELECT source FROM threads WHERE id=?1",
-                [thread],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-        else {
+        let Some((parent, source_role)) = source_spawn else {
             continue;
         };
-        let Ok(source) = serde_json::from_str::<Value>(&source) else {
-            continue;
-        };
-        let Some(thread_spawn) = source.pointer("/subagent/thread_spawn") else {
-            continue;
-        };
-        let parent = thread_spawn
-            .get("parent_thread_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        return Ok(Some(PersistedNativeSpawn { parent }));
+        return Ok(Some(PersistedNativeSpawn {
+            parent,
+            role: role.or(source_role),
+        }));
     }
     Ok(None)
+}
+
+fn role_model(
+    gateway: &GatewaySettings,
+    binding: &super::store::AgentBinding,
+    role: AgentRole,
+) -> anyhow::Result<Option<String>> {
+    if !gateway.multi_agent_routing.enabled {
+        return Ok(None);
+    }
+    let group_id = gateway.multi_agent_routing.group_for(role).trim();
+    if group_id.is_empty() {
+        return Ok(None);
+    }
+    let group = gateway
+        .group(group_id)
+        .filter(|group| !group.disabled)
+        .with_context(|| format!("角色 {} 配置的模型组已删除或停用", role.as_str()))?;
+    if group.members.is_empty() {
+        bail!("角色 {} 配置的模型组没有可路由成员", role.as_str());
+    }
+    let model = group.model_id();
+    if route::model_entry_members(gateway, binding, &model).is_empty() {
+        bail!("角色 {} 配置的模型组当前不可用于 Codex", role.as_str());
+    }
+    Ok(Some(model))
 }
 
 fn recorded_model(
@@ -352,7 +573,12 @@ fn parent_rollout_model(
     bail!("找不到父回合的模型身份，拒绝回退到默认供应商")
 }
 
-fn patch_spawn_tools(tools: &mut Value, model: &str, native: bool) {
+fn patch_spawn_tools(
+    tools: &mut Value,
+    inherited_model: Option<&str>,
+    native: bool,
+    role_routing: bool,
+) {
     let Some(tools) = tools.as_array_mut() else {
         return;
     };
@@ -364,24 +590,69 @@ fn patch_spawn_tools(tools: &mut Value, model: &str, native: bool) {
                 "multi_agent_v1" | "multi_agent_v2" | "multi_agent"
             );
         if tool["type"] == "namespace" {
-            patch_spawn_tools(&mut tool["tools"], model, native);
+            patch_spawn_tools(&mut tool["tools"], inherited_model, native, role_routing);
         } else if (native && name == "spawn_agent")
             || matches!(
                 name.as_str(),
                 "multi_agent_v1.spawn_agent" | "multi_agent_v2.spawn_agent"
             )
         {
-            let original = tool["description"].as_str().unwrap_or("");
+            let original = tool["description"].as_str().unwrap_or("").to_owned();
             let original = original
                 .split(POLICY_MARKER)
                 .next()
                 .unwrap_or("")
-                .trim_end();
+                .trim_end()
+                .to_owned();
+            let mut policies = Vec::new();
+            let role_argument_available = if role_routing {
+                expose_role_argument(tool)
+            } else {
+                false
+            };
+            if role_argument_available {
+                policies.push(format!(
+                    "启用 Codex++ 角色模型路由时，必须按任务显式设置 agent_type：agent_type={} 用于复杂协调与综合，agent_type={} 用于常规执行，agent_type={} 用于代码审查、安全审计和高风险复核；不要传 model，让 Codex++ Gateway 按角色组路由。",
+                    AgentRole::Coordinator.agent_type(),
+                    AgentRole::Worker.agent_type(),
+                    AgentRole::Reviewer.agent_type(),
+                ));
+            }
+            if let Some(model) = inherited_model {
+                policies.push(format!(
+                    "原生 spawn_agent 不要传 model；未指定角色模型时继承父回合完整模型身份 {model}，包括 group/ 聚合组，不要按当前默认模型改写供应商。"
+                ));
+            }
             tool["description"] = Value::String(format!(
-                "{original}\n{POLICY_MARKER} 原生 spawn_agent 不要传 model；子智能体默认继承父回合完整模型身份 {model}，包括 group/ 聚合组，不要按当前默认模型改写供应商。"
+                "{original}\n{POLICY_MARKER} {}",
+                policies.join(" ")
             ));
         }
     }
+}
+
+fn expose_role_argument(tool: &mut Value) -> bool {
+    let Some(parameters) = tool.get_mut("parameters").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let Some(properties) = parameters
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    properties.entry("agent_type").or_insert_with(|| {
+        serde_json::json!({
+            "type": "string",
+            "description": format!(
+                "选择 Codex++ 角色：{} 负责复杂协调，{} 负责常规执行，{} 负责审查。",
+                AgentRole::Coordinator.agent_type(),
+                AgentRole::Worker.agent_type(),
+                AgentRole::Reviewer.agent_type(),
+            )
+        })
+    });
+    true
 }
 
 pub(super) async fn prepare(
@@ -393,6 +664,7 @@ pub(super) async fn prepare(
     if *agent != ToolId::Codex || gateway.active_binding(agent).is_none() {
         return Ok(());
     }
+    let role_routing = gateway.multi_agent_routing.enabled;
     let gateway = gateway.clone();
     let agent = agent.clone();
     let model = request["model"].as_str().unwrap_or("").to_string();
@@ -438,24 +710,25 @@ pub(super) async fn prepare(
             return Ok(());
         }
     };
-    apply_decision(request, decision);
+    apply_decision(request, decision, role_routing);
     Ok(())
 }
 
-fn apply_decision(request: &mut Value, decision: Decision) {
+fn apply_decision(request: &mut Value, decision: Decision, role_routing: bool) {
     if let Some(model) = decision.replacement {
         request["model"] = Value::String(model);
     }
-    let Some(model) = decision.guidance else {
+    let inherited_model = decision.guidance.as_deref();
+    if inherited_model.is_none() && !role_routing {
         return;
-    };
+    }
     if let Some(tools) = request.get_mut("tools") {
-        patch_spawn_tools(tools, &model, false);
+        patch_spawn_tools(tools, inherited_model, false, role_routing);
     }
     if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
         for item in input {
             if item["type"] == "tool_search_output" {
-                patch_spawn_tools(&mut item["tools"], &model, false);
+                patch_spawn_tools(&mut item["tools"], inherited_model, false, role_routing);
             }
         }
     }
@@ -481,7 +754,7 @@ fn prepare_at(
         sqlite_home,
         &|_| {},
     )?;
-    apply_decision(request, decision);
+    apply_decision(request, decision, gateway.multi_agent_routing.enabled);
     Ok(())
 }
 
@@ -503,7 +776,7 @@ fn decide_at(
     let gateway: &GatewaySettings = &scoped;
     // #2987：打开「子智能体使用自己请求的模型」后不做继承处理——不改写 `request.model`，
     // 也不往 spawn 工具描述注入继承指引；在任何登记 / sqlite 读取之前直接放行。
-    if gateway.subagent_model_follow_request {
+    if gateway.subagent_model_follow_request && !gateway.multi_agent_routing.enabled {
         return Ok(Decision::default());
     }
     let Some(binding) = gateway.active_binding(agent) else {
@@ -529,7 +802,14 @@ fn decide_at(
         if identity.parent.is_empty() {
             identity.parent = spawn.parent;
         }
+        identity.role = spawn.role;
         identity.native_spawn = true;
+    }
+    if identity.native_spawn && identity.role.is_none() {
+        report("native_role_missing_or_unknown");
+    }
+    if gateway.subagent_model_follow_request && identity.role.is_none() {
+        return Ok(Decision::default());
     }
     if identity.child
         && [
@@ -554,6 +834,15 @@ fn decide_at(
     let explicit = identity.child
         && !identity.native_spawn
         && route::has_explicit_model_identity(gateway, binding, requested);
+    let role_model_override = if identity.child && !explicit {
+        identity
+            .role
+            .map(|role| role_model(gateway, binding, role))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
     let key = identity_key(path, home, sqlite_home, &identity.thread, &identity.turn);
     let pending = (!identity.child || explicit).then(|| begin_record(&key));
     let parent = identity_key(
@@ -575,6 +864,7 @@ fn decide_at(
         requested,
         &identity,
         explicit,
+        role_model_override,
         path,
         home,
         sqlite_home,
@@ -616,6 +906,7 @@ fn record_decision(
     requested: &str,
     identity: &Identity,
     explicit: bool,
+    role_model_override: Option<String>,
     path: &Path,
     home: &Path,
     sqlite_home: &Path,
@@ -676,6 +967,7 @@ fn record_decision(
         .as_secs() as i64;
     let fallback = if identity.child
         && !explicit
+        && role_model_override.is_none()
         && (identity.native_spawn
             || recorded_model(&database, &scope, &identity.thread, &identity.turn)?.is_none())
         && recorded_model(&database, &scope, &identity.parent, &identity.parent_turn)?.is_none()
@@ -740,7 +1032,10 @@ fn record_decision(
         saved
     };
     let (model, kind) = if identity.child && !explicit {
-        if let Some((model, _, _, kind, saved_barrier)) = saved {
+        if let Some(model) = role_model_override {
+            let kind = route::model_identity_kind(gateway, binding, &model).to_string();
+            (model, kind)
+        } else if let Some((model, _, _, kind, saved_barrier)) = saved {
             if saved_barrier != barrier {
                 let parent = recorded_model(
                     &transaction,

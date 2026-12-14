@@ -34,6 +34,9 @@ fn request(temp: &tempfile::TempDir, agent: &str, prompt: &str) -> TaskRequest {
         prompt: prompt.to_string(),
         cwd: temp.path().to_string_lossy().into_owned(),
         continue_task_id: None,
+        role: None,
+        model_group: None,
+        requires_approval: false,
     }
 }
 
@@ -283,7 +286,7 @@ fn queued_tasks_of_a_lost_process_fail_with_a_reason_instead_of_staying_queued()
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_delegations_to_a_busy_agent_queue_and_run_one_after_another() {
-    use codex_plus_core::agent_collaboration::mcp;
+    use codex_plus_core::agent_collaboration::{executor, mcp};
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
@@ -705,7 +708,10 @@ async fn mcp_delegations_run_concurrently_up_to_the_limit_and_queue_the_rest() {
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         warnings.push(result.get("cwdWarning").is_some());
-        ids.push(result["taskId"].as_str().unwrap().to_owned());
+        let id = result["taskId"].as_str().unwrap().to_owned();
+        store.approve(&id).unwrap();
+        executor::spawn_task(store.clone(), id.clone());
+        ids.push(id);
     }
     // 同一 cwd 可能并发时给提示，但不拒绝。
     assert_eq!(warnings, [false, true, true]);

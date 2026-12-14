@@ -523,6 +523,7 @@ pub fn run() {
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,
             gateway_commands::save_gateway_options,
+            gateway_commands::save_gateway_multi_agent_routing,
             gateway_commands::load_gateway_port,
             gateway_commands::save_gateway_port,
             gateway_commands::save_gateway_subagent_model_policy,

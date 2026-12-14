@@ -19,7 +19,8 @@ use codex_plus_core::gateway::key_pool::{self, PoolSnapshot};
 use codex_plus_core::gateway::meta_sync;
 use codex_plus_core::gateway::model_sync;
 use codex_plus_core::gateway::store::{
-    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode, new_client_token,
+    AgentBinding, GatewayGroup, GatewaySettings, GatewayStore, KeyRotationMode,
+    MultiAgentRouting, new_client_token,
 };
 use codex_plus_core::settings::{BackendSettings, RelayProfile, RelayProtocol, SettingsStore};
 use codex_plus_core::tools::ToolId;
@@ -1485,6 +1486,91 @@ pub fn save_gateway_subagent_model_policy(
         Ok(())
     });
     respond("子智能体模型策略已保存。", "保存子智能体模型策略失败", result)
+}
+
+#[tauri::command]
+pub fn save_gateway_multi_agent_routing(
+    routing: MultiAgentRouting,
+) -> CommandResult<Option<GatewayPayload>> {
+    let store = GatewayStore::default();
+    let result = store.load().map(|gateway| gateway.multi_agent_routing).and_then(
+        |previous| {
+            store
+                .update(|gateway| {
+                    if routing.enabled || routing.route_codex_cli_tasks {
+                        let binding = gateway
+                            .active_binding(&ToolId::Codex)
+                            .context("请先接入 Codex++ Gateway，再启用角色模型路由")?;
+                        for (role, group_id) in [
+                            ("协调者", routing.coordinator_group.trim()),
+                            ("执行者", routing.worker_group.trim()),
+                            ("审查者", routing.reviewer_group.trim()),
+                        ] {
+                            let group = gateway
+                                .group(group_id)
+                                .filter(|group| !group.disabled)
+                                .with_context(|| format!("{role}模型组不存在或已停用"))?;
+                            if group.members.is_empty()
+                                || codex_plus_core::gateway::route::model_entry_members(
+                                    gateway,
+                                    binding,
+                                    &group.model_id(),
+                                )
+                                .is_empty()
+                            {
+                                anyhow::bail!("{role}模型组当前没有 Codex 可用成员");
+                            }
+                        }
+                    }
+                    gateway.multi_agent_routing = routing.clone();
+                    Ok(())
+                })
+                .and_then(|saved| {
+                    let home = codex_plus_core::codex_home::default_codex_home_dir();
+                    let state_dir = codex_plus_core::paths::default_app_state_dir();
+                    if let Err(sync_error) =
+                        codex_plus_core::gateway::sync_agent_role_configs(&home, &state_dir, &routing)
+                    {
+                        let rollback = store.update(|gateway| {
+                            if gateway.multi_agent_routing != routing {
+                                anyhow::bail!("角色路由已被另一项设置更改，无法自动回滚");
+                            }
+                            gateway.multi_agent_routing = previous.clone();
+                            Ok(())
+                        });
+                        if let Err(rollback_error) = rollback {
+                            return Err(sync_error.context(format!(
+                                "角色文件同步失败，且 Gateway 回滚失败：{rollback_error:#}"
+                            )));
+                        }
+                        let recovery = codex_plus_core::gateway::sync_agent_role_configs(
+                            &home,
+                            &state_dir,
+                            &routing,
+                        )
+                        .and_then(|()| {
+                            codex_plus_core::gateway::sync_agent_role_configs(
+                                &home,
+                                &state_dir,
+                                &previous,
+                            )
+                        });
+                        if let Err(recovery_error) = recovery {
+                            return Err(sync_error.context(format!(
+                                "Gateway 设置已回滚，但角色文件恢复失败：{recovery_error:#}"
+                            )));
+                        }
+                        return Err(sync_error.context("Gateway 设置已回滚，角色文件没有应用"));
+                    }
+                    Ok(saved)
+                })
+        },
+    );
+    respond(
+        "多智能体角色模型路由已保存。",
+        "保存多智能体角色模型路由失败",
+        result,
+    )
 }
 
 /// 「多家自动切换」开关：多家都有的模型额外列一份按顺序自动切换的入口。改完重写开着的 Agent 配置。

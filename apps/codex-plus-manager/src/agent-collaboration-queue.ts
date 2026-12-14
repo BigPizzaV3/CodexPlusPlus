@@ -12,12 +12,14 @@ export const DEFAULT_MAX_CONCURRENT_TASKS_LIMIT = 4;
 type QueueTask = { agentId: string; status: string };
 
 export type AgentQueueState = {
-  /** 该 Agent 未结束的任务数（运行中 + 排队中）。 */
+  /** 该 Agent 未结束的任务数（运行中 + 待批准 + 排队中）。 */
   active: number;
   /** 正在运行的任务数。 */
   running: number;
   /** 正在排队、尚未启动的任务数。 */
   queued: number;
+  /** 等待用户批准、还没有进入运行队列的任务数。 */
+  awaitingApproval: number;
   /** 每个 Agent 最多排队的任务数。 */
   limit: number;
   /** 该 Agent 的并发上限。 */
@@ -41,14 +43,16 @@ export function agentQueueState(tasks: QueueTask[], agentId: string, maxQueued?:
   const concurrency = positiveInteger(maxConcurrent, DEFAULT_MAX_CONCURRENT_TASKS);
   const own = tasks.filter((task) => task.agentId === agentId);
   const queued = own.filter((task) => task.status === "queued").length;
+  const awaitingApproval = own.filter((task) => task.status === "awaiting_approval").length;
   const running = own.filter((task) => task.status === "running").length;
   return {
-    active: running + queued,
+    active: running + queued + awaitingApproval,
     running,
     queued,
+    awaitingApproval,
     limit,
     concurrency,
     willQueue: queued > 0 || running >= concurrency,
-    full: queued >= limit,
+    full: queued + awaitingApproval >= limit,
   };
 }

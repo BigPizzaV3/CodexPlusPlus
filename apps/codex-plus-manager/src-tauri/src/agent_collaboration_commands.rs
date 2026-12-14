@@ -58,6 +58,23 @@ pub async fn agent_collaboration_request(
                         serde_json::from_value(payload).context("任务参数格式无效")?;
                     Some(store.submit(request)?.id)
                 }
+                "approve" => {
+                    let id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .context("缺少任务 ID")?;
+                    Some(store.approve(id)?.id)
+                }
+                "reject" => {
+                    let id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .context("缺少任务 ID")?;
+                    store.reject(id)?;
+                    None
+                }
                 "cancel" => {
                     let id = payload
                         .get("id")
