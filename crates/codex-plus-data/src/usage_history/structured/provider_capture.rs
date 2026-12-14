@@ -28,24 +28,12 @@ pub fn start_provider_collector(
     home: PathBuf,
     sqlite_home: PathBuf,
     settings_path: PathBuf,
-) -> io::Result<ProviderCollector> {
-    start_provider_collector_with_log(
-        home,
-        sqlite_home,
-        settings_path,
-        codex_plus_core::request_log::request_log_path(),
-    )
-}
-
-fn start_provider_collector_with_log(
-    home: PathBuf,
-    sqlite_home: PathBuf,
-    settings_path: PathBuf,
     request_log: PathBuf,
+    retention: Option<RequestLogCapture>,
 ) -> io::Result<ProviderCollector> {
     let (stop, receiver) = mpsc::channel();
     let thread = std::thread::Builder::new().name("supplier-evidence".into()).spawn(move || {
-        let mut collector = Collector::default();
+        let mut collector = Collector { retention, ..Collector::default() };
         let mut owner = None;
         let mut failed = false;
         let mut last_lock_diagnostic = None;
@@ -54,6 +42,8 @@ fn start_provider_collector_with_log(
                 match acquire(&home, &settings_path) {
                     Ok(lock) => owner = Some(lock),
                     Err(error) => {
+                        // 未获得写锁的实例不能阻止实际采集器轮转。
+                        collector.retention = None;
                         if should_log_lock_error(&error, &mut last_lock_diagnostic, Instant::now()) {
                             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                                 "usage.provider_capture.lock_failed",
@@ -912,7 +902,7 @@ mod lifecycle_tests {
         fs::write(&settings, r#"{"relayProfiles":[]}"#).unwrap();
         fs::write(&request_log, "").unwrap();
         let collector =
-            start_provider_collector_with_log(home.clone(), sqlite, settings.clone(), request_log)
+            start_provider_collector(home.clone(), sqlite, settings.clone(), request_log, None)
                 .unwrap();
         let cache =
             provider_cache::storage_dir(&home, &settings).join("usage-provider-cache.sqlite");
