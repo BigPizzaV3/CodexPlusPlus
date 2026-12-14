@@ -229,6 +229,8 @@ impl State {
 
         let proxy = detect_tunnel_proxy();
         let mut cmd = Command::new(&binary);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -257,13 +259,6 @@ impl State {
             cmd.env("TUNNEL_TOKEN", config.token.trim());
         } else {
             cmd.arg("--url").arg(format!("http://127.0.0.1:{local_port}"));
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
         let mut child = cmd.spawn().with_context(|| format!("无法启动 cloudflared（{}）", binary.display()))?;
