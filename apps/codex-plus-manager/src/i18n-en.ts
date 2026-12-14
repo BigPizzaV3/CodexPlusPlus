@@ -1456,6 +1456,8 @@ export const EN_PLAIN: Record<string, string> = {
   "不发送": "Omit",
   "Responses Lite 支持": "Responses Lite support",
   "明确支持 Lite": "Supports Lite",
+  "纯 API 供应商的受管目录默认使用标准 Responses。": "Managed catalogs for API-only providers use standard Responses by default.",
+  "模型配置尚未保存，请先保存或取消该模型的修改。": "Save or cancel your model changes first.",
   "标准 Responses": "Standard Responses",
   "请先修正当前模型的 JSON 配置。": "Fix the model JSON before changing this option.",
   "保留外部目录的 Lite 声明": "Trust Lite declarations in the external catalog",

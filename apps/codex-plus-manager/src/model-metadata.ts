@@ -314,6 +314,7 @@ export type ActiveImportDraft = {
   originalSlug: string;
   originalWindow: string;
   originalAutoCompact: string;
+  originalDocument: string;
   document: string;
   preview: ImportedModelMetadata | null;
 };
@@ -331,6 +332,7 @@ export function createActiveImportDraft(input: {
     originalSlug: input.rowName.trim(),
     originalWindow: input.window,
     originalAutoCompact: input.autoCompact,
+    originalDocument: input.document ?? "",
     document: input.document ?? "",
     preview: input.preview ?? null,
   };
@@ -374,9 +376,12 @@ export function builtinEntryToImportDocument(
   const contextWindow = entry.context_window ?? entry.max_context_window;
   // 行名剥掉 [1M] 等后缀再写入文档，保留用户的拼写（大小写一致）。
   const rowSlug = rowName?.trim() ? modelSlugFromRowName(rowName) : "";
+  // Lite 由供应商策略决定；模板里的值不是用户显式指定的覆盖。
+  const metadata = { ...entry };
+  delete metadata.use_responses_lite;
   return serializeModelMetadataDocument(
     rowSlug || entry.slug,
-    entry as ModelMetadata,
+    metadata,
     contextWindow ? String(contextWindow) : "",
   );
 }
@@ -743,17 +748,23 @@ export function synchronizeModelMetadataFastSupport(
 /** 只改目标模型的 Lite 声明，保留同一导入文档的其它模型与未知字段。 */
 export function synchronizeModelMetadataLiteSupport(
   source: string, targetSlug: string, mode: "inherit" | "supported" | "unsupported",
+  builtinDocument?: string,
 ): { document: string; preview: ImportedModelMetadata } | null {
   let root: unknown;
   try {
-    root = source.trim() ? JSON.parse(unwrapJsonCompatibleDocument(source))
+    // 窗口/压缩由模型行单独保存，不应将模板的指令和其它能力一并固化。
+    root = source !== builtinDocument && source.trim() ? JSON.parse(unwrapJsonCompatibleDocument(source))
       : { models: [{ slug: modelSlugFromRowName(targetSlug) }] };
   } catch { return null; }
   const matches = documentCandidates(root)?.filter((entry) => slugMatchesIgnoreCase(entry.slug, targetSlug));
   if (!matches || matches.length !== 1) return null;
   if (mode === "inherit") delete matches[0].use_responses_lite;
   else matches[0].use_responses_lite = mode === "supported";
-  const document = JSON.stringify(root, null, 2);
+  // 撤销最后一个覆盖时恢复预填，避免把仅含 slug 的文档保存成空的自定义配置。
+  const restoreBuiltin = mode === "inherit" && builtinDocument && isRecord(root)
+    && Object.keys(root).length === 1 && Array.isArray(root.models) && root.models.length === 1
+    && Object.keys(matches[0]).length === 1;
+  const document = restoreBuiltin ? builtinDocument : JSON.stringify(root, null, 2);
   const parsed = parseModelMetadataDocument(document, targetSlug);
   return parsed.ok ? { document, preview: parsed.value } : null;
 }
