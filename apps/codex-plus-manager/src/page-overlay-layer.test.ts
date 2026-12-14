@@ -25,9 +25,17 @@ test("all built-in and extension pages mount into one native workspace content l
   }
   assert.match(source, /\.\$\{codexPlusPageClass\}\s*\{[^}]*z-index: 2147482000;/);
   assert.match(source, /\.\$\{codexPlusPageClass\}\[data-codex-plus-workspace-page\]\s*\{[^}]*z-index: 1;/);
-  assert.match(source, /:not\(\[data-codex-plus-workspace-page\]\)\) \.codex-plus-rail-peek \{\s*z-index: 2147482003;/);
-  assert.match(source, /html:has\(body > \.\$\{codexPlusPageClass\}:not\(\[data-codex-plus-workspace-page\]\)\) \[data-app-shell-titlebar\] \{\s*visibility: visible !important;\s*z-index: 2147482001 !important;/);
+  assert.match(source, /html\[data-codex-plus-legacy-page-open\] \.codex-plus-rail-peek \{\s*z-index: 2147482003;/);
+  assert.match(source, /html\[data-codex-plus-legacy-page-open\] \[data-app-shell-titlebar\] \{\s*visibility: visible !important;\s*z-index: 2147482001 !important;/);
   assert.doesNotMatch(source, /html\[data-codex-plus-page-open\][^{]*(?:data-radix-popper-content-wrapper|ApplicationMenuTopBar)[^{]*\{[^}]*z-index:/);
+});
+
+test("活动页内的标题栏只恢复原生返回、前进和侧栏开关，不露出会话标题", () => {
+  const active = 'html[data-codex-plus-page-open] [data-app-shell-active-page="true"]';
+  assert.ok(source.includes(`${active} {\n        visibility: hidden !important;`));
+  const header = `${active} [data-app-shell-titlebar]`;
+  assert.ok(source.includes(`${header} :is([data-app-shell-sidebar-history], [data-app-shell-sidebar-trigger]) {\n        visibility: visible !important;`));
+  assert.ok(!source.includes(`${header} {\n        visibility: visible`));
 });
 
 test("native selection styling includes Explore without suppressing registered rail entries", () => {

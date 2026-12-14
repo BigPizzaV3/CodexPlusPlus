@@ -5,6 +5,9 @@
 //! 用户保存模型列表后清掉。后台检查只提示，不自动改用户整理过的列表；用户点「从上游同步」
 //! 先看预览（[`preview_upstream_sync`]），勾选要删、要加的再写入（[`apply_upstream_sync`]）。
 
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
@@ -13,7 +16,61 @@ use serde::Serialize;
 use crate::gateway::accounts;
 use crate::gateway::store::{GatewaySettings, GatewayStore, ProviderPrice};
 use crate::gateway::subscriptions;
-use crate::settings::RelayProfile;
+use crate::settings::{RelayProfile, RelayProtocol};
+
+type PreviewProtocolsKey = (PathBuf, String);
+
+/// 暂存「从上游同步」预览阶段读到的每模型协议覆盖（如 Copilot `supported_endpoints`），
+/// 供紧随其后的 [`apply_upstream_sync`] 持久化写入；按 `(store.path, provider_id)` 隔离。
+fn previewed_model_protocols(
+) -> &'static Mutex<HashMap<PreviewProtocolsKey, BTreeMap<String, RelayProtocol>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PreviewProtocolsKey, BTreeMap<String, RelayProtocol>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_previewed_protocols(
+    store: &GatewayStore,
+    id: &str,
+    protocols: BTreeMap<String, RelayProtocol>,
+) {
+    let mut map = previewed_model_protocols()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (store.path.clone(), id.to_string());
+    if protocols.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, protocols);
+    }
+}
+
+fn take_previewed_protocols(
+    store: &GatewayStore,
+    id: &str,
+) -> Option<BTreeMap<String, RelayProtocol>> {
+    previewed_model_protocols()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(store.path.clone(), id.to_string()))
+}
+
+/// 将上游 `supported_endpoints` 推导出的每模型协议合并进 `existing`：
+/// 同名模型（忽略大小写与 `[1M]` 后缀）若已有用户显式配置则保留不覆盖（#3712）。
+fn merge_discovered_model_protocols(
+    existing: &mut BTreeMap<String, RelayProtocol>,
+    discovered: &BTreeMap<String, RelayProtocol>,
+) {
+    for (model, proto) in discovered {
+        let slug = model_slug(model);
+        let already_set = existing
+            .keys()
+            .any(|known| model_slug(known).eq_ignore_ascii_case(&slug));
+        if !already_set {
+            existing.insert(model.clone(), *proto);
+        }
+    }
+}
 
 /// 上游模型列表和现有列表的差异。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -78,21 +135,36 @@ pub async fn upstream_models_in(
     store: &GatewayStore,
     relay: &RelayProfile,
 ) -> anyhow::Result<Vec<String>> {
+    upstream_models_with_protocols_in(store, relay)
+        .await
+        .map(|(models, _)| models)
+}
+
+async fn upstream_models_with_protocols_in(
+    store: &GatewayStore,
+    relay: &RelayProfile,
+) -> anyhow::Result<(Vec<String>, BTreeMap<String, RelayProtocol>)> {
     if crate::official_login::member_uses_official_login_transport(relay) {
-        return Ok(crate::model_catalog::fetch_relay_profile_model_ids(relay)
-            .await?
-            .0);
+        return Ok((
+            crate::model_catalog::fetch_relay_profile_model_ids(relay)
+                .await?
+                .0,
+            BTreeMap::new(),
+        ));
     }
     // 私有接口订阅（Antigravity、Cursor 等）：地址是请求前才拼的本机适配入口，存下的 Base URL
     // 不能拿来拉 `/models`（#3221）。
     if let Some(kind) = accounts::relay_account_kind(relay)
         && kind.starts_with(subscriptions::KIND_PREFIX)
     {
-        return subscription_models(store, relay, &kind).await;
+        return Ok((
+            subscription_models(store, relay, &kind).await?,
+            BTreeMap::new(),
+        ));
     }
     // 模型列表也按供应商自己的代理设置拉（#2775）。
     let proxy = crate::relay_proxy::proxy_for_relay(relay);
-    let models = match accounts::relay_account_kind(relay).as_deref() {
+    let (models, discovered_protocols) = match accounts::relay_account_kind(relay).as_deref() {
         Some("copilot") => {
             let prepared = accounts::prepare_relay(relay).await?;
             let token = accounts::CopilotToken {
@@ -101,34 +173,44 @@ pub async fn upstream_models_in(
                 api_base: prepared.base_url.trim_end_matches('#').to_string(),
                 sku: accounts::copilot_token_sku(&prepared),
             };
-            accounts::fetch_copilot_models(&token, proxy.as_deref()).await?
+            let parsed = accounts::fetch_copilot_models_outcome(&token, proxy.as_deref()).await?;
+            (parsed.models, parsed.model_protocols)
         }
         Some("grok") => {
             let prepared = accounts::prepare_relay(relay).await?;
-            accounts::grok_models(&prepared.api_key, proxy.as_deref()).await
+            (
+                accounts::grok_models(&prepared.api_key, proxy.as_deref()).await,
+                BTreeMap::new(),
+            )
         }
         Some("chatgpt-api") => {
             let prepared = accounts::prepare_relay(relay).await?;
-            accounts::chatgpt_api_models(
-                &prepared.api_key,
-                &crate::relay_config::default_codex_home_dir(),
-                proxy.as_deref(),
+            (
+                accounts::chatgpt_api_models(
+                    &prepared.api_key,
+                    &crate::relay_config::default_codex_home_dir(),
+                    proxy.as_deref(),
+                )
+                .await,
+                BTreeMap::new(),
             )
-            .await
         }
-        _ => match crate::gateway::opencode::plan_of(&relay.base_url) {
-            Some(plan) => crate::gateway::opencode::catalog_models(plan).await?,
-            None => {
-                crate::model_catalog::fetch_relay_profile_model_ids(relay)
-                    .await?
-                    .0
-            }
-        },
+        _ => {
+            let models = match crate::gateway::opencode::plan_of(&relay.base_url) {
+                Some(plan) => crate::gateway::opencode::catalog_models(plan).await?,
+                None => {
+                    crate::model_catalog::fetch_relay_profile_model_ids(relay)
+                        .await?
+                        .0
+                }
+            };
+            (models, BTreeMap::new())
+        }
     };
     if models.is_empty() {
         bail!("上游没有返回模型");
     }
-    Ok(models)
+    Ok((models, discovered_protocols))
 }
 
 /// 订阅账号的模型：按本机适配入口的流程读最新凭据、快过期时刷新并写回，再照实调这家订阅自己的
@@ -185,7 +267,7 @@ async fn check_provider_tracking(
         .provider(id)
         .map(|provider| provider.relay.clone())
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
-    let fetched = upstream_models_in(store, &relay).await;
+    let fetched = upstream_models_with_protocols_in(store, &relay).await;
     // 上游声明的思考档位：只有通用 `/models` 的供应商有；模型列表拉成功了才顺带读。
     let declared = if fetched.is_ok() {
         crate::gateway::meta_sync::upstream_model_metas(&relay)
@@ -219,7 +301,13 @@ async fn check_provider_tracking(
             }
             None => {}
         }
-        Ok(fetched.map(|upstream| {
+        Ok(fetched.map(|(upstream, discovered_protocols)| {
+            if !discovered_protocols.is_empty() {
+                merge_discovered_model_protocols(
+                    &mut provider.relay.model_protocols,
+                    &discovered_protocols,
+                );
+            }
             let diff = diff_models(
                 &crate::gateway::route::relay_models(&provider.relay),
                 &upstream,
@@ -354,6 +442,7 @@ fn apply_model_changes(
     provider.auto_compact.models.retain(|name, _| !gone(name));
     provider.upstream_meta.retain_models(|name| !gone(name));
     provider.relay.model_metadata = prune_model_metadata(&provider.relay.model_metadata, &gone);
+    provider.relay.model_protocols.retain(|name, _| !gone(name));
     provider.upstream_new.clear();
     provider.upstream_gone.clear();
     Ok(ModelChanges { added, removed })
@@ -367,6 +456,7 @@ pub fn apply_upstream_sync(
     remove: &[String],
     add: &[String],
 ) -> anyhow::Result<(GatewaySettings, ModelChanges)> {
+    let previewed_protocols = take_previewed_protocols(store, id);
     store.update(|gateway| {
         let Some(provider) = gateway
             .providers
@@ -376,7 +466,17 @@ pub fn apply_upstream_sync(
             bail!("供应商不存在：{id}");
         };
         crate::gateway::codex_link::ensure_unlinked(provider)?;
-        apply_model_changes(provider, remove, add)
+        let changes = apply_model_changes(provider, remove, add)?;
+        if let Some(discovered) = previewed_protocols.as_ref() {
+            let active = crate::gateway::route::relay_models(&provider.relay);
+            let applicable: BTreeMap<String, RelayProtocol> = discovered
+                .iter()
+                .filter(|(model, _)| has_model(&active, model))
+                .map(|(model, proto)| (model.clone(), *proto))
+                .collect();
+            merge_discovered_model_protocols(&mut provider.relay.model_protocols, &applicable);
+        }
+        Ok(changes)
     })
 }
 
@@ -454,7 +554,8 @@ pub async fn preview_provider_models(
         .provider(id)
         .map(|provider| provider.relay.clone())
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
-    let upstream = upstream_models_in(store, &relay).await?;
+    let (upstream, discovered_protocols) = upstream_models_with_protocols_in(store, &relay).await?;
+    store_previewed_protocols(store, id, discovered_protocols);
     preview_upstream_sync(store, id, &upstream)
 }
 

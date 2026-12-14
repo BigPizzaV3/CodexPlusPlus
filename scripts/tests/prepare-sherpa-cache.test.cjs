@@ -22,7 +22,7 @@ async function fixture(t) {
   return { root, target, cache, temporary, run: () => prepareSherpaCache(target, temporary) };
 }
 
-for (const platform of ["win-x64-static-MT-Release", "linux-x64-static"]) {
+for (const platform of ["win-x64-static-MT-Release", "linux-x64-static", "osx-x64-static", "osx-arm64-static"]) {
   for (const missing of [null, "sherpa-onnx-c-api", "onnxruntime"]) {
     test(`${platform}: ${missing ? `quarantines missing ${missing}` : "keeps a complete package"}`, async t => {
       const f = await fixture(t);
@@ -106,6 +106,18 @@ test("the CLI honors the target and runner temporary directories", async t => {
   assert.equal(fs.existsSync(path.join(cache, stem)), false);
   assert.equal(fs.existsSync(f.target), false);
   assert.equal(fs.readdirSync(f.temporary).length, 1);
+});
+
+test("macOS universal builds validate the cache and refresh both targets before linking", () => {
+  const workflow = fs.readFileSync(path.join(__dirname, "../../.github/workflows/pr-build.yml"), "utf8");
+  const job = workflow.split("  macos-dmg:")[1].split(/\n  [a-z][\w-]*:/)[0];
+  const cache = job.indexOf("- name: Cache Rust dependencies");
+  const prepare = job.indexOf("- name: Check sherpa-onnx prebuilt cache");
+  const build = job.indexOf("- name: Build universal macOS DMG");
+  assert.ok(cache >= 0 && prepare > cache && build > prepare);
+  const step = job.slice(prepare, build);
+  assert.match(step, /node scripts\/prepare-sherpa-cache\.mjs/);
+  assert.match(step, /for target in x86_64-apple-darwin aarch64-apple-darwin; do\s+cargo clean --release --package sherpa-onnx-sys --target "\$target"/);
 });
 
 test("both CI jobs repair caches and invalidate build scripts before Rust tests", () => {

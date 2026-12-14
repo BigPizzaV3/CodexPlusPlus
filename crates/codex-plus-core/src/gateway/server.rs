@@ -1402,13 +1402,14 @@ async fn write_native(
     let mut observer = AnthropicSseObserver::default();
     let mut chunks = upstream.bytes_stream();
     let mut failure = None;
+    let idle_timeout = crate::launcher::upstream_stream_idle_timeout();
     use futures_util::StreamExt;
     while let Some(next) = tokio::select! {
         chunk = chunks.next() => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
-        _ = tokio::time::sleep(crate::launcher::UPSTREAM_STREAM_IDLE) => {
+        _ = tokio::time::sleep(idle_timeout) => {
             Some(Err(format!(
                 "上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发",
-                crate::launcher::UPSTREAM_STREAM_IDLE.as_secs()
+                idle_timeout.as_secs()
             )))
         }
         // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，

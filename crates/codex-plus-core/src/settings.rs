@@ -539,10 +539,31 @@ impl Default for RelayProfile {
     }
 }
 
+/// GitHub Copilot 订阅下默认仅开放 `/responses` 端点的已知模型系列兜底规则（#3410、#3712）：
+/// - GPT-6 及以上系列（`gpt-6`、`gpt-6-*`、`gpt-6.*`、`gpt-7*` 等）
+/// - `grok-4.7` 及其变体（`grok-4.7-*`）
+///
+/// 实际优先使用同步自上游 `supported_endpoints` 或用户显式配置的 `model_protocols`。
+pub(crate) fn is_copilot_responses_only_model(normalized: &str) -> bool {
+    if let Some(rest) = normalized.strip_prefix("gpt-") {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let tail = &rest[digits_len..];
+            if (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
+                && let Ok(major) = rest[..digits_len].parse::<u32>()
+                && major >= 6
+            {
+                return true;
+            }
+        }
+    }
+    normalized == "grok-4.7" || normalized.starts_with("grok-4.7-")
+}
+
 impl RelayProfile {
-    /// 按模型解析实际使用的上游协议（#3410）：
-    /// 1. 优先命中 `model_protocols` 中的显式覆盖（忽略 `[1M]` 等窗口后缀与大小写）；
-    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的模型自动走 `RelayProtocol::Responses`；
+    /// 按模型解析实际使用的上游协议（#3410、#3712）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（含从 Copilot `supported_endpoints` 同步的结果，忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的系列自动走 `RelayProtocol::Responses`；
     /// 3. 其余回退供应商级默认 `self.protocol`。
     pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
         let normalized = model
@@ -563,17 +584,9 @@ impl RelayProfile {
             }) {
                 return *proto;
             }
-            // GitHub Copilot 订阅中以下模型仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            // GitHub Copilot 订阅中 GPT-6+ 及 grok-4.7 系列仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
             if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
-                && matches!(
-                    normalized.as_str(),
-                    "gpt-6-sol"
-                        | "gpt-6.1-sol"
-                        | "gpt-6.1-terra"
-                        | "gpt-6-astra"
-                        | "gpt-6.2-astra"
-                        | "grok-4.7"
-                )
+                && is_copilot_responses_only_model(&normalized)
             {
                 return RelayProtocol::Responses;
             }
@@ -1396,10 +1409,22 @@ pub struct BackendSettings {
     pub chatgpt_compat_email: String,
     /// 模型请求等上游响应头的上限（秒，#3130 / #3637）：
     /// - `None`（未设置 / `null`）：沿用内置默认（流式 120s、非流式/压缩/图片 600s），保持多供应商故障转移行为；
-    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求，仍保留 5s 底层建连兜底）；
+    /// - `Some(0)`：关闭模型请求响应头等待超时（覆盖流式与非流式模型请求）；经本地协议代理或网关转发的模型请求，其建连阶段由 `upstreamConnectTimeoutSecs` 单独控制，默认 5s、设为 0 可关闭；
     /// - `Some(secs)`（正数）：按 `120..=86400` 夹取并同时作用于流式与非流式模型请求。
     #[serde(rename = "upstreamStreamHeaderTimeoutSecs", default)]
     pub upstream_stream_header_timeout_secs: Option<u64>,
+    /// 经本地协议代理或网关转发的模型请求的上游 TCP/TLS 建连超时（秒）：0 表示不单独限制连接阶段，仍受响应头超时约束；不影响模型列表、余额等辅助请求。
+    #[serde(
+        rename = "upstreamConnectTimeoutSecs",
+        default = "default_upstream_connect_timeout_secs"
+    )]
+    pub upstream_connect_timeout_secs: u64,
+    /// 流式响应相邻数据块之间的最长等待（秒）。
+    #[serde(
+        rename = "upstreamStreamIdleTimeoutSecs",
+        default = "default_upstream_stream_idle_timeout_secs"
+    )]
+    pub upstream_stream_idle_timeout_secs: u64,
     /// 当前 Codex 原生 auth 的显式选择；None 表示旧版本未设置，Some(None) 表示明确不登录。
     #[serde(rename = "nativeAuthSelection", default)]
     pub native_auth_selection: Option<NativeAuthSelection>,
@@ -1868,20 +1893,27 @@ pub struct BackendSettings {
     /// 上游明确额度耗尽或登录失效时不重试（#3229）。
     #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 与关闭开关等价。
+    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，但累计退避等待固定最多 120 秒。
     #[serde(
         rename = "protocolProxyAutoRetryMaxAttempts",
         default = "default_protocol_proxy_auto_retry_max_attempts"
     )]
     pub protocol_proxy_auto_retry_max_attempts: u32,
-    /// 首次重试等待秒数；之后按 2 倍指数退避，单次上限 30 秒。
+    /// 旧配置里 `protocolProxyAutoRetryMaxAttempts: 0` 曾表示不重试。
+    /// 语义版本缺失时保留这个旧行为；新版本设置中的 0 表示不限次数。
+    #[serde(
+        rename = "protocolProxyAutoRetryAttemptsVersion",
+        default
+    )]
+    pub protocol_proxy_auto_retry_attempts_version: u32,
+    /// 首次重试退避基准；之后按 2 倍指数增长并加入 50%~100% 随机抖动，单次上限 30 秒。
     #[serde(
         rename = "protocolProxyAutoRetryIntervalSeconds",
         default = "default_protocol_proxy_auto_retry_interval_seconds"
     )]
     pub protocol_proxy_auto_retry_interval_seconds: u64,
     /// 上游直接返回这些 HTTP 状态码时由代理退避重发（Retry-After 优先），
-    /// 与重试次数、总等待预算共用。默认空列表：HTTP 错误一律直接交给 Codex，
+    /// 与重试次数和固定 120 秒累计退避上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
     /// 需要的用户自行加入 429 等（issue #2653）。
     #[serde(
         rename = "protocolProxyAutoRetryStatusCodes",
@@ -1960,6 +1992,8 @@ impl Default for BackendSettings {
             chatgpt_compat_username: String::new(),
             chatgpt_compat_email: String::new(),
             upstream_stream_header_timeout_secs: None,
+            upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
+            upstream_stream_idle_timeout_secs: default_upstream_stream_idle_timeout_secs(),
             native_auth_selection: None,
             provider_sync_saved_providers: Vec::new(),
             provider_sync_manual_providers: Vec::new(),
@@ -2092,6 +2126,8 @@ impl Default for BackendSettings {
             protocol_proxy_auto_retry: false,
             protocol_proxy_auto_retry_max_attempts:
                 default_protocol_proxy_auto_retry_max_attempts(),
+            protocol_proxy_auto_retry_attempts_version:
+                PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION,
             protocol_proxy_auto_retry_interval_seconds:
                 default_protocol_proxy_auto_retry_interval_seconds(),
             protocol_proxy_auto_retry_status_codes:
@@ -2622,6 +2658,10 @@ pub fn default_protocol_proxy_auto_retry_max_attempts() -> u32 {
     5
 }
 
+/// `protocolProxyAutoRetryMaxAttempts` 的当前语义版本。版本 0 / 缺失表示旧配置，
+/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍固定封顶 120 秒）。
+pub const PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION: u32 = 1;
+
 pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
     value.min(20)
 }
@@ -2752,6 +2792,35 @@ pub fn clamp_upstream_header_timeout_secs(secs: u64) -> u64 {
             MAX_UPSTREAM_HEADER_TIMEOUT_SECS,
         )
     }
+}
+
+pub fn default_upstream_connect_timeout_secs() -> u64 {
+    5
+}
+
+pub fn clamp_upstream_connect_timeout_secs(secs: u64) -> u64 {
+    secs.min(300)
+}
+
+fn upstream_connect_timeout_from_secs(secs: u64) -> Option<std::time::Duration> {
+    let secs = clamp_upstream_connect_timeout_secs(secs);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+pub fn configured_upstream_connect_timeout() -> Option<std::time::Duration> {
+    let secs = SettingsStore::default()
+        .load()
+        .unwrap_or_default()
+        .upstream_connect_timeout_secs;
+    upstream_connect_timeout_from_secs(secs)
+}
+
+pub fn default_upstream_stream_idle_timeout_secs() -> u64 {
+    300
+}
+
+pub fn clamp_upstream_stream_idle_timeout_secs(secs: u64) -> u64 {
+    secs.clamp(30, 3_600)
 }
 
 pub fn default_relay_profiles() -> Vec<RelayProfile> {
@@ -3255,6 +3324,8 @@ impl SettingsStore {
         }
         let mut raw = self.load_raw_object()?;
         let mut settings = committed_retention_settings(&raw)?;
+        // 来源和清理策略只写自己的字段；返回的配置仍按新版重试语义解释。
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         let previous_rules = settings.session_source_rules.clone();
         edit(&mut settings)?;
         validate_session_source_rules(&settings.session_source_rules)?;
@@ -3283,6 +3354,7 @@ impl SettingsStore {
                 self.path.display()
             )
         })?;
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         if !settings.session_retention_policies.is_empty() {
             #[derive(Deserialize)]
             struct Receipt<'a> {
@@ -3486,6 +3558,11 @@ impl SettingsStore {
 
         serialize_settings_bounded(&payload)?;
         let mut raw = self.load_raw_object()?;
+        // 先迁移已落盘的旧语义，再合并本次显式用户改动：这样旧文件中
+        // `enabled=true + attempts=0` 不会在升级后静默变成无限重试，
+        // 同一次更新里用户主动再次打开时则按新语义生效。
+        migrate_protocol_proxy_auto_retry_attempts_raw(&mut raw);
+        raw.remove("protocolProxyAutoRetryTotalBudgetSeconds");
         let original_raw = raw.clone();
         let existing_profile_count = raw
             .get("relayProfiles")
@@ -3883,6 +3960,21 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
                 Value::from(clamp_upstream_header_timeout_secs(secs)),
             );
         }
+    }
+    if let Some(value) = source.get("upstreamConnectTimeoutSecs").and_then(Value::as_u64) {
+        target.insert(
+            "upstreamConnectTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_connect_timeout_secs(value)),
+        );
+    }
+    if let Some(value) = source
+        .get("upstreamStreamIdleTimeoutSecs")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "upstreamStreamIdleTimeoutSecs".to_string(),
+            Value::from(clamp_upstream_stream_idle_timeout_secs(value)),
+        );
     }
     if let Some(value) = source.get("enhancementsEnabled").and_then(Value::as_bool) {
         target.insert("enhancementsEnabled".to_string(), Value::Bool(value));
@@ -4662,6 +4754,8 @@ fn preserve_unknown_settings_fields(
         "codexAppPluginAutoExpand",
         "codexAppSessionShare",
         "computerUseGuardEnabled",
+        // 旧版曾暴露可配置累计等待预算；现在由代理固定封顶，保存时清理旧键。
+        "protocolProxyAutoRetryTotalBudgetSeconds",
     ]
     .into_iter()
     .chain(LEGACY_PET_WIDGET_KEYS)
@@ -4675,6 +4769,7 @@ fn preserve_unknown_settings_fields(
     Ok(())
 }
 fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
+    migrate_protocol_proxy_auto_retry_attempts(&mut settings);
     settings.usage_history_storage_mib = settings.usage_history_storage_mib.clamp(
         USAGE_HISTORY_MIN_STORAGE_MIB,
         USAGE_HISTORY_MAX_STORAGE_MIB,
@@ -4821,11 +4916,54 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
     settings.upstream_stream_header_timeout_secs = settings
         .upstream_stream_header_timeout_secs
         .map(clamp_upstream_header_timeout_secs);
+    settings.upstream_connect_timeout_secs =
+        clamp_upstream_connect_timeout_secs(settings.upstream_connect_timeout_secs);
+    settings.upstream_stream_idle_timeout_secs =
+        clamp_upstream_stream_idle_timeout_secs(settings.upstream_stream_idle_timeout_secs);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；
     // 其它工具的分片原样保留。放在函数末尾，所有 load / save / update 路径
     // 都会经过，两边不会漂移。
     settings.sync_tool_shards();
     settings
+}
+
+fn migrate_protocol_proxy_auto_retry_attempts(settings: &mut BackendSettings) {
+    if settings.protocol_proxy_auto_retry_attempts_version
+        >= PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+    {
+        return;
+    }
+    // 旧版中 0 次重试等同于关闭；新版 0 才表示不限次数。
+    if settings.protocol_proxy_auto_retry && settings.protocol_proxy_auto_retry_max_attempts == 0 {
+        settings.protocol_proxy_auto_retry = false;
+    }
+    settings.protocol_proxy_auto_retry_attempts_version =
+        PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION;
+}
+
+fn migrate_protocol_proxy_auto_retry_attempts_raw(raw: &mut Map<String, Value>) {
+    let version = raw
+        .get("protocolProxyAutoRetryAttemptsVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if version >= u64::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION) {
+        return;
+    }
+    let retry_enabled = raw
+        .get("protocolProxyAutoRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attempts = raw
+        .get("protocolProxyAutoRetryMaxAttempts")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| u64::from(default_protocol_proxy_auto_retry_max_attempts()));
+    if retry_enabled && attempts == 0 {
+        raw.insert("protocolProxyAutoRetry".to_string(), Value::Bool(false));
+    }
+    raw.insert(
+        "protocolProxyAutoRetryAttemptsVersion".to_string(),
+        Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION),
+    );
 }
 
 fn split_context_config_sections(config: &str) -> (String, String) {
@@ -5020,6 +5158,149 @@ fn temp_path_for(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_and_upstream_timeout_settings_default_clamp_and_round_trip() {
+        let defaults = BackendSettings::default();
+        assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
+        assert_eq!(
+            defaults.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        assert_eq!(defaults.upstream_connect_timeout_secs, 5);
+        assert_eq!(defaults.upstream_stream_idle_timeout_secs, 300);
+        assert_eq!(upstream_connect_timeout_from_secs(0), None);
+        assert_eq!(
+            upstream_connect_timeout_from_secs(5),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            upstream_connect_timeout_from_secs(500),
+            Some(std::time::Duration::from_secs(300))
+        );
+
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        for key in [
+            "protocolProxyAutoRetryAttemptsVersion",
+            "upstreamConnectTimeoutSecs",
+            "upstreamStreamIdleTimeoutSecs",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: BackendSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.protocol_proxy_auto_retry_attempts_version, 0);
+        assert_eq!(legacy.upstream_connect_timeout_secs, 5);
+        assert_eq!(legacy.upstream_stream_idle_timeout_secs, 300);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 0,
+                "upstreamConnectTimeoutSecs": 0,
+                "upstreamStreamIdleTimeoutSecs": 36_000,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(
+            updated.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        assert_eq!(updated.upstream_connect_timeout_secs, 0);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 3_600);
+
+        let updated = store
+            .update(json!({
+                "protocolProxyAutoRetryMaxAttempts": 99,
+                "upstreamConnectTimeoutSecs": 500,
+                "upstreamStreamIdleTimeoutSecs": 1,
+            }))
+            .unwrap();
+        assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 20);
+        assert_eq!(updated.upstream_connect_timeout_secs, 300);
+        assert_eq!(updated.upstream_stream_idle_timeout_secs, 30);
+        let stored = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!stored.contains("protocolProxyAutoRetryTotalBudgetSeconds"));
+    }
+
+    #[test]
+    fn legacy_zero_attempt_retry_migrates_off_but_new_zero_remains_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut old = serde_json::to_value(BackendSettings::default()).unwrap();
+        let raw = old.as_object_mut().unwrap();
+        raw.remove("protocolProxyAutoRetryAttemptsVersion");
+        raw.insert("protocolProxyAutoRetry".into(), Value::Bool(true));
+        raw.insert("protocolProxyAutoRetryMaxAttempts".into(), Value::from(0));
+        raw.insert("protocolProxyAutoRetryTotalBudgetSeconds".into(), Value::from(0));
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(!loaded.protocol_proxy_auto_retry);
+        assert_eq!(
+            loaded.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+        // 仅保存会话规则不能顺带改写重试开关、版本或旧预算字段。
+        let (returned, _) = store
+            .save_session_source_rules_and_sync_retention(loaded.session_source_rules.clone(), None)
+            .unwrap();
+        assert!(!returned.protocol_proxy_auto_retry);
+        let retained: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for key in [
+            "protocolProxyAutoRetry",
+            "protocolProxyAutoRetryMaxAttempts",
+            "protocolProxyAutoRetryAttemptsVersion",
+            "protocolProxyAutoRetryTotalBudgetSeconds",
+        ] {
+            assert_eq!(retained.get(key), old.get(key), "{key}");
+        }
+        // 普通部分更新会先把旧语义落盘，且清除已废弃的可配置预算键。
+        let migrated = store.update(json!({ "providerSyncEnabled": false })).unwrap();
+        assert!(!migrated.protocol_proxy_auto_retry);
+        let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored.get("protocolProxyAutoRetryAttemptsVersion"),
+            Some(&Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION))
+        );
+        assert_eq!(stored.get("protocolProxyAutoRetry"), Some(&Value::Bool(false)));
+        assert!(stored.get("protocolProxyAutoRetryTotalBudgetSeconds").is_none());
+
+        // 整份表单保存走 prepare_save_bytes，也必须迁移旧语义并删除废弃预算键。
+        let save_path = dir.path().join("save-settings.json");
+        let save_store = SettingsStore::new(save_path.clone());
+        let mut old_for_save = serde_json::to_value(BackendSettings::default()).unwrap();
+        let raw = old_for_save.as_object_mut().unwrap();
+        raw.remove("protocolProxyAutoRetryAttemptsVersion");
+        raw.insert("protocolProxyAutoRetry".into(), Value::Bool(true));
+        raw.insert("protocolProxyAutoRetryMaxAttempts".into(), Value::from(0));
+        raw.insert("protocolProxyAutoRetryTotalBudgetSeconds".into(), Value::from(0));
+        fs::write(&save_path, serde_json::to_vec(&old_for_save).unwrap()).unwrap();
+        let loaded_for_save = save_store.load().unwrap();
+        save_store.save(&loaded_for_save).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&save_path).unwrap()).unwrap();
+        assert_eq!(saved.get("protocolProxyAutoRetry"), Some(&Value::Bool(false)));
+        assert_eq!(
+            saved.get("protocolProxyAutoRetryAttemptsVersion"),
+            Some(&Value::from(PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION))
+        );
+        assert!(saved.get("protocolProxyAutoRetryTotalBudgetSeconds").is_none());
+
+        // 用户明确重新开启并把次数设为 0 后，新语义允许不限次数。
+        let explicitly_enabled = store
+            .update(json!({
+                "protocolProxyAutoRetry": true,
+                "protocolProxyAutoRetryMaxAttempts": 0,
+            }))
+            .unwrap();
+        assert!(explicitly_enabled.protocol_proxy_auto_retry);
+        assert_eq!(explicitly_enabled.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(
+            explicitly_enabled.protocol_proxy_auto_retry_attempts_version,
+            PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
+        );
+    }
 
     #[test]
     fn usage_history_enabled_reads_current_settings_and_retains_validation() {

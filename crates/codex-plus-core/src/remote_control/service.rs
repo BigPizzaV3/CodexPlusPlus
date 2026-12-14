@@ -646,6 +646,9 @@ impl RemoteService {
         );
         let mut params = serde_json::Map::new();
         params.insert("op".into(), json!(op));
+        if matches!(op, "create" | "update") && body.get("createProject").and_then(Value::as_bool) == Some(true) {
+            params.insert("createProject".into(), json!(true));
+        }
         for (key, max_len) in [
             ("id", 128usize),
             ("name", 200),

@@ -1426,9 +1426,17 @@
       ["toggle-others", codexPlusGatewayPageState.showOthers ? "隐藏其他 Agent 的供应商" : "显示其他 Agent 的供应商"],
     ];
     const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
+    const { active } = codexPlusProviderUnifiedItems();
+    // 直连纯官方账号时，下方供应商列表已直接选定官方账号，不再重复展示「Codex 登录身份」。
+    const showLoginIdentity = !(
+      state.settings?.relayProfilesEnabled
+      && !aggregate
+      && active.officialDirect
+      && !codexPlusGatewayPageState.login?.localLogin
+    );
     const connection = [
       aggregate && gatewayMode && codexPlusGatewayPageState.payload ? renderCodexPlusGatewayDefaultModel(model, busy) : "",
-      renderCodexPlusLoginIdentity(),
+      showLoginIdentity ? renderCodexPlusLoginIdentity() : "",
     ].filter(Boolean).join("");
     const hint = !aggregate && gatewayMode
       ? "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。"

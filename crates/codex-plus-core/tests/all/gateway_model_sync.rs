@@ -446,3 +446,258 @@ async fn copilot_sync_explains_picker_disabled_and_http_errors() {
         "HTTP 错误应直接透出状态码：{text}"
     );
 }
+
+#[test]
+fn copilot_protocol_for_model_matches_gpt6_plus_series_and_explicit_overrides() {
+    use codex_plus_core::gateway::accounts::{CopilotToken, copilot_relay};
+    use codex_plus_core::settings::{RelayProfile, RelayProtocol};
+
+    let token = CopilotToken {
+        token: "tid=mock".into(),
+        expires_at_ms: 0,
+        api_base: "https://api.individual.githubcopilot.com".into(),
+        sku: "monthly_subscriber_quota".into(),
+    };
+    let mut relay = copilot_relay("octo", "gho_x", &token, &["gpt-6.3-astra".into()]);
+
+    // GPT-6 及以上系列（含新版本与窗口后缀）与 grok-4.7 自动路由到 /responses
+    for model in [
+        "gpt-6-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "gpt-6.4-astra[1M]",
+        "GPT-6.3-Astra",
+        "gpt-7-sol",
+        "gpt-7.1-astra",
+        "grok-4.7",
+        "grok-4.7-fast",
+    ] {
+        assert_eq!(
+            relay.protocol_for_model(model),
+            RelayProtocol::Responses,
+            "Copilot 下 {model} 应走 Responses"
+        );
+    }
+
+    // 既有默认走 /chat/completions 的模型不受影响
+    for model in ["gpt-5.5", "gpt-4.1", "claude-sonnet-5.5", "gemini-4-pro", "grok-4.6"] {
+        assert_eq!(
+            relay.protocol_for_model(model),
+            RelayProtocol::ChatCompletions,
+            "Copilot 下 {model} 应保持默认 ChatCompletions"
+        );
+    }
+
+    // 显式 model_protocols 优先于内置规则
+    relay
+        .model_protocols
+        .insert("gpt-6.3-astra".into(), RelayProtocol::ChatCompletions);
+    relay
+        .model_protocols
+        .insert("custom-next-model".into(), RelayProtocol::Responses);
+    assert_eq!(
+        relay.protocol_for_model("gpt-6.3-astra"),
+        RelayProtocol::ChatCompletions
+    );
+    assert_eq!(
+        relay.protocol_for_model("custom-next-model[1M]"),
+        RelayProtocol::Responses
+    );
+
+    // 非 Copilot 普通供应商不受 Copilot 系列规则影响
+    let plain = RelayProfile {
+        protocol: RelayProtocol::ChatCompletions,
+        ..RelayProfile::default()
+    };
+    assert_eq!(
+        plain.protocol_for_model("gpt-6.3-astra"),
+        RelayProtocol::ChatCompletions
+    );
+}
+
+#[tokio::test]
+async fn copilot_sync_records_supported_endpoints_protocols_and_preserves_user_overrides() {
+    use codex_plus_core::gateway::model_sync::{
+        apply_upstream_sync, check_provider, preview_provider_models,
+    };
+    use codex_plus_core::settings::RelayProtocol;
+
+    let body = serde_json::json!({
+        "data": [
+            {
+                "id": "gpt-6.3-astra",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" },
+                "supported_endpoints": ["/responses"]
+            },
+            {
+                "id": "future-brand-new-model",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" },
+                "supported_endpoints": ["/v1/responses/"]
+            },
+            {
+                "id": "claude-only-messages",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" },
+                "supported_endpoints": ["/messages"]
+            },
+            {
+                "id": "claude-sonnet-5.5",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" },
+                "supported_endpoints": ["/chat/completions", "/v1/messages"]
+            },
+            {
+                "id": "gpt-6.9-chat-only",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" },
+                "supported_endpoints": ["/chat/completions"]
+            },
+            {
+                "id": "user-overridden-model",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" },
+                "supported_endpoints": ["/responses"]
+            }
+        ]
+    })
+    .to_string();
+
+    // 路径 1：check_provider 自动检查时同步上游 supported_endpoints，且不覆盖用户已有配置
+    let base = spawn_mock_models_server("200 OK", body.clone()).await;
+    let (_temp, store, id) = setup_copilot_provider("monthly_subscriber_quota", &base);
+    store
+        .update(|gateway| {
+            let provider = gateway
+                .providers
+                .iter_mut()
+                .find(|p| p.relay.id == id)
+                .unwrap();
+            provider.relay.model_protocols.insert(
+                "user-overridden-model".into(),
+                RelayProtocol::ChatCompletions,
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    check_provider(&store, &id).await.unwrap();
+    let saved = store.load().unwrap();
+    let relay = &saved.provider(&id).unwrap().relay;
+    assert_eq!(
+        relay.protocol_for_model("future-brand-new-model"),
+        RelayProtocol::Responses,
+        "上游仅声明 /v1/responses/ 的未知新模型应自动记录为 Responses"
+    );
+    assert_eq!(
+        relay.protocol_for_model("claude-only-messages"),
+        RelayProtocol::AnthropicMessages,
+        "上游仅声明 /messages 的模型应自动记录为 AnthropicMessages"
+    );
+    assert_eq!(
+        relay.protocol_for_model("claude-sonnet-5.5"),
+        RelayProtocol::ChatCompletions
+    );
+    assert!(
+        !relay.model_protocols.contains_key("claude-sonnet-5.5"),
+        "支持 /chat/completions 的普通模型不写入冗余 model_protocols"
+    );
+    assert_eq!(
+        relay.protocol_for_model("gpt-6.9-chat-only"),
+        RelayProtocol::ChatCompletions,
+        "上游明确仅声明 /chat/completions 的 GPT-6 模型应显式记录 ChatCompletions，避免系列兜底误判"
+    );
+    assert_eq!(
+        relay.protocol_for_model("user-overridden-model"),
+        RelayProtocol::ChatCompletions,
+        "用户已显式配置的 model_protocols 不应被同步覆盖"
+    );
+
+    // 路径 2：preview_provider_models + apply_upstream_sync 交互式同步也能持久化 supported_endpoints
+    let base2 = spawn_mock_models_server("200 OK", body).await;
+    let (_temp2, store2, id2) = setup_copilot_provider("monthly_subscriber_quota", &base2);
+    let preview = preview_provider_models(&store2, &id2).await.unwrap();
+    assert!(preview.added.iter().any(|m| m == "future-brand-new-model"));
+    apply_upstream_sync(
+        &store2,
+        &id2,
+        &[],
+        &[
+            "future-brand-new-model".into(),
+            "gpt-6.9-chat-only".into(),
+        ],
+    )
+    .unwrap();
+    let saved2 = store2.load().unwrap();
+    let relay2 = &saved2.provider(&id2).unwrap().relay;
+    assert_eq!(
+        relay2.protocol_for_model("future-brand-new-model"),
+        RelayProtocol::Responses,
+        "交互式同步应用后应持久化上游 supported_endpoints 协议"
+    );
+    assert_eq!(
+        relay2.protocol_for_model("gpt-6.9-chat-only"),
+        RelayProtocol::ChatCompletions
+    );
+}
+
+#[test]
+fn update_provider_preserves_model_protocols() {
+    use codex_plus_core::gateway::apply::{ProviderInput, create_provider, update_provider};
+    use codex_plus_core::settings::RelayProtocol;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let input = ProviderInput {
+        name: "My Relay".into(),
+        base_url: "https://relay.example/v1".into(),
+        keys: vec!["sk-test".into()],
+        protocol: RelayProtocol::ChatCompletions,
+        model: "gpt-6.3-astra".into(),
+        model_list: "gpt-6.3-astra\nclaude-sonnet-5.5".into(),
+        ..ProviderInput::default()
+    };
+    let (_, id) = create_provider(&store, &input, "manual", None).unwrap();
+    store
+        .update(|gateway| {
+            let provider = gateway
+                .providers
+                .iter_mut()
+                .find(|p| p.relay.id == id)
+                .unwrap();
+            provider
+                .relay
+                .model_protocols
+                .insert("gpt-6.3-astra".into(), RelayProtocol::Responses);
+            Ok(())
+        })
+        .unwrap();
+
+    let mut edited = input;
+    edited.name = "My Relay Renamed".into();
+    let updated = update_provider(&store, &id, &edited).unwrap();
+    assert_eq!(
+        updated
+            .provider(&id)
+            .unwrap()
+            .relay
+            .model_protocols
+            .get("gpt-6.3-astra")
+            .copied(),
+        Some(RelayProtocol::Responses),
+        "update_provider 返回的内存状态也不应清空已有 model_protocols"
+    );
+
+    let saved = store.load().unwrap();
+    let relay = &saved.provider(&id).unwrap().relay;
+    assert_eq!(relay.name, "My Relay Renamed");
+    assert_eq!(
+        relay.model_protocols.get("gpt-6.3-astra").copied(),
+        Some(RelayProtocol::Responses),
+        "编辑保存供应商后不应清空已有 model_protocols"
+    );
+}

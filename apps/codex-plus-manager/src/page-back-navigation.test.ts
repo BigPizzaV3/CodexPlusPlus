@@ -279,8 +279,10 @@ test("removing the entire workspace cleans detached sections once without a new 
   assert.equal(h.context.window.__codexPlusPageLayoutTargets, null);
 });
 
+const extract = (name: string) => source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"))![0];
+const routeConstants = source.match(/^  const (?:codexPlusNativeActivePage|codexPlusPageVisitHook|codexPlusPagePath) = .*;$/gm)!;
+
 test("the active native memory route is the single source of truth for pages", () => {
-  const extract = (name: string) => source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"))![0];
   let overlay: { dataset: { codexPlusRoute: string } } | null = null;
   let sequence = 0;
   let closes = 0;
@@ -292,15 +294,6 @@ test("the active native memory route is the single source of truth for pages", (
     dataset: { railHomeVisit: location.key },
     "__reactFiber$test": { return: { memoizedProps: { value: { location } } } },
   };
-  const visits: Record<string, unknown>[] = [];
-  const active = { history: { entries: [location], index: 0 } };
-  const history = {
-    active,
-    get location() { return location; },
-    navigationOptions() {},
-    visit(options: Record<string, unknown>, navigate: () => void) { visits.push({ ...options }); return navigate(); },
-  };
-  Object.assign(marker["__reactFiber$test"].return, { return: { memoizedProps: { value: history } } });
   const context = vm.createContext({
     URLSearchParams, MessageEvent: class { data: unknown; constructor(_: string, init: { data: unknown }) { this.data = init.data; } },
     window: { location: { origin: "app://-" }, dispatchEvent(event: MessageEvent) { messages.push(event.data); },
@@ -315,8 +308,7 @@ test("the active native memory route is the single source of truth for pages", (
     openCodexPlusExtensionPage: (id: string) => { render(`ext:${id}`); return true; },
   });
   const currentEntry = () => overlay?.dataset.codexPlusRoute ?? null;
-  const routeConstants = source.match(/^  const (?:codexPlusNativeActivePage|codexPlusPageVisitHook|codexPlusPagePath) = .*;$/gm)!;
-  vm.runInContext([...routeConstants, ...["codexPlusNativePageContext", "codexPlusPageRoute", "preserveCodexPlusNativeVisit", "navigateCodexPlusPage",
+  vm.runInContext([...routeConstants, ...["codexPlusNativePageContext", "codexPlusPageRoute", "installCodexPlusRailHistory", "navigateCodexPlusPage",
     "syncCodexPlusPageRoute", "installCodexPlusPageNavigationCloseHandler", "returnFromCodexPlusPage"].map(extract)].join("\n"), context);
   const commit = (path: string) => {
     const url = new URL(path, "https://example.com");
@@ -344,25 +336,6 @@ test("the active native memory route is the single source of truth for pages", (
     commit(path);
     assert.equal(currentEntry(), entry);
   }
-  commit("/projects");
-  const project = location;
-  commit("/?codexPlusPage=tasks");
-  const tasks = location;
-  commit("/settings/general-settings");
-  const settings = location;
-  commit("/?codexPlusPage=extensions");
-  active.history = { entries: [project, tasks, settings, location], index: 3 };
-  const destination = {};
-  history.visit({ target: destination, resume: true }, () => {});
-  history.visit({ target: destination, saveDepartingAtKey: "native" }, () => {});
-  history.visit({ target: active }, () => {});
-  assert.deepEqual(visits, [
-    { target: destination, resume: true, saveDepartingAtKey: project.key },
-    { target: destination, saveDepartingAtKey: "native" },
-    { target: active },
-  ]);
-  assert.equal(active.history.index, 3);
-  assert.equal(active.history.entries[2], settings);
   commit("/?codexPlusPage=tasks");
   vm.runInContext("returnFromCodexPlusPage()", context);
   assert.equal(messages.at(-1)?.type, "navigate-back");
@@ -382,6 +355,72 @@ test("the active native memory route is the single source of truth for pages", (
   assert.match(source, /runScanStep\(installCodexPlusPageNavigationCloseHandler\)/);
   assert.match(source, /node\.matches\(codexPlusNativeActivePage\) \|\|\s*\(node\.childElementCount > 0 && node\.querySelector\(codexPlusNativeActivePage\)\)/);
   assert.match(source, /attributeFilter: \[[^\]]*"data-rail-home-visit", "data-app-shell-active-page"\]/);
+});
+
+test("原生入口与功能页共用访问顺序，恢复入口不会带回旧的前进分支", () => {
+  const entry = (pathname: string, search = "") => ({ pathname, search, key: crypto.randomUUID() });
+  const root = (destinationId: string, pathname: string) => ({
+    destinationId, history: { entries: [entry(pathname)], index: 0, popDelta: 0 },
+  });
+  const home = root("builtin:home", "/thread/example");
+  const scheduled = root("builtin:automations", "/scheduled");
+  const plugins = root("builtin:customize", "/plugins");
+  const history = {
+    roots: [home, scheduled, plugins], active: home,
+    selection: { active: home, history: home.history },
+    get location() { return this.active.history.entries[this.active.history.index]; },
+    publish() { this.selection = { active: this.active, history: this.active.history }; },
+  };
+  const install = new Function([...routeConstants, extract("codexPlusPageRoute"),
+    extract("installCodexPlusRailHistory"), "return installCodexPlusRailHistory;"].join("\n"))();
+  install(history);
+  install(history);
+  const visit = (destination: typeof home) => {
+    history.active = destination;
+    history.publish();
+  };
+  const push = (page: string) => {
+    const { entries, index } = history.active.history;
+    history.active.history = { entries: [...entries.slice(0, index + 1), entry("/", `?codexPlusPage=${page}`)], index: index + 1, popDelta: 0 };
+    history.publish();
+  };
+  const go = (delta: number) => {
+    const stack = history.active.history;
+    history.active.history = { ...stack, index: stack.index + delta, popDelta: delta };
+    history.publish();
+    return history.location;
+  };
+  visit(scheduled);
+  push("home");
+  push("tasks");
+  push("extensions");
+  visit(plugins);
+  visit(home);
+  assert.equal(history.location.pathname, "/thread/example");
+  visit(scheduled);
+  const { entries, index } = history.active.history;
+  assert.deepEqual(entries.map(e => e.search || e.pathname), [
+    "/thread/example", "/scheduled", "?codexPlusPage=home", "?codexPlusPage=tasks",
+    "?codexPlusPage=extensions", "/plugins", "/thread/example", "/scheduled",
+  ]);
+  assert.equal(index, entries.length - 1);
+  assert.equal(new Set(entries.map(e => e.key)).size, entries.length);
+  for (let i = index - 1; i >= 0; i--) assert.equal(go(-1), entries[i]);
+  assert.equal(history.active, home);
+  for (let i = 1; i <= index; i++) assert.equal(go(1), entries[i]);
+  assert.equal(go(-2).pathname, "/plugins");
+  assert.equal(history.active, plugins);
+  visit(scheduled);
+  assert.equal(history.active.history.entries.length, 7);
+  assert.equal(history.active.history.index, 6);
+  assert.equal(history.location.pathname, "/scheduled");
+  const railStack = history.active.history;
+  const tab = root("", "/thread/other");
+  history.roots.push(tab);
+  visit(tab);
+  visit(scheduled);
+  assert.equal(scheduled.history, railStack, "独立标签页不截断侧栏历史");
+  assert.equal(tab.history.entries.length, 1);
 });
 
 test("a failing cleanup callback cannot leave the old page active", () => {

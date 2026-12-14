@@ -474,6 +474,8 @@ mod tests {
 
     #[test]
     fn devin_events_only_install_stop() {
+        // 两次安装生成的命令都包含状态目录，不能让并行用例在中间切换它。
+        let _guard = crate::paths::settings_path_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, "{\n  \"permissions\": {\"allow\": []}\n}\n").unwrap();

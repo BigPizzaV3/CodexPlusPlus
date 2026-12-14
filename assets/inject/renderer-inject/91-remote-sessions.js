@@ -224,7 +224,7 @@
       const mod = entry?.exports;
       if (mod && typeof mod === "object" && Object.hasOwn(mod, "appServices") && Object.hasOwn(mod, "setAppServices")) {
         const svc = mod.appServices?.localAutomations;
-        if (svc && typeof svc.list === "function") return svc;
+        if (svc && typeof svc.list === "function") return mod.appServices;
       }
     }
     return null;
@@ -283,8 +283,49 @@
     }
   }
 
+  // 桌面调度器按本地项目 ID 读取根目录；只传 cwds 会被当成无项目任务，实际在 ~ 执行。
+  async function codexPlusAutomationTarget(projects, params, existing) {
+    const projectId = existing?.target?.type === "project" ? existing.target.projectId : existing?.projectId;
+    const cwds = existing?.cwds ?? [];
+    const changed = params.op !== "toggle" && typeof params.cwd === "string";
+    const cwd = changed ? params.cwd.trim() : cwds[0];
+    if (projectId && (!changed || cwd === cwds[0])) return { projectId, cwds };
+    if (!cwd || cwd === "~") return { projectId: null, cwds: [] };
+    if (!changed && cwds.length > 1) throw Error("请先在桌面版确认多目录任务的项目归属");
+    if (!projects?.getLocalProjects) throw Error("无法读取 Codex 本地项目，请在桌面版确认工作目录");
+    const normalize = path => {
+      const value = path.replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "") || "/";
+      return /^(?:[a-z]:|\/\/)/i.test(value) ? value.toLowerCase() : value;
+    };
+    const key = normalize(cwd);
+    const matches = project => project?.rootPaths?.length === 1 && normalize(project.rootPaths[0]) === key;
+    const entries = Object.entries(await projects.getLocalProjects()).filter(([, project]) => matches(project));
+    if (entries.length > 1) throw Error("该目录对应多个 Codex 项目，请在桌面版确认项目归属");
+    if (entries.length === 1) return { projectId: entries[0][0], cwds: entries[0][1].rootPaths };
+    if (!changed || !projects.createLocal) throw Error("请先在 Codex 桌面版将该目录添加为独立项目");
+    if (params.createProject !== true) return null;
+    // 桌面可能弹出文件夹信任确认。先于 30 秒桥接超时结束，迟来的确认不能再写入任务。
+    let timer;
+    try {
+      const created = await Promise.race([
+        projects.createLocal({
+          name: cwd.split(/[\\/]/).filter(Boolean).pop() || cwd, sources: [cwd], appearance: null,
+          initializeDefaultWorkspaceGitRepository: false, setActive: false,
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Error("等待桌面确认超时，定时会话未保存。请在电脑上确认文件夹后重试")), 20000);
+        }),
+      ]);
+      if (!created?.projectId || !matches(created)) throw Error("未确认工作目录，请先在 Codex 桌面版添加该项目");
+      return { projectId: created.projectId, cwds: created.rootPaths };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function codexPlusRemoteAutomations(client, params) {
-    const svc = await codexPlusLocalAutomationsService();
+    const services = await codexPlusLocalAutomationsService();
+    const svc = services?.localAutomations;
     const op = String(params?.op || "list");
     if (!svc) {
       if (op === "list") return { available: false, items: [], runs: [] };
@@ -316,9 +357,10 @@
         if (!targetThreadId) throw Error("缺少目标会话 ID");
         payload = { kind: "heartbeat", name, prompt, rrule, status: "ACTIVE", targetThreadId, model: null, reasoningEffort: null };
       } else {
-        const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : null;
         const model = await codexPlusResolveAutomationModel(client, params.model);
         if (!model) throw Error("无法确定默认模型，请先在设置中指定模型");
+        const target = await codexPlusAutomationTarget(services.projects, params);
+        if (!target) return { needsProject: true };
         const reasoningEffort = typeof params.reasoningEffort === "string" && params.reasoningEffort.trim() ? params.reasoningEffort.trim() : null;
         payload = {
           kind: "cron",
@@ -326,8 +368,7 @@
           prompt,
           rrule,
           status: "ACTIVE",
-          cwds: cwd ? [cwd] : [],
-          projectId: null,
+          ...target,
           executionEnvironment: "local",
           localEnvironmentConfigPath: null,
           pluginTemplateId: null,
@@ -372,14 +413,12 @@
           rrule: nextRrule,
         };
       } else {
-        const nextCwds = typeof params.cwd === "string"
-          ? (params.cwd.trim() ? [params.cwd.trim()] : [])
-          : (Array.isArray(existing.cwds) ? existing.cwds : []);
+        const target = await codexPlusAutomationTarget(services.projects, params, existing);
+        if (!target) return { needsProject: true };
         const nextModel = typeof params.model === "string" && params.model.trim() ? params.model.trim() : existing.model;
         const nextEffort = params.reasoningEffort !== undefined
           ? (typeof params.reasoningEffort === "string" && params.reasoningEffort.trim() ? params.reasoningEffort.trim() : null)
           : (existing.reasoningEffort ?? null);
-        const existingProjectId = existing.target?.type === "project" ? existing.target.projectId : (existing.projectId ?? null);
         payload = {
           id: existing.id,
           kind: "cron",
@@ -387,8 +426,7 @@
           name: nextName,
           prompt: nextPrompt,
           status: nextStatus,
-          cwds: nextCwds,
-          projectId: typeof params.cwd === "string" ? null : existingProjectId,
+          ...target,
           executionEnvironment: existing.executionEnvironment ?? "local",
           localEnvironmentConfigPath: existing.localEnvironmentConfigPath ?? null,
           model: nextModel,

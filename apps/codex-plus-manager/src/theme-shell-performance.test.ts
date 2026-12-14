@@ -34,8 +34,9 @@ it("removes the old popup parent rule during reinjection", async () => {
   const attributes = new Map<string, string>();
   const document = {
     getElementById: (id: string) => nodes.get(id),
-    querySelector: (selector: string) => selector === ".codex-plus-page-overlay" && open ? {} : null,
+    querySelector: (selector: string) => open && [".codex-plus-page-overlay", "body > .codex-plus-page-overlay:not([data-codex-plus-workspace-page])"].includes(selector) ? {} : null,
     documentElement: {
+      toggleAttribute: (name: string, show: boolean) => show ? attributes.set(name, "") : attributes.delete(name),
       setAttribute: (name: string, value: string) => attributes.set(name, value),
       removeAttribute: (name: string) => attributes.delete(name),
       style: { setProperty() {}, removeProperty() {} },
@@ -47,6 +48,8 @@ it("removes the old popup parent rule during reinjection", async () => {
     const codexPlusPageClass = "codex-plus-page-overlay";
     const codexPlusRailSelector = "nav[data-app-navigation-rail]";
     const codexPlusRailDestinationSelector = "[data-sidebar-destination]";
+    const window = {};
+    ${extract(pageSource, "syncCodexPlusLegacyPageStacking")}
     ${extract(pageSource, "syncCodexPlusRailNativeSelection")}
     return syncCodexPlusRailNativeSelection;
   `)(document);
@@ -57,10 +60,12 @@ it("removes the old popup parent rule during reinjection", async () => {
   sync();
   assert.equal(nodes.size, 0, "repeated scans must not recreate the stylesheet");
   assert.equal(attributes.has("data-codex-plus-page-open"), true);
+  assert.equal(attributes.has("data-codex-plus-legacy-page-open"), true);
   open = false;
   sync();
   assert.equal(nodes.size, 0);
   assert.equal(attributes.has("data-codex-plus-page-open"), false);
+  assert.equal(attributes.has("data-codex-plus-legacy-page-open"), false);
   open = true;
   sync();
   assert.equal(nodes.size, 0);
