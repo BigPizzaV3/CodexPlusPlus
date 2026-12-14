@@ -1,6 +1,7 @@
 //! 供应商证据随记录功能持续采集，缓存与采集锁保存在管理器状态目录。
 use super::native_endpoints::timestamp_ms;
 use super::*;
+use codex_plus_core::request_log::RequestLogCapture;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
@@ -149,6 +150,7 @@ fn should_log_lock_error(error: &io::Error, last: &mut Option<Instant>, now: Ins
 #[derive(Default)]
 struct Collector {
     cache: provider_cache::ProviderCache,
+    retention: Option<RequestLogCapture>,
     settings_stamp: Option<native_endpoints::ConfigStamp>,
     endpoints: BTreeMap<String, Option<String>>,
     since: i64,
@@ -241,18 +243,60 @@ impl Collector {
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
         self.cache
             .open(&provider_cache::storage_dir(home, settings), cutoff)?;
+        // 两种日志独立采集，代理日志不可读时仍推进原生回执。
+        match (self.capture_requests(request_log), self.capture_native_logs(sqlite_home, settings)) {
+            (Ok(proxy), Ok(native)) => Ok(proxy || native),
+            (Err(proxy), Err(native)) => Err(native.context(format!("proxy capture failed: {proxy:#}"))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    fn capture_requests(&mut self, request_log: &Path) -> anyhow::Result<bool> {
+        // 此处已有采集所有权和可用的证据库。失败时只沿用已提交的位置。
+        if self.retention.is_none() {
+            self.retention = Some(RequestLogCapture::new(request_log.to_owned())?);
+        }
         // 代理完成日志已实时落盘；在轮转前留存其最小匹配元数据。
         let before = self.requests.reads;
-        self.requests.refresh(request_log);
+        if let Err(error) = self.requests.refresh_log(request_log, true) {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                self.retention = None;
+                self.requests.stamp = None;
+            }
+            return Err(error.into());
+        }
+        let retention = self.retention.as_ref().expect("registered request log capture");
+        let mut proxy_pending = false;
         if self.requests.reads != before && self.requests.stamp.is_some() {
             if let Err(error) = self
                 .cache
-                .capture_proxy_log(&self.requests.records, self.requests.replay_window)
+                .capture_proxy_log(
+                    &self.requests.records, self.requests.replay_window, self.requests.capture_gap,
+                )
             {
                 self.requests.stamp = None;
+                self.requests.capture_snapshot = None;
                 return Err(error);
             }
+            if let Some(snapshot) = self.requests.capture_snapshot.take() {
+                match retention.commit(&snapshot) {
+                    Ok(pending) => {
+                        proxy_pending = pending;
+                        if pending || self.requests.stamp.is_some_and(|(len, _, _)| len > self.requests.bytes_read) {
+                            self.requests.stamp = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.requests.stamp = None;
+                        return Err(error.into());
+                    }
+                }
+            }
         }
+        Ok(proxy_pending)
+    }
+
+    fn capture_native_logs(&mut self, sqlite_home: &Path, settings: &Path) -> anyhow::Result<bool> {
         let current = native_endpoints::config_stamp(settings);
         if self.settings_stamp.as_ref() != Some(&current) || self.since == 0 {
             // 配置读取失败不能继续沿用旧映射。
@@ -289,11 +333,10 @@ impl Collector {
             .map(|path| native_endpoints::source_identity(path))
             .collect();
         // 启动时也封存进程中断前遗留的孤儿 cursor；读取身份失败不能当作源已消失。
-        let mut pending = if let Ok(identities) = identities {
-            self.cache.retire_native_sources(&identities, observed_at)?
-        } else {
-            false
-        };
+        let mut pending = false;
+        if let Ok(identities) = identities {
+            pending |= self.cache.retire_native_sources(&identities, observed_at)?;
+        }
         // 一个损坏的数据库不能阻止其他版本的日志继续采集。
         let mut failed = false;
         for path in paths {
@@ -513,6 +556,146 @@ mod backend_recovery_tests {
     }
 
     #[test]
+    fn oversized_proxy_batch_is_retained_until_capture_commits() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let sqlite = root.path().join("sqlite");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&sqlite).unwrap();
+        let settings = root.path().join("settings.json");
+        fs::write(&settings, r#"{"relayProfiles":[]}"#).unwrap();
+        let request_log = root.path().join("requests.jsonl");
+        let mut collector = Collector::default();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+
+        let at = Local::now().timestamp_millis();
+        let padding = "p".repeat(64 * 1024);
+        let mut log = File::create(&request_log).unwrap();
+        for index in 0..40 {
+            let interrupted = index == 0;
+            let row = json!({
+                "id": format!("request-{index}"), "threadId": "session-a",
+                "model": "model-a", "upstreamModel": "model-a",
+                "relayId": "supplier-a", "relayName": "Supplier A",
+                "success": !interrupted, "state": if interrupted { "failed" } else { "success" },
+                "statusCode": 200,
+                "startedAtMs": at - 100, "timestampMs": at,
+                "attempts": 1, "autoRetries": 0, "appendedAtMs": at + index,
+                "usage": {"inputTokens": 100, "outputTokens": 10, "cachedTokens": 20, "cachedTokensKnown": true,
+                          "reasoningTokens": if interrupted { 7 } else { 9 }},
+                "displayOnly": padding
+            });
+            writeln!(log, "{row}").unwrap();
+        }
+        drop(log);
+        let len = fs::metadata(&request_log).unwrap().len();
+        assert!(len > 2 * 1024 * 1024);
+        let storage = provider_cache::storage_dir(&home, &settings);
+        let db = Connection::open(provider_cache::database_path(&storage).unwrap()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_capture BEFORE INSERT ON completed_proxy_requests
+             WHEN NEW.id='request-20' BEGIN SELECT RAISE(ABORT, 'test capture failure'); END;",
+        ).unwrap();
+        assert!(collector.tick(&home, &sqlite, &settings, &request_log).is_err());
+        assert_eq!(fs::metadata(&request_log).unwrap().len(), len);
+        let count = || db.query_row("SELECT count(*) FROM completed_proxy_requests", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(), 0);
+        db.execute_batch("DROP TRIGGER fail_capture;").unwrap();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+        assert_eq!(count(), 40);
+        assert!(fs::metadata(&request_log).unwrap().len() <= 1024 * 1024);
+        drop(collector);
+        let mut collector = Collector::default();
+        collector.tick(&home, &sqlite, &settings, &request_log).unwrap();
+        assert_eq!(count(), 40);
+        let rejected: i64 = db.query_row("SELECT count(*) FROM rejected_proxy_ids", [], |row| row.get(0)).unwrap();
+        assert_eq!(rejected, 0);
+        let saved = collector.cache.captured_proxy("session-a", at, at).unwrap();
+        let interrupted = saved.rows.iter().find(|row| row.id == "request-0").unwrap();
+        assert_eq!(interrupted.state, "failed");
+        assert_eq!(interrupted.relay_id, "supplier-a");
+        assert_eq!(interrupted.usage.unwrap().input_tokens, Some(100));
+        assert_eq!(interrupted.usage.unwrap().output_tokens, Some(10));
+        assert_eq!(interrupted.usage.unwrap().reasoning_tokens, Some(7));
+        assert_eq!(interrupted.known_cached(), Some(20));
+        assert!(!interrupted.valid_capture(), "metered failure is not a successful receipt");
+        let completed = saved.rows.iter().find(|row| row.id == "request-1").unwrap();
+        assert_eq!(completed.usage.unwrap().reasoning_tokens, Some(9));
+        assert!(completed.valid_capture());
+        let old = completed.legacy_projection();
+        assert_eq!(old.usage.unwrap().reasoning_tokens, None);
+        let enriched = old.merge_observation(completed).unwrap();
+        assert_eq!(enriched.usage.unwrap().reasoning_tokens, Some(9));
+        assert_eq!(enriched.known_cached(), completed.known_cached());
+        let mut partial = serde_json::to_value(completed).unwrap();
+        partial["usage"]["reasoningTokens"] = json!(0);
+        let partial = serde_json::from_value::<RequestEvidence>(partial).unwrap();
+        assert_eq!(partial.usage.unwrap().reasoning_tokens, None);
+        assert!(completed.merge_observation(&partial).unwrap().as_ref() == completed);
+        let mut conflict = completed.clone();
+        conflict.usage.as_mut().unwrap().reasoning_tokens = Some(8);
+        assert!(completed.merge_observation(&conflict).is_none());
+
+        let mut before = completed.clone();
+        before.id = "before".into();
+        before.timestamp_ms = at + 10;
+        let mut failed_neighbor = interrupted.clone();
+        failed_neighbor.id = "failed-neighbor".into();
+        failed_neighbor.timestamp_ms = at + 20;
+        let mut after = completed.clone();
+        after.id = "after".into();
+        after.timestamp_ms = at + 50;
+        collector.cache.capture_proxy(&[before, failed_neighbor, after]).unwrap();
+        let neighbors = collector.cache.captured_proxy_context("session-a", at + 30, at + 40, true).unwrap();
+        assert_eq!(neighbors.rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["after", "before"]);
+    }
+
+    #[test]
+    fn a_request_larger_than_the_copy_batch_is_still_committed() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let sqlite = root.path().join("sqlite");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&sqlite).unwrap();
+        let log = root.path().join("requests.jsonl");
+        let settings = root.path().join("settings.json");
+        let at = Local::now().timestamp_millis();
+        let row = json!({
+            "id":"large","threadId":"session-a","model":"model","upstreamModel":"model",
+            "relayId":"supplier-a","success":true,"state":"success","statusCode":200,
+            "startedAtMs":at-1,"timestampMs":at,"appendedAtMs":at,"attempts":1,"autoRetries":0,
+            "displayOnly":"p".repeat(17 * 1024 * 1024)
+        });
+        fs::write(&log, format!("{row}\n")).unwrap();
+        let mut collector = Collector::default();
+        collector.tick(&home, &sqlite, &settings, &log).unwrap();
+        let saved = collector.cache.captured_proxy("session-a", at, at).unwrap();
+        assert_eq!(saved.rows[0].id, "large");
+        assert_eq!(saved.rows[0].relay_id, "supplier-a");
+        assert!(fs::metadata(log).unwrap().len() > 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn overflow_gap_does_not_claim_complete_coverage_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let at = now.timestamp_millis();
+        let log = format!("{}\n", json!({ "captureGapBeforeMs": at }));
+        let (rows, replay, gap) = RequestEvidenceCache::parse_log(log.as_bytes());
+        assert!(rows.is_empty());
+        assert_eq!(gap, Some(at));
+        let mut cache = provider_cache::ProviderCache::default();
+        cache.open(temp.path(), now.date_naive()).unwrap();
+        cache.capture_proxy_log(&rows, replay, gap).unwrap();
+        drop(cache);
+        let mut cache = provider_cache::ProviderCache::default();
+        cache.open(temp.path(), now.date_naive()).unwrap();
+        assert_eq!(cache.proxy_coverage().unwrap(), [(at + 1, i64::MAX)]);
+    }
+
+    #[test]
     fn history_and_supplier_readers_accept_large_valid_configs() {
         let root = tempfile::tempdir().unwrap();
         let settings = root.path().join("settings.json");
@@ -591,9 +774,10 @@ mod backend_recovery_tests {
                 .unwrap();
             }
         }
-        collector
-            .tick(&home, &sqlite, &settings, &request_log)
-            .unwrap();
+        fs::create_dir(&request_log).unwrap();
+        let error = collector.tick(&home, &sqlite, &settings, &request_log).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"));
+        assert!(collector.retention.is_none());
         let captured = collector
             .cache
             .captured_native(session, at - 1, at)
