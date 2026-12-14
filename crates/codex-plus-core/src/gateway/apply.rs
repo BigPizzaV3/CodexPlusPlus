@@ -4426,8 +4426,9 @@ fn update_provider_in(
     // 原来的 User-Agent、Anthropic 鉴权方式这些高级设置保留（请求头见上面）。
     relay.user_agent = provider.relay.user_agent.clone();
     relay.anthropic_auth_header = provider.relay.anthropic_auth_header.clone();
-    // 按模型的思考等级等模型资料也保留（在共享供应商详情里单独编辑）。
+    // 按模型的思考等级等模型资料与每模型协议覆盖也保留（#3712）。
     relay.model_metadata = provider.relay.model_metadata.clone();
+    relay.model_protocols = provider.relay.model_protocols.clone();
     // 没传「移除托管生图工具」时沿用原来的选择。
     if input.strip_image_generation_tool.is_none() {
         relay.strip_image_generation_tool = provider.relay.strip_image_generation_tool;

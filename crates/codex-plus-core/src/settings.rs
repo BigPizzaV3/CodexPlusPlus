@@ -539,10 +539,31 @@ impl Default for RelayProfile {
     }
 }
 
+/// GitHub Copilot 订阅下默认仅开放 `/responses` 端点的已知模型系列兜底规则（#3410、#3712）：
+/// - GPT-6 及以上系列（`gpt-6`、`gpt-6-*`、`gpt-6.*`、`gpt-7*` 等）
+/// - `grok-4.7` 及其变体（`grok-4.7-*`）
+///
+/// 实际优先使用同步自上游 `supported_endpoints` 或用户显式配置的 `model_protocols`。
+pub(crate) fn is_copilot_responses_only_model(normalized: &str) -> bool {
+    if let Some(rest) = normalized.strip_prefix("gpt-") {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let tail = &rest[digits_len..];
+            if (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
+                && let Ok(major) = rest[..digits_len].parse::<u32>()
+                && major >= 6
+            {
+                return true;
+            }
+        }
+    }
+    normalized == "grok-4.7" || normalized.starts_with("grok-4.7-")
+}
+
 impl RelayProfile {
-    /// 按模型解析实际使用的上游协议（#3410）：
-    /// 1. 优先命中 `model_protocols` 中的显式覆盖（忽略 `[1M]` 等窗口后缀与大小写）；
-    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的模型自动走 `RelayProtocol::Responses`；
+    /// 按模型解析实际使用的上游协议（#3410、#3712）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（含从 Copilot `supported_endpoints` 同步的结果，忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的系列自动走 `RelayProtocol::Responses`；
     /// 3. 其余回退供应商级默认 `self.protocol`。
     pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
         let normalized = model
@@ -563,17 +584,9 @@ impl RelayProfile {
             }) {
                 return *proto;
             }
-            // GitHub Copilot 订阅中以下模型仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            // GitHub Copilot 订阅中 GPT-6+ 及 grok-4.7 系列仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
             if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
-                && matches!(
-                    normalized.as_str(),
-                    "gpt-6-sol"
-                        | "gpt-6.1-sol"
-                        | "gpt-6.1-terra"
-                        | "gpt-6-astra"
-                        | "gpt-6.2-astra"
-                        | "grok-4.7"
-                )
+                && is_copilot_responses_only_model(&normalized)
             {
                 return RelayProtocol::Responses;
             }

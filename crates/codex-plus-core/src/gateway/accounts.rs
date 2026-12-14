@@ -724,19 +724,21 @@ async fn github_login_name(github_token: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `/models` 解析结果：可手动选择的对话模型，以及因 `model_picker_enabled: false` 被筛掉的对话模型数。
+/// `/models` 解析结果：可手动选择的对话模型、因 `model_picker_enabled: false` 被筛掉的对话模型数，
+/// 以及由上游 `supported_endpoints` 推导出的每模型协议覆盖（#3712）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CopilotModelsParse {
     pub models: Vec<String>,
     pub picker_disabled_chat_count: usize,
+    pub model_protocols: BTreeMap<String, RelayProtocol>,
 }
 
-/// Copilot 账号可用的对话模型（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
+/// Copilot 账号可用的对话模型与上游声明端点（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
 /// `proxy`：所属供应商的代理设置，登录时传 None。
-pub async fn fetch_copilot_models(
+pub async fn fetch_copilot_models_outcome(
     token: &CopilotToken,
     proxy: Option<&str>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<CopilotModelsParse> {
     let client = http_client(proxy)?;
     let mut request = client
         .get(format!("{}/models", token.api_base))
@@ -763,12 +765,72 @@ pub async fn fetch_copilot_models(
             parsed.picker_disabled_chat_count,
         ));
     }
-    Ok(parsed.models)
+    Ok(parsed)
+}
+
+/// Copilot 账号可用的对话模型（返回具体错误原因，供「从上游同步」直接透出套餐限制或 HTTP 错误）。
+/// `proxy`：所属供应商的代理设置，登录时传 None。
+pub async fn fetch_copilot_models(
+    token: &CopilotToken,
+    proxy: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    fetch_copilot_models_outcome(token, proxy)
+        .await
+        .map(|parsed| parsed.models)
 }
 
 /// Copilot 账号可用的对话模型（登录流程宽松调用：拉不到时返回空列表，不阻断添加账号）。
 pub async fn copilot_models(token: &CopilotToken, proxy: Option<&str>) -> Vec<String> {
     fetch_copilot_models(token, proxy).await.unwrap_or_default()
+}
+
+/// 从 Copilot `/models` 条目的 `supported_endpoints` 推导偏离默认路由规则的每模型协议（#3712）。
+///
+/// 规则：
+/// - 仅在 `supported_endpoints` 非空时判断；
+/// - 不含 `/chat/completions` 时：含 `/responses` 记为 `Responses`，否则含 `/messages` 记为 `AnthropicMessages`；
+/// - 含 `/chat/completions` 且不含 `/responses` 时：仅当模型会命中内置 GPT-6+ / grok-4.7 兜底规则时显式记为 `ChatCompletions`，
+///   防止系列兜底误判，其余普通模型不写入冗余条目。
+fn parse_copilot_model_protocol(id: &str, model: &Value) -> Option<RelayProtocol> {
+    let list = model.get("supported_endpoints")?.as_array()?;
+    let endpoints: Vec<String> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|item| {
+            let lowered = item.trim().to_ascii_lowercase();
+            let trimmed = lowered.trim_end_matches('/');
+            trimmed.strip_prefix("/v1").unwrap_or(trimmed).to_string()
+        })
+        .filter(|item| !item.is_empty())
+        .collect();
+    if endpoints.is_empty() {
+        return None;
+    }
+    let has_chat = endpoints.iter().any(|ep| ep == "/chat/completions");
+    let has_responses = endpoints.iter().any(|ep| ep == "/responses");
+    let has_messages = endpoints.iter().any(|ep| ep == "/messages");
+    if !has_chat {
+        if has_responses {
+            return Some(RelayProtocol::Responses);
+        }
+        if has_messages {
+            return Some(RelayProtocol::AnthropicMessages);
+        }
+        return None;
+    }
+    if !has_responses {
+        let normalized = id
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if crate::settings::is_copilot_responses_only_model(&normalized) {
+            return Some(RelayProtocol::ChatCompletions);
+        }
+    }
+    None
 }
 
 pub fn parse_copilot_models_outcome(value: &Value) -> CopilotModelsParse {
@@ -793,6 +855,12 @@ pub fn parse_copilot_models_outcome(value: &Value) -> CopilotModelsParse {
         if chat && picker {
             if !parsed.models.iter().any(|known: &String| known == id) {
                 parsed.models.push(id.to_string());
+            }
+            if let Some(proto) = parse_copilot_model_protocol(id, model) {
+                parsed
+                    .model_protocols
+                    .entry(id.to_string())
+                    .or_insert(proto);
             }
         } else if chat && !picker {
             parsed.picker_disabled_chat_count += 1;
@@ -840,6 +908,17 @@ pub fn copilot_relay(
     token: &CopilotToken,
     models: &[String],
 ) -> RelayProfile {
+    copilot_relay_with_protocols(login, github_token, token, models, BTreeMap::new())
+}
+
+/// 同 [`copilot_relay`]，同时写入由上游 `supported_endpoints` 推导出的每模型协议覆盖（#3712）。
+pub fn copilot_relay_with_protocols(
+    login: &str,
+    github_token: &str,
+    token: &CopilotToken,
+    models: &[String],
+    model_protocols: BTreeMap<String, RelayProtocol>,
+) -> RelayProfile {
     let auth = json!({
         ACCOUNT_KIND_FIELD: "copilot",
         "login": login,
@@ -862,6 +941,7 @@ pub fn copilot_relay(
         auth_contents: auth.to_string(),
         model: models.first().cloned().unwrap_or_default(),
         model_list: models.join("\n"),
+        model_protocols,
         custom_headers: copilot_headers()
             .into_iter()
             .map(|(key, value)| crate::settings::RelayHeaderKeyValue {
@@ -873,13 +953,21 @@ pub fn copilot_relay(
     }
 }
 
-/// 完成 Copilot 登录：拿 GitHub token → 换 Copilot token → 读模型。
+/// 完成 Copilot 登录：拿 GitHub token → 换 Copilot token → 读模型与上游支持的端点协议。
 pub async fn copilot_finish(code: &DeviceCode) -> anyhow::Result<RelayProfile> {
     let github_token = copilot_wait_for_github_token(code).await?;
     let token = copilot_exchange(&github_token, None).await?;
     let login = github_login_name(&github_token).await;
-    let models = copilot_models(&token, None).await;
-    Ok(copilot_relay(&login, &github_token, &token, &models))
+    let parsed = fetch_copilot_models_outcome(&token, None)
+        .await
+        .unwrap_or_default();
+    Ok(copilot_relay_with_protocols(
+        &login,
+        &github_token,
+        &token,
+        &parsed.models,
+        parsed.model_protocols,
+    ))
 }
 
 /* —————————————— xAI Grok（SuperGrok 订阅） —————————————— */
