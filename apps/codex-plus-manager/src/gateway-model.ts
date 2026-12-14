@@ -35,6 +35,10 @@ export type AgentBinding = {
   compactionModel?: string;
   /** 改发到压缩模型时用的推理强度；空或没有是沿用原请求。 */
   compactionReasoningEffort?: string;
+  /** 记忆提取模型（#3718，Codex 用）：写入 `[memories].extract_model = "cpx-memory/extract"` 并严格路由到指定供应商/模型；空或没有是不单独指定。 */
+  memoryExtractModel?: string;
+  /** 记忆整合模型（#3718，Codex 用）：写入 `[memories].consolidation_model = "cpx-memory/consolidation"` 并严格路由到指定供应商/模型；空或没有是不单独指定。 */
+  memoryConsolidationModel?: string;
   contextWindow?: number | null;
   claudeEnableEffort: boolean;
   /** 这个 Agent 不用的池内供应商（「挑选」里取消勾选的）。 */
@@ -537,6 +541,8 @@ export type BindingDraft = {
   titleModel: string;
   compactionModel: string;
   compactionReasoningEffort: string;
+  memoryExtractModel: string;
+  memoryConsolidationModel: string;
   contextWindow: string;
   claudeEnableEffort: boolean;
   poolExclude: string[];
@@ -570,6 +576,8 @@ export function draftFromBinding(binding: AgentBinding | undefined): BindingDraf
     titleModel: source.titleModel ?? "",
     compactionModel: source.compactionModel ?? "",
     compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+    memoryExtractModel: source.memoryExtractModel ?? "",
+    memoryConsolidationModel: source.memoryConsolidationModel ?? "",
     contextWindow: source.contextWindow ? String(source.contextWindow) : "",
     claudeEnableEffort: source.claudeEnableEffort,
     poolExclude: [...(source.poolExclude ?? [])],
@@ -709,6 +717,8 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
     titleModel: draft.titleModel.trim(),
     compactionModel: draft.compactionModel.trim(),
     compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+    memoryExtractModel: draft.memoryExtractModel.trim(),
+    memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
     contextWindow: window && Number.isFinite(window) ? window : null,
     claudeEnableEffort: draft.claudeEnableEffort,
     poolExclude: [...draft.poolExclude],
@@ -832,6 +842,22 @@ export function modelRoutable(payload: GatewayPayload | null, model: string, exc
   if (disabledGroup(payload, model)) return false;
   const lower = model.trim().toLowerCase();
   return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
+}
+
+/** 严格目标（如全局聚合记忆提取/整合模型，#3718）当前是否在池内真实可用：不接受已关闭/排除/删除的供应商或已移除的模型。 */
+export function strictTargetAvailable(payload: GatewayPayload | null, model: string, exclude: string[] = []): boolean {
+  const slug = modelSlugFromRowName(model.trim());
+  if (!slug || !payload) return true;
+  if (disabledGroup(payload, slug)) return false;
+  if (slug.startsWith(GROUP_MODEL_PREFIX)) {
+    return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+  }
+  const qualified = qualifiedProvider(payload, slug, exclude);
+  if (qualified) {
+    const targetLower = qualified.model.toLowerCase();
+    return qualified.entry.models.some((known) => known.toLowerCase() === targetLower);
+  }
+  return servingProviders(payload, slug, exclude).length > 0;
 }
 
 /** 表单校验：返回错误文案（中文原文，界面再翻译），没问题返回 null。 */

@@ -114,6 +114,8 @@ export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefi
       || refsModel(binding.titleModel, exclude)
       || refsModel(binding.compactionModel, exclude)
       || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.memoryExtractModel, exclude)
+      || refsModel(binding.memoryConsolidationModel, exclude)
       || refsModel(binding.claudeRoles?.opus, exclude)
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
