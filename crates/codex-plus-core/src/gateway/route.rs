@@ -1931,6 +1931,135 @@ pub fn group_image_input_members(
     expand_image_input_model(gateway, binding, group, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayMemoryStage {
+    Extract,
+    Consolidation,
+}
+
+impl GatewayMemoryStage {
+    fn from_model(slug: &str) -> Option<Self> {
+        match slug.trim() {
+            crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL => Some(Self::Extract),
+            crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL => Some(Self::Consolidation),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Extract => "提取",
+            Self::Consolidation => "整合",
+        }
+    }
+
+    fn configured_target<'a>(self, binding: &'a AgentBinding) -> &'a str {
+        match self {
+            Self::Extract => binding.memory_extract_model.trim(),
+            Self::Consolidation => binding.memory_consolidation_model.trim(),
+        }
+    }
+}
+
+/// 全局聚合模式记忆托管模型（`cpx-memory/extract` / `cpx-memory/consolidation`，#3718）对应的配置目标；
+/// 非记忆托管模型返回 `None`。
+pub fn codex_memory_target_model<'a>(binding: &'a AgentBinding, slug: &str) -> Option<&'a str> {
+    GatewayMemoryStage::from_model(slug).map(|stage| stage.configured_target(binding))
+}
+
+/// 严格展开全局聚合的记忆目标模型（#3718）：
+/// - `<供应商 id>/<模型>` 仅命中该供应商且要求其确实提供该模型，绝不剥离前缀回退到其他供应商；
+/// - `group/<组 id>` 按 `depth = 1` 严格展开并过滤已不再提供对应模型的成员；
+/// - 裸模型名仅匹配当前 Agent 池内提供该模型的供应商，绝不按「未知模型」改写成默认模型。
+fn expand_strict_memory_target(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    agent: &ToolId,
+    stage: GatewayMemoryStage,
+    requested_slug: &str,
+    advance: bool,
+) -> anyhow::Result<(String, Option<GatewayGroup>, Vec<(RelayProfile, String)>)> {
+    let stage_label = stage.label();
+    let raw_target = stage.configured_target(binding);
+    let (target, _) = crate::model_suffix::parse_model_suffix(raw_target);
+    let target = target.trim();
+    if target.is_empty() {
+        bail!(
+            "Codex 未配置记忆{stage_label}模型，无法路由 {requested_slug}；请在本地服务「Codex → 高级」重新选择或清除残留的 [memories] 托管项"
+        );
+    }
+    if is_disabled_group_model(gateway, target) {
+        bail!(
+            "记忆{stage_label}模型指向的模型组 {target} 已停用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
+        );
+    }
+    if let Some(group) = group_for(gateway, target) {
+        let relays: Vec<(RelayProfile, String)> =
+            expand_model(gateway, binding, target, 1, &mut Vec::new(), advance)
+                .into_iter()
+                .filter(|(relay, upstream)| serves(relay, upstream))
+                .collect();
+        if relays.is_empty() {
+            bail!(
+                "记忆{stage_label}模型指向的模型组「{}」（{target}）当前没有可用供应商，没有改发给其他供应商；请检查模型组成员或在本地服务「Codex → 高级」重新选择",
+                group.name
+            );
+        }
+        return Ok((target.to_string(), Some(group), relays));
+    }
+    if target.starts_with(GROUP_MODEL_PREFIX) {
+        bail!(
+            "记忆{stage_label}模型指向的模型组 {target} 不存在或不可用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
+        );
+    }
+    if let Some((relay, upstream)) = qualified_provider(gateway, binding, target) {
+        if !serves(relay, &upstream) {
+            bail!(
+                "记忆{stage_label}模型 {target} 指定的供应商「{}」当前未提供模型 {upstream}，没有改发给其他供应商；请更新该供应商的模型列表或在本地服务「Codex → 高级」重新选择",
+                relay.name
+            );
+        }
+        return Ok((target.to_string(), None, vec![(relay.clone(), upstream)]));
+    }
+    let pool = binding_pool_relays(gateway, binding);
+    let serving: Vec<(RelayProfile, String)> = pool
+        .iter()
+        .filter(|relay| serves(relay, target))
+        .map(|relay| ((*relay).clone(), target.to_string()))
+        .collect();
+    if !serving.is_empty() {
+        return Ok((target.to_string(), None, serving));
+    }
+    if let Some(provider) = unpooled_provider_prefix(gateway, binding, target) {
+        let reason = if !provider.enabled {
+            "已关闭".to_string()
+        } else {
+            format!("不在 {} 的共享供应商里", agent.as_str())
+        };
+        bail!(
+            "记忆{stage_label}模型 {target} 指定的供应商「{}」{reason}，没有改发给其他供应商；请在本地服务打开该供应商或把它加回共享供应商，或在「Codex → 高级」重新选择",
+            provider.relay.name
+        );
+    }
+    bail!(
+        "记忆{stage_label}模型 {target} 指定的供应商或模型当前不可用（已删除、已关闭或未提供），没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
+    );
+}
+
+/// 目录用：全局聚合记忆托管模型实际会发给哪些（供应商, 上游模型），不推进轮换位置。
+pub fn codex_memory_target_members(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    slug: &str,
+) -> Vec<(RelayProfile, String)> {
+    let Some(stage) = GatewayMemoryStage::from_model(slug) else {
+        return Vec::new();
+    };
+    expand_strict_memory_target(gateway, binding, &ToolId::Codex, stage, slug.trim(), false)
+        .map(|(_, _, relays)| relays)
+        .unwrap_or_default()
+}
+
 /// 请求上下文里有没有图片（#3150）。认 Responses（`input_image`）、Chat Completions（`image_url`）、
 /// Anthropic（`image`）与 Gemini（`inlineData` / `fileData` 的 `image/*`）几种写法，
 /// 历史消息、工具输出里的图片也算。只看消息字段（`input` / `messages` / `contents`），
@@ -2282,48 +2411,108 @@ fn resolve_plan_with(
     if binding_pool_relays(gateway, binding).is_empty() {
         bail!("共享供应商是空的或都已关闭：请在本地服务的「供应商」里添加或打开供应商");
     }
-    let default_model = binding_default_model(gateway, binding);
-    let (model, mapped_to_default) =
-        effective_model_detailed(gateway, binding, &default_model, requested_model);
-    let selected = selected_provider(gateway, binding, &model)?;
-    if selected.is_none() && is_disabled_group_model(gateway, &model) {
-        bail!("模型组 {model} 已停用");
-    }
     let conversation = conversation
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    let group = selected.is_none().then(|| group_for(gateway, &model)).flatten();
-    let group_id = group.as_ref().map(|group| group.id.clone());
-    // 图像输入模型（#3150）：组设了图像输入模型、请求上下文里又有图片时，这次只发给图像输入模型。
-    // 看的是整段上下文而不只是本轮新消息：历史里的图片每轮都会随上下文重发，交给不收图的成员
-    // 照样会被拒（或被上游悄悄丢掉），所以只要上下文里还带着图，就一直走图像输入模型，
-    // 直到压缩 / 新会话把图片移出上下文。
-    let image_group = group
-        .as_ref()
-        .filter(|group| images && !group.image_input_model.trim().is_empty());
-    // 改发图像输入模型的请求不参与会话固定：不记、不读，免得没图片的请求被拉去固定在图像输入模型上。
-    let sticky_ttl = group
-        .as_ref()
-        .filter(|_| image_group.is_none())
-        .and_then(|group| sticky_ttl(group.sticky));
-    let mut relays = match (selected, image_group) {
-        (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
-        (None, Some(group)) => {
-            let relays = expand_image_input_model(gateway, binding, group, advance);
-            if relays.is_empty() {
-                // 不退回组里其它成员：它们多半不收图，转过去只会报错或把图片丢掉。
+    let (model, mapped_to_default, group, group_id, image_group, sticky_ttl, mut relays) =
+        if let Some(stage) = GatewayMemoryStage::from_model(requested_model) {
+            // 全局聚合记忆模型（#3718）：严格按该阶段配置的目标路由，不可用时直接报错，
+            // 不走「未知模型 → 默认模型」也不剥离供应商前缀回退给其他供应商。
+            let (target, group, relays) = expand_strict_memory_target(
+                gateway,
+                binding,
+                agent,
+                stage,
+                requested_model.trim(),
+                advance,
+            )?;
+            let group_id = group.as_ref().map(|group| group.id.clone());
+            let sticky_ttl = group.as_ref().and_then(|group| sticky_ttl(group.sticky));
+            (target, false, group, group_id, None, sticky_ttl, relays)
+        } else {
+            let default_model = binding_default_model(gateway, binding);
+            let (model, mapped_to_default) =
+                effective_model_detailed(gateway, binding, &default_model, requested_model);
+            let selected = selected_provider(gateway, binding, &model)?;
+            if selected.is_none() && is_disabled_group_model(gateway, &model) {
+                bail!("模型组 {model} 已停用");
+            }
+
+            let group = selected.is_none().then(|| group_for(gateway, &model)).flatten();
+            let group_id = group.as_ref().map(|group| group.id.clone());
+            // 图像输入模型（#3150）：组设了图像输入模型、请求上下文里又有图片时，这次只发给图像输入模型。
+            // 看的是整段上下文而不只是本轮新消息：历史里的图片每轮都会随上下文重发，交给不收图的成员
+            // 照样会被拒（或被上游悄悄丢掉），所以只要上下文里还带着图，就一直走图像输入模型，
+            // 直到压缩 / 新会话把图片移出上下文。
+            let image_group = group
+                .as_ref()
+                .filter(|group| images && !group.image_input_model.trim().is_empty())
+                .cloned();
+            // 改发图像输入模型的请求不参与会话固定：不记、不读，免得没图片的请求被拉去固定在图像输入模型上。
+            let sticky_ttl = group
+                .as_ref()
+                .filter(|_| image_group.is_none())
+                .and_then(|group| sticky_ttl(group.sticky));
+            let mut relays = match (selected, image_group.as_ref()) {
+                (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
+                (None, Some(group)) => {
+                    let relays = expand_image_input_model(gateway, binding, group, advance);
+                    if relays.is_empty() {
+                        // 不退回组里其它成员：它们多半不收图，转过去只会报错或把图片丢掉。
+                        bail!(
+                            "模型组「{}」的图像输入模型 {} 不可用（池里没有打开的供应商提供它）：请求里带图片，没有改发给组里其它成员。请在本地服务「路由」里改选图像输入模型",
+                            group.name,
+                            group.image_input_model.trim()
+                        );
+                    }
+                    relays
+                }
+                (None, None) => expand_model(gateway, binding, &model, 0, &mut Vec::new(), advance),
+            };
+            if relays.is_empty()
+                && group_id.is_none()
+                && let Some(provider) = unpooled_provider_prefix(gateway, binding, &model)
+            {
+                // 显式指定了某家供应商的模型：那家用不了、池里也没人提供同名模型时明确报错，
+                // 不改发到默认模型，也不把带前缀的名字原样发给别家（#3179）。
+                let reason = if !provider.enabled {
+                    "已关闭".to_string()
+                } else {
+                    format!("不在 {} 的共享供应商里", agent.as_str())
+                };
+                let rest = model
+                    .split_once('/')
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or_default();
                 bail!(
-                    "模型组「{}」的图像输入模型 {} 不可用（池里没有打开的供应商提供它）：请求里带图片，没有改发给组里其它成员。请在本地服务「路由」里改选图像输入模型",
-                    group.name,
-                    group.image_input_model.trim()
+                    "模型 {model} 指定的供应商「{}」{reason}，池里也没有其它供应商提供 {rest}；为避免换成别的模型，这次请求没有发出。请在本地服务里打开该供应商或把它加回共享供应商，或改选其它模型",
+                    provider.relay.name
                 );
             }
-            relays
-        }
-        (None, None) => expand_model(gateway, binding, &model, 0, &mut Vec::new(), advance),
-    };
+            if relays.is_empty() && group_id.is_none() {
+                // 原样转发的未知模型：交给默认模型所在的供应商。
+                relays = match selected_provider(gateway, binding, &default_model)? {
+                    Some((relay, upstream)) => vec![(relay.clone(), upstream)],
+                    None => expand_model(
+                        gateway,
+                        binding,
+                        &default_model,
+                        0,
+                        &mut Vec::new(),
+                        advance,
+                    ),
+                }
+                .into_iter()
+                .map(|(relay, _)| (relay, model.clone()))
+                .collect();
+            }
+            if relays.is_empty() {
+                bail!("共享供应商里没有供应商提供模型 {model}");
+            }
+            (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays)
+        };
     // 依次：排序本身就是优先级，记下本来该先试的成员（会话固定挪动顺序之前）。
     let preferred = group
         .as_ref()
@@ -2340,43 +2529,6 @@ fn resolve_plan_with(
         && let Some(remembered) = recall_answer(group, conversation, Instant::now())
     {
         prefer_remembered(&mut relays, &remembered);
-    }
-    if relays.is_empty()
-        && group_id.is_none()
-        && let Some(provider) = unpooled_provider_prefix(gateway, binding, &model)
-    {
-        // 显式指定了某家供应商的模型：那家用不了、池里也没人提供同名模型时明确报错，
-        // 不改发到默认模型，也不把带前缀的名字原样发给别家（#3179）。
-        let reason = if !provider.enabled {
-            "已关闭".to_string()
-        } else {
-            format!("不在 {} 的共享供应商里", agent.as_str())
-        };
-        let rest = model.split_once('/').map(|(_, rest)| rest.trim()).unwrap_or_default();
-        bail!(
-            "模型 {model} 指定的供应商「{}」{reason}，池里也没有其它供应商提供 {rest}；为避免换成别的模型，这次请求没有发出。请在本地服务里打开该供应商或把它加回共享供应商，或改选其它模型",
-            provider.relay.name
-        );
-    }
-    if relays.is_empty() && group_id.is_none() {
-        // 原样转发的未知模型：交给默认模型所在的供应商。
-        relays = match selected_provider(gateway, binding, &default_model)? {
-            Some((relay, upstream)) => vec![(relay.clone(), upstream)],
-            None => expand_model(
-                gateway,
-                binding,
-                &default_model,
-                0,
-                &mut Vec::new(),
-                advance,
-            ),
-        }
-        .into_iter()
-        .map(|(relay, _)| (relay, model.clone()))
-        .collect();
-    }
-    if relays.is_empty() {
-        bail!("共享供应商里没有供应商提供模型 {model}");
     }
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();

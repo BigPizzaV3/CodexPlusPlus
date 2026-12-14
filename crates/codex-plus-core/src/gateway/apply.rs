@@ -269,6 +269,23 @@ fn agent_gateway_model_list(
         {
             models.push(alias);
         }
+        // 全局聚合记忆提取 / 整合托管模型（#3718）：标成隐藏条目写进目录，沿用目标模型窗口与能力。
+        for (configured, slug) in [
+            (
+                &binding.memory_extract_model,
+                crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+            ),
+            (
+                &binding.memory_consolidation_model,
+                crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+            ),
+        ] {
+            if !configured.trim().is_empty()
+                && !models.iter().any(|model| model.eq_ignore_ascii_case(slug))
+            {
+                models.push(slug.to_string());
+            }
+        }
         models
     } else {
         route::binding_exposed_models(gateway, binding)
@@ -280,24 +297,30 @@ fn agent_gateway_model_list(
         // Codex 模型用本机官方缓存的窗口（#3161：内置兼容资料是给中转的，会把 500000 压成 272000）；
         // 再没有就不带，交给 Agent 自带的模型资料。
         .map(|model| {
-            let declared_window = std::iter::once(&binding.model)
-                .chain([
-                    &binding.claude_roles.opus,
-                    &binding.claude_roles.sonnet,
-                    &binding.claude_roles.haiku,
-                    &binding.claude_roles.subagent,
-                ])
-                .chain(binding.extra_models.iter())
-                .find_map(|raw| {
-                    let (slug, window) = crate::model_suffix::parse_model_suffix(raw);
-                    window.filter(|_| slug.eq_ignore_ascii_case(model))
-                });
-            match route::model_entry_window(gateway, binding, model)
+            let (lookup_model, target_suffix_window) = route::codex_memory_target_model(binding, model)
+                .filter(|target| !target.is_empty())
+                .map(crate::model_suffix::parse_model_suffix)
+                .unwrap_or_else(|| (model.clone(), None));
+            let declared_window = target_suffix_window.or_else(|| {
+                std::iter::once(&binding.model)
+                    .chain([
+                        &binding.claude_roles.opus,
+                        &binding.claude_roles.sonnet,
+                        &binding.claude_roles.haiku,
+                        &binding.claude_roles.subagent,
+                    ])
+                    .chain(binding.extra_models.iter())
+                    .find_map(|raw| {
+                        let (slug, window) = crate::model_suffix::parse_model_suffix(raw);
+                        window.filter(|_| slug.eq_ignore_ascii_case(&lookup_model))
+                    })
+            });
+            match route::model_entry_window(gateway, binding, &lookup_model)
                 .or(declared_window)
                 .or(binding.context_window)
                 .or_else(|| {
                     (*agent == ToolId::Codex)
-                        .then(|| route::official_native_window(gateway, binding, model))
+                        .then(|| route::official_native_window(gateway, binding, &lookup_model))
                         .flatten()
                 })
             {
@@ -488,6 +511,7 @@ pub fn codex_gateway_profile_on(
             crate::gateway::images::targets(gateway, &ToolId::Codex, None).is_ok(),
         )?;
     }
+    profile.config_contents = with_gateway_memory_models(&profile.config_contents, binding)?;
     Ok(profile)
 }
 
@@ -530,7 +554,11 @@ fn codex_model_auto_compact(
         if model.is_empty() || map.contains_key(&model) {
             continue;
         }
-        let Some(percent) = route::model_entry_auto_compact(gateway, binding, &model) else {
+        let lookup_model = route::codex_memory_target_model(binding, &model)
+            .filter(|target| !target.is_empty())
+            .map(|target| crate::model_suffix::parse_model_suffix(target).0)
+            .unwrap_or_else(|| model.clone());
+        let Some(percent) = route::model_entry_auto_compact(gateway, binding, &lookup_model) else {
             continue;
         };
         let token = format!("{}%", (percent * 100.0).round() / 100.0);
@@ -575,6 +603,41 @@ fn with_local_api_identity(contents: &str, image_generation: bool) -> anyhow::Re
     Ok(doc.to_string())
 }
 
+/// 在 Codex 托管供应商配置里写入全局聚合记忆模型的 `[memories]` 托管 slug（#3718）。
+/// 仅对已单独配置的阶段写入 `cpx-memory/extract` / `cpx-memory/consolidation`，未配置的阶段不写，
+/// 由 `relay_config` 保留用户手写配置并仅清理失效的托管 slug。
+fn with_gateway_memory_models(contents: &str, binding: &AgentBinding) -> anyhow::Result<String> {
+    let manage_extract = !binding.memory_extract_model.trim().is_empty();
+    let manage_consolidation = !binding.memory_consolidation_model.trim().is_empty();
+    if !manage_extract && !manage_consolidation {
+        return Ok(contents.to_string());
+    }
+    let mut doc = contents
+        .parse::<toml_edit::DocumentMut>()
+        .context("托管供应商配置不是合法 TOML")?;
+    if doc.get("memories").and_then(toml_edit::Item::as_table_like).is_none() {
+        doc["memories"] = toml_edit::table();
+    }
+    if let Some(memories) = doc
+        .get_mut("memories")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        if manage_extract {
+            memories.insert(
+                "extract_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+            );
+        }
+        if manage_consolidation {
+            memories.insert(
+                "consolidation_model",
+                toml_edit::value(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL),
+            );
+        }
+    }
+    Ok(doc.to_string())
+}
+
 /// 「模型名后带供应商」关掉时用的看不见的标记：各家那份追加 N 个零宽空格（N 是这家在池里的位置），
 /// 自动那份追加一个零宽非连接符。看起来和模型名一样，分组脚本按原文比对时又互不相同。
 const PROVIDER_MARK: &str = "\u{200B}";
@@ -608,6 +671,31 @@ fn codex_model_metadata(
         std::collections::HashSet::new();
     let mut metadata = Map::new();
     for (model, _) in crate::tools::grok::parse_grok_model_list(model_list) {
+        if crate::aggregate_catalog::is_aggregate_memory_model(&model) {
+            // 全局聚合记忆托管模型（#3718）：沿用目标模型的能力元数据，标记为隐藏，不进 Codex 选择器。
+            let members = route::codex_memory_target_members(gateway, binding, &model);
+            let mut fields = members
+                .first()
+                .and_then(|(relay, upstream)| {
+                    let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
+                    member_catalog_entry(gateway, &mut member_catalogs, &relays, index, upstream)
+                })
+                .map(|entry| catalog_ui_fields(&entry))
+                .unwrap_or_default();
+            if members
+                .iter()
+                .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
+            {
+                fields.insert("supports_search_tool".into(), json!(false));
+            }
+            fields.insert("display_name".into(), json!(model.clone()));
+            fields.insert("visibility".into(), json!("hide"));
+            fields.insert("codex_plus_group_id".into(), Value::Null);
+            fields.remove("codex_plus_group");
+            fields.remove("codex_plus_favorite");
+            metadata.insert(model, Value::Object(fields));
+            continue;
+        }
         if let Some(id) = model
             .get(..GROUP_MODEL_PREFIX.len())
             .filter(|prefix| prefix.eq_ignore_ascii_case(GROUP_MODEL_PREFIX))

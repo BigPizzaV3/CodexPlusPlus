@@ -4058,14 +4058,82 @@ fn strip_managed_aggregate_memory_models(doc: &mut DocumentMut) {
     }
 }
 
-/// 应用聚合供应商时同步 `[memories]`（#3539）：
-/// 若当前聚合配置了「记忆成员」，写入托管 slug 由本地代理精确路由到该成员与两阶段模型；
-/// 否则只清理托管 slug，不动用户手写的 `[memories]` 配置。
+/// 从配置文本里读出由全局聚合托管的记忆阶段开关（#3718）。
+fn gateway_managed_memory_stages(config_text: &str) -> (bool, bool) {
+    let Ok(doc) = parse_toml_document(config_text) else {
+        return (false, false);
+    };
+    let Some(memories) = doc.get("memories").and_then(Item::as_table_like) else {
+        return (false, false);
+    };
+    let has_extract = memories
+        .get("extract_model")
+        .and_then(Item::as_str)
+        .is_some_and(|value| value.trim() == crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL);
+    let has_consolidation = memories
+        .get("consolidation_model")
+        .and_then(Item::as_str)
+        .is_some_and(|value| {
+            value.trim() == crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL
+        });
+    (has_extract, has_consolidation)
+}
+
+/// 应用聚合供应商或全局聚合托管配置时同步 `[memories]`（#3539 / #3718）：
+/// - 全局聚合（`codex-plus-gateway`）按 profile 快照中声明的托管阶段分别写入
+///   `cpx-memory/extract` / `cpx-memory/consolidation`，未托管阶段仅清理残留 `cpx-memory/*`，
+///   不覆盖用户手写配置；
+/// - 直连聚合供应商配置了「记忆成员」时写入两项托管 slug；
+/// - 其余情况只清理托管 slug，不动用户手写的 `[memories]` 配置。
 fn apply_aggregate_memory_models_to_config_text(
     profile: &RelayProfile,
     config_text: &str,
 ) -> anyhow::Result<String> {
     let mut doc = parse_toml_document(config_text)?;
+    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        let (manage_extract, manage_consolidation) =
+            gateway_managed_memory_stages(&profile.config_contents);
+        if manage_extract || manage_consolidation {
+            if doc.get("memories").and_then(Item::as_table_like).is_none() {
+                doc["memories"] = toml_edit::table();
+            }
+            let should_remove_table = if let Some(memories) =
+                doc.get_mut("memories").and_then(Item::as_table_like_mut)
+            {
+                for (key, managed, slug) in [
+                    (
+                        "extract_model",
+                        manage_extract,
+                        crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL,
+                    ),
+                    (
+                        "consolidation_model",
+                        manage_consolidation,
+                        crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL,
+                    ),
+                ] {
+                    if managed {
+                        memories.insert(key, toml_edit::value(slug));
+                    } else if memories
+                        .get(key)
+                        .and_then(Item::as_str)
+                        .is_some_and(crate::aggregate_catalog::is_aggregate_memory_model)
+                    {
+                        memories.remove(key);
+                    }
+                }
+                memories.is_empty()
+            } else {
+                false
+            };
+            if should_remove_table {
+                doc.as_table_mut().remove("memories");
+            }
+        } else {
+            strip_managed_aggregate_memory_models(&mut doc);
+        }
+        return Ok(normalize_optional_toml(doc));
+    }
     let has_memory_member = profile.relay_mode == RelayMode::Aggregate
         && SettingsStore::default()
             .load()

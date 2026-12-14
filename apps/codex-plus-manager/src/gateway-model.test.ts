@@ -900,3 +900,30 @@ test("ChatGPT 账号的生图模型显示成不带版本号的 GPT Image，其�
   assert.equal(imageModelLabel("gpt-image-2", false), "gpt-image-2");
   assert.equal(imageModelLabel("flux-kontext-pro", false), "flux-kontext-pro");
 });
+
+test("全局聚合记忆提取与整合模型（#3718）随绑定草稿往返，并在高级设置中固定供应商", async () => {
+  const { strictTargetAvailable } = await import("./gateway-model.ts");
+  const legacy = { ...blankBinding(), enabled: true, model: "gpt-6.1-sol" };
+  const initial = draftFromBinding(legacy) as Record<string, unknown>;
+  assert.equal(initial.memoryExtractModel, "");
+  assert.equal(initial.memoryConsolidationModel, "");
+  const draft = {
+    ...draftFromBinding(legacy),
+    memoryExtractModel: " workbuddy/deepseek-v4.1-flash ",
+    memoryConsolidationModel: " backup/deepseek-v4-pro ",
+  } as Parameters<typeof bindingFromDraft>[0];
+  const saved = bindingFromDraft(draft, legacy) as Record<string, unknown>;
+  assert.equal(saved.memoryExtractModel, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(saved.memoryConsolidationModel, "backup/deepseek-v4-pro");
+  const roundtripped = draftFromBinding(saved as unknown as typeof legacy) as Record<string, unknown>;
+  assert.equal(roundtripped.memoryExtractModel, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(roundtripped.memoryConsolidationModel, "backup/deepseek-v4-pro");
+  const data = payload();
+  const first = data.pool[0];
+  assert.equal(strictTargetAvailable(data, `${first.id}/${first.models[0]}`, []), true);
+  assert.equal(strictTargetAvailable(data, `${first.id}/missing-model`, []), false);
+  assert.equal(strictTargetAvailable(data, `${first.id}/${first.models[0]}`, [first.id]), false);
+  const agents = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8");
+  assert.match(agents, /title=\{t\("记忆提取模型"\)\}/);
+  assert.match(agents, /title=\{t\("记忆整合模型"\)\}/);
+});
