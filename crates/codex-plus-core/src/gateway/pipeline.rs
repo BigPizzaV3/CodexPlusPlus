@@ -1125,7 +1125,7 @@ async fn attempt_native(
     } else {
         relay.user_agent.trim().to_string()
     };
-    let client = crate::http_client::proxied_client_for_relay(&user_agent, &relay)
+    let client = crate::http_client::protocol_proxy_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
     let build_native_request = |use_zstd: bool| {
         let mut builder = client
