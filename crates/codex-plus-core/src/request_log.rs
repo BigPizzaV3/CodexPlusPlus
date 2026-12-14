@@ -2025,6 +2025,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn trimming_preserves_custom_windows_acl() {
+        check_windows_log_acl("/inheritance:r");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trimming_preserves_inheritable_windows_acl() {
+        check_windows_log_acl("/inheritance:e");
+    }
+
+    #[cfg(windows)]
+    fn check_windows_log_acl(inheritance: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(REQUEST_LOG_FILE);
         let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
@@ -2035,7 +2046,7 @@ mod tests {
         .unwrap();
         let configured = std::process::Command::new("icacls")
             .arg(&path)
-            .args(["/inheritance:r", "/grant:r", "*S-1-5-11:(F)"])
+            .args([inheritance, "/grant:r", "*S-1-5-11:(F)"])
             .output()
             .unwrap();
         assert!(configured.status.success(), "failed to configure test ACL");
@@ -2047,6 +2058,7 @@ mod tests {
 
         append_request_log_at(&path, &entry("trigger")).unwrap();
 
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
         let after = std::process::Command::new("icacls")
             .arg(&path)
             .output()

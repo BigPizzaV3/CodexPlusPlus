@@ -4990,6 +4990,7 @@ pub(crate) fn atomic_write_stream(
 #[cfg(windows)]
 fn copy_file_dacl(source: &Path, target: &Path) -> std::io::Result<()> {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    // 固定版本的 claude-local 已为同一 windows 依赖启用 Win32_Security。
     use windows::Win32::Security::{
         DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
