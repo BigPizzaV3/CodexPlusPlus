@@ -15159,30 +15159,45 @@
       ? new URLSearchParams(location.search).get("codexPlusPage") : null;
   }
 
-  function preserveCodexPlusNativeVisit(history) {
-    if (!history || history.visit[codexPlusPageVisitHook]) return;
-    const visit = history.visit;
-    history.visit = function (options, navigate) {
-      if (!options.saveDepartingAtKey && options.target !== this.active && codexPlusPageRoute(this.location)) {
-        const { entries, index } = this.active.history;
-        // 侧栏恢复原生入口的最近访问位置；前进/返回仍保留新增页与设置的历史项。
-        for (let i = index - 1; i >= 0; i--) {
-          const entry = entries[i];
-          if (!codexPlusPageRoute(entry) && !entry.pathname.startsWith("/settings/")) {
-            options = { ...options, saveDepartingAtKey: entry.key };
-            break;
-          }
-        }
-      }
-      return visit.call(this, options, navigate);
+  function installCodexPlusRailHistory(history) {
+    if (!history?.selection?.history || typeof history.publish !== "function" || history.publish[codexPlusPageVisitHook]) return;
+    // 原生按入口分栈。活动入口持有完整访问顺序，其他入口只保留各自可恢复的原生页。
+    const owners = new WeakMap();
+    const nativePages = new WeakMap();
+    const publish = history.publish;
+    const remember = (root, entry) => {
+      owners.set(entry, root);
+      if (!codexPlusPageRoute(entry) && !entry.pathname.startsWith("/settings/")) nativePages.set(root, entry);
     };
-    history.visit[codexPlusPageVisitHook] = true;
+    const initial = history.active.history;
+    for (let i = 0; i <= initial.index; i++) remember(history.active, initial.entries[i]);
+    history.publish = function () {
+      const { active: from, history: previous } = this.selection;
+      const owner = owners.get(this.location);
+      if (this.active !== from) {
+        // 独立标签页及关闭入口不参与侧栏历史。
+        if (!from.destinationId || !this.active.destinationId || !this.roots.includes(from)) return publish.call(this);
+        // 切换入口是一次新访问，不沿用恢复页的 key 或前进分支。
+        const entries = previous.entries.slice(0, previous.index + 1);
+        entries.push({ ...this.location, key: crypto.randomUUID() });
+        this.active.history = { entries, index: entries.length - 1, popDelta: 0 };
+      } else if (owner && owner !== from && this.roots.includes(owner)) {
+        // 返回/前进已由 go 移动游标，只同步入口，不再发起导航。
+        owner.history = from.history;
+        this.active = owner;
+      }
+      if (this.active !== from && nativePages.has(from)) {
+        from.history = { entries: [nativePages.get(from)], index: 0, popDelta: 0 };
+      }
+      remember(this.active, this.location);
+      return publish.call(this);
+    };
+    history.publish[codexPlusPageVisitHook] = true;
   }
 
   function navigateCodexPlusPage(entry) {
-    const { location, history } = codexPlusNativePageContext(true);
+    const { location } = codexPlusNativePageContext();
     if (!location || codexPlusPageRoute(location) === entry) return false;
-    preserveCodexPlusNativeVisit(history);
     // 路由由原生管理；不能 pushState 或自行修改返回/前进按钮。
     window.dispatchEvent(new MessageEvent("message", {
       data: { type: "navigate-to-route", path: `${codexPlusPagePath}?codexPlusPage=${encodeURIComponent(entry)}` },
@@ -15287,8 +15302,9 @@
   }
 
   function installCodexPlusPageNavigationCloseHandler() {
-    const { location } = codexPlusNativePageContext();
+    const { location, history } = codexPlusNativePageContext(true);
     if (location) {
+      installCodexPlusRailHistory(history);
       restoreCodexPlusPageBackButton();
       window.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
       document.removeEventListener("click", window.__codexPlusPageNavigationCloseHandler, true);
