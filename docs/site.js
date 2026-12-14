@@ -156,7 +156,7 @@ const translations = {
   "交流与支持": "Community and support",
   "一起把「++」做得更好": "Make ++ better together",
   "欢迎反馈问题、分享拓展、主题和使用经验。提交 Issue 时，请附上系统、Codex++ 版本、复现步骤与已脱敏的日志。": "Report issues and share extensions, themes, and tips. Include your operating system, Codex++ version, steps to reproduce, and redacted logs when opening an issue.",
-  "QQ 交流 4 群 · 1127858981 ↗": "QQ community group 4 · 1127858981 ↗",
+  "QQ 交流 5 群 · 1140387985 ↗": "QQ community group 5 · 1140387985 ↗",
   "感谢赞助商": "Thanks to our sponsors",
   "感谢以下赞助商对项目的支持。服务范围、价格与活动以各平台官网说明为准。": "Thanks to these sponsors for supporting the project. Refer to each provider's official website for services, prices, and offers.",
   "赞助商列表自动更新 · 查看来源 ↗": "Sponsors update automatically · View source ↗",
