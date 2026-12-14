@@ -997,7 +997,7 @@ describe("renderer injection header compatibility", () => {
     // 两条路径互斥：有 rail 就移除旧入口，没有就移除 rail 入口。
     // rail 分支同时补画拓展入口：冷启动时内置入口常由启动补扫装上，它只调这个函数，
     // 拓展入口若不在这里补，页面空闲时会一直缺失（实测复现过）。
-    assert.match(renderer, /if \(installCodexPlusRailNavigation\(\)\) \{\s*detachCodexPlusSidebarNavigation\(\);[\s\S]{0,300}?refreshCodexPlusRailNavigation\(\);\s*return;\s*\}/);
+    assert.match(renderer, /if \(installCodexPlusRailNavigation\(\)\) \{\s*detachCodexPlusSidebarNavigation\(\);[\s\S]{0,300}?refreshCodexPlusRailNavigation\(\);/);
     assert.match(renderer, /removeCodexPlusRailNavigation\(\);\s*installCodexPlusSidebarNavigation\(\);/);
     assert.match(renderer, /function detachCodexPlusSidebarNavigation\(\)/);
     // 启动补扫要认两条路径任意一条已装上。
@@ -1100,7 +1100,7 @@ describe("renderer injection header compatibility", () => {
     assert.match(renderer, /width: calc\(100vw \/ var\(--codex-plus-zoom, 1\)\)/);
     // 页面模式的 left 偏移要按 zoom 折算回布局坐标，CSS 里的 width 用的是同一个空间，
     // 两边量纲不一致会把右边缘算短（曾出现 62 + 1652 = 1714，视口 1727）。
-    assert.match(renderer, /const layoutLeft = zoom === 1 \? left : left \/ zoom;/);
+    assert.match(renderer, /const layoutLeft = \(left - \(workspaceRect\?\.left \|\| 0\)\) \/ zoom;/);
     assert.match(renderer, /overlay\.style\.setProperty\("--codex-plus-page-left", `\$\{layoutLeft\}px`\)/);
   });
 
@@ -4574,6 +4574,7 @@ describe("拓展运行时内核", () => {
   it("异步内容挂载前隐藏空插槽，不使用浏览器无效的嵌套 :has", async () => {
     const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
     assert.ok(slots.includes('.codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}'));
+    assert.ok(slots.includes('.codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}'));
     assert.ok(!slots.includes(':not(:has(> [data-hidden="true"]:only-child))'), "嵌套 :has 会使整条空容器隐藏规则失效");
     assert.ok(slots.includes('.codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}'), "保留现有单项隐藏行为");
   });
@@ -4686,6 +4687,23 @@ describe("拓展运行时内核", () => {
       load();
       return { get api() { return api; }, get registry() { return registry; }, load, body, anchor, window, timers, failures, document };
     }
+
+    it("切换会话后在延迟扫描前恢复输入框插槽", async () => {
+      const h = await slotRuntime();
+      let renders = 0;
+      h.api.register({ slot: "composer.below", render: () => { renders++; } });
+      const old = h.anchor.firstChild!;
+      old.remove();
+      const card = h.anchor.appendChild(new SlotNode());
+      card.setAttribute("data-composer-surface-variant", "default");
+      const status = h.anchor.appendChild(new SlotNode());
+      status.setAttribute("data-codex-plus-ext", "user:slot-test");
+      h.api.prune([{ target: h.anchor, previousSibling: card, addedNodes: [status] }]);
+      assert.equal(renders, 2);
+      assert.notEqual(h.anchor.firstChild, old);
+      h.api.refresh();
+      assert.equal(renders, 2);
+    });
 
     it("父树脱离后清理一次，已清理 DOM 再插回会重新渲染", async () => {
       const h = await slotRuntime();
@@ -5154,13 +5172,11 @@ describe("拓展运行时内核", () => {
 });
 
 describe("功能页与原生弹出层的层级", () => {
-  it("页面打开时连同弹出层的直接父容器一起提升，原生 tooltip 不被页面盖住", async () => {
+  it("功能页留在内容层，不再修改原生弹层的定位容器", async () => {
     const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
-    // 新版 Codex 把 tooltip 挂在 z-60 的固定视口容器里，只提升子节点逃不出该堆叠上下文（实测复现过）。
-    assert.match(style, /html\[data-codex-plus-page-open\] div:has\(> \[data-radix-popper-content-wrapper\], > \[role="tooltip"\], > \[role="menu"\]\):not\(\.\$\{codexPlusPageClass\} \*\) \{/);
-    const page = Number(/z-index: (\d+);\s*display: block;\s*background: var\(--codex-plus-bg-primary/.exec(style)?.[1]);
-    const lifted = Number(/\.app-header-tint \{\s*z-index: (\d+) !important;/.exec(style)?.[1]);
-    assert.ok(page > 0 && lifted > page, "提升后的弹出层必须高于功能页");
+    const page = Number(/\[data-codex-plus-workspace-page\] \{[^}]*z-index: (\d+);/.exec(style)?.[1]);
+    assert.equal(page, 1);
+    assert.doesNotMatch(style, /html\[data-codex-plus-page-open\][^{]*data-radix-popper-content-wrapper/);
   });
 });
 

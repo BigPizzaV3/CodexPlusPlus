@@ -5634,6 +5634,28 @@ fn uninstall_cleanup_without_config_is_noop() {
 }
 
 #[test]
+fn clear_relay_config_preserves_unrelated_custom_loopback_overrides() {
+    for url in [
+        "http://127.0.0.1:15721/v1",
+        "http://127.0.0.1:15721/gw/codex/v1",
+        "http://[::1]:15721/custom",
+        "https://localhost:15721/custom/backend-api",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("openai_base_url = '{url}'\nchatgpt_base_url = '{url}'\n"),
+        )
+        .unwrap();
+        clear_relay_config_to_home(home.path()).unwrap();
+        let config: toml::Value = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        assert_eq!(config.get("openai_base_url").and_then(toml::Value::as_str), Some(url));
+        assert_eq!(config.get("chatgpt_base_url").and_then(toml::Value::as_str), Some(url));
+    }
+}
+
+#[test]
 fn clear_relay_config_removes_only_managed_openai_base_url() {
     let managed = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -5664,6 +5686,30 @@ base_url = "https://relay.example/v1"
     clear_relay_config_to_home(custom.path()).unwrap();
     let config = std::fs::read_to_string(custom.path().join("config.toml")).unwrap();
     assert!(config.contains(r#"openai_base_url = "https://user-openai.example/v1""#));
+
+    let foreign_loopback = tempfile::tempdir().unwrap();
+    std::fs::write(
+        foreign_loopback.path().join("config.toml"),
+        r#"openai_base_url = "http://127.0.0.1:3425/backend-api/codex"
+chatgpt_base_url = "https://localhost:57322/backend-api/"
+model_provider = "custom"
+
+[model_providers.custom]
+base_url = "http://127.0.0.1:3425/v1"
+
+[model_providers.codex_plus_managed]
+name = "OpenAI"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:3425/backend-api/codex"
+"#,
+    )
+    .unwrap();
+    clear_relay_config_to_home(foreign_loopback.path()).unwrap();
+    let config = std::fs::read_to_string(foreign_loopback.path().join("config.toml")).unwrap();
+    assert!(!config.contains("openai_base_url"), "{config}");
+    assert!(!config.contains("chatgpt_base_url"), "{config}");
+    assert!(!config.contains("127.0.0.1:3425"), "{config}");
 }
 
 #[test]

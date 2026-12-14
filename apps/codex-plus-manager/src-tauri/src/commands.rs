@@ -2924,6 +2924,10 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
         // 多开实例自带 --user-data-dir，与主实例的单实例锁无关，绝不结束主 Codex。
         replace_blocking_main_instance: false,
     };
+    // 多开进程不执行管理器 setup；授权变更后也应立即接续采集，不等首次历史查询。
+    codex_plus_core::settings::set_external_settings_change_listener(
+        codex_plus_launcher::sync_usage_history_capture,
+    );
     let receipt = match crate::remote_control_worker::register_routes()
         .and_then(|()| codex_plus_launcher::start_with_receipt(launch_options))
     {
@@ -3784,6 +3788,24 @@ pub fn run_auto_takeover_launch(request: LaunchRequest) -> Result<(), String> {
     // 自动接管也走常驻 helper：Codex 之后退出时本地代理仍可被外部客户端使用。
     sync_resident_helper();
     codex_plus_launcher::start(launch_options).map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+pub fn weixin_connect_check_import_directory(
+    work_dir: String,
+    allow_from: String,
+    allow_outbound_attachments: bool,
+) -> Result<(), String> {
+    let path = Path::new(work_dir.trim());
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("该工作目录不存在或无法访问，请选择其他目录。".into());
+    }
+    codex_plus_core::connect::outbound::validate_settings(
+        allow_outbound_attachments,
+        &allow_from,
+        &work_dir,
+    )
+    .map_err(|error| error.to_string())
 }
 
 // 界面会轮询 / 聚焦时读：不占主线程。
@@ -13440,6 +13462,17 @@ fn default_log_lines() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weixin_import_directory_checks_local_path_and_outbound_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_string_lossy().into_owned();
+        let check = super::weixin_connect_check_import_directory;
+        assert!(check(path.clone(), String::new(), false).is_ok());
+        assert!(check(root.path().join("missing").to_string_lossy().into_owned(), String::new(), false)
+            .unwrap_err().contains("不存在或无法访问"));
+        assert!(check(path, "*".into(), true).unwrap_err().contains("允许的微信用户 ID"));
+    }
+
     #[test]
     fn claude_sensevoice_entry_asks_before_replacing_a_remote_dictation_setup() {
         use codex_plus_core::settings::{DictationProvider, DictationSettings};

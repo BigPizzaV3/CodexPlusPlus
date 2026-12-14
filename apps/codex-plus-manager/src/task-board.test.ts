@@ -131,8 +131,8 @@ test("Codex 左侧图标栏的「任务面板」入口：登记进所有写死�
   assert.match(renderer, /\{ id: codexPlusRailTasksId, label: "任务面板", iconMarkup: icons\.tasks, withStatus: false, onActivate: openCodexPlusTaskBoardPage \}/);
   assert.match(renderer, /\[codexPlusRailTasksId, \["tasks"\]\],/, "选中态");
   assert.match(renderer, /if \(tab === codexPlusTaskBoardTab\) return "tasks";/);
-  // 两处图标栏点击监听都要排除新入口，否则点它会把刚打开的页面关掉。
-  assert.equal(renderer.split("#${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 2);
+  // 旧外壳的一处共享图标栏监听排除内置入口。
+  assert.equal(renderer.split("#${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 1);
   assert.match(renderer, /#\$\{codexPlusRailTasksId\} > button/, "扫描调度排除自己的节点");
   assert.match(renderer, /data-codex-plus-active-tab="\$\{codexPlusTaskBoardTab\}"/);
   assert.match(renderer, /markCodexPlusExtensionNode\(overlay, "builtin-task-board"\)/);
@@ -175,7 +175,7 @@ test("交给 Codex：开始按钮走 core 的 start，对话行跳到那条对�
   const page = await read(shardPath);
   const core = await read("../../../crates/codex-plus-core/src/task_board.rs");
   assert.ok(core.includes(`"start" =>`), "后端有 start 动作");
-  assert.match(page, /codexPlusTaskRun\("start", \{ id: task\.id \}\)\) closeCodexPlusPage\(\);/, "开始成功后关掉本页，露出 Codex 的新对话");
+  assert.match(page, /codexPlusTaskRun\("start", \{ id: task\.id \}\) && page\.isConnected\) returnFromCodexPlusPage\(\);/, "开始成功且仍停留在该页时才退出功能页路由");
   assert.match(page, /await state\.lastWrite;/, "等失焦保存写完，新对话里是最新的标题和正文");
   assert.match(page, /type: "navigate-to-route", path: `\/local\/\$\{threadId\}`/);
   assert.match(page, /JSON\.stringify\(\[data\.tasks, data\.runs\]\)/, "定时重读也比对对话进展");

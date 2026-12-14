@@ -195,6 +195,14 @@ pub enum ReplySource {
 
 /// 决定一个请求怎么应答。
 pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
+    reply_for_with_store(method, path, account_settings::store)
+}
+
+fn reply_for_with_store(
+    method: &str,
+    path: &str,
+    store: impl FnOnce() -> account_settings::AccountSettingsStore,
+) -> (ReplySource, Reply) {
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.ends_with("/oauth/token") {
         return (ReplySource::Token, token_reply());
@@ -209,7 +217,7 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
             },
         );
     }
-    // 强调色跟着账号走：改的时候存下来、原样回写（见 [`account_settings`]）。
+    // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
         let settings_user = recordings()
             .get(&format!("GET {SETTINGS_USER_PATH}"))
@@ -218,7 +226,7 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
         let (status, body) = account_settings::account_user_setting_reply(
             path,
             settings_user,
-            &account_settings::store(),
+            &store(),
         );
         return (
             ReplySource::Synthetic,
@@ -249,8 +257,8 @@ pub fn reply_for(method: &str, path: &str) -> (ReplySource, Reply) {
     if let Some((canonical_path, recording)) = matched_recording {
         let mut body = personalize(canonical_path, recording.body);
         if canonical_path == SETTINGS_USER_PATH {
-            // 录制里的强调色是录制那个账号的（black），换成本机记的，没改过是 default。
-            body = account_settings::with_saved_theme(&body, &account_settings::store().chat_theme());
+            // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
+            body = account_settings::with_saved_settings(&body, &store());
         }
         return (
             ReplySource::Recorded,
@@ -1495,5 +1503,46 @@ mod tests {
             "accounts/check 变体路径必须返回 accounts 对象（#3618）"
         );
         set_profile(Profile::default());
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_reasoning_effort_visibility_to_settings_user() {
+        // 只给这次路由传入临时存储，避免影响并行测试读取的进程状态目录。
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let (patch_source, patch_reply) = reply_for_with_store(
+            "PATCH",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Atrue%2C%22low%22%3Atrue%2C%22medium%22%3Atrue%2C%22high%22%3Atrue%2C%22xhigh%22%3Atrue%2C%22max%22%3Atrue%2C%22ultra%22%3Atrue%2C%22persistent%22%3Atrue%7D",
+            &store,
+        );
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            })
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            }),
+            "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
+        );
     }
 }

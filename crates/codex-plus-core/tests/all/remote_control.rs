@@ -315,6 +315,27 @@ fn independent_weixin_focus_authorization_does_not_keep_the_web_service_alive() 
 }
 
 #[test]
+fn internet_is_opt_in_and_lan_disable_retires_its_identity() {
+    use codex_plus_core::remote_control as remote;
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    assert_eq!(remote::status()["internet"], json!({"enabled":false,"online":false}));
+    assert!(remote::dispatch("enableInternet", &json!({})).is_err());
+    // 整个用例都不启动网络，在磁盘上模拟保存过跨网身份的配置。
+    let seed = generate_token();
+    remote::update_state(|state| {
+        state.lan_enabled = true;
+        state.internet_seed = seed.clone();
+    }).unwrap();
+    let status = remote::status();
+    assert!(!status.to_string().contains(&seed));
+    assert_eq!(status["internet"]["online"], false);
+    assert!(remote::bridge_route(&json!({"action":"enableInternet"})).is_err());
+    assert_eq!(remote::set_lan_enabled(false).unwrap()["internet"]["enabled"], false);
+    assert!(!temp.state_text().contains("internetSeed"));
+}
+
+#[test]
 fn pairing_issues_device_tokens_that_can_be_revoked() {
     use codex_plus_core::remote_control::devices::{self, Principal, Role};
     let _guard = crate::common::global_state_lock();
@@ -548,9 +569,32 @@ fn server_starts_serves_page_and_stops() {
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     assert!(page.contains("Codex++ 远程控制"));
     assert!(page.contains("frame-ancestors 'none'"));
+    assert!(page.contains("apple-touch-icon"));
+    let manifest = get("/manifest.webmanifest", &host, None);
+    let manifest: Value = serde_json::from_str(manifest.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(manifest["start_url"], "/");
+    assert_eq!(manifest["icons"][1]["sizes"], "512x512");
+    assert!(get("/api/threads/t/earlier?before=1", &host, None).starts_with("HTTP/1.1 401"));
     assert!(get("/api/status", &host, None).starts_with("HTTP/1.1 401"));
     assert!(get("/api/status", "evil.example", Some(&token)).starts_with("HTTP/1.1 421"));
     assert!(get("/api/nothing", &host, Some(&token)).starts_with("HTTP/1.1 400"));
+
+    // 会话列表只取加加摘要，不构造/传输历史；旧客户端仍得到完整响应。
+    let data = |path: &str| {
+        let reply = get(path, &host, Some(&token));
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        body["data"].clone()
+    };
+    let summary = data("/api/jiajia?summary=1");
+    let full = data("/api/jiajia");
+    assert!(full["messages"].is_array());
+    assert!(summary["summary"].is_object());
+    assert_eq!(summary["summary"]["unread"], full["summary"]["unread"]);
+    assert!(summary.get("messages").is_none() && summary.get("hasMore").is_none());
+    let changes = data("/api/changes?since=stale&idle=1");
+    assert_eq!(changes["changed"], true);
+    assert!(changes["cursor"].is_string());
 
     // 同进程的微信连接经登记的弱引用直接用服务：拿得到服务和它的运行时，活能派到那个运行时上跑。
     let (service, runtime) = codex_plus_core::remote_control::hosted_service().expect("运行中要登记服务");
@@ -628,7 +672,13 @@ async fn occupied_preferred_ports_advertise_the_actual_https_listener() {
     }
     let paired_status = remote::start_pairing("view").unwrap();
     for link in paired_status["pairing"]["links"].as_array().unwrap() {
-        assert_eq!(reqwest::Url::parse(link["url"].as_str().unwrap()).unwrap().port(), Some(actual_lan));
+        let url = reqwest::Url::parse(link["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.port(), Some(actual_lan));
+        assert!(url.query().is_none());
+        let fragment = url.fragment().unwrap();
+        assert!(fragment.starts_with(&format!("pair={}&fp={}", paired_status["pairing"]["code"].as_str().unwrap(),
+            paired_status["lan"]["fingerprint"].as_str().unwrap().replace(':', ""))));
+        assert!(!fragment.contains("token="));
     }
     let saved = remote::load_state_from(&temp.dir.path().join("remote-control.json"));
     assert_eq!(saved.port, preferred_local);
@@ -699,7 +749,7 @@ fn current_controls_prefer_thread_settings() {
         },
         "latestCollaborationMode": { "mode": "plan", "settings": {} }
     });
-    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "permissionMode": "full-access", "collaborationMode": "plan" }));
+    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "collaborationMode": "plan" }));
     // 会话设置还没下发时退回 latest*
     let fresh = json!({ "latestModel": "mock-model", "latestReasoningEffort": null });
     assert_eq!(current_controls(&fresh)["model"], "mock-model");
@@ -912,15 +962,16 @@ fn background_permission_presets_map_to_sandbox_policies() {
     assert!(!headless_supports("plan"), "turn/start 没有协作模式字段");
 }
 
-/// 后台执行的接线：没在桌面打开的会话发消息不再让桌面打开它。
+/// 桌面优先但不切窗口；只有原生管理器和旧跟随路径都不可用时才走后台。
 #[test]
-fn sending_to_unopened_thread_runs_in_background() {
+fn sending_prefers_native_then_legacy_then_background_without_navigation() {
     let service = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote_control/service.rs")).unwrap();
     // send() 转给 send_with()（带附件的那个），检查真正干活的那个。
     let send = &service[service.find("pub async fn send_with(").unwrap()..];
     let send = &send[..send.find("\n    }\n").unwrap()];
     assert!(!send.contains("open_thread"), "发消息不能让桌面打开会话");
-    assert!(send.contains("ensure_headless"), "没在桌面打开的会话走后台");
+    assert!(send.find("desktop_for").unwrap() < send.find("self.follower").unwrap());
+    assert!(send.find("self.follower").unwrap() < send.find("ensure_headless").unwrap());
     let create = &service[service.find("pub async fn create_thread(").unwrap()..];
     let create = &create[..create.find("\n    }\n").unwrap()];
     assert!(!create.contains("open_thread"), "新建会话也不让桌面打开");
@@ -1204,4 +1255,308 @@ fn mirror_launch_args_follow_remote_control_switch() {
     assert_eq!(again, args, "已有的不重复加");
     let launcher = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/launcher.rs")).unwrap();
     assert!(launcher.contains("crate::remote_control::with_mirror_launch_args(normalize_codex_extra_args(extra_args))"), "启动 Codex 时接上");
+}
+
+/// 助手 Markdown 里的本地图片提取与安全校验：支持尖括号中文路径、file:// 与相对路径，
+/// 跳过代码块与行内代码，拒绝非图片文件、外链和指向非图片的符号链接。
+#[test]
+fn thread_markdown_image_extraction_and_validation() {
+    use codex_plus_core::remote_control::devices::Role;
+    use codex_plus_core::remote_control::server::required_role;
+    use codex_plus_core::remote_control::uploads::{
+        collect_view_image_paths, extract_markdown_image_targets, resolve_local_image_path,
+    };
+
+    assert_eq!(required_role("GET", &["threads", "t1", "image"]), Role::View);
+
+    let md = concat!(
+        "可以了，计算结果是 **123 × 999 = 122,877**。\n\n",
+        "![计算器截图](</Users/huangmo/Desktop/鹈鹕/计算器-123×999.jpg>)\n",
+        "![普通](/tmp/a.png \"说明\") `![行内代码](/tmp/skip.png)`\n",
+        "```md\n![代码块](/tmp/fenced.png)\n```\n",
+        "![相对](shots/out.webp)\n",
+    );
+    assert_eq!(
+        extract_markdown_image_targets(md),
+        vec![
+            "/Users/huangmo/Desktop/鹈鹕/计算器-123×999.jpg",
+            "/tmp/a.png",
+            "shots/out.webp",
+        ]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let img_dir = dir.path().join("鹈鹕");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    let jpg = img_dir.join("计算器-123×999.jpg");
+    std::fs::write(&jpg, b"\xff\xd8\xff\xd9").unwrap();
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, b"top-secret").unwrap();
+    let png = dir.path().join("att.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let canonical_jpg = jpg.canonicalize().unwrap();
+    let canonical_png = png.canonicalize().unwrap();
+
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path("鹈鹕/计算器-123×999.jpg", Some(dir.path())), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path("https://example.com/a.jpg", None), None);
+    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), None), None, "非图片文件必须拒绝");
+
+    #[cfg(unix)]
+    {
+        let fake_link = dir.path().join("fake.png");
+        std::os::unix::fs::symlink(&secret, &fake_link).unwrap();
+        assert_eq!(resolve_local_image_path(&fake_link.to_string_lossy(), None), None, "指向非图片文件的符号链接必须拒绝");
+    }
+
+    let view = json!({
+        "cwd": dir.path().to_string_lossy(),
+        "turns": [{
+            "items": [
+                { "type": "userMessage", "attachments": [{ "kind": "image", "path": png.to_string_lossy() }] },
+                { "type": "agentMessage", "text": format!("见图：\n![截图](<{}>)\n![非图]({})", jpg.display(), secret.display()) }
+            ]
+        }]
+    });
+    let (cwd, paths) = collect_view_image_paths(&view, None);
+    assert_eq!(cwd.as_deref(), Some(dir.path()));
+    assert_eq!(paths, vec![canonical_png, canonical_jpg]);
+}
+
+/// Cloudflare 外出连接：Token 提取、公网域名校验、Quick URL 提取、Host 严格匹配与不回显 Token。
+#[test]
+fn cloudflare_tunnel_validation_and_host_guard() {
+    use base64::Engine;
+    use codex_plus_core::remote_control::server::tunnel_host_allowed;
+    use codex_plus_core::remote_control::tunnel::{
+        TunnelConfig, extract_quick_url, extract_tunnel_token, host_from_https_url, normalize_public_url,
+    };
+
+    let raw_token = base64::engine::general_purpose::STANDARD
+        .encode(r#"{"a":"acc123","t":"11111111-2222-3333-4444-555555555555","s":"secret-value"}"#);
+    assert_eq!(extract_tunnel_token(&raw_token).unwrap(), raw_token);
+    assert_eq!(
+        extract_tunnel_token(&format!("sudo cloudflared service install {raw_token}")).unwrap(),
+        raw_token
+    );
+    assert_eq!(
+        extract_tunnel_token(&format!("cloudflared tunnel run --token={raw_token}")).unwrap(),
+        raw_token
+    );
+    assert!(extract_tunnel_token("not-a-valid-token").is_err());
+    assert!(extract_tunnel_token("").is_err());
+
+    assert_eq!(normalize_public_url("Codex.Example.COM/").unwrap(), "https://codex.example.com");
+    assert_eq!(normalize_public_url("https://codex.example.com:8443").unwrap(), "https://codex.example.com:8443");
+    assert!(normalize_public_url("http://codex.example.com").is_err(), "必须 https");
+    assert!(normalize_public_url("https://127.0.0.1").is_err(), "拒绝 IP");
+    assert!(normalize_public_url("https://localhost").is_err(), "拒绝 localhost");
+    assert!(normalize_public_url("https://codex.example.com/sub").is_err(), "拒绝带路径");
+
+    assert_eq!(
+        extract_quick_url("2026-12-13 INF |  https://quiet-river-1234.trycloudflare.com  |"),
+        Some("https://quiet-river-1234.trycloudflare.com".to_string())
+    );
+    assert_eq!(extract_quick_url("requesting https://api.trycloudflare.com/tunnel"), None);
+    assert_eq!(host_from_https_url("https://quiet-river-1234.trycloudflare.com"), Some("quiet-river-1234.trycloudflare.com".into()));
+
+    assert!(tunnel_host_allowed(Some("quiet-river-1234.trycloudflare.com"), Some("quiet-river-1234.trycloudflare.com")));
+    assert!(tunnel_host_allowed(Some("QUIET-RIVER-1234.trycloudflare.com:443"), Some("quiet-river-1234.trycloudflare.com")));
+    assert!(!tunnel_host_allowed(Some("evil.example.com"), Some("quiet-river-1234.trycloudflare.com")));
+    assert!(!tunnel_host_allowed(Some("quiet-river-1234.trycloudflare.com"), None));
+
+    let state = codex_plus_core::remote_control::tunnel::State::default();
+    let cfg = TunnelConfig {
+        enabled: false,
+        mode: "named".into(),
+        token: raw_token.clone(),
+        public_url: "https://codex.example.com".into(),
+        keep_awake: true,
+    };
+    let snap = state.snapshot(&cfg, Some(57362));
+    assert_eq!(snap["hasToken"], true);
+    assert_eq!(snap["localUrl"], "http://127.0.0.1:57362");
+    assert!(!snap.to_string().contains(&raw_token), "状态快照绝不能回显原始 Tunnel Token");
+}
+
+/// 真实联网冒烟测试：下载 cloudflared、拉起 Quick Tunnel、经公网 HTTPS 验证配对与权限边界，最后清理退出。
+#[test]
+#[ignore]
+fn live_cloudflare_quick_tunnel_smoke() {
+    use codex_plus_core::remote_control as remote;
+    use std::time::{Duration, Instant};
+
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+
+    remote::dispatch("enable", &json!({})).unwrap();
+    remote::dispatch("enableTunnel", &json!({})).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut last_phase = String::new();
+    let public_url = loop {
+        let st = remote::status();
+        let phase = st["tunnel"]["phase"].as_str().unwrap_or_default().to_string();
+        if phase != last_phase {
+            println!("tunnel phase -> {phase}: {:?}", st["tunnel"]["error"].as_str());
+            last_phase = phase.clone();
+        }
+        if let Some(url) = st["tunnel"]["publicUrl"].as_str() {
+            if st["tunnel"]["online"] == true {
+                println!("tunnel online: {url} (keepAwakeActive={})", st["tunnel"]["keepAwakeActive"]);
+                break url.to_string();
+            }
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for tunnel: {}", st["tunnel"]);
+        std::thread::sleep(Duration::from_millis(500));
+    };
+
+    // 生成配对码，验证 pairing.links 包含 Cloudflare 公网二维码。
+    let paired_status = remote::dispatch("startPairing", &json!({ "role": "message" })).unwrap();
+    let code = paired_status["pairing"]["code"].as_str().expect("pairing code").to_string();
+    let cf_link = paired_status["pairing"]["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["kind"] == "cloudflare")
+        .expect("cloudflare pairing link");
+    assert!(cf_link["url"].as_str().unwrap().starts_with(&format!("{public_url}/#pair={code}")));
+    assert!(cf_link["qrSvg"].as_str().unwrap().contains("<svg"));
+
+    // 真实通过公网 HTTPS 请求 Cloudflare 入口（最多等 20 秒让 DNS/边缘路由生效）。
+    let master_token = remote::load_state_from(&remote::state_path()).token;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let client = codex_plus_core::http_client::proxied_client_for_url_with_timeouts(
+            "CodexPlusPlus-TunnelSmoke",
+            &public_url,
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+
+        let page_deadline = Instant::now() + Duration::from_secs(30);
+        let html = loop {
+            match client.get(format!("{public_url}/")).send().await {
+                Ok(resp) if resp.status() == 200 => break resp.text().await.unwrap(),
+                Ok(resp) => {
+                    println!("waiting for edge propagation: HTTP {}", resp.status());
+                }
+                Err(err) => {
+                    println!("waiting for DNS/edge propagation: {err}");
+                }
+            }
+            assert!(Instant::now() < page_deadline, "public URL not reachable: {public_url}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        assert!(html.contains("markdownImageNode"), "返回的是最新的远程控制页面");
+
+        // 1. 未配对访问 /api/me -> 401
+        let unauth = client.get(format!("{public_url}/api/me")).send().await.unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. 用本机主令牌访问 Cloudflare 入口 -> 必须拒绝（401）
+        let master = client
+            .get(format!("{public_url}/api/me"))
+            .header("Authorization", format!("Bearer {master_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(master.status().as_u16(), 401, "隧道入口绝不认主令牌");
+
+        // 3. 经公网完成配对 -> 拿到设备令牌 -> 访问 /api/me 成功
+        let pair_resp = client
+            .post(format!("{public_url}/api/pair"))
+            .header("Origin", &public_url)
+            .json(&json!({ "code": code, "name": "SmokeTestPhone" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pair_resp.status().as_u16(), 200);
+        let pair_json: Value = pair_resp.json().await.unwrap();
+        assert_eq!(pair_json["ok"], true);
+        let device_token = pair_json["data"]["token"].as_str().unwrap().to_string();
+
+        let me_resp = client
+            .get(format!("{public_url}/api/me"))
+            .header("Authorization", format!("Bearer {device_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_resp.status().as_u16(), 200);
+        let me_json: Value = me_resp.json().await.unwrap();
+        assert_eq!(me_json["ok"], true);
+        assert_eq!(me_json["data"]["role"], "message");
+        println!("verified /api/me via Cloudflare: {}", me_json["data"]);
+
+        // 4. 权限边界：message 角色不能访问 full 权限接口（如 /api/mirror）-> 403
+        let forbidden = client
+            .get(format!("{public_url}/api/mirror"))
+            .header("Authorization", format!("Bearer {device_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status().as_u16(), 403);
+    });
+
+    // 关闭隧道后确认状态回落为 off。
+    let after = remote::dispatch("disableTunnel", &json!({})).unwrap();
+    assert_eq!(after["tunnel"]["enabled"], false);
+    remote::stop();
+}
+
+/// 定时会话路由权限与跨网放行：查看仅需 View，变更/运行需 Full，跨网 QUIC 与网页均开放。
+#[test]
+fn automations_routes_enforce_roles_and_web_support() {
+    use codex_plus_core::remote_control::devices::Role;
+    use codex_plus_core::remote_control::server::required_role;
+
+    assert_eq!(required_role("GET", &["automations"]), Role::View);
+    assert_eq!(required_role("POST", &["automations"]), Role::Full);
+
+    let internet = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote_control/internet.rs")).unwrap();
+    assert!(internet.contains(r#"| ["automations"]"#));
+    let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
+    assert!(page.contains(r#"id="automationsOpen""#) && page.contains(r#"id="mTabAutomations""#));
+    assert!(page.contains(r#"api("GET", "/automations")"#) && page.contains(r#"api("POST", "/automations", payload)"#));
+}
+
+/// Fast 模式与思考等级滑块：支持 serviceTier 规范化、回读校验与网页控件。
+#[test]
+fn service_tier_settings_parse_normalize_and_reflect() {
+    use codex_plus_core::remote_control::follower::{SettingsChange, current_controls};
+
+    let fast = SettingsChange::from_json(&json!({ "serviceTier": "fast" })).unwrap();
+    assert_eq!(fast.service_tier, Some(Some("fast".to_string())));
+
+    let priority = SettingsChange::from_json(&json!({ "serviceTier": "priority" })).unwrap();
+    assert_eq!(priority.service_tier, Some(Some("fast".to_string())));
+
+    let standard = SettingsChange::from_json(&json!({ "serviceTier": "standard" })).unwrap();
+    assert_eq!(standard.service_tier, Some(None));
+
+    let cleared = SettingsChange::from_json(&json!({ "serviceTier": null })).unwrap();
+    assert_eq!(cleared.service_tier, Some(None));
+
+    assert!(SettingsChange::from_json(&json!({ "serviceTier": "warp99" })).is_err());
+
+    let controls_fast = current_controls(&json!({
+        "latestThreadSettings": { "model": "gpt-6.3-astra", "effort": "xhigh", "serviceTier": "priority" }
+    }));
+    assert_eq!(controls_fast["serviceTier"], "fast");
+    assert!(fast.is_reflected_in(&controls_fast));
+    assert!(!cleared.is_reflected_in(&controls_fast));
+
+    let controls_std = current_controls(&json!({
+        "latestThreadSettings": { "model": "gpt-6.3-astra", "effort": "medium", "serviceTier": null }
+    }));
+    assert!(controls_std["serviceTier"].is_null());
+    assert!(cleared.is_reflected_in(&controls_std));
+
+    let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
+    assert!(page.contains("function createPowerSlider("));
+    assert!(page.contains("PS_FRAGMENT_SHADER"));
+    assert!(page.contains("changeSettings({ serviceTier })"));
 }

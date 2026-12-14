@@ -51,7 +51,7 @@ The Windows installer creates Desktop and Start Menu shortcuts. On macOS, drag `
 
 ## Community and Support
 
-Join <a href="https://qm.qq.com/q/5h3pxpxg7S">Codex++ community group 4 (QQ group: 1127858981)</a> to report issues, share feedback, or suggest features.
+Join <a href="https://qm.qq.com/q/FFDPFRneA">Codex++ QQ group 5 (1140387985)</a> to report issues, share feedback, or suggest features. Groups 1–4 are full.
 
 Telegram: <https://t.me/CodexPlusPlus>
 

@@ -1710,9 +1710,49 @@ pub fn relay_session_provider_from_config(contents: &str) -> RelaySessionProvide
         .unwrap_or_default()
 }
 
+// 网关和协议代理共用端口。只认本工具的当前或历史端口，不能按路径接管用户的中转。
+fn is_managed_codex_gateway_url(value: &str) -> bool {
+    value
+        .trim()
+        .trim_end_matches('/')
+        .strip_suffix("/gw/codex/v1")
+        .is_some_and(|origin| {
+            crate::protocol_proxy::is_managed_protocol_proxy_base_url(&format!("{origin}/v1"))
+        })
+}
+
+fn is_local_chatgpt_compat_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint.trim()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.path().trim_end_matches('/'), "/backend-api" | "/backend-api/codex")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host_str().is_some_and(|host| {
+                let bare = host.trim_start_matches('[').trim_end_matches(']');
+                bare.eq_ignore_ascii_case("localhost")
+                    || bare
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+            })
+    })
+}
+
 fn remove_managed_remote_control_openai_base_url(contents: &str) -> anyhow::Result<String> {
     let mut doc = parse_toml_document(contents)?;
-    update_remote_control_openai_base_url(&mut doc, false);
+    // 旧版无独立快照时只清受管代理、网关及已知的本地 ChatGPT 兼容路径。
+    // 仅凭主机是回环地址，无法认定这是切换前残留的覆盖。
+    for key in [OPENAI_BASE_URL_KEY, "chatgpt_base_url"] {
+        if doc.get(key).and_then(Item::as_str).is_some_and(|url| {
+            crate::protocol_proxy::is_managed_protocol_proxy_base_url(url)
+                || is_managed_codex_gateway_url(url)
+                || is_local_chatgpt_compat_endpoint(url)
+        }) {
+            doc.as_table_mut().remove(key);
+        }
+    }
+    sync_managed_session_provider(&mut doc, false);
     Ok(normalize_optional_toml(doc))
 }
 
@@ -2031,6 +2071,15 @@ fn backfill_profile_from_text(
         )?;
     }
     sync_profile_mode_from_backfilled_live(profile);
+    if profile.relay_mode == RelayMode::Official
+        && !profile.official_mix_api_key
+        && parse_toml_document(&profile.config_contents)
+            .ok()
+            .and_then(|doc| active_provider_id(&doc))
+            .is_none_or(|provider| provider == "openai")
+    {
+        profile.config_contents = sanitize_official_profile_config(&profile.config_contents)?;
+    }
     sync_context_limits_from_config(profile, &live_config);
     // 回填源用剥离工具写入 model 后的 config_contents：live_config 里的
     // `model =` 可能是 apply 写入的隐式默认/目标任务对齐值，固化进
@@ -2267,7 +2316,6 @@ pub fn sanitize_official_profile_config(contents: &str) -> anyhow::Result<String
         .map_err(|_| anyhow::anyhow!("纯官方配置快照 TOML 无法解析，已拒绝覆盖原配置。"))?;
     sanitize_official_profile_table(doc.as_table_mut());
     strip_managed_aggregate_memory_models(&mut doc);
-    update_remote_control_openai_base_url(&mut doc, false);
     Ok(normalize_optional_toml(doc))
 }
 
@@ -2292,6 +2340,8 @@ fn sanitize_official_profile_table(table: &mut dyn TableLike) {
         "model_providers",
         "model_catalog_json",
         "base_url",
+        "openai_base_url",
+        "chatgpt_base_url",
         "env_key",
         "requires_openai_auth",
         "OPENAI_API_KEY",

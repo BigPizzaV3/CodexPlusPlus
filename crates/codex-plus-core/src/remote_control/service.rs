@@ -1,13 +1,7 @@
-//! 远程控制的业务层：管理 IPC 连接、侧车、会话跟随，给 HTTP 层提供操作。
-//!
-//! 两条执行路径：
-//! - 会话已在桌面打开、桌面窗口持有它：跟随桌面（`Follower`），操作经 IPC follower 协议下发；
-//! - 没在桌面打开：**后台执行**（`headless::HeadlessSession`，侧车 `thread/resume` + `turn/start`），
-//!   桌面窗口不切换，用户可以在桌面里继续干别的。只有用户主动点「在桌面打开」才经 CDP 让桌面打开它。
-//!
-//! 后台执行跑的时候侧车持有该会话的写锁，此时「在桌面打开」会先放锁再打开。
+//! 远程会话优先复用本机桌面管理器的连接，旧桌面保留 IPC follower；均不可用时才启动侧车。
+//! 已在后台执行的会话先由侧车处理完，不抢写锁。只有用户主动要求打开时才切换桌面窗口。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +14,7 @@ use super::follower::{Follower, PERMISSION_PRESETS, SettingsChange, build_offlin
 use super::headless::{HeadlessSession, Hub, headless_supports};
 use super::jiajia::Jiajia;
 use super::ipc::{IpcConnection, IpcEndpoint, resolve_endpoint};
+use super::native::{self, Desktop, NativeStream};
 use super::sidecar::{Sidecar, resolve_codex_cli};
 use super::uploads::{Attachment, user_inputs};
 use super::versions::{IpcVersions, app_asar_path, default_versions, read_versions_from_asar};
@@ -51,16 +46,30 @@ impl ServiceConfig {
 
 /// 实时推送的来源。
 pub enum StreamSource {
+    Native(NativeStream),
     Desktop(Arc<Follower>),
     Background(Arc<HeadlessSession>),
 }
 
+#[derive(Default)]
+struct ThreadImages {
+    cwd: Option<PathBuf>,
+    allowed: HashSet<PathBuf>,
+}
+
+const MAX_CACHED_IMAGE_THREADS: usize = 200;
+const MAX_CACHED_IMAGES_PER_THREAD: usize = 500;
+
 pub struct RemoteService {
     config: ServiceConfig,
+    pub(super) changes: Arc<super::changes::Changes>,
+    pub(super) mobile_index: super::mobile_index::MobileIndex,
     ipc: Mutex<Option<Arc<IpcConnection>>>,
     sidecar: Mutex<Option<Arc<Sidecar>>>,
     followers: Mutex<HashMap<String, Arc<Follower>>>,
     headless: Mutex<Option<Arc<Hub>>>,
+    /// 每个会话消息中实际引用过的本地图片路径白名单（防止任意磁盘读取）。
+    thread_images: std::sync::Mutex<HashMap<String, ThreadImages>>,
     /// 加加（聊天机器人），第一次用到时建。
     jiajia: std::sync::OnceLock<Arc<Jiajia>>,
 }
@@ -69,12 +78,73 @@ impl RemoteService {
     pub fn new(config: ServiceConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
+            changes: super::changes::Changes::new(),
+            mobile_index: Default::default(),
             ipc: Mutex::new(None),
             sidecar: Mutex::new(None),
             followers: Mutex::new(HashMap::new()),
             headless: Mutex::new(None),
+            thread_images: std::sync::Mutex::new(HashMap::new()),
             jiajia: std::sync::OnceLock::new(),
         })
+    }
+
+    /// 登记会话视图或历史分页里实际引用过的本地图片路径。
+    pub(super) fn register_thread_images(&self, thread_id: &str, view: &Value) {
+        let fallback_cwd = self
+            .thread_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .and_then(|entry| entry.cwd.clone());
+        let (cwd, paths) = super::uploads::collect_view_image_paths(view, fallback_cwd.as_deref());
+        if cwd.is_none() && paths.is_empty() {
+            return;
+        }
+        let mut map = self.thread_images.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_CACHED_IMAGE_THREADS && !map.contains_key(thread_id) {
+            map.clear();
+        }
+        let entry = map.entry(thread_id.to_string()).or_default();
+        if let Some(dir) = cwd {
+            entry.cwd = Some(dir);
+        }
+        for path in paths {
+            if entry.allowed.len() >= MAX_CACHED_IMAGES_PER_THREAD {
+                break;
+            }
+            entry.allowed.insert(path);
+        }
+    }
+
+    fn lookup_registered_image(&self, thread_id: &str, raw_path: &str) -> Option<PathBuf> {
+        let map = self.thread_images.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(thread_id)?;
+        let resolved = super::uploads::resolve_local_image_path(raw_path, entry.cwd.as_deref())?;
+        entry.allowed.contains(&resolved).then_some(resolved)
+    }
+
+    /// 解析并校验某个会话允许读取的本地图片路径。
+    pub(super) async fn resolve_thread_image(&self, thread_id: &str, raw_path: &str) -> anyhow::Result<PathBuf> {
+        let candidate = if let Some(path) = self.lookup_registered_image(thread_id, raw_path) {
+            Some(path)
+        } else {
+            // 缓存未命中时刷新一次当前会话视图（例如服务重启后直接访问图片），并允许上传目录图片。
+            let _ = self.thread_view(thread_id).await;
+            self.lookup_registered_image(thread_id, raw_path).or_else(|| {
+                super::uploads::resolve(raw_path)
+                    .ok()
+                    .filter(|path| super::uploads::is_image_name(&path.to_string_lossy()))
+            })
+        };
+        let Some(path) = candidate else {
+            bail!("图片不存在或无权访问");
+        };
+        let meta = tokio::fs::metadata(&path).await.context("图片不存在")?;
+        if !meta.is_file() || meta.len() > super::uploads::MAX_IMAGE_BYTES {
+            bail!("图片过大或无法读取");
+        }
+        Ok(path)
     }
 
     /// 加加。状态放在 Codex++ 状态目录的 `jiajia/` 下。
@@ -84,6 +154,29 @@ impl RemoteService {
 
     pub fn codex_home(&self) -> &Path {
         &self.config.codex_home
+    }
+
+    // 实测、独立实例显式给端口；常规实例只用本次启动记录，不扫描其他浏览器或其他用户的目录。
+    pub(super) async fn desktop(&self) -> Option<Desktop> {
+        let port = match self.config.debug_port {
+            Some(port) => port,
+            None => crate::status::StatusStore::default().load_latest().ok().flatten()?.debug_port?,
+        };
+        Desktop::locate(port).await
+    }
+
+    pub(super) async fn desktop_call(&self, action: &'static str, params: Value) -> anyhow::Result<Option<Value>> {
+        match self.desktop().await {
+            Some(desktop) => desktop.call(action, params).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(super) async fn desktop_for(&self, thread_id: &str) -> Option<Desktop> {
+        if let Some(session) = self.headless_session(thread_id).await {
+            if session.owns_work().await { return None; }
+        }
+        self.desktop().await
     }
 
     fn endpoint(&self) -> IpcEndpoint {
@@ -119,6 +212,7 @@ impl RemoteService {
         let cli = resolve_codex_cli(self.config.app_dir.as_deref())
             .context("没找到 Codex 自带的 CLI（需要它来读取会话列表）")?;
         let sidecar = Sidecar::start(&cli, &self.config.codex_home).await?;
+        self.changes.sidecar(sidecar.events());
         *slot = Some(sidecar.clone());
         // 换了进程：之前的后台会话都不在它上面了。
         self.headless.lock().await.take();
@@ -159,8 +253,14 @@ impl RemoteService {
         Ok(session)
     }
 
-    /// 推送来源：桌面持有就跟随桌面，否则用后台会话（没有就建一个，不拿锁）。
+    /// 新版直接订阅桌面；断线后由客户端重连，重新选择来源。
     pub async fn stream_source(&self, thread_id: &str) -> anyhow::Result<StreamSource> {
+        if let Some(desktop) = self.desktop_for(thread_id).await {
+            if let Some(state) = desktop.state(thread_id).await? {
+                let first = native::view(thread_id, &state)?;
+                return Ok(StreamSource::Native(NativeStream::start(desktop, thread_id.to_string(), first)));
+            }
+        }
         if let Some(follower) = self.follower(thread_id).await? {
             return Ok(StreamSource::Desktop(follower));
         }
@@ -172,8 +272,20 @@ impl RemoteService {
         self.config.debug_port()
     }
 
+    pub async fn preferred_backend(&self) -> &'static str {
+        if matches!(self.desktop_call("probe", json!({})).await, Ok(Some(Value::Bool(true)))) {
+            "desktop"
+        } else if self.ipc().await.is_ok() {
+            "follower"
+        } else {
+            "background"
+        }
+    }
+
     pub async fn status(&self) -> Value {
         let (versions, version_source) = self.versions();
+        let desktop = self.desktop_call("probe", json!({})).await;
+        let native_ready = matches!(desktop, Ok(Some(Value::Bool(true))));
         let ipc = match self.ipc().await {
             Ok(conn) => json!({ "connected": true, "clientId": conn.client_id() }),
             Err(error) => json!({ "connected": false, "error": error.to_string() }),
@@ -182,6 +294,8 @@ impl RemoteService {
             "codexHome": self.config.codex_home,
             "appDir": self.config.app_dir,
             "endpoint": self.endpoint().to_string(),
+            "desktopManager": { "connected": native_ready },
+            "preferredBackend": if native_ready { "desktop" } else if ipc["connected"] == true { "follower" } else { "background" },
             "ipc": ipc,
             "ipcVersionSource": version_source,
             "ipcStreamVersion": versions.get("thread-stream-state-changed"),
@@ -190,30 +304,64 @@ impl RemoteService {
         })
     }
 
+    pub(crate) async fn list_projects(&self) -> anyhow::Result<Vec<Value>> {
+        match self.desktop_call("projects", json!({})).await? {
+            Some(Value::Array(projects)) => Ok(projects),
+            Some(_) => bail!("桌面项目列表格式错误"),
+            None => self.sidecar().await?.list_projects().await,
+        }
+    }
+
     pub async fn list_threads(&self, cursor: Option<&str>) -> anyhow::Result<Value> {
-        let sidecar = self.sidecar().await?;
-        let result = sidecar.list_threads(cursor, 50).await?;
-        let threads = result
-            .get("data")
-            .and_then(Value::as_array)
-            .map(|threads| {
-                threads
-                    .iter()
-                    .filter(|thread| thread.get("ephemeral").and_then(Value::as_bool) != Some(true))
-                    .map(|thread| {
-                        json!({
-                            "id": thread.get("id"),
-                            "title": thread.get("name").filter(|name| !name.is_null()).or_else(|| thread.get("preview")),
-                            "preview": thread.get("preview"),
-                            "cwd": thread.get("cwd"),
-                            "model": thread.get("model"),
-                            "updatedAt": thread.get("updatedAt"),
-                            "status": thread.pointer("/status/type"),
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        self.find_threads(cursor, "", false).await
+    }
+
+    pub(super) async fn find_threads(&self, cursor: Option<&str>, query: &str, archived: bool) -> anyhow::Result<Value> {
+        let term = query.trim();
+        anyhow::ensure!(term.len() <= 4096, "搜索内容过长");
+        let mut params = json!({"cursor":cursor,"archived":archived,"limit":50});
+        let method = if term.is_empty() { "thread/list" } else {
+            params["searchTerm"] = json!(term);
+            "thread/search"
+        };
+        let result = match self.desktop_call("list", params.clone()).await? {
+            Some(result) => result,
+            None => self.sidecar().await?.call(method, params.clone()).await?,
+        };
+        let row_json = |result: &Value, row: &Value, content_hit: bool| {
+            let thread = if content_hit { row.get("thread")? } else { row };
+            if thread["ephemeral"] == true { return None; }
+            let id = thread["id"].as_str()?;
+            Some(json!({
+                "id":id, "title":thread.get("name").filter(|name| !name.is_null()).or_else(|| thread.get("preview")),
+                "preview":thread["preview"], "cwd":thread["cwd"], "model":thread["model"], "updatedAt":thread["updatedAt"],
+                "status":thread.pointer("/status/type"), "snippet":row.get("snippet"), "archived":archived,
+                "readState":super::operations::receipt(&result["readStates"][id]),
+            }))
+        };
+        let mut threads = Vec::new();
+        // 原生全文搜索只匹配正文；第一页再按标题查一次，标题命中的排在前面。标题查询失败不影响正文结果。
+        if !term.is_empty() && cursor.is_none() {
+            let mut title_params = params.clone();
+            title_params["titleSearch"] = json!(true);
+            let title_hits = match self.desktop_call("list", title_params).await {
+                Ok(Some(found)) => Some(found),
+                Ok(None) => match self.sidecar().await {
+                    Ok(sidecar) => sidecar.call("thread/list", params.clone()).await.ok(),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            if let Some(found) = title_hits {
+                threads.extend(found["data"].as_array().into_iter().flatten().filter_map(|row| row_json(&found, row, false)));
+            }
+        }
+        let mut seen: std::collections::HashSet<String> = threads.iter().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect();
+        for row in result["data"].as_array().context("原生会话列表格式错误")? {
+            if let Some(item) = row_json(&result, row, !term.is_empty()) {
+                if seen.insert(item["id"].as_str().unwrap_or_default().to_owned()) { threads.push(item); }
+            }
+        }
         Ok(json!({ "threads": threads, "nextCursor": result.get("nextCursor") }))
     }
 
@@ -233,34 +381,85 @@ impl RemoteService {
         Ok(Some(follower))
     }
 
+    pub(super) async fn earlier_turns(&self, thread_id: &str, before: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
+        let page = if let Some(desktop) = self.desktop_for(thread_id).await {
+            match desktop.earlier(thread_id, before, cursor).await? {
+                Some(page) => page,
+                None => self.earlier_turns_fallback(thread_id, before).await?,
+            }
+        } else {
+            self.earlier_turns_fallback(thread_id, before).await?
+        };
+        self.register_thread_images(thread_id, &page);
+        Ok(page)
+    }
+
+    async fn earlier_turns_fallback(&self, thread_id: &str, before: &str) -> anyhow::Result<Value> {
+        if let Some(follower) = self.follower(thread_id).await? {
+            return follower.earlier(before);
+        }
+        if let Some(session) = self.headless_session(thread_id).await {
+            if session.owns_work().await {
+                return session.earlier(before).await;
+            }
+        }
+        let thread = self.sidecar().await?.read_thread(thread_id).await?;
+        super::follower::earlier_page(&super::follower::turns_of(&thread), before)
+    }
+
     pub async fn thread_view(&self, thread_id: &str) -> anyhow::Result<Value> {
+        let view = if let Some(desktop) = self.desktop_for(thread_id).await {
+            match desktop.state(thread_id).await? {
+                Some(state) => native::view(thread_id, &state)?,
+                None => self.thread_view_fallback(thread_id).await?,
+            }
+        } else {
+            self.thread_view_fallback(thread_id).await?
+        };
+        self.register_thread_images(thread_id, &view);
+        Ok(view)
+    }
+
+    async fn thread_view_fallback(&self, thread_id: &str) -> anyhow::Result<Value> {
         if let Some(follower) = self.follower(thread_id).await? {
             return Ok(follower.view());
         }
         // 后台正在跑（或刚跑完还没放锁）时用它的实时视图；否则读磁盘上的历史。
         if let Some(session) = self.headless_session(thread_id).await {
-            if session.is_holding() || session.is_running().await {
+            if session.owns_work().await {
                 return Ok(session.view().await);
             }
         }
-        let thread = self.sidecar().await?.read_thread(thread_id).await?;
-        Ok(build_offline_view(&thread))
+        let result = self.sidecar().await?.read_thread_response(thread_id).await?;
+        let mut view = build_offline_view(&result["thread"]);
+        view["readState"] = super::operations::receipt(&result["readState"]);
+        Ok(view)
     }
 
-    /// 让桌面打开会话并跟随。后台会话先放锁，桌面才拿得到写入权。
+    /// 只有显式「在桌面打开」才导航。新版没有 owner-discovery，不等待旧 IPC。
+    pub async fn open_desktop_view(&self, thread_id: &str) -> anyhow::Result<Value> {
+        let view = if let Some(desktop) = self.desktop().await {
+            if desktop.call("probe", json!({})).await?.is_some() {
+                self.release_background(thread_id).await?;
+                open_in_desktop(self.debug_port(), thread_id).await?;
+                let state = desktop.state(thread_id).await?.context("桌面窗口已切换，请重新打开会话")?;
+                native::view(thread_id, &state)?
+            } else {
+                self.open_thread(thread_id).await?.view()
+            }
+        } else {
+            self.open_thread(thread_id).await?.view()
+        };
+        self.register_thread_images(thread_id, &view);
+        Ok(view)
+    }
+
+    /// 让旧版桌面打开会话并跟随。后台会话先放锁，桌面才拿得到写入权。
     pub async fn open_thread(&self, thread_id: &str) -> anyhow::Result<Arc<Follower>> {
         if let Some(follower) = self.follower(thread_id).await? {
             return Ok(follower);
         }
-        if let Some(session) = self.headless_session(thread_id).await {
-            if session.is_running().await {
-                bail!("这个会话正在后台运行，等它跑完再在桌面打开");
-            }
-            session.stop().await;
-            if let Some(hub) = self.headless.lock().await.clone() {
-                hub.remove(thread_id).await;
-            }
-        }
+        self.release_background(thread_id).await?;
         open_in_desktop(self.config.debug_port(), thread_id).await?;
         let conn = self.ipc().await?;
         let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
@@ -276,6 +475,19 @@ impl RemoteService {
         self.follower(thread_id).await?.context("桌面打开了会话，但跟随失败")
     }
 
+    async fn release_background(&self, thread_id: &str) -> anyhow::Result<()> {
+        if let Some(session) = self.headless_session(thread_id).await {
+            if session.is_running().await {
+                bail!("这个会话正在后台运行，等它跑完再在桌面打开");
+            }
+            session.stop().await;
+            if let Some(hub) = self.headless.lock().await.clone() {
+                hub.remove(thread_id).await;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_thread(&self, cwd: &str, name: &str) -> anyhow::Result<String> {
         self.create_thread_in_project(Some(cwd), None, name).await
     }
@@ -284,14 +496,17 @@ impl RemoteService {
         if cwd.is_some_and(|cwd| !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir()) {
             bail!("工作目录必须是本机已存在的绝对路径");
         }
+        if let Some(id) = self.desktop_call("create", json!({ "cwd": cwd, "projectId": project_id, "name": name })).await? {
+            return Ok(uuid::Uuid::parse_str(id.as_str().context("桌面未返回会话 ID")?)?.to_string());
+        }
         let sidecar = self.sidecar().await?;
-        // 建完放锁就返回：第一条消息走后台执行，桌面不用切过去。
+        // 只有桌面不可用时才由侧车创建，建完先放锁。
         sidecar.create_thread(cwd, project_id, name).await
     }
 
     /// 发消息：会话正在跑就插话，否则开新一轮。
     ///
-    /// 已由桌面持有的会话跟随桌面；否则在后台执行（桌面窗口不切换）。
+    /// 先在桌面已有连接上恢复或发送，不改变当前页面。只有未派发才能切换执行器。
     pub async fn send(&self, thread_id: &str, text: &str) -> anyhow::Result<Value> {
         self.send_with(thread_id, text, &[]).await
     }
@@ -299,6 +514,15 @@ impl RemoteService {
     /// 发消息（可带图片 / 文件附件）。
     pub async fn send_with(&self, thread_id: &str, text: &str, attachments: &[Attachment]) -> anyhow::Result<Value> {
         let input = user_inputs(text, attachments);
+        if let Some(desktop) = self.desktop_for(thread_id).await {
+            if let Some(value) = desktop.call("send", json!({ "threadId": thread_id, "input": input })).await? {
+                // 先前后台已放锁，但手机可能仍订阅着旧来源。通知其重新连接。
+                if let Some(session) = self.headless_session(thread_id).await {
+                    if !session.owns_work().await { session.stop().await; }
+                }
+                return Ok(value);
+            }
+        }
         if let Some(follower) = self.follower(thread_id).await? {
             let value = if follower.is_running() {
                 json!({ "kind": "steer", "result": follower.steer(text, input, super::uploads::desktop_attachments(attachments)).await? })
@@ -319,14 +543,12 @@ impl RemoteService {
     /// 会话可选的模型、推理强度、权限模式、协作模式，以及当前值。
     pub async fn options(&self, thread_id: &str) -> anyhow::Result<Value> {
         let models = self.models().await?;
-        let modes = self.sidecar().await?.call("collaborationMode/list", json!({})).await.unwrap_or(Value::Null);
-        let current = match self.follower(thread_id).await? {
-            Some(follower) => follower.state().as_ref().map(current_controls).unwrap_or(Value::Null),
-            None => match self.headless_session(thread_id).await {
-                Some(session) => session.view().await.get("controls").cloned().unwrap_or(Value::Null),
-                None => Value::Null,
-            },
+        let modes = match self.desktop_call("modes", json!({})).await {
+            Ok(Some(result)) => result,
+            Err(_) => Value::Null,
+            Ok(None) => self.sidecar().await?.call("collaborationMode/list", json!({})).await.unwrap_or(Value::Null),
         };
+        let current = self.thread_view(thread_id).await?.get("controls").cloned().unwrap_or(Value::Null);
         Ok(json!({
             "models": models,
             "permissionModes": PERMISSION_PRESETS.iter().map(|preset| json!({ "id": preset.id, "label": preset.label, "detail": preset.detail })).collect::<Vec<_>>(),
@@ -337,16 +559,27 @@ impl RemoteService {
 
     /// 可选的模型（含推理强度档位）。
     pub async fn models(&self) -> anyhow::Result<Vec<Value>> {
-        let models = self.sidecar().await?.call("model/list", json!({ "cursor": null, "includeHidden": false, "limit": 100 })).await?;
+        let models = match self.desktop_call("models", json!({})).await? {
+            Some(result) => result,
+            None => self.sidecar().await?.call("model/list", json!({ "cursor": null, "includeHidden": false, "limit": 100 })).await?,
+        };
         Ok(models.get("data").and_then(Value::as_array).map(|models| models.iter().map(model_option).collect()).unwrap_or_default())
     }
 
     /// 改会话设置（下一轮起生效）。
     ///
     /// 桌面持有的会话经桌面改；否则记在后台会话上，随下一轮发出（不打开桌面）。
-    /// 计划模式后台不支持：只有这时才需要先在桌面打开。
+    /// 新版桌面直接修改会话设置；旧版的计划模式需要先在桌面打开。
     pub async fn update_settings(&self, thread_id: &str, body: &Value) -> anyhow::Result<Value> {
         let change = SettingsChange::from_json(body)?;
+        if let Some(desktop) = self.desktop_for(thread_id).await {
+            if let Some(state) = desktop.state(thread_id).await? {
+                let settings = change.desktop_settings(&state)?;
+                let updated = desktop.call("settings", json!({"threadId":thread_id,"settings":settings,"limit":super::follower::VIEW_TURN_LIMIT})).await?
+                    .context("桌面连接已断开，设置未确认")?;
+                return native::view(thread_id, &updated);
+            }
+        }
         let follower = match self.follower(thread_id).await? {
             Some(follower) => follower,
             None if change.collaboration_mode.as_deref().is_none_or(headless_supports) => {
@@ -370,6 +603,9 @@ impl RemoteService {
     }
 
     pub async fn interrupt(&self, thread_id: &str) -> anyhow::Result<Value> {
+        if let Some(desktop) = self.desktop_for(thread_id).await {
+            if let Some(value) = desktop.call("interrupt", json!({"threadId":thread_id})).await? { return Ok(value); }
+        }
         if let Some(follower) = self.follower(thread_id).await? {
             return follower.interrupt().await;
         }
@@ -377,10 +613,66 @@ impl RemoteService {
     }
 
     pub async fn respond(&self, thread_id: &str, request_id: &Value, body: &Value) -> anyhow::Result<Value> {
+        if let Some(desktop) = self.desktop_for(thread_id).await {
+            if let Some(value) = desktop.call("respond", json!({"threadId":thread_id, "requestId":request_id, "body":body})).await? {
+                return Ok(value);
+            }
+        }
         if let Some(follower) = self.follower(thread_id).await? {
             return follower.respond(request_id, body).await;
         }
         self.headless_session(thread_id).await.context("这个请求已经处理过了")?.respond(request_id, body).await
+    }
+
+    /// 读取 Codex 桌面原生的定时会话（Automations）与近期运行记录。
+    pub(super) async fn automations_list(&self) -> anyhow::Result<Value> {
+        match self.desktop_call("automations", json!({ "op": "list" })).await? {
+            Some(value) => Ok(value),
+            None => Ok(json!({
+                "available": false,
+                "items": [],
+                "runs": [],
+                "reason": "未连接到 Codex 桌面版，请从 Codex++ 启动 Codex 后再管理定时会话",
+            })),
+        }
+    }
+
+    /// 创建、修改、启停、立即运行或删除 Codex 定时会话（仅限已连接的本机 Codex 桌面版）。
+    pub(super) async fn automations_mutate(&self, body: &Value) -> anyhow::Result<Value> {
+        let op = body.get("action").and_then(Value::as_str).context("缺少操作类型 action")?;
+        anyhow::ensure!(
+            matches!(op, "create" | "update" | "toggle" | "runNow" | "delete"),
+            "不支持的定时任务操作：{op}"
+        );
+        let mut params = serde_json::Map::new();
+        params.insert("op".into(), json!(op));
+        if matches!(op, "create" | "update") && body.get("createProject").and_then(Value::as_bool) == Some(true) {
+            params.insert("createProject".into(), json!(true));
+        }
+        for (key, max_len) in [
+            ("id", 128usize),
+            ("name", 200),
+            ("prompt", 32_000),
+            ("rrule", 512),
+            ("status", 32),
+            ("cwd", 2048),
+            ("model", 200),
+            ("reasoningEffort", 64),
+            ("kind", 32),
+            ("targetThreadId", 128),
+        ] {
+            if let Some(value) = body.get(key) {
+                if value.is_null() {
+                    params.insert(key.into(), Value::Null);
+                } else if let Some(text) = value.as_str() {
+                    anyhow::ensure!(text.len() <= max_len, "字段 {key} 过长");
+                    params.insert(key.into(), json!(text));
+                }
+            }
+        }
+        self.desktop_call("automations", Value::Object(params))
+            .await?
+            .context("未连接到 Codex 桌面版，请从 Codex++ 启动 Codex 后再操作定时会话")
     }
 
     pub async fn shutdown(&self) {
@@ -419,7 +711,7 @@ pub async fn open_in_desktop(port: u16, thread_id: &str) -> anyhow::Result<()> {
     let target = crate::cdp::pick_injectable_codex_page_target(&targets)?;
     let websocket = target.web_socket_debugger_url.context("Codex 页面没有调试地址")?;
     let script = format!(
-        "window.dispatchEvent(new MessageEvent('message', {{ data: {{ type: 'navigate-to-route', path: '/local/{thread_id}' }} }})); true"
+        "window.dispatchEvent(new MessageEvent('message', {{ data: {{ type: 'navigate-to-route', path: '/local/{thread_id}' }}, source: window, origin: window.location.origin }})); true"
     );
     crate::bridge::evaluate_script(&websocket, &script).await?;
     Ok(())
@@ -436,6 +728,23 @@ fn model_option(model: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    let service_tiers: Vec<Value> = model
+        .get("serviceTiers")
+        .and_then(Value::as_array)
+        .map(|tiers| {
+            tiers
+                .iter()
+                .filter_map(|tier| {
+                    let id = tier.get("id").and_then(Value::as_str).or_else(|| tier.as_str())?;
+                    Some(json!({
+                        "id": id,
+                        "name": tier.get("name").and_then(Value::as_str),
+                        "description": tier.get("description").and_then(Value::as_str),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     json!({
         "id": model.get("model").or_else(|| model.get("id")),
         "label": model.get("displayName").or_else(|| model.get("model")),
@@ -443,6 +752,7 @@ fn model_option(model: &Value) -> Value {
         "efforts": efforts,
         "defaultEffort": model.get("defaultReasoningEffort"),
         "isDefault": model.get("isDefault"),
+        "serviceTiers": service_tiers,
     })
 }
 

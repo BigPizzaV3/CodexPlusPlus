@@ -176,6 +176,7 @@
       .codex-plus-ui-slot{display:flex;flex-direction:column;gap:6px;min-width:0}
       /* 异步渲染前的空插槽不占间距；:has() 不能嵌套。 */
       .codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}
+      .codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:empty{display:none}
       [data-codex-plus-ui-slot="composer.above"]{margin:0 0 8px}
@@ -600,7 +601,11 @@
   function pruneRemovedCodexPlusUiSlots(mutations) {
     if (!codexPlusUiSlotsRendered && !codexPlusUiSlotCleanups.size) return false;
     const repairs = new Map();
+    let composerFallback = false;
     for (const mutation of mutations || []) {
+      // 回切缓存的会话不会新增输入框。拓展暂挂在原生卡片后时，首帧前恢复上下插槽。
+      composerFallback ||= !document.hidden && mutation.previousSibling?.hasAttribute?.("data-composer-surface-variant")
+        && mutation.addedNodes[0]?.hasAttribute?.("data-codex-plus-ext");
       for (const node of mutation.removedNodes || []) {
         if (node.nodeType !== 1 || node.isConnected) continue;
         const containers = node.matches?.("[data-codex-plus-slot-item]") ? [node] : [];
@@ -617,6 +622,7 @@
         }
       }
     }
+    if (composerFallback) refreshCodexPlusUiSlots(["composer.above", "composer.below"]);
     for (const [slot, parents] of repairs) {
       if (!codexPlusExtensionItems(codexPlusRegistry.slots).some((item) => item.slot === slot)) continue;
       if (codexPlusUiSlotAnchors(slot).some((anchor) => parents.has(anchor.parent))) return true;
@@ -626,7 +632,7 @@
 
   let codexPlusUiSlotsRendered = false;
 
-  function refreshCodexPlusUiSlots() {
+  function refreshCodexPlusUiSlots(slots = codexPlusUiSlotNames) {
     for (const [node, item] of [...codexPlusUiSlotCleanups]) {
       if (!node.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(node);
     }
@@ -643,7 +649,7 @@
     }
     codexPlusUiSlotsRendered = true;
     installCodexPlusSlotStyle();
-    for (const slot of codexPlusUiSlotNames) {
+    for (const slot of slots) {
       const slotItems = items.filter((item) => item.slot === slot);
       const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));

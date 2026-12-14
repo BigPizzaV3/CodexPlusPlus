@@ -751,6 +751,10 @@ pub fn chat_completions_to_anthropic_messages(
         }
     }
 
+    if let Some(instruction) = anthropic_response_format_instruction(&chat, &system_parts) {
+        system_parts.push(instruction);
+    }
+
     if !system_parts.is_empty() {
         out["system"] = json!(system_parts.join("\n\n"));
     }
@@ -796,6 +800,54 @@ pub fn chat_completions_to_anthropic_messages(
     }
 
     Ok(out)
+}
+
+/// Anthropic Messages 协议没有 OpenAI 式的 `response_format` 字段：把 Chat 侧映射下来的
+/// `json_schema` / `json_object` 约束转写进 `system` 指令，避免 Codex 起名/摘要等结构化请求
+/// 走 Anthropic 上游时丢失 schema 要求（#3696）。若上游链路已注入过相同约束则不重复叠加。
+fn anthropic_response_format_instruction(
+    chat: &Value,
+    existing_system: &[String],
+) -> Option<String> {
+    let format = chat.get("response_format").and_then(Value::as_object)?;
+    let kind = format
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let already_has_schema_instruction = existing_system
+        .iter()
+        .any(|part| part.contains("strictly conforming to this JSON Schema"));
+    match kind {
+        "json_schema" => {
+            if already_has_schema_instruction {
+                return None;
+            }
+            let schema = format
+                .get("json_schema")
+                .and_then(|value| value.get("schema"))
+                .or_else(|| format.get("schema"))?;
+            let schema_text = serde_json::to_string(schema).unwrap_or_default();
+            if schema_text.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "Output ONLY a valid JSON object strictly conforming to this JSON Schema (no markdown fences or extra text):\n{schema_text}"
+            ))
+        }
+        "json_object" => {
+            let already_has_json_instruction = already_has_schema_instruction
+                || existing_system.iter().any(|part| {
+                    part.contains("Output ONLY a valid JSON object")
+                        || part.contains("Output a valid JSON object.")
+                });
+            if already_has_json_instruction {
+                return None;
+            }
+            Some("Output ONLY a valid JSON object (no markdown fences or extra text).".to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Anthropic Messages 响应体 → Chat Completions 响应体。
@@ -2257,6 +2309,76 @@ mod tests {
             .find(|message| message["role"] == "assistant")
             .unwrap();
         assert_eq!(assistant["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn responses_to_anthropic_preserves_text_format_json_schema_and_json_object() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "description": { "type": "string" }
+            },
+            "required": ["title", "description"],
+            "additionalProperties": false
+        });
+        let body = json!({
+            "model": "claude-haiku-4-5",
+            "instructions": "Be helpful.",
+            "input": [{ "type": "message", "role": "user", "content": "Generate a title" }],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "codex_output_schema",
+                    "strict": true,
+                    "schema": schema
+                }
+            }
+        });
+        let converted =
+            responses_to_anthropic_messages(body, &options_with_max_tokens(8192)).unwrap();
+        let system = converted["system"].as_str().unwrap_or("");
+        assert!(system.contains("Be helpful."), "应保留原 system 指令：{system}");
+        assert!(system.contains("JSON Schema"), "Anthropic 上游应保留 JSON Schema 约束：{system}");
+        assert!(system.contains("\"title\""), "应包含 title 字段定义：{system}");
+        assert!(system.contains("\"description\""), "应包含 description 字段定义：{system}");
+
+        // DeepSeek 经 Responses→Chat 已在 system 注入过 schema，再转 Anthropic 不得重复叠加。
+        let deepseek = json!({
+            "model": "deepseek-v4-flash",
+            "instructions": "Be helpful.",
+            "input": [{ "type": "message", "role": "user", "content": "Generate a title" }],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "codex_output_schema",
+                    "strict": true,
+                    "schema": schema
+                }
+            }
+        });
+        let deepseek_converted =
+            responses_to_anthropic_messages(deepseek, &options_with_max_tokens(8192)).unwrap();
+        let deepseek_system = deepseek_converted["system"].as_str().unwrap_or("");
+        assert_eq!(
+            deepseek_system.matches("JSON Schema").count(),
+            1,
+            "DeepSeek 转 Anthropic 不应重复注入 JSON Schema：{deepseek_system}"
+        );
+
+        // json_object 也应保留 JSON 输出约束。
+        let obj_body = json!({
+            "model": "claude-haiku-4-5",
+            "input": [{ "type": "message", "role": "user", "content": "Return metadata" }],
+            "text": { "format": { "type": "json_object" } }
+        });
+        let obj_converted =
+            responses_to_anthropic_messages(obj_body, &options_with_max_tokens(8192)).unwrap();
+        let obj_system = obj_converted["system"].as_str().unwrap_or("");
+        assert!(
+            obj_system.to_ascii_lowercase().contains("json"),
+            "json_object 应向 Anthropic 注入 JSON 输出约束：{obj_system}"
+        );
     }
 
     /// 签名思考块的完整闭环：响应侧编码进 encrypted_content，下一轮原样放回。

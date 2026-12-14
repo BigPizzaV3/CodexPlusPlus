@@ -16,6 +16,8 @@ const UPLOADS_DIR: &str = "remote-uploads";
 const NAME_MAX_CHARS: usize = 80;
 const MAX_ATTACHMENTS: usize = 9;
 const MAX_DIR_ENTRIES: usize = 400;
+/// 远程网页展示单张本地图片的体积上限（20 MiB）。
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 上传文件放在这里（与状态文件同一个目录下）。
 pub fn uploads_dir() -> PathBuf {
@@ -115,7 +117,9 @@ pub fn sanitize_name(name: &str) -> String {
 
 pub fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif"].iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
 pub fn content_type(path: &Path) -> &'static str {
@@ -127,8 +131,218 @@ pub fn content_type(path: &Path) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("heic") => "image/heic",
         Some("heif") => "image/heif",
+        Some("avif") => "image/avif",
         _ => "application/octet-stream",
     }
+}
+
+/// 剥离 Markdown 图片目标末尾可选的 `"title"` / `'title'`，返回真正路径。
+fn strip_optional_image_title(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some(body) = trimmed.strip_suffix(quote) {
+            if let Some(open) = body.rfind(quote) {
+                let before = &body[..open];
+                if before.chars().last().is_some_and(char::is_whitespace) {
+                    return before.trim_end();
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// 从 Markdown 文本中提取所有图片目标（跳过围栏代码块与行内代码），支持 `<...>` 包裹路径与可选标题。
+pub fn extract_markdown_image_targets(text: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut fence: Option<&str> = None;
+    for raw_line in text.replace("\r\n", "\n").lines() {
+        let trimmed_start = raw_line.trim_start();
+        if let Some(marker) = if trimmed_start.starts_with("```") {
+            Some("```")
+        } else if trimmed_start.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        } {
+            match fence {
+                None => fence = Some(marker),
+                Some(active) if trimmed_start.starts_with(active) => fence = None,
+                _ => {}
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                if let Some(close_tick) = raw_line[i + 1..].find('`') {
+                    i = i + 1 + close_tick + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(close_bracket_rel) = raw_line[i + 2..].find(']') {
+                    let after_bracket = i + 2 + close_bracket_rel + 1;
+                    if after_bracket < bytes.len() && bytes[after_bracket] == b'(' {
+                        let inner_start = after_bracket + 1;
+                        let rest = &raw_line[inner_start..];
+                        let trimmed_rest = rest.trim_start();
+                        let leading_ws = rest.len() - trimmed_rest.len();
+                        if let Some(after_lt) = trimmed_rest.strip_prefix('<') {
+                            if let Some(close_gt) = after_lt.find('>') {
+                                let target = after_lt[..close_gt].trim();
+                                let after_gt = &after_lt[close_gt + 1..];
+                                if let Some(close_paren) = after_gt.find(')') {
+                                    if !target.is_empty() {
+                                        targets.push(target.to_string());
+                                    }
+                                    i = inner_start + leading_ws + 1 + close_gt + 1 + close_paren + 1;
+                                    continue;
+                                }
+                            }
+                        } else if let Some(close_paren) = rest.find(')') {
+                            let target = strip_optional_image_title(&rest[..close_paren]);
+                            if !target.is_empty() {
+                                targets.push(target.to_string());
+                            }
+                            i = inner_start + close_paren + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 按 UTF-8 字符步进，避免截断多字节字符。
+            let ch_len = raw_line[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+    }
+    targets
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+/// 将 Markdown 图片路径解析为本机已存在的规范化图片文件路径。
+/// 只放行常见位图图片格式，且在规范化后再校验扩展名（防止符号链接指向非图片文件）。
+pub fn resolve_local_image_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+    {
+        return None;
+    }
+    let candidate = if lower.starts_with("file://") {
+        let rest = &trimmed[7..];
+        let path_part = if rest.to_ascii_lowercase().starts_with("localhost/") {
+            &rest["localhost".len()..]
+        } else {
+            rest
+        };
+        let decoded = percent_decode_utf8(path_part);
+        // Windows 的 file:///C:/... 去掉前导斜杠。
+        let normalized = if cfg!(windows)
+            && decoded.starts_with('/')
+            && decoded.as_bytes().get(2) == Some(&b':')
+        {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        };
+        PathBuf::from(normalized)
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        home_dir().join(rest)
+    } else {
+        let path = PathBuf::from(trimmed);
+        if path.is_absolute() {
+            path
+        } else {
+            cwd?.join(path)
+        }
+    };
+    let resolved = candidate.canonicalize().ok()?;
+    if !resolved.is_file() || !is_image_name(&resolved.to_string_lossy()) {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// 从会话视图或历史分页 JSON 中收集所有被引用的本地图片路径（助手 Markdown 图片 + 用户图片附件）。
+pub fn collect_view_image_paths(view: &Value, fallback_cwd: Option<&Path>) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let cwd = view
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| fallback_cwd.map(Path::to_path_buf));
+    let mut paths = Vec::new();
+    let Some(turns) = view.get("turns").and_then(Value::as_array) else {
+        return (cwd, paths);
+    };
+    for turn in turns {
+        let Some(items) = turn.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("agentMessage") => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        for target in extract_markdown_image_targets(text) {
+                            if let Some(resolved) = resolve_local_image_path(&target, cwd.as_deref()) {
+                                paths.push(resolved);
+                            }
+                        }
+                    }
+                }
+                Some("userMessage" | "steeringUserMessage") => {
+                    if let Some(attachments) = item.get("attachments").and_then(Value::as_array) {
+                        for att in attachments {
+                            if att.get("kind").and_then(Value::as_str) == Some("image") {
+                                if let Some(path) = att.get("path").and_then(Value::as_str) {
+                                    if let Some(resolved) = resolve_local_image_path(path, cwd.as_deref()) {
+                                        paths.push(resolved);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (cwd, paths)
 }
 
 /// 保存一次上传，返回网页需要的信息（发消息时原样带回 `path`）。
@@ -203,12 +417,12 @@ pub fn attachments_from(body: &Value) -> anyhow::Result<Vec<Attachment>> {
         .collect()
 }
 
-fn home_dir() -> PathBuf {
+pub(super) fn home_dir() -> PathBuf {
     crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// 列出一个文件夹里的子文件夹（新建会话选工作目录用）。不给路径时从主目录开始。
-pub fn list_dirs(path: Option<&str>) -> anyhow::Result<Value> {
+pub(super) fn folder_path(path: Option<&str>) -> anyhow::Result<PathBuf> {
     let home = home_dir();
     let dir = match path.map(str::trim).filter(|path| !path.is_empty()) {
         Some(path) if path == "~" => home.clone(),
@@ -227,7 +441,12 @@ pub fn list_dirs(path: Option<&str>) -> anyhow::Result<Value> {
     if !dir.is_dir() {
         bail!("不是文件夹：{}", dir.display());
     }
-    let mut entries: Vec<Value> = std::fs::read_dir(&dir)
+    Ok(dir)
+}
+
+pub fn list_dirs(path: Option<&str>) -> anyhow::Result<Value> {
+    let dir = folder_path(path)?;
+    let entries: Vec<Value> = std::fs::read_dir(&dir)
         .with_context(|| format!("没有权限读取：{}", dir.display()))?
         .filter_map(Result::ok)
         .filter_map(|entry| {
@@ -243,15 +462,20 @@ pub fn list_dirs(path: Option<&str>) -> anyhow::Result<Value> {
             Some(json!({ "name": name, "path": path.to_string_lossy(), "git": path.join(".git").exists() }))
         })
         .collect();
+    Ok(folder_view(&dir, entries))
+}
+
+pub(super) fn folder_view(dir: &Path, mut entries: Vec<Value>) -> Value {
+    let home = home_dir();
     entries.sort_by_key(|entry| entry["name"].as_str().unwrap_or_default().to_lowercase());
     let truncated = entries.len() > MAX_DIR_ENTRIES;
     entries.truncate(MAX_DIR_ENTRIES);
-    Ok(json!({
+    json!({
         "path": dir.to_string_lossy(),
         "parent": dir.parent().map(|parent| parent.to_string_lossy().to_string()),
         "home": home.to_string_lossy(),
         "git": dir.join(".git").exists(),
         "entries": entries,
         "truncated": truncated,
-    }))
+    })
 }

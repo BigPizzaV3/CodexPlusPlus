@@ -264,3 +264,55 @@ test("卸下时功能自己的撤销步骤读到的已经是停用", () => {
   api.sync();
   assert.deepEqual(seen, [false, true], "卸下时再对齐一次，功能按停用撤下入口");
 });
+
+test("会话行操作在后端设置返回前不按默认值抢先注册，后台关闭时不出现先装再撤（#3686）", () => {
+  (globalThis as any).__codexPlusScanSteps = undefined;
+  (globalThis as any).__codexPlusBuiltinInactive = undefined;
+  const { api, calls, known, emit } = harness();
+  const rowActionEvents: string[] = [];
+  const origCreate = known.codexPlusCreateExtension as (definition: any) => any;
+  known.codexPlusCreateExtension = (definition: any) => {
+    const wrapped = {
+      ...definition,
+      apply(ctx: any) {
+        ctx.registerRowAction = (def: any) => {
+          rowActionEvents.push(`register:${def.id}`);
+          return () => rowActionEvents.push(`dispose:${def.id}`);
+        };
+        return definition.apply(ctx);
+      },
+    };
+    return origCreate(wrapped);
+  };
+
+  let settings = { conversationView: false, sessionDelete: true, markdownExport: true };
+  known.codexPlusBackendSettingsLoaded = false;
+  known.codexPlusSettings = () => settings;
+
+  // 1. 后端设置尚未到达：即使默认值两项都为 true，也不得抢先注册
+  api.sync();
+  assert.deepEqual(rowActionEvents, [], "后端设置加载前不应按默认值抢先注册会话删除或导出");
+
+  // 2. 后端设置返回且两项均关闭：全程零注册、零撤销
+  known.codexPlusBackendSettingsLoaded = true;
+  settings = { conversationView: false, sessionDelete: false, markdownExport: false };
+  emit("settings/loaded", { reason: "startup" });
+  assert.deepEqual(rowActionEvents, [], "后台关闭两项时不应先注册再撤销");
+
+  // 3. 运行期在设置里打开两项再关闭：按实际开关即时注册与撤销
+  settings = { conversationView: false, sessionDelete: true, markdownExport: true };
+  emit("settings/changed", { key: "codexAppSessionDelete", value: true, persisted: true });
+  assert.deepEqual(rowActionEvents, ["register:session-delete", "register:markdown-export"]);
+
+  settings = { conversationView: false, sessionDelete: false, markdownExport: true };
+  emit("settings/changed", { key: "codexAppSessionDelete", value: false, persisted: true });
+  assert.deepEqual(rowActionEvents, ["register:session-delete", "register:markdown-export", "dispose:session-delete"]);
+
+  // 4. 后端设置已就绪后重新启用内置拓展：立即按当前设置注册
+  (known.window as any).__codexPlusBuiltinExtensionState = { disabled: ["markdown-export"], replacedBy: {} };
+  api.sync();
+  assert.deepEqual(calls.filter((c) => c.startsWith("fail:")), []);
+  (known.window as any).__codexPlusBuiltinExtensionState = { disabled: [], replacedBy: {} };
+  api.sync();
+  assert.equal(rowActionEvents.filter((e) => e === "register:markdown-export").length, 2, "设置已就绪时热重载内置拓展立即注册");
+});

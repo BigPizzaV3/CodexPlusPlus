@@ -164,15 +164,18 @@ impl Sidecar {
     }
 
     pub async fn read_thread(&self, thread_id: &str) -> anyhow::Result<Value> {
-        let result = match self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": true })).await {
+        Ok(self.read_thread_response(thread_id).await?["thread"].take())
+    }
+
+    pub(super) async fn read_thread_response(&self, thread_id: &str) -> anyhow::Result<Value> {
+        match self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": true })).await {
             Err(error) if error.downcast_ref::<RpcFailure>().is_some_and(|error|
                 error.code == -32600 && error.text.contains("includeTurns is unavailable before first user message")) =>
             {
-                self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": false })).await?
+                self.call("thread/read", json!({ "threadId": thread_id, "includeTurns": false })).await
             }
-            result => result?,
-        };
-        Ok(result.get("thread").cloned().unwrap_or(Value::Null))
+            result => result,
+        }
     }
 
     pub(crate) async fn list_projects(&self) -> anyhow::Result<Vec<Value>> {

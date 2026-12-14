@@ -1,9 +1,8 @@
-//! 远程控制：从浏览器（之后是手机）操控 Codex 桌面里的会话。
+//! 远程控制：手机与浏览器共用会话服务。
 //!
-//! 链路（调研与 P0 实测见 docs/reports/2026-11-15-remote-control-research.md）：
-//! - Codex 桌面主进程的 IPC 路由提供 follower 协议：跟随会话、发消息、插话、中断、审批、回答提问；
-//! - 侧车 app-server 只读会话列表与历史、新建会话（建完放掉写锁）；
-//! - 没在桌面打开的会话经 CDP 让桌面打开（`navigate-to-route`），桌面成为 owner 后再跟随。
+//! - 新版 Codex 复用本机桌面管理器，旧版仍可通过 IPC 跟随已有窗口；
+//! - 桌面不可用时由侧车读取会话并在后台执行。已派发的写操作不跨通道重试；
+//! - 新建与发消息不会导航，只有「在桌面打开」才主动切换桌面窗口。
 //!
 //! 本模块负责开关、端口、令牌的持久化与服务的启停。服务跑在独立线程的 tokio 运行时里，
 //! 由管理器进程托管：管理器开着、开关打开时在线。
@@ -12,18 +11,30 @@
 //! - 本机回环 `127.0.0.1:port`（HTTP），认主令牌与设备令牌；
 //! - 局域网 / Tailscale `0.0.0.0:lan_port`（自签 HTTPS，默认关），只认配对过的设备令牌。
 
+mod changes;
 pub mod chat_notifications;
 pub mod devices;
 pub mod follower;
 pub mod headless;
+pub mod internet;
 pub mod ipc;
 pub mod jiajia;
 pub mod mirror;
+mod mobile_index;
+mod native;
+pub use native::{
+    ComputerUseDecision, approve_computer_use_session, pending_computer_use,
+    pending_computer_use_at, reply_computer_use,
+};
+mod operations;
+mod workspace;
 pub mod patch;
 pub mod server;
 pub mod service;
 pub mod sidecar;
+mod sync;
 pub mod tls;
+pub mod tunnel;
 pub mod uploads;
 pub mod versions;
 
@@ -58,6 +69,12 @@ pub struct RemoteControlState {
     /// 允许局域网 / Tailscale 上配对过的设备访问。
     #[serde(default)]
     pub lan_enabled: bool,
+    /// 空值表示跨网入口关闭；关闭后废弃旧身份，再次开启需重新扫码。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub internet_seed: String,
+    /// Web / 通用公网外出连接（Cloudflare Tunnel）。
+    #[serde(default)]
+    pub tunnel: tunnel::TunnelConfig,
     #[serde(default = "default_lan_port")]
     pub lan_port: u16,
     #[serde(default)]
@@ -80,6 +97,8 @@ impl Default for RemoteControlState {
             port: DEFAULT_PORT,
             token: String::new(),
             lan_enabled: false,
+            internet_seed: String::new(),
+            tunnel: tunnel::TunnelConfig::default(),
             lan_port: DEFAULT_LAN_PORT,
             devices: Vec::new(),
         }
@@ -222,9 +241,15 @@ impl ListenOptions {
 
 struct Running {
     options: ListenOptions,
+    internet: internet::State,
+    internet_switch: tokio::sync::watch::Sender<Option<String>>,
+    tunnel: tunnel::State,
+    tunnel_switch: tokio::sync::watch::Sender<tunnel::TunnelConfig>,
     port: u16,
     /// 局域网入口实际监听的端口。
     lan_port: Option<u16>,
+    /// Cloudflare 隧道代理的独立回环端口（不认主令牌）。
+    tunnel_port: Option<u16>,
     stop: tokio::sync::oneshot::Sender<()>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -425,20 +450,40 @@ async fn bind_preferred_listener(host: &str, port: u16) -> std::io::Result<(toki
 
 /// 按给定参数启动服务；参数没变时什么也不做。
 pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
+    start_web(options, None, tunnel::TunnelConfig::default())
+}
+
+fn start_web(options: ListenOptions, seed: Option<String>, tunnel_config: tunnel::TunnelConfig) -> anyhow::Result<()> {
     let mut hosts = hosts().lock().unwrap_or_else(|e| e.into_inner());
     hosts.ensure_open()?;
     // 参数没变、且局域网入口（若要）确实在听时不用重启；上次端口被占就再试一次。
-    if hosts.web
-        .as_ref()
-        .is_some_and(|running| running.options.same_as(&options) && (options.lan.is_none() || running.lan_port.is_some()))
-    {
+    if let Some(running) = hosts.web.as_ref().filter(|running| {
+        running.options.same_as(&options) && (options.lan.is_none() || running.lan_port.is_some())
+    }) {
+        // 只切换跨网入口或 Cloudflare 隧道时不重启网页服务，保留正在执行的后台会话和局域网订阅。
+        running.internet_switch.send_if_modified(|current| {
+            if current == &seed { return false; }
+            *current = seed;
+            true
+        });
+        running.tunnel_switch.send_if_modified(|current| {
+            if current == &tunnel_config { return false; }
+            *current = tunnel_config;
+            true
+        });
         return Ok(());
     }
     hosts.stop_web();
     hosts.stop_focus();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<(u16, Option<u16>)>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<(u16, Option<u16>, Option<u16>)>>();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let thread_options = options.clone();
+    let internet = internet::State::default();
+    let thread_internet = internet.clone();
+    let (internet_switch, internet_changes) = tokio::sync::watch::channel(seed);
+    let tunnel = tunnel::State::default();
+    let thread_tunnel = tunnel.clone();
+    let (tunnel_switch, tunnel_changes) = tokio::sync::watch::channel(tunnel_config);
     let focus_calls = hosts.focus_calls.clone();
     let thread = std::thread::Builder::new()
         .name(THREAD_NAME.into())
@@ -477,6 +522,9 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
                     },
                     None => None,
                 };
+                // Cloudflare 隧道独占独立回环端口（Scope::Tunnel），绝不与认主令牌的本机入口混用。
+                let tunnel_listener = bind_preferred_listener("127.0.0.1", tunnel::DEFAULT_TUNNEL_PORT).await.ok();
+                let tunnel_port = tunnel_listener.as_ref().map(|(_, port)| *port);
                 let service = service::RemoteService::new(service::ServiceConfig::detect());
                 // 加加的工具经本机入口转回来：先告诉它端口，再起后台循环（没配置过就什么也不做）。
                 let jiajia = service.jiajia();
@@ -488,10 +536,12 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
                     token: options.token.clone(),
                     port,
                     scope: server::Scope::Loopback,
+                    tunnel: None,
                 });
-                let _ = ready_tx.send(Ok((port, lan_listener.as_ref().map(|(_, _, port)| *port))));
+                let _ = ready_tx.send(Ok((port, lan_listener.as_ref().map(|(_, _, port)| *port), tunnel_port)));
                 let mut local_connections = tokio::task::JoinSet::new();
                 let mut lan_connections = tokio::task::JoinSet::new();
+                let mut tunnel_connections = tokio::task::JoinSet::new();
                 let lan_task = async {
                     match lan_listener {
                         Some((listener, acceptor, lan_port)) => {
@@ -500,8 +550,30 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
                                 token: String::new(),
                                 port: lan_port,
                                 scope: server::Scope::Lan,
+                                tunnel: None,
                             });
-                            server::serve_tls_with_connections(listener, acceptor, context, &mut lan_connections).await
+                            tokio::select! {
+                                _ = thread_internet.monitor(internet_changes, context.clone()) => {},
+                                _ = server::serve_tls_with_connections(listener, acceptor, context.clone(), &mut lan_connections) => {},
+                            }
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                let tunnel_task = async {
+                    match tunnel_listener {
+                        Some((listener, t_port)) => {
+                            let context = Arc::new(server::ServerContext {
+                                service: service.clone(),
+                                token: String::new(),
+                                port: t_port,
+                                scope: server::Scope::Tunnel,
+                                tunnel: Some(thread_tunnel.clone()),
+                            });
+                            tokio::select! {
+                                _ = thread_tunnel.monitor(tunnel_changes, t_port) => {},
+                                _ = server::serve_with_connections(listener, context, &mut tunnel_connections) => {},
+                            }
                         }
                         None => std::future::pending().await,
                     }
@@ -509,12 +581,15 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
                 tokio::select! {
                     _ = server::serve_with_connections(listener, local, &mut local_connections) => {}
                     _ = lan_task => {}
+                    _ = tunnel_task => {}
                     _ = stop_rx => {}
                 }
                 unregister_hosted(&service);
                 finish_shutdown(async {
                     local_connections.abort_all();
+                    tunnel_connections.abort_all();
                     lan_connections.shutdown().await;
+                    tunnel_connections.shutdown().await;
                     local_connections.shutdown().await;
                     let _drained = focus_calls.write().await;
                     service.shutdown().await;
@@ -528,7 +603,7 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
         })
         .context("无法创建远程控制线程")?;
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok((port, lan_port))) => {
+        Ok(Ok((port, lan_port, tunnel_port))) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_control.started",
                 json!({
@@ -536,9 +611,10 @@ pub fn start_with(options: ListenOptions) -> anyhow::Result<()> {
                     "preferredPort": options.port,
                     "lanPort": lan_port,
                     "preferredLanPort": options.lan.as_ref().map(|lan| lan.port),
+                    "tunnelPort": tunnel_port,
                 }),
             );
-            hosts.web = Some(Running { options, port, lan_port, stop: stop_tx, thread });
+            hosts.web = Some(Running { options, internet, internet_switch, tunnel, tunnel_switch, port, lan_port, tunnel_port, stop: stop_tx, thread });
             set_last_error(None);
             Ok(())
         }
@@ -608,7 +684,8 @@ fn apply_state(state: &RemoteControlState) -> anyhow::Result<()> {
         set_lan_error(Some(format!("准备局域网证书失败：{error:#}")));
         ListenOptions { port: state.port, token: state.token.clone(), lan: None }
     });
-    start_with(options)
+    let seed = (options.lan.is_some() && !state.internet_seed.is_empty()).then(|| state.internet_seed.clone());
+    start_web(options, seed, state.tunnel.clone())
 }
 
 /// 管理器启动时调用：开关打开就把服务拉起来。
@@ -658,9 +735,128 @@ pub fn set_weixin_focus_enabled(enabled: bool) -> anyhow::Result<Value> {
 
 /// 打开 / 关闭局域网访问（只影响配对设备，本机入口不变）。
 pub fn set_lan_enabled(enabled: bool) -> anyhow::Result<Value> {
-    let (state, ()) = update_state(|state| state.lan_enabled = enabled)?;
+    let (state, ()) = update_state(|state| {
+        state.lan_enabled = enabled;
+        if !enabled { state.internet_seed.clear(); }
+    })?;
     if !enabled {
         devices::cancel_pairing();
+    }
+    apply_state(&state)?;
+    Ok(status())
+}
+
+fn set_internet_enabled(enabled: bool) -> anyhow::Result<Value> {
+    let (state, ()) = update_state(|state| {
+        if !enabled { state.internet_seed.clear(); }
+        else if state.enabled && state.lan_enabled && state.internet_seed.is_empty() {
+            state.internet_seed = generate_token();
+        }
+    })?;
+    anyhow::ensure!(!enabled || !state.internet_seed.is_empty(), "请先启用远程控制和局域网访问");
+    devices::cancel_pairing();
+    apply_state(&state)?;
+    Ok(status())
+}
+
+fn running_tunnel_url() -> Option<String> {
+    hosts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .web
+        .as_ref()
+        .and_then(|running| running.tunnel.public_url())
+}
+
+fn set_tunnel_enabled(enabled: bool) -> anyhow::Result<Value> {
+    let mut validation_error: Option<anyhow::Error> = None;
+    let (state, ()) = update_state(|state| {
+        if !enabled {
+            state.tunnel.enabled = false;
+            return;
+        }
+        if !state.enabled {
+            validation_error = Some(anyhow::anyhow!("请先启用远程控制"));
+            return;
+        }
+        if state.tunnel.is_named() {
+            if state.tunnel.token.trim().is_empty() {
+                validation_error = Some(anyhow::anyhow!("请先填写 Cloudflare Tunnel Token"));
+                return;
+            }
+            if let Err(err) = tunnel::normalize_public_url(&state.tunnel.public_url) {
+                validation_error = Some(err);
+                return;
+            }
+        }
+        state.tunnel.enabled = true;
+    })?;
+    if let Some(err) = validation_error {
+        return Err(err);
+    }
+    apply_state(&state)?;
+    Ok(status())
+}
+
+fn configure_tunnel(args: &Value) -> anyhow::Result<Value> {
+    let mode = args.get("mode").and_then(Value::as_str);
+    if let Some(m) = mode {
+        anyhow::ensure!(matches!(m, "quick" | "named"), "不支持的隧道模式：{m}");
+    }
+    let parsed_token = match args.get("token").and_then(Value::as_str).map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(tunnel::extract_tunnel_token(raw)?),
+        _ => None,
+    };
+    let clear_token = args.get("clearToken").and_then(Value::as_bool).unwrap_or(false);
+    let public_url_arg = args.get("publicUrl").and_then(Value::as_str).map(str::trim);
+    let normalized_url = match public_url_arg {
+        Some(raw) if !raw.is_empty() => Some(tunnel::normalize_public_url(raw)?),
+        Some(_) => Some(String::new()),
+        None => None,
+    };
+    let keep_awake = args.get("keepAwake").and_then(Value::as_bool);
+    let enabled_arg = args.get("enabled").and_then(Value::as_bool);
+
+    let mut validation_error: Option<anyhow::Error> = None;
+    let (state, ()) = update_state(|state| {
+        let mut next = state.tunnel.clone();
+        if let Some(m) = mode {
+            next.mode = m.to_string();
+        }
+        if clear_token {
+            next.token.clear();
+        } else if let Some(tok) = &parsed_token {
+            next.token = tok.clone();
+        }
+        if let Some(url) = &normalized_url {
+            next.public_url = url.clone();
+        }
+        if let Some(awake) = keep_awake {
+            next.keep_awake = awake;
+        }
+        if let Some(en) = enabled_arg {
+            next.enabled = en;
+        }
+        if next.enabled {
+            if !state.enabled {
+                validation_error = Some(anyhow::anyhow!("请先启用远程控制"));
+                return;
+            }
+            if next.is_named() {
+                if next.token.trim().is_empty() {
+                    validation_error = Some(anyhow::anyhow!("请先填写 Cloudflare Tunnel Token"));
+                    return;
+                }
+                if let Err(err) = tunnel::normalize_public_url(&next.public_url) {
+                    validation_error = Some(err);
+                    return;
+                }
+            }
+        }
+        state.tunnel = next;
+    })?;
+    if let Some(err) = validation_error {
+        return Err(err);
     }
     apply_state(&state)?;
     Ok(status())
@@ -690,8 +886,8 @@ fn lan_addresses(port: u16) -> Vec<Value> {
 /// 开始配对：生成配对码，返回带二维码的状态。
 pub fn start_pairing(role: &str) -> anyhow::Result<Value> {
     let role = devices::Role::parse(role)?;
-    if running_lan_port().is_none() {
-        anyhow::bail!("先打开局域网访问");
+    if running_lan_port().is_none() && running_tunnel_url().is_none() {
+        anyhow::bail!("先打开局域网访问或外出连接");
     }
     devices::start_pairing(role);
     Ok(status())
@@ -714,7 +910,7 @@ pub fn revoke_device(id: &str) -> anyhow::Result<Value> {
 }
 
 /// 管理器与 Codex 页面共用的动作分发：`status`、`enable`、`disable`、`setWeixinFocus {enabled}`、`resetToken`、`enableLan`、`disableLan`、
-/// `startPairing {role}`、`cancelPairing`、`setDeviceRole {id, role}`、`revokeDevice {id}`。
+/// `enableInternet`、`disableInternet`、`enableTunnel`、`disableTunnel`、`configureTunnel`、`startPairing {role}`、`cancelPairing`、`setDeviceRole {id, role}`、`revokeDevice {id}`。
 pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
     let arg = |key: &str| -> anyhow::Result<&str> {
         args.get(key).and_then(Value::as_str).with_context(|| format!("缺少参数 {key}"))
@@ -728,7 +924,12 @@ pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
         ),
         "resetToken" => reset_token(),
         "enableLan" => set_lan_enabled(true),
+        "enableInternet" => set_internet_enabled(true),
+        "disableInternet" => set_internet_enabled(false),
         "disableLan" => set_lan_enabled(false),
+        "enableTunnel" => set_tunnel_enabled(true),
+        "disableTunnel" => set_tunnel_enabled(false),
+        "configureTunnel" => configure_tunnel(args),
         "startPairing" => start_pairing(arg("role")?),
         "cancelPairing" => Ok(cancel_pairing()),
         "setDeviceRole" => set_device_role(arg("id")?, arg("role")?),
@@ -752,6 +953,10 @@ pub fn bridge_route(payload: &Value) -> anyhow::Result<Value> {
         anyhow::bail!("Codex++ 管理器未运行，暂时不能在 Codex 里操作远程控制；请先打开 Codex++。");
     }
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("status");
+    anyhow::ensure!(
+        !matches!(action, "enableInternet" | "disableInternet" | "enableTunnel" | "disableTunnel" | "configureTunnel"),
+        "请在管理器里设置跨网与外出连接"
+    );
     let mut value = dispatch(action, payload)?;
     if let Some(object) = value.as_object_mut() {
         object.insert("status".into(), json!("ok"));
@@ -797,14 +1002,60 @@ pub fn status() -> Value {
     let lan_error = lan_error_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let addresses = lan_port.map(lan_addresses).unwrap_or_default();
     let fingerprint = lan_port.and_then(|_| tls::load_from(&tls::tls_path())).map(|cert| cert.fingerprint());
-    let pairing = lan_port.and(devices::current_pairing()).map(|pairing| {
-        let links: Vec<Value> = addresses
-            .iter()
-            .filter_map(|address| {
-                let url = format!("{}#pair={}", address["url"].as_str()?, pairing.code);
-                Some(json!({ "address": address["address"], "kind": address["kind"], "url": url, "qrSvg": render_qr_svg(&url) }))
-            })
-            .collect();
+    let (internet_online, tunnel_snapshot, tunnel_url) = {
+        let guard = hosts().lock().unwrap_or_else(|e| e.into_inner());
+        match guard.web.as_ref() {
+            Some(host) => (
+                state.lan_enabled && !state.internet_seed.is_empty() && host.internet.online(),
+                host.tunnel.snapshot(&state.tunnel, host.tunnel_port),
+                host.tunnel.public_url(),
+            ),
+            None => (false, tunnel::State::default().snapshot(&state.tunnel, None), None),
+        }
+    };
+    let internet_enabled = state.lan_enabled && !state.internet_seed.is_empty();
+    let has_remote_entry = lan_port.is_some() || tunnel_url.is_some();
+    let pairing = has_remote_entry.then(devices::current_pairing).flatten().map(|pairing| {
+        let mut links: Vec<Value> = Vec::new();
+        if let Some(public_url) = &tunnel_url {
+            let host = tunnel::host_from_https_url(public_url).unwrap_or_else(|| public_url.clone());
+            let pair_url = format!("{public_url}/#pair={}", pairing.code);
+            links.push(json!({
+                "address": host,
+                "kind": "cloudflare",
+                "url": pair_url,
+                "qrSvg": render_qr_svg(&pair_url),
+            }));
+        }
+        links.extend(
+            addresses
+                .iter()
+                .filter_map(|address| {
+                    // 浏览器仍只读 pair；原生端在发出配对请求前用扫码得到的指纹核对服务器。
+                    // 把同一证书的其他内网地址放在片段中，手机换网时可以改走 Tailscale。
+                    let mut url = format!("{}#pair={}", address["url"].as_str()?, pairing.code);
+                    if let Some(fp) = &fingerprint {
+                        url.push_str(&format!("&fp={}", fp.replace(':', "")));
+                        if internet_enabled {
+                            let id = internet::key(&state.internet_seed).public();
+                            let proof = internet::ticket(&state.internet_seed, &pairing.code);
+                            url.push_str(&format!("&net={id}&ticket={proof}"));
+                        }
+                        if let Some(cf_host) = tunnel_url.as_deref().and_then(tunnel::host_from_https_url) {
+                            url.push_str(&format!("&cf={cf_host}"));
+                        }
+                        let alternatives = addresses.iter()
+                            .filter(|other| other["address"] != address["address"])
+                            .filter_map(|other| other["address"].as_str())
+                            .filter(|host| host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private() || tls::is_tailscale(&ip.into())))
+                            .take(4).collect::<Vec<_>>();
+                        if !alternatives.is_empty() {
+                            url.push_str(&format!("&alt={}", alternatives.join(",")));
+                        }
+                    }
+                    Some(json!({ "address": address["address"], "kind": address["kind"], "url": url, "qrSvg": render_qr_svg(&url) }))
+                }),
+        );
         json!({ "code": pairing.code, "role": pairing.role.as_str(), "expiresAt": pairing.expires_at, "links": links })
     });
     json!({
@@ -822,6 +1073,8 @@ pub fn status() -> Value {
             "fingerprint": fingerprint,
             "error": if state.lan_enabled && state.enabled { lan_error } else { None },
         },
+        "internet": { "enabled": internet_enabled, "online": internet_online },
+        "tunnel": tunnel_snapshot,
         "pairing": pairing,
         "devices": devices::list().iter().map(devices::Device::public).collect::<Vec<_>>(),
     })

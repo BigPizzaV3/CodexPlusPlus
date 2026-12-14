@@ -889,11 +889,15 @@ async fn gateway_ws_cancelled_handshake_refunds_rpm_and_never_records_success() 
     let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
     let upstream = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let _ = accepted_tx.send(());
         use tokio::io::AsyncReadExt;
+        // accept 只表示 TCP 已连接。等握手请求真正到达再通知客户端取消，
+        // 否则客户端可能在网关写入 GET 前就断开，测到的是连接阶段取消。
+        let mut method = [0; 4];
+        socket.read_exact(&mut method).await.unwrap();
+        assert_eq!(&method, b"GET ");
+        let _ = accepted_tx.send(());
         let mut bytes = Vec::new();
         let _ = socket.read_to_end(&mut bytes).await;
-        assert!(bytes.starts_with(b"GET "));
         assert!(!bytes.windows(15).any(|slice| slice == b"response.create"));
     });
     let (url, task) = helper(1).await;

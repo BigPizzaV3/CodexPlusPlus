@@ -1226,12 +1226,21 @@ fn claude_alias_target(
         .find(|model| alias_number(model) == digits)
 }
 
+/// Codex 0.177+ / 26.1209 在 `client_metadata` 中附带的起名/摘要来源标记。
+const CODEX_TITLE_TURN_TRIGGERS: &[&str] = &[
+    "thread_title",
+    "thread_description",
+    "thread_summary",
+];
+
 /// Codex 起名与线程摘要请求的提示词开头：桌面版首次起名、工作区 Page 起名、语音分叉起名、
-/// 定期重新起名、线程摘要/动态副标题、终端版起名。
+/// 定期重新起名、线程摘要/动态副标题、Workstream / Dot 起名、终端版起名。
 /// 这几段由 Codex 固定拼好，作为临时线程或分叉线程里最后一条用户消息发出。
 const CODEX_TITLE_PROMPT_PREFIXES: &[&str] = &[
     "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task",
     "The description will open a workstream Page. Write one short sentence about the requested goal in at most ",
+    "Write a Workstream title and description in the user's language.",
+    "Name the Dot that will own the job in the JSON message below.",
     "You are in a fork of a voice chat.\nGenerate a concise UI title",
     "You are in a fork of an existing Codex thread.\nFill the structured description field",
     "You write the one-line activity update displayed beneath an existing Codex task title.\nFill the structured summary field",
@@ -1239,11 +1248,54 @@ const CODEX_TITLE_PROMPT_PREFIXES: &[&str] = &[
     "Generate a concise, single-line task title",
 ];
 
-/// 是否是 Codex 自己发起的起名请求：最后一条用户消息以起名提示词开头。
+fn is_codex_title_trigger_value(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|trigger| CODEX_TITLE_TURN_TRIGGERS.contains(&trigger))
+}
+
+fn has_codex_title_turn_metadata(request: &serde_json::Value) -> bool {
+    let Some(metadata) = request.get("client_metadata").and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    if is_codex_title_trigger_value(metadata.get("turn_trigger").and_then(serde_json::Value::as_str))
+        || is_codex_title_trigger_value(
+            metadata
+                .get("thread_source")
+                .and_then(serde_json::Value::as_str),
+        )
+    {
+        return true;
+    }
+    let parsed_turn_meta = match metadata.get("x-codex-turn-metadata") {
+        Some(serde_json::Value::String(raw)) => {
+            serde_json::from_str::<serde_json::Value>(raw).ok()
+        }
+        Some(value @ serde_json::Value::Object(_)) => Some(value.clone()),
+        _ => None,
+    };
+    let Some(turn_meta) = parsed_turn_meta.as_ref().and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    is_codex_title_trigger_value(turn_meta.get("thread_source").and_then(serde_json::Value::as_str))
+        || is_codex_title_trigger_value(
+            turn_meta
+                .get("turn_trigger")
+                .and_then(serde_json::Value::as_str),
+        )
+}
+
+/// 是否是 Codex 自己发起的起名请求：命中结构化 `client_metadata` 起名来源标记，
+/// 或最后一条用户消息以起名提示词开头。
 ///
 /// 起名请求没有专门的模型名（首次起名用内置轻量模型，重新起名用会话当前模型），
-/// 只能按提示词认；只看最后一条用户消息的开头，用户正常对话里提到这些字不会误判。
+/// 优先认 Codex 0.177+ 附带的 `thread_source`/`turn_trigger`，再按最后一条用户消息前缀兜底，
+/// 用户正常对话里提到这些字不会误判。
 pub fn is_codex_title_request(request: &serde_json::Value) -> bool {
+    if has_codex_title_turn_metadata(request) {
+        return true;
+    }
     let Some(items) = request.get("input").and_then(serde_json::Value::as_array) else {
         return false;
     };
@@ -3138,6 +3190,54 @@ mod tests {
             ]
         })));
         assert!(!is_codex_title_request(&serde_json::json!({ "input": "Keep the current chat title" })));
+    }
+
+    /// Codex 0.177+ / 26.1209 在 `client_metadata` 写入结构化 `thread_source` / `turn_trigger`，
+    /// 并新增了 Workstream / Dot 起名提示词；两者都必须识别为起名请求且不误判普通会话（#3696）。
+    #[test]
+    fn codex_title_requests_are_recognized_by_turn_metadata_and_new_prompts() {
+        let turn_metadata = serde_json::json!({
+            "thread_source": "thread_title",
+            "turn_trigger": "thread_title",
+            "request_kind": "turn"
+        })
+        .to_string();
+        assert!(is_codex_title_request(&serde_json::json!({
+            "client_metadata": {
+                "x-codex-turn-metadata": turn_metadata
+            },
+            "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Prompt with updated wording" }] }
+            ]
+        })));
+        assert!(is_codex_title_request(&serde_json::json!({
+            "client_metadata": { "turn_trigger": "thread_summary" },
+            "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Summarize update" }] }
+            ]
+        })));
+        assert!(is_codex_title_request(&user_turn(
+            "Write a Workstream title and description in the user's language. Both fields will be visible to everyone with Workstream access."
+        )));
+        assert!(is_codex_title_request(&user_turn(
+            "Name the Dot that will own the job in the JSON message below. Write its name in the title field."
+        )));
+
+        // 普通 composer 会话不能因带有 x-codex-turn-metadata 就误判为起名请求。
+        let normal_metadata = serde_json::json!({
+            "thread_source": "vscode",
+            "turn_trigger": "composer",
+            "request_kind": "turn"
+        })
+        .to_string();
+        assert!(!is_codex_title_request(&serde_json::json!({
+            "client_metadata": {
+                "x-codex-turn-metadata": normal_metadata
+            },
+            "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "修一下登录" }] }
+            ]
+        })));
     }
 
     /// 绑定指定了起名模型时，起名请求改发到它；没指定、或不是起名请求时不改。

@@ -21,7 +21,10 @@ test("远程控制页挂在侧栏 Codex 下面、紧跟「微信连接」，⌘K
   assert.doesNotMatch(app, /const globalNavigationRoutes: Route\[\] = \[[^\]]*"remoteControl"[^\]]*\];/);
   // ⌘K：Codex 的全部子页面（agentRoutes）都会进命令面板。
   assert.match(app, /agentRoutes\(tool\.id\)\.forEach\(\(routeId\) => pushCommand\(routeCommand\(routeId, tool\.name,/);
-  assert.match(app, /\{route === "remoteControl" \? <RemoteControlPage \/> : null\}/);
+  assert.match(app, /\{route === "remoteControl" \? <RemoteControlPage running=\{codexAppRunning\}[^>]+onConnect=/);
+  const page = await read("./RemoteControlPage.tsx");
+  assert.match(page, /action: "sessionBackend"/);
+  assert.match(page, /running && !await appConfirm[\s\S]{0,250}await onConnect/);
   assert.match(app, /remoteControl: t\("/, "页面要有副标题");
 });
 
@@ -36,7 +39,7 @@ test("前端调用的命令名与 Tauri 注册一致，动作与后端分发一�
   assert.match(lib, /remote_control_commands::remote_control_request,/);
   assert.match(lib, /remote_control_commands::start_from_saved_state_in_background\(\);/, "管理器启动时按保存的开关拉起");
   assert.match(lib, /codex_plus_core::remote_control::shutdown\(\);/, "管理器退出时停掉服务并禁止重建");
-  for (const action of ["status", "enable", "disable", "setWeixinFocus", "resetToken", "enableLan", "disableLan", "startPairing", "cancelPairing", "setDeviceRole", "revokeDevice"]) {
+  for (const action of ["status", "enable", "disable", "setWeixinFocus", "resetToken", "enableLan", "disableLan", "enableInternet", "disableInternet", "enableTunnel", "disableTunnel", "configureTunnel", "startPairing", "cancelPairing", "setDeviceRole", "revokeDevice"]) {
     assert.ok(page.includes(`"${action}"`), `前端缺少动作 ${action}`);
     assert.ok(core.includes(`"${action}" =>`), `后端缺少动作 ${action}`);
   }
@@ -137,7 +140,10 @@ test("组装后的 Codex 远程控制页只展示实际可用的局域网地址�
 test("配对与设备管理：带参数的动作传对参数名，移除设备要确认", async () => {
   const page = await read("./RemoteControlPage.tsx");
   const core = await read("../../../crates/codex-plus-core/src/remote_control/mod.rs");
+  assert.match(page, /const toggleInternet = async [\s\S]*?await appConfirm[\s\S]*?if \(confirmed\) void run\(enabled \? "disableInternet" : "enableInternet"/);
   assert.match(page, /run\("startPairing", \{ role: pairRole \}\)/);
+  assert.ok(page.includes('copyValue(`pair:${link.address}`, link.url)'), '一次性配对链接必须单独复制');
+  assert.ok(page.includes('copyValue(`addr:${address.url}`, address.url)'), '普通访问地址不能携带配对信息');
   assert.match(page, /run\("setWeixinFocus", \{ enabled: !status\?\.weixinFocusEnabled \}\)/);
   assert.match(page, /run\("setDeviceRole", \{ id: device\.id, role \}\)/);
   assert.match(page, /run\("revokeDevice", \{ id: device\.id \}\)/);
@@ -160,10 +166,10 @@ test("Codex 左侧图标栏的「远程控制」入口：登记进所有写死�
   assert.match(renderer, /codexPlusRailRemoteId = "codex-plus-rail-remote"/);
   assert.match(renderer, /\{ entry: "remote", label: "远程控制", icon: icons\.remote, tagHtml: '<em class="codex-plus-feature-tag" data-tone="experimental">实验<\/em>', open: \(\) => openCodexPlusRemoteControlPage\(\) \}/);
   assert.match(renderer, /\[codexPlusRailNavId, \["home", \.\.\.codexPlusFoldedPages\(\)\.map\(\(page\) => page\.entry\)\]\],/, "打开时亮 Codex++ 入口");
-  assert.match(pageSource, /document\.body\.appendChild\(overlay\);\n(?:\s*\/\/[^\n]*\n)*\s*installCodexPlusEmbeddedNav\(overlay(?:, codexPlus\w+SectionNav)?\);/, "在 Codex++ 页面里面打开：最左边保留 Codex++ 分组栏");
+  assert.match(pageSource, /mountCodexPlusPage\(overlay, "remote"\);\n(?:\s*\/\/[^\n]*\n)*\s*installCodexPlusEmbeddedNav\(overlay(?:, codexPlus\w+SectionNav)?\);/, "在 Codex++ 页面里面打开：最左边保留 Codex++ 分组栏");
   assert.match(renderer, /if \(tab === codexPlusRemoteControlTab\) return "remote";/);
-  // 两处图标栏点击监听都要排除新入口，否则点它会把刚打开的页面关掉。
-  assert.equal(renderer.split("#${codexPlusRailSponsorId}, #${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 2);
+  // 旧外壳的一处共享图标栏监听排除内置入口。
+  assert.equal(renderer.split("#${codexPlusRailSponsorId}, #${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 1);
   assert.match(renderer, /#\$\{codexPlusRailRemoteId\} > button/, "扫描调度排除自己的节点");
   assert.match(pageSource, /data-codex-plus-active-tab="\$\{codexPlusRemoteControlTab\}"/);
   assert.match(pageSource, /postJson\("\/remote-control", \{ action, \.\.\.args \}\)/);

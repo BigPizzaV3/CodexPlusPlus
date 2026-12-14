@@ -661,7 +661,6 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         )}
         <Menu>
           <MenuItem onClick={() => void revealLog("request")}>{t("显示请求日志文件")}</MenuItem>
-          <MenuItem onClick={() => void revealLog("diagnostic")}>{t("显示诊断日志文件")}</MenuItem>
           <MenuItem danger disabled={clearing || entries.length === 0} onClick={() => void clearLogs()}>{t("清空日志")}</MenuItem>
         </Menu>
       </CxToolbar>
