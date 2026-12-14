@@ -817,14 +817,15 @@
         width: auto;
         height: auto;
       }
-      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) [data-app-shell-titlebar] {
+      html[data-codex-plus-legacy-page-open] [data-app-shell-titlebar] {
         visibility: visible !important;
         z-index: 2147482001 !important;
       }
-      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])):has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
+      /* 只在旧外壳整页覆盖时提层；原生悬浮状态由侧栏局部观察器同步，避免根节点 :has 的全页样式失效。 */
+      html[data-codex-plus-legacy-page-open] aside.app-shell-left-panel[data-codex-plus-native-peek-open] {
         z-index: 2147482002 !important;
       }
-      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) .codex-plus-rail-peek {
+      html[data-codex-plus-legacy-page-open] .codex-plus-rail-peek {
         z-index: 2147482003;
       }
       /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */

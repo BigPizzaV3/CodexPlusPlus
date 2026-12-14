@@ -4976,14 +4976,15 @@
         width: auto;
         height: auto;
       }
-      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) [data-app-shell-titlebar] {
+      html[data-codex-plus-legacy-page-open] [data-app-shell-titlebar] {
         visibility: visible !important;
         z-index: 2147482001 !important;
       }
-      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])):has([data-sidebar-navigation-root][class*="sidebar-popover-background"]) aside.app-shell-left-panel {
+      /* 只在旧外壳整页覆盖时提层；原生悬浮状态由侧栏局部观察器同步，避免根节点 :has 的全页样式失效。 */
+      html[data-codex-plus-legacy-page-open] aside.app-shell-left-panel[data-codex-plus-native-peek-open] {
         z-index: 2147482002 !important;
       }
-      html:has(body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])) .codex-plus-rail-peek {
+      html[data-codex-plus-legacy-page-open] .codex-plus-rail-peek {
         z-index: 2147482003;
       }
       /* 图标栏按钮提示的兜底外观：找不到原生提示样式类时使用，优先复用 Codex 原生 tooltip 令牌（#3573）。 */
@@ -13348,7 +13349,35 @@
    *
    * 未选中的颜色取自当前主题下真实的未选中项，避免把深浅色写死。
    */
+  function syncCodexPlusLegacyPageStacking() {
+    const root = document.documentElement;
+    if (!root) return;
+    const legacyPage = document.querySelector(`body > .${codexPlusPageClass}:not([data-codex-plus-workspace-page])`);
+    root.toggleAttribute("data-codex-plus-legacy-page-open", Boolean(legacyPage));
+    const sidebar = legacyPage ? document.querySelector("aside.app-shell-left-panel") : null;
+    const previous = window.__codexPlusLegacyPageStacking;
+    if (previous?.sidebar === sidebar) {
+      previous.sync();
+      return;
+    }
+    previous?.observer.disconnect();
+    previous?.sidebar.removeAttribute("data-codex-plus-native-peek-open");
+    window.__codexPlusLegacyPageStacking = null;
+    if (!sidebar) return;
+    const sync = () => sidebar.toggleAttribute("data-codex-plus-native-peek-open", Boolean(
+      sidebar.querySelector('[data-sidebar-navigation-root][class*="sidebar-popover-background"]'),
+    ));
+    // 只在旧外壳功能页打开期间观察侧栏，不把聊天流或挂件的 class 变动带进样式匹配。
+    const observer = new MutationObserver((mutations) => {
+      if (mutations.some(({ type, target, attributeName }) => type === "childList" || attributeName === "data-sidebar-navigation-root" || target.matches("[data-sidebar-navigation-root]"))) sync();
+    });
+    observer.observe(sidebar, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "data-sidebar-navigation-root"] });
+    window.__codexPlusLegacyPageStacking = { sidebar, observer, sync };
+    sync();
+  }
+
   function syncCodexPlusRailNativeSelection() {
+    syncCodexPlusLegacyPageStacking();
     const root = document.documentElement;
     if (!root) return;
     const open = Boolean(document.querySelector(`.${codexPlusPageClass}`));
@@ -13383,6 +13412,7 @@
       // 工作区本身已经缩放；页面不应再套第二层 zoom。
       overlay.style.removeProperty("zoom");
     }
+    syncCodexPlusLegacyPageStacking();
     const pageSurface = document.querySelector('[class*="_PageSurface_"], [class^="PageSurface-"], [class*=" PageSurface-"]');
     // 26.1117 起的外壳没有 _PageSurface_：原生内容面板 [data-app-shell-surface-backing] 从窗口顶边铺起，
     // 顶部那条标题栏（侧栏开关、前进后退，可拖动窗口）是透明地叠在面板与侧栏上的。
@@ -13537,6 +13567,7 @@
    * 盖住图标栏和标题栏，顶上的切换压在红绿灯底下。每轮扫描比一下量的还是不是现在这批节点，换了就重量。
    */
   function refreshCodexPlusPagePosition() {
+    syncCodexPlusLegacyPageStacking();
     const overlay = document.querySelector(`.${codexPlusPageClass}`);
     if (!overlay) return;
     const targets = window.__codexPlusPageLayoutTargets || {};
