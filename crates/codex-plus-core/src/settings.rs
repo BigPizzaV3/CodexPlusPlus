@@ -3323,9 +3323,9 @@ impl SettingsStore {
             anyhow::ensure!(self.revision()? == expected, "settings_revision_conflict");
         }
         let mut raw = self.load_raw_object()?;
-        migrate_protocol_proxy_auto_retry_attempts_raw(&mut raw);
-        raw.remove("protocolProxyAutoRetryTotalBudgetSeconds");
         let mut settings = committed_retention_settings(&raw)?;
+        // 来源和清理策略只写自己的字段；返回的配置仍按新版重试语义解释。
+        migrate_protocol_proxy_auto_retry_attempts(&mut settings);
         let previous_rules = settings.session_source_rules.clone();
         edit(&mut settings)?;
         validate_session_source_rules(&settings.session_source_rules)?;
@@ -5242,6 +5242,20 @@ mod tests {
             loaded.protocol_proxy_auto_retry_attempts_version,
             PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
         );
+        // 仅保存会话规则不能顺带改写重试开关、版本或旧预算字段。
+        let (returned, _) = store
+            .save_session_source_rules_and_sync_retention(loaded.session_source_rules.clone(), None)
+            .unwrap();
+        assert!(!returned.protocol_proxy_auto_retry);
+        let retained: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for key in [
+            "protocolProxyAutoRetry",
+            "protocolProxyAutoRetryMaxAttempts",
+            "protocolProxyAutoRetryAttemptsVersion",
+            "protocolProxyAutoRetryTotalBudgetSeconds",
+        ] {
+            assert_eq!(retained.get(key), old.get(key), "{key}");
+        }
         // 普通部分更新会先把旧语义落盘，且清除已废弃的可配置预算键。
         let migrated = store.update(json!({ "providerSyncEnabled": false })).unwrap();
         assert!(!migrated.protocol_proxy_auto_retry);
