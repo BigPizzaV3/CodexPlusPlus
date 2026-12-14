@@ -2997,74 +2997,55 @@ mod tests {
         let user_data_dir = chinese_root.join("user-data");
         std::fs::create_dir_all(&user_data_dir).unwrap();
 
-        let probe_tmp = temp.path().join("probe.tmp");
-        let probe_out = temp.path().join("probe.txt");
-        let probe_cmd = temp.path().join("probe.cmd");
-        let probe_script = format!(
-            "@echo off\r\n\
-             chcp 65001 >nul 2>&1\r\n\
-             >\"{}\" echo ENV=%CODEX_ELECTRON_USER_DATA_PATH%\r\n\
-             >>\"{}\" echo HOME=%CODEX_HOME%\r\n\
-             >>\"{}\" echo STATE=%{STATE_DIR_ENV}%\r\n\
-             >>\"{}\" echo ARGS=%*\r\n\
-             move /y \"{}\" \"{}\" >nul\r\n\
-             exit 0\r\n",
-            probe_tmp.display(),
-            probe_tmp.display(),
-            probe_tmp.display(),
-            probe_tmp.display(),
-            probe_tmp.display(),
-            probe_out.display(),
-        );
-        std::fs::write(&probe_cmd, probe_script.as_bytes()).unwrap();
-
-        let wrapper = prepare_wrapper_script_with_port_and_env(
+        // start 遇到 .cmd 会再启动一层命令解释器；用和正式启动一样的 .exe
+        // 接收 Unicode 环境和 argv，避免用第二次批处理解码来验证第一次解码。
+        let probe_out = temp.path().join("probe.json");
+        std::fs::write(
+            temp.path().join("probe.cjs"),
+            r#"require('node:fs').writeFileSync('probe.json', JSON.stringify({
+                userData: process.env.CODEX_ELECTRON_USER_DATA_PATH,
+                home: process.env.CODEX_HOME,
+                state: process.env.CODEX_PLUS_STATE_DIR,
+                sqlite: process.env.CODEX_SQLITE_HOME,
+                args: process.argv.slice(2)
+            }));"#,
+        )
+        .unwrap();
+        let script = build_wrapper_script_for_port_with_env(
             &state_dir,
-            &probe_cmd,
+            Path::new("node.exe"),
             &codex_home,
             &sqlite_home,
             &user_data_dir,
-            free_port(),
-            &[],
+            9333,
             &[],
         )
         .unwrap();
-
-        let status = Command::new("cmd.exe")
+        // 仅插入探针入口和同步等待，生产脚本生成的环境赋值及所有参数原样交给 cmd。
+        let launch = r#"start "" /b "node.exe" "#;
+        assert_eq!(script.matches(launch).count(), 1);
+        let script = script.replacen(launch, r#"start "" /b /wait "node.exe" probe.cjs "#, 1);
+        let wrapper = write_wrapper_script(&state_dir, &script).unwrap();
+        let output = Command::new("cmd.exe")
+            .current_dir(temp.path())
             .args(["/d", "/c"])
-            .arg(&wrapper.path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .arg(&wrapper)
             .creation_flags(crate::windows_integration::CREATE_NO_WINDOW)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "cmd.exe 执行 wrapper 失败：{status:?}");
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !probe_out.is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let captured = std::fs::read_to_string(&probe_out)
-            .unwrap_or_else(|err| panic!("未收到 probe.cmd 输出（{}）：{err}", probe_out.display()));
-        let expected_user_data = user_data_dir.to_string_lossy();
-        let expected_home = codex_home.to_string_lossy();
-        let expected_state = state_dir.to_string_lossy();
-        assert!(
-            captured.contains(&format!("ENV={expected_user_data}")),
-            "CODEX_ELECTRON_USER_DATA_PATH 发生乱码：{captured}"
-        );
-        assert!(
-            captured.contains(&format!("HOME={expected_home}")),
-            "CODEX_HOME 发生乱码：{captured}"
-        );
-        assert!(
-            captured.contains(&format!("STATE={expected_state}")),
-            "CODEX_PLUS_STATE_DIR 发生乱码：{captured}"
-        );
-        assert!(
-            captured.contains(&format!("--user-data-dir=\"{expected_user_data}\"")),
-            "--user-data-dir 参数发生乱码：{captured}"
-        );
+        assert!(output.status.success() && probe_out.is_file(), "探针失败：{output:?}");
+        let captured: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(probe_out).unwrap()).unwrap();
+        assert_eq!(captured, serde_json::json!({
+            "userData": user_data_dir,
+            "home": codex_home,
+            "state": state_dir,
+            "sqlite": sqlite_home,
+            "args": [
+                "--remote-debugging-port=9333",
+                "--remote-allow-origins=http://127.0.0.1:9333",
+                format!("--user-data-dir={}", user_data_dir.display()),
+            ]
+        }));
     }
 }
