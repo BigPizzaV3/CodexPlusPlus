@@ -339,6 +339,13 @@ pub fn run() {
     let app_result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            // 必须先于自动启动 Codex 和供应商配置恢复，否则新会话仍会拉起旧版拓展工具。
+            if let Err(error) = extension_creator_commands::sync_on_startup() {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "extension_creator.path_sync_failed",
+                    serde_json::json!({ "message": error.to_string() }),
+                );
+            }
             let url = if show_update {
                 "/index.html?showUpdate=1"
             } else {

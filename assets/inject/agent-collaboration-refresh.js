@@ -1,8 +1,9 @@
-(async () => {
+(async (service) => {
   "use strict";
-  const service = "codex_plus_collaboration";
   const queryKey = ["mcp", "servers", "status", "local", "full"];
-  const expectedTools = [
+  const expectedTools = service === "codex_plus_extensions" ? [
+    "codexpp_extension_guide", "codexpp_extension_read", "codexpp_extension_write", "codexpp_extension_publish_check",
+  ] : [
     "list_agents", "delegate_task", "delegate_to_deepseek", "delegate_to_claude_code",
     "delegate_to_codex", "delegate_to_antigravity", "send_task", "get_task", "wait_task", "list_tasks", "cancel_task",
   ];
@@ -211,4 +212,4 @@
     : report.toolsReady ? `本机 MCP 配置已整体重读，工具已就绪；${cacheFailure}`
       : `本机 MCP 配置已整体重读，但当前会话工具尚未确认就绪。${cacheFailure}`;
   return result();
-})()
+})

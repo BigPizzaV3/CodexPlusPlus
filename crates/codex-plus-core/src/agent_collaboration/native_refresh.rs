@@ -45,6 +45,15 @@ impl RefreshReport {
 
 /// 候选端口只能来自管理器信任的本机实例记录。最多检查三个不同端口，总等待至多 12 秒。
 pub async fn refresh_in_codex(debug_ports: &[u16]) -> RefreshReport {
+    refresh_service(debug_ports, super::integration::SERVER_ID).await
+}
+
+pub async fn refresh_extension_creator(debug_port: u16) -> RefreshReport {
+    refresh_service(&[debug_port], crate::extension_creator::SERVER_ID).await
+}
+
+async fn refresh_service(debug_ports: &[u16], service: &str) -> RefreshReport {
+    let script = format!("{REFRESH_SCRIPT}({service:?})");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut seen = HashSet::new();
     let mut last = RefreshReport::unavailable();
@@ -82,7 +91,7 @@ pub async fn refresh_in_codex(debug_ports: &[u16]) -> RefreshReport {
         // 一旦表达式发送出去，断线/超时也不能断言 reload 未执行；不转到另一端口重发。
         let response = match tokio::time::timeout(
             remaining,
-            crate::bridge::evaluate_script_with_await_promise(websocket_url, REFRESH_SCRIPT, true),
+            crate::bridge::evaluate_script_with_await_promise(websocket_url, &script, true),
         )
         .await
         {

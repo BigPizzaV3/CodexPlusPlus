@@ -4181,6 +4181,32 @@ return {
  * waterfall 的短路、出错跳过语义是宿主后续挂协议中间件的基础，都要守住。
  */
 describe("拓展运行时内核", () => {
+  it("组装产物的 MCP 刷新入口核实本机 RPC 代理，拒绝远程或已断开的连接", async () => {
+    const source = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
+    const start = source.indexOf("  function installCodexPlusBuiltinServices()");
+    const end = source.indexOf("\n  }", start);
+    assert.ok(start > 0 && end > start);
+    const client = {
+      hostId: () => {}, disposed: false, getHostId: async () => "local",
+      sendRequest(method: string) { assert.equal(this, client); return method; },
+    };
+    const page = {} as { __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest(method: string): string } | null> };
+    new Function("window", "codexPlusAppServerClient", "codexPlusSessionsCall", "codexPlusServices",
+      "installCodexPlusLocaleWatcher", "syncCodexPlusBackendServices",
+      `${source.slice(start, end + 4)}\ninstallCodexPlusBuiltinServices();`)(
+        page, (host: string) => { assert.equal(host, "local"); return client; },
+        () => {}, { has: () => true }, () => {}, () => {},
+      );
+    const local = await page.__codexPlusResolveLocalHostClient();
+    assert.equal(local?.hostId, "local");
+    assert.equal(local?.sendRequest("mcpServerStatus/list"), "mcpServerStatus/list");
+    client.getHostId = async () => "ssh:remote";
+    assert.equal(await page.__codexPlusResolveLocalHostClient(), null);
+    client.getHostId = async () => "local";
+    client.disposed = true;
+    assert.equal(await page.__codexPlusResolveLocalHostClient(), null);
+  });
+
   async function kernel(options: { scriptKey?: string; manifest?: unknown; initializing?: boolean } = {}) {
     const source = await readFile(
       new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
