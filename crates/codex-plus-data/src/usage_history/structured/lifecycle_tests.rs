@@ -171,12 +171,16 @@ fn legacy_consent_holds_gateway_receipts_until_grant_or_disable() {
     let mut last = entry.clone();
     last.id = "last".into();
     last.final_response_id = Some("resp-last".into());
+    let store = codex_plus_core::settings::SettingsStore::new(settings.clone());
+    let sync = || {
+        set_request_log_path_for_tests(Some(log.clone()));
+        let result = sync_provider_capture(&home, &settings);
+        set_request_log_path_for_tests(None);
+        result.unwrap();
+    };
     for grant in [false, true] {
         fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
-        set_request_log_path_for_tests(Some(log.clone()));
-        let started = sync_provider_capture(&home, &settings);
-        set_request_log_path_for_tests(None);
-        started.unwrap();
+        sync();
         fs::write(&log, "").unwrap();
         append_request_log_at(&log, &entry).unwrap();
         writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap(),
@@ -185,12 +189,25 @@ fn legacy_consent_holds_gateway_receipts_until_grant_or_disable() {
         assert!(fs::read_to_string(&log).unwrap().contains("resp-first"));
         assert_eq!(query_with_settings(&home, &options, &json!({}), settings.clone())["enabled"], false);
         assert!(!root.path().join("usage-history").exists());
-        fs::write(&settings, json!({"usageHistoryEnabled":grant,
-            "usageExecutionDetailEnabled":grant,"relayProfiles":[]}).to_string()).unwrap();
-        set_request_log_path_for_tests(Some(log.clone()));
-        let synced = sync_provider_capture(&home, &settings);
-        set_request_log_path_for_tests(None);
-        synced.unwrap();
+        for full_save in [false, true] {
+            if full_save {
+                let mut form = store.load().unwrap();
+                form.codex_app_usage_status_line = true;
+                store.save(&form).unwrap();
+            } else {
+                store.update(json!({"codexAppUsageStatusLine":false})).unwrap();
+            }
+            sync();
+            let mut next = entry.clone();
+            next.id = format!("unrelated-{full_save}");
+            next.final_response_id = Some(format!("resp-{}", next.id));
+            append_request_log_at(&log, &next).unwrap();
+            assert!(fs::read_to_string(&log).unwrap().contains("resp-first"));
+            assert!(!store.load().unwrap().usage_history_enabled);
+            assert!(!root.path().join("usage-history").exists());
+        }
+        store.update(json!({"usageHistoryEnabled":grant})).unwrap();
+        sync();
         if grant {
             clear(&home);
             let db = rusqlite::Connection::open_with_flags(

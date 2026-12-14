@@ -39,11 +39,9 @@ pub fn start_provider_collector(
         let mut last_lock_diagnostic = None;
         loop {
             if owner.is_none() && home.is_dir() {
-                match acquire(&home, &settings_path) {
+                match acquire(&home, &settings_path, &mut collector.retention) {
                     Ok(lock) => owner = Some(lock),
                     Err(error) => {
-                        // 未获得写锁的实例不能阻止实际采集器轮转。
-                        collector.retention = None;
                         if should_log_lock_error(&error, &mut last_lock_diagnostic, Instant::now()) {
                             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                                 "usage.provider_capture.lock_failed",
@@ -95,7 +93,11 @@ pub fn start_provider_collector(
     })
 }
 
-fn acquire(home: &Path, settings_path: &Path) -> io::Result<File> {
+fn acquire(
+    home: &Path,
+    settings_path: &Path,
+    retention: &mut Option<RequestLogCapture>,
+) -> io::Result<File> {
     use fs2::FileExt;
     let storage = provider_cache::storage_dir(home, settings_path);
     fs::create_dir_all(&storage)?;
@@ -115,6 +117,8 @@ fn acquire(home: &Path, settings_path: &Path) -> io::Result<File> {
         if error.raw_os_error().is_some()
             && error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
         {
+            // 只有确认另一采集器持锁才交出保护；目录和锁文件的 I/O 错误要保留到重试。
+            *retention = None;
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "supplier collector is already owned",
@@ -568,9 +572,16 @@ mod backend_recovery_tests {
         })).unwrap();
         assert!(collector.tick(home, home, &settings, &log).is_err());
         append_request_log_at(&log, &row).unwrap();
+        let lock_path = storage.join("usage-provider-collector.lock");
+        fs::create_dir(&lock_path).unwrap();
+        let error = acquire(home, &settings, &mut collector.retention).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(collector.retention.is_some());
         row.id = "padding".into();
         row.relay_name = "x".repeat(2 * 1024 * 1024);
         append_request_log_at(&log, &row).unwrap();
+        fs::remove_dir(&lock_path).unwrap();
+        let _owner = acquire(home, &settings, &mut collector.retention).unwrap();
         assert!(collector.tick(home, home, &settings, &log).is_err());
         row.id = "last".into();
         row.relay_name = "Supplier".into();
@@ -956,11 +967,11 @@ mod lifecycle_tests {
             "collector did not initialize its isolated cache"
         );
         assert!(
-            matches!(acquire(&home, &settings), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            matches!(acquire(&home, &settings, &mut None), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
             "collector did not acquire its isolated writer lock"
         );
         drop(collector);
-        let lock = acquire(&home, &settings).expect("Drop must join before releasing ownership");
+        let lock = acquire(&home, &settings, &mut None).expect("Drop must join before releasing ownership");
         drop(lock);
     }
 
@@ -972,14 +983,16 @@ mod lifecycle_tests {
         let home_b = root.path().join("home-b");
         fs::create_dir_all(&home_a).unwrap();
         fs::create_dir_all(&home_b).unwrap();
-        let first = acquire(&home_a, &settings).unwrap();
-        let second = acquire(&home_b, &settings).unwrap();
+        let first = acquire(&home_a, &settings, &mut None).unwrap();
+        let second = acquire(&home_b, &settings, &mut None).unwrap();
+        let mut waiting = Some(RequestLogCapture::new(root.path().join("requests.jsonl")).unwrap());
         assert!(
-            matches!(acquire(&home_a, &settings), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            matches!(acquire(&home_a, &settings, &mut waiting), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
+        assert!(waiting.is_none());
         drop(first);
         drop(second);
-        assert!(acquire(&home_a, &settings).is_ok());
+        assert!(acquire(&home_a, &settings, &mut None).is_ok());
     }
 
     #[test]

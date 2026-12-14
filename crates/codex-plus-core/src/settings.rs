@@ -3496,9 +3496,14 @@ impl SettingsStore {
         let mut settings = normalize_settings_config_sections(settings.clone());
         settings.codex_extra_args = normalize_codex_extra_args(&settings.codex_extra_args);
         // 完整表单保存只保留已有授权，不能代替权限页上的明确开启。
-        settings.usage_history_enabled &= raw.get("usageHistoryEnabled") == Some(&Value::Bool(true))
-            && raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
+        let requested = raw.get("usageHistoryEnabled") == Some(&Value::Bool(true));
+        let consented = raw.get(USAGE_DETAIL_CONSENT_KEY) == Some(&Value::Bool(true));
+        settings.usage_history_enabled &= requested && consented;
         let mut next = settings_to_object(&settings);
+        // 旧配置待确认时，表单读到的是有效值 false，不是用户在权限页明确关闭。
+        if requested && !consented {
+            next.insert("usageHistoryEnabled".into(), Value::Bool(true));
+        }
         next.insert(
             USAGE_DETAIL_CONSENT_KEY.into(),
             Value::Bool(settings.usage_history_enabled),
@@ -3605,11 +3610,8 @@ impl SettingsStore {
             .unwrap_or_default();
         candidate.session_retention_policies =
             generic_retention_policies(&original_raw, &requested, &candidate.session_source_rules)?;
+        // raw 已合入显式开关；只对返回值应用授权，不能用有效值覆盖待迁移的原始开关。
         candidate.usage_history_enabled &= candidate.usage_execution_detail_consent;
-        raw.insert(
-            "usageHistoryEnabled".into(),
-            Value::Bool(candidate.usage_history_enabled),
-        );
         raw.insert(
             USAGE_DETAIL_CONSENT_KEY.into(),
             Value::Bool(candidate.usage_history_enabled),
