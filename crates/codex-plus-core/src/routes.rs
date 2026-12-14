@@ -3,6 +3,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -164,6 +165,9 @@ fn whale_settings(mut settings: BackendSettings, payload: &Value) -> BackendSett
 
 #[async_trait]
 pub trait BridgeRuntimeService: Send + Sync {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        anyhow::bail!("当前运行时未连接拓展管理器")
+    }
     async fn user_script_inventory(&self) -> anyhow::Result<Value>;
     async fn user_script_inventory_with_runtime_status(
         &self,
@@ -171,23 +175,37 @@ pub trait BridgeRuntimeService: Send + Sync {
     ) -> anyhow::Result<Value> {
         self.user_script_inventory().await
     }
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value>;
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value>;
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value>;
+    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
+        let manager = self.user_script_manager()?;
+        manager.set_global_enabled(enabled)?;
+        manager.inventory()
+    }
+    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
+        let manager = self.user_script_manager()?;
+        manager.set_script_enabled(&key, enabled)?;
+        crate::extension_hooks::sync_default(manager);
+        manager.inventory()
+    }
+    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
+        let manager = self.user_script_manager()?;
+        manager.delete_user_script(&key)?;
+        crate::extension_hooks::sync_default(manager);
+        manager.inventory()
+    }
     /// 保存一个拓展包的配置（Codex 里「拓展」详情页的设置面板用），回 `{status, config}`，config 是生效配置。
     async fn set_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = crate::user_scripts::default_user_script_manager().set_extension_config(&key, &values)?;
+        let config = self.user_script_manager()?.set_extension_config(&key, &values)?;
         Ok(json!({ "status": "ok", "config": config }))
     }
     /// 同上，但只覆盖给出的项、其余已存的值保留。拓展自己调的 `saveConfig(values)` 走这个：
     /// 拓展常常只传改动的那一项，整份替换会把别的项（含密钥）悄悄打回默认值。
     async fn merge_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = crate::user_scripts::default_user_script_manager().update_extension_config(&key, &values)?;
+        let config = self.user_script_manager()?.update_extension_config(&key, &values)?;
         Ok(json!({ "status": "ok", "config": config }))
     }
     /// 拓展的 README（Codex 里「拓展」详情页的「细节」页签用），见 [`crate::user_scripts::UserScriptManager::extension_readme`]。
     async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
-        crate::user_scripts::default_user_script_manager().extension_readme(&key)
+        self.user_script_manager()?.extension_readme(&key)
     }
     async fn reload_user_scripts(&self) -> anyhow::Result<Value>;
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {
@@ -1183,70 +1201,26 @@ impl CoreRuntimeService {
 
 #[async_trait]
 impl BridgeRuntimeService for CoreRuntimeService {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        self.user_scripts.as_ref().context("当前运行时未连接拓展管理器")
+    }
+
     async fn user_script_inventory(&self) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => user_scripts.inventory(),
-            None => Ok(empty_user_script_inventory()),
-        }
+        self.user_script_inventory_with_runtime_status(Value::Null).await
     }
 
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => {
-                user_scripts.set_global_enabled(enabled)?;
-                user_scripts.inventory()
-            }
-            None => {
-                let mut inventory = empty_user_script_inventory();
-                inventory["enabled"] = json!(enabled);
-                Ok(inventory)
-            }
-        }
-    }
-
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => {
-                let result = user_scripts.set_script_enabled(&key, enabled);
-                // 与管理器一致：拓展带的钩子 / Codex 资产跟着启停写回 Codex 配置。
-                crate::extension_hooks::sync_default(user_scripts);
-                result?;
-                user_scripts.inventory()
-            }
-            None => Ok(empty_user_script_inventory()),
-        }
-    }
-
-    async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => user_scripts.extension_readme(&key),
-            None => anyhow::bail!("没有找到拓展 {key}"),
-        }
-    }
-
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
-        match &self.user_scripts {
-            Some(user_scripts) => {
-                let result = user_scripts.delete_user_script(&key);
-                crate::extension_hooks::sync_default(user_scripts);
-                result?;
-                user_scripts.inventory()
-            }
-            None => Ok(empty_user_script_inventory()),
-        }
+    async fn user_script_inventory_with_runtime_status(&self, payload: Value) -> anyhow::Result<Value> {
+        self.user_script_manager()?.inventory_with_runtime_status(payload.get("runtime_status"))
     }
 
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {
-        if let (Some(user_scripts), Some(websocket_url), Some(evaluator)) = (
-            &self.user_scripts,
-            self.websocket_url.as_deref(),
-            &self.user_script_evaluator,
-        ) {
+        let user_scripts = self.user_script_manager()?;
+        let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
+        if let Some(evaluator) = &self.user_script_evaluator {
             evaluator(websocket_url, &user_scripts.build_initial_bundle()?)?;
-        } else {
-            anyhow::bail!("Codex 页面尚未连接");
+            return user_scripts.inventory();
         }
-        self.user_script_inventory().await
+        crate::user_scripts::load_scripts_at(websocket_url, user_scripts).await
     }
 
     async fn script_market_list(&self) -> anyhow::Result<Value> {
@@ -1279,17 +1253,14 @@ impl BridgeRuntimeService for CoreRuntimeService {
     }
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
-        if let (Some(user_scripts), Some(websocket_url), Some(evaluator)) = (
-            &self.user_scripts,
-            self.websocket_url.as_deref(),
-            &self.user_script_evaluator,
-        ) {
+        let user_scripts = self.user_script_manager()?;
+        let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
+        if let Some(evaluator) = &self.user_script_evaluator {
             let bundle = user_scripts.build_reload_bundle()?;
             evaluator(websocket_url, &bundle)?;
-        } else {
-            anyhow::bail!("Codex 页面尚未连接");
+            return user_scripts.inventory();
         }
-        self.user_script_inventory().await
+        crate::user_scripts::reload_scripts_at(websocket_url, user_scripts).await
     }
 
     async fn cdp_targets(&self) -> anyhow::Result<Value> {
@@ -2304,13 +2275,6 @@ pub fn devtools_url(debug_port: u16, target_id: &str) -> String {
     format!(
         "http://127.0.0.1:{debug_port}/devtools/inspector.html?ws=127.0.0.1:{debug_port}/devtools/page/{target_id}"
     )
-}
-
-fn empty_user_script_inventory() -> Value {
-    json!({
-        "enabled": true,
-        "scripts": []
-    })
 }
 
 #[cfg(test)]

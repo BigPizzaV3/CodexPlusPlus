@@ -816,6 +816,15 @@ impl UserScriptManager {
     }
 
     pub fn set_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
+        self.save_extension_config(key, values, false)
+    }
+
+    /// 只覆盖给出的键，保留其他窗口刚写入的值和传回打码占位符的密钥。
+    pub fn update_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
+        self.save_extension_config(key, values, true)
+    }
+
+    fn save_extension_config(&self, key: &str, values: &Map<String, Value>, merge: bool) -> anyhow::Result<Value> {
         let config = self.load_config();
         let package = self
             .scan_script_files(&config)?
@@ -826,23 +835,31 @@ impl UserScriptManager {
         if let Some(error) = &package.error {
             anyhow::bail!("拓展包清单有误，不能保存配置：{error}");
         }
-        let mut stored = Map::new();
+        let _guard = self.lock_for_update()?;
+        let mut latest = self.load_config_for_update()?;
+        let stored = latest.configs.entry(key.to_string()).or_default();
+        if merge {
+            stored.retain(|name, _| package.config_schema.iter().any(|field| &field.key == name));
+        } else {
+            stored.clear();
+        }
         for (name, value) in values {
             let field = package
                 .config_schema
                 .iter()
                 .find(|field| &field.key == name)
                 .with_context(|| format!("拓展没有声明配置项 {name}"))?;
+            if merge && field.secret && value.as_str() == Some(SECRET_MASK) {
+                continue;
+            }
             if !field.accepts(value) {
                 anyhow::bail!("配置项 {name} 的值与类型 {} 不符", field.kind);
             }
             stored.insert(name.clone(), value.clone());
         }
-        let _guard = self.lock_for_update()?;
-        let mut latest = self.load_config_for_update()?;
-        latest.configs.insert(key.to_string(), stored.clone());
+        let effective = resolve_extension_config(&package.config_schema, Some(stored));
         self.save_config_unlocked(&latest)?;
-        Ok(resolve_extension_config(&package.config_schema, Some(&stored)))
+        Ok(effective)
     }
 
     /// 一个拓展包的生效配置（默认值叠加已保存且类型正确的值）。
@@ -855,29 +872,6 @@ impl UserScriptManager {
             .and_then(|script| script.package)
             .with_context(|| format!("没有找到拓展包 {key}"))?;
         Ok(resolve_extension_config(&package.config_schema, config.configs.get(key)))
-    }
-
-    /// 对话里改配置：只覆盖给出的键，其余沿用已存值；secret 项传回打码值时保留原值。
-    pub fn update_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
-        let config = self.load_config();
-        let schema = self
-            .scan_script_files(&config)?
-            .into_iter()
-            .find(|script| script.key == key)
-            .and_then(|script| script.package)
-            .map(|package| package.config_schema)
-            .unwrap_or_default();
-        let mut merged = config.configs.get(key).cloned().unwrap_or_default();
-        // 已存值里已不在声明中的键丢掉，免得校验报「未声明」；新给的未声明键照常报错。
-        merged.retain(|name, _| schema.iter().any(|field| &field.key == name));
-        for (name, value) in values {
-            let secret = schema.iter().any(|field| &field.key == name && field.secret);
-            if secret && value.as_str() == Some(SECRET_MASK) {
-                continue;
-            }
-            merged.insert(name.clone(), value.clone());
-        }
-        self.set_extension_config(key, &merged)
     }
 
     /// 启用中、清单无误的拓展包的常驻后台：(拓展 id, 后台脚本, 生效配置)。
