@@ -210,6 +210,38 @@ async fn write_read_and_disable_round_trip_without_codex() {
 }
 
 #[tokio::test]
+async fn editing_a_published_package_keeps_its_source_cover_and_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = creator(&temp);
+    let (error, written) = call(&service, "codexpp_extension_write", json!({
+        "id": "notes", "name": "Notes", "author": "Alice", "preview": "assets/cover.png",
+        "screenshots": ["assets/demo.png"], "files": {"renderer.js": "// v1", "settings.html": "<p>Notes</p>"},
+    })).await;
+    assert!(!error, "{written}");
+    let file = service.manager.user_dir().join("notes/codexpp.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(manifest["author"], "Alice");
+    assert_eq!(manifest["preview"], "assets/cover.png");
+    assert_eq!(manifest["screenshots"], json!(["assets/demo.png"]));
+    manifest["repository"] = json!("alice/notes");
+    manifest["remixedFrom"] = json!({"id":"notes-v1","repo":"bob/notes-v1"});
+    manifest["icon"] = json!("assets/icon.svg");
+    manifest["settings"] = json!({"page": "settings.html"});
+    fs::write(&file, manifest.to_string()).unwrap();
+    let (error, updated) = call(&service, "codexpp_extension_write", json!({
+        "version": "1.1.0", "files": {"renderer.js": "// v2"}
+    })).await;
+    assert!(!error, "{updated}");
+    assert!(updated["extension"]["package"].get("preview").is_none());
+    assert!(updated["extension"]["package"].get("screenshots").is_none());
+    let current: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for key in ["repository", "remixedFrom", "icon", "settings", "author", "preview", "screenshots"] {
+        assert_eq!(current[key], manifest[key], "{key}");
+    }
+    assert_eq!(current["version"], "1.1.0");
+}
+
+#[tokio::test]
 async fn conversation_keeps_its_extension_across_interleaved_calls_and_restart() {
     let temp = tempfile::tempdir().unwrap();
     let service = creator(&temp);

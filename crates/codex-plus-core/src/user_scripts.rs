@@ -1316,30 +1316,32 @@ impl UserScriptManager {
             .canonicalize()
             .context("无法解析用户脚本目录")?;
         let directory = root.join(&write.id);
-        match fs::symlink_metadata(&directory) {
+        let previous = match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 anyhow::bail!("{} 已存在且不是普通目录，未写入", directory.display());
             }
             Ok(_) => {
                 let manifest = directory.join(EXTENSION_MANIFEST_FILE);
-                let existing_id = fs::read_to_string(&manifest)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
-                if existing_id.as_deref() != Some(write.id.as_str()) {
+                let bytes = fs::read(&manifest).with_context(|| format!(
+                    "{} 已存在但不是 id 为 {} 的拓展包，未覆盖", directory.display(), write.id
+                ))?;
+                let existing: Value = serde_json::from_slice(&bytes).context("已有拓展清单不是合法 JSON，未覆盖")?;
+                if existing["id"].as_str() != Some(write.id.as_str()) {
                     anyhow::bail!(
                         "{} 已存在但不是 id 为 {} 的拓展包，未覆盖",
                         directory.display(),
                         write.id
                     );
                 }
+                existing
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&directory)
                     .with_context(|| format!("无法创建拓展目录 {}", directory.display()))?;
+                Value::Null
             }
             Err(error) => return Err(error).context("无法检查拓展目录"),
-        }
+        };
         for (path, content) in &write.files {
             let target = directory.join(path);
             if let Some(parent) = target.parent() {
@@ -1403,8 +1405,15 @@ impl UserScriptManager {
         if let Some(providers) = &write.providers {
             manifest["providers"] = providers.clone();
         }
+        // 对话更新不接收这些字段，保留发布写回的来源和包自带的展示、设置入口。
+        for key in ["repository", "remixedFrom", "icon", "settings"] {
+            if let Some(value) = previous.get(key) {
+                manifest[key] = value.clone();
+            }
+        }
         for (key, item) in &write.extra {
-            if matches!(key.as_str(), "skills" | "agents" | "mcpServers" | "instructions" | "schedules" | "prompts" | "resources" | "manager" | "preload" | "launch" | "replaces" | "instances" | "dsh" | "claudeDesktop") {
+            if matches!(key.as_str(), "author" | "homepage" | "license" | "keywords" | "preview" | "screenshots"
+                | "skills" | "agents" | "mcpServers" | "instructions" | "schedules" | "prompts" | "resources" | "manager" | "preload" | "launch" | "replaces" | "instances" | "dsh" | "claudeDesktop") {
                 manifest[key.as_str()] = item.clone();
             }
         }
