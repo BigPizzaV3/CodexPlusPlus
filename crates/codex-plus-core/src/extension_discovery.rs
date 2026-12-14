@@ -634,10 +634,54 @@ pub struct InstallRecord {
     /// 安装渠道：`community`（社区栏，未审核）、`curated`（精选清单，锁定到审核过的提交）、`official`（官方）。
     #[serde(default = "community_channel")]
     pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_digest: Option<String>,
 }
 
 fn community_channel() -> String {
     CHANNEL_COMMUNITY.to_string()
+}
+
+/// 列表只重读发生变化的文件；覆盖前必须核对实际内容，不依赖修改时间。
+fn package_digest(root: &Path, cached: bool) -> anyhow::Result<String> {
+    use std::sync::{LazyLock, Mutex};
+    type CachedFile = (u64, std::time::SystemTime, [u8; 32]);
+    static FILES: LazyLock<Mutex<BTreeMap<PathBuf, CachedFile>>> = LazyLock::new(Default::default);
+    if !std::fs::symlink_metadata(root)?.is_dir() {
+        bail!("拓展包不是普通目录");
+    }
+    let mut errors = Vec::new();
+    let files = crate::extension_publish::package_files(root, &mut errors);
+    if !errors.is_empty() {
+        bail!("{}", errors.join("；"));
+    }
+    if files.len() > PACKAGE_MAX_FILES {
+        bail!("拓展已超过安装包文件数量限制");
+    }
+    let mut digest = Sha256::new();
+    let mut remaining = PACKAGE_MAX_BYTES;
+    for (relative, size) in files {
+        remaining = remaining.checked_sub(size).context("拓展已超过安装包大小限制")?;
+        let path = root.join(&relative);
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let saved = FILES.lock().unwrap().get(&path).copied();
+        let hash = match saved {
+            Some((len, stamp, hash)) if cached && len == size && stamp == modified => hash,
+            _ => {
+                let hash = Sha256::digest(std::fs::read(&path)?).into();
+                let mut cache = FILES.lock().unwrap();
+                if cache.len() >= PACKAGE_MAX_FILES * 4 {
+                    cache.clear();
+                }
+                cache.insert(path, (size, modified, hash));
+                hash
+            }
+        };
+        digest.update(relative.as_bytes());
+        digest.update([0]);
+        digest.update(hash);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub const CHANNEL_COMMUNITY: &str = "community";
@@ -741,6 +785,23 @@ impl CommunityStore {
         crate::settings::atomic_write(&self.config_dir.join(STATE_FILE), serde_json::to_string_pretty(state)?.as_bytes())
     }
 
+    // 只改变展示用副本。保留原安装渠道，不能因此解除官方/精选包的替换保护。
+    fn observed_state(&self, manager: &UserScriptManager) -> CommunityState {
+        let mut state = self.load_state();
+        for (id, record) in &mut state.installs {
+            if let Some(expected) = &record.package_digest {
+                let root = manager.user_dir().join(id);
+                if validate_extension_id(id).is_err() || !package_digest(&root, true).is_ok_and(|actual| actual == *expected) {
+                    record.channel = CHANNEL_LOCAL.into();
+                    record.sha.clear();
+                    record.tag = None;
+                    record.from_default_branch = false;
+                }
+            }
+        }
+        state
+    }
+
     pub fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
         let mut state = self.load_state();
         state.enabled = enabled;
@@ -784,7 +845,7 @@ impl CommunityStore {
         force: bool,
         filter: &CuratedFilter,
     ) -> Value {
-        let state = self.load_state();
+        let state = self.observed_state(manager);
         if !state.enabled {
             return json!({
                 "enabled": false, "entries": [], "fetchedAt": 0, "stale": false, "problems": [],
@@ -979,6 +1040,7 @@ impl CommunityStore {
         }
         let key = extension_package_key(&id);
         let target = manager.user_dir().join(&id);
+        let digest = package_digest(&staging.join("user").join(&id), false)?;
         // 先写开关再放文件：没有开关记录的拓展默认是启用的。
         manager.set_script_enabled(&key, enable)?;
         std::fs::create_dir_all(manager.user_dir())?;
@@ -1008,6 +1070,7 @@ impl CommunityStore {
             from_asset: meta.get("fromAsset").and_then(Value::as_bool).unwrap_or(false),
             installed_at: now_secs(),
             channel,
+            package_digest: Some(digest),
         };
         state.installs.insert(id.clone(), record.clone());
         self.save_state(&state)?;
@@ -1191,6 +1254,14 @@ fn local_conflict(state: &CommunityState, manager: &UserScriptManager, id: &str,
     if std::fs::symlink_metadata(manager.user_dir().join(id)).is_err() {
         return Value::Null;
     }
+    // 旧记录没有可验证的安装基准，不能把用户当前的工作副本认作原版。
+    if let Some(record) = state.installs.get(id).filter(|r| r.repo.eq_ignore_ascii_case(repo)) {
+        if !record.package_digest.as_ref().is_some_and(|expected| {
+            package_digest(&manager.user_dir().join(id), false).is_ok_and(|actual| actual == *expected)
+        }) {
+            return json!({ "source": "local" });
+        }
+    }
     match state.installs.get(id) {
         Some(record) if record.repo == repo => Value::Null,
         Some(record) => json!({ "source": "github", "repo": record.repo, "channel": record.channel }),
@@ -1220,7 +1291,7 @@ pub struct PinnedPackage {
 /// 本机从 GitHub 安装过的拓展：id → 记录。精选面板用它算「已安装 / 有更新」。
 pub fn installed_records(store: &CommunityStore, manager: &UserScriptManager) -> BTreeMap<String, InstallRecord> {
     store
-        .load_state()
+        .observed_state(manager)
         .installs
         .into_iter()
         .filter(|(id, _)| manager.user_dir().join(id).join(EXTENSION_MANIFEST_FILE).is_file())
