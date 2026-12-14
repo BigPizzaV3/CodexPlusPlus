@@ -1426,9 +1426,17 @@
       ["toggle-others", codexPlusGatewayPageState.showOthers ? "隐藏其他 Agent 的供应商" : "显示其他 Agent 的供应商"],
     ];
     const model = codexPlusGatewayPageState.payload?.gateway?.bindings?.codex?.model || "";
+    const { active } = codexPlusProviderUnifiedItems();
+    // 直连纯官方账号时，下方供应商列表已直接选定官方账号，不再重复展示「Codex 登录身份」。
+    const showLoginIdentity = !(
+      state.settings?.relayProfilesEnabled
+      && !aggregate
+      && active.officialDirect
+      && !codexPlusGatewayPageState.login?.localLogin
+    );
     const connection = [
       aggregate && gatewayMode && codexPlusGatewayPageState.payload ? renderCodexPlusGatewayDefaultModel(model, busy) : "",
-      renderCodexPlusLoginIdentity(),
+      showLoginIdentity ? renderCodexPlusLoginIdentity() : "",
     ].filter(Boolean).join("");
     const hint = !aggregate && gatewayMode
       ? "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。"
@@ -1892,6 +1900,7 @@
   }
 
   function openCodexPlusProviderPage() {
+    if (navigateCodexPlusPage("provider")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const overlay = document.createElement("div");
@@ -1905,22 +1914,10 @@
     overlay.addEventListener("input", codexPlusProviderHandleInput);
     overlay.addEventListener("change", codexPlusProviderHandleChange);
     overlay.addEventListener("click", (event) => { void codexPlusProviderHandleClick(event); });
-    document.body.appendChild(overlay);
+    mountCodexPlusPage(overlay, "provider");
     // 最左边保留 Codex++ 的分组栏：这一页是在 Codex++ 页面里面打开的（40-backend-settings.js）。
     installCodexPlusEmbeddedNav(overlay);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
     setCodexPlusSidebarNavActive(true, "provider");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     const state = codexPlusProviderPageState;
     clearInterval(state.pollTimer);
     state.pollTimer = setInterval(codexPlusProviderPoll, 5000);

@@ -139,9 +139,11 @@ interface CodexPlusPageDefinition {
   /**
    * 每次打开页面都会重新调用，且容器会被重建。
    * 不要缓存 container，也不要假设上一次插入的节点还在。
+   * 整页内容只渲染在 container 内，不要另建全屏遮罩或抬高全局叠层。
    */
   render(context: {
     container: HTMLElement;
+    /** 关闭本页；支持原生路由时返回上一页。 */
     close: () => void;
     script: string;
   }): void;
@@ -434,6 +436,7 @@ interface CodexPlusSettingsSectionDefinition {
   title: string;
   icon?: string;
   order?: number;
+  /** close() 关闭设置页；支持原生路由时返回上一页。 */
   render(context: { container: HTMLElement; close: () => void }): void | (() => void);
 }
 

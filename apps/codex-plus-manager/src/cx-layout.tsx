@@ -15,16 +15,15 @@ import type { CSSProperties, ReactNode } from "react";
 import { Plus, Search, X } from "lucide-react";
 import { t } from "./i18n";
 
-export function CxToolbar({ query, onQuery, placeholder, children }: {
+export function CxToolbar({ query, onQuery, placeholder, searchActions, children }: {
   query?: string;
   onQuery?: (value: string) => void;
   placeholder?: string;
+  searchActions?: ReactNode;
   /** 右侧操作（主按钮放最后）。 */
   children?: ReactNode;
 }) {
-  return (
-    <div className="cx-toolbar">
-      {onQuery ? (
+  const search = onQuery ? (
         <label className="cx-search">
           <Search aria-hidden="true" />
           <input aria-label={placeholder} onChange={(event) => onQuery(event.currentTarget.value)} placeholder={placeholder} value={query ?? ""} />
@@ -34,7 +33,10 @@ export function CxToolbar({ query, onQuery, placeholder, children }: {
             </button>
           ) : null}
         </label>
-      ) : <span className="cx-toolbar-spacer" />}
+  ) : <span className="cx-toolbar-spacer" />;
+  return (
+    <div className="cx-toolbar">
+      {searchActions ? <div className="cx-toolbar-search">{search}{searchActions}</div> : search}
       {children ? <div className="cx-toolbar-actions">{children}</div> : null}
     </div>
   );

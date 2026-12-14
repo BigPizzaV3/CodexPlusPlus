@@ -69,6 +69,7 @@ function fixture(layout = "sidebar") {
   const sidebarAnchor = nav.appendChild(new Element("div", { id: "codex-plus-sidebar-nav" }));
   const calls = [];
   let railRefreshes = 0;
+  let pageReturns = 0;
   const extension = node => !!node?.closest('[data-codex-plus-ext], [data-codex-plus-rail], .registered-extension');
   // 注入代次：入口按钮记下建它的代次，同一代复用、更新一代遇到旧代按钮就重建（40-backend-settings.js）。
   const context = vm.createContext({ document, window: { __codexPlusBackendGeneration: 1 }, codexPlusBackendGeneration: 1, Element, HTMLElement: Element,
@@ -78,7 +79,7 @@ function fixture(layout = "sidebar") {
     codexPlusRailSelector: 'nav[data-app-navigation-rail]', codexPlusRailDestinationSelector: "[data-sidebar-destination]",
     codexPlusDefaultExtensionIconPath: "", codexPlusLogoDataUrl: "", codexPlusExtensionConstants: { extensionAttribute: "data-codex-plus-ext" },
     codexPlusBackendStatus: { status: "ok" }, codexPlusActiveEntry: () => "", setCodexPlusSidebarNavActive() {},
-    closeCodexPlusPage() {}, closeCodexPlusPageAfterNativeNavigation() {}, clearPluginMarketplaceQueryCache() {},
+    returnFromCodexPlusPage() { pageReturns++; }, closeCodexPlusPageAfterNativeNavigation() {}, clearPluginMarketplaceQueryCache() {},
     openCodexPlusPage() {}, openCodexPlusExtensions() {}, openCodexPlusSponsor() {}, openCodexPlusProviderPage() {}, openCodexPlusRemoteControlPage() {}, openCodexPlusWeixinConnectPage() {}, openCodexPlusTaskBoardPage() {},
     // 拓展的图标栏入口随内置入口一起补画，这里只记次数。
     refreshCodexPlusRailNavigation: () => { railRefreshes += 1; },
@@ -113,7 +114,7 @@ function fixture(layout = "sidebar") {
     wrapper.appendChild(new Element("button", { "aria-label": "Codex 插件市场" }));
     return wrapper;
   };
-  return { document, nav, context, calls, install, fallback, native, legacy, railRefreshes: () => railRefreshes };
+  return { document, nav, context, calls, install, fallback, native, legacy, railRefreshes: () => railRefreshes, pageReturns: () => pageReturns };
 }
 
 for (const layout of ["sidebar", "rail"]) {
@@ -154,6 +155,7 @@ test("extension/self entries cannot impersonate native plugins or cause recursiv
   f.install(); assert.ok(!f.fallback());
   f.context.openCodexPlusNativePluginMarket();
   assert.equal(owned.clicks, 0); assert.equal(registered.clicks, 0);
+  assert.equal(f.pageReturns(), 1);
   assert.equal(f.calls.length, 1); assert.equal(f.calls[0].path, "/manager/open");
   assert.equal(f.calls[0].payload.page, "pluginMarket");
 });

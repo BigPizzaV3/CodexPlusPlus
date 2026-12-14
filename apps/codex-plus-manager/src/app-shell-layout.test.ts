@@ -1010,3 +1010,19 @@ test("首页卡片的文字和落点一致：Codex 的 enhance 页叫「启动�
   assert.doesNotMatch(home, /拓展与增强|桌面增强/);
   assert.match(home, /const desktopStatus = claudeDesktopConnected \? t\("经本地服务"\) : t\("未接入"\);/);
 });
+
+test("首页自动接管问号图标悬停不带 help 问号光标，诊断日志文件入口归位到「日志与诊断」（#3693）", () => {
+  const settingsCss = readSource("./cx-pages-settings.css");
+  const helpTipRule = settingsCss.match(/:root \.shell \.home-help-tip \{[^}]*\}/)?.[0] ?? "";
+  assert.ok(helpTipRule, ".home-help-tip rule should exist");
+  assert.match(helpTipRule, /cursor: default;/);
+  assert.doesNotMatch(helpTipRule, /cursor: help;/);
+
+  const requestLog = readSource("./RequestLogScreen.tsx");
+  assert.match(requestLog, /revealLog\("request"\)\}>\{t\("显示请求日志文件"\)\}/);
+  assert.doesNotMatch(requestLog, /显示诊断日志文件|revealLog\("diagnostic"\)/);
+
+  const logsPanel = functionSource("LogsPanel");
+  assert.match(logsPanel, /actions\.revealDiagnosticLog\(\)\}>\{t\("显示诊断日志文件"\)\}/);
+  assert.match(functionSource("App"), /const revealDiagnosticLog = async \(\) => \{[\s\S]{0,200}call<CommandResult<unknown>>\("reveal_log_file", \{ kind: "diagnostic" \}\)/);
+});

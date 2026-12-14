@@ -332,10 +332,27 @@ describe("runtime context refresh", () => {
     const params = await env.api.prepare("thread/start", { model: "selected", config: { unrelated: true } }, "local");
     assert.equal(params.config.unrelated, true);
     assert.equal(params.config.model_context_window, 131072);
+    assert.equal(params.config.thread_unload_delay_secs, 0);
+    assert.equal(env.api.session.read().config.thread_unload_delay_secs, undefined);
     env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
     env.state.turns = 0;
     assert.equal(await env.refresh(), null);
     assert.equal(env.calls.length, 0);
+  });
+
+  it("preserves explicit unload delays and leaves unmanaged starts untouched", async () => {
+    const env = runtime();
+    const params = { model: "selected", config: { thread_unload_delay_secs: 12 } };
+    const prepared = await env.api.prepare("thread/start", params, "local");
+    assert.equal(prepared.config.thread_unload_delay_secs, 12);
+    assert.equal(prepared.config.model_context_window, 131072);
+    const raw = { model: "selected" };
+    assert.equal(await env.api.prepare("thread/start", raw, "remote"), raw);
+    const unknown = { model: "unmanaged" };
+    assert.equal(await env.api.prepare("thread/start", unknown, "local"), unknown);
+    env.state.runtime = null;
+    env.state.relayMode = "official";
+    assert.equal(await env.api.prepare("thread/start", raw, "local"), raw);
   });
 
   it("applies same-model increases, decreases and compact-only changes once", async () => {
@@ -348,6 +365,8 @@ describe("runtime context refresh", () => {
         ["thread/read", "thread/turns/list", "thread/resume", "thread/unsubscribe", "thread/loaded/list", "thread/resume"]);
       assert.equal(env.calls.at(-1)!.params.config.model_context_window, window);
       assert.equal(env.calls.at(-1)!.params.config.model_auto_compact_token_limit, compact);
+      assert.equal(env.calls.at(-1)!.params.config.thread_unload_delay_secs, 0);
+      assert.equal(env.calls[2].params.config, undefined, "the warm snapshot must stay read-only");
       env.calls.length = 0;
       assert.equal(await env.refresh(), null);
       assert.equal(env.calls.length, 0);
@@ -546,6 +565,7 @@ describe("runtime context refresh", () => {
     );
     assert.equal(env.calls[2].params.config.model_context_window, 262144);
     assert.equal(env.calls[2].params.config.model_auto_compact_token_limit, 235928);
+    assert.equal(env.calls[2].params.config.thread_unload_delay_secs, 0);
     assert.deepEqual(env.state.sentWindows, [262144]);
   });
 
@@ -579,6 +599,7 @@ describe("runtime context refresh", () => {
 
     const resumeParams = await env.api.prepare("thread/resume", { threadId: "thread" }, "local", env.send);
     assert.equal(resumeParams.config?.model_context_window, 400000);
+    assert.equal(resumeParams.config.thread_unload_delay_secs, 0);
     const resumed = await env.send("thread/resume", resumeParams, {});
     env.api.note("thread/resume", resumeParams, resumed, "local");
     env.calls.length = 0;
@@ -588,6 +609,21 @@ describe("runtime context refresh", () => {
     assert.equal(env.calls.length, 0);
     await env.send("turn/start", env.turn, {});
     assert.deepEqual(env.state.sentWindows, [400000]);
+  });
+
+  it("reapplies the saved override when reopening an unloaded thread with a cached signature", async () => {
+    const env = runtime();
+    const start = await env.api.prepare("thread/start", { model: "selected" }, "local");
+    env.api.note("thread/start", start, env.snapshot, "local");
+    await env.api.session.set("thread", "selected", 271000);
+    env.state.unloaded = true;
+    const params = await env.api.prepare("thread/resume", { threadId: "thread" }, "local", env.send);
+    assert.equal(params.config?.thread_unload_delay_secs, 0);
+    assert.equal(params.config.model_context_window, 271000);
+    env.api.note("thread/resume", params, await env.send("thread/resume", params, {}), "local");
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.state.nativeWindow, 271000);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read", "thread/resume"]);
   });
 
   it("does not cache context on warm thread/resume or when the resumed thread uses another model", async () => {
@@ -611,6 +647,7 @@ describe("runtime context refresh", () => {
     env.state.unloadPolls = Infinity;
     const forkParams = await env.api.prepare("thread/fork", { threadId: "parent-thread", model: "selected" }, "local");
     assert.equal(forkParams.config?.model_context_window, 131072);
+    assert.equal(forkParams.config.thread_unload_delay_secs, 0);
     env.api.note("thread/fork", forkParams, { thread: { id: "side-thread" } }, "local");
     assert.equal(env.context.window.__codexPlusThreadContexts?.get("side-thread"), '["native",131072,117964]');
     assert.equal(env.context.window.__codexPlusThreadContexts?.has("parent-thread"), false);

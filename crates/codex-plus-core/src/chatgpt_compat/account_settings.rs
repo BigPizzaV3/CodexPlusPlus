@@ -1,13 +1,16 @@
-//! 本地账号的账号级设置。目前只有强调色（`chat_theme`）。
+//! 本地账号的账号级设置（强调色 `chat_theme`、可用推理级别与持续模式
+//! `model_picker_reasoning_effort_visibility`）。
 //!
-//! 登录 ChatGPT 账号时，Codex 的强调色（推理滑块、开关等用的 `--color-accent`）跟着账号走：
-//! 读 `settings/user` 里的 `chat_theme`，在设置里改时发
-//! `PATCH /settings/account_user_setting?feature=chat_theme&value=<色>`，并核对应答里回写的值，
-//! 对不上就报「Account accent was not saved」并退回原色。
+//! 登录 ChatGPT 账号时，部分设置跟着账号走：
+//! 读 `settings/user` 里的 `settings.<feature>`，在设置里改时发
+//! `PATCH /settings/account_user_setting?feature=<项>&value=<值>`，并核对应答里回写的值，
+//! 对不上就报错并回弹原值。
 //!
 //! 录制里的 `chat_theme` 是录制那个账号自己的（`black`），原样回放会把强调色变成黑色、深色主题下成了白色。
-//! 这里改成本机自己记：没改过时是 `default`（和没登录时一样），改了就存下来、原样回写。
+//! 这里改成本机自己记：没改过时强调色是 `default`（和没登录时一样）、推理级别沿用录制基线，
+//! 改了就存下来、在 `PATCH` 应答与后续 `GET /settings/user` 里原样回写。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -16,11 +19,48 @@ use serde_json::{Value, json};
 /// 没改过时的强调色：Codex 自己的默认值。
 pub const DEFAULT_CHAT_THEME: &str = "default";
 
+const FEATURE_CHAT_THEME: &str = "chat_theme";
+const FEATURE_REASONING_EFFORT_VISIBILITY: &str = "model_picker_reasoning_effort_visibility";
+
+/// Codex 桌面端支持的推理强度档位规范顺序（含「持续模式」对应的 `persistent`）。
+const CANONICAL_REASONING_EFFORTS: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// 默认可见的推理强度档位（不含 `persistent`，与 `GET_backend-api_settings_user.json` 基线一致）。
+const DEFAULT_ENABLED_REASONING_EFFORTS: &[&str] = &[
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+];
+
+/// 本机保存的 `model_picker_reasoning_effort_visibility` 状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningEffortVisibility {
+    pub enabled: Vec<String>,
+    pub source: String,
+    pub uses_defaults: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat_theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort_visibility: Option<ReasoningEffortVisibility>,
 }
 
 /// 存在状态目录里的账号级设置。
@@ -40,6 +80,13 @@ impl AccountSettingsStore {
             .unwrap_or_default()
     }
 
+    fn save(&self, saved: &Saved) -> anyhow::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::settings::atomic_write(&self.path, serde_json::to_string_pretty(saved)?.as_bytes())
+    }
+
     /// 当前强调色；没改过是 [`DEFAULT_CHAT_THEME`]。
     pub fn chat_theme(&self) -> String {
         self.load()
@@ -51,10 +98,33 @@ impl AccountSettingsStore {
     pub fn set_chat_theme(&self, theme: &str) -> anyhow::Result<()> {
         let mut saved = self.load();
         saved.chat_theme = Some(theme.to_string());
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        crate::settings::atomic_write(&self.path, serde_json::to_string_pretty(&saved)?.as_bytes())
+        self.save(&saved)
+    }
+
+    /// 已保存的推理级别可见性；没改过返回 `None`（沿用录制基线）。
+    pub fn reasoning_effort_visibility(&self) -> Option<ReasoningEffortVisibility> {
+        let visibility = self.load().reasoning_effort_visibility?;
+        let source = if valid_visibility_source(&visibility.source) {
+            visibility.source
+        } else if visibility.uses_defaults {
+            "default".to_string()
+        } else {
+            "user".to_string()
+        };
+        Some(ReasoningEffortVisibility {
+            enabled: normalize_enabled_efforts(visibility.enabled),
+            source,
+            uses_defaults: visibility.uses_defaults,
+        })
+    }
+
+    pub fn set_reasoning_effort_visibility(
+        &self,
+        visibility: ReasoningEffortVisibility,
+    ) -> anyhow::Result<()> {
+        let mut saved = self.load();
+        saved.reasoning_effort_visibility = Some(visibility);
+        self.save(&saved)
     }
 }
 
@@ -75,21 +145,157 @@ fn valid_theme(theme: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
 }
 
+fn valid_reasoning_effort(effort: &str) -> bool {
+    CANONICAL_REASONING_EFFORTS.contains(&effort)
+}
+
+fn valid_visibility_source(source: &str) -> bool {
+    matches!(source, "default" | "migrated" | "user")
+}
+
+fn normalize_enabled_efforts(efforts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let set: HashSet<String> = efforts
+        .into_iter()
+        .filter(|effort| valid_reasoning_effort(effort))
+        .collect();
+    CANONICAL_REASONING_EFFORTS
+        .iter()
+        .filter(|effort| set.contains(**effort))
+        .map(|effort| (*effort).to_string())
+        .collect()
+}
+
+fn baseline_enabled_efforts(settings_user_body: &str) -> HashSet<String> {
+    let from_recording = serde_json::from_str::<Value>(settings_user_body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("settings")
+                .and_then(|settings| settings.get(FEATURE_REASONING_EFFORT_VISIBILITY))
+                .and_then(|vis| vis.get("enabled"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|effort| valid_reasoning_effort(effort))
+                        .map(str::to_string)
+                        .collect::<HashSet<_>>()
+                })
+        });
+    from_recording.unwrap_or_else(|| {
+        DEFAULT_ENABLED_REASONING_EFFORTS
+            .iter()
+            .map(|effort| (*effort).to_string())
+            .collect()
+    })
+}
+
+fn parse_reasoning_effort_visibility_patch(
+    raw_value: &str,
+    settings_user_body: &str,
+    store: &AccountSettingsStore,
+) -> Option<ReasoningEffortVisibility> {
+    let Value::Object(patch_map) = serde_json::from_str::<Value>(raw_value).ok()? else {
+        return None;
+    };
+    if patch_map.is_empty() {
+        return None;
+    }
+    for (effort, val) in &patch_map {
+        if !valid_reasoning_effort(effort) || !(val.is_boolean() || val.is_null()) {
+            return None;
+        }
+    }
+
+    let mut enabled: HashSet<String> = store
+        .reasoning_effort_visibility()
+        .map(|saved| saved.enabled.into_iter().collect())
+        .unwrap_or_else(|| baseline_enabled_efforts(settings_user_body));
+
+    for (effort, val) in &patch_map {
+        match val {
+            Value::Bool(true) => {
+                enabled.insert(effort.clone());
+            }
+            Value::Bool(false) => {
+                enabled.remove(effort);
+            }
+            Value::Null => {
+                if DEFAULT_ENABLED_REASONING_EFFORTS.contains(&effort.as_str()) {
+                    enabled.insert(effort.clone());
+                } else {
+                    enabled.remove(effort);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let reset_to_defaults = patch_map.values().all(Value::is_null);
+    Some(ReasoningEffortVisibility {
+        enabled: normalize_enabled_efforts(enabled),
+        source: if reset_to_defaults {
+            "default".to_string()
+        } else {
+            "user".to_string()
+        },
+        uses_defaults: reset_to_defaults,
+    })
+}
+
 /// `settings/user` 应答：把 `settings.chat_theme` 换成本机记的强调色。
 pub fn with_saved_theme(body: &str, theme: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(body) else {
         return body.to_string();
     };
     if let Some(settings) = value.get_mut("settings").and_then(Value::as_object_mut) {
-        settings.insert("chat_theme".to_string(), json!(theme));
+        settings.insert(FEATURE_CHAT_THEME.to_string(), json!(theme));
     }
     serde_json::to_string(&value).unwrap_or_else(|_| body.to_string())
 }
 
+/// `settings/user` 应答：把已保存的本机账号设置覆写到 `settings` 对象里。
+pub fn with_saved_settings(body: &str, store: &AccountSettingsStore) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(body) else {
+        return body.to_string();
+    };
+    if let Some(settings) = value.get_mut("settings").and_then(Value::as_object_mut) {
+        settings.insert(FEATURE_CHAT_THEME.to_string(), json!(store.chat_theme()));
+        if let Some(visibility) = store.reasoning_effort_visibility() {
+            settings.insert(
+                FEATURE_REASONING_EFFORT_VISIBILITY.to_string(),
+                json!(visibility),
+            );
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| body.to_string())
+}
+
+fn settings_object_reply(settings_user_body: &str, store: &AccountSettingsStore) -> String {
+    let fallback = || {
+        let mut object = serde_json::Map::new();
+        object.insert(FEATURE_CHAT_THEME.to_string(), json!(store.chat_theme()));
+        if let Some(visibility) = store.reasoning_effort_visibility() {
+            object.insert(
+                FEATURE_REASONING_EFFORT_VISIBILITY.to_string(),
+                json!(visibility),
+            );
+        }
+        Value::Object(object)
+    };
+    serde_json::from_str::<Value>(&with_saved_settings(settings_user_body, store))
+        .ok()
+        .and_then(|value| value.get("settings").cloned())
+        .unwrap_or_else(fallback)
+        .to_string()
+}
+
 /// 改账号级设置的请求（`/settings/account_user_setting?feature=…&value=…`）。
 ///
-/// 只认强调色：存下来，应答回写整份设置（Codex 按设置对象的形状解析、核对 `chat_theme`）。
-/// 别的设置项照旧回空对象，不记。值不合法时回 400，Codex 会退回原色。
+/// 识别强调色（`chat_theme`）与可用推理级别 / 持续模式（`model_picker_reasoning_effort_visibility`）：
+/// 存下来，应答回写整份 `settings`（Codex 按设置对象的形状解析并核对对应字段）。
+/// 别的设置项照旧回空对象，不记。值不合法时回 400，Codex 会回弹原值。
 pub fn account_user_setting_reply(
     path: &str,
     settings_user_body: &str,
@@ -109,28 +315,43 @@ pub fn account_user_setting_reply(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     };
-    if get("feature") != Some("chat_theme") {
-        return (200, "{}".to_string());
+    match get("feature") {
+        Some(FEATURE_CHAT_THEME) => {
+            let Some(theme) = get("value").filter(|theme| valid_theme(theme)) else {
+                return (400, r#"{"detail":"invalid chat_theme"}"#.to_string());
+            };
+            if store.set_chat_theme(theme).is_err() {
+                return (500, r#"{"detail":"could not save chat_theme"}"#.to_string());
+            }
+            (200, settings_object_reply(settings_user_body, store))
+        }
+        Some(FEATURE_REASONING_EFFORT_VISIBILITY) => {
+            let Some(visibility) = get("value").and_then(|raw| {
+                parse_reasoning_effort_visibility_patch(raw, settings_user_body, store)
+            }) else {
+                return (
+                    400,
+                    r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
+                );
+            };
+            if store.set_reasoning_effort_visibility(visibility).is_err() {
+                return (
+                    500,
+                    r#"{"detail":"could not save model_picker_reasoning_effort_visibility"}"#
+                        .to_string(),
+                );
+            }
+            (200, settings_object_reply(settings_user_body, store))
+        }
+        _ => (200, "{}".to_string()),
     }
-    let Some(theme) = get("value").filter(|theme| valid_theme(theme)) else {
-        return (400, r#"{"detail":"invalid chat_theme"}"#.to_string());
-    };
-    if store.set_chat_theme(theme).is_err() {
-        return (500, r#"{"detail":"could not save chat_theme"}"#.to_string());
-    }
-    let settings = serde_json::from_str::<Value>(&with_saved_theme(settings_user_body, theme))
-        .ok()
-        .and_then(|value| value.get("settings").cloned())
-        .unwrap_or_else(|| json!({ "chat_theme": theme }));
-    (200, settings.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SETTINGS_USER: &str =
-        r#"{"user_id":"user-local","settings":{"chat_theme":"black","contrast_mode":"default"}}"#;
+    const SETTINGS_USER: &str = r#"{"user_id":"user-local","settings":{"chat_theme":"black","contrast_mode":"default","model_picker_reasoning_effort_visibility":{"enabled":["none","low","medium","high","xhigh","max","ultra"],"source":"migrated","uses_defaults":false}}}"#;
 
     #[test]
     fn settings_user_reports_default_until_changed_then_the_saved_theme() {
@@ -154,6 +375,88 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_visibility_persists_persistent_toggle_and_reset_to_default() {
+        let store = AccountSettingsStore::at(tempfile::tempdir().unwrap().keep().join("s.json"));
+        // 先改一次强调色，确认两者共存且互不覆盖。
+        let (status, _) = account_user_setting_reply(
+            "/backend-api/settings/account_user_setting?feature=chat_theme&value=blue",
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+
+        // 打开「持续模式」开关：客户端发送 percent-encoded 的 JSON 映射。
+        let (status, reply) = account_user_setting_reply(
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Atrue%2C%22low%22%3Atrue%2C%22medium%22%3Atrue%2C%22high%22%3Atrue%2C%22xhigh%22%3Atrue%2C%22max%22%3Atrue%2C%22ultra%22%3Atrue%2C%22persistent%22%3Atrue%7D",
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["chat_theme"], "blue", "应保留已保存的强调色");
+        assert_eq!(
+            reply["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            }),
+            "Codex 26.1209 用 Zod 校验回写的 model_picker_reasoning_effort_visibility 字段"
+        );
+
+        // 在「可用推理级别」下拉中取消勾选 none 与 ultra，并保持 persistent 开启。
+        let (status, reply) = account_user_setting_reply(
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Afalse%2C%22low%22%3Atrue%2C%22medium%22%3Atrue%2C%22high%22%3Atrue%2C%22xhigh%22%3Atrue%2C%22max%22%3Atrue%2C%22ultra%22%3Afalse%2C%22persistent%22%3Atrue%7D",
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["low", "medium", "high", "xhigh", "max", "persistent"],
+                "source": "user",
+                "uses_defaults": false
+            })
+        );
+
+        // 点击「可用推理级别」下拉里的「默认」：客户端只对非 persistent 档位发 null。
+        let (status, reply) = account_user_setting_reply(
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22none%22%3Anull%2C%22low%22%3Anull%2C%22medium%22%3Anull%2C%22high%22%3Anull%2C%22xhigh%22%3Anull%2C%22max%22%3Anull%2C%22ultra%22%3Anull%7D",
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply["model_picker_reasoning_effort_visibility"],
+            json!({
+                "enabled": ["none", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "source": "default",
+                "uses_defaults": true
+            }),
+            "重置下拉默认值应恢复默认档位并标记 uses_defaults=true，同时保留未传的 persistent"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_reasoning_effort_visibility_payloads() {
+        let store = AccountSettingsStore::at(tempfile::tempdir().unwrap().keep().join("s.json"));
+        for bad_path in [
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=not-json",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%5B%22high%22%5D",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%7D",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22unknown%22%3Atrue%7D",
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22high%22%3A%22yes%22%7D",
+        ] {
+            let (status, _) = account_user_setting_reply(bad_path, SETTINGS_USER, &store);
+            assert_eq!(status, 400, "非法请求应回 400: {bad_path}");
+        }
+    }
+
+    #[test]
     fn rejects_bad_values_and_ignores_other_features() {
         let store = AccountSettingsStore::at(tempfile::tempdir().unwrap().keep().join("s.json"));
         let (status, _) = account_user_setting_reply(
@@ -169,5 +472,22 @@ mod tests {
         );
         assert_eq!((status, reply.as_str()), (200, "{}"));
         assert_eq!(store.chat_theme(), "default");
+    }
+
+    #[test]
+    fn with_saved_settings_keeps_recorded_visibility_until_customized_and_reads_legacy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        std::fs::write(&path, r#"{"chatTheme":"green"}"#).unwrap();
+        let store = AccountSettingsStore::at(&path);
+        assert_eq!(store.chat_theme(), "green");
+        assert_eq!(store.reasoning_effort_visibility(), None);
+
+        let body: Value = serde_json::from_str(&with_saved_settings(SETTINGS_USER, &store)).unwrap();
+        assert_eq!(body["settings"]["chat_theme"], "green");
+        assert_eq!(
+            body["settings"]["model_picker_reasoning_effort_visibility"]["source"],
+            "migrated"
+        );
     }
 }

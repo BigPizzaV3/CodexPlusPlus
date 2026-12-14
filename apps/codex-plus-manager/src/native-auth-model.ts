@@ -44,3 +44,24 @@ export function loginIdentityArgs(value: string): { kind: "account" | "local" | 
   if (value.startsWith("account:")) return { kind: "account", accountRef: value.slice("account:".length) };
   return { kind: value === "local" ? "local" : "none", accountRef: null };
 }
+
+/**
+ * 是否展示独立的「Codex 登录身份」选择器。
+ *
+ * 直连纯官方账号时，上方供应商列表已经直接选定了官方账号（切换别的账号也在列表里点「使用」），
+ * 且虚拟账号在此模式下不可用；此时再放一个身份下拉只会重复。
+ * 配置切换关闭（列表隐藏）或虚拟账号仍残留开启时保留显示，便于查看或切回。
+ */
+export function shouldShowCodexLoginIdentity(options: {
+  relayProfilesEnabled: boolean;
+  mode: "direct" | "aggregate";
+  activeOfficialDirect: boolean;
+  localLoginEnabled?: boolean;
+}): boolean {
+  return !(
+    options.relayProfilesEnabled
+    && options.mode === "direct"
+    && options.activeOfficialDirect
+    && !options.localLoginEnabled
+  );
+}

@@ -31,20 +31,55 @@ export function sessionSourceIdentity(summary: SessionSourceGroupSummary): strin
 type SessionGroup = { key: string; label: string; translatable: boolean; path: string; total?: number; sessions: ManagedSession[]; summary?: SessionSourceGroupSummary };
 
 export function sessionSourceGroups(sessions: ManagedSession[], summaries: SessionSourceGroupSummary[]) {
-  const byKey = new Map(summaries.map((summary) => [summary.key, summary]));
-  const groups = new Map<string, SessionGroup>();
+  const groups = new Map<string, SessionGroup>(summaries.map((summary) => [summary.key, {
+    key: summary.key, label: summary.kind === "unknown" ? "未知来源" : summary.label,
+    translatable: summary.kind === "unknown", path: "", total: summary.count, sessions: [], summary,
+  }]));
   for (const session of sessions) {
     const key = session.sourceGroupKey ?? "";
     let group = groups.get(key);
     if (!group) {
-      const summary = byKey.get(key);
-      const unknown = !summary || summary.kind === "unknown";
-      group = { key, label: unknown ? "未知来源" : summary.label, translatable: unknown, path: "", total: summary?.count, sessions: [], summary };
+      group = { key, label: "未知来源", translatable: true, path: "", sessions: [] };
       groups.set(key, group);
     }
     group.sessions.push(session);
   }
   return [...groups.values()];
+}
+
+export function sessionSourceRuleSeed(summary?: SessionSourceGroupSummary): SessionSourceRule {
+  if (summary?.kind === "auto") {
+    if (summary.originator) return { field: "originator", value: summary.originator, label: "" };
+    if (summary.source) return { field: "source", value: summary.source, label: "" };
+  }
+  return { field: "originator", value: "", label: "" };
+}
+
+/** 摘要只保留自动分组的原值，规则分组未必有另一字段；只统计已知匹配的唯一会话。 */
+export function sessionSourceRulePreview(
+  rule: SessionSourceRule, otherRules: SessionSourceRule[], summaries: SessionSourceGroupSummary[], sessions: ManagedSession[],
+): number {
+  if (!rule.value.trim()) return 0;
+  const originatorRules = new Set(otherRules.filter((item) => item.field === "originator").map((item) => item.value));
+  const matches = (raw: Partial<Record<SessionSourceRuleField, string | null>>) =>
+    raw[rule.field] === rule.value && !(rule.field === "source" && raw.originator && originatorRules.has(raw.originator));
+  const counted = new Set<string>();
+  let count = 0;
+  for (const summary of summaries) {
+    if ((summary.kind === "auto" && matches(summary)) ||
+      (summary.kind === "rule" && summary.ruleField === rule.field && summary.ruleValue === rule.value)) {
+      counted.add(summary.key);
+      count += summary.count;
+    }
+  }
+  const seen = new Set<string>();
+  for (const session of sessions) {
+    if (!seen.has(session.id) && !counted.has(session.sourceGroupKey ?? "") && matches(session)) {
+      seen.add(session.id);
+      count += 1;
+    }
+  }
+  return count;
 }
 
 export function sessionSourceSuggestions(field: SessionSourceRuleField, summaries: SessionSourceGroupSummary[], sessions: ManagedSession[]): string[] {

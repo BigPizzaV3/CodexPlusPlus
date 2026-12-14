@@ -276,6 +276,18 @@ jobs:
         if: github.event_name != 'workflow_dispatch'
         run: cargo check --workspace --all-targets
 
+      # check 缓存可能只留下空的 lib 目录。与发版流程一致，先检查预编译库，
+      # 再让两个架构的构建脚本重新解析库路径。
+      - name: Check sherpa-onnx prebuilt cache
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          node --test scripts/tests/prepare-sherpa-cache.test.cjs
+          node scripts/prepare-sherpa-cache.mjs
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo clean --release --package sherpa-onnx-sys --target "$target"
+          done
+
       - name: Build universal macOS DMG
         if: github.event_name == 'workflow_dispatch'
         run: |

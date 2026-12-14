@@ -4124,7 +4124,13 @@ fn add_account_provider(
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
+    let plan = codex_plus_core::gateway::accounts::account_plan(&relay);
     apply::add_provider(&store, relay, &format!("login:{kind}"), skip_agents)?;
+    if kind == "copilot" && count == 0 && plan == "Copilot Student" {
+        return Ok(format!(
+            "已添加「{name}」（Copilot Student），0 个可选模型：GitHub 限制该套餐仅使用 Copilot Fusion 自动路由，当前暂未适配手动选择独立模型。"
+        ));
+    }
     Ok(format!("已添加「{name}」，{count} 个模型。"))
 }
 

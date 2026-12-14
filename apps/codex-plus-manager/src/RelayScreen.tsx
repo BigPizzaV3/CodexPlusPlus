@@ -42,6 +42,7 @@ import { useShowOtherAgents } from "./ProviderOwner";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
 import { aggregateMemberCandidates } from "./aggregate-members";
 import { NativeAuthControl } from "./NativeAuthControls";
+import { shouldShowCodexLoginIdentity } from "./native-auth-model";
 import { buildCodexUnifiedProviders, CodexModeControls, CodexModelGroupsSection, CodexProviderList, type CodexConnectionMode } from "./CodexConnectionMode";
 import { ThirdPartyImportDialog } from "./ThirdPartyImportDialog";
 import { relayBillingCacheKey, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
@@ -862,8 +863,15 @@ export function RelayScreen({
         />
       ) : null}
       {/* Codex 登录身份（ChatGPT 账号 / 本地账号 / 不登录）不常改，放在供应商列表后面。
-          页头已经有常驻的「重启 Codex」，这里不再重复放第二个重启按钮。 */}
-      <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
+          直连纯官方账号时，上方供应商列表已经直接选定了官方账号，不再重复放一层身份选择。 */}
+      {shouldShowCodexLoginIdentity({
+        relayProfilesEnabled: normalized.relayProfilesEnabled,
+        mode,
+        activeOfficialDirect,
+        localLoginEnabled: normalized.chatgptCompatEnabled === true,
+      }) ? (
+        <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
+      ) : null}
       {/* 更多设置：都不常改，默认折起来放在列表下面。
           「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程，#3115）；
           配置切换关掉时承诺不写 config.toml / auth.json，这一项也就不显示。

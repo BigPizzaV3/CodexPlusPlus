@@ -88,6 +88,33 @@ function harness(dir: string, files: string[], exportNames: string[], callImpl: 
   return { ...env, calls, slots, services, listeners, scans, scope, dispose };
 }
 
+test("切换会话时用量栏先挂在输入框根节点，插槽就绪后复用同一节点", () => {
+  const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState", "codexPlusUsageEnsureNode"], async () => ({}));
+  const parents: unknown[] = [];
+  const node = { isConnected: true, parentElement: {} as unknown, remove() {}, dataset: {} };
+  h.scope.codexPlusUsageState.node = node;
+  const slot = { isConnected: true, appendChild() { parents.push(slot); node.parentElement = slot; } };
+  const root = {
+    contains: (item: unknown) => item === slot,
+    appendChild() { parents.push(root); node.parentElement = root; },
+  };
+  const card = { parentElement: {}, closest: () => root };
+  const mount = h.scope.codexPlusUsageEnsureNode;
+  assert.equal(mount(card), node);
+  mount(card);
+  h.slots[0].render({ container: slot });
+  assert.equal(mount(card), node);
+  assert.deepEqual([...parents], [root, slot]);
+  const legacy = { parentElement: {}, closest: () => null, insertAdjacentElement: (where: string, child: unknown) => {
+    assert.equal(where, "afterend");
+    assert.equal(child, node);
+    parents.push(legacy);
+  } };
+  mount(legacy);
+  assert.equal(parents.at(-1), legacy);
+  h.dispose();
+});
+
 test("用量状态栏：经 composer.below 插槽挂载、提供 codexpp.usage，取数只走清单里的只读路由", async () => {
   const live = { status: "ok", events: [] };
   const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState", "codexPlusUsageHost"], async () => live);

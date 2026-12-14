@@ -653,6 +653,7 @@
   };
 
   function openCodexPlusWeixinConnectPage() {
+    if (navigateCodexPlusPage("weixin")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const overlay = document.createElement("div");
@@ -670,23 +671,11 @@
       const panel = document.querySelector("[data-codex-weixin-panel]");
       if (panel && codexPlusWeixinPageState.renderPending && !codexPlusWeixinEditing(panel)) renderCodexPlusWeixinPage();
     }, 0));
-    document.body.appendChild(overlay);
+    mountCodexPlusPage(overlay, "weixin");
     // 最左边保留 Codex++ 的分组栏：这一页是在 Codex++ 页面里面打开的（40-backend-settings.js）。
     // 这一页的分组挂在 Codex++ 左栏「微信连接」下面，右边只显示选中的一组。
     installCodexPlusEmbeddedNav(overlay, codexPlusWeixinSectionNav);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
     setCodexPlusSidebarNavActive(true, "weixin");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     const state = codexPlusWeixinPageState;
     clearInterval(state.pollTimer);
     state.pollTimer = setInterval(codexPlusWeixinPoll, 2500);

@@ -616,13 +616,14 @@
       case "start": {
         const task = codexPlusTasks().find((item) => item.id === state.selectedId);
         if (!task || button.disabled) return;
+        const page = event.currentTarget;
         // 点按钮时编辑框已失焦保存（或用键盘触发时还在编辑）：等写完，新对话里填的才是最新的标题和正文。
         const editing = document.activeElement;
         if (editing instanceof Element && editing.matches("[data-codex-task-field]")) codexPlusTaskCommitField(editing);
         button.disabled = true;
         await state.lastWrite;
         // Codex 收到链接后会跳到新对话；这里关掉本页，免得盖在输入框上面。
-        if (await codexPlusTaskRun("start", { id: task.id })) closeCodexPlusPage();
+        if (await codexPlusTaskRun("start", { id: task.id }) && page.isConnected) returnFromCodexPlusPage();
         return;
       }
       case "delete": {
@@ -777,6 +778,7 @@
   }
 
   function openCodexPlusTaskBoardPage() {
+    if (navigateCodexPlusPage("tasks")) return;
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const state = codexPlusTaskBoardState;
@@ -821,20 +823,8 @@
     });
     codexPlusTaskInstallDrag(overlay);
     overlay.addEventListener("pointerdown", () => { state.pointerDown = true; }, true);
-    document.body.appendChild(overlay);
-    positionCodexPlusPage(overlay);
-    observeCodexPlusPageLayout(overlay);
-    document.querySelectorAll('[data-codex-plus-ext-rail-active="true"]').forEach((node) => {
-      node.removeAttribute("data-codex-plus-ext-rail-active");
-      const button = node.querySelector("button") || node;
-      button.dataset.active = "false";
-      button.removeAttribute("data-selected");
-      button.removeAttribute("aria-current");
-    });
+    mountCodexPlusPage(overlay, "tasks");
     setCodexPlusSidebarNavActive(true, "tasks");
-    window.removeEventListener("resize", window.__codexPlusPageResizeHandler);
-    window.__codexPlusPageResizeHandler = () => positionCodexPlusPage(document.querySelector(`.${codexPlusPageClass}`));
-    window.addEventListener("resize", window.__codexPlusPageResizeHandler);
     // 松开（或拖拽结束、被取消）之后再补画：放到 setTimeout 里，排在这次 click 之后。
     window.removeEventListener("pointerup", state.onRelease, true);
     window.removeEventListener("pointercancel", state.onRelease, true);

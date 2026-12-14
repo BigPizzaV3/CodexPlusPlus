@@ -6,13 +6,15 @@
 //!   不经过 Mac 的输入法，中文 / 语音输入都能用；回车、退格、方向键等单独作为按键发。
 //! - 画面是 JPEG 二进制帧；尺寸等元数据变化时另发一条 JSON。Chromium 出一帧就确认，往网页只发最新一帧：
 //!   网络慢时丢掉没来得及发的旧帧，画面不会越积越落后。
-//! - 端到端流控：网页每画完一帧回 `frameAck`，路上最多 [`MAX_FRAMES_IN_FLIGHT`] 帧。光看「写进 socket」不够：
-//!   系统的发送缓冲能攒下好几帧，慢网下画面会落后零点几秒；等网页确认才发下一帧，网快就快、网慢就少发。
+//! - 端到端流控：网页或手机画完一帧回 `frameAck`，路上最多 [`MAX_FRAMES_IN_FLIGHT`] 帧。按确认耗时调整 JPEG 画质和尺寸。
+//! - 相同画面去重，交互时提帧，空闲时降帧。手机通过 `start.lowPower` 告知系统省电状态，旧客户端可省略。
 //! - 它就是桌面上那个窗口：网页上的操作桌面同步可见。
 //! - 镜像期间打开 `Emulation.setFocusEmulationEnabled`：Codex 窗口失焦、被挡住、最小化时，页面仍当自己可见且有焦点，
 //!   照常出画面、收键盘（Chromium 会给页面加一个「正在被捕获」的计数，不再按隐藏处理）。连接断开后 Chromium 自动撤销。
 //!   万一仍然没画面（推 `visibility: false`），网页给出提示。
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -20,6 +22,8 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
@@ -30,8 +34,8 @@ const MIN_FRAME_SIDE: u32 = 200;
 const JPEG_QUALITY: u32 = 60;
 const REVALIDATE_EVERY: Duration = Duration::from_secs(3);
 const REVOKED: &str = "revoked";
-/// 往网页发画面的最短间隔（约 60 帧/秒）：再快肉眼看不出，白占带宽；慢网由下面的流控自然降帧。
-const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// 最后一次交互后留出滚动、动画的时间，再降低发送频率。
+const ACTIVE_FOR: Duration = Duration::from_millis(1500);
 /// 网页还没确认的帧最多几帧：2 帧让传输和网页解码能重叠，又不会攒出延迟。
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 /// 等网页确认的最长时间：老页面不回确认、或者确认丢了，也不至于停住。
@@ -167,61 +171,184 @@ pub fn screencast_params(message: &Value) -> Value {
     })
 }
 
-/// 端到端流控：记着网页还没确认的帧数。网页在 `start` 里声明 `acks: true` 才启用（老页面不回确认，照旧发）。
+/// 按 ACK 估算传输、解码和绘制总耗时。连续慢才降档，连续快才恢复，避免反复重启 CDP 投屏。
+#[derive(Default)]
+struct Quality {
+    level: u32,
+    slow: u8,
+    fast: u8,
+    changed_at: Option<Instant>,
+}
+
+impl Quality {
+    fn observe(&mut self, elapsed: Duration, now: Instant) -> bool {
+        if self.changed_at.is_some_and(|last| now - last < Duration::from_secs(3)) {
+            return false;
+        }
+        self.slow = if elapsed >= Duration::from_millis(180) { self.slow.saturating_add(1) } else { 0 };
+        self.fast = if elapsed <= Duration::from_millis(85) { self.fast.saturating_add(1) } else { 0 };
+        if self.level < 2 && (self.slow >= 2 || elapsed >= ACK_TIMEOUT) {
+            self.level += 1;
+        } else if self.level > 0 && self.fast >= 8 {
+            self.level -= 1;
+        } else {
+            return false;
+        }
+        self.changed_at = Some(now);
+        self.slow = 0;
+        self.fast = 0;
+        true
+    }
+
+    fn params(&self, base: &Value, low_power: bool) -> Value {
+        // 每次都从客户端请求的上限计算。保留 everyNthFrame=1，静止前的最后一次变化也要能收到。
+        let mut params = base.clone();
+        params["quality"] = json!(JPEG_QUALITY - self.level * 10 - if low_power { 8 } else { 0 });
+        for key in ["maxWidth", "maxHeight"] {
+            let side = base[key].as_u64().unwrap_or_default() as u32;
+            params[key] = json!((side * (100 - self.level * 20) / 100).max(MIN_FRAME_SIDE));
+        }
+        params
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pace {
+    active_until: Instant,
+    low_power: bool,
+}
+
+impl Pace {
+    fn interval(self, now: Instant) -> Duration {
+        Duration::from_millis(match (now < self.active_until, self.low_power) {
+            (true, false) => 16,
+            (false, false) => 160,
+            (true, true) => 66,
+            (false, true) => 330,
+        })
+    }
+}
+
+/// 正在按空闲帧率等待时，输入可以提前唤醒。等完再取最新帧，不要求后续还有新帧到达。
+async fn wait_for_pace(pace: &mut watch::Receiver<Pace>, last: Instant) {
+    loop {
+        let now = Instant::now();
+        let deadline = last + pace.borrow_and_update().interval(now);
+        if deadline <= now {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return,
+            changed = pace.changed() => if changed.is_err() { return; },
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct Frame {
+    generation: u64,
+    size: Value,
+    data: String,
+}
+
+impl Frame {
+    fn queue(self, frames: &watch::Sender<Option<Arc<Self>>>) {
+        // 比较完整 JPEG 和尺寸，时间戳等易变元数据不参与。静止时无需再解码 base64 或唤醒 writer。
+        frames.send_if_modified(|pending| {
+            if pending.as_deref() == Some(&self) {
+                return false;
+            }
+            *pending = Some(Arc::new(self));
+            true
+        });
+    }
+
+    fn latest(frames: &mut watch::Receiver<Option<Arc<Self>>>, previous: Option<&Self>) -> Option<Arc<Self>> {
+        // A 已发，限帧期间出现 B 又回到 A，不必再发一次 A，也不能把 B 误当成最后一帧。
+        let latest = frames.borrow_and_update().clone();
+        latest.filter(|frame| Some(frame.as_ref()) != previous)
+    }
+}
+
+/// 端到端流控：旧页面没声明 acks 时为 None。ACK 没有序号，按发送顺序记下最多两帧的时间。
 #[derive(Default)]
 pub struct FrameFlow {
-    enabled: std::sync::atomic::AtomicBool,
-    in_flight: std::sync::atomic::AtomicUsize,
-    room: tokio::sync::Notify,
+    sent: Mutex<Option<VecDeque<Instant>>>,
+    room: Notify,
+    timed_out: Notify,
 }
 
 impl FrameFlow {
     pub fn reset(&self, enabled: bool) {
-        use std::sync::atomic::Ordering;
-        self.enabled.store(enabled, Ordering::SeqCst);
-        self.in_flight.store(0, Ordering::SeqCst);
+        *self.sent.lock().unwrap() = enabled.then(VecDeque::new);
         self.room.notify_waiters();
     }
 
     pub fn acked(&self) {
-        use std::sync::atomic::Ordering;
-        let _ = self.in_flight.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1));
-        self.room.notify_waiters();
+        let _ = self.ack_elapsed();
     }
 
-    /// 有空位就占一个返回；没有就等确认，最多等 [`ACK_TIMEOUT`]（超时也发，并把计数清零，免得一直卡住）。
-    pub async fn wait_for_room(&self) {
-        use std::sync::atomic::Ordering;
-        let deadline = tokio::time::Instant::now() + ACK_TIMEOUT;
+    fn ack_elapsed(&self) -> Option<Duration> {
+        let sent = self.sent.lock().unwrap().as_mut()?.pop_front()?;
+        self.room.notify_waiters();
+        Some(sent.elapsed())
+    }
+
+    // 等待时最新画面可能又变回上一张，真正发送时才占名额。
+    async fn wait_for_capacity(&self) {
+        let deadline = Instant::now() + ACK_TIMEOUT;
         loop {
             let notified = self.room.notified();
-            if !self.enabled.load(Ordering::SeqCst) || self.in_flight.load(Ordering::SeqCst) < MAX_FRAMES_IN_FLIGHT {
-                break;
+            if self.sent.lock().unwrap().as_ref().is_none_or(|sent| sent.len() < MAX_FRAMES_IN_FLIGHT) {
+                return;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                self.in_flight.store(0, Ordering::SeqCst);
-                break;
+                if let Some(sent) = self.sent.lock().unwrap().as_mut() {
+                    sent.clear();
+                    self.timed_out.notify_one();
+                }
+                return;
             }
         }
-        if self.enabled.load(Ordering::SeqCst) {
-            self.in_flight.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn record_sent(&self) {
+        if let Some(sent) = self.sent.lock().unwrap().as_mut() {
+            sent.push_back(Instant::now());
         }
+    }
+
+    pub async fn wait_for_room(&self) {
+        self.wait_for_capacity().await;
+        self.record_sent();
     }
 }
 
 /// 跑一个镜像会话，直到网页断开、Codex 页面关闭或设备被吊销。
-pub async fn run<S, F>(mut socket: WebSocketStream<S>, debug_port: u16, still_authorized: F) -> anyhow::Result<()>
+pub async fn run<S, F>(socket: WebSocketStream<S>, debug_port: u16, still_authorized: F) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn() -> bool,
+{
+    let (sink, stream) = socket.split();
+    run_channel(sink, stream, debug_port, still_authorized).await
+}
+
+/// WebSocket 与手机 QUIC 流共用的镜像会话循环。
+pub async fn run_channel<O, I, E, F>(mut sink: O, mut stream: I, debug_port: u16, still_authorized: F) -> anyhow::Result<()>
+where
+    O: futures_util::Sink<Message> + Unpin,
+    I: futures_util::Stream<Item = Result<Message, E>> + Unpin,
     F: Fn() -> bool,
 {
     let send = |value: Value| Message::Text(value.to_string().into());
     let target = match crate::cdp::list_targets(debug_port).await.and_then(|targets| crate::cdp::pick_injectable_codex_page_target(&targets)) {
         Ok(target) => target,
         Err(_) => {
-            let _ = socket
+            let _ = sink
                 .send(send(json!({ "type": "error", "error": "连不上 Codex 桌面：请从 Codex++ 启动 Codex（需要它的调试端口），并保持窗口打开" })))
                 .await;
+            let _ = sink.close().await;
             return Ok(());
         }
     };
@@ -233,35 +360,44 @@ where
         next_id += 1;
         Message::Text(json!({ "id": id, "method": method, "params": params }).to_string().into())
     };
-    socket.send(send(json!({ "type": "ready", "title": target.title }))).await?;
+    if sink.send(send(json!({ "type": "ready", "title": target.title }))).await.is_err() {
+        return Ok(());
+    }
     // 窗口失焦 / 最小化也照常出画面、接收输入。
     cdp.send(command("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))).await?;
     // 读写分开：画面只留最新一帧（watch 会盖掉还没发出去的旧帧），网络慢时丢帧而不是越积越多、越来越卡。
-    let (mut sink, mut stream) = socket.split();
     let (text_tx, mut text_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    let (frame_tx, mut frame_rx) = tokio::sync::watch::channel(Bytes::new());
+    let (frame_tx, mut frame_rx) = watch::channel::<Option<Arc<Frame>>>(None);
+    let (pace_tx, mut pace_rx) = watch::channel(Pace { active_until: Instant::now(), low_power: false });
     let flow = FrameFlow::default();
     let writer = async {
-        let mut next_frame_at = tokio::time::Instant::now();
+        let mut previous: Option<Arc<Frame>> = None;
+        let mut last_sent = Instant::now();
         loop {
             let message = tokio::select! {
-                // 文字消息（尺寸、提示）先发，保证画面帧之前对端已拿到新尺寸。
                 biased;
                 text = text_rx.recv() => match text {
                     Some(value) => send(value),
                     None => break,
                 },
-                changed = frame_rx.changed() => match changed {
-                    Ok(()) => {
-                        // 没到间隔先等一下，等完取那时最新的一帧（期间来的旧帧直接跳过）。
-                        tokio::time::sleep_until(next_frame_at).await;
-                        // 按节拍排下一帧，而不是从现在起算：等新帧到来的那点时间不累加进去，平均才到得了 30 帧。
-                        next_frame_at = (next_frame_at + MIN_FRAME_INTERVAL).max(tokio::time::Instant::now());
-                        // 网页还有两帧没画完：等它确认（期间新来的帧继续覆盖，等完发的是最新那帧）。
-                        flow.wait_for_room().await;
-                        Message::Binary(frame_rx.borrow_and_update().clone())
+                changed = frame_rx.changed() => {
+                    if changed.is_err() { break; }
+                    if previous.is_some() {
+                        wait_for_pace(&mut pace_rx, last_sent).await;
                     }
-                    Err(_) => break,
+                    flow.wait_for_capacity().await;
+                    let Some(frame) = Frame::latest(&mut frame_rx, previous.as_deref()) else { continue };
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&frame.data) else { continue };
+                    // 尺寸跟着实际发出的那帧走，避免等待期间窗口缩放导致坐标错位。
+                    if previous.as_ref().is_none_or(|old| old.generation != frame.generation || old.size != frame.size) {
+                        if sink.send(send(json!({ "type": "meta", "meta": frame.size }))).await.is_err() {
+                            break;
+                        }
+                    }
+                    previous = Some(frame);
+                    last_sent = Instant::now();
+                    flow.record_sent();
+                    Message::Binary(Bytes::from(bytes))
                 },
             };
             if sink.send(message).await.is_err() {
@@ -270,10 +406,17 @@ where
         }
     };
     let reader = async {
-        let mut meta: Option<Value> = None;
+        let mut base = None;
+        let mut generation = 0;
+        let mut acks = false;
+        let mut quality = Quality::default();
         let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
         loop {
+            let mut restart = false;
             tokio::select! {
+                _ = flow.timed_out.notified() => {
+                    restart = acks && quality.observe(ACK_TIMEOUT, Instant::now());
+                }
                 incoming = stream.next() => {
                     let text = match incoming {
                         Some(Ok(Message::Text(text))) => text,
@@ -283,17 +426,40 @@ where
                     let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
                     let sent = match message.get("type").and_then(Value::as_str) {
                         Some("frameAck") => {
-                            flow.acked();
+                            if let Some(elapsed) = flow.ack_elapsed() {
+                                restart = quality.observe(elapsed, Instant::now());
+                            }
                             Ok(())
                         }
                         Some("start") => {
-                            flow.reset(message.get("acks").and_then(Value::as_bool).unwrap_or(false));
-                            let stopped = cdp.send(command("Page.stopScreencast", json!({}))).await;
-                            stopped.and(cdp.send(command("Page.startScreencast", screencast_params(&message))).await)
+                            let enabled = message.get("acks").and_then(Value::as_bool).unwrap_or(false);
+                            // 调整尺寸、省电模式和画质时，在途帧仍要等原来的 ACK。
+                            if base.is_none() || enabled != acks {
+                                acks = enabled;
+                                flow.reset(acks);
+                                quality = Quality::default();
+                            }
+                            generation += 1;
+                            base = Some(screencast_params(&message));
+                            pace_tx.send_modify(|pace| {
+                                pace.low_power = message.get("lowPower").and_then(Value::as_bool).unwrap_or(false);
+                                pace.active_until = Instant::now() + ACTIVE_FOR;
+                            });
+                            restart = true;
+                            Ok(())
                         }
-                        Some("stop") => cdp.send(command("Page.stopScreencast", json!({}))).await,
+                        Some("stop") => {
+                            base = None;
+                            acks = false;
+                            let _ = frame_tx.send_replace(None);
+                            flow.reset(false);
+                            cdp.send(command("Page.stopScreencast", json!({}))).await
+                        }
                         _ => match input_command(&message) {
-                            Ok((method, params)) => cdp.send(command(method, params)).await,
+                            Ok((method, params)) => {
+                                pace_tx.send_modify(|pace| pace.active_until = Instant::now() + ACTIVE_FOR);
+                                cdp.send(command(method, params)).await
+                            }
                             Err(error) => {
                                 let _ = text_tx.send(json!({ "type": "warning", "error": error.to_string() }));
                                 Ok(())
@@ -310,32 +476,26 @@ where
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break Some("Codex 页面关闭或刷新了"),
                         _ => continue,
                     };
-                    let Ok(event) = serde_json::from_str::<Value>(&text) else { continue };
+                    let Ok(mut event) = serde_json::from_str::<Value>(&text) else { continue };
                     match event.get("method").and_then(Value::as_str) {
                         Some("Page.screencastFrame") => {
-                            let params = event.get("params").cloned().unwrap_or(Value::Null);
+                            let Some(params) = event.get_mut("params") else { continue };
                             // 收到就确认：节奏由 Chromium 出帧决定，发不过去的旧帧在 writer 那里被新帧盖掉。
                             if let Some(session_id) = params.get("sessionId") {
                                 if cdp.send(command("Page.screencastFrameAck", json!({ "sessionId": session_id }))).await.is_err() {
                                     break Some("Codex 页面关闭或刷新了");
                                 }
                             }
-                            let frame_meta = params.get("metadata").cloned().unwrap_or(Value::Null);
+                            if base.is_none() { continue; }
+                            let Some(Value::String(data)) = params.get_mut("data").map(Value::take) else { continue };
+                            let frame_meta = &params["metadata"];
                             let size = json!({
                                 "deviceWidth": frame_meta.get("deviceWidth"),
                                 "deviceHeight": frame_meta.get("deviceHeight"),
                                 "offsetTop": frame_meta.get("offsetTop"),
                                 "pageScaleFactor": frame_meta.get("pageScaleFactor"),
                             });
-                            if meta.as_ref() != Some(&size) {
-                                let _ = text_tx.send(json!({ "type": "meta", "meta": size }));
-                                meta = Some(size);
-                            }
-                            if let Some(data) = params.get("data").and_then(Value::as_str) {
-                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                                    let _ = frame_tx.send(Bytes::from(bytes));
-                                }
-                            }
+                            Frame { generation, size, data }.queue(&frame_tx);
                         }
                         Some("Page.screencastVisibilityChanged") => {
                             let visible = event.pointer("/params/visible").and_then(Value::as_bool).unwrap_or(true);
@@ -350,6 +510,14 @@ where
                     }
                 }
             }
+            if restart && let Some(base) = &base {
+                let params = quality.params(base, pace_tx.borrow().low_power);
+                if cdp.send(command("Page.stopScreencast", json!({}))).await.is_err()
+                    || cdp.send(command("Page.startScreencast", params)).await.is_err()
+                {
+                    break Some("Codex 页面关闭或刷新了");
+                }
+            }
         }
     };
     // 任一边结束（网页断开、写不出去、Codex 页面没了、设备被吊销）就收尾。
@@ -360,16 +528,92 @@ where
     let _ = cdp.send(command("Page.stopScreencast", json!({}))).await;
     let _ = cdp.send(command("Emulation.setFocusEmulationEnabled", json!({ "enabled": false }))).await;
     let _ = cdp.close(None).await;
-    let mut socket = sink.reunite(stream).map_err(|_| anyhow::anyhow!("镜像连接收尾失败"))?;
     match reason {
         Some(REVOKED) => {
-            let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+            let _ = sink.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
         }
         Some(reason) => {
-            let _ = socket.send(send(json!({ "type": "closed", "reason": reason, "reconnect": true }))).await;
+            let _ = sink.send(send(json!({ "type": "closed", "reason": reason, "reconnect": true }))).await;
         }
         None => {}
     }
-    let _ = socket.close(None).await;
+    let _ = sink.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_quality_recovers_from_the_original_request() {
+        let mut quality = Quality::default();
+        let base = screencast_params(&json!({ "width": 1200, "height": 900 }));
+        let now = Instant::now();
+        let slow = Duration::from_millis(250);
+        let fast = Duration::from_millis(40);
+        assert!(!quality.observe(slow, now));
+        assert!(!quality.observe(fast, now));
+        assert!(!quality.observe(slow, now));
+        assert!(quality.observe(slow, now));
+        let reduced = quality.params(&base, false);
+        assert_eq!(reduced["maxWidth"], 960);
+        assert_eq!(reduced["maxHeight"], 720);
+        assert_eq!(reduced["quality"], 50);
+        assert_eq!(reduced["everyNthFrame"], 1);
+        assert_eq!(quality.params(&base, true)["quality"], 42);
+        assert!(!quality.observe(ACK_TIMEOUT, now));
+        let later = now + Duration::from_secs(4);
+        for _ in 0..7 {
+            assert!(!quality.observe(fast, later));
+        }
+        assert!(quality.observe(fast, later));
+        assert_eq!(quality.params(&base, false), base);
+        assert!(quality.observe(ACK_TIMEOUT, later + Duration::from_secs(4)));
+        assert_eq!(quality.params(&screencast_params(&json!({ "width": 200 })), true)["maxWidth"], MIN_FRAME_SIDE);
+    }
+
+    #[test]
+    fn activity_boost_expires_and_power_saving_slows_both_rates() {
+        let now = Instant::now();
+        let pace = Pace { active_until: now + ACTIVE_FOR, low_power: false };
+        let saving = Pace { low_power: true, ..pace };
+        let idle = now + ACTIVE_FOR;
+        assert!(pace.interval(now) < pace.interval(idle));
+        assert!(saving.interval(now) < saving.interval(idle));
+        assert!(pace.interval(now) < saving.interval(now));
+        assert!(pace.interval(idle) < saving.interval(idle));
+    }
+
+    #[tokio::test]
+    async fn newest_frame_survives_ack_wait_and_static_duplicates() {
+        let (tx, mut rx) = watch::channel(None);
+        let frame = |data: &str| Frame { generation: 1, size: json!({ "deviceWidth": 800 }), data: data.into() };
+        let flow = FrameFlow::default();
+        flow.reset(true);
+        frame("a").queue(&tx);
+        let first = Frame::latest(&mut rx, None).unwrap();
+        frame("a").queue(&tx);
+        assert!(!rx.has_changed().unwrap());
+        frame("b").queue(&tx);
+        frame("a").queue(&tx);
+        assert!(Frame::latest(&mut rx, Some(&first)).is_none());
+        assert!(flow.ack_elapsed().is_none());
+
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            flow.wait_for_room().await;
+        }
+        frame("b").queue(&tx);
+        rx.changed().await.unwrap();
+        tokio::join!(flow.wait_for_capacity(), async {
+            frame("c").queue(&tx);
+            frame("c").queue(&tx);
+            assert!(flow.ack_elapsed().is_some());
+        });
+        let last = Frame::latest(&mut rx, Some(&first)).unwrap();
+        assert_eq!(last.data, "c");
+        assert!(!rx.has_changed().unwrap());
+        Frame { generation: 2, ..frame("c") }.queue(&tx);
+        assert!(Frame::latest(&mut rx, Some(&last)).is_some());
+    }
 }

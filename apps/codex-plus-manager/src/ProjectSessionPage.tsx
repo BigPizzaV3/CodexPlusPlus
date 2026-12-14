@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronDown, Copy, FolderInput, FolderSymlink, History, Loader2, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronDown, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, FolderSymlink, ListFilter, Loader2, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { t, tf } from "./i18n";
-import { matchesManagementQuery, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceIdentity, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionArchiveView, type SessionProjectCount, type SessionSourceGroupSummary, type SessionSourceRule } from "./management-model";
+import { matchesManagementQuery, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionArchiveView, type SessionProjectCount, type SessionSourceGroupSummary, type SessionSourceRule } from "./management-model";
 import type { LocalSessionsResult, SaveSessionRetentionPolicyResult, SaveSessionSourceRulesResult, SessionRetentionPolicy, SessionRetentionPolicyInput } from "./app-types";
 import { isSuccessStatus } from "./app-shared";
 import { AppSelect } from "./AppSelect";
 import { relativeTime } from "./gateway-model";
 import { ManagementDrawer, PageButton as Button } from "./ManagementPages";
 import { SessionRelocateDrawer, type SessionRelocationRequest } from "./SessionRelocateDrawer";
-import { SessionSourceRulesDrawer } from "./SessionSourceRulesDrawer";
-import { SessionRetentionDrawer } from "./SessionRetentionDrawer";
+import { SessionSourceManagement, type SessionSourceTarget } from "./SessionSourceManagement";
+import { SessionSourceGroupMenu, sessionSourceCaptions, sessionSourceCopyText, sessionSourceLabel } from "./SessionSourceGroups";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxToolbar } from "./cx-layout";
 import { TopbarActions } from "./TopbarActions";
 import "./ManagementPages.css";
@@ -30,10 +30,6 @@ export function sessionProviderLabel(provider: string): string {
   }
 }
 
-function sessionSourceLabel(summary: SessionSourceGroupSummary): string {
-  return summary.kind === "unknown" ? t("未知来源") : summary.label;
-}
-
 type SessionPageData = {
   sessions: ManagedSession[]; totalCount: number; hasMore: boolean; offset: number; limit: number;
   projects?: SessionProjectCount[]; query?: string; archived?: boolean | null; status?: string; message?: string;
@@ -41,7 +37,10 @@ type SessionPageData = {
 };
 /** 停止输入多久后才去后端搜索。 */
 const SEARCH_DEBOUNCE_MS = 300;
-
+const SOURCE_PAGE_SIZE = 8;
+const SOURCE_PAGE_CONCURRENCY = 4;
+type SourcePage = { rows: ManagedSession[]; nextOffset: number; hasMore: boolean; loading?: boolean; error?: string };
+type SourceBrowse = { filter: LocalSessionFilter; list: SessionPageData | null; pages: Map<string, SourcePage> };
 
 /** 复制后按钮短暂变成对勾；复制失败时记下是哪一个，由调用方显示提示。 */
 export function useCopyFeedback() {
@@ -88,6 +87,7 @@ export function ProjectSessionPage({
   onArchiveMany,
   onListProjectSessions,
   onListSourceGroupSessions,
+  onListSourcePage,
   sourceRules,
   retentionPolicies,
   settingsRevision,
@@ -108,6 +108,7 @@ export function ProjectSessionPage({
   onArchiveMany: (sessions: ManagedSession[], archived?: boolean) => Promise<boolean | void>;
   onListProjectSessions: (cwd: string) => Promise<ManagedSession[]>;
   onListSourceGroupSessions: (request: ListSourceGroupSessionsRequest) => Promise<LocalSessionsResult | null>;
+  onListSourcePage: (offset: number, limit: number, filter: LocalSessionFilter) => Promise<LocalSessionsResult>;
   sourceRules: SessionSourceRule[];
   retentionPolicies: SessionRetentionPolicy[];
   settingsRevision?: string;
@@ -128,19 +129,23 @@ export function ProjectSessionPage({
   const [sourceGroupKey, setSourceGroupKey] = useState(() => (initialFilter ? initialFilter.sourceGroupKey : sessions?.sourceGroupKey) ?? "");
   const [mode, setMode] = useState<"project" | "time" | "source">("project");
   const [expanded, setExpanded] = useState<Map<string, boolean>>(new Map());
+  const [sourceExpanded, setSourceExpanded] = useState<Map<string, boolean>>(new Map());
+  const [focusedExpanded, setFocusedExpanded] = useState<Map<string, boolean>>(new Map());
   const [selection, setSelection] = useState(false);
   const [selected, setSelected] = useState<Map<string, ManagedSession>>(new Map());
   const [detail, setDetail] = useState<ManagedSession | null>(null);
   const [projectLoading, setProjectLoading] = useState<string | null>(null);
   const [sourceLoading, setSourceLoading] = useState<string | null>(null);
   const [sourceNotice, setSourceNotice] = useState<{ empty: boolean; detail?: string } | null>(null);
-  const [rulesOpen, setRulesOpen] = useState(false);
-  const [retentionOpen, setRetentionOpen] = useState(false);
+  const [sourceManager, setSourceManager] = useState<SessionSourceTarget | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const groupRequest = useRef(0);
   const refreshRequest = useRef(0);
+  const browseScope = useRef<SourceBrowse | null>(null);
+  const mounted = useRef(true);
+  const [, redrawSourcePages] = useState(0);
   const filterFor = (nextQuery: string, view: SessionArchiveView, key: string): LocalSessionFilter => ({
     query: nextQuery.trim(), archived: sessionArchiveFilter(view), ...(key ? { sourceGroupKey: key } : {}),
   });
@@ -150,9 +155,14 @@ export function ProjectSessionPage({
     revision: sessions?.sourceRulesRevision,
     revisionEpoch: sourceScope.current.revisionEpoch + Number(sourceScope.current.revision !== sessions?.sourceRulesRevision),
   };
-  useEffect(() => () => {
-    clearTimeout(searchTimer.current);
-    groupRequest.current += 1;
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(searchTimer.current);
+      groupRequest.current += 1;
+      refreshRequest.current += 1;
+    };
   }, []);
   const cancelGroupSelection = () => {
     groupRequest.current += 1;
@@ -179,26 +189,83 @@ export function ProjectSessionPage({
   };
   const all = sessions?.sessions || [];
   const sourceGroups = sessions?.sourceGroups ?? [];
+  const sourceCaptions = sessionSourceCaptions(sourceGroups);
   const sourceScoped = mode === "source" || Boolean(sourceGroupKey || sessions?.sourceGroupKey);
   const sourceFilterPending = (sessions?.sourceGroupKey ?? "") !== sourceGroupKey ||
-    (sourceScoped && sessions?.archived !== undefined && sessions.archived !== sessionArchiveFilter(archiveView));
+    (sourceScoped && sessions?.archived !== undefined && sessions.archived !== sessionArchiveFilter(archiveView)) ||
+    (mode === "source" && sessions?.query !== undefined && sessions.query !== query.trim());
   // 后端结果到来之前，先在当前页里按新输入的词筛一遍，输入时列表立即跟着变。
   const visible = sourceFilterPending ? [] : all.filter((session) => matchesManagementQuery([session.title, session.cwd, session.id, session.modelProvider], query));
   const now = Date.now();
-  const groups = mode === "source" ? sessionSourceGroups(visible, sourceGroups) : sessionGroups(visible, mode, now, sessions?.projects);
+  const sourceFilter = sourceScope.current.filter;
+  if (!browseScope.current || browseScope.current.list !== sessions || !sameLocalSessionFilter(browseScope.current.filter, sourceFilter)) {
+    browseScope.current = { filter: sourceFilter, list: sessions, pages: new Map() };
+  }
+  const browse = browseScope.current;
+  const groups = mode === "source" ? sessionSourceGroups([], sourceFilterPending ? [] : sourceGroups.filter((summary) => !sourceGroupKey || summary.key === sourceGroupKey))
+    : sessionGroups(visible, mode, now, sessions?.projects);
+  const sourceTargeted = Boolean(query.trim() || sourceGroupKey);
+  const isOpen = (key: string) => mode === "source"
+    ? (sourceTargeted ? focusedExpanded : sourceExpanded).get(key) ?? sourceTargeted
+    : expanded.get(key) ?? true;
+  const loadSourcePage = async (key: string) => {
+    if (!sessions?.sourceRulesRevision || sourceFilterPending) return;
+    const previous = browse.pages.get(key) ?? { rows: [], nextOffset: 0, hasMore: true };
+    if (previous.loading || !previous.hasMore) return;
+    const update = (page: SourcePage) => {
+      browse.pages.set(key, page);
+      redrawSourcePages((old) => old + 1);
+    };
+    const filter = { ...browse.filter, sourceGroupKey: key };
+    const current = () => mounted.current && browseScope.current === browse && sameLocalSessionFilter(sourceScope.current.filter, browse.filter);
+    update({ ...previous, loading: true, error: undefined });
+    try {
+      const result = await onListSourcePage(previous.nextOffset, SOURCE_PAGE_SIZE, filter);
+      if (!current()) return;
+      if (result.status === "ok" && result.sourceRulesRevision !== sessions.sourceRulesRevision) {
+        update({ ...previous, error: t("会话来源规则已更新，请刷新会话列表。") });
+      } else if (result.status !== "ok" || !sameLocalSessionFilter(result, filter) || result.offset !== previous.nextOffset ||
+        !result.limit || (result.hasMore && !result.sessions.length)) {
+        update({ ...previous, error: result.status === "ok" ? t("读取来源组失败") : t(result.message) });
+      } else {
+        const rows = new Map(previous.rows.map((row) => [row.id, row]));
+        result.sessions.forEach((row) => rows.set(row.id, row));
+        update({ rows: [...rows.values()], nextOffset: result.offset + result.limit, hasMore: result.hasMore });
+      }
+    } catch {
+      if (current()) update({ ...previous, error: t("读取来源组失败") });
+    }
+  };
+  // 全部展开时限制同时运行的请求；后续页只在用户点击时读取。
+  useEffect(() => {
+    if (mode !== "source" || sourceFilterPending || !sessions?.sourceRulesRevision) return;
+    let available = SOURCE_PAGE_CONCURRENCY - [...browse.pages.values()].filter((page) => page.loading).length;
+    for (const group of groups) {
+      if (available <= 0) break;
+      if (isOpen(group.key) && !browse.pages.has(group.key)) {
+        available -= 1;
+        void loadSourcePage(group.key);
+      }
+    }
+  });
+  const loaded = mode === "source" ? groups.flatMap((group) => isOpen(group.key) ? browse.pages.get(group.key)?.rows ?? [] : []) : visible;
   const selectedRows = [...selected.values()];
   const setFilter = (filter: LocalSessionFilter) => {
     cancelGroupSelection();
+    refreshRequest.current += 1;
+    setRefreshFailed(false);
+    setRefreshing(false);
     sourceScope.current = { ...sourceScope.current, filter };
     onFilterChange(filter);
     clearTimeout(searchTimer.current);
   };
   const search = (value: string) => {
     const filter = filterFor(value, archiveView, sourceGroupKey);
+    if (filter.query !== sourceScope.current.filter.query) setFocusedExpanded(new Map());
     setFilter(filter);
     setQuery(value);
     setExpanded(new Map());
-    searchTimer.current = setTimeout(() => void onRefresh(0, filter), SEARCH_DEBOUNCE_MS);
+    searchTimer.current = setTimeout(() => void refreshList(0, filter), SEARCH_DEBOUNCE_MS);
   };
   const showArchive = (view: SessionArchiveView) => {
     if (view === archiveView) return;
@@ -215,6 +282,7 @@ export function ProjectSessionPage({
     setSourceGroupKey(key);
     setSelected(new Map());
     setExpanded(new Map());
+    setFocusedExpanded(new Map());
     void refreshList(0, filter);
   };
   const toggle = (session: ManagedSession) => setSelected((old) => {
@@ -224,7 +292,7 @@ export function ProjectSessionPage({
   });
   const selectCurrentPage = () => setSelected((old) => {
     const next = new Map(old);
-    visible.forEach((session) => next.set(session.id, session));
+    loaded.forEach((session) => next.set(session.id, session));
     return next;
   });
   const selectSource = async (key: string, cwd: string | null = null) => {
@@ -237,7 +305,7 @@ export function ProjectSessionPage({
     try {
       const result = await onListSourceGroupSessions({ sourceGroupKey: key, query: filter.query, cwd, archived: filter.archived, expectedSourceRulesRevision: revision });
       if (!current()) return;
-      if (!result || !isSuccessStatus(result.status) || (result.status !== "ok" && !result.sessions.length)) {
+      if (!result || result.status !== "ok") {
         setSourceNotice({ empty: false, detail: result?.message });
       } else if (result.sourceRulesRevision === revision) {
         if (!result.sessions.length) {
@@ -313,6 +381,22 @@ export function ProjectSessionPage({
     }
   };
   const { copied, failed: copyFailed, copy } = useCopyFeedback();
+  const copySource = (group: SessionSourceGroupSummary) => void copy(`group:${group.key}`, sessionSourceCopyText(group));
+  const openSourceManager = (target: SessionSourceTarget) => {
+    cancelGroupSelection();
+    setSourceManager(target);
+  };
+  const updateGroupOpen = (key: string, open: boolean) => {
+    const setGroup = mode === "source" ? sourceTargeted ? setFocusedExpanded : setSourceExpanded : setExpanded;
+    setGroup((old) => new Map(old).set(key, open));
+  };
+  const setAllSourcesOpen = (open: boolean) => {
+    (sourceTargeted ? setFocusedExpanded : setSourceExpanded)((old) => {
+      const next = new Map(old);
+      groups.forEach((group) => next.set(group.key, open));
+      return next;
+    });
+  };
   // 复制恢复命令（和其他 Agent 的会话列表一致），按钮短暂变成对勾作为反馈。
   const copyResume = (session: ManagedSession) => {
     const command = `codex resume ${session.id}`;
@@ -321,7 +405,7 @@ export function ProjectSessionPage({
   const pageSize = sessions?.limit || 50;
   const page = sessions ? Math.floor(sessions.offset / pageSize) + 1 : 0;
   const searching = Boolean(query.trim());
-  const empty = refreshing && (!sessions || sourceFilterPending) || (!sessions && !refreshFailed)
+  const empty = !refreshFailed && (refreshing && (!sessions || sourceFilterPending) || !sessions || sourceFilterPending && query.trim() !== sessions.query)
     ? <CxLoading label={t("正在读取会话…")} />
     : !sessions || sourceFilterPending || sessions.status && !isSuccessStatus(sessions.status)
       ? <CxEmpty title={t("读取会话失败")}><Button className="cx-secondary" onClick={() => void refreshList()}>{t("刷新")}</Button></CxEmpty>
@@ -332,12 +416,20 @@ export function ProjectSessionPage({
       : archiveView === "archived"
         ? <CxEmpty title={t("没有已归档的会话")}><Button className="cx-secondary" onClick={() => showArchive("active")}>{t("查看未归档")}</Button></CxEmpty>
         : <CxEmpty title={t("还没有会话")} detail={t("在 Codex 里开始对话后，会话会出现在这里。")}><Button className="cx-secondary" onClick={() => void refreshList()}>{t("刷新")}</Button></CxEmpty>;
-  // 参照 Cursor 的列表：工具条（搜索 + 视图 + 选择）→ 按项目分节、每个会话一行 → 分页；修复与维护收成底部一条折叠区。
+  const hasResults = mode === "source" ? groups.length > 0 : visible.length > 0;
+  const selectedSource = sourceGroups.find((summary) => summary.key === sourceGroupKey);
   return <div className="mg-page cx-page mg-session-page">
     <TopbarActions>
+      <Button className="cx-secondary" onClick={() => openSourceManager({ tab: "rules" })}><SlidersHorizontal size={14} aria-hidden="true" />{t("来源管理")}</Button>
       <Button className="cx-secondary" disabled={refreshing} onClick={() => void refreshList()} title={t("刷新列表")} aria-label={t("刷新列表")}><RefreshCw size={14} aria-hidden="true" className={refreshing ? "animate-spin" : undefined} />{t("刷新")}</Button>
     </TopbarActions>
-    <CxToolbar query={query} onQuery={search} placeholder={t("搜索标题、目录或会话 ID")}>
+    <CxToolbar query={query} onQuery={search} placeholder={t("搜索标题、目录或会话 ID")} searchActions={
+      <AppSelect className={`mg-session-source-filter${sourceGroupKey ? " is-filtered" : ""}`} size="sm" ariaLabel={t("按来源筛选")}
+        title={t("按来源筛选")} value={sourceGroupKey} triggerIcon={<ListFilter size={16} aria-hidden="true" />} menuWidth={245}
+        options={[{ value: "", label: t("全部来源") }, ...sourceGroups.map((summary) => ({
+          value: summary.key, label: tf("{0} · {1}", [sessionSourceLabel(summary), summary.count]), hint: sourceCaptions.get(summary.key),
+        }))]} onChange={(key) => { if (key !== sourceGroupKey) showSource(key); }} />
+    }>
       <div className="cx-session-mode" role="group" aria-label={t("归档状态")}>
         {([["active", t("未归档")], ["archived", t("已归档")], ["all", t("全部")]] as Array<[SessionArchiveView, string]>).map(([view, label]) =>
           <button type="button" key={view} data-active={archiveView === view} aria-pressed={archiveView === view} onClick={() => showArchive(view)}>{label}</button>)}
@@ -349,20 +441,9 @@ export function ProjectSessionPage({
       </div>
       <Button className={selection ? "cx-primary" : "cx-secondary"} aria-pressed={selection} onClick={() => { setSelection((old) => !old); clearSelection(); }}>{selection ? t("完成") : t("选择多个…")}</Button>
     </CxToolbar>
-    <div className="cx-session-source-bar">
-      <AppSelect className="mg-session-source-filter" size="sm" ariaLabel={t("按来源筛选")} value={sourceGroupKey} placeholder={t("已筛选来源")}
-        options={[{ value: "", label: t("全部来源") }, ...sourceGroups.map((summary) => {
-          const identity = sessionSourceIdentity(summary);
-          return { value: summary.key, label: <span className="mg-session-source-value">{sessionSourceLabel(summary)} · {summary.count}</span>, hint: identity ? <span className="mg-session-source-value">{identity}</span> : undefined, title: identity };
-        })]} onChange={(key) => { if (key !== sourceGroupKey) showSource(key); }} />
-      {sourceGroupKey ? <Button className="cx-secondary" onClick={() => showSource("")}>{t("清除来源筛选")}</Button> : null}
-      <span className="cx-session-source-bar-spacer" />
-      <Button className="cx-secondary" disabled={!settingsRevision} onClick={() => { cancelGroupSelection(); setRulesOpen(true); }}><SlidersHorizontal size={14} aria-hidden="true" />{t("会话来源分组规则")}</Button>
-      <Button className="cx-secondary" disabled={!settingsRevision} onClick={() => setRetentionOpen(true)}><History size={14} aria-hidden="true" />{t("会话自动清理")}</Button>
-    </div>
     {selection ? <div className="cx-session-selection">
       <span className="mg-session-selected-count" role="status" aria-live="polite">{tf("已选择 {0}", [selectedRows.length])}</span>
-      <Button className="cx-secondary" onClick={selectCurrentPage}>{t("全选当前列表")}</Button>
+      <Button className="cx-secondary" disabled={mode === "source" && !loaded.length} onClick={selectCurrentPage}>{t(mode === "source" ? "全选已加载会话" : "全选当前列表")}</Button>
       <Button className="cx-secondary" disabled={!selectedRows.length && !sourceLoading} onClick={clearSelection}>{t("取消全部选择")}</Button>
       <span className="cx-session-selection-spacer" />
       <Button className="cx-secondary" disabled={!selectedRows.length} onClick={() => void moveSelected()} title={t("把选中会话的工作目录改到另一个文件夹；会先列出受影响的会话，确认后才执行。")}><FolderInput size={14} aria-hidden="true" />{t("移动已选…")}</Button>
@@ -370,32 +451,52 @@ export function ProjectSessionPage({
       {archiveView !== "active" ? <Button className="cx-secondary" disabled={!selectedRows.length} onClick={() => void archiveSelected(false)}><ArchiveRestore size={14} aria-hidden="true" />{t("取消归档已选")}</Button> : null}
       <Button className="cx-secondary" danger disabled={!selectedRows.length} onClick={() => void deleteSelected()} title={t("删除会创建本地备份；如果 Codex App 正在使用该会话，建议先关闭对应会话窗口再操作。")}><Trash2 size={14} aria-hidden="true" />{tf("删除已选 ({0})", [selectedRows.length])}</Button>
     </div> : null}
+    {sourceGroupKey || mode === "source" && hasResults ? <div className="cx-session-source-summary">
+      {mode === "source" && hasResults ? <span className="mg-muted">{tf("{0} 个来源组 · {1} 个会话", [groups.length, groups.reduce((total, group) => total + (group.total ?? 0), 0)])}</span> : null}
+      {sourceGroupKey ? <Button className="cx-secondary cx-session-source-chip" aria-label={t("清除来源筛选")} onClick={() => showSource("")}>
+        <span>{selectedSource ? `${sessionSourceLabel(selectedSource)} · ${sourceCaptions.get(selectedSource.key)}` : t("已筛选来源")}</span><X size={13} aria-hidden="true" />
+      </Button> : null}
+      {mode === "source" && hasResults ? <div className="cx-session-source-fold">
+        {groups.some((group) => !isOpen(group.key)) ? <Button onClick={() => setAllSourcesOpen(true)}><ChevronsUpDown size={14} aria-hidden="true" />{t("全部展开")}</Button> : null}
+        {groups.some((group) => isOpen(group.key)) ? <Button onClick={() => setAllSourcesOpen(false)}><ChevronsDownUp size={14} aria-hidden="true" />{t("全部折叠")}</Button> : null}
+      </div> : null}
+    </div> : null}
+    {copied?.startsWith("group:") || copyFailed?.startsWith("group:") ? <div role={copyFailed ? "alert" : "status"}>
+      <CxBanner tone={copyFailed ? "warn" : "info"} title={t(copyFailed ? "复制失败" : "已复制")} />
+    </div> : null}
     {sourceNotice ? <CxBanner tone={sourceNotice.empty ? "info" : "warn"} title={sourceNotice.empty ? t("此来源组没有匹配的会话") : t("未能完整读取来源组，保留原有选择")} detail={sourceNotice.detail} /> : null}
     {sessions?.status && sessions.status !== "ok" && sessions.message ? <CxBanner tone="warn" title={t("部分会话读取失败")} detail={t(sessions.message)} /> : null}
-    {!visible.length ? <CxCard>{empty}</CxCard> : groups.map((group, index) => {
-      // 默认展开；手动折叠过的保持折叠。
-      const open = expanded.get(group.key) ?? true;
+    {!hasResults ? <CxCard>{empty}</CxCard> : groups.map((group, index) => {
+      const open = isOpen(group.key);
       const groupId = `session-group-${mode}-${index}`;
-      const label = group.translatable ? t(group.label) : group.label;
       const summary = group.summary;
-      const identity = summary ? sessionSourceIdentity(summary) : "";
+      const label = summary ? sessionSourceLabel(summary) : group.translatable ? t(group.label) : group.label;
+      const caption = summary ? sourceCaptions.get(summary.key) ?? "" : "";
+      const sourcePage = summary ? browse.pages.get(summary.key) : undefined;
+      const groupRows = summary ? sourcePage?.rows ?? [] : group.sessions;
       // 分页只截当前页；整个项目在筛选结果里有更多会话时写成「本页 / 共」。
       const partial = group.total !== undefined && group.total > group.sessions.length;
       return <section className="cx-section cx-session-group" key={group.key}>
         <header className="cx-session-group-head" data-mode={mode}>
-          <button type="button" className="cx-session-group-toggle" aria-expanded={open} aria-controls={groupId} onClick={() => setExpanded((old) => new Map(old).set(group.key, !open))}>
+          <button type="button" className="cx-session-group-toggle" aria-expanded={open} aria-controls={groupId} onClick={() => updateGroupOpen(group.key, !open)}>
             <ChevronDown size={14} aria-hidden="true" className={open ? "" : "mg-chevron-collapsed"} />
             <strong title={label}>{label}</strong>
-            <span className="cx-section-count" title={partial ? tf(mode === "source" ? "本页 {0} 个，此来源组共 {1} 个" : "本页 {0} 个，这个项目共 {1} 个", [group.sessions.length, group.total!]) : undefined}>{partial ? `${group.sessions.length} / ${group.total}` : group.sessions.length}</span>
-            {identity ? <small className="mg-session-source-value" title={identity}>{identity}</small> : null}
+            {summary ? <><small className="cx-session-source-kind">{caption}</small><span className="cx-section-count">{summary.count}</span></>
+              : <span className="cx-section-count" title={partial ? tf("本页 {0} 个，这个项目共 {1} 个", [group.sessions.length, group.total!]) : undefined}>{partial ? `${group.sessions.length} / ${group.total}` : group.sessions.length}</span>}
             {group.path ? <small title={group.path}>{group.path.replace(/^\/(?:Users|home)\/[^/]+\//, "~/").replace(/^[A-Za-z]:\\Users\\[^\\]+\\/, "~\\")}</small> : null}
           </button>
           {mode === "project" && group.path ? <button type="button" className="mg-icon-button cx-session-relocate" onClick={() => void relocateProject(group.path)} aria-label={tf("重新定位目录：{0}", [group.path])} title={t("重新定位目录：项目文件夹挪了位置时，把这个目录下的全部会话改到新的文件夹")}><FolderSymlink size={15} aria-hidden="true" /></button> : null}
           {selection && mode === "project" && group.path ? <Button className="cx-secondary" disabled={projectLoading !== null || sourceLoading !== null || Boolean(sourceGroupKey && !sessions?.sourceRulesRevision)} onClick={() => void selectProject(group.path)}>{projectLoading === group.path ? t("读取中…") : t("全选项目")}</Button> : null}
-          {selection && summary ? <Button className="cx-secondary" disabled={sourceLoading !== null || projectLoading !== null || !sessions?.sourceRulesRevision} onClick={() => void selectSource(summary.key)}>{sourceLoading === summary.key ? t("读取中…") : t("全选此来源组")}</Button> : null}
+          {selection && summary ? <Button className="cx-secondary" disabled={sourceLoading !== null || projectLoading !== null || !sessions?.sourceRulesRevision}
+            title={tf("选择整组 {0} 个匹配会话，包含尚未加载的会话。", [summary.count])} onClick={() => void selectSource(summary.key)}>{sourceLoading === summary.key ? t("读取中…") : t("全选此来源组")}</Button> : null}
+          {!selection && summary ? <SessionSourceGroupMenu group={summary} caption={caption} onCopy={() => copySource(summary)}
+            onDetails={() => openSourceManager({ tab: "rules", group: summary, detail: true })}
+            onFilter={sourceGroupKey === summary.key ? undefined : () => showSource(summary.key)}
+            onRule={settingsRevision && summary.kind !== "unknown" ? () => openSourceManager({ tab: "rules", group: summary }) : undefined}
+            onRetention={settingsRevision && summary.kind !== "unknown" ? () => openSourceManager({ tab: "retention", group: summary }) : undefined} /> : null}
         </header>
         <div id={groupId} hidden={!open}>
-          {open ? <CxCard>{group.sessions.map((session) => <SessionRow key={session.id}
+          {open ? <CxCard>{groupRows.map((session) => <SessionRow key={session.id}
             icon={selection ? <input type="checkbox" aria-label={tf("选择会话：{0}", [session.title || session.id])} checked={selected.has(session.id)} onClick={(event) => event.stopPropagation()} onChange={() => toggle(session)} /> : undefined}
             title={session.title || t("未命名会话")}
             badges={session.archived ? <CxBadge>{t("已归档")}</CxBadge> : undefined}
@@ -407,25 +508,32 @@ export function ProjectSessionPage({
             copied={copied === session.id}
             copyFailed={copyFailed === session.id}
             onCopy={() => copyResume(session)}
-            onDelete={() => void deleteOne(session)} />)}</CxCard> : null}
+            onDelete={() => void deleteOne(session)} />)}
+            {summary && (!sourcePage || sourcePage.loading) ? <div className="cx-session-source-page-status" role="status"><Loader2 className="animate-spin" size={14} aria-hidden="true" />{t("读取中…")}</div> : null}
+            {summary && sourcePage?.error ? <div className="cx-session-source-page-status" role="alert">{sourcePage.error}<Button onClick={() => void loadSourcePage(summary.key)}>{t("重试")}</Button></div> : null}
+            {summary && sourcePage && !sourcePage.loading && !sourcePage.error ? sourcePage.hasMore ?
+              <Button className="cx-secondary cx-session-source-more" onClick={() => void loadSourcePage(summary.key)}><ChevronDown size={14} aria-hidden="true" />
+                {tf("加载更多 · 已显示 {0} / {1}", [groupRows.length, summary.count])}</Button>
+              : !groupRows.length ? <div className="cx-session-source-page-status">{t("此来源组没有匹配的会话")}</div> : null : null}
+          </CxCard> : null}
         </div>
       </section>;
     })}
-    {sessions && visible.length ? <div className="cx-session-pagination">
+    {mode !== "source" && sessions && visible.length ? <div className="cx-session-pagination">
       <span>{tf("第 {0} 页 · 共 {1} 个会话", [page, sessions.totalCount])}</span>
       <Button className="cx-secondary" onClick={() => void onRefresh(Math.max(0, (sessions?.offset || 0) - pageSize))} disabled={!sessions || !sessions.offset}><ArrowLeft size={14} aria-hidden="true" />{t("上一页")}</Button>
       <Button className="cx-secondary" onClick={() => void onRefresh((sessions?.offset || 0) + pageSize)} disabled={!sessions?.hasMore}>{t("下一页")}<ArrowRight size={14} aria-hidden="true" /></Button>
     </div> : null}
     {repairPanel}
-    {rulesOpen && settingsRevision ? <SessionSourceRulesDrawer rules={sourceRules} expectedRevision={settingsRevision} sessions={all} sourceGroups={sourceGroups}
-      onSave={onSaveSourceRules} onClose={() => setRulesOpen(false)} onSaved={() => {
-        setRulesOpen(false);
+    {sourceManager ? <SessionSourceManagement initialTarget={sourceManager} rules={sourceRules} policies={retentionPolicies} settingsRevision={settingsRevision} sourceRulesRevision={sessions?.sourceRulesRevision}
+      sourceGroups={sourceGroups} sessions={all} onListSourcePage={onListSourcePage} onSaveRules={onSaveSourceRules} onSavePolicy={onSaveRetentionPolicy}
+      onCopy={(key, value) => void copy(key, value)} copied={copied} copyFailed={copyFailed}
+      onFilter={(group) => { setSourceManager(null); showSource(group.key); }} onClose={() => setSourceManager(null)} onRulesSaved={(result) => {
         clearSelection();
-        setExpanded(new Map());
-        void refreshList(0);
-      }} /> : null}
-    {retentionOpen && settingsRevision ? <SessionRetentionDrawer policies={retentionPolicies} expectedRevision={settingsRevision} sourceGroups={sourceGroups}
-      onSave={onSaveRetentionPolicy} onClose={() => setRetentionOpen(false)} onRestored={async () => {
+        // 删除或改写当前筛选规则后，旧键不再对应有效分组。
+        if (sourceGroupKey.startsWith('["rule",') && !result.rules.some((rule) => JSON.stringify(["rule", rule.field, rule.value]) === sourceGroupKey)) showSource("");
+        else void refreshList(0);
+      }} onRestored={async () => {
         clearSelection();
         await refreshList();
       }} /> : null}

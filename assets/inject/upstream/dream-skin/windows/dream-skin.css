@@ -1632,6 +1632,17 @@ html[data-dream-skin="active"][style*="--ds-upload-panel-alpha:"] [role="menu"] 
   background-color: rgb(var(--ds-panel-rgb) / var(--ds-upload-panel-alpha)) !important;
 }
 
+/* Native settings flatten transparent cards. Restore the inset and corners
+   when Dream Skin paints the card surface. */
+html[data-dream-skin="active"] [data-settings-panel]
+  [class~="[[data-settings-panel]_&]:[--settings-row-padding-inline:0px]"] {
+  --settings-row-padding-inline: clamp(12px, 1rem, 20px) !important;
+}
+html[data-dream-skin="active"] [data-settings-panel]
+  [class~="group/settings"] .rounded-2xl.border[class~="[[data-settings-panel]_&]:rounded-none"] {
+  border-radius: var(--radius-2xl, 1rem) !important;
+}
+
 /* Work and Codex place the same composer body at different depths. Paint the
    public root once; nested body/action-bar surfaces must not cover its alpha. */
 html[data-dream-skin="active"][style*="--ds-upload-panel-alpha:"] [data-ds-part="composer"] {

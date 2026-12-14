@@ -9,6 +9,12 @@ use serde_json::Value;
 
 #[tauri::command]
 pub async fn remote_control_request(action: String, args: Option<Value>) -> Result<Value, String> {
+    // 只向管理器报告通道名，不返回调试端口、目录或设备身份。
+    if action == "sessionBackend" {
+        let Some((service, runtime)) = rc::hosted_service() else { return Ok(Value::Null) };
+        return runtime.spawn(async move { service.preferred_backend().await })
+            .await.map(|backend| Value::String(backend.to_owned())).map_err(|error| error.to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         rc::dispatch(&action, &args.unwrap_or(Value::Null)).map_err(|error| error.to_string())
     })

@@ -1667,6 +1667,10 @@ fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() 
         .unwrap();
     assert_eq!(persistent["description"], "Keep working on long-running tasks");
     assert_eq!(model["display_name"], "GPT-6.3-Astra");
+    let inputs = serde_json::json!(["text", "image", "audio"]);
+    assert_eq!(model["input_modalities"], inputs);
+    assert_eq!(ui["inputModalities"], inputs);
+    assert_eq!(ui["input_modalities"], inputs);
     assert_eq!(model["service_tiers"], serde_json::json!([]));
     assert_eq!(model["additional_speed_tiers"], serde_json::json!([]));
     assert_no_official_only_fields(model, "gpt-6.3-astra");

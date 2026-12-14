@@ -1103,6 +1103,9 @@ export function App() {
 
   const listSourceGroupSessions = (request: ListSourceGroupSessionsRequest) =>
     run(() => call<LocalSessionsResult>("list_source_group_sessions", { request }));
+  // 组内与管理抽屉的读取不会更新主列表或记住的筛选。
+  const listSessionSourcePage = (offset: number, limit: number, filter: LocalSessionFilter) =>
+    call<LocalSessionsResult>("list_local_sessions", { request: { offset, limit, ...filter } });
 
   const saveSessionSourceRules = async (rules: SessionSourceRule[], expectedRevision: string) => {
     const result = await run(() => call<SaveSessionSourceRulesResult>("save_session_source_rules", { request: { rules, expectedRevision } }));
@@ -1371,6 +1374,13 @@ export function App() {
     if (result) {
       setLogs(result);
       showResultNotice(t("日志清理"), result, { silentSuccess: false });
+    }
+  };
+
+  const revealDiagnosticLog = async () => {
+    const result = await run(() => call<CommandResult<unknown>>("reveal_log_file", { kind: "diagnostic" }));
+    if (result) {
+      showResultNotice(t("显示诊断日志文件"), result, { silentSuccess: true });
     }
   };
 
@@ -3264,6 +3274,7 @@ export function App() {
       switchPureApiMode,
       refreshLogs,
       clearLogs,
+      revealDiagnosticLog,
       refreshDiagnostics,
       showMessage: async (title: string, message: string, status?: Status) => showNotice(title, message, status),
       copyLogs: () => copyText(logs?.text ?? "", t("日志已复制。")),
@@ -4092,6 +4103,7 @@ export function App() {
               onArchiveMany={actions.archiveLocalSessions}
               onListProjectSessions={actions.listProjectSessions}
               onListSourceGroupSessions={listSourceGroupSessions}
+              onListSourcePage={listSessionSourcePage}
               sourceRules={settingsForm.sessionSourceRules ?? []}
               retentionPolicies={settingsForm.sessionRetentionPolicies ?? []}
               settingsRevision={settingsForm.revision}
@@ -4192,7 +4204,7 @@ export function App() {
           {route === "agentCache" ? <AgentCachePanel /> : null}
           {route === "agentCollaboration" ? <AgentCollaborationPage /> : null}
           {route === "computerUse" ? <ComputerUsePage /> : null}
-          {route === "remoteControl" ? <RemoteControlPage /> : null}
+          {route === "remoteControl" ? <RemoteControlPage running={codexAppRunning} pending={launchPending} onConnect={() => codexAppRunning ? restart() : launch()} /> : null}
           {route === "hub" ? (
             <HubOverview
               codex={{ running: codexAppRunning, providerName: toolEntries.find((entry) => entry.id === "codex")?.activeRelayName ?? null }}
