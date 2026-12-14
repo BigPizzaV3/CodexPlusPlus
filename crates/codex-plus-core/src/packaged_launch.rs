@@ -47,7 +47,9 @@
 //! 3. cmdlet 是否返回带 `Id` 的对象——决定 [`activate_in_package_context`] 返回的 PID 是否
 //!    可用；返回 [`UNKNOWN_PROCESS_ID`] 说明没报回；
 //! 4. `start /b` 出来的子进程在 cmd.exe 退出后是否继续存活（控制台生命周期）；
-//! 5. 含非 ASCII 的路径（中文用户名）在 cmd 按 OEM 代码页解析 .cmd 时是否仍然正确；
+//! 5. 含非 ASCII 的路径（中文用户名）在 cmd 按 OEM 代码页解析 .cmd 时会乱码（issue #3709）；
+//!    wrapper 现已在首行之后显式执行 `chcp 65001 >nul 2>&1` 切到 UTF-8 代码页，仍需在中文
+//!    Windows 实机确认包上下文下的控制台代码页切换生效；
 //! 6. 包上下文里拉起的 Codex 是否依赖发起激活的 PowerShell 宿主存活（issue #2764：宿主一直
 //!    存活的交互式 shell 能拉起，宿主立刻退出的 Codex++ 拉不起）。主实例兜底因此让宿主活到
 //!    调试端口可连，再看 Codex 在宿主退出后是否仍在（诊断日志的 `codex_pids_after`）。
@@ -385,6 +387,10 @@ fn build_wrapper_script_for_port_with_env(
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
+    // .cmd 按 UTF-8（无 BOM）落盘，必须在任何可能含中文等非 ASCII 路径的行之前
+    // 显式切到 UTF-8 代码页（65001），否则 cmd.exe 会按系统 OEM 代码页（如 CP936）
+    // 解码后续行，导致 --user-data-dir 与环境变量路径乱码（issue #3709）。
+    script.push_str("chcp 65001 >nul 2>&1\r\n");
     // 只 setlocal，不开 delayedexpansion：路径里的 `!` 在 delayedexpansion 下会被吃掉。
     script.push_str("setlocal\r\n");
     push_env_scrub_lines(&mut script);
@@ -547,6 +553,8 @@ pub fn build_main_instance_wrapper_script_with_env(
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
+    // 同多开 wrapper：在任何可能含非 ASCII 路径/参数或日期输出的行之前切到 UTF-8 代码页（issue #3709）。
+    script.push_str("chcp 65001 >nul 2>&1\r\n");
     script.push_str("setlocal\r\n");
     // issue #2764：包上下文里的 cmd 输出拿不到，失败时分不清「wrapper 根本没执行」还是
     // 「start 执行了但 Codex 起来又退了」。这里只往 wrapper 旁写两行轨迹（时间 + start 的
@@ -2899,5 +2907,164 @@ mod tests {
             &[("BAD\"KEY", "1".to_string())],
         )
         .is_err());
+    }
+
+    #[test]
+    fn both_wrappers_switch_to_utf8_code_page_before_non_ascii_paths() {
+        // issue #3709：中文用户名路径写入 UTF-8 .cmd 时，未切换 UTF-8 代码页会被 cmd.exe
+        // 按系统 OEM 代码页（如简体中文 CP936）错误解码（“力作” → “鍔涗綔”）。
+        let user_data_dir =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53");
+        let state_dir =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53\state");
+        let codex_home =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53\codex");
+        let sqlite_home =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53\sqlite");
+        let extra_env = [(
+            "CODEX_TEST_NON_ASCII",
+            r"C:\Users\力作02\extra".to_string(),
+        )];
+
+        let multi = build_wrapper_script_for_port_with_env(
+            state_dir,
+            Path::new(WINDOWS_EXE),
+            codex_home,
+            sqlite_home,
+            user_data_dir,
+            9333,
+            &extra_env,
+        )
+        .unwrap();
+        let main = build_main_instance_wrapper_script_with_env(
+            Path::new(WINDOWS_EXE),
+            &[
+                "--remote-debugging-port=9229".to_string(),
+                format!("--user-data-dir={}", user_data_dir.display()),
+            ],
+            &extra_env,
+        )
+        .unwrap();
+
+        for script in [&multi, &main] {
+            // 不得带 UTF-8 BOM：带 BOM 会让 cmd.exe 在第一行解析报错。
+            assert!(!script.starts_with('\u{feff}'));
+            assert!(script.starts_with("@echo off\r\n"));
+            let chcp_pos = script
+                .find("chcp 65001 >nul 2>&1\r\n")
+                .unwrap_or_else(|| panic!("wrapper 缺少 UTF-8 代码页切换：{script}"));
+            let first_non_ascii = script
+                .char_indices()
+                .find_map(|(idx, ch)| (!ch.is_ascii()).then_some(idx))
+                .expect("测试用例应包含中文路径");
+            assert!(
+                chcp_pos < first_non_ascii,
+                "chcp 65001 必须出现在任何非 ASCII 路径/参数之前"
+            );
+            assert!(
+                script[..chcp_pos].is_ascii(),
+                "chcp 65001 之前的所有行必须是纯 ASCII，避免 OEM 代码页下偏移错位"
+            );
+            assert!(
+                script
+                    .split('\n')
+                    .all(|line| line.is_empty() || line.ends_with('\r')),
+                ".cmd 必须全部使用 CRLF"
+            );
+        }
+
+        assert!(multi.contains(
+            r#"set "CODEX_ELECTRON_USER_DATA_PATH=C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53""#
+        ));
+        assert!(multi.contains(
+            r#"--user-data-dir="C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53""#
+        ));
+        assert!(main.contains(
+            r#"--user-data-dir=C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53"#
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_wrapper_script_preserves_chinese_user_data_dir_through_cmd_exe() {
+        use std::os::windows::process::CommandExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let chinese_root = temp.path().join("力作02").join("relay-mxmrgu53");
+        let state_dir = chinese_root.join("state");
+        let codex_home = chinese_root.join("codex");
+        let sqlite_home = chinese_root.join("sqlite");
+        let user_data_dir = chinese_root.join("user-data");
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+
+        let probe_tmp = temp.path().join("probe.tmp");
+        let probe_out = temp.path().join("probe.txt");
+        let probe_cmd = temp.path().join("probe.cmd");
+        let probe_script = format!(
+            "@echo off\r\n\
+             chcp 65001 >nul 2>&1\r\n\
+             >\"{}\" echo ENV=%CODEX_ELECTRON_USER_DATA_PATH%\r\n\
+             >>\"{}\" echo HOME=%CODEX_HOME%\r\n\
+             >>\"{}\" echo STATE=%{STATE_DIR_ENV}%\r\n\
+             >>\"{}\" echo ARGS=%*\r\n\
+             move /y \"{}\" \"{}\" >nul\r\n\
+             exit 0\r\n",
+            probe_tmp.display(),
+            probe_tmp.display(),
+            probe_tmp.display(),
+            probe_tmp.display(),
+            probe_tmp.display(),
+            probe_out.display(),
+        );
+        std::fs::write(&probe_cmd, probe_script.as_bytes()).unwrap();
+
+        let wrapper = prepare_wrapper_script_with_port_and_env(
+            &state_dir,
+            &probe_cmd,
+            &codex_home,
+            &sqlite_home,
+            &user_data_dir,
+            free_port(),
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let status = Command::new("cmd.exe")
+            .args(["/d", "/c"])
+            .arg(&wrapper.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::windows_integration::CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "cmd.exe 执行 wrapper 失败：{status:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !probe_out.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let captured = std::fs::read_to_string(&probe_out)
+            .unwrap_or_else(|err| panic!("未收到 probe.cmd 输出（{}）：{err}", probe_out.display()));
+        let expected_user_data = user_data_dir.to_string_lossy();
+        let expected_home = codex_home.to_string_lossy();
+        let expected_state = state_dir.to_string_lossy();
+        assert!(
+            captured.contains(&format!("ENV={expected_user_data}")),
+            "CODEX_ELECTRON_USER_DATA_PATH 发生乱码：{captured}"
+        );
+        assert!(
+            captured.contains(&format!("HOME={expected_home}")),
+            "CODEX_HOME 发生乱码：{captured}"
+        );
+        assert!(
+            captured.contains(&format!("STATE={expected_state}")),
+            "CODEX_PLUS_STATE_DIR 发生乱码：{captured}"
+        );
+        assert!(
+            captured.contains(&format!("--user-data-dir=\"{expected_user_data}\"")),
+            "--user-data-dir 参数发生乱码：{captured}"
+        );
     }
 }
