@@ -50,7 +50,7 @@ function layoutHarness(zoom = 1) {
     removeEventListener(_event: string, listener: () => void) { listeners.delete(listener); },
   };
   const document = {
-    documentElement: { setAttribute() {}, removeAttribute() {} },
+    documentElement: { setAttribute() {}, removeAttribute() {}, toggleAttribute() {} },
     querySelector: (selector: string) => nodes[selector] ?? null,
     querySelectorAll: (selector: string) => selector === "[data-app-shell-titlebar]"
       ? [...titlebars, ...(nodes[selector] ? [nodes[selector]] : [])]
@@ -67,6 +67,7 @@ function layoutHarness(zoom = 1) {
     function restoreCodexPlusPageBackButton() {}
     // 悬浮左栏的鼠标逻辑不在布局生命周期里。
     function installCodexPlusNavPeek() {}
+    ${functionSource("syncCodexPlusLegacyPageStacking")}
     ${functionSource("positionCodexPlusPage")}
     ${functionSource("observeCodexPlusPageLayout")}
     ${functionSource("closeCodexPlusPage")}
@@ -322,6 +323,7 @@ it("re-measures an open page on scan once Codex has rebuilt the shell it was mea
   const refresh = new Function("document", "window", "positionCodexPlusPage", `
     const codexPlusPageClass = "codex-plus-page-overlay";
     const codexPlusRailSelector = "nav[data-app-navigation-rail]";
+    ${functionSource("syncCodexPlusLegacyPageStacking")}
     ${functionSource("refreshCodexPlusPagePosition")}
     return refreshCodexPlusPagePosition;
   `)(document, window, (node: unknown) => positioned.push(node));
@@ -519,7 +521,8 @@ it("replaces version 31 styles with bounded panel geometry and keeps reinjection
   assert.match(floating, /visibility: hidden;\s*pointer-events: none;/);
   assert.match(existing!.textContent!, /\[data-codex-plus-sidebar="floating"\]\[data-codex-plus-nav-peek="true"\] \.codex-plus-modal-content > \.codex-plus-page-layout > \.codex-plus-page-nav \{\s*opacity: 1;\s*transform: none;\s*visibility: visible;\s*pointer-events: auto;/);
   // 原生自己的悬浮侧栏按宿主层级绘制。
-  assert.match(existing!.textContent!, /html:has\(body > \.codex-plus-page-overlay:not\(\[data-codex-plus-workspace-page\]\)\):has\([^{}]+\) aside\.app-shell-left-panel \{\s*z-index: 2147482002/);
+  assert.doesNotMatch(existing!.textContent!, /html:has\(body > \.codex-plus-page-overlay/);
+  assert.match(existing!.textContent!, /html\[data-codex-plus-legacy-page-open\] aside\.app-shell-left-panel\[data-codex-plus-native-peek-open\] \{\s*z-index: 2147482002/);
   assert.match(existing!.textContent!, /\[data-codex-plus-surface="native"\] \{\s*--codex-plus-bg-primary: var\(--codex-plus-shell-surface\) !important;\s*--codex-plus-settings-page-bg: var\(--codex-plus-shell-surface\) !important;\s*--codex-plus-nav-bg: var\(--codex-plus-shell-surface\) !important;/);
   const modalRules = existing!.textContent!.match(/\.codex-plus-modal-overlay\s*\{([^}]+)\}/)![1];
   assert.match(modalRules, /height: calc\(100vh \/ var\(--codex-plus-zoom, 1\)\)/);

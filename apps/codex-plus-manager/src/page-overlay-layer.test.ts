@@ -25,8 +25,8 @@ test("all built-in and extension pages mount into one native workspace content l
   }
   assert.match(source, /\.\$\{codexPlusPageClass\}\s*\{[^}]*z-index: 2147482000;/);
   assert.match(source, /\.\$\{codexPlusPageClass\}\[data-codex-plus-workspace-page\]\s*\{[^}]*z-index: 1;/);
-  assert.match(source, /:not\(\[data-codex-plus-workspace-page\]\)\) \.codex-plus-rail-peek \{\s*z-index: 2147482003;/);
-  assert.match(source, /html:has\(body > \.\$\{codexPlusPageClass\}:not\(\[data-codex-plus-workspace-page\]\)\) \[data-app-shell-titlebar\] \{\s*visibility: visible !important;\s*z-index: 2147482001 !important;/);
+  assert.match(source, /html\[data-codex-plus-legacy-page-open\] \.codex-plus-rail-peek \{\s*z-index: 2147482003;/);
+  assert.match(source, /html\[data-codex-plus-legacy-page-open\] \[data-app-shell-titlebar\] \{\s*visibility: visible !important;\s*z-index: 2147482001 !important;/);
   assert.doesNotMatch(source, /html\[data-codex-plus-page-open\][^{]*(?:data-radix-popper-content-wrapper|ApplicationMenuTopBar)[^{]*\{[^}]*z-index:/);
 });
 
