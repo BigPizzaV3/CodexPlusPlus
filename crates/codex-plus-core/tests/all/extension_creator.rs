@@ -227,6 +227,11 @@ async fn editing_a_published_package_keeps_its_source_cover_and_settings() {
     manifest["remixedFrom"] = json!({"id":"notes-v1","repo":"bob/notes-v1"});
     manifest["icon"] = json!("assets/icon.svg");
     manifest["settings"] = json!({"page": "settings.html"});
+    manifest["engines"] = json!({"codexpp": ">=1.0.0", "other": 3});
+    manifest["permissions"]["extra"] = json!({"mode":"local"});
+    manifest["renderer"] = json!("renderer.js");
+    manifest["custom"] = json!({"nested":[1,2]});
+    manifest["claudeDesktop"] = json!({"renderer":"renderer.js"});
     fs::write(&file, manifest.to_string()).unwrap();
     let (error, updated) = call(&service, "codexpp_extension_write", json!({
         "version": "1.1.0", "files": {"renderer.js": "// v2"}
@@ -235,10 +240,15 @@ async fn editing_a_published_package_keeps_its_source_cover_and_settings() {
     assert!(updated["extension"]["package"].get("preview").is_none());
     assert!(updated["extension"]["package"].get("screenshots").is_none());
     let current: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    for key in ["repository", "remixedFrom", "icon", "settings", "author", "preview", "screenshots"] {
-        assert_eq!(current[key], manifest[key], "{key}");
-    }
-    assert_eq!(current["version"], "1.1.0");
+    manifest["version"] = json!("1.1.0");
+    assert_eq!(current, manifest);
+    let (error, updated) = call(&service, "codexpp_extension_write", json!({
+        "routes": ["/diagnostics/log"], "screenshots": [], "files": {"renderer.js": "// v3"}
+    })).await;
+    assert!(!error, "{updated}");
+    manifest["permissions"]["routes"] = json!(["/diagnostics/log"]);
+    manifest["screenshots"] = json!([]);
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(), manifest);
 }
 
 #[tokio::test]

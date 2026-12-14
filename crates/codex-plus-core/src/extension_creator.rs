@@ -678,7 +678,7 @@ fn prepare_conversation_write(
     manager: &UserScriptManager,
     bindings: &context::Bindings,
     thread_id: &str,
-    arguments: Value,
+    arguments: &Value,
 ) -> anyhow::Result<WriteArguments> {
     #[derive(Deserialize)]
     struct Selection {
@@ -717,23 +717,9 @@ fn prepare_conversation_write(
         if manifest.get("id").and_then(Value::as_str) != Some(&id) {
             anyhow::bail!("当前拓展清单 id 与关联不一致，未覆盖");
         }
-        // 更新只继承省略的声明；显式传值仍可替换。源码由 agent 读回后在原功能上修改。
-        for key in [
-            "name", "description", "version", "author", "homepage", "license", "keywords", "preview", "screenshots",
-            "renderer", "hooks", "gateway", "tools", "config",
-            "backend", "toolPipeline", "providers", "skills", "agents", "mcpServers", "instructions",
-            "schedules", "prompts", "resources", "manager", "preload", "launch", "replaces", "instances", "dsh",
-        ] {
-            if !arguments.contains_key(key) {
-                if let Some(value) = manifest.get(key) {
-                    arguments.insert(key.to_owned(), value.clone());
-                }
-            }
-        }
-        if !arguments.contains_key("routes") {
-            if let Some(routes) = existing.pointer("/manifest/permissions/routes") {
-                arguments.insert("routes".into(), routes.clone());
-            }
+        // name 是创建参数的必填项；其余省略项直接保留磁盘上的原值。
+        if !arguments.contains_key("name") {
+            arguments.insert("name".into(), manifest.get("name").cloned().unwrap_or_else(|| json!(id)));
         }
     }
     arguments.insert("id".into(), json!(id));
@@ -744,7 +730,8 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
     let thread_id = required_thread_id(meta)?;
     // 目标解析、写包和保存关联在同一把跨进程锁内；异步热重载前释放。
     let mut bindings = context::Bindings::lock(&creator.manager)?;
-    let arguments = prepare_conversation_write(&creator.manager, &bindings, &thread_id, arguments)?;
+    let supplied = arguments;
+    let arguments = prepare_conversation_write(&creator.manager, &bindings, &thread_id, &supplied)?;
     let mut files = BTreeMap::new();
     let mut assets = BTreeMap::new();
     let mut copied_text = std::collections::BTreeSet::new();
@@ -765,7 +752,7 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
             anyhow::bail!("文件 {} 重复出现", file.path);
         }
     }
-    let written = creator.manager.write_extension_package(&ExtensionWrite {
+    let written = creator.manager.write_extension_fields(&ExtensionWrite {
         id: arguments.id.clone(),
         name: arguments.name,
         version: arguments.version,
@@ -807,7 +794,7 @@ fn write_for_conversation(creator: &ExtensionCreator, arguments: Value, meta: &V
         assets,
         copied_text,
         max_file_bytes: None,
-    })?;
+    }, supplied.as_object())?;
     bindings.bind(&thread_id, &arguments.id)?;
     let conversation = conversation_view(&thread_id, Some(&arguments.id));
     Ok((arguments.id, written, conversation))

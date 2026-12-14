@@ -1237,6 +1237,10 @@ impl UserScriptManager {
     /// 清单最后写，写入中途失败时旧清单仍在。不删除包里已有的其他文件。
     /// 返回脚本 key 与清单校验结果（`error` 非空表示包写好了但不会被加载）。
     pub fn write_extension_package(&self, write: &ExtensionWrite) -> anyhow::Result<Value> {
+        self.write_extension_fields(write, None)
+    }
+
+    pub(crate) fn write_extension_fields(&self, write: &ExtensionWrite, supplied: Option<&Map<String, Value>>) -> anyhow::Result<Value> {
         validate_extension_id(&write.id)?;
         crate::extension_backend::invalidate_scan_cache();
         let file_count = write.files.len() + write.assets.len();
@@ -1316,7 +1320,7 @@ impl UserScriptManager {
             .canonicalize()
             .context("无法解析用户脚本目录")?;
         let directory = root.join(&write.id);
-        let previous = match fs::symlink_metadata(&directory) {
+        let (mut manifest, supplied) = match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 anyhow::bail!("{} 已存在且不是普通目录，未写入", directory.display());
             }
@@ -1333,15 +1337,19 @@ impl UserScriptManager {
                         write.id
                     );
                 }
-                existing
+                (existing, supplied)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&directory)
                     .with_context(|| format!("无法创建拓展目录 {}", directory.display()))?;
-                Value::Null
+                (json!({"id": write.id, "engines": {"codexpp": EXTENSION_API_VERSION}}), None)
             }
             Err(error) => return Err(error).context("无法检查拓展目录"),
         };
+        let provided = |key: &str| supplied.is_none_or(|fields| fields.contains_key(key));
+        if provided("routes") && !manifest["permissions"].is_null() && !manifest["permissions"].is_object() {
+            anyhow::bail!("已有清单的 permissions 不是对象，未覆盖");
+        }
         for (path, content) in &write.files {
             let target = directory.join(path);
             if let Some(parent) = target.parent() {
@@ -1374,16 +1382,21 @@ impl UserScriptManager {
             }
             crate::settings::atomic_write(&target, bytes).with_context(|| format!("无法写入 {path}"))?;
         }
-        let manifest = json!({
-            "id": write.id,
-            "name": write.name,
-            "version": if write.version.trim().is_empty() { "0.1.0" } else { write.version.trim() },
-            "description": write.description,
-            "engines": { "codexpp": EXTENSION_API_VERSION },
-            "renderer": renderer,
-            "permissions": { "routes": write.routes },
-        });
-        let mut manifest = manifest;
+        if provided("name") {
+            manifest["name"] = json!(write.name);
+        }
+        if provided("version") {
+            manifest["version"] = json!(if write.version.trim().is_empty() { "0.1.0" } else { write.version.trim() });
+        }
+        if provided("description") {
+            manifest["description"] = json!(write.description);
+        }
+        if provided("renderer") {
+            manifest["renderer"] = json!(renderer);
+        }
+        if provided("routes") {
+            manifest["permissions"]["routes"] = json!(write.routes);
+        }
         if let Some(hooks) = &write.hooks {
             manifest["hooks"] = hooks.clone();
         }
@@ -1404,12 +1417,6 @@ impl UserScriptManager {
         }
         if let Some(providers) = &write.providers {
             manifest["providers"] = providers.clone();
-        }
-        // 对话更新不接收这些字段，保留发布写回的来源和包自带的展示、设置入口。
-        for key in ["repository", "remixedFrom", "icon", "settings"] {
-            if let Some(value) = previous.get(key) {
-                manifest[key] = value.clone();
-            }
         }
         for (key, item) in &write.extra {
             if matches!(key.as_str(), "author" | "homepage" | "license" | "keywords" | "preview" | "screenshots"
