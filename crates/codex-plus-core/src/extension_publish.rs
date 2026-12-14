@@ -229,6 +229,7 @@ pub fn check_draft(manager: &UserScriptManager, config_dir: &Path, id: &str) -> 
 fn check_package(dir: &Path, manifest: &Value, config_dir: &Path, id: &str) -> CheckReport {
     let text = |key: &str| manifest.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
     for (key, label) in [("name", "名称"), ("description", "描述")] {
         if text(key).is_empty() {
             errors.push(format!("清单缺少{label}（{key}）"));
@@ -262,7 +263,6 @@ fn check_package(dir: &Path, manifest: &Value, config_dir: &Path, id: &str) -> C
     let has_readme = has(&["README.md", "README", "README.zh.md", "README.zh-CN.md", "README.markdown"]);
     let has_license = has(&["LICENSE", "LICENSE.md", "LICENSE.txt"]);
     // 图片按实际打包的相对路径（区分大小写）核对；GitHub 图片仅检查地址，不发网络请求。
-    let mut warnings = Vec::new();
     let mut media = |field: &str, path: &str| {
         let path = path.trim();
         if path.is_empty() {
@@ -277,15 +277,18 @@ fn check_package(dir: &Path, manifest: &Value, config_dir: &Path, id: &str) -> C
         {
             return Some(relative.to_string());
         }
-        let warning = format!("{field}：发布包中未找到有效图片或地址不受支持：{path}");
-        if !warnings.contains(&warning) {
-            warnings.push(warning);
+        let error = format!("{field}：发布包中未找到有效图片或地址不受支持：{path}");
+        if !errors.contains(&error) {
+            errors.push(error);
         }
         None
     };
     let preview = media("preview", &text("preview")).unwrap_or_default();
     let screenshots = manifest["screenshots"].as_array().into_iter().flatten().filter_map(Value::as_str)
         .filter_map(|path| media("screenshots", path)).take(6).collect::<Vec<_>>();
+    if preview.is_empty() && screenshots.is_empty() && errors.is_empty() {
+        warnings.push("未设置封面或截图，市场卡片将没有预览图".into());
+    }
     // 优先当前包；仅在旧包没有清单来源或安装记录时，兼容本机的历史发布记录。
     let published = load_publish_state(config_dir);
     let previous = published.get(id).and_then(|record| record["repo"].as_str()).and_then(manifest_repository);

@@ -98,7 +98,7 @@ fn checking_a_draft_never_writes_files_and_reports_media_and_license_separately(
     let mut manifest = good_manifest();
     manifest["version"] = json!("not-versioned");
     manifest["screenshots"] = json!(["", "assets/demo.png"]);
-    write_package(root, "notes", manifest.clone(), &[("assets/demo.png", "demo")]);
+    write_package(root, "notes", manifest.clone(), &[("assets/demo.png", "demo"), ("main.js", "// ok")]);
     let directory = manager.user_dir().join("notes");
     let original = fs::read(directory.join("codexpp.json")).unwrap();
     let checked = check_draft(&manager, root, "notes").unwrap();
@@ -108,7 +108,7 @@ fn checking_a_draft_never_writes_files_and_reports_media_and_license_separately(
     assert_eq!(checked.version, "not-versioned");
     assert!(check(&manager, root, "notes").unwrap().errors.join("").contains("版本号"));
     assert_eq!(fs::read(directory.join("codexpp.json")).unwrap(), original);
-    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
 
     manifest["preview"] = json!("./assets/cover.png");
@@ -124,16 +124,16 @@ fn checking_a_draft_never_writes_files_and_reports_media_and_license_separately(
     write_package(root, "notes", manifest.clone(), &[]);
     let checked = check_draft(&manager, root, "notes").unwrap();
     assert!(!checked.has_preview && !checked.has_screenshots);
-    assert_eq!(checked.warnings.len(), 2);
-    assert!(checked.warnings[0].contains("preview") && checked.warnings[0].contains("assets/missing.png"));
-    assert!(checked.warnings[1].contains("screenshots") && checked.warnings[1].contains("assets/absent.jpg"));
+    assert_eq!(checked.errors.len(), 2);
+    assert!(checked.errors[0].contains("preview") && checked.errors[0].contains("assets/missing.png"));
+    assert!(checked.errors[1].contains("screenshots") && checked.errors[1].contains("assets/absent.jpg"));
     manifest["preview"] = json!("https://raw.githubusercontent.com/alice/notes/main/assets/cover.png");
     manifest["screenshots"] = json!(["https://example.org/foreign.png", "assets/demo.png"]);
     write_package(root, "notes", manifest, &[]);
     let checked = check_draft(&manager, root, "notes").unwrap();
     assert!(checked.has_preview && checked.has_screenshots);
-    assert_eq!(checked.warnings.len(), 1);
-    assert!(checked.warnings[0].contains("https://example.org/foreign.png"));
+    assert_eq!(checked.errors.len(), 1);
+    assert!(checked.errors[0].contains("https://example.org/foreign.png"));
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn invalid_or_stale_drafts_fail_before_accessing_github() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let manager = manager(root);
-    write_package(root, "notes", good_manifest(), &[]);
+    write_package(root, "notes", good_manifest(), &[("main.js", "// ok")]);
     let original = fs::read(manager.user_dir().join("notes/codexpp.json")).unwrap();
     let publisher = Publisher {
         gh: root.join("unused-gh"), git: root.join("unused-git"), config_dir: root.to_owned(),

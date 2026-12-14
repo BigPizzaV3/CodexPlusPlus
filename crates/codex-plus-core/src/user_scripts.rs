@@ -1792,7 +1792,7 @@ impl UserScriptManager {
         let runtime_scripts = runtime_status
             .and_then(|value| value.get("scripts").or(Some(value)))
             .and_then(Value::as_object);
-        let installs = self.community_store().load_state().installs;
+        let installs = crate::extension_discovery::installed_records(&self.community_store(), self);
         Ok(self
             .scan_script_files(config)?
             .into_iter()
@@ -2370,8 +2370,7 @@ impl ExtensionPackage {
     /// 仅返回包内缓存的图片，路径可省略 `assets/` 前缀。
     fn image_asset(&self, path: &str) -> Option<&AssetCacheEntry> {
         let normalized = path.trim_start_matches("./");
-        let normalized = normalized.strip_prefix("assets/").unwrap_or(normalized);
-        self.assets.get(&format!("assets/{normalized}"))
+        self.assets.get(normalized).or_else(|| self.assets.get(&format!("assets/{normalized}")))
             .filter(|asset| asset.url.starts_with("data:image/")).map(Arc::as_ref)
     }
 
@@ -2546,69 +2545,77 @@ pub(crate) fn extension_asset_mime(path: &str) -> Option<&'static str> {
     })
 }
 
-/// 读包内 `assets/` 下的资源，转成 data URL 交给页面（`ctx.asset(path)`）。超限的跳过并记下原因。
-fn load_extension_assets(root: &std::path::Path) -> (BTreeMap<String, Arc<AssetCacheEntry>>, Vec<String>) {
+/// 除 assets/ 外只读清单指定的包内图片，不递归扫描源码和文档目录。
+fn load_extension_assets<'a>(root: &std::path::Path, images: impl Iterator<Item = &'a String>) -> (BTreeMap<String, Arc<AssetCacheEntry>>, Vec<String>) {
     use base64::Engine;
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut assets = std::collections::BTreeMap::new();
     let mut skipped = Vec::new();
     let mut total = 0usize;
-    let mut stack = vec![root.join("assets")];
-    while let Some(directory) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
+    let mut stack = images.filter_map(|item| {
+        let relative = item.trim_start_matches("./");
+        if relative.starts_with("assets/") || relative.contains([':', '\\'])
+            || !extension_asset_mime(relative)?.starts_with("image/") {
+            return None;
+        }
+        let path = resolve_package_path(root, relative).ok()?;
+        (path.is_file() && path == root.join(relative)).then_some(path)
+    }).collect::<Vec<_>>();
+    stack.push(root.join("assets"));
+    while let Some(path) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let mut entries = entries.flatten().collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let Some(relative) = path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/")) else {
-                continue;
-            };
-            let Some(mime) = extension_asset_mime(&relative) else {
-                continue;
-            };
-            let size = metadata.len() as usize;
-            if size > EXTENSION_ASSET_MAX_BYTES || total + size > EXTENSION_ASSET_MAX_TOTAL_BYTES {
-                skipped.push(relative);
-                continue;
-            }
-            // 每次扫描都会走到这里：按（路径, 大小, 修改时间）缓存编码结果，文件没变就不重读。
-            let modified = metadata.modified().ok();
-            let cached = ASSET_CACHE.lock().unwrap().get(&path)
-                .filter(|entry| entry.size == size && entry.modified == modified).cloned();
-            let asset = match cached {
-                Some(asset) => asset,
-                None => {
-                    let Ok(bytes) = fs::read(&path) else {
-                        continue;
-                    };
-                    // 管理器和侧栏可能由不同进程扫描，同一份文件要产生相同的引用。
-                    let mut revision = DefaultHasher::new();
-                    (&relative, size, modified).hash(&mut revision);
-                    let asset = Arc::new(AssetCacheEntry {
-                        size,
-                        modified,
-                        revision: format!("{:016x}", revision.finish()),
-                        url: format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
-                    });
-                    ASSET_CACHE.lock().unwrap().insert(path, Arc::clone(&asset));
-                    asset
-                }
-            };
-            total += size;
-            assets.insert(relative, asset);
+        if metadata.file_type().is_symlink() {
+            continue;
         }
+        if metadata.is_dir() {
+            if let Ok(entries) = fs::read_dir(path) {
+                let mut paths = entries.flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+                paths.sort();
+                stack.extend(paths.into_iter().rev());
+            }
+            continue;
+        }
+        let Some(relative) = path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/")) else {
+            continue;
+        };
+        if assets.contains_key(&relative) {
+            continue;
+        }
+        let Some(mime) = extension_asset_mime(&relative) else {
+            continue;
+        };
+        let size = metadata.len() as usize;
+        if size > EXTENSION_ASSET_MAX_BYTES || total + size > EXTENSION_ASSET_MAX_TOTAL_BYTES {
+            skipped.push(relative);
+            continue;
+        }
+        // 每次扫描都会走到这里：按（路径, 大小, 修改时间）缓存编码结果，文件没变就不重读。
+        let modified = metadata.modified().ok();
+        let cached = ASSET_CACHE.lock().unwrap().get(&path)
+            .filter(|entry| entry.size == size && entry.modified == modified).cloned();
+        let asset = match cached {
+            Some(asset) => asset,
+            None => {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                // 管理器和侧栏可能由不同进程扫描，同一份文件要产生相同的引用。
+                let mut revision = DefaultHasher::new();
+                (&relative, size, modified).hash(&mut revision);
+                let asset = Arc::new(AssetCacheEntry {
+                    size,
+                    modified,
+                    revision: format!("{:016x}", revision.finish()),
+                    url: format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
+                });
+                ASSET_CACHE.lock().unwrap().insert(path, Arc::clone(&asset));
+                asset
+            }
+        };
+        total += size;
+        assets.insert(relative, asset);
     }
     (assets, skipped)
 }
@@ -3043,7 +3050,7 @@ fn parse_extension_manifest(
     }
     package.locales = load_extension_locales(&root)?;
     package.providers = parse_extension_providers(raw.get("providers"), &package.config_schema)?;
-    (package.assets, package.skipped_assets) = load_extension_assets(&root);
+    (package.assets, package.skipped_assets) = load_extension_assets(&root, package.previews.iter().chain(&package.icon));
     // 版本校验放在最后：清单本身的格式错误更具体，优先报。
     if let Some(range) = engine_range {
         let current = crate::extension_semver::codexpp_version();

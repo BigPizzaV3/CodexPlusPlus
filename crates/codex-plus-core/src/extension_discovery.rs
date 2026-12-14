@@ -674,7 +674,7 @@ pub struct InstallRecord {
 
 impl InstallRecord {
     pub(crate) fn matches(&self, repo: &str, version: &str) -> bool {
-        self.repo.eq_ignore_ascii_case(repo) && self.version == version
+        self.channel != CHANNEL_LOCAL && self.repo.eq_ignore_ascii_case(repo) && self.version == version
     }
 }
 

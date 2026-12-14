@@ -5891,6 +5891,7 @@ export const EN_TEMPLATE: Record<string, string> = {
 // then pattern-based for messages that embed dynamic values.
 export const EN_BACKEND: Record<string, string> = {
   "发布前检查": "Preflight checks",
+  "未设置封面或截图，市场卡片将没有预览图": "No cover or screenshots are set. The marketplace card will have no preview.",
   "请先安装 GitHub CLI，再运行 gh auth login 登录": "Install GitHub CLI, then run gh auth login.",
   "GitHub CLI 未登录或凭据已失效，请在终端运行 gh auth login": "GitHub CLI is signed out or its credentials have expired. Run gh auth login in your terminal.",
   "没有找到 git": "Git was not found.",
@@ -6392,6 +6393,13 @@ export const EN_APPENDED: Record<string, string> = {
 // Checked when EN_BACKEND exact match fails — covers messages with dynamic values.
 export const EN_BACKEND_PATTERNS: Array<[RegExp, string]> = [
   [/^(preview|screenshots)：发布包中未找到有效图片或地址不受支持：(.+)$/, "$1: Image is missing from the package or the URL is unsupported: $2"],
+  [/^(.+) 声明版本 (.+)，与清单版本 (.*) 不一致，发布不会改写脚本$/, "$1 declares version $2, but the manifest says $3. Publishing will not rewrite the script."],
+  [/^发布包中缺少有效的 renderer 入口：(.*)$/, "Missing or invalid renderer entry in the package: $1"],
+  [/^无法读取 renderer 入口 (.+)：(.+)$/, "Cannot read renderer entry $1: $2"],
+  [/^无法遍历拓展目录：(.+)$/, "Cannot list the extension directory: $1"],
+  [/^无法检查拓展文件 (.+)：(.+)$/, "Cannot inspect extension file $1: $2"],
+  [/^(.+) 不是普通文件$/, "$1 is not a regular file"],
+  [/^无法保存社区拓展缓存：(.+)$/, "Cannot save the community extension cache: $1"],
   [/^(.+) 已发布，但本地同步未完成$/, "$1 was published, but local sync did not finish."],
   [/^(.+) 个文件，(.+) 字节$/, "$1 files, $2 bytes"],
   [/^保存会话保留策略失败：(.+)$/, "Couldn't save session retention policy: $1"],

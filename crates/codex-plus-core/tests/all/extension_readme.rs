@@ -158,6 +158,24 @@ fn package_card_uses_local_images_before_remote_and_never_duplicates_the_cover()
 }
 
 #[test]
+fn declared_root_and_docs_images_work_offline_without_exposing_other_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "notes", &[("cover.png", b"root"), ("assets/cover.png", b"other"), ("docs/demo.png", b"demo")]);
+    fs::write(manager.user_dir().join("outside.png"), b"outside").unwrap();
+    fs::write(manager.user_dir().join("notes/codexpp.json"), json!({
+        "id":"notes", "renderer":"main.js", "preview":"./cover.png",
+        "screenshots":["docs/demo.png", "../outside.png", "main.js", "cover.png"]
+    }).to_string()).unwrap();
+    let item = script(&manager, "user:notes");
+    let package = &item["package"];
+    let read = |src: &Value| manager.extension_preview(src.as_str().unwrap()).unwrap();
+    assert!(read(&package["preview"]).ends_with("cm9vdA=="));
+    assert_eq!(package["screenshots"].as_array().unwrap().len(), 1);
+    assert!(read(&package["screenshots"][0]).ends_with("ZGVtbw=="));
+}
+
+#[test]
 fn bundled_agent_pet_has_an_icon() {
     let temp = tempfile::tempdir().unwrap();
     materialize(&temp.path().join("bundled")).unwrap();
