@@ -32,6 +32,7 @@ pub use in_place_update::SkillInPlaceUpdatePreview;
 pub use backup_usage::SkillBackupUsage;
 
 mod archive;
+mod snapshots;
 mod local_versions;
 pub use local_versions::LocalSkillVersion;
 mod bundle;
@@ -135,6 +136,10 @@ pub struct SkillsState {
     #[serde(default)]
     instance_records: BTreeMap<String, BTreeMap<PathBuf, SkillInstanceRecord>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unified_baselines: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    independent_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_agent_paths: BTreeMap<String, [u64; 2]>,
 }
 
@@ -188,6 +193,8 @@ impl Default for SkillsState {
             update_backup_groups: BTreeMap::new(),
             instance_targets: BTreeMap::new(),
             instance_records: BTreeMap::new(),
+            unified_baselines: BTreeMap::new(),
+            independent_ids: BTreeSet::new(),
             shared_agent_paths: BTreeMap::new(),
         }
     }
@@ -329,6 +336,7 @@ pub struct SkillBackup {
     pub id: String,
     pub skill_id: String,
     pub name: String,
+    pub version: Option<String>,
     pub backed_up_at: String,
     pub backup_path: String,
     pub missing: bool,
@@ -1061,6 +1069,25 @@ impl SkillsManager {
             }
             let shared = self.shared_skills_dir().map(|dir| dir.join(id))
                 .filter(|dir| dir.join(SKILL_MANIFEST_FILE).is_file());
+            let unified = initial_state.unified_baselines.contains_key(id);
+            let separate = initial_state.independent_ids.contains(id);
+            let adopt = shared.is_none() && (!initial_state.installed.contains_key(id)
+                || initial_state.instance_records.get(id).is_some_and(|records| records.len() > 1))
+                && !self.source_dir.join(id).try_exists()?;
+            if enabled && (unified || separate || adopt)
+                && (agent != "codex" || shared.is_none() && !self.linked_dir().join(id).join(SKILL_MANIFEST_FILE).is_file()) {
+                let versions = self.collect_local_versions(id, &initial_state, false)?;
+                let mut installs = versions.iter().filter(|v| v.root != "source");
+                let chosen = installs.next().or_else(|| versions.iter().find(|v| v.root == "source" && v.baseline));
+                let multiple = installs.next().is_some();
+                anyhow::ensure!(unified || !multiple || chosen.is_some_and(|v| v.default_unified),
+                    "有多个独立版本，请先选择要启用的版本");
+                // 已经由共享目录或工作源管理的安装沿用原启用流程（包括停用备份复用）。
+                if unified || separate || chosen.is_some_and(|v| v.default_unified) {
+                    return self.enable_version_unlocked(id, chosen.context("没有本地安装，请先恢复备份")?,
+                        agent, initial_state, &mut coordination);
+                }
+            }
             if enabled {
                 if shared.is_none() && (agent != "codex" || !self.linked_dir().join(id).join(SKILL_MANIFEST_FILE).is_file()) {
                     self.ensure_managed_source_unlocked(id, &mut coordination)?;
@@ -1845,7 +1872,8 @@ impl SkillsManager {
                     Err(error) => (false, Some(format!("{error:#}"))),
                 };
                 let resolved = path.canonicalize().ok();
-                let managed = root_kind == "codex" && (is_managed_copy(&path)
+                let managed = root_kind == "shared" && state.unified_baselines.contains_key(&entry.id) && is_managed_copy(&path)
+                    || root_kind == "codex" && (is_managed_copy(&path)
                     || resolved.clone().zip(self.source_dir.join(&entry.id).canonicalize().ok())
                         .is_some_and(|(actual, source)| actual == source));
                 let original_path = resolved.filter(|target| root_kind != "system"
@@ -2092,6 +2120,12 @@ impl SkillsManager {
                     agent => agent,
                 }).collect::<BTreeSet<_>>().into_iter().all(|agent| distinct_owners.insert(agent))
             });
+            if state.unified_baselines.get(&entry.id).is_some_and(|baseline|
+                entry.managed_source_status.as_deref() != Some("matching")
+                    || source_hash.is_none_or(|digest| format!("{digest:x?}") != *baseline)) {
+                entry.conflict = Some("统一管理的版本已改变，请选择要保留的内容".into());
+                entry.conflict_kind = Some("managed-modified".into());
+            }
             if entry.managed_source_status.as_deref() == Some("different")
                 && comparison_error.is_none() && hashes.len() == 1 && sources.len() <= 1
                 && originals.is_empty() && !state.instance_records.contains_key(&entry.id)
@@ -2250,8 +2284,9 @@ impl SkillsManager {
                 .map(|instance| instance.repo_key.as_str())
                 .collect::<BTreeSet<_>>();
             if independent && comparison_error.is_none() && !managed_copy_changed
+                && !state.unified_baselines.contains_key(&entry.id)
                 && instances.len() > 1
-                && repositories.len() <= 1
+                && (repositories.len() <= 1 || state.independent_ids.contains(&entry.id))
                 && instances.iter().all(|instance| {
                     instance.locations.iter().map(|location| match location.root_kind.as_str() {
                             "shared" => "codex",
@@ -2261,7 +2296,7 @@ impl SkillsManager {
             {
                 for instance in &mut instances {
                     instance.conflict = None;
-                    instance.conflict_kind = None;
+                    instance.conflict_kind = (hashes.len() > 1).then(|| "different-copies".to_string());
                     if instance.locations.iter().any(|location| {
                         location.root_kind == "codex" && location.status_error.is_none()
                             && std::fs::symlink_metadata(self.linked_dir().join(&instance.id))
@@ -2947,7 +2982,13 @@ impl SkillsManager {
     pub fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<()> {
         validate_skill_id(id)?;
         let mut coordination = skills_coordination();
-        self.ensure_skill_name_not_aliased(id, &self.load_state_checked_unlocked()?)?;
+        let state = self.load_state_checked_unlocked()?;
+        if enabled && (state.unified_baselines.contains_key(id) || state.independent_ids.contains(id)
+            || !self.source_dir.join(id).try_exists()? && !self.linked_dir().join(id).try_exists()?) {
+            drop(coordination);
+            return self.set_enabled_for("codex", id, true);
+        }
+        self.ensure_skill_name_not_aliased(id, &state)?;
         let result = self.set_enabled_unlocked(id, enabled, &mut coordination);
         coordination.changed_nested_skill(self.coordination_scope(), id);
         result
@@ -3113,6 +3154,8 @@ impl SkillsManager {
         let link = self.linked_dir().join(id);
         let source = self.source_dir.join(id);
         state.installed.remove(id);
+        state.unified_baselines.remove(id);
+        state.independent_ids.remove(id);
         let mut displaced = Vec::new();
         let result = (|| -> anyhow::Result<()> {
             let mut paths = Vec::new();
@@ -3726,6 +3769,11 @@ impl SkillsManager {
                 Err(error) => return Err(error).with_context(|| format!("无法读取 Skill 备份：{}", path.display())),
             }
         }
+        let backup_metadata = |path: &Path, id: &str| {
+            read_manifest_text(&path.join(SKILL_MANIFEST_FILE))
+                .map(|text| (parse_skill_frontmatter(&text, id).0, parse_declared_version(&text)))
+                .unwrap_or_else(|| (id.to_owned(), None))
+        };
         let group_messages = |backup_id: &str| {
             let group = state.update_backup_groups.values()
                 .find(|group| group.backup_ids.iter().any(|id| id == backup_id));
@@ -3762,7 +3810,7 @@ impl SkillsManager {
                 let Some(id) = path.file_name().and_then(|name| name.to_str()) else { continue };
                 if id.starts_with('.') { continue; }
                 let (skill_id, backed_up_at) = split_backup_id(id);
-                let (name, _) = read_skill_manifest(&path.join(SKILL_MANIFEST_FILE), &skill_id);
+                let (name, version) = backup_metadata(&path, &skill_id);
                 let backup_id = format!("{prefix}{id}");
                 let origin = state.backup_origins.get(&backup_id);
                 let (restore_blocked_reason, delete_warning) = group_messages(&backup_id);
@@ -3770,6 +3818,7 @@ impl SkillsManager {
                     id: backup_id,
                     skill_id,
                     name,
+                    version,
                     backed_up_at,
                     backup_path: path.to_string_lossy().into_owned(),
                     missing: false,
@@ -3782,15 +3831,16 @@ impl SkillsManager {
         }
         for (backup_id, path, name, missing) in external {
             let (skill_id, backed_up_at) = split_backup_id(&name);
-            let name = if missing {
-                skill_id.clone()
+            let (name, version) = if missing {
+                (skill_id.clone(), None)
             } else {
-                read_skill_manifest(&path.join(SKILL_MANIFEST_FILE), &skill_id).0
+                backup_metadata(&path, &skill_id)
             };
             let origin = &state.backup_origins[backup_id];
             let (restore_blocked_reason, delete_warning) = group_messages(backup_id);
             backups.push(SkillBackup {
                 id: backup_id.clone(), skill_id, name, backed_up_at,
+                version,
                 backup_path: path.to_string_lossy().into_owned(),
                 missing,
                 restore_path: Some(origin.path.to_string_lossy().into_owned()),
@@ -3798,7 +3848,9 @@ impl SkillsManager {
                 restore_blocked_reason, delete_warning,
             });
         }
-        backups.sort_by(|a, b| b.id.cmp(&a.id));
+        backups.sort_by(|a, b| b.backed_up_at.len().cmp(&a.backed_up_at.len())
+            .then_with(|| b.backed_up_at.cmp(&a.backed_up_at))
+            .then_with(|| b.id.cmp(&a.id)));
         Ok(backups)
     }
 
@@ -3846,6 +3898,8 @@ impl SkillsManager {
                     .is_some_and(|(original, target)| original == target);
                 let source = origin.path == self.source_dir.join(&skill_id);
                 let agent = origin.path == self.linked_dir().join(&skill_id)
+                    || current.unified_baselines.contains_key(&skill_id) && self.shared_skills_dir()
+                        .is_some_and(|root| origin.path == root.join(&skill_id))
                     || self.agent_dirs.iter().any(|(_, root)| origin.path == root.join(&skill_id));
                 anyhow::ensure!(original || source || agent, "更新备份的原路径与当前 Skill 不一致");
                 let metadata = std::fs::symlink_metadata(&origin.path)
@@ -3904,6 +3958,9 @@ impl SkillsManager {
                         digest: skill_directory_digest(&origin.path)?.context("已恢复 Skill 目录不存在")?,
                     });
                 }
+                if let Some(baseline) = current.unified_baselines.get_mut(&skill_id) {
+                    *baseline = format!("{:x?}", published[0].digest);
+                }
                 current.update_backup_groups.insert(uuid::Uuid::new_v4().to_string(),
                     SkillUpdateBackupGroup { installed: current_installed, backup_ids: next_ids, published,
                         instance_path: group.instance_path.clone(), partially_deleted: false });
@@ -3948,6 +4005,8 @@ impl SkillsManager {
             return Ok(current);
         }
         if let Some(origin) = current.backup_origins.get(backup_id).cloned() {
+            anyhow::ensure!(!matches!(origin.purpose.as_str(), "snapshot" | "before-restore" | "before-sync"),
+                "请选择要恢复到的安装位置，快照将保留在备份中");
             anyhow::ensure!(origin.purpose != "update", "此旧版更新备份缺少完整的备份组记录，不能自动恢复");
             if matches!(origin.purpose.as_str(), "disabled" | "managed-source" | "local-version") {
                 self.ensure_duplicate_has_no_discovered_references(&backup)?;
@@ -4011,6 +4070,7 @@ impl SkillsManager {
             } else {
                 None
             };
+            let mut added_marker = false;
             let result = (|| -> anyhow::Result<()> {
                 if let Some((original, updated)) = &native_change {
                     let actual = match std::fs::read(self.codex_home.join("config.toml")) {
@@ -4026,6 +4086,13 @@ impl SkillsManager {
                 }
                 restore_skill_backup(&backup, &origin.path, backup_identity)?;
                 current.backup_origins.remove(backup_id);
+                if current.unified_baselines.contains_key(&skill_id) && matches!(origin.purpose.as_str(), "local-version" | "disabled") {
+                    current.track_unified_restore(&skill_id, &origin.path, backup_identity)?;
+                    if !is_managed_copy(&origin.path) {
+                        std::fs::File::create_new(origin.path.join(MANAGED_COPY_MARKER))?;
+                        added_marker = true;
+                    }
+                }
                 if origin.purpose == "managed-source" {
                     if let Some(records) = current.instance_records.get_mut(&skill_id) {
                         for record in records.values_mut() {
@@ -4055,6 +4122,11 @@ impl SkillsManager {
             if let Err(error) = result {
                 let mut failures = Vec::new();
                 if skill_path_identity(&origin.path).ok() == Some(backup_identity) {
+                    if added_marker {
+                        if let Err(rollback) = std::fs::remove_file(origin.path.join(MANAGED_COPY_MARKER)) {
+                            failures.push(format!("还原副本标记失败：{rollback}"));
+                        }
+                    }
                     if let Err(rollback) = restore_skill_backup(&origin.path, &backup, backup_identity) {
                         failures.push(format!("旧版本回滚失败：{rollback:#}"));
                     }
@@ -4713,19 +4785,73 @@ fn parse_native_skill_name(text: &str) -> anyhow::Result<String> {
     found.context("Skill 名称缺失，Codex 启用状态未知")
 }
 
+// 只展示清单声明的版本，不用它判断目录是否相同或决定覆盖顺序。
+fn parse_declared_version(text: &str) -> Option<String> {
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut metadata = false;
+    let mut indent = None;
+    let mut version = None;
+    for line in lines {
+        if line.trim_end() == "---" {
+            return version;
+        }
+        let field = line.trim_start();
+        if field.is_empty() || field.starts_with('#') {
+            continue;
+        }
+        let depth = line.len() - field.len();
+        if depth == 0 {
+            metadata = field.trim_end() == "metadata:";
+            indent = None;
+        } else if !metadata || *indent.get_or_insert(depth) != depth {
+            continue;
+        }
+        if let Some(raw) = field.strip_prefix("version:") {
+            let value = raw.split_once(" #").map_or(raw, |(value, _)| value).trim();
+            version = if value.starts_with(|c: char| c.is_ascii_digit()) {
+                Some(value.to_owned())
+            } else {
+                parse_single_line_yaml_scalar(raw).filter(|s| !s.is_empty())
+            };
+        }
+    }
+    None
+}
+
+fn skill_declared_version(dir: &Path) -> Option<String> {
+    read_manifest_text(&dir.join(SKILL_MANIFEST_FILE)).and_then(|text| parse_declared_version(&text))
+}
+
+fn read_manifest_text(manifest: &Path) -> Option<String> {
+    if !std::fs::metadata(manifest).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(manifest).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    read_bounded_skill_manifest(file).ok()?
+}
+
 fn read_skill_manifest(manifest: &Path, fallback_id: &str) -> (String, String) {
-    let text = (|| -> Option<String> {
-        if !std::fs::metadata(manifest).ok()?.is_file() {
-            return None;
-        }
-        let file = std::fs::File::open(manifest).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        read_bounded_skill_manifest(file).ok()?
-    })();
-    text.map(|text| parse_skill_frontmatter(&text, fallback_id))
+    read_manifest_text(manifest).map(|text| parse_skill_frontmatter(&text, fallback_id))
         .unwrap_or_else(|| (fallback_id.to_string(), String::new()))
+}
+
+#[test]
+fn version_is_read_only_from_the_manifest_or_direct_metadata_fields() {
+    for (text, expected) in [
+        ("---\r\nmetadata:\r\n  version: \"49\"\r\n---\r\n", Some("49")),
+        ("---\nversion: 2.0 # release\n---", Some("2.0")),
+        ("---\nmetadata:\n  tool:\n    version: 'other'\n---", None),
+        ("---\ndescription: |\n  version: 17\n---\nversion: 21", None),
+        ("---\nversion: draft", None),
+    ] {
+        assert_eq!(parse_declared_version(text).as_deref(), expected);
+    }
 }
 
 fn read_bounded_skill_manifest(reader: impl Read) -> std::io::Result<Option<String>> {
@@ -5836,6 +5962,18 @@ fn copy_dir_all_inner(source: &Path, destination: &Path, reject_links: bool, roo
             copy_dir_all_inner(&from, &to, reject_links, false)?;
         } else {
             std::fs::copy(&from, &to).with_context(|| format!("复制 {} 失败", from.display()))?;
+            // 快照与本地版本复制都保留原文件时间，避免把复制时间误当成一次编辑。
+            if reject_links {
+                let mut options = std::fs::File::options();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    options.access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0);
+                }
+                #[cfg(not(windows))]
+                options.read(true);
+                options.open(&to)?.set_modified(std::fs::metadata(&from)?.modified()?)?;
+            }
         }
     }
     Ok(())
@@ -7289,6 +7427,24 @@ mod tests {
     fn write_skill(dir: &Path, content: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    #[test]
+    fn skill_toggle_checks_the_same_revision_without_loading_display_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = multi_agent_manager(&temp);
+        let path = temp.path().join("claude-skills/alpha");
+        write_skill(&path, "---\nname: alpha\nversion: '1.0'\n---\noriginal");
+        let state = manager.load_state();
+        let display = serde_json::to_value(manager.local_versions("alpha").unwrap()).unwrap();
+        let checked = serde_json::to_value(manager.collect_local_versions("alpha", &state, false).unwrap()).unwrap();
+        assert_eq!(display[0]["version"], "1.0");
+        assert!(display[0]["modifiedAtMs"].is_number());
+        assert!(checked[0]["version"].is_null() && checked[0]["modifiedAtMs"].is_null());
+        assert_eq!(display[0]["revision"], checked[0]["revision"]);
+        std::fs::write(path.join("details.txt"), "edited").unwrap();
+        let edited = serde_json::to_value(manager.collect_local_versions("alpha", &state, false).unwrap()).unwrap();
+        assert_ne!(checked[0]["revision"], edited[0]["revision"]);
     }
 
     fn entry<'a>(entries: &'a [SkillEntry], id: &str) -> &'a SkillEntry {

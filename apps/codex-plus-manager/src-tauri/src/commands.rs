@@ -1314,6 +1314,7 @@ pub struct SkillsPayload {
     pub repo_errors: Vec<String>,
     pub skills_dir: String,
     pub codex_skills_dir: String,
+    pub shared_skills_dir: Option<PathBuf>,
     /// Codex 之外各 Agent 的 skills 目录（Agent id → 目录），前端用来标列头的提示。
     pub agent_skills_dirs: std::collections::BTreeMap<String, String>,
 }
@@ -9465,6 +9466,10 @@ pub async fn list_skill_versions(id: String) -> Result<Vec<codex_plus_core::skil
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SkillVersionAction {
+    Backup { id: String, root: String, revision: String },
+    RestoreTo { backup: String, root: String, revision: Option<String> },
+    Unify { id: String, root: String, revisions: BTreeMap<String, String> },
+    Separate { id: String, revisions: BTreeMap<String, String> },
     Archive { id: String, root: String, revision: String },
     Enable { id: String, root: String, revision: String, agent: String },
     Reconcile { id: String, root: String, revisions: BTreeMap<String, String> },
@@ -9478,6 +9483,10 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
     tauri::async_runtime::spawn_blocking(move || {
         let manager = default_skills_manager();
         let result = match action {
+            SkillVersionAction::Backup { id, root, revision } => manager.backup_local_version(&id, &root, &revision),
+            SkillVersionAction::RestoreTo { backup, root, revision } => manager.restore_skill_backup_to(&backup, &root, revision.as_deref()),
+            SkillVersionAction::Unify { id, root, revisions } => manager.unify_local_versions(&id, &root, revisions),
+            SkillVersionAction::Separate { id, revisions } => manager.separate_local_versions(&id, revisions),
             SkillVersionAction::Archive { id, root, revision } => manager.archive_local_version(&id, &root, &revision),
             SkillVersionAction::Enable { id, root, revision, agent } => manager.enable_local_version(&id, &root, &revision, &agent),
             SkillVersionAction::Reconcile { id, root, revisions } => manager.reconcile_managed_versions(&id, &root, revisions),
@@ -9785,6 +9794,7 @@ fn skills_payload(
         repo_errors,
         skills_dir: manager.source_dir().to_string_lossy().to_string(),
         codex_skills_dir: manager.linked_dir().to_string_lossy().to_string(),
+        shared_skills_dir: manager.shared_skills_dir().map(Path::to_path_buf),
         agent_skills_dirs: manager
             .agent_dirs()
             .iter()
