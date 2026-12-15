@@ -926,6 +926,43 @@ async fn handle_gemini_models(
     Ok(())
 }
 
+/// DSH 的 Chat 请求不一定带会话 ID。只用到第一条用户消息为止的前缀做缓存路由，
+/// 后续追加的工具结果和追问不影响它。没有用户消息时不能把公共系统提示当作会话。
+fn dsh_chat_cache_session(
+    agent: &ToolId,
+    dialect: &Dialect,
+    headers: &str,
+    request: &Value,
+    session: Option<&str>,
+) -> Option<String> {
+    if agent.as_str() != "dsh" || !matches!(dialect, Dialect::Chat { .. }) {
+        return None;
+    }
+    for name in ["thread-id", "session-id", "x-dsh-session-id", "x-thread-id"] {
+        if let Some(id) = header_value_from_headers(headers, name) {
+            return Some(id);
+        }
+    }
+    for object in [request, &request["metadata"]] {
+        for key in [
+            "thread_id", "threadId", "session_id", "sessionId", "conversation_id", "conversationId",
+        ] {
+            if let Some(id) = object[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    if let Some(id) = session.map(str::trim).filter(|id| !id.is_empty()) {
+        return Some(id.to_string());
+    }
+    let messages = request.get("messages")?.as_array()?;
+    crate::gateway::chatgpt_backend::conversation_key("dsh:chat:", messages)
+}
+
 /// 对话入口：Claude Code 与通用 Agent 的 Anthropic Messages、通用 Agent 的 Chat Completions 和 Gemini。
 #[allow(clippy::too_many_arguments)]
 async fn handle_claude_messages(
@@ -1002,11 +1039,13 @@ async fn handle_claude_messages(
     request_log.set_agent(&agent);
     let live_request_id = request_log.entry.id.clone();
 
+    let cache_session =
+        dsh_chat_cache_session(&agent, &dialect, headers, &request, session.as_deref());
     let plan = match route::resolve_plan_for_request(
         gateway,
         &agent,
         &client_model,
-        session.as_deref(),
+        cache_session.as_deref().or(session.as_deref()),
         &request,
     ) {
         Ok(plan) => plan,
@@ -1030,7 +1069,7 @@ async fn handle_claude_messages(
         }
     };
     let input_estimate = dialect.estimate_input_tokens(&request);
-    let outcome = pipeline::open(
+    let outcome = pipeline::open_with_cache_session(
         &settings,
         &plan,
         GatewayRequest {
@@ -1055,6 +1094,7 @@ async fn handle_claude_messages(
             client: Some(&*stream),
             queue_timeout: key_pool::LIMIT_QUEUE_TIMEOUT,
         },
+        cache_session.as_deref(),
     )
     .await;
     let outcome = match outcome {
@@ -1784,6 +1824,123 @@ mod tests {
     use super::*;
     use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn dsh_chat_cache_scopes_fallback_to_the_conversation_prefix() {
+        let dsh = ToolId::parse("dsh");
+        let chat = Dialect::Chat {
+            include_usage: false,
+        };
+        let key = |request: &Value| dsh_chat_cache_session(&dsh, &chat, "", request, None);
+        let mut request = json!({"messages": [{"role":"system","content":"rules"}]});
+        assert_eq!(key(&request), None);
+        request["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"first task"}));
+        let first = key(&request).unwrap();
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":"follow up"}),
+        ]);
+        assert_eq!(key(&request).as_deref(), Some(first.as_str()));
+        request["messages"][1]["content"] = json!("different task");
+        assert_ne!(key(&request).unwrap(), first);
+        request["metadata"] = json!({"sessionId":"real-session"});
+        assert_eq!(key(&request).as_deref(), Some("real-session"));
+        assert_eq!(
+            dsh_chat_cache_session(&dsh, &Dialect::Anthropic, "", &request, None),
+            None
+        );
+        assert_eq!(
+            dsh_chat_cache_session(&ToolId::parse("pi"), &chat, "", &request, None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_reaches_pure_api_responses() {
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"resp_1","object":"response","model":"m","status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "dsh-cache".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{}/v1", upstream.uri()),
+                api_key: "mock".into(),
+                model_list: "m".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.bindings.insert(
+            "dsh".into(),
+            AgentBinding {
+                enabled: true,
+                model: "m".into(),
+                ..Default::default()
+            },
+        );
+        for (header, key) in [
+            ("", None),
+            ("Session-Id: explicit", None),
+            ("Thread-Id: thread", Some("client-key")),
+        ] {
+            let mut body = json!({"model":"m","messages":[{"role":"user","content":"first task"}]});
+            if let Some(key) = key {
+                body["prompt_cache_key"] = json!(key);
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            handle_claude_messages(
+                &mut server,
+                &gateway,
+                ToolId::parse("dsh"),
+                Dialect::Chat {
+                    include_usage: false,
+                },
+                "POST",
+                "/gw/dsh/v1/chat/completions",
+                &format!("POST / HTTP/1.1\r\n{header}\r\n"),
+                &serde_json::to_vec(&body).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = requests[0].body_json::<Value>().unwrap();
+        let generated = first["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(generated.len(), 36);
+        for (request, session, cache) in [
+            (&requests[0], generated, generated),
+            (&requests[1], "explicit", "explicit"),
+            (&requests[2], "thread", "client-key"),
+        ] {
+            assert_eq!(request.headers["session-id"], session);
+            assert_eq!(request.headers["thread-id"], session);
+            assert_eq!(
+                request.body_json::<Value>().unwrap()["prompt_cache_key"],
+                cache
+            );
+        }
+    }
 
     async fn models_response(gateway: &GatewaySettings, agent: &ToolId, gemini: bool) -> Value {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

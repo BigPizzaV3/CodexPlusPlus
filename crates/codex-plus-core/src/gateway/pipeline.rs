@@ -124,11 +124,21 @@ pub async fn open(
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
 ) -> anyhow::Result<GatewayOutcome> {
+    open_with_cache_session(settings, plan, request, None).await
+}
+
+/// 缓存路由标识只给普通 Responses 上游，不能作为客户端身份传给其他候选。
+pub(super) async fn open_with_cache_session(
+    settings: &BackendSettings,
+    plan: &RoutePlan,
+    request: GatewayRequest<'_>,
+    cache_session: Option<&str>,
+) -> anyhow::Result<GatewayOutcome> {
     if let Some(id) = request.live_request_id {
         crate::request_log::update_running_context(id, &request.responses_body);
     }
     let mut recorder = RouteRecorder::new(plan, request.live_request_id);
-    let mut result = open_candidates(settings, plan, request, &mut recorder).await;
+    let mut result = open_candidates(settings, plan, request, &mut recorder, cache_session).await;
     if let Ok(outcome) = &mut result
         && let GatewayUpstream::Pipeline(response) = &mut outcome.upstream
         && let Some(ready) = response.websocket.as_mut()
@@ -149,6 +159,7 @@ async fn open_candidates(
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
     recorder: &mut RouteRecorder,
+    cache_session: Option<&str>,
 ) -> anyhow::Result<GatewayOutcome> {
     let mut trace = RequestTrace {
         model: plan.source_model.clone(),
@@ -316,7 +327,9 @@ async fn open_candidates(
                             trace.wire_api = "AnthropicMessages".to_string();
                             attempt_native(candidate, passthrough, &request).await
                         }
-                        None => attempt_pipeline(settings, candidate, &request, has_more).await,
+                        None => {
+                            attempt_pipeline(settings, candidate, &request, has_more, cache_session).await
+                        }
                     }
                 } => res,
                 _ = client_gone(request.client) => {
@@ -845,6 +858,7 @@ async fn attempt_pipeline(
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
     has_more: bool,
+    cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
     if candidate.relay.protocol == RelayProtocol::Responses {
@@ -914,9 +928,10 @@ async fn attempt_pipeline(
             .to_string();
     }
     // ChatGPT API（用 ChatGPT 登录）：直接发 api.openai.com，保留 Agent 自己的指令。
-    let chatgpt_api = !chatgpt
-        && crate::gateway::accounts::relay_account_kind(&candidate.relay).as_deref()
-            == Some("chatgpt-api");
+    let account_kind = (!chatgpt)
+        .then(|| crate::gateway::accounts::relay_account_kind(&candidate.relay))
+        .flatten();
+    let chatgpt_api = account_kind.as_deref() == Some("chatgpt-api");
     if chatgpt_api {
         body["model"] = Value::String(candidate.upstream_model.clone());
         if shaping {
@@ -931,7 +946,7 @@ async fn attempt_pipeline(
             .unwrap_or_default()
             .to_string();
     }
-    // 后端按 session-id / thread-id 找会话的缓存，键取自 prompt_cache_key。
+    // 混合协议的模型组里，只有实际选中的普通 Responses 候选需要补缓存键。
     let session_headers = if (chatgpt || chatgpt_api) && !cache_key.is_empty() {
         ProxySessionHeaders {
             session_id: Some(cache_key.as_str()),
@@ -939,6 +954,23 @@ async fn attempt_pipeline(
             opencode_session: None,
             // ChatGPT 后端的身份头由官方登录通道自己定，不沿用客户端带来的。
             client_identity: &[],
+        }
+    } else if let Some(session) = cache_session
+        && !chatgpt
+        && account_kind.is_none()
+        && relay.relay_mode == crate::settings::RelayMode::PureApi
+        && relay.protocol == RelayProtocol::Responses
+    {
+        if body["prompt_cache_key"]
+            .as_str()
+            .is_none_or(|key| key.trim().is_empty())
+        {
+            body["prompt_cache_key"] = Value::String(session.to_string());
+        }
+        ProxySessionHeaders {
+            session_id: Some(session),
+            thread_id: Some(session),
+            ..request.session_headers
         }
     } else {
         request.session_headers
@@ -1012,7 +1044,7 @@ pub(crate) async fn attempt_once(
             .context("读取本地服务额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false).await {
+    let upstream = match attempt_pipeline(settings, candidate, request, false, None).await {
         Ok(Attempt::Success(upstream)) => (upstream, None),
         Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
         Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
