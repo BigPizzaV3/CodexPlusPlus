@@ -680,6 +680,38 @@ async fn community_listing_honours_blocked_and_curated_repos_and_flags_impostors
     assert!(ids(&store.list_filtered(&endpoints, &manager, false, &curated).await).is_empty());
 }
 
+#[tokio::test]
+async fn recent_publication_overlays_stale_market_entries_only_for_the_same_repo() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_listing(&server, 2).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let first = store.list(&endpoints, &manager, false).await;
+    let at = first["fetchedAt"].as_u64().unwrap();
+    let publish = |repo: &str, version: &str, time: u64| {
+        std::fs::write(root.path().join("extension_publish.json"), json!({
+            "word-count": {"repo":repo, "version":version, "publishedAt":time, "name":"New",
+                "preview":"", "screenshots":["https://raw.githubusercontent.com/alice/codexpp-word-count/v1.2.0/demo.png"]}
+        }).to_string()).unwrap();
+    };
+    let repo = "Alice/codexpp-word-count";
+    for (source, version, time) in [("bob/fork", "2.0.0", at), (repo, "1.0.0", at), (repo, "2.0.0", at - 601)] {
+        publish(source, version, time);
+        assert_eq!(store.list(&endpoints, &manager, false).await["entries"], first["entries"]);
+    }
+    publish(repo, "1.2.0", at);
+    for force in [false, true] {
+        let list = store.list(&endpoints, &manager, force).await;
+        let item = &list["entries"][0];
+        assert_eq!(item["version"], "1.2.0");
+        assert_eq!(item["name"], "New");
+        assert_eq!(item["preview"], item["screenshots"][0]);
+        assert!(item["installed"].is_null());
+    }
+}
+
 #[test]
 fn self_proclaimed_official_entries_are_flagged() {
     let repo = SearchRepo {
