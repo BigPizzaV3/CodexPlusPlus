@@ -815,8 +815,8 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "agent_pet_whale_image": return "" as T;
     case "agent_pet_image": return agentPetPreviewImage(String(args.image ?? ""), String(args.customImageUrl ?? "")) as T;
     case "lookup_model_prices": return ok({ source: "models.dev", fetchedAtMs: Date.now(), prices: ((args.models as string[]) ?? []).map((model) => ({ model, price: { providerId: "anthropic", providerName: "Anthropic", modelId: model, currency: "USD", input: 3, cachedInput: 0.3, output: 15, context: 200000 } })) }) as T;
-    case "list_installed_skills":
-    case "refresh_skill_catalog": return demoSkills as T;
+    case "list_installed_skills": return demoSkills as T;
+    case "refresh_skill_catalog": return { ...demoSkills, catalog: demoSkills.skills.filter(skill => !skill.installed) } as T;
     case "refresh_plugin_market": return demoPluginMarket as T;
     case "list_management_agents": return [
       { id: "codex", name: "Codex", installed: true, skills: "~/.codex/skills", mcp: "~/.codex/config.toml" },

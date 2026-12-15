@@ -8849,11 +8849,20 @@ pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
     }
 }
 
-/// 拉取所有启用仓库的 skill 清单，合并本地安装/启用状态后返回。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCatalogPayload {
+    pub catalog: Vec<codex_plus_core::skills::RemoteSkill>,
+    pub repos: Vec<codex_plus_core::skills::SkillRepo>,
+    pub repo_errors: Vec<String>,
+    pub repo_counts: std::collections::BTreeMap<String, usize>,
+}
+
+/// 发现只发布仓库快照，不重新扫描本地安装和备份，也不携带可能过期的开关状态。
 ///
 /// 单个仓库失败（限流、网络、仓库删了）不影响其它仓库，错误单独收集回前端。
 #[tauri::command]
-pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, String> {
+pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillCatalogPayload>, String> {
     let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let repos = manager.list_repos();
     let mut repo_errors = Vec::new();
@@ -8905,7 +8914,18 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, Str
         format!("Skills 列表已刷新，{} 个仓库拉取失败。", repo_errors.len())
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = skills_payload(&manager, Some(&all_cached_repo_skills()), repo_errors);
+        let repos = manager.list_repos();
+        let cache = repo_skill_cache().lock().expect("Skill 仓库缓存锁异常");
+        let mut catalog = Vec::new();
+        let mut repo_counts = std::collections::BTreeMap::new();
+        for repo in &repos {
+            let key = repo.key();
+            if let Some(skills) = cache.entries.get(&key) {
+                repo_counts.insert(key, skills.len());
+                catalog.extend(skills.values().cloned());
+            }
+        }
+        let payload = SkillCatalogPayload { catalog, repos, repo_errors, repo_counts };
         if payload.repo_errors.is_empty() {
             ok(&message, payload)
         } else {

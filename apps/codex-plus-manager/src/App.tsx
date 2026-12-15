@@ -3919,6 +3919,11 @@ export function App() {
     });
     return () => { active = false; };
   }, [managingAgents]);
+  useEffect(() => {
+    if (route !== "context") return;
+    void import("./SkillsPage").then(page => page.preloadSkillOverview())
+      .catch(error => console.warn("预读本地 Skills 失败", error));
+  }, [route]);
   // Grok 的会话页签仍跟随本地服务；MCP 和 Skills 使用各自的列设置。
   const grokVisible = Boolean(gatewaySnapshot.payload?.agents?.some((item) => item.agent === "grok" && item.enabled));
 

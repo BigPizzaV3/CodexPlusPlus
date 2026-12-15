@@ -51,7 +51,8 @@ async function fixture(browser: any, initialSkills?: any[]) {
     w.fixtureInvoke = async (command: string, args: any = {}) => {
       w.fixture.calls.push({ command, args });
       const snapshot = () => ({ status: "ok", message: "ok", inventoryOk: true, agentSkillsDirs: { claude: "/home/claude/skills", grok: "/home/grok/skills" }, skills: structuredClone(w.fixture.skills), repos: [], repositorySkills: [], repoCounts: {}, repoErrors: [], skillsDir: "", codexSkillsDir: "" });
-      if (command === "list_installed_skills" || command === "refresh_skill_catalog") return snapshot();
+      if (command === "list_installed_skills") return snapshot();
+      if (command === "refresh_skill_catalog") return { ...snapshot(), catalog: [] };
       if (command === "import_ccs_skills") {
         w.fixture.skills.push({ id: "gamma", name: "gamma", description: "", repoKey: "cc-switch", installed: true, enabled: false, bundled: false, updateAvailable: false, agents: [], managed: true });
         return snapshot();

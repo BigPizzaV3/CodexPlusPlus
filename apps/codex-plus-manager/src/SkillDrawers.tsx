@@ -19,6 +19,7 @@ export type SkillLocation = { manifestPath: string; rootKind: string; managed: b
   associationPath?: string | null; repoKey?: string; repoPath?: string; contentHash?: string; remoteHash?: string; updateAvailable?: boolean; updateOwner?: string };
 export type SkillMatchContext = { agentLabel?: string; currentRepoKey?: string; currentRepoPath?: string };
 export type Skill = { id: string; name: string; description: string; repoKey: string; repoPath?: string; displayGroupRepoKey?: string | null; installed: boolean; enabled: boolean; bundled: boolean; updateAvailable: boolean;
+  contentHash?: string; remoteHash?: string;
   /** 已经启用到哪些 Agent（codex / claude / grok）。 */
   agents?: string[];
   /** Codex++ 的受控源里有它；只在某个 Agent 自己目录里的 Skill 为 false。 */
@@ -32,14 +33,14 @@ export type Skill = { id: string; name: string; description: string; repoKey: st
   updateOwner?: string;
   instanceKey?: string;
   conflict?: string | null;
-  conflictKind?: "independent" | "equal-independent" | "managed-modified" | null;
+  conflictKind?: "independent" | "equal-independent" | "managed-modified" | "different-copies" | null;
   safeDisableAgents?: string[];
   safeToggleAgents?: string[];
   locations?: SkillLocation[];
   displayInstances?: Skill[] };
 export type Repo = { owner: string; name: string; branch: string; subdir: string; enabled: boolean };
 export type SkillBackup = { id: string; skillId: string; name: string; backedUpAt: string; backupPath?: string | null; restorePath?: string | null; purpose?: string | null; missing?: boolean; restoreBlockedReason?: string | null; deleteWarning?: string | null };
-export type SkillPayload = Result & { skills: Skill[]; inventoryOk: boolean; repos: Repo[]; repositorySkills: Skill[]; repoCounts: Record<string, number>; repoErrors: string[]; skillsDir: string; codexSkillsDir: string; agentSkillsDirs?: Record<string, string>; backups?: SkillBackup[]; backupsOk: boolean };
+export type SkillPayload = Result & { skills: Skill[]; inventoryOk: boolean; overviewOnly?: boolean; scopedId?: string; repos: Repo[]; repositorySkills: Skill[]; repoCounts: Record<string, number>; repoErrors: string[]; skillsDir: string; codexSkillsDir: string; sharedSkillsDir?: string; agentSkillsDirs?: Record<string, string>; backups?: SkillBackup[]; backupsOk: boolean };
 export type RepoInspection = Result & { repo: Repo; skills: Skill[]; skillCount: number };
 export type SourceApplyResult = SkillPayload & { applied: Array<{ localId: string; fromRepoKey: string; toRepoKey: string; localPath?: string | null }> };
 export type SkillBundleImportResult = SkillPayload & { bundle?: { groups: string[]; skills: SkillBundleSkill[] } };

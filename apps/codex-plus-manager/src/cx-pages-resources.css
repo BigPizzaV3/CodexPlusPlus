@@ -611,6 +611,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .cx-skill-group-toggle {
   display: inline-flex;
+  flex-wrap: wrap;
   min-width: 0;
   flex: 1 1 auto;
   align-items: baseline;
@@ -659,6 +660,11 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   flex: none;
 }
 
+:root .shell .cx-skill-row .cx-row-title {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
 :root .shell .cx-skill-row .cx-skill-source {
   overflow: hidden;
   max-width: 220px;
@@ -696,6 +702,20 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   height: 30px;
   padding: 0 10px;
   font-size: 12.5px;
+  white-space: nowrap;
+}
+
+:root .shell .mg-skills-page .cx-filters {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  :root .shell .mg-skills-page .cx-filters-trailing .cx-skill-match {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  :root .shell .mg-skills-page .cx-skill-match span { display: none; }
 }
 
 /* ── 会话 ────────────────────────────────────────────────────── */
