@@ -3830,7 +3830,7 @@
       }
       // 侧栏收起时原生侧栏能悬浮在页面之上（10-style.js），点里面的入口同样是去原生页面。
       const nativeSidebarItem = target?.closest("[data-sidebar-navigation-root] :is(button, a)");
-      if (!target?.closest(selectors.sidebarThread) && !(nativeSidebarItem && !nativeSidebarItem.closest(`#${codexPlusSidebarNavId}`))) return;
+      if (!target?.closest(selectors.sidebarThread) && !(nativeSidebarItem && !nativeSidebarItem.closest(`#${codexPlusSidebarNavId}, [data-codex-plus-ext-rail]`))) return;
       // Let Codex's own click handler update its route before removing our page.
       closeCodexPlusPageAfterNativeNavigation();
     };
@@ -3862,7 +3862,7 @@
       navigation.dataset.codexPlusSidebarNavigationListener = "true";
       navigation.addEventListener("click", (event) => {
         const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-        if (target?.closest(`#${codexPlusSidebarNavId}`)) return;
+        if (target?.closest(`#${codexPlusSidebarNavId}, [data-codex-plus-ext-rail]`)) return;
         if (target?.closest("button, a")) closeCodexPlusPageAfterNativeNavigation();
       }, true);
     }
@@ -3907,11 +3907,15 @@
 
   function removeCodexPlusRailNavigation() {
     [codexPlusRailNavId, codexPlusRailProviderId, codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId, codexPlusRailExtensionsId, codexPlusRailSponsorId, codexPlusRailPluginMarketId].forEach((id) => document.getElementById(id)?.remove());
+    document.querySelectorAll("[data-codex-plus-ext-rail]").forEach((node) => {
+      if (node.getAttribute("data-codex-plus-ext-sidebar-nav") !== "true") node.remove();
+    });
   }
 
   function detachCodexPlusSidebarNavigation() {
     document.getElementById(codexPlusSidebarNavId)?.remove();
     document.getElementById(codexPlusSidebarPluginMarketId)?.remove();
+    document.querySelectorAll('[data-codex-plus-ext-sidebar-nav="true"]').forEach((node) => node.remove());
   }
 
   /**

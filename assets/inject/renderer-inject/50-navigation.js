@@ -18,6 +18,11 @@
     }
     removeCodexPlusRailNavigation();
     installCodexPlusSidebarNavigation();
+    // 宽侧栏（无 nav[data-app-navigation-rail]）下同样补画第三方 registerPage / navEntry 入口，
+    // 并在重建后恢复当前活跃拓展页面的选中态（#3740）。
+    refreshCodexPlusRailNavigation();
+    const entry = codexPlusActiveEntry();
+    if (entry && entry.startsWith("ext:")) setCodexPlusExtensionNavActive(entry.slice(4));
   }
 
   const codexPluginRemoteOnlyMarketplaceKinds = new Set(["created-by-me-remote", "shared-with-me"]);

@@ -170,14 +170,13 @@
   }
 
   /**
-   * 图标栏上的拓展入口。
+   * 图标栏或宽侧栏上的拓展入口。
    *
-   * 与内置的三个入口并列插在 primary 锚点之后。内置项由
-   * installCodexPlusRailNavigation 负责，这里只补第三方项，靠 id 幂等。
+   * 优先挂在图标栏（nav[data-app-navigation-rail]）内置入口之后；当客户端使用无图标栏的
+   * 宽侧栏布局（#3740）时，回退挂在 #codex-plus-sidebar-nav 之后，复用同一套注册表与幂等清理逻辑。
    */
   function refreshCodexPlusRailNavigation() {
     const rail = document.querySelector(codexPlusRailSelector);
-    if (!rail) return false;
     const entries = codexPlusExtensionItems(codexPlusRegistry.navEntries);
     // 注意值域：属性里存的是注册表 id，所以这里也必须用注册表 id 比对。
     // 若拿元素 id（codex-plus-ext-rail-xxx）去比，两边永远不等，每次刷新都会把
@@ -188,6 +187,73 @@
     document.querySelectorAll(`[${codexPlusExtensionRailAttribute}]`).forEach((node) => {
       if (!liveIds.has(node.getAttribute(codexPlusExtensionRailAttribute) || "")) node.remove();
     });
+    const activateExtensionNavEntry = (entry, elementId) => {
+      // 注册时若带了 pageId 就打开对应页面；否则交给拓展自己的 onActivate。
+      if (entry.pageId && codexPlusRegistry.pages.has(entry.pageId)) {
+        entry.navId = elementId;
+        openCodexPlusExtensionPage(entry.pageId);
+      } else if (typeof entry.onActivate === "function") {
+        runCodexPlusExtensionCallback(entry.scriptKey, "navEntry.onActivate", () => entry.onActivate());
+      }
+    };
+    if (!rail) {
+      document.querySelectorAll(`[${codexPlusExtensionRailAttribute}]`).forEach((node) => {
+        if (node.getAttribute("data-codex-plus-ext-sidebar-nav") !== "true") node.remove();
+      });
+      if (!entries.length) return false;
+      const sidebarNav = document.getElementById(codexPlusSidebarNavId);
+      const host = sidebarNav?.parentElement || null;
+      if (!sidebarNav || !host) return false;
+      const templateButton = sidebarNav.querySelector("button");
+      let cursor = sidebarNav;
+      entries.forEach((entry) => {
+        const elementId = codexPlusExtensionRailElementId(entry);
+        let wrapper = document.getElementById(elementId);
+        const reusable = wrapper
+          && wrapper.parentElement === host
+          && wrapper.getAttribute("data-codex-plus-ext-sidebar-nav") === "true"
+          && (typeof codexPlusNavEntryReusable !== "function" || codexPlusNavEntryReusable(wrapper));
+        if (!reusable) {
+          wrapper?.remove();
+          wrapper = document.createElement("div");
+          wrapper.id = elementId;
+          wrapper.__codexPlusGeneration = codexPlusBackendGeneration;
+          wrapper.setAttribute(codexPlusExtensionRailAttribute, entry.id);
+          wrapper.setAttribute("data-codex-plus-ext-sidebar-nav", "true");
+          const button = (templateButton || document.createElement("button")).cloneNode(true);
+          if (!(button instanceof HTMLElement)) return;
+          if (!button.className) button.className = "h-token-nav-row w-full flex items-center gap-2 px-3 py-2 text-sm";
+          button.type = "button";
+          button.removeAttribute("data-state");
+          button.removeAttribute("data-sidebar-destination");
+          button.removeAttribute("aria-current");
+          button.removeAttribute("data-active");
+          button.removeAttribute("data-selected");
+          button.removeAttribute("disabled");
+          button.removeAttribute("aria-disabled");
+          const label = entry.label || entry.id;
+          button.setAttribute("aria-label", label);
+          button.textContent = "";
+          button.innerHTML = `<span class="codex-plus-sidebar-nav-icon" aria-hidden="true">${codexPlusExtensionIconMarkup(entry)}</span><span class="truncate">${escapeHtml(label)}</span>`;
+          button.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            activateExtensionNavEntry(entry, elementId);
+          }, true);
+          wrapper.appendChild(button);
+          markCodexPlusExtensionNode(wrapper, entry.scriptKey);
+          markCodexPlusExtensionNode(button, entry.scriptKey);
+        }
+        if (cursor?.nextSibling) {
+          if (cursor.nextSibling !== wrapper) host.insertBefore(wrapper, cursor.nextSibling);
+        } else if (cursor) {
+          host.appendChild(wrapper);
+        }
+        cursor = wrapper;
+      });
+      return true;
+    }
+    document.querySelectorAll('[data-codex-plus-ext-sidebar-nav="true"]').forEach((node) => node.remove());
     if (!entries.length) return false;
     const anchor = codexPlusRailPrimaryAnchor(rail);
     const host = anchor?.parentElement || rail;
@@ -201,7 +267,7 @@
     entries.forEach((entry) => {
       const elementId = codexPlusExtensionRailElementId(entry);
       let wrapper = document.getElementById(elementId);
-      if (!wrapper || wrapper.parentElement !== host) {
+      if (!wrapper || wrapper.parentElement !== host || wrapper.getAttribute("data-codex-plus-ext-sidebar-nav") === "true") {
         wrapper?.remove();
         wrapper = createCodexPlusRailButton({
           id: elementId,
@@ -209,18 +275,7 @@
           label: entry.label || entry.id,
           iconMarkup: codexPlusExtensionIconMarkup(entry),
           withStatus: false,
-          onActivate: () => {
-            // 注册时若带了 pageId 就打开对应页面；否则交给拓展自己的 onActivate。
-            const navigate = () => {
-              if (entry.pageId && codexPlusRegistry.pages.has(entry.pageId)) {
-                entry.navId = elementId;
-                openCodexPlusExtensionPage(entry.pageId);
-              } else if (typeof entry.onActivate === "function") {
-                runCodexPlusExtensionCallback(entry.scriptKey, "navEntry.onActivate", () => entry.onActivate());
-              }
-            };
-            navigate();
-          },
+          onActivate: () => activateExtensionNavEntry(entry, elementId),
         });
         if (!wrapper) return;
         // 这个属性是 dispose 后清理 DOM 的唯一线索，必须写。只靠
