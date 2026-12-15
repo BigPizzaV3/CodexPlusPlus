@@ -238,6 +238,7 @@ impl SkillsManager {
         let (scope, generation, repo_generation, installed, repo, instance_target, instance_record) = {
             let coordination = skills_coordination();
             let state = self.load_state_checked_unlocked()?;
+            self.ensure_unified_versions_current(id, &state)?;
             let instance_record = if let Some(path) = local_path {
                 let path = path.canonicalize().context("所选 Skill 原件不存在")?;
                 let record = state.instance_record(id, &path).cloned();
@@ -351,6 +352,7 @@ impl SkillsManager {
     }
 
     fn check_in_place_contents(&self, update: &InPlaceUpdate) -> anyhow::Result<()> {
+        self.ensure_unified_versions_current(&update.installed.id, &self.load_state_checked_unlocked()?)?;
         let original = update.installed.original_dir.as_ref().context("Skill 原目录缺失")?;
         let (paths, conflicts, followed_paths, skipped_paths) = self.in_place_update_paths(&update.installed.id, original, update.instance_target.as_ref(), update.instance_record.as_ref())?;
         let expected_conflicts: Vec<_> = update.conflicts.iter()
@@ -475,19 +477,23 @@ impl SkillsManager {
                     });
                     backup_ids.push(backup_id);
                 }
+                let snapshots = update.paths.iter().map(|path| {
+                    Ok(SkillPublishedSnapshot {
+                        path: path.path.clone(),
+                        identity: skill_path_identity(&path.path)?,
+                        digest: skill_directory_digest(&path.path)?.context("更新后的 Skill 目录不存在")?,
+                    })
+                }).collect::<anyhow::Result<Vec<_>>>()?;
+                if let Some(baseline) = state.unified_baselines.get_mut(id) {
+                    *baseline = format!("{:x?}", snapshots[0].digest);
+                }
                 state.update_backup_groups.insert(uuid::Uuid::new_v4().to_string(),
                     SkillUpdateBackupGroup {
                         installed: update.installed.clone(),
                         backup_ids,
                         partially_deleted: false,
                         instance_path: update.instance_record.as_ref().map(|record| record.target.path.clone()),
-                        published: update.paths.iter().map(|path| {
-                            Ok(SkillPublishedSnapshot {
-                                path: path.path.clone(),
-                                identity: skill_path_identity(&path.path)?,
-                                digest: skill_directory_digest(&path.path)?.context("更新后的 Skill 目录不存在")?,
-                            })
-                        }).collect::<anyhow::Result<_>>()?,
+                        published: snapshots,
                     });
                 let mirror = update.instance_record.as_ref().is_none_or(|record|
                     state.instance_targets.get(id) == Some(&record.target));

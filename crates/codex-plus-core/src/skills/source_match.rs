@@ -394,6 +394,7 @@ impl SkillsManager {
         let (scope, skill_generation, repo_generation, installed, instance_target, instance_records, managed_source) = {
             let coordination = skills_coordination();
             let state = self.load_state_checked_unlocked()?;
+            self.ensure_unified_versions_current(id, &state)?;
             anyhow::ensure!(state.repos.contains(repo), "仓库配置已变化，请重新匹配");
             let scope = self.coordination_scope();
             let skill_generation = coordination.mutation_generation(&scope, id);
@@ -780,7 +781,7 @@ impl SkillsManager {
                         .into_iter().flat_map(|records| records.values())
                         .filter(|record| record.target.path.canonicalize().ok().as_ref() != Some(&canonical))
                         .any(|record| record.managed_copies.iter().any(|copy| copy.path == candidate));
-                    if recorded_original {
+                    if recorded_original && !state.independent_ids.contains(&selection.local_id) {
                         let source = self.source_dir.join(&selection.local_id);
                         if !tracked_by_other(&source) && source.is_dir() && !source.is_symlink()
                             && skill_directory_digest(&source)? == snapshot.selected_digest
@@ -820,6 +821,15 @@ impl SkillsManager {
                         state.instance_targets.insert(selection.local_id.clone(), target);
                     }
                 } else {
+                    // 批量匹配未传 local_path，已统一管理的唯一原件仍按位置记录读取更新来源。
+                    if state.unified_baselines.contains_key(&selection.local_id) {
+                        let target = state.instance_targets.get(&selection.local_id).context("统一管理的原件不存在")?;
+                        let record = state.instance_records.get_mut(&selection.local_id)
+                            .and_then(|records| records.get_mut(&target.path)).context("统一管理的安装记录不存在")?;
+                        anyhow::ensure!(record.target == *target && skill_path_identity(&target.path)? == target.identity,
+                            "统一管理的原件已变化，请重新匹配");
+                        record.installed = item.clone();
+                    }
                     state.installed.insert(selection.local_id.clone(), item);
                 }
                 self.save_state_unlocked(&state)?;
