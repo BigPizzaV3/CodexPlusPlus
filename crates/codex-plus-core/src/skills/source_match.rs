@@ -117,8 +117,9 @@ fn github_repositories(text: &str) -> BTreeSet<String> {
         let mut parts = rest.split('/');
         let Some(owner) = parts.next() else { continue };
         let Some(repo) = parts.next() else { continue };
-        let repo = repo.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '.')
-            .trim_end_matches(".git");
+        // 仓库根链接常紧跟 Markdown 的右括号、查询串或说明文字。
+        let repo = repo.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'))
+            .next().unwrap().trim_end_matches('.').trim_end_matches(".git");
         let valid = |part: &str| !part.is_empty()
             && part.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
         if valid(owner) && valid(repo) && owner != "." && owner != ".." && repo != "." && repo != ".." {
@@ -155,8 +156,12 @@ fn plausible_match(id: &str, name: &str, remote: &RemoteSkill, local_hash: &str)
     (exact || names.iter().any(|name| !name.is_empty() && targets.contains(name)), exact)
 }
 
-/// 复用远端清单的哈希格式：相对路径与 Git blob ID 的排序列表。
 pub(super) fn local_repository_hash(root: &Path) -> anyhow::Result<String> {
+    Ok(local_repository_snapshot(root)?.0)
+}
+
+/// 复用远端清单的哈希格式，同时保留相对路径，供更新预览列出仅在本地的文件。
+pub(super) fn local_repository_snapshot(root: &Path) -> anyhow::Result<(String, Vec<String>)> {
     fn visit(root: &Path, directory: &Path, files: &mut Vec<(String, String)>) -> anyhow::Result<()> {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
@@ -205,13 +210,13 @@ pub(super) fn local_repository_hash(root: &Path) -> anyhow::Result<String> {
     visit(root, root, &mut files)?;
     files.sort();
     let mut hash = Sha256::new();
-    for (path, blob) in files {
+    for (path, blob) in &files {
         hash.update(path.as_bytes());
         hash.update([0]);
         hash.update(blob.as_bytes());
         hash.update([0]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok((format!("{:x}", hash.finalize()), files.into_iter().map(|(path, _)| path).collect()))
 }
 
 impl SkillsManager {
@@ -394,6 +399,7 @@ impl SkillsManager {
         let (scope, skill_generation, repo_generation, installed, instance_target, instance_records, managed_source) = {
             let coordination = skills_coordination();
             let state = self.load_state_checked_unlocked()?;
+            self.ensure_unified_versions_current(id, &state)?;
             anyhow::ensure!(state.repos.contains(repo), "仓库配置已变化，请重新匹配");
             let scope = self.coordination_scope();
             let skill_generation = coordination.mutation_generation(&scope, id);
@@ -780,7 +786,7 @@ impl SkillsManager {
                         .into_iter().flat_map(|records| records.values())
                         .filter(|record| record.target.path.canonicalize().ok().as_ref() != Some(&canonical))
                         .any(|record| record.managed_copies.iter().any(|copy| copy.path == candidate));
-                    if recorded_original {
+                    if recorded_original && !state.independent_ids.contains(&selection.local_id) {
                         let source = self.source_dir.join(&selection.local_id);
                         if !tracked_by_other(&source) && source.is_dir() && !source.is_symlink()
                             && skill_directory_digest(&source)? == snapshot.selected_digest
@@ -820,6 +826,15 @@ impl SkillsManager {
                         state.instance_targets.insert(selection.local_id.clone(), target);
                     }
                 } else {
+                    // 批量匹配未传 local_path，已统一管理的唯一原件仍按位置记录读取更新来源。
+                    if state.unified_baselines.contains_key(&selection.local_id) {
+                        let target = state.instance_targets.get(&selection.local_id).context("统一管理的原件不存在")?;
+                        let record = state.instance_records.get_mut(&selection.local_id)
+                            .and_then(|records| records.get_mut(&target.path)).context("统一管理的安装记录不存在")?;
+                        anyhow::ensure!(record.target == *target && skill_path_identity(&target.path)? == target.identity,
+                            "统一管理的原件已变化，请重新匹配");
+                        record.installed = item.clone();
+                    }
                     state.installed.insert(selection.local_id.clone(), item);
                 }
                 self.save_state_unlocked(&state)?;
@@ -1460,6 +1475,14 @@ mod tests {
         assert!(preview.matches[0].conflict.as_ref().unwrap().contains("多个独立"));
         assert!(manager.apply_repository_matches(&[selection(&preview, &preview.matches[0], false)], &remote)
             .unwrap().applied.is_empty());
+    }
+
+    #[test]
+    fn repository_evidence_keeps_markdown_root_links_with_prose_and_query_strings() {
+        let repos = github_repositories(
+            "See [project](https://github.com/example/project) for more.\nhttps://github.com/org/other.git?ref=main",
+        );
+        assert_eq!(repos, BTreeSet::from(["example/project".into(), "org/other".into()]));
     }
 
     #[test]

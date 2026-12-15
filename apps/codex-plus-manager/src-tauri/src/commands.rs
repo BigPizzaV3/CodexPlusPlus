@@ -1304,6 +1304,9 @@ pub struct ScriptMarketPayload {
 #[serde(rename_all = "camelCase")]
 pub struct SkillsPayload {
     pub skills: Vec<codex_plus_core::skills::SkillEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scoped_id: Option<String>,
+    pub overview_only: bool,
     pub inventory_ok: bool,
     pub repos: Vec<codex_plus_core::skills::SkillRepo>,
     pub repository_skills: Vec<codex_plus_core::skills::SkillEntry>,
@@ -1314,6 +1317,7 @@ pub struct SkillsPayload {
     pub repo_errors: Vec<String>,
     pub skills_dir: String,
     pub codex_skills_dir: String,
+    pub shared_skills_dir: Option<PathBuf>,
     /// Codex 之外各 Agent 的 skills 目录（Agent id → 目录），前端用来标列头的提示。
     pub agent_skills_dirs: std::collections::BTreeMap<String, String>,
 }
@@ -8901,7 +8905,7 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, Str
         format!("Skills 列表已刷新，{} 个仓库拉取失败。", repo_errors.len())
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = skills_payload(&manager, &all_cached_repo_skills(), repo_errors);
+        let payload = skills_payload(&manager, Some(&all_cached_repo_skills()), repo_errors);
         if payload.repo_errors.is_empty() {
             ok(&message, payload)
         } else {
@@ -8912,10 +8916,20 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, Str
 
 /// 只读本地状态，不联网。切到 Skills 页时先用它把已装的列出来。
 #[tauri::command]
-pub async fn list_installed_skills() -> Result<CommandResult<SkillsPayload>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn list_installed_skills(
+    initial_only: Option<bool>,
+    id: Option<String>,
+    include_backups: Option<bool>,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
-        let payload = current_skills_payload(&manager);
+        let payload = if let Some(id) = id.as_deref() {
+            collect_skills_payload(&manager, Some(&all_cached_repo_skills()), Vec::new(), Some(id), include_backups == Some(true))
+        } else if initial_only == Some(true) {
+            skills_payload(&manager, None, Vec::new())
+        } else {
+            current_skills_payload(&manager)
+        };
         Ok(if payload.inventory_ok {
             ok("已加载本地 Skills。", payload)
         } else {
@@ -8954,10 +8968,16 @@ pub async fn find_skill_repository_matches(
     repo_key: String,
     id: Option<String>,
     local_path: Option<String>,
+    just_saved: Option<bool>,
 ) -> CommandResult<codex_plus_core::skills::SkillRepositoryMatchPreview> {
     let result = async {
         let manager = default_skills_manager()?;
-        let skills = resolve_skill_repo_for_operation(&manager, &repo_key).await?;
+        // 新增仓库时已验证并发布过完整目录。只在这一次预览复用，提交关联仍重新验证。
+        let skills = if just_saved == Some(true) {
+            repo_skill_cache_snapshot(&repo_key).skills.into_values().collect()
+        } else {
+            resolve_skill_repo_for_operation(&manager, &repo_key).await?
+        };
         let repo = manager.list_repos().into_iter().find(|repo| repo.key() == repo_key)
             .ok_or_else(|| anyhow::anyhow!("仓库已不存在"))?;
         tauri::async_runtime::spawn_blocking(move || {
@@ -9098,33 +9118,32 @@ pub async fn preview_skill_in_place_update(
     local_path: Option<String>,
 ) -> CommandResult<codex_plus_core::skills::SkillInPlaceUpdatePreview> {
     let result = async {
-        let manager = default_skills_manager()?;
-        let inventory = manager.try_local_inventory()?;
-        let repo_path = if let Some(path) = local_path.as_deref() {
-            let path = std::path::Path::new(path);
-            inventory.iter().filter(|skill| skill.id == id).find_map(|skill| {
-                skill.locations.iter()
-                    .find(|location| location.original_path.as_deref() == Some(path) && location.repo_key == repo_key)
-                    .map(|location| location.repo_path.clone())
-                    .or_else(|| (skill.original_dir.as_deref() == Some(path) && skill.repo_key == repo_key)
-                        .then(|| skill.repo_path.clone()))
-            })
-        } else {
-            inventory.iter().find(|skill| skill.id == id && skill.repo_key == repo_key)
-                .map(|skill| skill.repo_path.clone())
-        }.ok_or_else(|| anyhow::anyhow!("未找到指定位置已关联的 Skill"))?;
-        let remote = resolve_skill_repo_for_operation(&manager, &repo_key).await?
-            .into_iter().find(|skill| skill.repo_path == repo_path)
-            .ok_or_else(|| anyhow::anyhow!("仓库中已找不到该 Skill 路径"))?;
-        let repo = manager.list_repos().into_iter().find(|repo| repo.key() == repo_key)
-            .ok_or_else(|| anyhow::anyhow!("仓库已不存在"))?;
-        let zip = codex_plus_core::skills::download_repo_zip(&repo).await?;
-        match local_path.as_deref() {
-            Some(path) => manager.preview_skill_in_place_update_for_instance(
-                &id, std::path::Path::new(path), remote, zip,
-            ),
-            None => manager.preview_skill_in_place_update(&id, remote, zip),
-        }
+        let (manager, id, local_path, repo_path, guard, snapshot) = tauri::async_runtime::spawn_blocking(move || {
+            let manager = default_skills_manager()?;
+            let local_path = local_path.map(PathBuf::from);
+            let repo_path = manager.in_place_update_repo_path(&id, local_path.as_deref(), &repo_key)?;
+            let _coordination = skills_repo_coordination();
+            let guard = manager.capture_repo_guard(&repo_key)?;
+            let normalized = codex_plus_core::skills::normalize_repo(guard.repo.clone())?;
+            anyhow::ensure!(normalized.key() == repo_key, "仓库配置已变化，请先重新检查仓库");
+            Ok::<_, anyhow::Error>((manager, id, local_path, repo_path, guard, repo_skill_cache_snapshot(&repo_key)))
+        }).await??;
+        // 预览本就需要压缩包；直接从同一份内容读取目录与版本，避免先查整棵树、再抓取逐个清单。
+        let zip = codex_plus_core::skills::download_repo_zip(&guard.repo).await?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let skills = codex_plus_core::skills::parse_skills_from_zip(&guard.repo, &zip, &snapshot.skills)?;
+            {
+                let _coordination = skills_repo_coordination();
+                anyhow::ensure!(manager.repo_guard_is_current(&guard)?, "仓库在检查期间已改变，请重试");
+                store_repo_skills_if_current(&guard.repo.key(), &skills, &snapshot);
+            }
+            let remote = skills.into_iter().find(|skill| skill.repo_path == repo_path)
+                .ok_or_else(|| anyhow::anyhow!("仓库中已找不到该 Skill 路径"))?;
+            match local_path {
+                Some(path) => manager.preview_skill_in_place_update_for_instance(&id, &path, remote, zip),
+                None => manager.preview_skill_in_place_update(&id, remote, zip),
+            }
+        }).await?
     }.await;
     match result {
         Ok(preview) => ok("请检查原目录及更新版本。", preview),
@@ -9141,26 +9160,39 @@ pub fn discard_skill_in_place_update_preview(preview_id: String) {
 }
 
 #[tauri::command]
-pub async fn execute_skill_in_place_update(preview_id: String) -> CommandResult<SkillsPayload> {
-    let manager = match default_skills_manager() {
-        Ok(manager) => manager,
-        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
-    };
+pub async fn execute_skill_in_place_update(
+    preview_id: String,
+    allow_local_changes: Option<bool>,
+    scoped: Option<bool>,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    static EXECUTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let manager = tauri::async_runtime::spawn_blocking(default_skills_manager)
+        .await.map_err(|error| format!("初始化 Skill 管理器失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+    let mut scoped_id = None;
     let result = async {
-        let expected = manager.in_place_update_preview_remote(&preview_id)?;
+        let permit = EXECUTING.try_acquire().map_err(|_| anyhow::anyhow!("已有 4 个更新在执行，请稍后重试"))?;
+        let worker = manager.clone();
+        let (expected, update) = tauri::async_runtime::spawn_blocking(move ||
+            worker.take_in_place_update_preview(&preview_id)
+        ).await??;
+        if scoped == Some(true) { scoped_id = Some(update.local_id().to_owned()); }
         let observed = resolve_skill_repo_for_operation(&manager, &expected.repo_key).await?
             .into_iter().find(|skill| skill.repo_path == expected.repo_path)
             .ok_or_else(|| anyhow::anyhow!("预览后仓库中已找不到该 Skill，请重新预览"))?;
         let worker = manager.clone();
-        tauri::async_runtime::spawn_blocking(move ||
-            worker.execute_skill_in_place_update(&preview_id, &observed)
-        ).await.map_err(|error| anyhow::anyhow!("原位更新任务失败：{error}"))??;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            worker.execute_claimed_skill_update(update, &observed, allow_local_changes == Some(true))
+        }).await.map_err(|error| anyhow::anyhow!("原位更新任务失败：{error}"))??;
         Ok::<_, anyhow::Error>(())
     }.await;
-    match result {
-        Ok(()) => ok("Skill 已原位更新，原版本已备份。", current_skills_payload(&manager)),
-        Err(error) => failed(&format!("原位更新失败：{error:#}"), current_skills_payload(&manager)),
-    }
+    let payload = tauri::async_runtime::spawn_blocking(move || skill_write_payload(&manager, scoped_id.as_deref()))
+        .await.map_err(|error| format!("读取更新后的 Skill 列表失败：{error}"))?;
+    Ok(match result {
+        Ok(()) => ok("Skill 已原位更新，原版本已备份。", payload),
+        Err(error) => failed(&format!("原位更新失败：{error:#}"), payload),
+    })
 }
 
 /// 导入 cc-switch 已安装的 Skills。cc-switch 的 Skill 文件位于
@@ -9344,13 +9376,13 @@ pub async fn import_skill_bundle(path: String) -> CommandResult<SkillBundleImpor
 }
 
 #[tauri::command]
-pub async fn install_skill(repo_key: String, id: String) -> CommandResult<SkillsPayload> {
-    install_or_update_skill(&repo_key, &id, "Skill 已安装。", "安装 Skill 失败", true).await
+pub async fn install_skill(repo_key: String, id: String, scoped: Option<bool>) -> Result<CommandResult<SkillsPayload>, String> {
+    install_or_update_skill(repo_key, id, "Skill 已安装。", "安装 Skill 失败", true, scoped == Some(true)).await
 }
 
 #[tauri::command]
-pub async fn update_skill(repo_key: String, id: String) -> CommandResult<SkillsPayload> {
-    install_or_update_skill(&repo_key, &id, "Skill 已更新。", "更新 Skill 失败", false).await
+pub async fn update_skill(repo_key: String, id: String, scoped: Option<bool>) -> Result<CommandResult<SkillsPayload>, String> {
+    install_or_update_skill(repo_key, id, "Skill 已更新。", "更新 Skill 失败", false, scoped == Some(true)).await
 }
 
 fn skill_install_failure_message(failure_prefix: &str, error: &anyhow::Error) -> String {
@@ -9358,79 +9390,38 @@ fn skill_install_failure_message(failure_prefix: &str, error: &anyhow::Error) ->
 }
 
 async fn install_or_update_skill(
-    repo_key: &str,
-    id: &str,
+    repo_key: String,
+    id: String,
     success_message: &str,
     failure_prefix: &str,
     install_only: bool,
-) -> CommandResult<SkillsPayload> {
-    let manager = match default_skills_manager() {
-        Ok(manager) => manager,
-        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
-    };
-    if codex_plus_core::skills::parse_repo_key(repo_key).is_none() {
-        return failed(
-            &format!("{failure_prefix}：仓库标识无法解析（{repo_key}）。"),
-            current_skills_payload(&manager),
-        );
-    }
-
-    let check_manager = manager.clone();
-    let check_id = id.to_string();
-    let check_repo_key = repo_key.to_string();
-    let guard = match tauri::async_runtime::spawn_blocking(move || {
-        check_manager.capture_download_guard(&check_id, &check_repo_key, install_only)
-    })
-    .await
-    {
-        Ok(Ok(guard)) => guard,
-        Ok(Err(error)) => {
-            return failed(
-                &skill_install_failure_message(failure_prefix, &error),
-                current_skills_payload(&manager),
-            );
-        }
-        Err(error) => {
-            return failed(
-                &format!("{failure_prefix}：检查安装状态失败：{error}"),
-                current_skills_payload(&manager),
-            );
-        }
-    };
-    let cache_snapshot = repo_skill_cache_snapshot(repo_key);
-    let zip = match codex_plus_core::skills::download_repo_zip(&guard.repo).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return failed(
-                &skill_install_failure_message(failure_prefix, &error),
-                current_skills_payload(&manager),
-            );
-        }
-    };
-
-    let worker_manager = manager.clone();
-    let success_message = success_message.to_string();
-    let failure_prefix = failure_prefix.to_string();
-    let join_failure_prefix = failure_prefix.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        match worker_manager.install_downloaded_zip(&zip, &guard) {
-            Ok(skill) => {
-                // 只发布已读取目标；不能用部分结果清空同仓库的其他 Skill。
-                store_installed_skill_if_current(&skill, &cache_snapshot);
-                ok(&success_message, current_skills_payload(&worker_manager))
-            }
-            Err(error) => failed(
-                &skill_install_failure_message(&failure_prefix, &error),
-                current_skills_payload(&worker_manager),
-            ),
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
-        failed(
-            &format!("{join_failure_prefix}：处理仓库压缩包失败：{error}"),
-            current_skills_payload(&manager),
-        )
+    scoped: bool,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    let manager = tauri::async_runtime::spawn_blocking(default_skills_manager)
+        .await.map_err(|error| format!("初始化 Skill 管理器失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+    let result = async {
+        anyhow::ensure!(codex_plus_core::skills::parse_repo_key(&repo_key).is_some(), "仓库标识无法解析（{repo_key}）。");
+        let worker = manager.clone();
+        let check_id = id.clone();
+        let (guard, cache_snapshot) = tauri::async_runtime::spawn_blocking(move || {
+            let guard = worker.capture_download_guard(&check_id, &repo_key, install_only)?;
+            Ok::<_, anyhow::Error>((guard, repo_skill_cache_snapshot(&repo_key)))
+        }).await??;
+        let zip = codex_plus_core::skills::download_repo_zip(&guard.repo).await?;
+        let worker = manager.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let skill = worker.install_downloaded_zip(&zip, &guard)?;
+            // 只发布已读取目标；不能用部分结果清空同仓库的其他 Skill。
+            store_installed_skill_if_current(&skill, &cache_snapshot);
+            Ok::<_, anyhow::Error>(())
+        }).await?
+    }.await;
+    let payload = tauri::async_runtime::spawn_blocking(move || skill_write_payload(&manager, scoped.then_some(id.as_str())))
+        .await.map_err(|error| format!("读取操作后的 Skill 列表失败：{error}"))?;
+    Ok(match result {
+        Ok(()) => ok(success_message, payload),
+        Err(error) => failed(&skill_install_failure_message(failure_prefix, &error), payload),
     })
 }
 
@@ -9485,6 +9476,10 @@ pub async fn list_skill_versions(id: String) -> Result<Vec<codex_plus_core::skil
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SkillVersionAction {
+    Backup { id: String, root: String, revision: String },
+    RestoreTo { backup: String, root: String, revision: Option<String> },
+    Unify { id: String, root: String, revisions: BTreeMap<String, String> },
+    Separate { id: String, revisions: BTreeMap<String, String> },
     Archive { id: String, root: String, revision: String },
     Enable { id: String, root: String, revision: String, agent: String },
     Reconcile { id: String, root: String, revisions: BTreeMap<String, String> },
@@ -9500,7 +9495,18 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
             Ok(manager) => manager,
             Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
         };
+        let message = match &action {
+            SkillVersionAction::Backup { .. } => "已创建 Skill 备份。",
+            SkillVersionAction::RestoreTo { .. } => "已恢复到所选位置，备份仍保留。",
+            SkillVersionAction::Unify { .. } => "已同步各位置的内容和更新来源。",
+            SkillVersionAction::Separate { .. } => "各安装位置已独立管理。",
+            _ => "Skill 版本操作已完成。",
+        };
         let result = match action {
+            SkillVersionAction::Backup { id, root, revision } => manager.backup_local_version(&id, &root, &revision),
+            SkillVersionAction::RestoreTo { backup, root, revision } => manager.restore_skill_backup_to(&backup, &root, revision.as_deref()),
+            SkillVersionAction::Unify { id, root, revisions } => manager.unify_local_versions(&id, &root, revisions),
+            SkillVersionAction::Separate { id, revisions } => manager.separate_local_versions(&id, revisions),
             SkillVersionAction::Archive { id, root, revision } => manager.archive_local_version(&id, &root, &revision),
             SkillVersionAction::Enable { id, root, revision, agent } => manager.enable_local_version(&id, &root, &revision, &agent),
             SkillVersionAction::Reconcile { id, root, revisions } => manager.reconcile_managed_versions(&id, &root, revisions),
@@ -9509,7 +9515,7 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
             SkillVersionAction::Export { backup, directory } => manager.export_skill_backup(&backup, &directory),
         };
         let payload = current_skills_payload(&manager);
-        match result { Ok(()) => ok("Skill 版本操作已完成。", payload), Err(e) => failed(&format!("Skill 版本操作失败：{e:#}"), payload) }
+        match result { Ok(()) => ok(message, payload), Err(e) => failed(&format!("Skill 版本操作失败：{e:#}"), payload) }
     }).await.map_err(|e| e.to_string())
 }
 
@@ -9684,17 +9690,12 @@ pub async fn inspect_skill_repo(
                     store_repo_skills_if_current(&resolved.key(), &skills, &snapshot);
                 }
             }
+            let repository_skills = skill_catalog_entries(&skills, &entries);
             ok(
                 &format!("已解析仓库，发现 {count} 个 Skill。"),
                 SkillRepositoryPayload {
                     repo: resolved,
-                    skills: entries.into_iter()
-                        .filter(|s| {
-                            skills
-                                .iter()
-                                .any(|r| r.id == s.id && r.repo_key == s.repo_key)
-                        })
-                        .collect(),
+                    skills: repository_skills,
                     skill_count: count,
                 },
             )
@@ -9729,32 +9730,77 @@ pub fn delete_skill_repo(key: String) -> CommandResult<SkillsPayload> {
     }
 }
 
+// 本地目录可保留安装前的名字，仓库与子目录才是发现列表中的稳定身份。
+fn skill_catalog_entries(
+    remote: &[codex_plus_core::skills::RemoteSkill],
+    entries: &[codex_plus_core::skills::SkillEntry],
+) -> Vec<codex_plus_core::skills::SkillEntry> {
+    use codex_plus_core::skills::SkillEntry;
+    let mut installed = std::collections::HashMap::new();
+    for entry in entries.iter().filter(|s| s.installed && !s.bundled) {
+        // 多副本可能只有具体安装位置绑定了仓库。展示分组不能当成安装来源。
+        for location in &entry.locations {
+            if !location.repo_key.is_empty() && !location.repo_path.is_empty() {
+                installed.entry((&location.repo_key, &location.repo_path)).or_insert(entry);
+            }
+        }
+        if !entry.repo_key.is_empty() && !entry.repo_path.is_empty() {
+            installed.insert((&entry.repo_key, &entry.repo_path), entry);
+        }
+    }
+    remote.iter().map(|item| {
+        let mut entry = match installed.get(&(&item.repo_key, &item.repo_path)) {
+            Some(local) => (*local).clone(),
+            None => SkillEntry {
+                id: item.id.clone(),
+                instance_key: item.id.clone(),
+                remote_hash: item.content_hash.clone(),
+                ..Default::default()
+            },
+        };
+        entry.name.clone_from(&item.name);
+        entry.description.clone_from(&item.description);
+        entry.repo_key.clone_from(&item.repo_key);
+        entry.repo_path.clone_from(&item.repo_path);
+        entry.display_group_repo_key = None;
+        entry
+    }).collect()
+}
+
 fn skills_payload(
     manager: &codex_plus_core::skills::SkillsManager,
-    remote: &[codex_plus_core::skills::RemoteSkill],
+    catalog: Option<&[codex_plus_core::skills::RemoteSkill]>,
+    repo_errors: Vec<String>,
+) -> SkillsPayload {
+    collect_skills_payload(manager, catalog, repo_errors, None, catalog.is_some())
+}
+
+fn collect_skills_payload(
+    manager: &codex_plus_core::skills::SkillsManager,
+    catalog: Option<&[codex_plus_core::skills::RemoteSkill]>,
     mut repo_errors: Vec<String>,
+    scoped_id: Option<&str>,
+    include_backups: bool,
 ) -> SkillsPayload {
     let repos = manager.list_repos();
-    let all_remote = all_cached_repo_skills();
-    let remote: Vec<_> = remote
-        .iter()
-        .filter(|skill| {
-            repos
-                .iter()
-                .any(|repo| repo.enabled && repo.key() == skill.repo_key)
-        })
-        .cloned()
-        .collect();
+    // 首屏不触碰持久化发现缓存。完整读取时两个视图使用同一份仓库快照。
+    let all_remote = catalog.unwrap_or_default();
+    let enabled = repos.iter().filter(|repo| repo.enabled).map(|repo| repo.key())
+        .collect::<std::collections::HashSet<_>>();
+    let filtered;
+    let remote = if all_remote.iter().all(|skill| enabled.contains(&skill.repo_key)) {
+        all_remote
+    } else {
+        filtered = all_remote.iter().filter(|skill| enabled.contains(&skill.repo_key)).cloned().collect::<Vec<_>>();
+        &filtered
+    };
     let mut reused_inventory = None;
-    let repository_skills = if all_remote.is_empty() {
+    let repository_skills = if scoped_id.is_some() || all_remote.is_empty() {
         Vec::new()
     } else {
-        match manager.try_merge_entries(&all_remote) {
+        match manager.try_merge_entries(all_remote) {
             Ok(entries) => {
-                let identities = all_remote.iter().map(|r| (r.id.as_str(), r.repo_key.as_str())).collect::<std::collections::HashSet<_>>();
-                let repository = entries.iter()
-                    .filter(|skill| identities.contains(&(skill.id.as_str(), skill.repo_key.as_str())))
-                    .cloned().collect();
+                let repository = skill_catalog_entries(all_remote, &entries);
                 if remote == all_remote {
                     reused_inventory = Some(Ok(entries));
                 }
@@ -9770,10 +9816,9 @@ fn skills_payload(
             }
         }
     };
-    let repo_counts = repo_skill_cache()
-        .lock()
-        .ok()
-        .map(|cache| {
+    let repo_counts = catalog.filter(|_| scoped_id.is_none())
+        .map(|_| {
+            let cache = repo_skill_cache().lock().expect("Skill 仓库缓存锁异常");
             repos
                 .iter()
                 .filter_map(|repo| {
@@ -9786,10 +9831,14 @@ fn skills_payload(
         })
         .unwrap_or_default();
     let skills = reused_inventory.unwrap_or_else(|| {
-        if remote.is_empty() {
+        if let Some(id) = scoped_id {
+            manager.try_installed_skill(id, remote)
+        } else if catalog.is_none() {
+            manager.try_local_overview()
+        } else if remote.is_empty() {
             manager.try_local_inventory()
         } else {
-            manager.try_merge_entries(&remote)
+            manager.try_merge_entries(remote)
         }
     });
     let inventory_ok = skills.is_ok();
@@ -9803,8 +9852,8 @@ fn skills_payload(
             Vec::new()
         }
     };
-    let backups = manager.try_list_backups();
-    let backups_ok = backups.is_ok();
+    let backups = if include_backups { manager.try_list_backups_for(scoped_id) } else { Ok(Vec::new()) };
+    let backups_ok = include_backups && backups.is_ok();
     let backups = match backups {
         Ok(backups) => backups,
         Err(error) => {
@@ -9813,6 +9862,8 @@ fn skills_payload(
         }
     };
     SkillsPayload {
+        overview_only: catalog.is_none(),
+        scoped_id: scoped_id.map(str::to_owned),
         skills,
         inventory_ok,
         repos,
@@ -9823,6 +9874,7 @@ fn skills_payload(
         repo_errors,
         skills_dir: manager.source_dir().to_string_lossy().to_string(),
         codex_skills_dir: manager.linked_dir().to_string_lossy().to_string(),
+        shared_skills_dir: manager.shared_skills_dir().map(Path::to_path_buf),
         agent_skills_dirs: manager
             .agent_dirs()
             .iter()
@@ -9832,7 +9884,11 @@ fn skills_payload(
 }
 
 fn current_skills_payload(manager: &codex_plus_core::skills::SkillsManager) -> SkillsPayload {
-    skills_payload(manager, &all_cached_repo_skills(), Vec::new())
+    skill_write_payload(manager, None)
+}
+
+fn skill_write_payload(manager: &codex_plus_core::skills::SkillsManager, scoped_id: Option<&str>) -> SkillsPayload {
+    collect_skills_payload(manager, Some(&all_cached_repo_skills()), Vec::new(), scoped_id, true)
 }
 
 pub(crate) fn default_skills_manager() -> anyhow::Result<codex_plus_core::skills::SkillsManager> {
@@ -13914,6 +13970,118 @@ mod tests {
     }
 
     #[test]
+    fn skills_payload_first_paint_only_lists_local_installations() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude = temp.path().join("claude");
+        let manager = codex_plus_core::skills::SkillsManager::new(
+            temp.path().join("skills"),
+            temp.path().join("backups"),
+            temp.path().join("skills.json"),
+            temp.path().join("home"),
+        ).with_agent_dirs(vec![("claude".into(), claude.clone())]);
+        let repo = codex_plus_core::skills::parse_repo_key("acme/kit@main").unwrap();
+        manager.upsert_repo(repo.clone()).unwrap();
+        let local = manager.linked_dir().join("local-only");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("SKILL.md"), "---\nname: local-only\n---\n").unwrap();
+        let other = claude.join("local-only");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("SKILL.md"), "---\nname: local-only\n---\nedit").unwrap();
+        let first = skills_payload(&manager, None, Vec::new());
+        assert!(first.inventory_ok && first.overview_only && !first.backups_ok);
+        assert!(first.backups.is_empty());
+        assert!(first.skills[0].enabled);
+        let verified = skills_payload(&manager, Some(&[]), Vec::new());
+        assert!(!verified.overview_only && verified.backups_ok);
+        assert_eq!(first.skills[0].agents, ["codex", "claude"]);
+        assert!(first.skills[0].conflict_kind.is_none());
+        assert_eq!(verified.skills.len(), 2);
+        assert!(verified.skills.iter().all(|s| s.conflict_kind.as_deref() == Some("different-copies")));
+        assert!(first.repo_counts.is_empty() && first.repository_skills.is_empty());
+        assert!(first.repos.iter().any(|item| item.key() == repo.key()));
+        assert_eq!(first.skills.len(), 1);
+        assert!(first.skills[0].installed);
+        assert_eq!(first.skills[0].id, "local-only");
+    }
+
+    #[test]
+    fn scoped_skills_payload_matches_local_id_and_includes_only_requested_backups_after_writes() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manager = codex_plus_core::skills::SkillsManager::new(
+            root.join("skills"), root.join("backups"), root.join("skills.json"), root.join("home"),
+        );
+        let repo = codex_plus_core::skills::parse_repo_key("acme/kit@main").unwrap();
+        let remote = vec![codex_plus_core::skills::RemoteSkill {
+            id: "remote-id".into(), name: "alpha".into(), description: String::new(),
+            repo_key: repo.key(), repo_path: "nested/alpha".into(), content_hash: "new".into(),
+        }];
+        let state = serde_json::json!({
+            "repos": [repo],
+            "installed": {"local-id": {"id":"local-id","repoKey":"acme/kit@main","repoPath":"nested/alpha","contentHash":"old"}}
+        });
+        fs::write(root.join("skills.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        for dir in ["home/skills/other", "backups/local-id-123", "backups/other-124"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("SKILL.md"), "content").unwrap();
+        }
+        let read = collect_skills_payload(&manager, Some(&remote), Vec::new(), Some("local-id"), false);
+        assert!(read.inventory_ok && !read.overview_only && !read.backups_ok);
+        assert!(read.backups.is_empty() && read.repository_skills.is_empty() && read.repo_counts.is_empty());
+        assert_eq!(read.skills.len(), 1);
+        assert_eq!(read.skills[0].id, "local-id");
+        assert!(read.skills[0].update_available);
+        assert_eq!(serde_json::to_value(&read).unwrap()["scopedId"], "local-id");
+        let write = collect_skills_payload(&manager, Some(&remote), Vec::new(), Some("local-id"), true);
+        assert!(write.backups_ok);
+        assert_eq!(write.backups.len(), 1);
+        assert_eq!(write.backups[0].id, "local-id-123");
+        assert_eq!(write.skills, read.skills);
+        let full = skills_payload(&manager, Some(&remote), Vec::new());
+        assert_eq!(full.backups.len(), 2);
+        assert_eq!(full.repository_skills, read.skills);
+        assert!(serde_json::to_value(&full).unwrap().get("scopedId").is_none());
+    }
+
+    #[test]
+    fn cached_skill_catalog_preserves_a_location_binding_across_independent_installs() {
+        use codex_plus_core::skills::{parse_repo_key, RemoteSkill, SkillsManager};
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manager = SkillsManager::new(
+            root.join("skills"), root.join("backups"), root.join("skills.json"), root.join("home"),
+        ).with_agent_dirs(vec![("claude".into(), root.join("claude"))]);
+        let repo = parse_repo_key("acme/kit@main").unwrap();
+        let original = manager.linked_dir().join("alpha");
+        for (dir, version) in [(&original, "2"), (&root.join("claude/alpha"), "1")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("SKILL.md"), format!("---\nname: alpha\n---\n{version}")).unwrap();
+        }
+        let state = serde_json::json!({
+            "repos": [repo],
+            "installed": {"alpha": {"id":"alpha","repoKey":repo.key(),"repoPath":"nested/alpha",
+                "originalDir": original, "installChannel":"local","updateOwner":"in_place","contentHash":"old"}}
+        });
+        fs::write(root.join("skills.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        let remote = ["alpha", "other"].map(|id| RemoteSkill {
+            id: id.into(), name: id.into(), description: "published".into(),
+            repo_key: repo.key(), repo_path: format!("nested/{id}"), content_hash: "new".into(),
+        });
+        let full = skills_payload(&manager, Some(&remote), Vec::new());
+        assert!(full.inventory_ok);
+        assert_eq!(full.skills.iter().filter(|s| s.id == "alpha").count(), 2);
+        assert_eq!(full.repository_skills.len(), 2);
+        let first = &full.repository_skills[0];
+        assert_eq!(first.repo_key, repo.key());
+        assert_eq!(first.description, "published");
+        assert!(first.installed && first.locations[0].update_available);
+        assert_eq!(first.agents, ["codex"]);
+        assert!(!full.repository_skills[1].installed);
+    }
+
+    #[test]
     fn skills_payload_hides_disabled_repository_catalog() {
         let temp = tempfile::tempdir().unwrap();
         let manager = codex_plus_core::skills::SkillsManager::new(
@@ -13933,13 +14101,13 @@ mod tests {
         }];
         manager.upsert_repo(repo.clone()).unwrap();
         assert_eq!(
-            skills_payload(&manager, &remote, Vec::new()).skills.len(),
+            skills_payload(&manager, Some(&remote), Vec::new()).skills.len(),
             1
         );
         repo.enabled = false;
         manager.upsert_repo(repo).unwrap();
         assert!(
-            skills_payload(&manager, &remote, Vec::new())
+            skills_payload(&manager, Some(&remote), Vec::new())
                 .skills
                 .is_empty()
         );
@@ -13955,13 +14123,13 @@ mod tests {
             &state_path,
             temp.path().join("home"),
         );
-        let partial = skills_payload(&manager, &[], vec!["仓库读取失败".into()]);
+        let partial = skills_payload(&manager, Some(&[]), vec!["仓库读取失败".into()]);
         assert!(partial.inventory_ok);
         assert!(partial.backups_ok);
         assert!(partial.skills.is_empty());
 
         std::fs::write(state_path, "{invalid").unwrap();
-        let failed = skills_payload(&manager, &[], Vec::new());
+        let failed = skills_payload(&manager, None, Vec::new());
         assert!(!failed.inventory_ok);
         assert!(!failed.backups_ok);
         assert!(!failed.repo_errors.is_empty());
@@ -13976,7 +14144,7 @@ mod tests {
             temp.path().join("skills.json"),
             temp.path().join("home"),
         );
-        let full = serde_json::to_value(ok("done", Some(skills_payload(&manager, &[], Vec::new())))).unwrap();
+        let full = serde_json::to_value(ok("done", Some(skills_payload(&manager, Some(&[]), Vec::new())))).unwrap();
         assert_eq!(full["status"], "ok");
         assert!(full["skills"].is_array());
         assert_eq!(full["inventoryOk"], true);
