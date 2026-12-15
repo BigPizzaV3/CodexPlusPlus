@@ -944,17 +944,15 @@ fn dsh_cache_digest(id: &str) -> String {
 fn dsh_chat_cache_session(
     agent: &ToolId,
     dialect: &Dialect,
-    headers: &str,
+    explicit: Option<String>,
     request: &Value,
     session: Option<&str>,
 ) -> Option<String> {
     if agent.as_str() != "dsh" || !matches!(dialect, Dialect::Chat { .. }) {
         return None;
     }
-    for name in ["thread-id", "session-id", "x-dsh-session-id", "x-thread-id"] {
-        if let Some(id) = header_value_from_headers(headers, name) {
-            return Some(id);
-        }
+    if explicit.is_some() {
+        return explicit;
     }
     for object in [request, &request["metadata"]] {
         for key in [
@@ -1032,17 +1030,28 @@ async fn handle_claude_messages(
     }
     let mut redaction_session = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
     let mut request = request;
-    // 客户端缓存键还会回退为会话头。在提取 session 前替换命中规则的键，普通键保持原样。
-    if agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. })
-        && let Some(redaction) = redaction_session.as_mut()
-        && let Some(Value::String(key)) = request.get_mut("prompt_cache_key")
-        && redaction.redact_str(key) != *key
-    {
-        *key = dsh_cache_digest(key);
+    // 缓存键和会话头可能在正文脱敏之后互相补全，不能把命中规则的原值传给管线。
+    let mut protect_id = |id: &mut String| {
+        if agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. })
+            && let Some(redaction) = redaction_session.as_mut()
+            && redaction.redact_str(id) != *id
+        {
+            *id = dsh_cache_digest(id);
+        }
+    };
+    if let Some(Value::String(key)) = request.get_mut("prompt_cache_key") {
+        protect_id(key);
     }
-    let session = header_value_from_headers(headers, "x-claude-code-session-id")
-        .or_else(|| header_value_from_headers(headers, "session_id"))
-        .or_else(|| header_value_from_headers(headers, "x-session-id"))
+    let mut session_header = |names: &[&str]| {
+        names.iter().find_map(|name| header_value_from_headers(headers, name)).map(|mut id| {
+            protect_id(&mut id);
+            id
+        })
+    };
+    let explicit = (agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. }))
+        .then(|| session_header(&["thread-id", "session-id", "x-dsh-session-id", "x-thread-id"]))
+        .flatten();
+    let session = session_header(&["x-claude-code-session-id", "session_id", "x-session-id"])
         .or_else(|| {
             request
                 .get("prompt_cache_key")
@@ -1063,7 +1072,7 @@ async fn handle_claude_messages(
     let live_request_id = request_log.entry.id.clone();
 
     let cache_session =
-        dsh_chat_cache_session(&agent, &dialect, headers, &request, session.as_deref());
+        dsh_chat_cache_session(&agent, &dialect, explicit, &request, session.as_deref());
     let plan = match route::resolve_plan_for_request(
         gateway,
         &agent,
@@ -1852,7 +1861,7 @@ mod tests {
         let chat = Dialect::Chat {
             include_usage: false,
         };
-        let key = |request: &Value| dsh_chat_cache_session(&dsh, &chat, "", request, None);
+        let key = |request: &Value| dsh_chat_cache_session(&dsh, &chat, None, request, None);
         let mut request = json!({"messages": [{"role":"system","content":"rules"}]});
         assert_eq!(key(&request), None);
         request["messages"]
@@ -1875,11 +1884,11 @@ mod tests {
         request["metadata"]["sessionId"] = json!("other-session");
         assert_ne!(key(&request).unwrap(), session);
         assert_eq!(
-            dsh_chat_cache_session(&dsh, &Dialect::Anthropic, "", &request, None),
+            dsh_chat_cache_session(&dsh, &Dialect::Anthropic, None, &request, None),
             None
         );
         assert_eq!(
-            dsh_chat_cache_session(&ToolId::parse("pi"), &chat, "", &request, None),
+            dsh_chat_cache_session(&ToolId::parse("pi"), &chat, None, &request, None),
             None
         );
     }
@@ -1977,11 +1986,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dsh_chat_cache_keeps_redacted_ids_out_of_upstream_headers_and_body() {
+    const CUSTOMER: &str = "CUSTOMER-482731";
+
+    async fn redacted_dsh_gateway() -> (GatewaySettings, wiremock::MockServer) {
         use crate::gateway::redaction::RedactionRule;
 
-        const CUSTOMER: &str = "CUSTOMER-482731";
         let (mut gateway, upstream) = dsh_responses_gateway().await;
         gateway.redaction.enabled = true;
         gateway.redaction.rules.push(RedactionRule {
@@ -1991,6 +2000,50 @@ mod tests {
             is_regex: false,
             enabled: true,
         });
+        (gateway, upstream)
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_redacts_explicit_and_fallback_headers() {
+        let digest = dsh_cache_digest(CUSTOMER);
+        for name in [
+            "X-DSH-Session-Id", "thread-id", "session-id", "x-thread-id",
+            "x-claude-code-session-id", "session_id", "x-session-id",
+        ] {
+            let (gateway, upstream) = redacted_dsh_gateway().await;
+            let mut body = json!({
+                "model":"m",
+                "messages":[{"role":"user","content":CUSTOMER}]
+            });
+            // 回退头要在没有正文会话标识时才能被选中。
+            if name == "X-DSH-Session-Id" {
+                body["metadata"] = json!({"sessionId":CUSTOMER});
+            }
+            let header = format!("{name}: {CUSTOMER}");
+            send_dsh_chat(&gateway, &header, &body).await;
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"ok"}),
+                json!({"role":"user","content":"follow up"}),
+            ]);
+            send_dsh_chat(&gateway, &header, &body).await;
+            send_dsh_chat(&gateway, &format!("{name}: ordinary"), &body).await;
+            let requests = upstream.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            for (request, expected) in requests.iter().zip([digest.as_str(), &digest, "ordinary"]) {
+                for value in request.headers.values() {
+                    assert!(!String::from_utf8_lossy(value.as_bytes()).contains(CUSTOMER), "{name}");
+                }
+                assert!(!String::from_utf8_lossy(&request.body).contains(CUSTOMER), "{name}");
+                assert_eq!(request.headers["session-id"], expected, "{name}");
+                assert_eq!(request.headers["thread-id"], expected, "{name}");
+                assert_eq!(request.body_json::<Value>().unwrap()["prompt_cache_key"], expected, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_keeps_redacted_ids_out_of_upstream_headers_and_body() {
+        let (gateway, upstream) = redacted_dsh_gateway().await;
         let mut body = json!({
             "model":"m",
             "metadata":{"sessionId":CUSTOMER},
