@@ -2017,6 +2017,10 @@ impl LauncherRuntimeService {
 
 #[async_trait::async_trait]
 impl BridgeRuntimeService for LauncherRuntimeService {
+    fn user_script_manager(&self) -> anyhow::Result<&UserScriptManager> {
+        Ok(&self.user_scripts)
+    }
+
     async fn user_script_inventory(&self) -> anyhow::Result<Value> {
         self.user_scripts.inventory()
     }
@@ -2027,26 +2031,6 @@ impl BridgeRuntimeService for LauncherRuntimeService {
     ) -> anyhow::Result<Value> {
         self.user_scripts
             .inventory_with_runtime_status(payload.get("runtime_status"))
-    }
-
-    async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
-        self.user_scripts.set_global_enabled(enabled)?;
-        self.user_scripts.inventory()
-    }
-
-    async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
-        let result = self.user_scripts.set_script_enabled(&key, enabled);
-        // 与管理器一致：拓展带的钩子 / Codex 资产跟着启停写回 Codex 配置。
-        codex_plus_core::extension_hooks::sync_default(&self.user_scripts);
-        result?;
-        self.user_scripts.inventory()
-    }
-
-    async fn delete_user_script(&self, key: String) -> anyhow::Result<Value> {
-        let result = self.user_scripts.delete_user_script(&key);
-        codex_plus_core::extension_hooks::sync_default(&self.user_scripts);
-        result?;
-        self.user_scripts.inventory()
     }
 
     async fn load_user_scripts(&self) -> anyhow::Result<Value> {

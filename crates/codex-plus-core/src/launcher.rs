@@ -8209,11 +8209,10 @@ async fn try_inject(debug_port: u16, helper_port: u16) -> anyhow::Result<()> {
     // 与 `apps/codex-plus-launcher` 对齐：core 侧重注入也挂上用户脚本启动器，
     // 避免页面重注入后缺失 `__codexPlusUserScriptsBootstrap` 导致热重载报错（#3559）。
     scripts.push(crate::user_scripts::BOOTSTRAP_SCRIPT.to_string());
-    let ctx = crate::routes::BridgeContext::core(Arc::new(crate::routes::CoreRuntimeService::new(
-        debug_port,
-        StatusStore::default(),
-    )))
-    .with_helper_port(helper_port);
+    let runtime = crate::routes::CoreRuntimeService::new(debug_port, StatusStore::default())
+        .with_user_scripts(crate::user_scripts::default_user_script_manager())
+        .with_websocket_url(websocket_url);
+    let ctx = crate::routes::BridgeContext::core(Arc::new(runtime)).with_helper_port(helper_port);
     crate::bridge::install_bridge(
         websocket_url,
         crate::bridge::BRIDGE_BINDING_NAME,

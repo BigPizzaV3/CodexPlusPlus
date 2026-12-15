@@ -1454,6 +1454,42 @@ async fn delete_refuses_remote_and_unknown_hosts_instead_of_local_fallback() {
 }
 
 #[tokio::test]
+async fn sidebar_and_manager_share_extension_config_and_runtime_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let user_dir = temp.path().join("user");
+    let package = user_dir.join("sync-demo");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("codexpp.json"), json!({
+        "id": "sync-demo", "name": "Sync demo", "version": "1.0.0",
+        "renderer": "main.js",
+        "config": {
+            "count": { "type": "number", "default": 1 },
+            "color": { "type": "string", "default": "red" }
+        }
+    }).to_string()).unwrap();
+    std::fs::write(package.join("main.js"), "window.demo = true;").unwrap();
+    let manager = UserScriptManager::new(
+        temp.path().join("builtin"), user_dir, temp.path().join("user_scripts.json"),
+    );
+    let key = "user:sync-demo";
+    manager.set_script_enabled(key, true).unwrap();
+    manager.set_extension_config(key, json!({"color":"green"}).as_object().unwrap()).unwrap();
+    let ctx = BridgeContext::new(
+        Arc::new(FakeSettings::default()),
+        Arc::new(CoreRuntimeService::new(9229, StatusStore::default()).with_user_scripts(manager.clone())),
+        Arc::new(FakeData::default()),
+    );
+    let saved = handle_bridge_request(ctx.clone(), "/user-scripts/set-config",
+        json!({"key":key, "values":{"count":2}, "merge":true})).await;
+    assert_eq!(saved["config"], json!({"count":2, "color":"green"}));
+    assert_eq!(manager.effective_extension_config(key).unwrap(), saved["config"]);
+    let listed = handle_bridge_request(ctx, "/user-scripts/list",
+        json!({"runtime_status":{"user:sync-demo":{"status":"loaded"}}})).await;
+    assert_eq!(listed["scripts"][0]["status"], "loaded");
+    assert_eq!(listed["scripts"][0]["package"]["config"], saved["config"]);
+}
+
+#[tokio::test]
 async fn user_script_inventory_merges_renderer_runtime_status() {
     let temp = tempfile::tempdir().unwrap();
     let builtin_dir = temp.path().join("builtin");
