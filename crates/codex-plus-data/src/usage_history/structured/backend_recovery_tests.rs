@@ -52,6 +52,7 @@ fn legacy_placeholder_keys_restore_without_unrejecting_real_conflicts() {
                     output_tokens: Some(10),
                     cached_tokens: Some(20),
                     cached_tokens_known: None,
+                    reasoning_tokens: None,
                 }),
             };
             let mut saved = VerifiedAttribution {
