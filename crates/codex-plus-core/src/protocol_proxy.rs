@@ -2994,11 +2994,25 @@ pub async fn send_upstream_request_with_header_timeout(
         let (client, request) = builder.build_split();
         let mut request = request.context("构造上游请求失败")?;
         crate::extension_gateway::refresh_response_passthrough(&mut request);
+        let body_bytes = request.body().and_then(|body| body.as_bytes()).map_or(0, |b| b.len());
+        let loopback = matches!(request.url().host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        let zstd = request.headers().get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|encoding| encoding == "zstd");
         let attempt_started = Instant::now();
+        let record_attempt = |status: Option<u16>| {
+            if body_bytes >= 512 * 1024 {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.large_request",
+                    json!({"bodyBytes": body_bytes, "status": status, "loopback": loopback, "zstd": zstd,
+                        "sendToHeadersMs": attempt_started.elapsed().as_millis()}),
+                );
+            }
+        };
         let execute_result = match attempt_timeout {
             Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
                 Ok(result) => result,
                 Err(_) => {
+                    record_attempt(None);
                     return Err(anyhow::anyhow!(
                         "上游请求超过 {} 秒未返回响应头",
                         timeout.unwrap_or(limit).as_secs()
@@ -3007,6 +3021,7 @@ pub async fn send_upstream_request_with_header_timeout(
             },
             None => client.execute(request).await,
         };
+        record_attempt(execute_result.as_ref().ok().map(|response| response.status().as_u16()));
         match execute_result {
             Ok(response) => return Ok(response),
             Err(error) => {
@@ -5492,11 +5507,11 @@ async fn open_responses_proxy_request_once(
         let mut key = None;
         let mut exec_adapted = forced_adapted;
         let send = async {
-            let builder = build_responses_upstream_request(
-                &relay, &endpoint, &upstream_body, wire_api, is_stream,
-                original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-            )?;
             if eligible {
+                let builder = build_responses_upstream_request(
+                    &relay, &endpoint, &upstream_body, wire_api, is_stream,
+                    original_user_agent, beta_features, session_headers, official_credential.as_ref(),
+                )?;
                 key = Some(crate::responses_exec_transport::cache_key(
                     &relay.id, &builder.build()?, &upstream_body, &user_agent,
                 ));
@@ -8345,6 +8360,10 @@ async fn upstream_request_parts(
 /// 上游 Zstd 请求体压缩等级（#3578）：与原版 Codex 一致使用 Level 3，兼顾压缩率与低延迟。
 pub(crate) const UPSTREAM_ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
+fn official_responses_endpoint(endpoint: &str) -> bool {
+    endpoint.strip_prefix(crate::official_login::OFFICIAL_LOGIN_BASE_URL) == Some("/responses")
+}
+
 /// 把 JSON 请求体挂到上游 HTTP 请求上；按供应商开关决定是否做 Zstd 无损压缩（#3578）。
 /// 返回 `(builder, did_compress)`；仅当实际发出了 `Content-Encoding: zstd` 时第二项为 true。
 pub(crate) fn attach_upstream_json_body(
@@ -8360,6 +8379,17 @@ pub(crate) fn attach_upstream_json_body(
     let Ok(raw) = serde_json::to_vec(upstream_body) else {
         return (builder.json(upstream_body), false);
     };
+    // .body() 不会像 .json() 那样补类型。用 headers 替换已有值，避免重复的
+    // Content-Type 被合并成 "application/json, application/json" 后遭上游拒绝。
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    // 官方 Responses 的长历史才自动压缩；第三方仍按用户开关处理。
+    if official_responses_endpoint(endpoint) && raw.len() < 512 * 1024 {
+        return (builder.headers(headers).body(raw), false);
+    }
     let Ok(compressed) = zstd::stream::encode_all(
         std::io::Cursor::new(&raw),
         UPSTREAM_ZSTD_COMPRESSION_LEVEL,
@@ -8383,13 +8413,11 @@ pub(crate) fn attach_upstream_json_body(
             "level": UPSTREAM_ZSTD_COMPRESSION_LEVEL,
         }),
     );
-    (
-        builder
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::CONTENT_ENCODING, "zstd")
-            .body(compressed),
-        true,
-    )
+    headers.insert(
+        reqwest::header::CONTENT_ENCODING,
+        reqwest::header::HeaderValue::from_static("zstd"),
+    );
+    (builder.headers(headers).body(compressed), true)
 }
 
 pub(crate) async fn execute_web_search_round(
@@ -9398,7 +9426,8 @@ async fn send_responses_upstream_request(
     header_timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
-    let want_zstd = relay.compresses_zstd_request_body();
+    let want_zstd = relay.compresses_zstd_request_body()
+        || (official_credential.is_some() && official_responses_endpoint(endpoint));
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
@@ -9591,9 +9620,7 @@ fn upstream_request_builder_with_zstd(
     official_credential: Option<&crate::official_login::OfficialCredential>,
     allow_zstd: bool,
 ) -> (reqwest::RequestBuilder, bool) {
-    let mut builder = client
-        .post(endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let mut builder = client.post(endpoint);
     builder = match official_credential {
         Some(credential) => with_official_login_auth(builder, relay, credential),
         // 拓展关掉了 builtin:auth-headers：只带供应商自定义头，鉴权头由拓展的 upstream 段给。
@@ -17577,6 +17604,50 @@ mod relay_custom_header_tests {
     }
 
     #[test]
+    fn official_responses_zstd_only_for_large_requests() {
+        let endpoint = responses_url(crate::official_login::OFFICIAL_LOGIN_BASE_URL);
+        assert!(official_responses_endpoint(&endpoint));
+        assert!(!official_responses_endpoint(&format!("{endpoint}/compact")));
+        assert!(!official_responses_endpoint("https://example.org/v1/responses"));
+        let relay = RelayProfile {
+            relay_mode: RelayMode::Official,
+            ..RelayProfile::default()
+        };
+        let credential = crate::official_login::OfficialCredential {
+            access_token: "fixture".into(),
+            account_id: "fixture".into(),
+            account_scope: None,
+        };
+        for (len, allow_zstd, expected) in [
+            (1024, true, false),
+            (512 * 1024, true, true),
+            (512 * 1024, false, false),
+        ] {
+            let body = json!({"input": "a".repeat(len)});
+            let (builder, compressed) = build_responses_upstream_request_with_zstd(
+                &relay, &endpoint, &body, UpstreamWireApi::Responses, true,
+                None, None, ProxySessionHeaders::default(), Some(&credential), allow_zstd,
+            ).unwrap();
+            assert_eq!(compressed, expected);
+            let request = builder.build().unwrap();
+            let headers = request.headers();
+            assert_eq!(headers.get_all(reqwest::header::CONTENT_TYPE).iter().count(), 1);
+            assert_eq!(headers[reqwest::header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                headers.get_all(reqwest::header::CONTENT_ENCODING).iter().count(),
+                usize::from(expected),
+            );
+            let bytes = request.body().unwrap().as_bytes().unwrap();
+            let decoded = if compressed {
+                zstd::stream::decode_all(bytes).unwrap()
+            } else {
+                bytes.to_vec()
+            };
+            assert_eq!(decoded, serde_json::to_vec(&body).unwrap());
+        }
+    }
+
+    #[test]
     fn attach_upstream_json_body_compresses_with_zstd_when_enabled() {
         let payload = serde_json::json!({
             "model": "gpt-5",
@@ -17646,6 +17717,10 @@ mod relay_custom_header_tests {
                 let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
                 let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
                 let body = raw[split + 4..].to_vec();
+                assert_eq!(
+                    headers.lines().filter(|line| line.starts_with("content-type:")).collect::<Vec<_>>(),
+                    ["content-type: application/json"],
+                );
                 let has_zstd = headers.contains("content-encoding: zstd");
                 seen.push((has_zstd, body));
                 let resp = if attempt == 0 {

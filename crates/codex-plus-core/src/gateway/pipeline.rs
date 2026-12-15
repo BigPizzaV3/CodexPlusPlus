@@ -861,6 +861,21 @@ async fn attempt_pipeline(
     cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
+    if candidate.relay.protocol == RelayProtocol::Responses
+        && request.anthropic.is_none()
+        && request.upstream_path.ends_with("/responses")
+        && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut)
+    {
+        let start = std::time::Instant::now();
+        let (count, saved) = crate::image_compress::compress_tool_history(input).await;
+        if count > 0 {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "gateway.history_images",
+                serde_json::json!({"count": count, "savedBytes": saved,
+                    "elapsedMs": start.elapsed().as_millis(), "requestId": request.live_request_id}),
+            );
+        }
+    }
     if candidate.relay.protocol == RelayProtocol::Responses {
         anthropic_inbound::strip_unreplayable_reasoning(&mut body);
     }
@@ -1162,9 +1177,7 @@ async fn attempt_native(
     let client = crate::http_client::protocol_proxy_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
     let build_native_request = |use_zstd: bool| {
-        let mut builder = client
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let mut builder = client.post(&endpoint);
         builder = crate::relay_headers::apply_for_protocol(builder, relay);
         let custom_beta = relay
             .custom_headers
