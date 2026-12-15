@@ -22,8 +22,8 @@ import { SkillSourceMatchDrawer, type SourceSelection } from "./SkillSourceMatch
 import { SkillDuplicatesDrawer } from "./SkillDuplicatesDrawer";
 import { SkillBundleExportDrawer } from "./SkillBundleExportDrawer";
 import { SkillInPlaceUpdateDrawer } from "./SkillInPlaceUpdateDrawer";
-import { SkillVersionPicker, type LocalSkillVersion, type VersionTask } from "./SkillVersionPicker";
-import { ok, sourceLabel, SkillBackupsDrawer, SkillDetailDrawer, SkillRepoDrawer, type Notify, type Repo, type RepoInspection, type Result, type Skill, type SkillBackup, type SkillBundleImportResult, type SkillMatchContext, type SkillPayload, type SourceApplyResult } from "./SkillDrawers";
+import { SkillVersionPicker, type VersionTask } from "./SkillVersionPicker";
+import { ok, sourceLabel, SkillBackupsDrawer, SkillDetailDrawer, SkillRepoDrawer, type DetailTab, type Notify, type Repo, type RepoInspection, type Result, type Skill, type SkillBackup, type SkillBundleImportResult, type SkillMatchContext, type SkillPayload, type SourceApplyResult } from "./SkillDrawers";
 
 const SKILL_GROUP_STORAGE_KEY = "codex-plus-plus.skill-groups.v1";
 const skillBatchRegistry = new SkillBatchRegistry();
@@ -93,7 +93,7 @@ function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill,
 }
 /** 每组先显示的行数；其余点「再显示」展开，长目录（发现页、搜索结果）不必一次画出全部行。 */
 const SKILL_GROUP_PAGE = 50;
-const SYNC_COPIES_HINT = "把各 Agent 中内容一致的 Skill 同步到 Codex++ 保存的副本中。旧副本会先备份，不会从 GitHub 下载更新。";
+const SYNC_COPIES_HINT = "比较各位置的版本，选择保留哪一份。同步前自动备份。";
 
 /** 行里的操作；页面传进来的对象引用不变，行组件只在自己的数据变化时重画。 */
 type SkillRowActions = {
@@ -104,7 +104,6 @@ type SkillRowActions = {
   assignGroup: (skill: Skill, group: string) => void;
   install: (skill: Skill) => void;
   update: (skill: Skill, inPlace: boolean) => void;
-  syncCopies: (skill: Skill) => Promise<boolean>;
   toggle: (skill: Skill, agent: string, enabled: boolean) => Promise<void>;
   run: (command: string, args: Record<string, unknown>) => Promise<boolean>;
 };
@@ -144,7 +143,7 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, conflict, guar
     </>}
     detail={<span title={detail}>{detail}</span>}
     onClick={() => actions.openDetails(s)}>
-    {needsSync && <Button title={syncCopiesHint} disabled={writing} onClick={() => void actions.syncCopies(s)}>{t("同步工作副本")}</Button>}
+    {needsSync && <Button title={syncCopiesHint} disabled={writing} onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("同步工作副本")}</Button>}
     {update ? <span role="status"><Button disabled onClick={() => {}}>{t(update.command === "local" ? "处理中…" : update.command === "uninstall_skill" ? "卸载排队中" : update.repoKey !== s.repoKey ? "同 ID 操作中" : update.state === "queued" ? "排队中" : update.command === "install_skill" ? "安装中" : "更新中")}</Button></span>
       : !s.installed && !s.bundled ? <Button disabled={guarded || writing} onClick={() => actions.install(s)}>{t("安装")}</Button>
       : s.installed && s.updateAvailable && !guarded && canUpdate ? <Button disabled={writing} onClick={() => actions.update(s, inPlaceUpdate)}>{t("更新")}</Button> : null}
@@ -166,7 +165,7 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, conflict, guar
           hint={unbound ? t("未适配此 Agent 的 Skills 目录") : pending ? t(pending.enabled ? "正在启用…" : "正在停用…") : agent === "codex" && statusError ? tf("状态未知：{0}", [statusError]) : backupModifiedCopy ? t("停用并备份已修改的受控副本") : (safeCodex || (safeDisable && agent === "codex")) ? t("只修改 Codex 的技能启用状态") : conflict ? s.conflict || t("同名 Skill 内容存在冲突") : guarded ? t("请按安装位置管理") : !s.installed ? t("未安装") : s.bundled ? t("Codex 自带，只读") : undefined}
           onToggle={async () => {
             if (needsSync && !skillAgents(s).includes(agent)) {
-              if (await actions.syncCopies(s)) await actions.run("set_skill_enabled_for", {agent, id: s.id, enabled: true});
+              actions.setVersionTask({ id: s.id, mode: "resolve" });
               return;
             }
             if ((guarded || s.managedSourceStatus === "different") && !safeCodex && !skillAgents(s).includes(agent)) { actions.setVersionTask({ id: s.id, mode: "enable", agent }); return; }
@@ -182,8 +181,8 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, conflict, guar
       <MenuItem disabled={!s.installed || s.bundled} onClick={() => actions.openDetails(s, true)}>{t("安装位置与来源")}</MenuItem>
       <MenuItem onClick={() => actions.openRepo(s.repoKey)}>{t("管理仓库")}</MenuItem>
       {repo && !s.bundled && !conflict && <MenuItem onClick={() => void actions.copyImportLink(repo, s.id)}>{t("复制一键导入链接")}</MenuItem>}
-      {needsSync && <MenuItem title={syncCopiesHint} disabled={busy} onClick={() => void actions.syncCopies(s)}>{t("同步工作副本")}</MenuItem>}
-      {s.installed && !s.bundled && (guarded || s.managedSourceStatus === "different") && <MenuItem onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("解决冲突")}</MenuItem>}
+      {needsSync && <MenuItem title={syncCopiesHint} disabled={busy} onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("同步工作副本")}</MenuItem>}
+      {!needsSync && s.installed && !s.bundled && (guarded || s.managedSourceStatus === "different") && <MenuItem onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("解决冲突")}</MenuItem>}
       {!s.bundled && (!s.conflict || s.instanceKey) && customGroupNames.length ? <>
         <div className="mg-menu-label">{t("分组")}</div>
         <MenuItem checked={!assignment} onClick={() => actions.assignGroup(s, "")}>{t("按来源")}</MenuItem>
@@ -408,7 +407,7 @@ function useSkillsData(notify: Notify) {
 }
 
 export function SkillsPage({ notify, managementAgents, onManagementAgentsChange, connected }: { notify: Notify; managementAgents: ManagementAgent[]; onManagementAgentsChange: (agents: ManagementAgent[]) => void; connected?: readonly string[] }) {
-  const { data, setDataState, batchOwner, mounted, dataRequest, scopedRequests, loading, refreshingCatalog, loadError, load, reloadLocal, reloadSkill, applyCurrentPayload } = useSkillsData(notify);
+  const { data, localRevision, setDataState, batchOwner, mounted, dataRequest, scopedRequests, loading, refreshingCatalog, loadError, load, reloadLocal, reloadSkill, applyCurrentPayload } = useSkillsData(notify);
   const [tab, setTab] = useState<"discover" | "installed">("installed");
   const [query, setQuery] = useState("");
   const [writing, setBusy] = useState(false);
@@ -420,10 +419,10 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const updateFailures = useSyncExternalStore(skillBatchRegistry.subscribeFailures, skillBatchRegistry.getFailures, skillBatchRegistry.getFailures);
   const [repoOpen, setRepoOpen] = useState(false);
   const [detail, setDetail] = useState<Skill | null>(null);
-  const [showLocations, setShowLocations] = useState(false);
+  const [detailTab, setDetailTab] = useState<DetailTab>("versions");
   const [versionTask, setVersionTask] = useState<VersionTask | null>(null);
-  const [detailDates, setDetailDates] = useState<{ id: string; dates: Record<string, number>; errors: Record<string, string> } | null>(null);
-  const exportBackup = (backup: SkillBackup) => setVersionTask({ id: backup.skillId, mode: "export", backup: backup.id });
+  const openBackup = (mode: "export" | "restore") => (backup: SkillBackup) =>
+    setVersionTask({ id: backup.skillId, mode, backup: backup.id, date: backup.backedUpAt, version: backup.version });
   const [matchTarget, setMatchTarget] = useState<({ id?: string; localPath?: string } & SkillMatchContext) | null>(null);
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const [backupsOpen, setBackupsOpen] = useState(false);
@@ -452,18 +451,23 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const openDetails = (skill: Skill, locations = false) => {
-    setDetail(skill); setShowLocations(locations);
-    void load("list_installed_skills", true);
+    setDetail(skill); setDetailTab(locations ? "updates" : "versions");
   };
+  useEffect(() => {
+    if (!detail?.installed || detail.bundled || busy || versionTask) return;
+    const refresh = () => void reloadLocal();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [detail, busy, versionTask]);
   // 从详情打开的子抽屉（关联来源、更新预览、仓库、受控源）关上后回到这个 Skill 的详情，不丢掉用户正在看的东西。
-  const [returnDetail, setReturnDetail] = useState<{ skill: Skill; locations: boolean } | null>(null);
+  const [returnDetail, setReturnDetail] = useState<{ skill: Skill; tab: DetailTab } | null>(null);
   const leaveDetail = () => {
-    if (detail) setReturnDetail({ skill: detail, locations: showLocations });
+    if (detail) setReturnDetail({ skill: detail, tab: detailTab });
     setDetail(null);
   };
   const backToDetail = () => {
     if (!returnDetail) return;
-    setDetail(returnDetail.skill); setShowLocations(returnDetail.locations); setReturnDetail(null);
+    setDetail(returnDetail.skill); setDetailTab(returnDetail.tab); setReturnDetail(null);
   };
   const run = async (command: string, args: Record<string, unknown>, id = typeof args.id === "string" ? args.id : "") => {
     if (id && !skillBatchRegistry.reserveLocal(id, command === "uninstall_skill" ? command : "local")) {
@@ -783,7 +787,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const restoreBackup = async (backup: SkillBackup) => {
     const destination = backup.restorePath ? `\n${backup.restorePath}` : "";
     if (!(await appConfirm(`${t("恢复此备份？")}${destination}`, { title: t("恢复 Skill 备份"), confirmText: t("恢复") }))) return;
-    await run("restore_skill_backup", { backupId: backup.id });
+    await run("restore_skill_backup", { backupId: backup.id }, backup.skillId);
   };
   const deleteBackup = async (backup: SkillBackup) => {
     const path = backup.backupPath ? `\n${backup.backupPath}` : "";
@@ -792,7 +796,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
       ? `${tf("清除已丢失备份“{0}”的记录？", [backup.name || backup.skillId])}${path}\n\n${t("此操作不会删除其他文件。")}${warning}`
       : `${tf("删除 Skill 备份“{0}”？", [backup.name || backup.skillId])}${path}${warning}`;
     if (!(await appConfirm(message, { title: t(backup.missing ? "清除备份记录" : "删除 Skill 备份"), confirmText: t(backup.missing ? "清除记录" : "删除"), danger: true }))) return;
-    await run("delete_skill_backup", { backupId: backup.id, missingOnly: !!backup.missing });
+    await run("delete_skill_backup", { backupId: backup.id, missingOnly: !!backup.missing }, backup.skillId);
   };
   const openRepo = (key: string) => { setRepoSelection(key); setDetail(null); setRepoOpen(true); void load("list_installed_skills", true); };
   const deferredQuery = useDeferredValue(query);
@@ -938,14 +942,6 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
       if (inPlace) setUpdateTarget({ id: skill.id, repoKey: skill.repoKey, localPath: skill.originalDir || undefined });
       else queueUpdate("update_skill", { repoKey: skill.repoKey, id: skill.id });
     },
-    syncCopies: async (skill) => {
-      if (!await appConfirm(t(SYNC_COPIES_HINT), { title: t("同步工作副本") })) return false;
-      try {
-        const rows = await invoke<LocalSkillVersion[]>("list_skill_versions", {id: skill.id});
-        if (rows.some((v) => v.comparisonError)) throw new Error(t("部分安装位置无法比较，请先处理后重试。"));
-        return await run("manage_skill_version", {action: {kind: "syncCopies", id: skill.id, revisions: Object.fromEntries(rows.map(v => [v.root, v.revision]))}});
-      } catch (e) { await notify("Skills", String(e), "failed"); return false; }
-    },
     run,
   };
   const rowActions = useMemo<SkillRowActions>(() => ({
@@ -957,22 +953,24 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     toggle: (...args) => rowActionImpl.current!.toggle(...args),
     install: (...args) => rowActionImpl.current!.install(...args),
     update: (...args) => rowActionImpl.current!.update(...args),
-    syncCopies: (...args) => rowActionImpl.current!.syncCopies(...args),
     run: (...args) => rowActionImpl.current!.run(...args),
   }), []);
   const discoverCount = useMemo(() => discoverGroups.reduce((count, group) => count + group.items.length, 0), [discoverGroups]);
   const installedCount = useMemo(() => aggregateSkillGroupItems(knownSkills.filter(s => s.installed)).length, [knownSkills]);
   const pageLoading = tab === "installed" ? loading : refreshingCatalog || (!data && loading);
   const sortLabel = `${t("按名称排序")} (${groupSortDirection === "asc" ? "A-Z" : groupSortDirection === "desc" ? "Z-A" : "A-Z / Z-A"})`;
-  const currentDetail = detail ? allGroups.flatMap((group) => group.items).find((skill) => skillIdentityKey(skill) === skillIdentityKey(detail))
-    || (detail.installed || guardedIds.has(detail.id) ? null : detail) : null;
-  // 详情「更新」一节的直接更新：和行里的「更新」按钮同一条件，只给由 Codex++ 管理更新的 Skill（原位维护的走预览）。
-  const detailQueueUpdate = Boolean(currentDetail && currentDetail.installed && !currentDetail.bundled && currentDetail.updateAvailable
-    && !currentDetail.conflict && !conflictIds.has(currentDetail.id) && !guardedIds.has(currentDetail.id)
-    && !(currentDetail.originalDir && currentDetail.updateOwner !== "manager")
-    && ((!currentDetail.originalDir && !(currentDetail.updateOwner === "" && currentDetail.installChannel)) || currentDetail.updateOwner === "manager")
-    && !currentDetail.locations?.some((location) => location.rootKind === "shared")
-    && !updates.some((item) => item.id === currentDetail.id));
+  // 同一个 ID 的独立安装可能分属不同仓库和分组。详情按实际位置展示，不受列表过滤影响。
+  const currentDetail = useMemo(() => {
+    if (!detail?.installed || detail.bundled) return detail;
+    const instances = knownSkills.filter(s => s.installed && !s.bundled && s.id === detail.id);
+    if (instances.length < 2) return instances[0] || null;
+    const selected = instances.find(s => skillIdentityKey(s) === skillIdentityKey(detail))
+      || instances.find(s => s.originalDir && s.originalDir === detail.originalDir) || instances[0];
+    const locations = new Map(instances.flatMap(s => (s.locations || []).map(loc => [loc.manifestPath, loc] as const)));
+    const managed = instances.find(s => s.managedSourceDir);
+    return { ...selected, displayInstances: instances, locations: [...locations.values()],
+      managedSourceDir: managed?.managedSourceDir, managedSourceStatus: managed?.managedSourceStatus, managedSourceError: managed?.managedSourceError };
+  }, [detail, knownSkills]);
   // 空状态分开说：读取中、读取失败、搜索无结果、还没有 Skill，各配合适的按钮。
   const visibleCount = groups.reduce((sum, group) => sum + group.items.length, 0);
   const readFailed = !data ? Boolean(loadError) : !data.inventoryOk && !data.skills.length;
@@ -1082,25 +1080,21 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         </>}</SortableSkillGroup>;
       })}</SortableContext></DndContext> : null}
     </div>
-    {repoOpen && <SkillRepoDrawer repos={data?.repos || []} catalog={data?.repositorySkills || []} counts={data?.repoCounts || {}} initialKey={repoSelection} busy={busy} updates={updates} conflictIds={guardedIds} onClose={() => { setRepoOpen(false); backToDetail(); }} onSave={saveRepo} onDelete={(r) => void deleteRepo(r)} onInspect={inspectRepo} onOpenUrl={(url) => void openUrl(url)} onOpenSkill={setDetail} onRun={(command, args) => { queueUpdate(command, args); }} />}
-    {currentDetail && <SkillDetailDrawer skill={conflictIds.has(currentDetail.id) && !currentDetail.conflict ? { ...currentDetail, conflict: t("同名 Skill 内容存在冲突，请先确认各安装位置。") } : currentDetail}
-      dates={detailDates?.id === currentDetail.id ? detailDates.dates : undefined} comparisonErrors={detailDates?.id === currentDetail.id ? detailDates.errors : undefined}
-      onExpand={() => { const id = currentDetail.id;
-        void invoke<LocalSkillVersion[]>("list_skill_versions", { id }).then(rows => setDetailDates({ id,
-          dates: Object.fromEntries(rows.flatMap(row => row.modifiedAtMs === null ? [] : [[row.root, row.modifiedAtMs]])),
-          errors: Object.fromEntries(rows.flatMap(row => row.comparisonError ? [[row.root, row.comparisonError]] : [])),
-        }), e => notify("Skills", String(e), "failed")); }}
-      showLocations={showLocations} onArchive={() => setVersionTask({ id: currentDetail.id, mode: "archive" })} onExport={exportBackup}
+    {repoOpen && <SkillRepoDrawer repos={data?.repos || []} catalog={data?.repositorySkills || []} counts={data?.repoCounts || {}} initialKey={repoSelection} busy={busy} updates={updates} conflictIds={guardedIds} onClose={() => { setRepoOpen(false); backToDetail(); }} onSave={saveRepo} onDelete={(r) => void deleteRepo(r)} onInspect={inspectRepo} onOpenUrl={(url) => void openUrl(url)} onOpenSkill={openDetails} onRun={(command, args) => { queueUpdate(command, args); }} />}
+    {currentDetail && <SkillDetailDrawer key={currentDetail.id} skill={currentDetail} localRevision={localRevision} verifying={data?.overviewOnly}
+      tab={detailTab} onTab={setDetailTab} onRefresh={() => void reloadLocal()}
+      onResolve={() => setVersionTask({ id: currentDetail.id, mode: "resolve" })}
+      onRun={(action) => run("manage_skill_version", { action }, currentDetail.id)}
+      onArchive={() => setVersionTask({ id: currentDetail.id, mode: "archive" })} onExport={openBackup("export")} onRestoreTo={openBackup("restore")}
       onLocal={() => setVersionTask({ id: currentDetail.id, mode: "local" })}
-      count={data?.repoCounts?.[currentDetail.repoKey]} backups={(data?.backups || []).filter((backup) => backup.skillId === currentDetail.id)} busy={busy}
-      onClose={() => { setDetail(null); setReturnDetail(null); }} onOpenUrl={(url) => void openUrl(url)}
-      onOpenRepo={() => { if (repoOpen) setDetail(null); else { leaveDetail(); openRepo(currentDetail.repoKey); } }}
+      backups={(data?.backups || []).filter((backup) => backup.skillId === currentDetail.id)} busy={writing || skillBatchRegistry.isWriting(currentDetail.id)}
+      onClose={() => setDetail(null)} onOpenUrl={(url) => void openUrl(url)}
+      onOpenRepo={(key) => { if (repoOpen) setDetail(null); else { leaveDetail(); openRepo(key); } }}
       onManageSource={() => { leaveDetail(); setDuplicatesOpen(true); }}
-      onMatch={(localPath, context) => { leaveDetail(); setMatchTarget({ id: currentDetail.id, localPath: localPath || (currentDetail.conflictKind === "independent" ? currentDetail.originalDir || undefined : undefined), ...context }); }}
+      onMatch={(localPath, context) => { leaveDetail(); setMatchTarget({ id: currentDetail.id, localPath, ...context }); }}
       onRestore={(backup) => void restoreBackup(backup)}
       onDeleteBackup={(backup) => void deleteBackup(backup)}
       onUpdate={(repoKey, localPath) => { setUpdateTarget({ id: currentDetail.id, repoKey, localPath }); leaveDetail(); }}
-      onQueueUpdate={detailQueueUpdate ? () => queueUpdate("update_skill", { repoKey: currentDetail.repoKey, id: currentDetail.id }) : undefined}
       />}
     {matchTarget && <SkillSourceMatchDrawer repos={data?.repos || []} id={matchTarget.id} localPath={matchTarget.localPath}
       agentLabel={matchTarget.agentLabel} currentRepoKey={matchTarget.currentRepoKey} currentRepoPath={matchTarget.currentRepoPath}
@@ -1109,8 +1103,8 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
       onClose={() => { setMatchTarget(null); backToDetail(); }} onAddRepo={addMatchingRepo} onApply={applySourceMatches}/>}
     {duplicatesOpen && <SkillDuplicatesDrawer onClose={() => { setDuplicatesOpen(false); backToDetail(); }} onArchive={(previewId, id, kind) => run("archive_skill_duplicate", { previewId, id, kind })}/>}
     {bundleExportOpen && <SkillBundleExportDrawer groups={bundleGroups} busy={busy} onClose={() => setBundleExportOpen(false)} onExport={(selected) => void exportSkillBundle(selected)}/>}
-    {backupsOpen && <SkillBackupsDrawer backups={data?.backups || []} busy={busy} onClose={() => setBackupsOpen(false)} onRestore={(backup) => void restoreBackup(backup)} onDelete={(backup) => void deleteBackup(backup)} onExport={exportBackup}/>}
-    {versionTask && <SkillVersionPicker task={versionTask} roots={{ ...data?.agentSkillsDirs, ...(data?.codexSkillsDir && { codex: data.codexSkillsDir }) }} onClose={() => setVersionTask(null)} onRun={(action) => run("manage_skill_version", { action })}/>}
+    {backupsOpen && <SkillBackupsDrawer backups={data?.backups || []} busy={busy} onClose={() => setBackupsOpen(false)} onRestore={(backup) => void restoreBackup(backup)} onRestoreTo={openBackup("restore")} onDelete={(backup) => void deleteBackup(backup)} onExport={openBackup("export")}/>}
+    {versionTask && <SkillVersionPicker task={versionTask} roots={{ ...(data?.codexSkillsDir && { codex: data.codexSkillsDir }), ...data?.agentSkillsDirs, ...(data?.sharedSkillsDir && { shared: data.sharedSkillsDir }) }} onClose={() => setVersionTask(current => current === versionTask ? null : current)} onRun={(action) => run("manage_skill_version", { action }, versionTask.id)}/>}
     {updateTarget && <SkillInPlaceUpdateDrawer id={updateTarget.id} repoKey={updateTarget.repoKey} localPath={updateTarget.localPath} onClose={() => { setUpdateTarget(null); backToDetail(); }} onExecute={(previewId) => run("execute_skill_in_place_update", { previewId })}/>}
   </div>;
 }
