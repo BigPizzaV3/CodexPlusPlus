@@ -241,11 +241,14 @@ export function ExtensionPublishDialog({ id, onClose, onOpenUrl, onPublished }: 
           {report && error ? <p className="community-ext-dialog-warning">{error}</p> : null}
         </div>
         <div className="app-dialog-actions">
+          {report?.gh.ready && !result?.ok && (
+            <span className="publish-destination">{tf("公开仓库 · {0}", [report.publishedRepo || `${report.gh.account}/${repoName.trim()}`])}</span>
+          )}
           <Button disabled={isBusy} onClick={onClose} variant="secondary">{result?.ok ? t("完成") : t("取消")}</Button>
           {result?.ok ? null : (
             <Button disabled={!canPublish} onClick={() => void publish()}>
               {busy === "publish" ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              {busy === "publish" ? t("正在发布…") : busy === "check" ? t("正在检查…") : t("发布")}
+              {busy === "publish" ? t("正在发布…") : busy === "check" ? t("正在检查…") : t("公开发布")}
             </Button>
           )}
         </div>

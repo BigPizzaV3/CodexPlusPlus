@@ -82,6 +82,7 @@ import {
   normalizeTokenCountInput,
   modelMetadataKey,
   modelFastSupportMode,
+  synchronizeModelMetadataImageSupport,
   modelMultiAgentMode,
   synchronizeModelMetadataLiteSupport,
   synchronizeModelMetadataFastSupport,
@@ -2091,9 +2092,9 @@ function RelayProfileEditor({
                     />
                   </span>
                   <span className="relay-model-head-bulk">
-                    {t("图片处理")}
+                    {t("发图方式")}
                     <AppSelect
-                      ariaLabel={t("全部模型的图片处理方式")}
+                      ariaLabel={t("全部模型的发图方式")}
                       className="relay-model-bulk-select"
                       disabled={vlmUnsupportedProtocol}
                       menuWidth={160}
@@ -2107,7 +2108,7 @@ function RelayProfileEditor({
                       ]}
                       placeholder={t("全部设为…")}
                       size="sm"
-                      title={t("把所有模型设为同一种图片处理方式")}
+                      title={t("把所有模型设为同一种发图方式")}
                       value=""
                     />
                   </span>
@@ -2252,9 +2253,9 @@ function RelayProfileEditor({
                             />
                           </div>
                           <div className="relay-model-cell relay-model-cell-image">
-                            <span className="relay-model-cell-label">{t("图片处理方式")}</span>
+                            <span className="relay-model-cell-label">{t("发图方式")}</span>
                             <AppSelect
-                              ariaLabel={t("图片处理方式")}
+                              ariaLabel={t("发图方式")}
                               className="text-xs"
                               value={row.imageHandling}
                               disabled={vlmUnsupportedProtocol}
@@ -2312,6 +2313,24 @@ function RelayProfileEditor({
                         </div>
                         {importing ? (
                           <section className="relay-model-import-workbench">
+                            <p className="field-hint relay-model-save-note">{t("先保存此模型，再保存供应商；取消本次模型编辑不会更改已保存的配置。")}</p>
+                            <Field label={t("上游是否收图")}>
+                              <AppSelect
+                                ariaLabel={t("上游是否收图")}
+                                value={importPrefillSource === "builtin" || !Array.isArray(metadataImportPreview?.metadata.input_modalities)
+                                  ? "inherit" : metadataImportPreview.metadata.input_modalities.includes("image") ? "supported" : "unsupported"}
+                                options={[{ value: "inherit", label: t("继承模型默认能力") }, { value: "supported", label: t("支持图像输入") }, { value: "unsupported", label: t("不支持图像输入") }]}
+                                onChange={(value) => {
+                                  const changed = synchronizeModelMetadataImageSupport(metadataImportDocument, slug, value as ModelFastSupportMode, builtinDocument);
+                                  if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
+                                  setMetadataImportDocument(changed.document);
+                                  setMetadataImportPreview(changed.preview);
+                                  setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                  setMetadataImportError("");
+                                }}
+                              />
+                              <p className="field-hint">{t("只为能接收图片的上游开启。自动组要求所有成员支持图片，模型组也可单独指定图像输入模型。")}</p>
+                            </Field>
                             <Field label={t("Fast（priority）支持")}>
                               <AppSelect
                                 ariaLabel={t("Fast（priority）支持")}
@@ -4141,7 +4160,7 @@ function relayCombinedCommonConfig(settings: BackendSettings): string {
 }
 
 /** 直连供应商的独立代理：沿用系统代理（存空）/ 单独代理（存地址）/ 不使用代理（存 `direct`，#3297）。 */
-function DirectProxyField({ proxy }: { proxy: { value: string; error: string | null; onChange: (value: string) => void } }) {
+export function DirectProxyField({ proxy }: { proxy: { value: string; error: string | null; onChange: (value: string) => void } }) {
   // 选了「单独代理」但还没填地址时值仍为空，单独记住这个选择，不然会跳回「沿用系统代理」。
   const [pickedCustom, setPickedCustom] = useState(false);
   const mode: GatewayProxyMode = isDirectProxy(proxy.value) ? "direct" : proxy.value.trim() || pickedCustom ? "custom" : "system";
@@ -4153,7 +4172,7 @@ function DirectProxyField({ proxy }: { proxy: { value: string; error: string | n
   };
   return (
     <div className="pf-field relay-field-proxy">
-      <span>{t("直连独立代理")}</span>
+      <span>{t("直连独立代理")} · {t("仅直连")}</span>
       <div aria-label={t("直连独立代理")} className="pf-seg" role="radiogroup">
         {([
           ["system", t("沿用系统代理")],

@@ -13,9 +13,9 @@
    */
   const codexPlusRemoteRoleLabels = { view: "只能查看", message: "可发消息", full: "完全控制" };
   const codexPlusRemoteRoleHints = {
-    view: "看会话和输出",
-    message: "还能发消息、插话、停止、新建会话",
-    full: "还能审批命令、回答提问、改模型和权限",
+    view: "仅可查看会话和输出，不能发送消息。",
+    message: "可查看、新建会话、发消息和停止任务，不能审批命令。",
+    full: "还可审批命令、回答提问、更改模型和权限。请仅授予可信设备。",
   };
   const codexPlusRemotePageState = {
     data: null,
@@ -233,7 +233,7 @@
     const state = codexPlusRemotePageState;
     const data = state.data;
     const busy = Boolean(state.busy);
-    // 页面名和「实验」标在 Codex++ 左栏里，分组挂在它下面（installCodexPlusEmbeddedNav），右边每组第一节的标题就是大标题。
+    // 页面名在 Codex++ 左栏里，分组挂在它下面（installCodexPlusEmbeddedNav），右边每组第一节的标题就是大标题。
     const banner = [
       state.error || data?.error || data?.lan?.error ? `<div class="codex-plus-remote-banner" data-tone="warn" role="alert">${escapeHtml(state.error || data?.error || data?.lan?.error)}</div>` : "",
       state.notice ? `<div class="codex-plus-remote-banner" data-tone="ok" role="status">${escapeHtml(state.notice)}</div>` : "",
@@ -246,23 +246,25 @@
     const lan = data.lan || {};
     const devices = Array.isArray(data.devices) ? data.devices : [];
     const url = data.url || "";
-    const main = `<section class="codex-plus-settings-section" aria-label="远程控制">
-      <h2 class="codex-plus-settings-section-title">远程控制</h2>
+    const main = `<section class="codex-plus-settings-section" aria-label="访问设置">
+      <h2 class="codex-plus-settings-section-title">访问设置</h2>
       <div class="codex-plus-settings-card">
         ${codexPlusRemoteRow("启用远程控制", `在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。${data.weixinFocusEnabled && !data.running ? "开启远程控制会中断正在独立后台运行的微信专注轮次。" : ""}`,
           `${data.running ? '<span class="codex-plus-provider-badge" data-tone="active">运行中</span>' : ""}${codexPlusRemoteToggle(data.enabled ? "disable" : "enable", Boolean(data.enabled), "启用远程控制")}`)}
+        ${codexPlusRemoteRow("连接手机", "在同一 Wi-Fi 或 Tailscale 网络中，用手机扫描配对码。",
+          '<button type="button" class="codex-plus-action-button" data-codex-remote-action="showDevices">前往配对</button>')}
         ${codexPlusRemoteRow("允许微信专注操作桌面会话", "远程控制关闭时，仅在此项开启后，已扫码绑定的微信用户仍可进入桌面会话、发消息和处理审批。不会开启网页访问。",
           codexPlusRemoteToggle("setWeixinFocus", Boolean(data.weixinFocusEnabled), "允许微信专注操作桌面会话"))}
-        ${url ? codexPlusRemoteRow("本机访问链接", `<code class="codex-plus-remote-url">${escapeHtml(url.replace(/#token=.*/, "#token=…"))}</code><br>链接里带着访问令牌，拿到链接就能操控 Codex，不要发给别人。`,
+        ${url ? codexPlusRemoteRow("本机访问链接", `<code class="codex-plus-remote-url">${escapeHtml(url.replace(/#token=.*/, "#token=…"))}</code><br>仅供这台电脑使用。链接含访问令牌，请勿分享。`,
           `<button type="button" class="codex-plus-action-button" data-codex-remote-action="copy">${state.copied === url ? "已复制" : "复制"}</button>
            <button type="button" class="codex-plus-action-button" data-codex-remote-action="openBrowser">在浏览器打开</button>`) : ""}
-        ${data.enabled ? codexPlusRemoteRow("更换令牌", "之前打开的本机页面会立刻失效；已配对的手机不受影响。",
+        ${data.enabled ? codexPlusRemoteRow("更换本机令牌", "本机旧链接会立即失效，已配对设备无需重新配对。",
           `<button type="button" class="codex-plus-action-button" data-codex-remote-action="resetToken" ${busy ? "disabled" : ""}>更换</button>`) : ""}
       </div>
     </section>`;
     const addresses = Array.isArray(lan.addresses) ? lan.addresses : [];
-    const phones = `<section class="codex-plus-settings-section" aria-label="手机与其它设备">
-      <h2 class="codex-plus-settings-section-title">手机与其它设备</h2>
+    const phones = `<section class="codex-plus-settings-section" aria-label="设备配对">
+      <h2 class="codex-plus-settings-section-title">设备配对</h2>
       <div class="codex-plus-settings-card">
         ${!data.enabled ? codexPlusRemoteRow("先启用远程控制", "启用后，同一 Wi-Fi 或 Tailscale 网络里的手机才能配对访问。",
           `<button type="button" class="codex-plus-action-button" data-codex-remote-action="enable" ${busy ? "disabled" : ""}>启用远程控制</button>`) : `
@@ -273,8 +275,8 @@
             ? addresses.map((item) => `<span class="codex-plus-remote-address"><code>${escapeHtml(item.url)}</code><span class="codex-plus-provider-badge">${item.kind === "tailscale" ? "Tailscale" : "局域网"}</span><button type="button" class="codex-plus-action-button" data-codex-remote-action="copyAddress" data-codex-remote-address="${escapeHtml(item.url)}"${state.copied === item.url ? "" : ` aria-label="复制地址 ${escapeHtml(item.url)}"`}>${state.copied === item.url ? "已复制" : "复制"}</button></span>`).join("")
             : "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。")}
           ${lan.fingerprint ? codexPlusRemoteRow("证书指纹", `<code class="codex-plus-remote-fingerprint">${escapeHtml(lan.fingerprint)}</code><br>证书是这台电脑自己签的，手机第一次打开会提示不受信任。可以在浏览器的证书详情里核对这串指纹，一致再继续访问。`) : ""}
-          ${codexPlusRemoteRow("添加设备", "选好权限后生成一次性配对码（5 分钟内有效），用手机相机扫码打开，确认后即配对完成。",
-            `${codexPlusRemoteRoleSwitch(state.pairRole)}<button type="button" class="codex-plus-action-button" data-codex-remote-action="startPairing" ${busy ? "disabled" : ""}>${data.pairing ? "重新生成" : "生成配对码"}</button>`)}
+          ${codexPlusRemoteRow("添加设备", `配对码 5 分钟内有效。请用手机扫码，核对设备名后确认。<br><span aria-live="polite">${escapeHtml(codexPlusRemoteRoleHints[state.pairRole])}</span>`,
+            `${codexPlusRemoteRoleSwitch(state.pairRole)}<button type="button" class="codex-plus-action-button" data-codex-remote-action="startPairing" ${busy ? "disabled" : ""}>${data.pairing ? "重新生成" : "生成配对码"}</button>`, " data-codex-remote-pair-row")}
           ${renderCodexPlusRemotePairing(data.pairing)}` : lan.enabled && !busy ? codexPlusRemoteRow("访问地址", "局域网监听未启动，请关闭后重新开启。") : ""}`}
       </div>
     </section>`;
@@ -289,9 +291,9 @@
     const help = `<section class="codex-plus-settings-section" aria-label="使用说明">
       <h2 class="codex-plus-settings-section-title">使用说明</h2>
       <div class="codex-plus-settings-card">
-        ${codexPlusRemoteRow("会话在这里执行", "手机上的操作都落到这个 Codex 里。没打开的会话，手机发消息时会自动在这里打开。")}
+        ${codexPlusRemoteRow("会话在哪里运行", "远程操作在这台电脑上执行。桌面未连接时，可用的会话由后台进程处理。")}
         ${codexPlusRemoteRow("审批与提问", "命令审批、模型提问会同时出现在这里和手机上，任一端处理即可。")}
-        ${codexPlusRemoteRow("不在同一网络时", "在电脑和手机上都装 Tailscale 并登录同一账号，就能用 Tailscale 地址随时访问，不经过任何第三方服务器。")}
+        ${codexPlusRemoteRow("不在同一网络时", "两台设备可加入同一个 Tailscale 网络，或在 Codex++ 管理器的「远程控制」中选择手机 App 或浏览器跨网连接。")}
         ${codexPlusRemoteRow("提醒", "手机页面开着时，需要审批、模型提问或一轮跑完会用标题、振动和系统通知提醒；页面关掉后收不到。")}
       </div>
     </section>`;
@@ -323,9 +325,20 @@
     if (roleButton && !roleButton.disabled) {
       const role = roleButton.getAttribute("data-codex-remote-role");
       const deviceId = roleButton.getAttribute("data-codex-remote-device") || "";
+      if (!Object.hasOwn(codexPlusRemoteRoleLabels, role)) return;
       if (!deviceId) {
+        // 只更新本次配对的权限和说明。重建整页会让键盘焦点和读屏的实时区域一起丢失。
+        const row = roleButton.closest("[data-codex-remote-pair-row]");
+        if (!row) return;
         state.pairRole = role;
-        renderCodexPlusRemotePage();
+        for (const option of row.querySelectorAll("[data-codex-remote-role]")) {
+          option.setAttribute("aria-checked", String(option === roleButton));
+        }
+        const hint = row.querySelector('[aria-live="polite"]');
+        if (hint) {
+          hint.textContent = codexPlusRemoteRoleHints[role];
+          if (codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(hint);
+        }
         return;
       }
       const device = state.data?.devices?.find((item) => item.id === deviceId);
@@ -344,6 +357,15 @@
     const provider = button.getAttribute("data-codex-remote-robot") || "";
     const robot = state.robots?.[provider] || {};
     switch (action) {
+      case "showDevices": {
+        // 复用左栏的分组切换，不自动开启服务、局域网或发码。
+        const page = button.closest(".codex-plus-remote-page");
+        const selector = '[data-codex-plus-embedded-section="devices"]';
+        page?.querySelector(selector)?.click();
+        // 切换分组会重建左栏，不能继续使用旧按钮。
+        page?.querySelector(selector)?.focus({ preventScroll: true });
+        return;
+      }
       case "robotReload":
         await codexPlusRemoteLoadRobots();
         return;
@@ -500,10 +522,10 @@
   /** 左栏目录：页面里的左栏和图标栏悬浮卡片共用。 */
   const codexPlusRemoteSectionNav = {
     title: "远程控制",
-    titleHtml: '远程控制<em class="codex-plus-feature-tag" data-tone="experimental">实验</em>',
+    titleHtml: "远程控制",
     groups: [
-      { id: "remote", label: "远程控制", icon: "core" },
-      { id: "devices", label: "手机与其它设备", icon: "standalone" },
+      { id: "remote", label: "访问设置", icon: "core" },
+      { id: "devices", label: "设备配对", icon: "standalone" },
       { id: "notify", label: "钉钉与飞书通知", icon: "chat" },
       { id: "help", label: "使用说明", icon: "tools" },
     ],

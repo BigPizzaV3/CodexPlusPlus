@@ -749,6 +749,20 @@ export function synchronizeModelMetadataFastSupport(
 export function synchronizeModelMetadataLiteSupport(
   source: string, targetSlug: string, mode: "inherit" | "supported" | "unsupported",
   builtinDocument?: string,
+) {
+  return synchronizeModelCapability(source, targetSlug, mode, builtinDocument, "use_responses_lite");
+}
+
+/** 图像开关只改变 image，保留音频等已有声明。 */
+export function synchronizeModelMetadataImageSupport(
+  source: string, targetSlug: string, mode: ModelFastSupportMode, builtinDocument?: string,
+) {
+  return synchronizeModelCapability(source, targetSlug, mode, builtinDocument, "input_modalities");
+}
+
+function synchronizeModelCapability(
+  source: string, targetSlug: string, mode: ModelFastSupportMode, builtinDocument: string | undefined,
+  field: "input_modalities" | "use_responses_lite",
 ): { document: string; preview: ImportedModelMetadata } | null {
   let root: unknown;
   try {
@@ -758,8 +772,16 @@ export function synchronizeModelMetadataLiteSupport(
   } catch { return null; }
   const matches = documentCandidates(root)?.filter((entry) => slugMatchesIgnoreCase(entry.slug, targetSlug));
   if (!matches || matches.length !== 1) return null;
-  if (mode === "inherit") delete matches[0].use_responses_lite;
-  else matches[0].use_responses_lite = mode === "supported";
+  if (mode === "inherit") delete matches[0][field];
+  else if (field === "use_responses_lite") matches[0][field] = mode === "supported";
+  else {
+    const builtin = builtinDocument ? parseModelMetadataDocument(builtinDocument, targetSlug) : null;
+    const current = matches[0][field] ?? (builtin?.ok ? builtin.value.metadata[field] : undefined);
+    const modalities = new Set(Array.isArray(current) ? current : ["text"]);
+    if (mode === "supported") modalities.add("image");
+    else modalities.delete("image");
+    matches[0][field] = modalities.size ? [...modalities] : ["text"];
+  }
   // 撤销最后一个覆盖时恢复预填，避免把仅含 slug 的文档保存成空的自定义配置。
   const restoreBuiltin = mode === "inherit" && builtinDocument && isRecord(root)
     && Object.keys(root).length === 1 && Array.isArray(root.models) && root.models.length === 1

@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod antigravity_windows;
+pub mod discussion;
 mod dsh;
 pub mod executor;
 pub mod integration;

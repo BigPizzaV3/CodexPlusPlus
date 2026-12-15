@@ -240,6 +240,43 @@ pub struct RequestTrace {
     pub attempt_details: Vec<RequestAttemptDetail>,
 }
 
+/// 仅保留固定用途，不把原始任务元数据或历史消息写入日志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestPurpose {
+    MemoryExtract,
+    MemoryConsolidation,
+    ThreadTitle,
+}
+
+pub(crate) fn request_purpose(request: &Value) -> Option<RequestPurpose> {
+    use RequestPurpose::*;
+    match request.get("model").and_then(Value::as_str).map(str::trim) {
+        Some(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL) => return Some(MemoryExtract),
+        Some(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL) => return Some(MemoryConsolidation),
+        _ => {}
+    }
+    let metadata = request.get("client_metadata")?;
+    let nested = metadata.get("x-codex-turn-metadata");
+    let parsed = nested.and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let mut purpose = None;
+    for source in [Some(metadata), parsed.as_ref().or(nested)].into_iter().flatten() {
+        for key in ["turn_trigger", "thread_source", "task_type"] {
+            let candidate = match source.get(key).and_then(Value::as_str).map(str::trim) {
+                Some("memory_stage1" | "memory_extract") => MemoryExtract,
+                Some("memory_stage2" | "memory_consolidation") => MemoryConsolidation,
+                Some("thread_title") => ThreadTitle,
+                _ => continue,
+            };
+            if purpose.is_some_and(|previous| previous != candidate) {
+                return None;
+            }
+            purpose = Some(candidate);
+        }
+    }
+    purpose
+}
+
 /// 管理器「请求日志」页展示的一条记录。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -289,6 +326,8 @@ pub struct RequestLogEntry {
     pub stream_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RequestUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<RequestPurpose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_summary: Option<RequestContextSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +536,7 @@ pub fn finish_request(entry: &RequestLogEntry) {
     // 单元测试里默认路径指向真实用户状态目录，同样不写。
     if !(cfg!(test) && log_path_override().is_none()) {
         crate::gateway::usage::record_entry(logged);
+        crate::gateway::otlp::enqueue_request_log(logged, None);
     }
 }
 
@@ -771,6 +811,8 @@ pub fn read_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogEntry>> 
 pub struct RequestLogFilter {
     /// 只要这个时间之后开始的请求。
     pub since_ms: Option<u64>,
+    /// 不含此刻及之后开始的请求。
+    pub until_ms: Option<u64>,
     pub agent: Option<String>,
     pub relay_id: Option<String>,
     /// 只要没有供应商归属（`relay_id` 为空）的请求：对应用量统计「按供应商」里的「未知」行，和不筛供应商是两回事。
@@ -787,6 +829,7 @@ impl RequestLogFilter {
             entry.timestamp_ms
         };
         self.since_ms.is_none_or(|since| started >= since)
+            && self.until_ms.is_none_or(|until| started < until)
             && self.agent.as_deref().is_none_or(|agent| entry.agent_id() == agent)
             && self.relay_id.as_deref().is_none_or(|relay| entry.relay_id == relay)
             && (!self.relay_unknown || entry.relay_id.trim().is_empty())
@@ -1207,6 +1250,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn request_purpose_requires_explicit_unambiguous_evidence() {
+        use super::{request_purpose, RequestPurpose::*};
+        for (body, expected) in [
+            (json!({"model":"cpx-memory/extract"}), Some(MemoryExtract)),
+            (json!({"model":"cpx-memory/consolidation"}), Some(MemoryConsolidation)),
+            (json!({"client_metadata":{"thread_source":"thread_title"}}), Some(ThreadTitle)),
+            (json!({"client_metadata":{"x-codex-turn-metadata":r#"{"turn_trigger":"memory_stage1"}"#}}), Some(MemoryExtract)),
+            (json!({"client_metadata":{"x-codex-turn-metadata":{"task_type":"memory_stage2"}}}), Some(MemoryConsolidation)),
+            (json!({"client_metadata":{"thread_source":"thread_title","task_type":"memory_stage1"}}), None),
+            (json!({"model":"gpt-6-luna","input":"memory_stage1"}), None),
+        ] {
+            assert_eq!(request_purpose(&body), expected);
+        }
+        let mut row = entry("purpose");
+        let legacy = serde_json::to_value(&row).unwrap();
+        assert!(legacy.get("purpose").is_none());
+        assert!(serde_json::from_value::<RequestLogEntry>(legacy).unwrap().purpose.is_none());
+        row.purpose = Some(MemoryExtract);
+        assert_eq!(serde_json::to_value(row).unwrap()["purpose"], "memoryExtract");
+    }
+
+    #[test]
     fn context_summary_stays_with_the_exact_live_request() {
         let request = entry("context-summary-exact");
         let other = entry("context-summary-concurrent");
@@ -1225,6 +1290,7 @@ mod tests {
     fn entry(id: &str) -> RequestLogEntry {
         RequestLogEntry {
             route: None,
+            purpose: None,
             context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
@@ -1502,6 +1568,15 @@ mod tests {
 
         let relay = RequestLogFilter { relay_id: Some("relay-b".to_string()), since_ms: Some(3_500), ..Default::default() };
         assert_eq!(ids(&read_request_log_page_at(&path, 10, &relay).unwrap()), vec!["e3"]);
+
+        let bounded = RequestLogFilter {
+            since_ms: Some(2_000),
+            until_ms: Some(4_000),
+            ..Default::default()
+        };
+        let page = read_request_log_page_at(&path, 2, &bounded).unwrap();
+        assert_eq!(ids(&page), vec!["e2", "e1"]);
+        assert!(!page.more);
 
         let limited = read_request_log_page_at(&path, 2, &RequestLogFilter::default()).unwrap();
         assert_eq!(ids(&limited), vec!["e3", "e2"]);
@@ -2382,6 +2457,7 @@ mod tests {
             state: Some("running".to_string()),
             agent: None,
             route: None,
+            purpose: None,
             context_summary: None,
             final_response_evidence: None,
             final_response_id: None,

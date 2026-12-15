@@ -21,6 +21,15 @@ pub struct ProviderImportRequest {
     /// 导入到哪里：空为直连模式供应商（原有行为），`pool` 为网关共享供应商。
     #[serde(default)]
     pub target: String,
+    /// 可选：默认模型名（导入链接 `model` 参数）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// 可选：模型列表（导入链接 `modelList` / `models` 参数，换行或逗号分隔）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_list: String,
+    /// 可选：代理地址（导入链接 `proxy` 参数）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
 }
 
 /// 导入目标：网关共享供应商。
@@ -28,6 +37,8 @@ pub const IMPORT_TARGET_POOL: &str = "pool";
 
 /// 唯一接受的导入链接地址（查询参数之前的部分）。
 pub const PROVIDER_IMPORT_URL: &str = "codexplusplus://v1/import/provider";
+/// 简写导入链接地址。
+pub const PROVIDER_IMPORT_URL_SHORT: &str = "codexplusplus://import/provider";
 
 /// 待确认导入和它的指纹。指纹是 pending 文件内容的 SHA-256：弹窗展示时拿到，确认时带回，
 /// 后端比对一致才写入，免得用户确认的是一条、实际导入的是随后被新链接覆盖的另一条。
@@ -371,6 +382,9 @@ pub fn import_provider_to_pool(
         base_url: request.base_url.clone(),
         protocol: relay_protocol(&request.wire_api),
         keys: vec![request.api_key.clone()],
+        model: request.model.clone(),
+        model_list: request.model_list.clone(),
+        proxy: (!request.proxy.trim().is_empty()).then(|| request.proxy.clone()),
         ..ProviderInput::default()
     };
     let (_, id) = crate::gateway::apply::create_provider(store, &input, "import:url", None)?;
@@ -469,7 +483,10 @@ pub fn import_provider_with_store(
 
 pub fn request_from_url(url: &str) -> anyhow::Result<ProviderImportRequest> {
     let (location, query) = url.trim().split_once('?').context("导入链接缺少查询参数")?;
-    if location.trim_end_matches('/') != PROVIDER_IMPORT_URL {
+    let normalized_location = location.trim_end_matches('/');
+    if !normalized_location.eq_ignore_ascii_case(PROVIDER_IMPORT_URL)
+        && !normalized_location.eq_ignore_ascii_case(PROVIDER_IMPORT_URL_SHORT)
+    {
         anyhow::bail!("只支持 {PROVIDER_IMPORT_URL} 导入链接");
     }
     let mut values = std::collections::BTreeMap::<String, String>::new();
@@ -482,6 +499,25 @@ pub fn request_from_url(url: &str) -> anyhow::Result<ProviderImportRequest> {
     }
     let base_url = required_value(&values, "baseUrl")?;
     validate_import_base_url(&base_url)?;
+    let model = values
+        .get("model")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let model_list = values
+        .get("modelList")
+        .or_else(|| values.get("models"))
+        .map(|v| {
+            v.split([',', '\n'])
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let proxy = values
+        .get("proxy")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
     Ok(ProviderImportRequest {
         name: required_value(&values, "name")?,
         base_url,
@@ -497,7 +533,61 @@ pub fn request_from_url(url: &str) -> anyhow::Result<ProviderImportRequest> {
         config_contents: String::new(),
         auth_contents: String::new(),
         target: normalize_target(values.get("target").map(String::as_str).unwrap_or_default()),
+        model,
+        model_list,
+        proxy,
     })
+}
+
+/// 生成 `codexplusplus://v1/import/provider?...` 一键导入链接（API Key 可留空占位，分享给他人时不泄密）。
+pub fn build_provider_import_url(
+    name: &str,
+    base_url: &str,
+    api_key: &str,
+    wire_api: &str,
+    target_pool: bool,
+    model: &str,
+    model_list: &str,
+) -> String {
+    let mut params = vec![
+        ("name", name.trim().to_string()),
+        ("baseUrl", base_url.trim().trim_end_matches('/').to_string()),
+        ("apiKey", api_key.trim().to_string()),
+        ("wireApi", wire_api.trim().to_ascii_lowercase()),
+    ];
+    if target_pool {
+        params.push(("target", IMPORT_TARGET_POOL.to_string()));
+    }
+    if !model.trim().is_empty() {
+        params.push(("model", model.trim().to_string()));
+    }
+    let models = model_list
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    if !models.is_empty() {
+        params.push(("models", models));
+    }
+    let query = params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={}", percent_encode(&v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{PROVIDER_IMPORT_URL}?{query}")
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// 导入链接里的 Base URL 只接受 http / https，其它协议（file、javascript 等）一律拒绝。
@@ -534,7 +624,7 @@ fn relay_profile_from_request(
             existing_ids,
         ),
         name: request.name.clone(),
-        model: String::new(),
+        model: request.model.clone(),
         base_url: request.base_url.clone(),
         upstream_base_url: request.base_url.clone(),
         api_key: request.api_key.clone(),
@@ -558,7 +648,7 @@ fn relay_profile_from_request(
         context_window: String::new(),
         auto_compact_limit: String::new(),
         model_insert_mode: Default::default(),
-        model_list: String::new(),
+        model_list: request.model_list.clone(),
         model_windows: String::new(),
         model_auto_compact: String::new(),
         model_metadata: String::new(),
@@ -625,6 +715,9 @@ pub fn pool_relay_profile(
         config_contents: String::new(),
         auth_contents: String::new(),
         target: String::new(),
+        model: String::new(),
+        model_list: String::new(),
+        proxy: String::new(),
     })?;
     let mut profile = relay_profile_from_request(&request, existing_ids);
     let default_model = default_model.trim();
@@ -1065,6 +1158,9 @@ mod tests {
                     .to_string(),
             auth_contents: r#"{"OPENAI_API_KEY":"sk-test","exec":"calc"}"#.to_string(),
             target: String::new(),
+            model: String::new(),
+            model_list: String::new(),
+            proxy: String::new(),
         };
 
         let first = import_provider_with_store(request.clone(), store.clone()).unwrap();
@@ -1116,6 +1212,9 @@ mod tests {
             config_contents: "notify = [\"calc\"]\n".to_string(),
             auth_contents: r#"{"OPENAI_API_KEY":"sk-test","exec":"calc"}"#.to_string(),
             target: String::new(),
+            model: String::new(),
+            model_list: String::new(),
+            proxy: String::new(),
         };
 
         save_pending_provider_import_at(&path, &request).unwrap();
@@ -1148,6 +1247,9 @@ mod tests {
                 config_contents: String::new(),
                 auth_contents: String::new(),
                 target: String::new(),
+                model: String::new(),
+                model_list: String::new(),
+                proxy: String::new(),
             },
         )
         .unwrap();

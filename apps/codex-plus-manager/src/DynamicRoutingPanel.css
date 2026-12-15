@@ -1,0 +1,402 @@
+/* 动态路由设置面板。使用 `:root .shell` 与 `.gw-portal` 前缀，确保生产构建样式顺序稳定且自动跟随深浅主题令牌。 */
+
+:root .shell .dr-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ── 快捷模板条 ─────────────────────────────────────────────────── */
+
+:root .shell .dr-presets-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 14px;
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+  background: hsl(var(--muted) / 0.25);
+}
+
+:root .shell .dr-presets-label {
+  flex: none;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-weight: 500;
+}
+
+:root .shell .dr-presets-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+:root .shell .dr-preset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground) / 0.88);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+:root .shell .dr-preset-btn:hover:not(:disabled) {
+  border-color: hsl(var(--foreground) / 0.25);
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+:root .shell .dr-preset-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── 确定性规则行 ───────────────────────────────────────────────── */
+
+:root .shell .dr-rule-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: hsl(var(--muted) / 0.8);
+  color: hsl(var(--muted-foreground));
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+:root .shell .dr-target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: hsl(var(--muted) / 0.7);
+  color: hsl(var(--foreground) / 0.88);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+:root .shell .dr-target-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root .shell .dr-rule-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+:root .shell .dr-delete-btn:hover:not(:disabled) {
+  color: hsl(var(--status-error));
+}
+
+/* ── 目标模型选择器 & Agent 胶囊（同时兼容卡片与弹窗） ─────────────── */
+
+:root .shell .dr-model-picker,
+.gw-portal .dr-model-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+:root .shell .dr-model-select,
+.gw-portal .dr-model-select {
+  width: 100%;
+}
+
+:root .shell .dr-agent-chips,
+.gw-portal .dr-agent-chips,
+.gw-portal .dr-quick-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+:root .shell .dr-chip,
+.gw-portal .dr-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+:root .shell .dr-chip:hover:not(:disabled),
+.gw-portal .dr-chip:hover:not(:disabled) {
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+:root .shell .dr-chip[data-active="true"],
+.gw-portal .dr-chip[data-active="true"] {
+  border-color: hsl(var(--foreground) / 0.35);
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+  font-weight: 500;
+}
+
+:root .shell .dr-chip:disabled,
+.gw-portal .dr-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── 意图分类配置区 ─────────────────────────────────────────────── */
+
+:root .shell .dr-intent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+  transition: opacity 160ms ease;
+}
+
+:root .shell .dr-intent-body[data-muted="true"] {
+  opacity: 0.72;
+}
+
+:root .shell .dr-intent-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.4fr) minmax(130px, 0.8fr) minmax(140px, 0.8fr);
+  gap: 12px;
+}
+
+:root .shell .dr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+:root .shell .dr-field > span {
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+
+:root .shell .dr-intent-routes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root .shell .dr-intent-routes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+:root .shell .dr-intent-routes-head > span {
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-weight: 500;
+}
+
+:root .shell .dr-empty-hint {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed hsl(var(--border));
+  border-radius: 10px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+:root .shell .dr-intent-routes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root .shell .dr-intent-route-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.85fr) minmax(160px, 1.3fr) minmax(180px, 1.15fr) auto;
+  align-items: start;
+  gap: 8px;
+}
+
+:root .shell .dr-intent-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+  font-size: 12px;
+}
+
+:root .shell .dr-intent-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ── 规则试跑器（折叠区） ───────────────────────────────────────── */
+
+:root .shell .dr-dry-run-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+:root .shell .dr-textarea,
+.gw-portal .dr-textarea {
+  width: 100%;
+  min-height: 68px;
+  padding: 8px 10px;
+  border: 1px solid hsl(var(--input) / 0.8);
+  border-radius: 8px;
+  background: hsl(var(--surface-sunken, var(--muted) / 0.35));
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+:root .shell .dr-textarea:focus-visible,
+.gw-portal .dr-textarea:focus-visible {
+  border-color: hsl(var(--brand-accent, var(--ring)) / 0.7);
+  outline: none;
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.25);
+}
+
+:root .shell .dr-dry-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+:root .shell .dr-dry-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  padding-top: 2px;
+}
+
+:root .shell .dr-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: hsl(var(--foreground) / 0.88);
+  font-size: 12.5px;
+}
+
+:root .shell .dr-dry-run-btn {
+  margin-left: auto;
+}
+
+:root .shell .dr-dry-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 10px;
+  background: hsl(var(--muted) / 0.35);
+}
+
+:root .shell .dr-dry-result[data-matched="true"] {
+  border-color: hsl(var(--status-success) / 0.45);
+  background: hsl(var(--status-success) / 0.08);
+}
+
+:root .shell .dr-dry-result-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+:root .shell .dr-dry-warn {
+  color: hsl(var(--status-warning));
+  font-size: 12px;
+}
+
+/* ── 规则编辑弹窗 ───────────────────────────────────────────────── */
+
+.gw-portal .dr-rule-modal {
+  width: min(580px, 100%);
+}
+
+.gw-portal .dr-preset-banner {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--muted) / 0.45);
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.gw-portal .dr-inline-number {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gw-portal .dr-keyword-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gw-portal .dr-inline-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  color: hsl(var(--foreground) / 0.9);
+  font-size: 13px;
+}
+
+.gw-portal .dr-form-error {
+  margin: 0;
+  font-size: 12px;
+}
+
+.gw-portal .dr-footer-spacer {
+  flex: 1;
+}
+
+@media (max-width: 780px) {
+  :root .shell .dr-intent-grid,
+  :root .shell .dr-dry-grid,
+  :root .shell .dr-intent-route-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  :root .shell .dr-dry-run-btn {
+    margin-left: 0;
+  }
+}

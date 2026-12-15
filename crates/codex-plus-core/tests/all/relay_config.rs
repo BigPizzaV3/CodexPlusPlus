@@ -6757,6 +6757,44 @@ base_url = "https://relay.example/v1"
 }
 
 #[test]
+fn managed_fast_catalog_honors_either_provider_opt_out_after_reapply() {
+    let _lock = crate::common::global_state_lock();
+    let home = tempfile::tempdir().unwrap();
+    let mut profile = RelayProfile {
+        id: "relay-fast".into(),
+        model: "gpt-5.5".into(),
+        model_list: "gpt-5.5[1M]".into(),
+        relay_mode: RelayMode::PureApi,
+        config_contents: r#"model = "gpt-5.5"
+model_provider = "custom"
+[model_providers.custom]
+name = "Fixture"
+base_url = "https://relay.example.test/v1"
+wire_api = "responses"
+requires_openai_auth = true
+"#.into(),
+        auth_contents: r#"{"OPENAI_API_KEY":"fixture-only"}"#.into(),
+        ..RelayProfile::default()
+    };
+    for (metadata, expected) in [
+        ("{}", true),
+        (r#"{"gpt-5.5":{"service_tiers":[]}}"#, false),
+        (r#"{"gpt-5.5":{"additional_speed_tiers":[]}}"#, false),
+        (r#"{"gpt-5.5":{"codex_plus_fast_support":"unsupported"}}"#, false),
+        ("{}", true),
+    ] {
+        profile.model_metadata = metadata.into();
+        apply_relay_profile_files_to_home_with_context(home.path(), &profile, "").unwrap();
+        let bytes = std::fs::read(home.path().join("model-catalogs/relay-fast.json")).unwrap();
+        let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let model = &catalog["models"][0];
+        assert_eq!(model["service_tiers"][0]["id"] == "priority", expected, "{metadata}");
+        assert_eq!(model["additional_speed_tiers"][0] == "fast", expected, "{metadata}");
+        assert_eq!(model["context_window"], 1_000_000);
+    }
+}
+
+#[test]
 fn apply_relay_profile_generates_gpt6_sol_luna_catalog_without_suffix() {
     let temp = tempfile::tempdir().unwrap();
     let profile = RelayProfile {

@@ -536,3 +536,16 @@
   flex-shrink: 0;
   width: 28px;
 }
+
+:root .shell .remote-control-page :is(.remote-local-only, .remote-role-hint) { display: block; white-space: normal; }
+:root .shell .remote-control-page .remote-pair-row .cx-row-controls { flex: 0 0 auto; flex-wrap: wrap; gap: 8px; }
+:root .shell .remote-control-page .remote-pair-row .app-select { flex: none; width: 136px; }
+:root .shell .remote-control-page .remote-pair-button { flex: none; width: auto; min-width: max-content; white-space: nowrap; }
+:root .shell .remote-control-page .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
+:root .shell .remote-control-page .cx-set-summary-hint { white-space: normal; }
+:root .shell .remote-control-page .mg-button { white-space: nowrap; flex-shrink: 0; }
+@media (max-width: 1080px) {
+  :root .shell .remote-control-page .remote-pair-row { flex-wrap: wrap; padding-block: 12px; gap: 8px; }
+  :root .shell .remote-control-page .remote-pair-row .cx-row-main { flex-basis: 100%; }
+  :root .shell .remote-control-page .remote-pair-row .cx-row-controls { max-width: 100%; }
+}

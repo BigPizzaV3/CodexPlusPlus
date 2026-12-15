@@ -2,7 +2,8 @@
 // - 聚合（多选）：Codex 经 Codex++ 本地服务，打开开关的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；
 // - 直连（单选）：Codex 直接连一家，关掉 Codex++ 也能用（需协议转换的除外），换供应商点「使用」。
 // 两种模式共用同一份列表、同一套行样式与菜单；当前模式不支持的条目默认折叠收在列表下方一行，不丢失也不干扰选择。
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
@@ -23,9 +24,11 @@ import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { OwnerBadge } from "./ProviderOwner";
 import { credentialMenuLabel, hasCredentialSettings } from "./ProviderCredentials";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection } from "./cx-layout";
-import { appConfirm } from "./app-dialog";
+import { appAlert, appConfirm } from "./app-dialog";
+import { showProviderFiles } from "./ProviderFilesField";
+import { canSharePoolProvider, copyProviderImportLink } from "./provider-import-link";
 import { confirmRemovePoolProviderMessage, confirmRemoveRelayProfile, gatewayProviderDeleteImpact, multiLaunchSupported, relayProfileConfigBrief, relayProfileModeLabel } from "./app-shared";
-import { duplicateRelayProfile, isAggregateRelayProfile, relayProviderView } from "./relay-profile-editing";
+import { duplicateRelayProfile, isAggregateRelayProfile } from "./relay-profile-editing";
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
@@ -222,6 +225,17 @@ export function CodexProviderList({
   const [editHostUsed, setEditHostUsed] = useState(false);
   // 底部「仅支持另一模式」的折叠状态。
   const [foldedOpen, setFoldedOpen] = useState(false);
+  const [legacyProxyIds, setLegacyProxyIds] = useState<Set<string>>(new Set());
+  const legacyIds = JSON.stringify(mode === "direct" ? profiles.map(p => p.id) : []);
+  useEffect(() => {
+    if (legacyIds === "[]") return;
+    let active = true;
+    void invoke<{ proxies?: Record<string, { configured: boolean }> }>("load_relay_proxies", { profileIds: JSON.parse(legacyIds) })
+      .then(reply => {
+        if (active) setLegacyProxyIds(new Set(Object.entries(reply.proxies ?? {}).filter(([, p]) => p.configured).map(([id]) => id)));
+      }).catch(() => { if (active) setLegacyProxyIds(new Set()); });
+    return () => { active = false; };
+  }, [legacyIds]);
 
   const unified = useMemo(
     () => buildCodexUnifiedProviders(profiles, entries, { activeOfficialExternalId }),
@@ -331,6 +345,25 @@ export function CodexProviderList({
         ? () => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })
         : undefined;
 
+    const reasons = !folded && mode === "direct" && profile ? localProxyReasons(profile, legacyProxyIds.has(profile.id)) : [];
+    const reasonText = reasons.map(reason => t(reason)).join(" · ");
+    const reasonHint = reasonText ? tf("直连仍需本地转发：{0}。这不是聚合网关残留。", [reasonText]) : "";
+    const poolActions = mode === "aggregate" && !folded && entry ? (
+      <>
+        {showProviderFiles(entry) ? (
+          <MenuItem onClick={() => openPoolDialog({ kind: "files", id: entry.id })}>Files API</MenuItem>
+        ) : null}
+        {canSharePoolProvider(entry) ? (
+          <MenuItem
+            disabled={busy !== null}
+            onClick={() => void copyProviderImportLink(entry, notify)}
+            title={t("复制 codexplusplus:// 一键导入链接（API Key 已替换为占位符，不含真实密钥）")}
+          >
+            {t("复制导入链接")}
+          </MenuItem>
+        ) : null}
+      </>
+    ) : null;
     const status = entry && enabled ? memberStatus(payload, entry.id) : null;
     const detail = entry && (entry.account || !entry.linkedCodexRelay || entry.baseUrl.trim())
       ? providerRowSubtitle(entry, payload)
@@ -362,15 +395,15 @@ export function CodexProviderList({
           <>
             {!enabled && (mode === "aggregate" || !isChatgptAccount) ? <CxBadge>{t("已停用")}</CxBadge> : null}
             {folded ? <CxBadge>{mode === "direct" ? t("仅聚合") : t("仅直连")}</CxBadge> : null}
-            {!folded && mode === "direct" && profile && relayProviderView(profile) !== "direct" ? (
-              <CxBadge title={t("这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连")}>{t("需 Codex++")}</CxBadge>
+            {reasons.length > 0 ? (
+              <CxBadge title={reasonHint}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
         aside={<ProviderRowReadings entry={entry} profile={profile} />}
-        detail={detail}
+        detail={[reasonText, detail].filter(Boolean).join(" · ")}
         icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
         key={item.key}
         muted={muted}
@@ -451,6 +484,10 @@ export function CodexProviderList({
           {profile ? (
             <>
               <MenuItem onClick={() => { onEditLinked(profile.id); }}>{t("编辑")}</MenuItem>
+              {reasonHint ? (
+                <MenuItem onClick={() => void appAlert(reasonHint, { title: t("需 Codex++") })}>{t("为什么需要 Codex++？")}</MenuItem>
+              ) : null}
+              {poolActions}
               {entry && hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
@@ -502,6 +539,7 @@ export function CodexProviderList({
               <MenuItem onClick={() => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })}>
                 {t("编辑")}
               </MenuItem>
+              {poolActions}
               {hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
@@ -541,6 +579,7 @@ export function CodexProviderList({
       {editHostUsed ? (
         <Suspense fallback={null}>
           <PoolProviderEditHost
+            codexFiles
             busy={busy}
             dialog={poolDialog}
             onClose={() => setPoolDialog(null)}

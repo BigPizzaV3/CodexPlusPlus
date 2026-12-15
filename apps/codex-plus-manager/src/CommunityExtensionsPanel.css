@@ -80,3 +80,8 @@
 .shell .ext-remix-prompt-box { border:1px solid hsl(var(--border)); border-radius:8px; background:hsl(var(--muted) / .65); padding:10px 12px; max-height:220px; overflow:auto; }
 .shell .ext-remix-prompt-box pre { margin:0; font-size:12px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; font-family:var(--font-mono, monospace); }
 .shell .ext-publish-share-bar { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+
+.extension-publish-dialog .publish-destination {
+  flex: 1 1 140px; min-width: 0; text-align: left; overflow-wrap: anywhere;
+  color: hsl(var(--muted-foreground)); font-size: 12px;
+}

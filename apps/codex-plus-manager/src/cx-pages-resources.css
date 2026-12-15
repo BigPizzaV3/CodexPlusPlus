@@ -697,6 +697,12 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   min-height: auto;
 }
 
+:root .shell .cx-chat-link .cx-row-controls {
+  width: min(65%, 460px);
+}
+:root .shell .cx-chat-link input { min-width: 0; flex: 1; }
+:root .shell .cx-chat-link button { flex: none; white-space: nowrap; }
+
 :root .shell .cx-session-row {
   min-height: 48px;
 }
@@ -984,4 +990,11 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   color: hsl(var(--muted-foreground));
   font-size: 12px;
   white-space: nowrap;
+}
+
+.relay-model-import-workbench > .relay-model-save-note { grid-column: 1 / -1; margin: 0; }
+@media (max-width: 1080px) {
+  :root .shell .cx-prompts-page .cx-row:has(.cx-prompts-agent-controls) { flex-wrap: wrap; gap: 8px; padding-block: 12px; }
+  :root .shell .cx-prompts-page .cx-row:has(.cx-prompts-agent-controls) > .cx-row-main { flex-basis: 100%; }
+  :root .shell .cx-prompts-page .cx-row-controls:has(.cx-prompts-agent-controls) { flex: 1 1 auto; max-width: 100%; justify-content: flex-start; }
 }

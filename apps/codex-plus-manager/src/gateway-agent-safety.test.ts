@@ -67,7 +67,7 @@ test("预览授权绑定Agent与非空token；文件状态和未知诊断证据�
   for (const code of [
     "endpoint_match", "credential_match", "credential_sealed", "selection_match", "managed_config_match", "config_missing", "config_unreadable",
     "config_invalid", "config_unverified", "unsupported_agent", "endpoint_missing", "endpoint_invalid", "endpoint_changed",
-    "endpoint_host_mismatch", "endpoint_port_mismatch", "endpoint_path_mismatch", "selection_changed", "credential_changed", "managed_config_changed",
+    "endpoint_host_mismatch", "endpoint_port_mismatch", "endpoint_path_mismatch", "workspace_backend_stale", "selection_changed", "credential_changed", "managed_config_changed",
   ]) assert.notEqual(diagnosticEvidenceLabel(code), "诊断信息待确认", `后端证据码 ${code} 应有可读文案`);
   for (const kind of ["auth_invalid", "rate_limited", "quota_exhausted", "server_error", "client_error", "upstream_error", "transport", "cooling"]) {
     assert.notEqual(diagnosticErrorLabel(kind), "错误原因待确认", `后端错误码 ${kind} 应有可读文案`);

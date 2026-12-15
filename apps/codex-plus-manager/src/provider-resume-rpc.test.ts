@@ -749,5 +749,18 @@ describe("provider preparation", () => {
       getElementById: () => null,
     });
     assert.equal(findSibling(), siblingScope);
+
+    // 5. 新版首屏只有 Context，尚无使用 scope 的 hook；不要误认其他模块的 scope。
+    const otherScope = { ...memoScope, scope: { __scopeBrand: "ThreadScope" } };
+    const providedScope = { get: () => null, scope: { __scopeBrand: "AppScope" } };
+    for (const fiber of [
+      { memoizedProps: { value: providedScope } },
+      { dependencies: { firstContext: { memoizedValue: otherScope, next: { memoizedValue: providedScope } } } },
+    ]) {
+      const findContext = buildFinder({ querySelectorAll: () => [], getElementById: () => null }, {
+        __codexRoot: { _internalRoot: { current: { memoizedState: { memoizedState: [otherScope] }, child: fiber } } },
+      });
+      assert.equal(findContext(), providedScope);
+    }
   });
 });

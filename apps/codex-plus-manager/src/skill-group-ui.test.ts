@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { skillRepoKey } from "./management-model.ts";
 import ts from "typescript";
 import { aggregateSkillGroupItems, applySkillBundleGroups, customSkillGroupKey, groupSkills, legacySkillCustomGroupName, migrateSkillGroupAssignments, migrateSkillInstanceAssignments, moveSkillGroup, nextSkillGroupSortDirection, readSkillGroupStorage, skillBundleExportGroups, skillBundleSelections, skillGroupAssignment, skillGroupIdentityKey, skillIdentityKey, sortSkillGroupKeys, sortSkillGroupsByName } from "./skill-groups.ts";
 import { mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry } from "./skill-agent-batch.ts";
@@ -302,6 +303,7 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
     applySkillBundleGroups, skillBundleExportGroups, skillBundleSelections,
     // 系统的打开 / 保存对话框：返回 hooks.pick，没设就当用户取消。
     openDialog: async () => hooks.pick ?? null, saveDialog: async () => hooks.pick ?? null,
+    skillRepoKey,
     matchesManagementQuery: (values: string[], query: string) => !query || values.some((value) => value?.toLowerCase().includes(query.toLowerCase())),
     LOCAL_IMPORT_REPO_KEY: "local",
     repoUrl: () => "", SkillVersionPicker: "SkillVersionPicker", MCP_AGENTS: ["codex", "claude", "grok"],

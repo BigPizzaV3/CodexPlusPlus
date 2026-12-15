@@ -38,9 +38,9 @@ pub enum QuotaValueConfidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum QuotaValueBasis {
-    /// 基于同一周期内两次实测采样点之间的百分比增量（排除采样前非本机消耗，最准）。
+    /// 累加同一周期内有本机请求的相邻采样区间。
     Interval,
-    /// 基于当前周期起点（0%）到最新采样点（若账号在别处使用过会偏高）。
+    /// 基于当前周期起点（0%）到最新采样点（若账号在别处使用过会偏低）。
     Cycle,
 }
 
@@ -190,38 +190,19 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-fn sum_logs_in_range(
-    provider: &GatewayProvider,
-    catalog: Option<&PriceCatalog>,
-    logs: &[RequestLogEntry],
-    from_ms: u64,
-    to_ms: u64,
-) -> (f64, u64, u64) {
-    let mut total_usd = 0.0;
-    let mut request_count = 0_u64;
-    let mut unpriced_requests = 0_u64;
-    for entry in logs {
-        if !entry.success || entry.relay_id != provider.relay.id {
-            continue;
-        }
-        let ts = if entry.timestamp_ms > 0 {
-            entry.timestamp_ms
-        } else {
-            entry.started_at_ms
-        };
-        if ts < from_ms || ts > to_ms {
-            continue;
-        }
-        if entry.usage.is_none() {
-            continue;
-        }
-        request_count += 1;
-        match entry_cost_usd(provider, catalog, entry) {
-            Some(usd) => total_usd += usd,
-            None => unpriced_requests += 1,
-        }
+#[derive(Default, Clone)]
+struct LocalSpend {
+    usd: f64,
+    count: u64,
+    unpriced: u64,
+}
+
+impl LocalSpend {
+    fn add(&mut self, other: &Self) {
+        self.usd += other.usd;
+        self.count += other.count;
+        self.unpriced += other.unpriced;
     }
-    (total_usd, request_count, unpriced_requests)
 }
 
 /// 纯函数估算：给定供应商、实时额度、历史观测点、请求日志与可选公开价目表，输出各窗口的 100% 等价美元估算。
@@ -263,7 +244,10 @@ pub fn estimate(
             .iter()
             .filter(|point| point.window_minutes == window_minutes)
             .collect();
+        // 同一刷新可能同时出现在数据库和实时快照，时间相同时以实时读数为准。
+        points.reverse();
         points.sort_by_key(|point| point.observed_at_ms);
+        points.dedup_by_key(|point| point.observed_at_ms);
         let Some(latest) = points.last().copied() else {
             continue;
         };
@@ -288,54 +272,87 @@ pub fn estimate(
                 }
             })
             .collect();
-        let Some(first) = same_cycle.first().copied() else {
+        // 读数回落后重新取样，避免把回充前的成本计到新一轮额度里。
+        let start = same_cycle
+            .windows(2)
+            .rposition(|pair| pair[1].used_percent < pair[0].used_percent)
+            .map_or(0, |index| index + 1);
+        let samples = &same_cycle[start..];
+        let Some(first) = samples.first() else {
             continue;
         };
-
-        // 优先用双点区间差分（排除采样前的非本机消耗）；若采样区间不足，退回周期起点推算。
-        let interval_delta = latest.used_percent - first.used_percent;
-        let interval_try = if first.observed_at_ms < latest.observed_at_ms
-            && interval_delta >= MIN_DELTA_PERCENT
-        {
-            let (usd, count, unpriced) =
-                sum_logs_in_range(provider, catalog, logs, first.observed_at_ms, latest.observed_at_ms);
-            (usd > 0.0 && count > 0).then_some((
-                QuotaValueBasis::Interval,
-                first.observed_at_ms,
-                latest.observed_at_ms,
-                interval_delta,
-                usd,
-                count,
-                unpriced,
-            ))
+        let to_ms = latest.observed_at_ms;
+        let (basis, from_ms) = if first.observed_at_ms < to_ms {
+            (QuotaValueBasis::Interval, first.observed_at_ms)
+        } else if start == 0 {
+            // 只在确实缺少第二次读数时退回整周期，不能把已排除的非本机消耗加回来。
+            let Some(start) = cycle_start.filter(|start| *start < to_ms) else {
+                continue;
+            };
+            (QuotaValueBasis::Cycle, start)
         } else {
-            None
-        };
-
-        let chosen = interval_try.or_else(|| {
-            let start = cycle_start?;
-            let delta = latest.used_percent;
-            if delta < MIN_DELTA_PERCENT || start >= latest.observed_at_ms {
-                return None;
-            }
-            let (usd, count, unpriced) =
-                sum_logs_in_range(provider, catalog, logs, start, latest.observed_at_ms);
-            (usd > 0.0 && count > 0).then_some((
-                QuotaValueBasis::Cycle,
-                start,
-                latest.observed_at_ms,
-                delta,
-                usd,
-                count,
-                unpriced,
-            ))
-        });
-
-        let Some((basis, from_ms, to_ms, delta_percent, observed_cost_usd, request_count, unpriced_requests)) =
-            chosen
-        else {
             continue;
         };
+
+        // 第 i 桶对应 (samples[i-1], samples[i]]。先按完成时间定位，乱序日志也只计一次。
+        let mut buckets = vec![LocalSpend::default(); samples.len()];
+        for entry in logs {
+            if !entry.success || entry.relay_id != provider.relay.id || entry.usage.is_none() {
+                continue;
+            }
+            let ts = if entry.timestamp_ms > 0 {
+                entry.timestamp_ms
+            } else {
+                entry.started_at_ms
+            };
+            if ts > to_ms || ts < from_ms || (basis == QuotaValueBasis::Interval && ts == from_ms) {
+                continue;
+            }
+            let index = samples.partition_point(|sample| sample.observed_at_ms < ts);
+            let bucket = &mut buckets[index];
+            bucket.count += 1;
+            match entry_cost_usd(provider, catalog, entry) {
+                Some(usd) => bucket.usd += usd,
+                None => bucket.unpriced += 1,
+            }
+        }
+        let mut delta_percent = 0.0;
+        let mut local = LocalSpend::default();
+        let mut pending = LocalSpend::default();
+        let mut excluded = false;
+        let mut increases = 0;
+        for (index, spend) in buckets.iter().enumerate() {
+            let previous = if index == 0 {
+                if basis == QuotaValueBasis::Interval {
+                    continue;
+                }
+                0.0
+            } else {
+                samples[index - 1].used_percent
+            };
+            let delta = samples[index].used_percent - previous;
+            if spend.count == 0 {
+                excluded |= delta > 0.0;
+                pending = LocalSpend::default();
+                continue;
+            }
+            // 供应商常按整数百分比计量。连续使用期间先累计费用，待读数变化后一起结算。
+            pending.add(spend);
+            if delta > 0.0 {
+                delta_percent += delta;
+                local.add(&pending);
+                pending = LocalSpend::default();
+                increases += 1;
+            }
+        }
+        let LocalSpend {
+            usd: observed_cost_usd,
+            count: request_count,
+            unpriced: unpriced_requests,
+        } = local;
+        if delta_percent < MIN_DELTA_PERCENT || observed_cost_usd <= 0.0 {
+            continue;
+        }
 
         let equivalent_full_usd = observed_cost_usd * (100.0 / delta_percent);
         if !equivalent_full_usd.is_finite() || equivalent_full_usd <= 0.0 {
@@ -344,7 +361,16 @@ pub fn estimate(
         let remaining_ratio = (100.0 - latest.used_percent).clamp(0.0, 100.0) / 100.0;
         let remaining_usd = equivalent_full_usd * remaining_ratio;
 
-        let (confidence, note) = if delta_percent < 3.0 || request_count < 3 {
+        let (confidence, note) = if excluded {
+            (
+                if delta_percent < 3.0 || request_count < 3 {
+                    QuotaValueConfidence::Low
+                } else {
+                    QuotaValueConfidence::Medium
+                },
+                "已排除无本机请求时的额度消耗。多台设备同时使用仍会影响估算".to_string(),
+            )
+        } else if delta_percent < 3.0 || request_count < 3 {
             (
                 QuotaValueConfidence::Low,
                 "区间消耗占比或请求样本较少，继续使用后估算会更稳定".to_string(),
@@ -359,7 +385,7 @@ pub fn estimate(
                 QuotaValueConfidence::Medium,
                 "按本周期已用百分比与本机用量估算；若账号在别处消耗过会偏低".to_string(),
             )
-        } else if delta_percent >= 10.0 && request_count >= 5 {
+        } else if increases >= 2 && delta_percent >= 10.0 && request_count >= 5 {
             (
                 QuotaValueConfidence::High,
                 "基于本机同区间实测百分比增量与 API 基准价推算".to_string(),
@@ -465,6 +491,7 @@ mod tests {
                 reasoning_tokens: 0,
                 service_tier: None,
             }),
+            purpose: None,
             context_summary: None,
             route: None,
             cache_hit_ratio: None,
@@ -485,6 +512,12 @@ mod tests {
                 resets_at_ms: Some(reset),
                 observed_at_ms: 10_000_000,
                 used_percent: 10.0,
+            },
+            QuotaObservation {
+                window_minutes: Some(300),
+                resets_at_ms: Some(reset),
+                observed_at_ms: 12_000_000,
+                used_percent: 22.0,
             },
             QuotaObservation {
                 window_minutes: Some(300),
@@ -511,6 +544,35 @@ mod tests {
         assert_eq!(w.remaining_usd, 35.0);
         assert_eq!(w.request_count, 5);
         assert_eq!(w.unpriced_requests, 0);
+    }
+
+    #[test]
+    fn account_only_intervals_reduce_remaining_but_do_not_dilute_local_value() {
+        let provider = make_provider("acct");
+        let observations = [10.0, 15.0, 45.0, 45.0, 50.0, 60.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, used_percent)| QuotaObservation {
+                window_minutes: Some(10_080),
+                resets_at_ms: Some(610_000_000),
+                observed_at_ms: 10_000_000 + i as u64 * 1_000_000,
+                used_percent,
+            })
+            .collect::<Vec<_>>();
+        let mut logs = vec![make_log("other", 11_500_000, "gpt-5", 800_000, 0, 0)];
+        for ts in [10_000_000, 10_500_000, 11_000_000, 12_500_000, 13_500_000, 14_000_000] {
+            logs.push(make_log("acct", ts, "gpt-5", 800_000, 0, 0));
+        }
+        let summary = estimate(&provider, None, &observations, &logs, None);
+        let w = &summary.windows[0];
+        assert_eq!(w.request_count, 5);
+        assert_eq!(w.delta_percent, 10.0);
+        assert_eq!(w.equivalent_full_usd, 50.0);
+        assert_eq!(w.remaining_usd, 20.0);
+        assert_eq!(w.confidence, QuotaValueConfidence::Medium);
+        assert!(w.note.contains("已排除"));
+        // 此段消耗只来自其它设备，不能把首个采样点之前的本机请求拿来整周期估算。
+        assert!(estimate(&provider, None, &observations[1..3], &logs, None).windows.is_empty());
     }
 
     #[test]

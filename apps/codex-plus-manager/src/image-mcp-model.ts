@@ -40,6 +40,8 @@ export type ImageMcpStatus = {
   staleAgents: ImageMcpAgent[];
   /** 有 Agent 开着本地服务模式：生图要借它的本地 token。 */
   gatewayReady: boolean;
+  codexEnabled?: boolean;
+  inlineUrls?: boolean;
   /** 本地服务里认出的生图模型名。 */
   imageModels: string[];
   /** 不指定目录时图片保存的位置（实际生效路径）。 */

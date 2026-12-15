@@ -6,27 +6,36 @@ mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
+mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
 mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
 mod dsh_plugin_commands;
+mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
 mod extension_publish_commands;
 mod gateway_commands;
+mod gateway_extras_commands;
 mod global_dictation;
 pub mod install;
 mod lightweight;
+mod layout_snapshot;
+mod prompt_presets_commands;
 mod provider_lookup_commands;
 mod remote_control_commands;
 mod remote_control_worker;
+mod request_inspect_commands;
+mod resource_import_commands;
 mod runtime_health;
 mod session_retention;
 mod skill_backup_usage;
 mod tray_panel;
 mod shutdown_watchdog;
+#[cfg(any(windows, test))]
+mod windows_crash_summary;
 pub mod weixin_connect_bridge;
 pub mod dream_skin_bridge;
 
@@ -517,6 +526,12 @@ pub fn run() {
             agent_launch_commands::open_agent_terminal,
             agent_mcp_commands::load_agent_mcp,
             agent_mcp_commands::save_agent_mcp,
+            cloud_sync_commands::cloud_sync_request,
+            dynamic_route_commands::dynamic_route_request,
+            gateway_extras_commands::gateway_extras_request,
+            prompt_presets_commands::prompt_presets_request,
+            request_inspect_commands::request_inspect_request,
+            resource_import_commands::resource_import_request,
             gateway_commands::load_gateway,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,
@@ -575,6 +590,7 @@ pub fn run() {
             gateway_commands::load_gateway_quota_history,
             gateway_commands::load_gateway_quota_value,
             gateway_commands::sync_gateway_provider_prices,
+            gateway_commands::set_gateway_responses_files,
             gateway_commands::set_gateway_provider_enabled,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
@@ -853,7 +869,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
+                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_resource_import_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
                             // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
                             let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
@@ -905,6 +921,35 @@ pub fn handle_extension_install_url(url: &str) -> bool {
                 serde_json::json!({
                     "error": error.to_string()
                 }),
+            );
+            false
+        }
+    }
+}
+
+/// 网页资源一键导入链接（MCP / Skill / 提示词：`codexplusplus://v1/import/{mcp,skill,prompt}?…`）：
+/// 存为待确认导入，界面读到后弹出确认框，绝不静默写入。
+pub fn handle_resource_import_url(url: &str) -> bool {
+    if !codex_plus_core::resource_import_link::is_resource_import_url(url) {
+        return false;
+    }
+    match codex_plus_core::resource_import_link::save_pending_resource_import_from_url(url) {
+        Ok(request) => {
+            let kind = match &request {
+                codex_plus_core::resource_import_link::ResourceImportRequest::Mcp(_) => "mcp",
+                codex_plus_core::resource_import_link::ResourceImportRequest::Skill(_) => "skill",
+                codex_plus_core::resource_import_link::ResourceImportRequest::Prompt(_) => "prompt",
+            };
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.resource_import_url.pending",
+                serde_json::json!({ "kind": kind }),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.resource_import_url.failed",
+                serde_json::json!({ "error": error.to_string() }),
             );
             false
         }

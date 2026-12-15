@@ -283,7 +283,7 @@ describe("供应商页（43 分片）", () => {
     assert.match(renderer, /\[codexPlusRailNavId, codexPlusRailProviderId, codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId, codexPlusRailExtensionsId, codexPlusRailSponsorId, codexPlusRailPluginMarketId\]\.forEach/);
     // 旧外壳的一处共享图标栏监听排除内置入口。
     assert.equal(renderer.split("#${codexPlusRailNavId}, #${codexPlusRailProviderId}, #${codexPlusRailExtensionsId}, #${codexPlusRailSponsorId}").length - 1, 1);
-    assert.match(renderer, /\[codexPlusRailNavId, codexPlusRailProviderId, codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId, codexPlusRailExtensionsId, codexPlusRailSponsorId\]\.forEach\(\(id\) => \{/);
+    assert.match(renderer, /for \(const \{ id \} of codexPlusNavEntrySpecs\(\)\) \{[\s\S]{0,250}cursor = node;[\s\S]{0,80}entries\.forEach/, "两种侧栏都将第三方入口排在内置入口之后");
     assert.match(renderer, /#\$\{codexPlusRailProviderId\} > button/);
     assert.match(pageSource, /data-codex-plus-active-tab="\$\{codexPlusProviderTab\}"/);
     assert.match(pageSource, /window\.__codexPlusExtensionPageCleanup = \(\) => \{/);

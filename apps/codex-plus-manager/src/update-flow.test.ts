@@ -88,6 +88,32 @@ test("a manual check reuses an in-flight background request and overrides today'
   assert.deepEqual(prompts, [release]);
 });
 
+test("切换更新通道后，旧请求的迟到响应不会下载、弹窗或清掉新请求", async () => {
+  const notifications = new UpdateNotifications(() => ({ getItem: () => null, setItem: () => {} }));
+  const pending = { current: null };
+  const finish: Array<(result: unknown) => void> = [];
+  const events: unknown[] = [];
+  const check = handler("checkUpdate", {
+    updateCheckPending: pending, updateInstallPending: { current: false }, updateNotifications: { current: notifications },
+    call: () => new Promise(resolve => finish.push(resolve)),
+    setUpdate: (value: unknown) => events.push(value), setUpdatePrompt: () => events.push("prompt"),
+    downloadUpdateInBackground: () => events.push("download"), showNotice: () => events.push("notice"),
+    t: String, stringifyError: String,
+  });
+  const oldCheck = check();
+  // 已保存的通道发生变化，取消对上个通道请求的复用。
+  pending.current = null;
+  const newCheck = check();
+  finish[0]({ ...release, channel: "beta", prerelease: true });
+  await oldCheck;
+  assert.deepEqual(events, []);
+  assert.ok(pending.current);
+  finish[1](release);
+  await newCheck;
+  assert.deepEqual(events, [release, "download", "prompt"]);
+  assert.equal(pending.current, null);
+});
+
 test("background checks load saved preferences first, honor auto-check off and skipped versions, manual checks still prompt", async () => {
   const notifications = new UpdateNotifications(() => ({ getItem: () => null, setItem: () => {} }));
   const prompts: unknown[] = [];
@@ -149,11 +175,16 @@ test("installing the prompted release prevents duplicate downloads and preserves
     call: async (command: string, args: unknown) => { calls.push({ command, args }); return result; },
     run: async (task: () => unknown) => task(),
   });
-  const task = install(release);
+  const beta = { ...release, latestVersion: "v1.11.0-beta.1", prerelease: true,
+    assetSha256: "a".repeat(64), checksumsUrl: "https://example.test/SHA256SUMS.txt" };
+  const task = install(beta);
   await Promise.resolve();
-  await install(release);
+  await install(beta);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].args.release.version, release.latestVersion);
+  assert.equal(calls[0].args.release.version, beta.latestVersion);
+  assert.equal(calls[0].args.release.prerelease, true);
+  assert.equal(calls[0].args.release.asset_sha256, beta.assetSha256);
+  assert.equal(calls[0].args.release.checksums_url, beta.checksumsUrl);
   callback({ payload: { stage: "downloading", percent: 68 } });
   assert.equal(states.at(-1).percent, 68);
   finish({ status: "failed", message: "network failure", progress: 0 });
@@ -199,10 +230,15 @@ test("有可用更新时自动下载：只下载不安装，下好后标记已�
     call: async (command: string, args: unknown) => { calls.push([command, args]); return { status: "ok", message: "", downloaded: true }; },
     isSuccessStatus: (status: string) => status === "ok", stringifyError: String,
   });
-  await download(release);
+  const stable = { ...release, assetSha256: "b".repeat(64), checksumsUrl: "https://example.test/SHA256SUMS.txt" };
+  await download(stable);
   // 只调用 download_update，不调用 perform_update（不安装）。
   assert.deepEqual(calls.map(([command]) => command), ["download_update"]);
-  assert.equal((calls[0][1] as any).release.asset_name, "update.dmg");
+  const payload = (calls[0][1] as any).release;
+  assert.equal(payload.asset_name, "update.dmg");
+  assert.equal(payload.prerelease, false);
+  assert.equal(payload.asset_sha256, stable.assetSha256);
+  assert.equal(payload.checksums_url, stable.checksumsUrl);
   assert.equal(updateState.downloaded, true);
   assert.deepEqual(states.at(-1), { version: "v1.11.0", state: "ready", percent: 100 });
 

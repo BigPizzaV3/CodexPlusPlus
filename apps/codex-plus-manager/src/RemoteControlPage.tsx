@@ -93,9 +93,9 @@ const roleLabels: Record<DeviceRole, () => string> = {
 };
 
 const roleHints: Record<DeviceRole, () => string> = {
-  view: () => t("看会话和输出"),
-  message: () => t("还能发消息、插话、停止、新建会话"),
-  full: () => t("还能审批命令、回答提问、改模型和权限"),
+  view: () => t("仅可查看会话和输出，不能发送消息。"),
+  message: () => t("可查看、新建会话、发消息和停止任务，不能审批命令。"),
+  full: () => t("还可审批命令、回答提问、更改模型和权限。请仅授予可信设备。"),
 };
 
 function RoleSelect({ value, disabled, onChange }: { value: DeviceRole; disabled?: boolean; onChange: (role: DeviceRole) => void }) {
@@ -233,9 +233,9 @@ export function RemoteControlPage({ running, pending, onConnect }: {
       setError(errorText(reason));
     }
   };
-  // 更换令牌会让所有已打开的网页立刻失效，先确认。
+  // 轮换本机链接的令牌不撤销设备配对。
   const resetToken = async () => {
-    const confirmed = await appConfirm(t("之前打开的页面会立刻失效，需要用新链接重新打开。"), {
+    const confirmed = await appConfirm(t("本机旧链接会立即失效，已配对设备无需重新配对。"), {
       title: t("更换访问令牌？"),
       confirmText: t("更换"),
       danger: true,
@@ -283,6 +283,12 @@ export function RemoteControlPage({ running, pending, onConnect }: {
   };
   const secondsLeft = pairing ? Math.max(0, Math.round(pairing.expiresAt - now)) : 0;
   const canPair = Boolean(lan?.running || tunnel?.online);
+  const showDevices = () => {
+    const section = document.getElementById("remote-device-pairing");
+    section?.scrollIntoView({ block: "start" });
+    const target = canPair ? ".remote-pair-row [role=combobox]" : "summary";
+    section?.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
+  };
 
   return (
     <div className="remote-control-page cx-page">
@@ -290,8 +296,9 @@ export function RemoteControlPage({ running, pending, onConnect }: {
         <div role="alert"><CxBanner icon={<AlertTriangle />} title={error ?? status?.error ?? lan?.error ?? tunnel?.error ?? ""} tone="warn" /></div>
       ) : null}
       {notice ? <div role="status"><CxBanner icon={<Smartphone />} title={notice} tone="ok" /></div> : null}
-      {/* 页面标题和「实验」标记已在顶栏，这一节只叫「浏览器访问」。 */}
-      <CxSection title={t("浏览器访问")}>
+      <CxSection title={t("访问设置")} aside={status?.enabled ? (
+        <button type="button" className="cx-secondary" aria-controls="remote-device-pairing" onClick={showDevices}>{t("前往配对")}</button>
+      ) : null}>
         <CxCard>
           <CxRow
             title={t("启用远程控制")}
@@ -335,7 +342,8 @@ export function RemoteControlPage({ running, pending, onConnect }: {
           {url ? (
             <CxRow
               title={t("本机访问链接")}
-              detail={<code className="remote-control-url">{url.replace(/#token=.*/, "#token=…")}</code>}
+              detail={<><code className="remote-control-url">{url.replace(/#token=.*/, "#token=…")}</code>
+                <span className="remote-local-only">{t("仅供这台电脑使用。链接含访问令牌，请勿分享。")}</span></>}
               tooltip={t("链接里带着访问令牌，拿到链接就能操控 Codex，不要发给别人。")}
             >
               <button className="mg-button" type="button" onClick={() => void copyValue("local", url)}>
@@ -348,8 +356,8 @@ export function RemoteControlPage({ running, pending, onConnect }: {
           ) : null}
           {status?.enabled ? (
             <CxRow
-              title={t("更换令牌")}
-              detail={t("之前打开的页面会立刻失效，需要用新链接重新打开。")}
+              title={t("更换本机令牌")}
+              detail={t("本机旧链接会立即失效，已配对设备无需重新配对。")}
             >
               <button className="mg-button" type="button" disabled={busy} onClick={() => void resetToken()}>
                 <KeyRound size={14} />{t("更换")}
@@ -359,194 +367,217 @@ export function RemoteControlPage({ running, pending, onConnect }: {
         </CxCard>
       </CxSection>
       {status?.enabled ? (
-        <CxSection title={t("手机与其它设备")}>
+        <CxSection id="remote-device-pairing" title={t("设备配对")}>
           <CxCard>
-            <CxRow
-              title={t("允许局域网访问")}
-              detail={t("同一 Wi-Fi 或同一 Tailscale 网络里的设备经 HTTPS 访问，只有配对过的设备能用。")}
-              badges={lan?.running ? <CxBadge tone="ok">{tf("端口 {0}", [lan.port])}</CxBadge> : null}
-            >
-              <Switch
-                label={t("允许局域网访问")}
-                on={Boolean(lan?.enabled)}
-                pending={busy}
-                disabled={busy}
-                onToggle={() => void run(lan?.enabled ? "disableLan" : "enableLan")}
-              />
-            </CxRow>
-            {lan?.running ? (
-              <>
-                <CxRow
-                  title={t("手机跨网访问")}
-                  detail={t("手机 App 优先走局域网，外出时自动尝试点对点直连，直连不通则使用加密中继。关闭局域网访问会同时关闭此项。")}
-                  badges={status.internet?.enabled ? <CxBadge tone={status.internet.online ? "ok" : "neutral"}>{status.internet.online ? t("中继已连接") : t("等待中继连接")}</CxBadge> : null}
-                >
-                  <Switch label={t("手机跨网访问")} on={Boolean(status.internet?.enabled)} disabled={busy} pending={busy} onToggle={() => void toggleInternet()} />
-                </CxRow>
-                <CxRow
-                  title={t("访问地址")}
-                  detail={
-                    lan.addresses.length ? (
-                      <span className="remote-control-addresses" style={{ whiteSpace: "normal" }}>
-                        {lan.addresses.map((address) => (
-                          <span key={address.url} style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <code>{address.url}</code>
-                            <CxBadge tone={address.kind === "tailscale" ? "ok" : "neutral"}>{address.kind === "tailscale" ? "Tailscale" : t("局域网")}</CxBadge>
-                            <button
-                              aria-label={tf("复制地址 {0}", [address.url])}
-                              className="cx-secondary"
-                              onClick={() => void copyValue(`addr:${address.url}`, address.url)}
-                              style={{ minHeight: 24, padding: "1px 7px", fontSize: 11 }}
-                              type="button"
-                            >
-                              {copiedKey === `addr:${address.url}` ? <Check size={12} /> : <Copy size={12} />}
-                              {copiedKey === `addr:${address.url}` ? t("已复制") : t("复制")}
-                            </button>
-                          </span>
-                        ))}
-                      </span>
-                    ) : t("没有找到可用的网络地址，检查一下是否连着 Wi-Fi。")
-                  }
-                />
-                {lan.fingerprint ? (
-                  <CxRow
-                    title={t("证书指纹")}
-                    detail={<code className="remote-control-fingerprint" style={{ whiteSpace: "normal", overflowWrap: "anywhere", wordBreak: "break-all" }}>{lan.fingerprint}</code>}
-                    tooltip={t("证书是这台电脑自己签的，手机第一次打开会提示不受信任。可以在浏览器的证书详情里核对这串指纹，一致再继续访问。")}
-                  >
-                    <button className="mg-button" type="button" onClick={() => void copyValue("fingerprint", lan.fingerprint ?? "")}>
-                      {copiedKey === "fingerprint" ? <Check size={14} /> : <Copy size={14} />}{copiedKey === "fingerprint" ? t("已复制") : t("复制")}
-                    </button>
-                  </CxRow>
-                ) : null}
-              </>
-            ) : lan?.enabled && !busy ? (
-              <CxRow title={t("访问地址")} detail={t("局域网监听未启动，请关闭后重新开启。")} />
-            ) : null}
-            <CxRow
-              title={t("Web 外出连接")}
-              detail={t("经 Cloudflare Tunnel 提供公网 HTTPS 入口，手机浏览器切流量也能直接打开、免自签名证书警告。仅允许已配对设备访问。")}
-              badges={
-                tunnel?.enabled ? (
-                  <CxBadge tone={tunnel.online ? "ok" : tunnel.phase === "error" ? "warn" : "neutral"}>
-                    {tunnel.online
-                      ? t("公网已就绪")
-                      : tunnel.phase === "downloading"
-                        ? t("正在下载组件…")
-                        : tunnel.phase === "error"
-                          ? t("连接异常")
-                          : t("正在连接…")}
-                  </CxBadge>
-                ) : null
-              }
-            >
-              <Switch
-                label={t("Web 外出连接")}
-                on={Boolean(tunnel?.enabled)}
-                disabled={busy}
-                pending={busy}
-                onToggle={() => void toggleTunnel()}
-              />
-            </CxRow>
-            <CxRow
-              title={t("连接方式")}
-              detail={tunnel?.mode === "named" ? t("使用自己的 Cloudflare 隧道 Token，重启地址不变") : t("无需账号或域名，每次重连会更换临时地址")}
-            >
-              <AppSelect<TunnelMode>
-                size="sm"
-                menuWidth={260}
-                value={tunnel?.mode ?? "quick"}
-                disabled={busy}
-                ariaLabel={t("连接方式")}
-                options={[
-                  { value: "quick", label: t("快速连接（临时域名）"), hint: t("无需账号或域名，每次重连会更换临时地址") },
-                  { value: "named", label: t("固定域名（自备隧道）"), hint: t("使用自己的 Cloudflare 隧道 Token，重启地址不变") },
-                ]}
-                onChange={(mode) => {
-                  void run("configureTunnel", { mode, ...(mode === "named" && !tunnel?.hasToken ? { enabled: false } : {}) });
-                }}
-              />
-            </CxRow>
-            {tunnel?.mode === "named" ? (
+            <details className="cx-set-disclosure cx-set-disclosure-first" open={lan?.enabled || undefined}>
+              <summary>
+                {t("同一网络")}
+                <span className="cx-set-summary-hint">{t("Wi-Fi 或 Tailscale")}</span>
+                {lan?.running && <CxBadge tone="ok">{t("运行中")}</CxBadge>}
+              </summary>
               <CxRow
-                title={t("固定域名地址")}
-                detail={
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                    <span style={{ whiteSpace: "normal" }}>
-                      {tf("填写在 Cloudflare 隧道中绑定的 HTTPS 域名；Service URL 指向 {0}。", [tunnel.localUrl || "http://127.0.0.1:57362"])}
-                    </span>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                      <input
-                        className="mg-input"
-                        type="text"
-                        value={tunnelUrlInput}
-                        disabled={busy}
-                        onChange={(event) => setTunnelUrlInput(event.target.value)}
-                        placeholder="https://codex.example.com"
-                        style={{ minWidth: 210, flex: "1 1 210px" }}
-                      />
-                      <input
-                        className="mg-input"
-                        type="password"
-                        value={tunnelTokenInput}
-                        disabled={busy}
-                        onChange={(event) => setTunnelTokenInput(event.target.value)}
-                        placeholder={tunnel.hasToken ? t("已保存，留空保留") : t("粘贴 Cloudflare Tunnel Token 或安装命令")}
-                        style={{ minWidth: 240, flex: "1 1 240px" }}
-                      />
-                      <button className="mg-button" type="button" disabled={busy} onClick={() => void saveNamedTunnel()}>
-                        {t("保存配置")}
-                      </button>
-                    </div>
-                  </div>
-                }
-              />
-            ) : null}
-            {tunnel?.publicUrl ? (
-              <CxRow
-                title={t("公网访问地址")}
-                detail={
-                  <span className="remote-control-addresses" style={{ whiteSpace: "normal" }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <code>{tunnel.publicUrl}</code>
-                      <CxBadge tone="ok">Cloudflare</CxBadge>
-                      <button
-                        aria-label={tf("复制地址 {0}", [tunnel.publicUrl])}
-                        className="cx-secondary"
-                        onClick={() => void copyValue(`addr:${tunnel.publicUrl}`, tunnel.publicUrl ?? "")}
-                        style={{ minHeight: 24, padding: "1px 7px", fontSize: 11 }}
-                        type="button"
-                      >
-                        {copiedKey === `addr:${tunnel.publicUrl}` ? <Check size={12} /> : <Copy size={12} />}
-                        {copiedKey === `addr:${tunnel.publicUrl}` ? t("已复制") : t("复制")}
-                      </button>
-                    </span>
-                  </span>
-                }
-              />
-            ) : null}
-            {tunnel?.enabled ? (
-              <CxRow
-                title={t("外出时阻止电脑休眠")}
-                detail={t("隧道开启期间阻止电脑闲置休眠（不影响息屏），合盖或手动休眠仍会断开。")}
+                title={t("允许局域网访问")}
+                detail={t("同一 Wi-Fi 或同一 Tailscale 网络里的设备经 HTTPS 访问，只有配对过的设备能用。")}
+                badges={lan?.running ? <CxBadge tone="ok">{tf("端口 {0}", [lan.port])}</CxBadge> : null}
               >
                 <Switch
-                  label={t("外出时阻止电脑休眠")}
-                  on={Boolean(tunnel.keepAwake)}
-                  disabled={busy}
+                  label={t("允许局域网访问")}
+                  on={Boolean(lan?.enabled)}
                   pending={busy}
-                  onToggle={() => void run("configureTunnel", { keepAwake: !tunnel.keepAwake })}
+                  disabled={busy}
+                  onToggle={() => void run(lan?.enabled ? "disableLan" : "enableLan")}
                 />
               </CxRow>
-            ) : null}
+              {lan?.running ? (
+                <>
+                  <CxRow
+                    title={t("访问地址")}
+                    detail={
+                      lan.addresses.length ? (
+                        <span className="remote-control-addresses" style={{ whiteSpace: "normal" }}>
+                          {lan.addresses.map((address) => (
+                            <span key={address.url} style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <code>{address.url}</code>
+                              <CxBadge tone={address.kind === "tailscale" ? "ok" : "neutral"}>{address.kind === "tailscale" ? "Tailscale" : t("局域网")}</CxBadge>
+                              <button
+                                aria-label={tf("复制地址 {0}", [address.url])}
+                                className="cx-secondary"
+                                onClick={() => void copyValue(`addr:${address.url}`, address.url)}
+                                style={{ minHeight: 24, padding: "1px 7px", fontSize: 11 }}
+                                type="button"
+                              >
+                                {copiedKey === `addr:${address.url}` ? <Check size={12} /> : <Copy size={12} />}
+                                {copiedKey === `addr:${address.url}` ? t("已复制") : t("复制")}
+                              </button>
+                            </span>
+                          ))}
+                        </span>
+                      ) : t("没有找到可用的网络地址，检查一下是否连着 Wi-Fi。")
+                    }
+                  />
+                  {lan.fingerprint ? (
+                    <CxRow
+                      title={t("证书指纹")}
+                      detail={<code className="remote-control-fingerprint" style={{ whiteSpace: "normal", overflowWrap: "anywhere", wordBreak: "break-all" }}>{lan.fingerprint}</code>}
+                      tooltip={t("证书是这台电脑自己签的，手机第一次打开会提示不受信任。可以在浏览器的证书详情里核对这串指纹，一致再继续访问。")}
+                    >
+                      <button className="mg-button" type="button" onClick={() => void copyValue("fingerprint", lan.fingerprint ?? "")}>
+                        {copiedKey === "fingerprint" ? <Check size={14} /> : <Copy size={14} />}{copiedKey === "fingerprint" ? t("已复制") : t("复制")}
+                      </button>
+                    </CxRow>
+                  ) : null}
+                </>
+              ) : lan?.enabled && !busy ? (
+                <CxRow title={t("访问地址")} detail={t("局域网监听未启动，请关闭后重新开启。")} />
+              ) : null}
+            </details>
+            <details className="cx-set-disclosure">
+              <summary>
+                {t("手机 App 跨网")}
+                <span className="cx-set-summary-hint">{lan?.running ? t("点对点直连或加密中继") : t("请先开启局域网访问")}</span>
+                {status.internet?.enabled && <CxBadge tone={status.internet.online ? "ok" : "warn"}>{status.internet.online ? t("中继已连接") : t("等待中继连接")}</CxBadge>}
+              </summary>
+              <CxRow
+                title={t("手机跨网访问")}
+                detail={t("手机 App 优先走局域网，外出时自动尝试点对点直连，直连不通则使用加密中继。关闭局域网访问会同时关闭此项。")}
+                badges={status.internet?.enabled ? <CxBadge tone={status.internet.online ? "ok" : "neutral"}>{status.internet.online ? t("中继已连接") : t("等待中继连接")}</CxBadge> : null}
+              >
+                <Switch label={t("手机跨网访问")} on={Boolean(status.internet?.enabled)} disabled={busy || !lan?.running} pending={busy} onToggle={() => void toggleInternet()} />
+              </CxRow>
+            </details>
+            <details className="cx-set-disclosure" open={tunnel?.enabled || undefined}>
+              <summary>
+                {t("浏览器跨网")}
+                <span className="cx-set-summary-hint">Cloudflare Tunnel</span>
+                {tunnel?.enabled && <CxBadge tone={tunnel.online ? "ok" : "warn"}>{tunnel.online ? t("公网已就绪") : t("未连接")}</CxBadge>}
+              </summary>
+              <CxRow
+                title={t("开启公网隧道")}
+                detail={t("经 Cloudflare Tunnel 提供公网 HTTPS 入口，手机浏览器切流量也能直接打开、免自签名证书警告。仅允许已配对设备访问。")}
+                badges={
+                  tunnel?.enabled ? (
+                    <CxBadge tone={tunnel.online ? "ok" : tunnel.phase === "error" ? "warn" : "neutral"}>
+                      {tunnel.online
+                        ? t("公网已就绪")
+                        : tunnel.phase === "downloading"
+                          ? t("正在下载组件…")
+                          : tunnel.phase === "error"
+                            ? t("连接异常")
+                            : t("正在连接…")}
+                    </CxBadge>
+                  ) : null
+                }
+              >
+                <Switch
+                  label={t("开启公网隧道")}
+                  on={Boolean(tunnel?.enabled)}
+                  disabled={busy}
+                  pending={busy}
+                  onToggle={() => void toggleTunnel()}
+                />
+              </CxRow>
+              <CxRow
+                title={t("连接方式")}
+                detail={tunnel?.mode === "named" ? t("使用自己的 Cloudflare 隧道 Token，重启地址不变") : t("无需账号或域名，每次重连会更换临时地址")}
+              >
+                <AppSelect<TunnelMode>
+                  size="sm"
+                  menuWidth={260}
+                  value={tunnel?.mode ?? "quick"}
+                  disabled={busy}
+                  ariaLabel={t("连接方式")}
+                  options={[
+                    { value: "quick", label: t("快速连接（临时域名）"), hint: t("无需账号或域名，每次重连会更换临时地址") },
+                    { value: "named", label: t("固定域名（自备隧道）"), hint: t("使用自己的 Cloudflare 隧道 Token，重启地址不变") },
+                  ]}
+                  onChange={(mode) => {
+                    void run("configureTunnel", { mode, ...(mode === "named" && !tunnel?.hasToken ? { enabled: false } : {}) });
+                  }}
+                />
+              </CxRow>
+              {tunnel?.mode === "named" ? (
+                <CxRow
+                  title={t("固定域名地址")}
+                  detail={
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                      <span style={{ whiteSpace: "normal" }}>
+                        {tf("填写在 Cloudflare 隧道中绑定的 HTTPS 域名；Service URL 指向 {0}。", [tunnel.localUrl || "http://127.0.0.1:57362"])}
+                      </span>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <input
+                          className="mg-input"
+                          type="text"
+                          value={tunnelUrlInput}
+                          disabled={busy}
+                          onChange={(event) => setTunnelUrlInput(event.target.value)}
+                          placeholder="https://codex.example.com"
+                          style={{ minWidth: 210, flex: "1 1 210px" }}
+                        />
+                        <input
+                          className="mg-input"
+                          type="password"
+                          value={tunnelTokenInput}
+                          disabled={busy}
+                          onChange={(event) => setTunnelTokenInput(event.target.value)}
+                          placeholder={tunnel.hasToken ? t("已保存，留空保留") : t("粘贴 Cloudflare Tunnel Token 或安装命令")}
+                          style={{ minWidth: 240, flex: "1 1 240px" }}
+                        />
+                        <button className="mg-button" type="button" disabled={busy} onClick={() => void saveNamedTunnel()}>
+                          {t("保存配置")}
+                        </button>
+                      </div>
+                    </div>
+                  }
+                />
+              ) : null}
+              {tunnel?.publicUrl ? (
+                <CxRow
+                  title={t("公网访问地址")}
+                  detail={
+                    <span className="remote-control-addresses" style={{ whiteSpace: "normal" }}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <code>{tunnel.publicUrl}</code>
+                        <CxBadge tone="ok">Cloudflare</CxBadge>
+                        <button
+                          aria-label={tf("复制地址 {0}", [tunnel.publicUrl])}
+                          className="cx-secondary"
+                          onClick={() => void copyValue(`addr:${tunnel.publicUrl}`, tunnel.publicUrl ?? "")}
+                          style={{ minHeight: 24, padding: "1px 7px", fontSize: 11 }}
+                          type="button"
+                        >
+                          {copiedKey === `addr:${tunnel.publicUrl}` ? <Check size={12} /> : <Copy size={12} />}
+                          {copiedKey === `addr:${tunnel.publicUrl}` ? t("已复制") : t("复制")}
+                        </button>
+                      </span>
+                    </span>
+                  }
+                />
+              ) : null}
+              {tunnel?.enabled ? (
+                <CxRow
+                  title={t("外出时阻止电脑休眠")}
+                  detail={t("隧道开启期间阻止电脑闲置休眠（不影响息屏），合盖或手动休眠仍会断开。")}
+                >
+                  <Switch
+                    label={t("外出时阻止电脑休眠")}
+                    on={Boolean(tunnel.keepAwake)}
+                    disabled={busy}
+                    pending={busy}
+                    onToggle={() => void run("configureTunnel", { keepAwake: !tunnel.keepAwake })}
+                  />
+                </CxRow>
+              ) : null}
+            </details>
             {canPair ? (
               <>
                 <CxRow
                   title={t("添加设备")}
-                  detail={t("生成一次性配对码（5 分钟内有效），用手机相机扫码打开，确认后即配对完成。")}
+                  className="remote-pair-row"
+                  detail={<>{t("配对码 5 分钟内有效。请用手机扫码，核对设备名后确认。")}
+                    <span className="remote-role-hint" aria-live="polite">{roleHints[pairRole]()}</span></>}
                 >
                   <RoleSelect value={pairRole} disabled={busy} onChange={setPairRole} />
-                  <button className="mg-button" type="button" disabled={busy} onClick={() => { setPairingExpired(false); void run("startPairing", { role: pairRole }); }}>
+                  <button className="cx-primary remote-pair-button" type="button" disabled={busy} onClick={() => { setPairingExpired(false); void run("startPairing", { role: pairRole }); }}>
                     <QrCode size={14} />{pairing || pairingExpired ? t("重新生成") : t("生成配对码")}
                   </button>
                 </CxRow>
@@ -624,8 +655,8 @@ export function RemoteControlPage({ running, pending, onConnect }: {
       <CxSection title={t("使用说明")}>
         <CxCard>
           <CxRow
-            title={t("需要从 Codex++ 启动 Codex")}
-            detail={<span style={{ whiteSpace: "normal" }}>{t("会话在 Codex 桌面里执行。没在桌面打开的会话，发消息时会自动在桌面打开它，这一步需要 Codex 由 Codex++ 启动。")}</span>}
+            title={t("会话在哪里运行")}
+            detail={<span style={{ whiteSpace: "normal" }}>{t("远程操作在这台电脑上执行。桌面未连接时，可用的会话由后台进程处理。")}</span>}
           />
           <CxRow
             title={t("审批与提问")}
@@ -633,7 +664,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
           />
           <CxRow
             title={t("不在同一网络时")}
-            detail={<span style={{ whiteSpace: "normal" }}>{t("在电脑和手机上都装 Tailscale 并登录同一账号，就能用 Tailscale 地址随时访问，不经过任何第三方服务器。")}</span>}
+            detail={<span style={{ whiteSpace: "normal" }}>{t("两台设备可加入同一个 Tailscale 网络，或在 Codex++ 管理器的「远程控制」中选择手机 App 或浏览器跨网连接。")}</span>}
           />
           <CxRow
             title={t("提醒")}

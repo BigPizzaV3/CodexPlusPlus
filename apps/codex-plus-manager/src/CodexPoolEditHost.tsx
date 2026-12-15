@@ -8,6 +8,8 @@ import { t } from "./i18n";
 import { providerInput, type GatewayPayload, type ProviderDraft, type ProviderPrice } from "./gateway-model";
 import type { Run } from "./gateway-ui";
 import { ResetCreditsRow } from "./GatewayProviders";
+import { ManagementDrawer } from "./ManagementPages";
+import { ProviderFilesField, showProviderFiles } from "./ProviderFilesField";
 import { defaultPoolDialogKind, poolProviderTabs, type PoolProviderTabKind, type PoolProviderTabScope } from "./pool-provider-tabs";
 import { ProviderFormDialog } from "./ProviderFormDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
@@ -21,6 +23,7 @@ import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 export { defaultPoolDialogKind, poolProviderTabs, type PoolProviderTabKind, type PoolProviderTabScope };
 
 export type PoolProviderDialogState =
+  | { kind: "files"; id: string }
   | { kind: "edit"; id: string; scope?: PoolProviderTabScope }
   | { kind: "models"; id: string; syncOnOpen?: boolean; scope?: PoolProviderTabScope }
   | { kind: "windows"; id: string; syncOnOpen?: boolean; scope?: PoolProviderTabScope }
@@ -37,7 +40,9 @@ export function PoolProviderEditHost({
   dialog,
   onClose,
   onOpen,
+  codexFiles = false,
 }: {
+  codexFiles?: boolean;
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
@@ -64,6 +69,18 @@ export function PoolProviderEditHost({
   };
 
   if (!dialog || !entry) return null;
+
+  // 引用直连的供应商沿用直连编辑器，Files 只操作聚合条目，菜单可单独打开。
+  if (dialog.kind === "files") {
+    if (!codexFiles || !showProviderFiles(entry)) return null;
+    return (
+      <ManagementDrawer modal="confirm" onClose={closeAll} title="Files API">
+        <div className="gw-portal">
+          <ProviderFilesField busy={busy} entry={entry} key={entry.id} run={run} />
+        </div>
+      </ManagementDrawer>
+    );
+  }
 
   const metaSyncable = !entry.account && entry.models.length > 0;
   const tabScope: PoolProviderTabScope = dialog.kind !== "test" && dialog.scope
@@ -181,6 +198,9 @@ export function PoolProviderEditHost({
         <ProviderFormDialog
           busy={busy}
           accessField={accessField("field")}
+          renderFilesField={codexFiles && showProviderFiles(entry)
+            ? dirty => <ProviderFilesField busy={busy} dirty={dirty} entry={entry} run={run} />
+            : undefined}
           form={{ mode: "edit", entry }}
           keyList={entry.keys?.length ? (
             <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setInlineTestKey(keyId)} run={run} />
@@ -299,5 +319,5 @@ export function CodexPoolEditHost(props: {
   onClose: () => void;
   onOpen?: (next: PoolProviderDialogState) => void;
 }) {
-  return <PoolProviderEditHost {...props} />;
+  return <PoolProviderEditHost {...props} codexFiles />;
 }

@@ -1442,6 +1442,40 @@ fn qualified_provider<'a>(
     qualified_in(&binding_pool_relays(gateway, binding), model)
 }
 
+/// #3743：只根据已确认的父供应商为裸模型补前缀，不猜测组或裸模型实际命中了哪家。
+pub(super) fn subagent_model_on_parent_provider(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    parent: &str,
+    requested: &str,
+) -> Option<String> {
+    let (model, _) = crate::model_suffix::parse_model_suffix(requested.trim());
+    if model.is_empty()
+        || model.contains('/')
+        || is_pattern(&model)
+        || binding.selection_for(&model).is_some()
+        || gateway.auto_groups.contains_key(&model.to_ascii_lowercase())
+        || group_by_model(gateway, parent).is_some()
+    {
+        return None;
+    }
+    let (relay, _) = selected_provider(gateway, binding, parent)
+        .ok()?
+        .or_else(|| qualified_provider(gateway, binding, parent))?;
+    // 限定名本身能路由任意模型，不能据此推断供应商提供它。再排除同名原生模型、选项或组冲突。
+    if !serves(relay, &model) {
+        return None;
+    }
+    let qualified = format!("{}/{model}", relay.id);
+    if group_by_model(gateway, &qualified).is_some() {
+        return None;
+    }
+    let (target, upstream) = selected_provider(gateway, binding, &qualified)
+        .ok()?
+        .or_else(|| qualified_provider(gateway, binding, &qualified))?;
+    (target.id == relay.id && upstream == model).then_some(qualified)
+}
+
 pub(super) fn has_explicit_model_identity(
     gateway: &GatewaySettings,
     binding: &AgentBinding,

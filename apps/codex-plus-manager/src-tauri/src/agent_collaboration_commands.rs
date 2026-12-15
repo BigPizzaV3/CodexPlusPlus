@@ -15,6 +15,14 @@ pub async fn agent_collaboration_request(
     action: String,
     payload: Option<Value>,
 ) -> Result<Value, String> {
+    if action == "discuss" {
+        let turn = serde_json::from_value(payload.unwrap_or(Value::Null))
+            .map_err(|_| "讨论参数格式无效".to_string())?;
+        return codex_plus_core::agent_collaboration::discussion::speak(turn)
+            .await
+            .map(Value::String)
+            .map_err(|error| error.to_string());
+    }
     let store = Store::default();
     if action == "mcp_config" {
         return mcp_configuration(

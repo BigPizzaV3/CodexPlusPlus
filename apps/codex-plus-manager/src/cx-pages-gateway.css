@@ -395,15 +395,46 @@
   padding: 0;
 }
 
-:root .shell .request-log-page .cx-filters-trailing .app-select.request-log-select {
-  width: min(128px, 100%);
+/* 按实际可用宽度换行，避免状态和三个下拉互相挤压。 */
+:root .shell .request-log-page :is(.cx-filters, .cx-filters-trailing, .cx-toolbar, .cx-toolbar-actions) {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  row-gap: 6px;
 }
 
-:root .shell .request-log-page .cx-filters-trailing .app-select.request-log-session-select {
-  width: min(200px, 100%);
+:root .shell .request-log-page .cx-search {
+  flex-basis: 200px;
+}
+
+:root .shell .request-log-page .request-log-diagnostic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+:root .shell .request-log-page .request-log-detail summary {
+  cursor: pointer;
+}
+
+:root .shell .request-log-page .cx-filters-trailing {
+  flex: 0 1 440px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.4fr);
+}
+
+:root .shell .request-log-page .cx-filters-trailing .app-select.request-log-select,
+:root .shell .request-log-page .cx-filters-trailing .request-log-select .app-select-trigger {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 :root .shell .request-log-page .request-log-card {
+  container: request-logs / inline-size;
   display: flex;
   min-height: 0;
   flex: 1 1 auto;
@@ -503,6 +534,10 @@
 }
 
 :root .shell .request-log-page .request-log-chip {
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  overflow-wrap: anywhere;
   background: transparent;
 }
 
@@ -533,7 +568,7 @@
   white-space: nowrap;
 }
 
-@media (max-width: 1120px) {
+@container request-logs (max-width: 810px) {
   :root .shell .request-log-page .request-log-row {
     grid-template-columns: 100px 64px 92px minmax(110px, 1.6fr) 48px 48px 54px 66px;
   }
@@ -548,9 +583,9 @@
   }
 }
 
-@media (max-width: 900px) {
+@container request-logs (max-width: 666px) {
   :root .shell .request-log-page .request-log-row {
-    grid-template-columns: 96px 64px 86px minmax(96px, 1.6fr) 46px 46px 64px;
+    grid-template-columns: 96px 64px 86px minmax(0, 1.6fr) 46px 46px 64px;
   }
 
   :root .shell .request-log-page .request-log-row > :nth-child(9) {
@@ -1191,3 +1226,9 @@
   border-bottom-left-radius: 0;
   border-bottom-right-radius: 0;
 }
+
+:root .shell .gateway-page .gw-routing-view-switch {
+  align-self: flex-start; display: inline-flex; flex-wrap: wrap; max-width: 100%;
+}
+:root .shell .gateway-page .cx-set-disclosure > summary { flex-wrap: wrap; padding-block: 8px; }
+:root .shell .gateway-page .cx-set-summary-hint { white-space: normal; }

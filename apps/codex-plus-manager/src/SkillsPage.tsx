@@ -83,6 +83,7 @@ const SYNC_COPIES_HINT = "把各 Agent 中内容一致的 Skill 同步到 Codex+
 type SkillRowActions = {
   openDetails: (skill: Skill, locations?: boolean) => void;
   openRepo: (repoKey: string) => void;
+  copyImportLink: (repo: Repo, skillId: string) => Promise<void>;
   setVersionTask: (task: VersionTask) => void;
   assignGroup: (skill: Skill, group: string) => void;
   install: (skill: Skill) => void;
@@ -95,7 +96,8 @@ type SkillRowActions = {
  * 一个 Skill 一行（参照 MCP 页 / Cursor 的 Customize）：右侧是各 Agent 的开关胶囊；
  * 详情、分组、卸载收进行末的三点菜单。`conflict` / `guarded` / `codexToggleSafe` 由页面按全部数据算好传进来。
  */
-function SkillRowView({ skill: s, busy, update, conflict, guarded, codexToggleSafe, agentColumns, batchOperations, customGroupNames, assignment, agentSkillsDirs, actions }: {
+function SkillRowView({ skill: s, repo, busy, update, conflict, guarded, codexToggleSafe, agentColumns, batchOperations, customGroupNames, assignment, agentSkillsDirs, actions }: {
+  repo?: Repo;
   skill: Skill; busy: boolean; update?: ReturnType<SkillBatchRegistry["getUpdates"]>[number]; conflict: boolean; guarded: boolean; codexToggleSafe: boolean;
   agentColumns: string[]; batchOperations: PendingSkillBatchOperation[]; customGroupNames: string[]; assignment: string;
   agentSkillsDirs?: Record<string, string>; actions: SkillRowActions;
@@ -154,6 +156,7 @@ function SkillRowView({ skill: s, busy, update, conflict, guarded, codexToggleSa
       <MenuItem onClick={() => actions.openDetails(s)}>{t("查看详情")}</MenuItem>
       <MenuItem disabled={!s.installed || s.bundled} onClick={() => actions.openDetails(s, true)}>{t("安装位置与来源")}</MenuItem>
       <MenuItem onClick={() => actions.openRepo(s.repoKey)}>{t("管理仓库")}</MenuItem>
+      {repo && !s.bundled && !conflict && <MenuItem onClick={() => void actions.copyImportLink(repo, s.id)}>{t("复制一键导入链接")}</MenuItem>}
       {needsSync && <MenuItem title={syncCopiesHint} disabled={busy} onClick={() => void actions.syncCopies(s)}>{t("同步工作副本")}</MenuItem>}
       {s.installed && !s.bundled && (guarded || s.managedSourceStatus === "different") && <MenuItem onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("解决冲突")}</MenuItem>}
       {!s.bundled && (!s.conflict || s.instanceKey) && customGroupNames.length ? <>
@@ -719,6 +722,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
     setAssignmentsByIdentity((old) => migrateSkillInstanceAssignments(old, customGroupAssignments, knownSkills, customGroupNames));
   }, [knownSkills, customGroupAssignments, customGroupNames]);
   const knownRepositories = useMemo(() => data?.repos || [], [data]);
+  const reposByKey = useMemo(() => new Map(knownRepositories.map(repo => [skillRepoKey(repo), repo])), [knownRepositories]);
   const builtinGroupLabel = t("内置");
   const userGroupLabel = t("用户");
   const localGroupLabel = t("本地导入");
@@ -799,6 +803,18 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
   rowActionImpl.current = {
     openDetails,
     openRepo,
+    copyImportLink: async ({ owner, name, branch, subdir }, skillId) => {
+      try {
+        const result = await invoke<{ url?: string }>("resource_import_request", {
+          action: "buildSkillLink", payload: { owner, name, branch, subdir, skillId },
+        });
+        if (!result.url) throw new Error(t("无法生成 Skill 导入链接"));
+        await navigator.clipboard.writeText(result.url);
+        await notify(t("一键导入链接"), t("已复制。"), "ok");
+      } catch (error) {
+        await notify("Skills", String(error), "failed");
+      }
+    },
     setVersionTask,
     assignGroup: assignSkillGroup,
     install: (skill) => { queueUpdate("install_skill", { repoKey: skill.repoKey, id: skill.id }); },
@@ -819,6 +835,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
   const rowActions = useMemo<SkillRowActions>(() => ({
     openDetails: (...args) => rowActionImpl.current!.openDetails(...args),
     openRepo: (...args) => rowActionImpl.current!.openRepo(...args),
+    copyImportLink: (...args) => rowActionImpl.current!.copyImportLink(...args),
     setVersionTask: (...args) => rowActionImpl.current!.setVersionTask(...args),
     assignGroup: (...args) => rowActionImpl.current!.assignGroup(...args),
     install: (...args) => rowActionImpl.current!.install(...args),
@@ -934,7 +951,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
           </header>
           {/* 空分组只留标题（数量 0），不再画一张空卡片。 */}
           {!collapsed && group.items.length ? <CxCard>
-            {shownItems.map((s) => <SkillRow key={skillIdentityKey(s)} skill={s} busy={busy} actions={rowActions} agentColumns={agentColumns}
+            {shownItems.map((s) => <SkillRow key={skillIdentityKey(s)} skill={s} repo={reposByKey.get(s.repoKey)} busy={busy} actions={rowActions} agentColumns={agentColumns}
               update={s.bundled ? undefined : updates.find((item) => item.id === s.id)}
               conflict={Boolean(s.conflict) || conflictIds.has(s.id)} guarded={Boolean(s.conflict) || conflictIds.has(s.id) || guardedIds.has(s.id)}
               codexToggleSafe={canToggleCodex(s)} batchOperations={batchOperations} customGroupNames={customGroupNames}

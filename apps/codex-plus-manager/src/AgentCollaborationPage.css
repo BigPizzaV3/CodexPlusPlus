@@ -39,6 +39,14 @@
 .agent-collaboration-debug-body .agent-collaboration-section { background:hsl(var(--surface-sunken)/.5); }
 .agent-collaboration-debug-body>.agent-collaboration-hint { padding:0 4px; }
 
+/* 三轮讨论的角色和模型两列对齐，窄窗口上下排列。 */
+:root .shell .agent-discussion-specialty { flex:none; width:158px; }
+:root .shell .agent-discussion-specialty + .cx-set-select { width:190px; min-width:0; }
+@media(max-width:760px) {
+  :root .shell .cx-row-controls:has(.agent-discussion-specialty) { flex-direction:column; align-items:stretch; }
+  :root .shell .agent-discussion-specialty { width:190px; }
+}
+
 /* 调试任务 */
 .agent-collaboration-form { display:flex; flex-direction:column; gap:12px; }
 .agent-collaboration-form-row { display:grid; grid-template-columns:minmax(160px,1fr) minmax(0,2fr); gap:12px; }
@@ -105,3 +113,7 @@
 .agent-collaboration-task-check { flex: 0 0 auto; width: 15px; height: 15px; accent-color: var(--accent, #2563eb); cursor: pointer; }
 .agent-collaboration-task-check:disabled { cursor: not-allowed; opacity: 0.45; }
 .agent-collaboration-danger-btn { color: var(--danger, #dc2626); }
+
+.agent-collaboration-page .collaboration-mode { align-self: flex-start; flex: none; margin-bottom: 12px; }
+.agent-collaboration-page .agent-collaboration-content[hidden] { display: none; }
+.agent-collaboration-page .agent-collaboration-form-footer button { flex-shrink: 0; white-space: nowrap; }

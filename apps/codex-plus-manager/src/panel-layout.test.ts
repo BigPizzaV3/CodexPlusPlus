@@ -423,21 +423,22 @@ it("cleans up the previous extension before opening another extension page", () 
 });
 
 it("lights the Codex++ rail entry for its own page and the pages folded into it, the other entries for their own page", () => {
-  const buttons = Array.from({ length: 5 }, () => ({
+  const buttons = Array.from({ length: 4 }, () => ({
     dataset: {} as Record<string, string>,
     attributes: new Map<string, string>(),
     setAttribute(name: string, value: string) { this.attributes.set(name, value); },
     removeAttribute(name: string) { this.attributes.delete(name); },
   }));
   const ids = ["home", "extensions", "sponsor", "provider", "remote", "weixin", "tasks"];
+  const entries = ["home", "tasks", "extensions", "sponsor"];
+  let wide = false;
   const document = {
     querySelectorAll: () => [],
     getElementById: (id: string) => {
       assert.equal(id, "sidebar", "retired plugin navigation must not be queried");
-      return { querySelector: () => buttons[0] };
+      return wide ? { querySelector: (selector: string) => buttons[entries.findIndex(id => selector === `[data-codex-plus-sidebar-entry="${id}"]`)] } : null;
     },
-    // 图标栏上的四个入口：buttons[1..4]。
-    querySelector: (selector: string) => buttons[["home", "tasks", "extensions", "sponsor"].findIndex(id => selector === `#${id} > button`) + 1],
+    querySelector: (selector: string) => wide ? null : buttons[entries.findIndex(id => selector === `#${id} > button`)],
   };
   const active = new Function("document", `
     const codexPlusSidebarNavId = "sidebar";
@@ -453,19 +454,19 @@ it("lights the Codex++ rail entry for its own page and the pages folded into it,
     ${functionSource("setCodexPlusSidebarNavActive")}
     return setCodexPlusSidebarNavActive;
   `)(document);
-  for (const entry of [...ids, "ext:third-party"]) {
-    active(true, entry);
-    // buttons[0] 是旧外壳的侧栏入口（只认设置页）。
-    assert.equal(buttons[0].attributes.get("aria-current"), entry === "home" ? "page" : undefined);
-    const owner = ["home", "provider", "remote", "weixin"].includes(entry) ? "home" : entry;
-    ["home", "tasks", "extensions", "sponsor"].forEach((id, index) => {
-      const lit = id === owner && ids.includes(entry);
-      assert.equal(buttons[index + 1].attributes.get("aria-current"), lit ? "page" : undefined, `${entry} → ${id}`);
-      assert.equal(buttons[index + 1].dataset.active, String(lit));
-    });
+  for (wide of [false, true]) {
+    for (const entry of [...ids, "ext:third-party"]) {
+      active(true, entry);
+      const owner = ["home", "provider", "remote", "weixin"].includes(entry) ? "home" : entry;
+      entries.forEach((id, index) => {
+        const lit = id === owner && ids.includes(entry);
+        assert.equal(buttons[index].attributes.get("aria-current"), lit ? "page" : undefined, `${entry} → ${id}`);
+        assert.equal(buttons[index].dataset.active, String(lit));
+      });
+    }
+    active(false);
+    for (const button of buttons) assert.equal(button.attributes.has("aria-current"), false);
   }
-  active(false);
-  for (const button of buttons) assert.equal(button.attributes.has("aria-current"), false);
 });
 
 it("replaces version 31 styles with bounded panel geometry and keeps reinjection idempotent", () => {

@@ -22,6 +22,115 @@
     return document.querySelector('[data-app-action-sidebar-section-heading="Projects"]');
   }
 
+  // 断开本地服务后，旧聊天可能仍绑定已消失的 custom。不开全局同步也能通过
+  // 原生分支保留完整历史；不改原会话、不开自动续跑、不替用户发送下一轮。
+  function missingLocalProvider(anchor) {
+    // 冷恢复时原生卡片比 model/list 的最终错误早几秒出现，不能依赖后续有 DOM 变更。
+    const notice = anchor?.closest("aside")?.textContent || "";
+    if (/(模型提供商不可用|Model provider unavailable)/i.test(notice) && /\bcustom\b/.test(notice)) return "custom";
+    const cache = codexModelQueryClient()?.getQueryCache?.();
+    for (const query of cache?.findAll?.({ queryKey: ["models", "list", "local"] }) || []) {
+      if (query.state?.status !== "error" || !query.getObserversCount?.()) continue;
+      const source = query.queryKey[6]?.modelProvider;
+      if (source === "custom" && /model provider [“"']custom[”"'],? which is no longer configured/i.test(query.state.error?.message)) return source;
+    }
+    return "";
+  }
+
+  async function localContinuationPlan(client, threadId, source) {
+    if (await client.getHostId() !== "local") return null;
+    const { thread } = await client.sendRequest("thread/read", { threadId, includeTurns: false });
+    if (thread?.id !== threadId || thread.modelProvider !== source || thread.ephemeral
+        || !["idle", "notLoaded"].includes(thread.status?.type)) return null;
+    const { config } = await client.sendRequest("config/read", { cwd: thread.cwd ?? null, includeLayers: false });
+    const target = config?.model_provider;
+    const model = config?.model;
+    if (!target || target === source || config.model_providers?.[source] || !model) return null;
+    const provider = config.model_providers?.[target];
+    if (!provider && target !== "openai") return null;
+    return { target, model, name: provider?.name || target, cwd: thread.cwd };
+  }
+
+  async function continueLocalChat(button, threadId) {
+    const sameSession = () => {
+      const ref = currentSessionRef();
+      return codexPlusInjectionStillCurrent() && ref.host_id === "local" && ref.session_id === threadId;
+    };
+    const current = () => button.isConnected && button.offsetWidth > 0 && sameSession();
+    const source = missingLocalProvider(button.previousElementSibling);
+    if (!source || !current() || button.disabled) return;
+    button.disabled = true;
+    const changed = codexPlusL("会话或供应商已变化，请重新确认。", "The chat or provider changed. Please check again.");
+    try {
+      const client = await codexPlusAppServerClient("local");
+      const plan = await localContinuationPlan(client, threadId, source);
+      if (!current()) return;
+      if (!plan) return showToast(changed, { type: "warn" });
+      const identity = codexModelSettingsSource(codexPlusBackendSettings);
+      const answer = await codexPlusAsk({
+        title: codexPlusL("使用当前供应商继续？", "Continue with the current provider?"),
+        message: codexPlusL(
+          `新建保留历史的分支，原聊天不变。下次发送时，历史内容可能随请求发给 ${plan.name}（${plan.target} · ${plan.model}）。`,
+          `Create a branch with the chat history, keeping the original intact. Your next message may send this history to ${plan.name} (${plan.target} · ${plan.model}).`),
+        options: [{ value: "fork", label: codexPlusL("新建分支", "Create branch") }],
+      });
+      if (answer?.value !== "fork" || !current()) return;
+      const next = await localContinuationPlan(client, threadId, source);
+      if (!current() || missingLocalProvider(button.previousElementSibling) !== source || identity !== codexModelSettingsSource(codexPlusBackendSettings)
+          || JSON.stringify(next) !== JSON.stringify(plan)) return showToast(changed, { type: "warn" });
+      const result = await client.sendRequest("thread/fork", {
+        threadId, modelProvider: plan.target, model: plan.model, deferGoalContinuation: true,
+      });
+      const id = normalizedCodexThreadUuid(result?.thread?.id);
+      if (!id || id === threadId || result.thread.modelProvider !== plan.target) throw new Error();
+      // 26.1212 不再响应旧的 navigate-to-route 消息。等原生侧栏登记新 ID，
+      // 只点对应的聊天标题；用户切走、侧栏折叠时不抢焦点，也不再次创建分支。
+      void refreshRecentConversationsForHost();
+      for (const delay of [0, 100, 250, 500, 1000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (!sameSession()) return;
+        const row = document.querySelector(`[data-app-action-sidebar-thread-id="local:${id}"]`);
+        const open = row?.querySelector('button[data-interactive-row-button="true"]');
+        if (open?.offsetWidth && sessionRefFromRow(row).host_id === "local") {
+          open.click();
+          return;
+        }
+      }
+      showToast(codexPlusL("分支已创建，请从最近聊天打开。", "Branch created. Open it from recent chats."));
+    } catch {
+      showToast(codexPlusL("未能打开分支，请检查最近聊天及当前供应商。", "Could not open the branch. Check recent chats and the current provider."), { type: "warn" });
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function syncLocalContinuationButton() {
+    // 冷打开显示原生错误卡，热切换则只出现输入框的「重试加载模型」。仅匹配
+    // 当前可见的原生控件，不能从后台标签的错误推断当前会话的供应商。
+    const existing = document.querySelector('[data-codex-plus-ext="builtin-local-continuation"]');
+    const anchor = Array.from(document.querySelectorAll('.thread-composer-column aside button, .thread-composer-column button[data-composer-navigation-target="reasoning"]'))
+      .find(node => /^(在新聊天中继续|Continue in (?:a )?new chat|重试加载模型|Retry loading models)$/i.test(node.textContent.trim()) && node.offsetWidth);
+    const ref = anchor && missingLocalProvider(anchor) ? currentSessionRef() : null;
+    const id = ref?.host_id === "local" && normalizedCodexThreadUuid(ref.session_id);
+    if (id && existing?.dataset.threadId === id && existing.previousElementSibling === anchor
+        && existing.dataset.generation === String(codexPlusBackendGeneration)) return;
+    existing?.remove();
+    if (!id) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = anchor.className;
+    button.dataset.threadId = id;
+    button.dataset.generation = String(codexPlusBackendGeneration);
+    markCodexPlusExtensionNode(button, "builtin-local-continuation");
+    button.textContent = codexPlusL("保留历史继续", "Continue with history");
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void continueLocalChat(button, id);
+    });
+    anchor.after(button);
+  }
+
   async function refreshRecentConversationsForHost() {
     try {
       // 26.1201+（rspack）：manager 搬进了宿主进程，旧的 refresh-recent-conversations-for-host 消息已没有，
@@ -534,7 +643,7 @@
     }
   }
 
-  function openDeleteConfirmForRow(row, button, ref, event) {
+  function openDeleteConfirmForRow(row, button, ref, event, archived = false) {
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation?.();
@@ -558,12 +667,12 @@
     const confirmation = sessionDeleteSkipsConfirm(ref.host_id) ? Promise.resolve(true) : confirmDelete(ref.title, ref.host_id);
     return confirmation.then(async (confirmed) => {
       if (!confirmed) return;
-      if (!row.isConnected || !sameDeletedSessionRef(sessionRefFromRow(row), ref)) {
+      if (!row.isConnected || !sameDeletedSessionRef(archived ? archivedRefFromRow(row) : sessionRefFromRow(row), ref)) {
         showToast("会话已变化，请重新选择后删除", null);
         return;
       }
       releaseDeleteFocus(row, button);
-      const requestContext = { wasCurrent: isCurrentSessionRow(row, ref), locationHref: window.location.href };
+      const requestContext = { wasCurrent: !archived && isCurrentSessionRow(row, ref), locationHref: window.location.href };
       const result = await postJson("/delete", ref);
       if (result.status === "server_deleted" || result.status === "local_deleted") {
         if (result.session_id && result.session_id !== ref.session_id) {
@@ -585,6 +694,10 @@
           const refreshed = await refreshRecentConversationsForHost();
           // 刷新不可用时缓存里仍留着这条会话，只能靠上面的隐藏兜底。
           if (!refreshed) sendCodexPlusDiagnostic("delete_session_list_refresh_unavailable", {});
+        } else if (archived) {
+          try {
+            await codexPlusFindAppScope()?.queryClient?.invalidateQueries({ queryKey: ["archived-threads", ref.host_id] });
+          } catch { /* 原生归档页下次打开会重新拉取。 */ }
         }
         showToast(navigationNotice || result.message || "删除成功", {
           undoToken: result.undo_token,
@@ -596,8 +709,106 @@
     });
   }
 
+  function remoteMarkdownMessage(item) {
+    // 只导出用户与助手的正文，不把执行记录、推理、图片数据或远端本地路径写入文件。
+    let body = "";
+    if (item.type === "agentMessage") body = item.text;
+    if (item.type === "userMessage") {
+      body = item.content.map((part) => {
+        if (part.type === "text") return part.text;
+        if (part.type === "localImage") return "> Image attachment";
+        if (part.type === "image") {
+          const link = /^https?:\/\/[^<>\s]+$/i.test(part.url) ? `\n[Image link](<${part.url}>)` : "";
+          return `> Image attachment${link}`;
+        }
+        return "";
+      }).filter(Boolean).join("\n\n");
+    }
+    if (!body?.trim()) return "";
+    return `### ${item.type === "userMessage" ? "User" : "Assistant"}\n\n${body.replace(/\r\n?/g, "\n").trimEnd()}`;
+  }
+
+  function remoteMarkdownFilename(title, threadId) {
+    const suffix = `-${threadId}.md`;
+    const cleaned = title.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").replace(/^[ .]+/, "");
+    // 在常见的 255 字节文件名限制内保留完整会话 ID，不截断多字节字符。
+    const prefix = Array.from(cleaned).slice(0, 80).join("");
+    const { read } = new TextEncoder().encodeInto(prefix, new Uint8Array(255 - suffix.length));
+    return (prefix.slice(0, read).replace(/[ .]+$/, "") || "Untitled session") + suffix;
+  }
+
+  async function exportRemoteMarkdown(ref) {
+    const failed = { status: "failed", message: "无法读取远端会话，请检查 SSH 连接后重试" };
+    if (!isSshSessionRef(ref)) return { status: "failed", message: "无法确定会话主机归属，请使用 Codex 原生会话管理" };
+    try {
+      const client = await remoteSessionClient(ref);
+      if (!client) return failed;
+      const threadId = ref.session_id;
+      const paginated = typeof client.supportsPaginatedThreadHistory === "function" && await client.supportsPaginatedThreadHistory();
+      const { thread } = await client.sendRequest("thread/read", { threadId, includeTurns: !paginated });
+      const belongs = value => (value.hostId == null || value.hostId === ref.host_id)
+        && (value.threadId == null || value.threadId === threadId);
+      if (thread?.id !== threadId || !belongs(thread)) return failed;
+      const title = (thread.name || ref.title || "").replace(/\s+/g, " ").trim() || "Untitled session";
+      const messages = [];
+      const messageIds = new Set();
+      const append = (item, turnId) => {
+        if (!belongs(item) || typeof item.type !== "string" || !item.type) return false;
+        if (turnId != null && item.turnId != null && turnId !== item.turnId) return false;
+        if (item.type === "agentMessage" && typeof item.text !== "string") return false;
+        if (item.type === "userMessage" && (!Array.isArray(item.content)
+          || item.content.some(part => part.type === "text" && typeof part.text !== "string"))) return false;
+        const message = remoteMarkdownMessage(item);
+        if (!message) return true;
+        if (paginated && typeof item.id === "string" && item.id) {
+          const key = JSON.stringify([turnId ?? item.turnId, item.id]);
+          if (messageIds.has(key)) return true;
+          messageIds.add(key);
+        }
+        messages.push(message);
+        return true;
+      };
+      if (paginated) {
+        // 新版整段读取可能只返回部分历史。按时间正序逐页取消息，缺页或游标循环时不保存半份文件。
+        const seen = new Set();
+        let cursor = null, limit = 100;
+        for (;;) {
+          let page;
+          try {
+            page = await client.sendRequest("thread/items/list", { threadId, cursor, limit, sortDirection: "asc" });
+          } catch (error) {
+            // 含大段工具输出的页面可能超过原生 RPC 上限，只在这种情况下缩页重读当前游标。
+            if (limit === 1 || !/decoded message length too large/i.test(error?.message)) throw error;
+            limit = Math.max(1, Math.floor(limit / 2));
+            continue;
+          }
+          if (!Array.isArray(page?.data) || !belongs(page)) return failed;
+          if (!page.data.length && (cursor !== null || page.nextCursor != null)) return failed;
+          for (const entry of page.data) {
+            if (!belongs(entry) || !append(entry.item ?? entry, entry.turnId)) return failed;
+          }
+          cursor = page.nextCursor;
+          if (cursor == null) break;
+          if (typeof cursor !== "string" || !cursor || seen.has(cursor)) return failed;
+          seen.add(cursor);
+        }
+      } else {
+        for (const turn of thread.turns) {
+          if (!belongs(turn) || (turn.itemsView && turn.itemsView !== "full")) return failed;
+          for (const item of turn.items) if (!append(item, turn.id)) return failed;
+        }
+      }
+      if (!messages.length) return { status: "failed", message: "未找到可导出的用户或助手消息" };
+      return { status: "exported", filename: remoteMarkdownFilename(title, threadId), markdown: `# ${title}\n\n${messages.join("\n\n")}\n` };
+    } catch {
+      return failed;
+    }
+  }
+
   async function exportMarkdown(ref) {
-    const result = await postJson("/export-markdown", ref);
+    const result = ref.host_id === undefined || ref.host_id === "local"
+      ? await postJson("/export-markdown", ref)
+      : await exportRemoteMarkdown(ref);
     if (result.status === "exported" && result.filename && typeof result.markdown === "string") {
       const saveResult = await saveMarkdown(result.filename, result.markdown);
       if (saveResult?.status === "cancelled") {
@@ -660,7 +871,7 @@
     const handler = (event) => {
       const button = event.target?.closest?.(`.${buttonClass}`);
       const row = button?.closest?.("[data-app-action-sidebar-thread-id]");
-      if (!button || !row) return;
+      if (!button || !row || button.hasAttribute?.("data-codex-archive-row-action")) return;
       const ref = sessionRefFromRow(row);
       openDeleteConfirmForRow(row, button, ref, event);
     };

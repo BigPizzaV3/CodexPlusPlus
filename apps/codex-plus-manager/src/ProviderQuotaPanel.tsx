@@ -201,7 +201,9 @@ function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPo
   return <div className="gw-quota-trend">
     <div className="gw-quota-meters">
       {series.map(({ key, tone, name, last, pace, fresh, minutes }) => {
-        const estimate = values.find(item => (item.windowMinutes ?? -1) === (minutes ?? -1));
+        // 额度待刷新或新采样的估算尚未返回时，不展示上次读数的美元余额。
+        const estimate = fresh && last ? values.find(item => item.windowMinutes === minutes
+          && item.toMs === last.observedAtMs && Math.abs(item.usedPercent - last.usedPercent) < .01) : undefined;
         const confidenceLabel = estimate
           ? estimate.confidence === "high" ? t("高置信") : estimate.confidence === "medium" ? t("参考") : t("样本较少")
           : "";

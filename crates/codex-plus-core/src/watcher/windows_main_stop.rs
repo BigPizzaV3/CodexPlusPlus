@@ -346,6 +346,29 @@ impl HeldMainProcess for crate::windows_integration::VerifiedStopProcess {
     }
 }
 
+// Windows 在进程退出与 PID 从快照消失之间，OpenProcess 可能短暂拒绝访问（#3723）。
+// 只接受复查已不存在；不能把拒绝访问视为退出，也不能改用复查时同 PID 的新进程。
+fn capture_candidate<P: HeldMainProcess>(
+    id: u32,
+    capture: &mut impl FnMut(u32, bool) -> Result<Option<P>>,
+    deadline: Instant,
+    wait: &mut impl FnMut(),
+) -> Result<Option<P>> {
+    let error = match capture(id, false) {
+        Ok(process) => return Ok(process),
+        Err(error) => error,
+    };
+    while Instant::now() < deadline {
+        wait();
+        match capture(id, false) {
+            Ok(None) => return Ok(None),
+            Ok(Some(_)) => break,
+            Err(_) => continue,
+        }
+    }
+    anyhow::bail!("无法核验 Codex 候选 PID {id}，请完全退出 Codex 并以同一用户权限重试。{error:#}")
+}
+
 fn capture_and_stop<P: HeldMainProcess>(
     ids: impl IntoIterator<Item = u32>,
     mut capture: impl FnMut(u32, bool) -> Result<Option<P>>,
@@ -356,12 +379,11 @@ fn capture_and_stop<P: HeldMainProcess>(
     let mut held = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut skipped_context = None;
+    let capture_deadline = Instant::now() + timeout.min(Duration::from_millis(500));
     // 所有候选均持有句柄、完成核验后才允许首次终止；后续候选失败不会造成部分预先停止。
     for id in ids {
         anyhow::ensure!(id != 0 && seen.insert(id), "主实例快照包含无效或重复 PID");
-        let Some(process) =
-            capture(id, false).with_context(|| format!("无法核验 Codex 候选 PID {id}"))?
-        else {
+        let Some(process) = capture_candidate(id, &mut capture, capture_deadline, &mut wait)? else {
             continue;
         };
         let Some(facts) = candidate_facts(&process, context)? else {
@@ -486,9 +508,11 @@ fn candidate_facts<P: HeldMainProcess>(
     if !process.alive()? {
         return Ok(None);
     }
-    match process.possible_target(context)? {
-        Some(false) => return Ok(None),
-        Some(true) | None => {}
+    match process.possible_target(context) {
+        Ok(Some(false)) => return Ok(None),
+        Ok(Some(true) | None) => {}
+        Err(_) if !process.alive()? => return Ok(None),
+        Err(error) => return Err(error),
     }
     match process.facts() {
         Ok(facts) => {
@@ -532,9 +556,7 @@ fn ensure_no_live_targets<P: HeldMainProcess>(
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     for id in ids {
-        let Some(process) =
-            capture(id, false).with_context(|| format!("无法复核 Codex 候选 PID {id}"))?
-        else {
+        let Some(process) = capture_candidate(id, &mut capture, deadline, &mut wait)? else {
             continue;
         };
         // 刚结束的主进程的子进程可能还在退出：句柄未 signaled、映像却已读不到（#3040）。
@@ -1562,6 +1584,36 @@ mod tests {
         );
         for path in [r"C:relative", r"C:\a\..\b", r"C:\a.", r"C:\a ", r"\\server"] {
             assert!(normalized_path_text(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn transient_capture_failure_only_allows_confirmed_disappearance() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let main = fake(1, vec![facts(&[])], &events);
+        for disappeared in [false, true] {
+            let mut reads = 0;
+            let result = capture_and_stop(
+                [1],
+                |_, terminate| {
+                    assert!(!terminate);
+                    reads += 1;
+                    if reads == 1 {
+                        anyhow::bail!("模拟 ACCESS_DENIED");
+                    }
+                    Ok((!disappeared).then(|| main.clone()))
+                },
+                &context(None),
+                Duration::from_secs(1),
+                || {},
+            );
+            if disappeared {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("ACCESS_DENIED"));
+            }
+            assert_eq!(reads, 2);
+            assert!(events.borrow().is_empty());
         }
     }
 

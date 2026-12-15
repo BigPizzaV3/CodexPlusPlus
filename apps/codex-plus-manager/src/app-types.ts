@@ -482,6 +482,9 @@ type RequestLogAttemptDetail = {
 };
 
 export type RequestLogEntry = {
+  purpose?: "memoryExtract" | "memoryConsolidation" | "threadTitle" | "memory_extract" | "memory_consolidation" | "title" | null;
+  route?: import("./gateway-model").RouteRecordView | null;
+  locallyRejected?: boolean;
   id: string;
   /** 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的记录为空。 */
   agent?: string | null;
@@ -521,6 +524,8 @@ export type RequestLogEntry = {
   cacheHitRatio?: number | null;
   /** 按供应商里填的价格估算的费用（后端读日志时补上；没填价格时没有）。 */
   cost?: UsageCost | null;
+  /** 本条请求是否在内存抓包缓存里有完整报文（用于检视与重放）。 */
+  hasCapture?: boolean;
 };
 
 export type SettingsResult = CommandResult<SettingsPayload>;
@@ -725,6 +730,12 @@ export type ProviderImportRequest = {
   authContents: string;
   /** 空为直连模式供应商；"pool" 为网关共享供应商。 */
   target?: string;
+  /** 可选默认模型。 */
+  model?: string;
+  /** 可选模型列表。 */
+  modelList?: string;
+  /** 可选代理地址。 */
+  proxy?: string;
 };
 
 export type EnvConflict = {
@@ -1056,7 +1067,7 @@ export type Actions = {
   refreshLogs: () => Promise<void>;
   clearLogs: () => Promise<void>;
   revealDiagnosticLog: () => Promise<void>;
-  refreshDiagnostics: () => Promise<void>;
+  refreshDiagnostics: (mode?: "normal" | "windowsCrashes" | "layout") => Promise<void>;
   showMessage: (title: string, message: string, status?: Status) => Promise<void>;
   copyLogs: () => Promise<void>;
   copyDiagnostics: () => Promise<void>;

@@ -108,6 +108,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
 
   const ranges: Array<{ id: UsageRange; label: string }> = [
     { id: "today", label: t("今天") },
+    { id: "yesterday", label: t("昨天") },
     { id: "7d", label: t("7 天") },
     { id: "30d", label: t("30 天") },
     { id: "all", label: t("全部") },
@@ -181,7 +182,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
 
       <p className="gw-muted">{t("统计经过 Codex++ 代理的请求；Token 用量以已收到的计数为准。订阅剩余额度单独显示。")}</p>
       <CxCard className="gw-chart-card">
-        <UsageChartPages label={t(range === "today" ? "每小时 token" : "每天 token")}
+        <UsageChartPages label={t(range === "today" || range === "yesterday" ? "每小时 token" : "每天 token")}
           controls={<div className="mg-segmented gw-chart-format" role="group" aria-label={t("图表样式")}>
             {([["bar", ChartColumn, t("柱状图")], ["line", ChartLine, t("折线图")]] as const).map(([style, Icon, name]) =>
               <button key={style} type="button" aria-label={name} aria-pressed={chartStyle === style} data-active={chartStyle === style}
@@ -394,7 +395,7 @@ function UsageChartPages({ label, controls, distribution, children }: {
 }
 
 function UsageChart({ summary, range, style }: { summary: UsageSummary | null; range: UsageRange; style: "bar" | "line" }) {
-  const hourly = range === "today";
+  const hourly = range === "today" || range === "yesterday";
   const english = getLanguage() === "en";
   const [hover, setHover] = useState<number | null>(null);
   const [viewport, setViewport] = useState<(UsageViewport & { range: UsageRange }) | null>(null);
@@ -420,7 +421,7 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
   };
 
   const label = (date: string) => hourly ? date : shortDate(date, english);
-  const currentHour = new Date().getHours();
+  const currentHour = range === "yesterday" ? 23 : new Date().getHours();
   const top = niceCeiling(Math.max(0, ...days.map((day) => day.inputTokens + day.outputTokens)));
   const stats = usageDayStats(available);
   const labels = new Set(hourly ? [0, 4, 8, 12, 16, 20, 23] : axisLabelIndexes(days.length, 7));
@@ -559,7 +560,7 @@ function UsageChart({ summary, range, style }: { summary: UsageSummary | null; r
       </div>}
       {partial ? <p className="gw-chart-coverage">{trackedCalls
         ? tf("小时图覆盖 {0}/{1} 次调用，其余只计入当天合计。", [trackedCalls, summary?.totals.calls ?? 0])
-        : t("今天的用量只有按天汇总，尚无可展示的小时记录。")}</p> : null}
+        : t("当天的用量只有按天汇总，尚无可展示的小时记录。")}</p> : null}
     </div>
   );
 }

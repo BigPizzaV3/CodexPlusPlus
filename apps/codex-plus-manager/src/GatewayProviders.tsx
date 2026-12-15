@@ -10,6 +10,8 @@ import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { appConfirm } from "./app-dialog";
+import { ProviderFilesField, showProviderFiles } from "./ProviderFilesField";
+import { canSharePoolProvider, copyProviderImportLink } from "./provider-import-link";
 import {
   abandonResetCardOperation,
   beginResetCardOperation,
@@ -384,6 +386,7 @@ export function ProvidersView({
       entry={entry}
       expanded={expanded === entry.id}
       key={entry.id}
+      notify={notify}
       onEdit={(focus) => setForm({ mode: "edit", entry, focus })}
       loggingIn={Boolean(entry.account) && loginPending === entry.account}
       onRelogin={() => void login(entry.account as AccountKind)}
@@ -871,6 +874,7 @@ function PoolRow({
   payload,
   busy,
   run,
+  notify,
   expanded,
   dragging,
   onToggleExpand,
@@ -882,6 +886,7 @@ function PoolRow({
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
+  notify: Notify;
   expanded: boolean;
   dragging: boolean;
   onToggleExpand: () => void;
@@ -1266,6 +1271,17 @@ function PoolRow({
                   <Zap className="h-3.5 w-3.5" />
                   {t("测试")}
                 </button>
+                {canSharePoolProvider(entry) ? (
+                  <button
+                    className="gw-text-button"
+                    disabled={busy !== null}
+                    onClick={() => void copyProviderImportLink(entry, notify)}
+                    title={t("复制 codexplusplus:// 一键导入链接（API Key 已替换为占位符，不含真实密钥）")}
+                    type="button"
+                  >
+                    {t("复制导入链接")}
+                  </button>
+                ) : null}
                 {entry.account ? (
                   <button className="gw-text-button" disabled={busy !== null || loggingIn} onClick={onRelogin} type="button">
                     {loggingIn ? t("登录中…") : t("重新登录")}

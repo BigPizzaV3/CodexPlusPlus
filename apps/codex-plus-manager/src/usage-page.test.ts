@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { averageDuration, costText, niceCeiling, usageDayStats, type UsageDay } from "./gateway-model.ts";
+import { averageDuration, costText, niceCeiling, usageDayStats, usageRangeBounds, type UsageDay } from "./gateway-model.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 const counts = { calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 };
 const day = (date: string, calls: number, tokens: number): UsageDay => ({ ...counts, date, calls, inputTokens: tokens });
+
+test("昨天取本地日历零点到今天零点，跨年、闰日和夏令时仍按自然日计算", () => {
+  for (const now of [new Date(2026, 0, 1), new Date(2024, 2, 1, 20), new Date(2026, 2, 9, 1), new Date(2026, 10, 2)]) {
+    const today = new Date(+now);
+    today.setHours(0, 0, 0, 0);
+    const yesterday = new Date(+today);
+    yesterday.setDate(today.getDate() - 1);
+    assert.deepEqual(usageRangeBounds("yesterday", now), { sinceMs: +yesterday, untilMs: +today });
+    assert.deepEqual(usageRangeBounds("today", now), { sinceMs: +today, untilMs: null });
+    assert.deepEqual(usageRangeBounds("all", now), { sinceMs: null, untilMs: null });
+  }
+});
 
 test("纵轴取 1 / 2 / 5 × 10ⁿ 的整数上限", () => {
   assert.equal(niceCeiling(0), 1);

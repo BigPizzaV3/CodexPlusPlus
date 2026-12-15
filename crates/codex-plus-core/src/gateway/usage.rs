@@ -536,6 +536,18 @@ pub fn local_day(timestamp_ms: u64) -> String {
         .unwrap_or_else(|_| UNDATED_USAGE_DAY.to_string())
 }
 
+/// 统计截止日（含）和天数。按本地日历回退，避免夏令时切换日偏移一小时。
+pub fn usage_range(today: &str, range: &str) -> (String, Option<u32>) {
+    let days = match range {
+        "yesterday" => return (shift_day(today, -1), Some(1)),
+        "today" => Some(1),
+        "7d" => Some(7),
+        "all" => None,
+        _ => Some(30),
+    };
+    (today.to_string(), days)
+}
+
 /// 日期加减天数。
 pub fn shift_day(day: &str, delta: i64) -> String {
     rusqlite::Connection::open_in_memory()
@@ -652,6 +664,36 @@ mod tests {
         let recent = store.summary(query_day, Some(7), &gateway).unwrap();
         assert_eq!(recent.days.last().unwrap().date, query_day);
         assert_eq!(recent.totals.calls, 0);
+    }
+
+    #[test]
+    fn yesterday_limits_totals_groups_and_hours_to_previous_calendar_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(dir.path().join(USAGE_FILE));
+        for (day, hour, calls) in [
+            ("2024-02-28", 22, 10),
+            ("2024-02-29", 0, 2),
+            ("2024-02-29", 23, 3),
+            ("2024-03-01", 0, 20),
+        ] {
+            let mut row = UsageRow::default();
+            row.counts.calls = calls;
+            row.model = day.into();
+            store.record_at(day, Some(hour), row).unwrap();
+        }
+        let (end, days) = usage_range("2024-03-01", "yesterday");
+        let summary = store.summary(&end, days, &GatewaySettings::default()).unwrap();
+        assert_eq!(summary.totals.calls, 5);
+        for groups in [&summary.by_agent, &summary.by_model, &summary.by_provider] {
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].counts.calls, 5);
+        }
+        assert_eq!(summary.days.len(), 1);
+        assert_eq!(summary.days[0].date, "2024-02-29");
+        assert_eq!(summary.daily_routes[0].date, "2024-02-29");
+        let hours = summary.hours.unwrap();
+        assert_eq!(hours.len(), 2);
+        assert_eq!((hours[0].hour, hours[1].hour), (0, 23));
     }
 
     #[test]
@@ -880,6 +922,7 @@ mod tests {
     ) -> RequestLogEntry {
         RequestLogEntry {
             route: None,
+            purpose: None,
             context_summary: None,
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,

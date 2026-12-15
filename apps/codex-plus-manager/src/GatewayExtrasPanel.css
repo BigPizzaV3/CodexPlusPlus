@@ -1,0 +1,324 @@
+/* 本地服务扩展控制面板（工具输出省 Token 压缩 + OpenTelemetry OTLP 导出）。
+   统一使用 `:root .shell .gw-extras-*` 前缀与主题 CSS 变量，保证深浅色主题及生产打包样式顺序稳定。 */
+
+:root .shell .gw-extras-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+  background: hsl(var(--muted) / 0.18);
+}
+
+:root .shell .gw-extras-box + .cx-row {
+  border-top: 1px solid hsl(var(--cx-row-divider, var(--border)));
+}
+
+/* ── 表单网格与字段 ─────────────────────────────────────────────── */
+
+:root .shell .gw-extras-grid {
+  display: grid;
+  gap: 10px;
+}
+
+:root .shell .gw-extras-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+:root .shell .gw-extras-grid-otlp {
+  grid-template-columns: minmax(220px, 1.6fr) minmax(150px, 1fr) minmax(110px, 0.7fr);
+}
+
+:root .shell .gw-extras-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+:root .shell .gw-extras-field > span {
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}
+
+:root .shell .gw-extras-hint {
+  color: hsl(var(--muted-foreground));
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* ── 策略开关网格 ───────────────────────────────────────────────── */
+
+:root .shell .gw-extras-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+
+:root .shell .gw-extras-switch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid hsl(var(--border) / 0.75);
+  border-radius: 8px;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground) / 0.9);
+  font-size: 12.5px;
+}
+
+:root .shell .gw-extras-switch-item-caution[data-warn="true"] {
+  border-color: hsl(var(--status-warning) / 0.55);
+  background: hsl(var(--status-warning) / 0.08);
+}
+
+:root .shell .gw-extras-switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+:root .shell .gw-extras-switch-copy small {
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+:root .shell .gw-extras-switch-item-caution[data-warn="true"] .gw-extras-switch-copy small {
+  color: hsl(var(--status-warning));
+}
+
+/* ── 底部操作栏 ─────────────────────────────────────────────────── */
+
+:root .shell .gw-extras-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+:root .shell .gw-extras-actions-end {
+  justify-content: flex-end;
+}
+
+/* ── 压缩试跑对比区 ─────────────────────────────────────────────── */
+
+:root .shell .gw-extras-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 10px;
+  background: hsl(var(--card));
+}
+
+:root .shell .gw-extras-preview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+:root .shell .gw-extras-preview-tool {
+  flex: 1 1 200px;
+}
+
+:root .shell .gw-extras-preview-run {
+  flex: none;
+  height: 32px;
+}
+
+:root .shell .gw-extras-textarea {
+  width: 100%;
+  min-height: 92px;
+  padding: 8px 10px;
+  border: 1px solid hsl(var(--input) / 0.8);
+  border-radius: 8px;
+  background: hsl(var(--surface-sunken, var(--muted) / 0.35));
+  color: hsl(var(--foreground));
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+:root .shell .gw-extras-textarea:focus-visible {
+  border-color: hsl(var(--brand-accent, var(--ring)) / 0.7);
+  outline: none;
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.25);
+}
+
+:root .shell .gw-extras-preview-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root .shell .gw-extras-preview-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+:root .shell .gw-extras-preview-output {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--surface-sunken, var(--muted) / 0.35));
+  color: hsl(var(--foreground) / 0.92);
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── OTLP 自定义请求头列表 ──────────────────────────────────────── */
+
+:root .shell .gw-extras-headers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root .shell .gw-extras-headers-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+:root .shell .gw-extras-headers-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+}
+
+:root .shell .gw-extras-headers-title > span {
+  color: hsl(var(--foreground) / 0.9);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+:root .shell .gw-extras-headers-title > small {
+  color: hsl(var(--muted-foreground));
+  font-size: 11.5px;
+}
+
+:root .shell .gw-extras-headers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+:root .shell .gw-extras-header-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.85fr) minmax(160px, 1.35fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+:root .shell .gw-extras-icon-btn {
+  display: inline-flex;
+  width: 30px;
+  height: 30px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+:root .shell .gw-extras-icon-btn:hover:not(:disabled) {
+  border-color: hsl(var(--status-error) / 0.45);
+  background: hsl(var(--status-error) / 0.1);
+  color: hsl(var(--status-error));
+}
+
+:root .shell .gw-extras-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+:root .shell .gw-extras-icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+:root .shell .gw-extras-empty-hint {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed hsl(var(--border));
+  border-radius: 8px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* ── OTLP 状态栏与提示条 ────────────────────────────────────────── */
+
+:root .shell .gw-extras-otlp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+:root .shell .gw-extras-notice {
+  padding: 8px 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--muted) / 0.35);
+  color: hsl(var(--foreground) / 0.9);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+:root .shell .gw-extras-notice[data-tone="ok"] {
+  border-color: hsl(var(--status-success) / 0.45);
+  background: hsl(var(--status-success) / 0.1);
+  color: hsl(var(--status-success));
+}
+
+:root .shell .gw-extras-notice[data-tone="warn"] {
+  border-color: hsl(var(--status-warning) / 0.5);
+  background: hsl(var(--status-warning) / 0.1);
+  color: hsl(var(--status-warning));
+}
+
+:root .shell .gw-extras-notice[data-tone="error"] {
+  border-color: hsl(var(--status-error) / 0.45);
+  background: hsl(var(--status-error) / 0.1);
+  color: hsl(var(--status-error));
+}
+
+@media (max-width: 720px) {
+  :root .shell .gw-extras-grid-3,
+  :root .shell .gw-extras-grid-otlp,
+  :root .shell .gw-extras-switch-grid,
+  :root .shell .gw-extras-header-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

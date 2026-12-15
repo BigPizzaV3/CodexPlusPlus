@@ -4,6 +4,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, ArrowRightLeft, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FolderOpen, Loader2, Play, RefreshCw, Square, Trash2, X } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { TopbarActions } from "./TopbarActions";
+import { AgentDiscussion } from "./AgentDiscussion";
 import { AppSelect } from "./AppSelect";
 import { Switch } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
@@ -98,6 +99,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   // 只用来把模型组 id 显示成组名：读侧栏共用的网关数据，不另起快速轮询（60 秒只是兜底）。
   const payload = useGatewayPayload(60_000);
   /** 子 Agent 列表里展开的那一个（空 = 全部收起）。 */
+  const [discussion, setDiscussion] = useState(false);
   const [openAgentId, setOpenAgentId] = useState("");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [runtime, setRuntime] = useState<CodexRuntime | null>(null);
@@ -448,7 +450,17 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <RefreshCw size={14} className={refreshing ? "agent-collaboration-spin" : ""} />{refreshing ? t("刷新中…") : t("刷新")}
       </button>
     </TopbarActions>
-    <div className="agent-collaboration-content" aria-busy={!snapshot && refreshing}>
+    <div className="mg-segmented collaboration-mode" role="group" aria-label={t("协作方式")}>
+      <button type="button" aria-pressed={!discussion} data-active={!discussion} onClick={() => setDiscussion(false)}>
+        {t("委派任务")}{hasUnfinishedTasks ? ` · ${t("执行中")}` : ""}
+      </button>
+      <button type="button" aria-pressed={discussion} data-active={discussion} onClick={() => setDiscussion(true)}>{t("多模型讨论")}</button>
+    </div>
+    {/* 两个面板保持挂载，切换时不丢任务草稿或已经收到的回答。 */}
+    <div className="agent-collaboration-content" hidden={!discussion}>
+      <AgentDiscussion models={payload?.agents.find(agent => agent.agent === "codex" && agent.enabled)?.models ?? []} />
+    </div>
+    <div className="agent-collaboration-content" hidden={discussion} aria-busy={!snapshot && refreshing}>
       <div className="agent-collaboration-examples cx-collab-examples" aria-label={t("在 Codex 对话中的用法")}
         title={`${t("在 Codex 对话里调用外部子 Agent，结果由 Codex 在原对话中汇总。")}\n${t("外部 CLI 子 Agent，不接管已经打开的桌面会话。")}`}>
         <span>{t("“让 DeepSeek 实现这个功能”")}</span><span>{t("“让 Claude Code 审核这次改动”")}</span><span>{t("“交给默认子 Agent 调查这个报错”")}</span>

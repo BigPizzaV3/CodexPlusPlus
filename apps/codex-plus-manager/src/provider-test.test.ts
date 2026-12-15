@@ -35,6 +35,10 @@ test("供应商测试：耗时与协议的显示", () => {
 
 test("供应商测试：按失败分类给排查提示，认证失败时说明用的是哪个 Key", () => {
   assert.deepEqual(probeHints(result({ ok: true })), []);
+  assert.deepEqual(probeHints(result({ ok: true, cooldownSeconds: 0 })), []);
+  const [cooldown] = probeHints(result({ ok: true, cooldownSeconds: 42 }));
+  assert.match(cooldown.text, /本地服务.*冷却/);
+  assert.deepEqual(cooldown.args, ["42"]);
   const auth = probeHints(result({ category: "auth", httpStatus: 401, keyName: "备用", keyTail: "BBBB" }));
   assert.match(auth[0].text, /Key 无效/);
   assert.deepEqual(auth[1], { text: "本次用的是 Key「{0}」（末 4 位 {1}）。", args: ["备用", "BBBB"] });

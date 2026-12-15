@@ -335,6 +335,94 @@ fn follow_request_leaves_child_model_and_spawn_tools_untouched() {
 }
 
 #[test]
+fn follow_request_can_prefer_the_parent_provider_without_inheriting_its_model() {
+    let fixture = Fixture::new();
+    let mut gateway = gateway();
+    gateway.subagent_model_follow_request = true;
+    gateway.subagent_prefer_parent_provider = true;
+    gateway.auto_models = true;
+    for provider in &mut gateway.providers {
+        provider.relay.model_list = "gpt-6.3-astra\ngpt-6.2-sol".into();
+    }
+    let parent = "inherit-b/gpt-6.3-astra";
+    fixture.apply(&gateway, "parent", "turn", None, parent).unwrap();
+    let child = |gateway: &GatewaySettings, model: &str| {
+        fixture.apply(gateway, "child", "turn", Some(("parent", "turn")), model).unwrap()
+    };
+    let request = child(&gateway, "gpt-6.2-sol");
+    let model = request["model"].as_str().unwrap();
+    assert_eq!(model, "inherit-b/gpt-6.2-sol");
+    let plan = route::resolve_plan(&gateway, &ToolId::Codex, model, None).unwrap();
+    assert!(!plan.candidates.is_empty());
+    for candidate in &plan.candidates {
+        assert_eq!(candidate.relay.id, "inherit-b");
+        assert_eq!(candidate.upstream_model, "gpt-6.2-sol");
+    }
+    // 同一子回合再次指定模型，不得沿用之前登记的模型；显式供应商和组也不改写。
+    for model in ["inherit-a/gpt-6.2-sol", "group/inherit-group"] {
+        assert_eq!(child(&gateway, model)["model"], model);
+    }
+    assert_eq!(child(&gateway, "gpt-6.3-astra")["model"], parent);
+    assert_eq!(child(&gateway, "gpt-6.2-sol")["model"], "inherit-b/gpt-6.2-sol");
+    gateway.subagent_model_follow_request = false;
+    fixture.apply(&gateway, "parent", "turn", None, parent).unwrap();
+    assert_eq!(child(&gateway, "gpt-6.2-sol")["model"], parent);
+}
+
+#[test]
+fn parent_preference_respects_pool_rules_and_requires_a_confirmed_provider() {
+    let fixture = Fixture::new();
+    let mut gateway = gateway();
+    gateway.subagent_model_follow_request = true;
+    gateway.subagent_prefer_parent_provider = true;
+    let model = "gpt-6.1-sol";
+    let child = |gateway: &GatewaySettings| {
+        fixture.apply(gateway, "child", "turn", Some(("parent", "turn")), model).unwrap()
+    };
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.bindings.get_mut("codex").unwrap().model = "inherit-b/gpt-6.1-terra".into();
+    for parent in ["", "group/inherit-group", "gpt-6.1-terra"] {
+        fixture.apply(&gateway, "parent", "turn", None, parent).unwrap();
+        assert_eq!(child(&gateway)["model"], model);
+    }
+    fixture.apply(&gateway, "parent", "turn", None, "inherit-b/gpt-6.1-terra").unwrap();
+    gateway.auto_models = true;
+    gateway.auto_groups.entry(model.into()).or_default().member_order = vec!["inherit-a".into()];
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.auto_groups.clear();
+    gateway.bindings.get_mut("codex").unwrap().pool_exclude.push("inherit-b".into());
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.bindings.get_mut("codex").unwrap().pool_exclude.clear();
+    gateway.providers[1].relay.model = "gpt-6.1-terra".into();
+    gateway.providers[1].relay.model_list = "gpt-6.1-terra".into();
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.providers[1] = provider("inherit-b");
+    gateway.providers[0].relay.model_list.push_str("\ninherit-b/gpt-6.1-sol");
+    assert_eq!(child(&gateway)["model"], model);
+    gateway.providers[0] = provider("inherit-a");
+    assert_eq!(child(&gateway)["model"], "inherit-b/gpt-6.1-sol");
+    mark_registry_unreliable(&fixture.registry).unwrap();
+    assert_eq!(child(&gateway)["model"], model);
+}
+
+#[test]
+fn parent_preference_does_not_override_role_groups_or_allow_a_second_reroute() {
+    let fixture = Fixture::new();
+    let mut gateway = role_gateway();
+    gateway.subagent_model_follow_request = true;
+    gateway.subagent_prefer_parent_provider = true;
+    fixture.apply(&gateway, "parent", "turn", None, "inherit-b/gpt-6.1-terra").unwrap();
+    fixture.add_native_spawn_role("child", "parent", "codex_plus_reviewer");
+    let child = fixture.apply(&gateway, "child", "turn", Some(("parent", "turn")), "gpt-6.1-sol").unwrap();
+    assert_eq!(child["model"], "group/reviewer-group");
+    let headers = [("x-openai-subagent".into(), "collab_spawn".into())];
+    let session = ProxySessionHeaders { client_identity: &headers, ..Default::default() };
+    assert!(pinned_child(&gateway, &ToolId::Codex, session, "group/reviewer-group"));
+    assert!(pinned_child(&gateway, &ToolId::Codex, session, "inherit-b/gpt-6.1-sol"));
+    assert!(!pinned_child(&gateway, &ToolId::Codex, session, "gpt-6.1-sol"));
+}
+
+#[test]
 fn aggregate_identity_preserves_group_and_tracks_manual_selection() {
     let fixture = Fixture::new();
     let mut gateway = gateway();

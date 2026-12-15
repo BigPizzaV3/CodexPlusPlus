@@ -12,7 +12,7 @@ export type TourStep = {
 export const TOUR_VERSION = 1;
 export const TOUR_STORAGE_KEY = "codex-plus-plus.onboarding";
 
-// 顺序跟着侧栏从上往下走：MCP 与 Skills（全局管理）→ Agent → 搜索 → 设置。
+// 顺序跟着侧栏从上往下走：工具与提示词（全局管理）→ Agent → 搜索 → 设置。
 // 本地服务（共享供应商、路由、Agent 接入）是侧栏第一组里的一个入口，在 Agent 一步里顺带提一句，不单独讲。
 export const TOUR_STEPS: TourStep[] = [
   {

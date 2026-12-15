@@ -1,10 +1,13 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
+import { Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { Label } from "@/components/ui/label";
+import { webSearchSettingsIssue, type WebSearchSettings } from "./web-search-settings";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { CodexWslSyncSection } from "./CodexWslSyncSection";
+import { CloudSyncPanel } from "./CloudSyncPanel";
 import { ConfigDoctorPanel } from "./ConfigDoctorPanel";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -15,7 +18,7 @@ import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
 import { t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
-import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
   Actions,
   AutoTakeoverResult,
@@ -32,6 +35,7 @@ import type {
 } from "./app-types";
 import {
   APP_LOGO_URL,
+  webSearchSettingsValidationMessage,
   autoTakeoverView,
   enhancementPlatform,
   healthItems,
@@ -126,6 +130,9 @@ export function SharedServiceSettings({
   const sharedHint = t("本地服务和旧版本地协议代理共用这些设置");
   const headerTimeoutDisabled = isUpstreamHeaderTimeoutDisabled(form.upstreamStreamHeaderTimeoutSecs);
   const connectTimeoutDisabled = form.upstreamConnectTimeoutSecs === 0;
+  const timeoutPreset = form.upstreamStreamHeaderTimeoutSecs == null && form.upstreamConnectTimeoutSecs === 5 && form.upstreamStreamIdleTimeoutSecs === 300
+    ? "default" : form.upstreamStreamHeaderTimeoutSecs === 600 && form.upstreamConnectTimeoutSecs === 15 && form.upstreamStreamIdleTimeoutSecs === 600
+      ? "slow" : "custom";
   const connectTimeoutDescription = connectTimeoutDisabled
     ? t("协议代理和网关的模型请求 TCP/TLS 建连不设单独时限；等待上游响应头仍受上方设置约束。")
     : tf("协议代理和网关的模型请求 TCP/TLS 建连超时为 {0} 秒；响应头等待上限可在上方单独设置。", [form.upstreamConnectTimeoutSecs]);
@@ -150,6 +157,20 @@ export function SharedServiceSettings({
           unit="MiB"
           value={form.helperMaxRequestBodyMib}
         />
+      </CxRow>
+      <CxRow title={t("超时预设")} detail={t("仅调整建连、响应头和流式空闲时间，不改变重试次数。下方可单独修改。")}>
+        <AppSelect size="sm" ariaLabel={t("超时预设")} value={timeoutPreset}
+          options={[
+            { value: "default", label: t("默认"), hint: t("建连 5 秒，响应头按请求类型，流式空闲 300 秒") },
+            { value: "slow", label: t("慢网络"), hint: t("建连 15 秒，响应头和流式空闲 600 秒") },
+            ...(timeoutPreset === "custom" ? [{ value: "custom", label: t("自定义") }] : []),
+          ]}
+          onChange={(value) => {
+            if (value === "custom") return;
+            const slow = value === "slow";
+            onFormChange({ ...form, upstreamConnectTimeoutSecs: slow ? 15 : 5,
+              upstreamStreamHeaderTimeoutSecs: slow ? 600 : null, upstreamStreamIdleTimeoutSecs: slow ? 600 : 300 });
+          }} />
       </CxRow>
       <CxRow
         detail={headerTimeoutDisabled
@@ -261,7 +282,7 @@ export function RequestRetrySettings({
   const retry = form.protocolProxyAutoRetry;
   const retryModeLabel = form.protocolProxyAutoRetryMode === "buffered" ? t("整段缓冲") : form.protocolProxyAutoRetryMode === "streaming-legacy" ? t("流式（旧行为）") : t("流式（推荐）");
   return (
-    <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("请求避震")}</span>}>
+    <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("失败自动重试（请求避震）")}</span>}>
       <CxCard>
         <CxRow
           detail={retry
@@ -602,6 +623,7 @@ export function AboutScreen({
   sections,
   overview,
   update,
+  updateSettingsPending,
   updateDownload = null,
   updateInstallProgress,
   logs,
@@ -616,6 +638,8 @@ export function AboutScreen({
   onFormChange: (value: BackendSettings) => void;
   overview: OverviewResult | null;
   update: UpdateResult | null;
+  /** 后端从磁盘读取通道和下载源，自动保存完成后才能按新偏好检查和安装。 */
+  updateSettingsPending: boolean;
   /** 后台下载更新的状态（「有可用更新时自动下载」）。 */
   updateDownload?: UpdateDownloadState | null;
   updateInstallProgress: TaskProgress;
@@ -658,9 +682,9 @@ export function AboutScreen({
                   title={`Codex++ ${version}`}
                   tooltip={download?.state === "failed" ? download.message : undefined}
                 >
-                  <button className="cx-secondary" onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
+                  <button className="cx-secondary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
                   {latest ? (
-                    <button className="cx-primary" disabled={updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
+                    <button className="cx-primary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
                       <Download />
                       {updateInstallProgress.active ? t("正在安装…") : ready ? t("安装") : t("下载并安装")}
                     </button>
@@ -689,6 +713,7 @@ export function AboutScreen({
             >
               <AppSelect
                 ariaLabel={t("更新通道")}
+                disabled={updateInstallProgress.active}
                 onChange={(value) => onFormChange({ ...form, updateChannel: value === "beta" ? "beta" : "" })}
                 options={[
                   { value: "stable", label: t("稳定通道（推荐）") },
@@ -705,6 +730,7 @@ export function AboutScreen({
               <Input
                 aria-label={t("安装包下载源（可选）")}
                 className="cx-set-input"
+                disabled={updateInstallProgress.active}
                 onChange={(event) => onFormChange({ ...form, updateDownloadMirror: event.currentTarget.value })}
                 placeholder="https://gh-proxy.com/"
                 spellCheck={false}
@@ -998,6 +1024,7 @@ export function GlobalSettingsScreen({
             </CxRow>
           </CxCard>
         </CxSection>
+        <CloudSyncPanel notify={(message) => void actions.showMessage(t("加密云同步"), message, "ok")} />
       </div> : null}
     </>
   );
@@ -1023,7 +1050,7 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
         <>
           {logDetail ? <span title={logs?.path ?? ""}>{logDetail}</span> : null}
           <button className="cx-secondary" onClick={() => void actions.copyLogs()} type="button"><Copy />{t("复制")}</button>
-          <Menu>
+          <Menu label={t("日志操作")} showLabel>
             <MenuItem onClick={() => void actions.refreshLogs()}>{t("刷新")}</MenuItem>
             <MenuItem onClick={() => void actions.revealDiagnosticLog()}>{t("显示诊断日志文件")}</MenuItem>
             <MenuItem danger onClick={() => void actions.clearLogs()}>{t("清理日志")}</MenuItem>
@@ -1085,8 +1112,12 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
       aside={
         <>
           <button className="cx-secondary" onClick={() => void actions.copyDiagnostics()} type="button"><Copy />{t("复制报告")}</button>
-          <Menu>
+          <Menu label={t("生成诊断")} showLabel>
             <MenuItem onClick={() => void actions.refreshDiagnostics()}>{t("重新生成")}</MenuItem>
+            <MenuItem onClick={() => void actions.refreshDiagnostics("layout")}>{t("检查 Codex 侧栏和改动提示")}</MenuItem>
+            {enhancementPlatform === "windows" && (
+              <MenuItem onClick={() => void actions.refreshDiagnostics("windowsCrashes")}>{t("生成含近 7 天崩溃摘要的报告")}</MenuItem>
+            )}
           </Menu>
         </>
       }
@@ -1143,4 +1174,123 @@ function codexExtraArgsToInput(args: string[] | undefined) {
 
 function inputToCodexExtraArgs(value: string) {
   return value === "" ? [] : value.split(/\r?\n/);
+}
+
+export function WebSearchSettingsPanel({ form, onFormChange, focusRequested, onFocused }: {
+  focusRequested: boolean;
+  onFocused: () => void;
+  form: BackendSettings;
+  onFormChange: (value: BackendSettings) => void;
+}) {
+  useEffect(() => {
+    if (!focusRequested) return;
+    const panel = document.getElementById("gateway-web-search");
+    panel?.scrollIntoView({ block: "start" });
+    panel?.querySelector("button")?.focus({ preventScroll: true });
+    onFocused();
+  }, [focusRequested, onFocused]);
+  const updateWebSearch = (patch: Partial<WebSearchSettings>) => onFormChange({
+    ...form,
+    webSearch: { ...form.webSearch, ...patch },
+  });
+  const issue = webSearchSettingsValidationMessage(webSearchSettingsIssue(form.webSearch));
+  const providerKey = form.webSearch.provider === "exa" ? form.webSearch.exaApiKey : form.webSearch.tavilyApiKey;
+  const providerKeyEnv = form.webSearch.provider === "exa" ? form.webSearch.exaApiKeyEnv : form.webSearch.tavilyApiKeyEnv;
+  const number = (value: unknown, fallback: number, min: number, max: number) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.round(parsed))) : fallback;
+  };
+  return (
+    <CxSection id="gateway-web-search" title={t("Web 搜索")}>
+      <CxCard>
+        <CxRow title={t("启用服务端 Web 搜索")} detail={t("模型请求 web_search 时，由 Codex++ 调用搜索服务并把结果回填给模型。")}>
+          <Switch label={t("启用服务端 Web 搜索")} on={form.webSearch.enabled} disabled={!form.enhancementsEnabled}
+            onToggle={() => updateWebSearch({ enabled: !form.webSearch.enabled })} />
+        </CxRow>
+        <div className="cx-set-block">
+          <div className="form-row">
+            <Label className="field">
+              <span>{t("搜索提供商")}</span>
+              <AppSelect
+                ariaLabel={t("搜索提供商")}
+                onChange={(provider) => updateWebSearch({ provider })}
+                options={[
+                  { value: "exa", label: "Exa" },
+                  { value: "tavily", label: "Tavily" },
+                ]}
+                value={form.webSearch.provider}
+              />
+            </Label>
+            <Label className="field">
+              <span>{t("结果数量")}</span>
+              <Input
+                max={20}
+                min={1}
+                onChange={(event) => updateWebSearch({ resultLimit: number(event.currentTarget.value, 5, 1, 20) })}
+                type="number"
+                value={form.webSearch.resultLimit}
+              />
+            </Label>
+          </div>
+          <Label className="field">
+            <span>API Key</span>
+            <Input
+              autoComplete="off"
+              onChange={(event) => updateWebSearch(
+                form.webSearch.provider === "exa"
+                  ? { exaApiKey: event.currentTarget.value }
+                  : { tavilyApiKey: event.currentTarget.value },
+              )}
+              spellCheck={false}
+              type="password"
+              value={providerKey}
+            />
+          </Label>
+          <details className="stepwise-advanced enhance-service-advanced">
+            <summary>{t("高级参数")}</summary>
+            <div className="form-row">
+              <Label className="field">
+                <span>{t("API Key 环境变量")}</span>
+                <Input
+                  onChange={(event) => updateWebSearch(
+                    form.webSearch.provider === "exa"
+                      ? { exaApiKeyEnv: event.currentTarget.value }
+                      : { tavilyApiKeyEnv: event.currentTarget.value },
+                  )}
+                  placeholder={form.webSearch.provider === "exa" ? "EXA_API_KEY" : "TAVILY_API_KEY"}
+                  spellCheck={false}
+                  value={providerKeyEnv}
+                />
+              </Label>
+              <Label className="field">
+                <span>{t("搜索超时（秒）")}</span>
+                <Input
+                  max={60}
+                  min={1}
+                  onChange={(event) => updateWebSearch({ timeoutSeconds: number(event.currentTarget.value, 20, 1, 60) })}
+                  type="number"
+                  value={form.webSearch.timeoutSeconds}
+                />
+              </Label>
+              <Label className="field">
+                <span>{t("最大搜索轮数")}</span>
+                <Input
+                  max={10}
+                  min={1}
+                  onChange={(event) => updateWebSearch({ maxRounds: number(event.currentTarget.value, 3, 1, 10) })}
+                  type="number"
+                  value={form.webSearch.maxRounds}
+                />
+              </Label>
+            </div>
+          </details>
+          {issue ? <p className="field-hint" role="alert">{issue}</p> : null}
+          <div className="hint-line enhance-service-note">
+            <CxStatusIcon tone="off"><Info /></CxStatusIcon>
+            <span>{t("仅 Chat Completions 供应商会使用此能力；Responses 原生搜索仍由上游执行。查询词会发送到所选搜索服务。")}</span>
+          </div>
+        </div>
+      </CxCard>
+    </CxSection>
+  );
 }

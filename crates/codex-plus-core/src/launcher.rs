@@ -3101,6 +3101,7 @@ impl ProxyRequestLog {
             started: std::time::Instant::now(),
             entry: crate::request_log::RequestLogEntry {
                 route: None,
+                purpose: request.and_then(crate::request_log::request_purpose),
                 context_summary: None,
                 id: crate::request_log::RequestLogEntry::new_id(started_at_ms),
                 timestamp_ms: started_at_ms,
@@ -3775,6 +3776,9 @@ async fn handle_protocol_proxy_connection_inner(
             return Err(error);
         }
     };
+    if crate::gateway::capture::is_enabled() {
+        crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
+    }
     request_log.record_usage_json(&upstream_body);
     if upstream.compaction {
         // v2 远程压缩非流式路径：同样重组为单个 compaction 输出项。
@@ -3834,6 +3838,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_log.record_usage_json(&body);
         let final_usage = serde_json::from_slice::<Value>(&body).ok()
             .as_ref().and_then(crate::request_log::final_response_usage);
+        if crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
+        }
         write_http_response_with_usage(
             stream,
             "200 OK",
@@ -3863,6 +3870,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_json.as_ref(),
     )?;
     let body = serde_json::to_vec(&response_json)?;
+    if crate::gateway::capture::is_enabled() {
+        crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
+    }
     request_log.entry.usage = request_log.entry.usage.take().or(usage);
     let final_usage = (upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions)
         .then(|| crate::request_log::converted_final_response_usage(&response_json, request_log.entry.usage.clone()))
@@ -5856,6 +5866,21 @@ impl SseSink for tokio::net::TcpStream {
     }
 }
 
+/// 仅在主动开启抓包时记录经过中间件后实际发送的响应。
+struct DownstreamCaptureSink<'a> {
+    inner: &'a mut tokio::net::TcpStream,
+    live_request_id: &'a str,
+}
+
+impl SseSink for DownstreamCaptureSink<'_> {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if !bytes.is_empty() && crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::append_downstream_response(self.live_request_id, Some(200), bytes);
+        }
+        self.inner.write_all(bytes).await
+    }
+}
+
 /// 在任意 SseSink 外面套上拓展的网关响应流中间件；没有中间件时直通。
 pub(crate) struct ExtensionResponseSink<'a, S> {
     pub(crate) inner: &'a mut S,
@@ -6050,6 +6075,11 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             .stripping_backend_events(foreign_client);
         // 代理预读过的开头必须先原样补写，否则 Codex 会丢掉 response.created 等事件。
         if !prefix.is_empty() {
+            if crate::gateway::capture::is_enabled()
+                && let Some(id) = live_request_id
+            {
+                crate::gateway::capture::append_upstream_response(id, Some(200), prefix);
+            }
             let out = transformer.push_bytes(prefix);
             if let Some(usage) = transformer.take_usage() {
                 request_log.entry.usage = Some(usage);
@@ -6312,6 +6342,11 @@ fn observe_protocol_proxy_output(
     first_output_at_ms: &mut Option<u64>,
     live_request_id: Option<&str>,
 ) {
+    if !bytes.is_empty() && crate::gateway::capture::is_enabled()
+        && let Some(id) = live_request_id
+    {
+        crate::gateway::capture::append_upstream_response(id, Some(200), bytes);
+    }
     if !bytes.is_empty() && first_output_at_ms.is_none() {
         *first_output_at_ms = Some(current_time_ms());
         if let Some(id) = live_request_id {
@@ -7791,6 +7826,24 @@ impl PackagedBrowserBinding {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_exit_code_hex(code: u32) -> String {
+    format!("0x{code:08X}")
+}
+
+#[cfg(windows)]
+fn log_windows_codex_exit(debug_port: u16, process_id: Option<u32>, source: &str, code: Option<u32>) {
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "launcher.windows_codex_process_exited",
+        serde_json::json!({
+            "debug_port": debug_port,
+            "process_id": process_id,
+            "source": source,
+            "exit_code_hex": code.map(windows_exit_code_hex),
+        }),
+    );
+}
+
 #[cfg(windows)]
 async fn wait_for_windows_packaged_exit(
     executable: &Path,
@@ -7801,6 +7854,7 @@ async fn wait_for_windows_packaged_exit(
 ) -> anyhow::Result<()> {
     use crate::windows_integration::{TrackedWindowsProcess, capture_debug_listener};
     let mut tracked = identity.process;
+    let mut exit_logged = false;
     let mut browser = PackagedBrowserBinding {
         initial_id: identity.browser_id,
         replaced: false,
@@ -7873,7 +7927,18 @@ async fn wait_for_windows_packaged_exit(
             }
         }
         let process_alive = if let Some(process) = &tracked {
-            Some(process.is_alive()?)
+            let alive = process.is_alive()?;
+            // 确认实际监听进程退出就留证，不等 10 秒宽限，也不用中转进程的退出码代替（#3362）。
+            if !alive && !exit_logged {
+                log_windows_codex_exit(
+                    debug_port,
+                    Some(process.process_id),
+                    "packaged_listener",
+                    process.exit_code().ok().flatten(),
+                );
+                exit_logged = true;
+            }
+            Some(alive)
         } else if browser.replaced {
             Some(false)
         } else {
@@ -9222,6 +9287,13 @@ mod tests {
             ));
         }
         assert_eq!(grace.missed_probes, 0);
+    }
+
+    #[test]
+    fn windows_exit_code_matches_event_viewer_even_for_signed_child_status() {
+        let child_status = 0xc000_0409_u32 as i32;
+        assert_eq!(windows_exit_code_hex(child_status as u32), "0xC0000409");
+        assert_eq!(windows_exit_code_hex(0), "0x00000000");
     }
 
     #[test]

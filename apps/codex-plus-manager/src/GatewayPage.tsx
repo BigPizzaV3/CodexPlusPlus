@@ -1,3 +1,4 @@
+import { confirmEnableBodyCapture } from "./request-capture-confirm";
 /** 本地网关：让 Claude Code、Grok 经 Codex++ 使用统一的共享供应商，支持多 Key 轮换与模型组。 */
 import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -9,6 +10,8 @@ import { appConfirm } from "./app-dialog";
 import { AlertTriangle, Asterisk, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, GripVertical, ListChecks, Plus, RefreshCw, Search, Shuffle, Waypoints, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { DynamicRoutingPanel } from "./DynamicRoutingPanel";
+import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { t, tf } from "./i18n";
 import {
   glanceAgents,
@@ -85,6 +88,7 @@ export function GatewayPage({
   extraSettings,
   extraSections,
   onOpenCodexProviderSettings,
+  onOpenImageSettings,
   onManageProviders,
   codexRun,
 }: {
@@ -96,6 +100,7 @@ export function GatewayPage({
   /** 「本地服务选项」下面另起的分节：主窗口传进来的「请求避震」。 */
   extraSections?: ReactNode;
   onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
+  onOpenImageSettings?: () => void;
   /** 从「Agent 接入」挑供应商的弹窗跳去对应 Agent 的供应商页。 */
   onManageProviders?: (agent?: string) => void;
   /** Codex 行的启动 / 停止：主窗口传进来才显示，不传就只留模型选择与接入开关。 */
@@ -107,8 +112,8 @@ export function GatewayPage({
   // 切换页签时已有数据，不锁按钮：只有命令执行时才占 busy。
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  // 路由页的视图切换收进顶栏操作区，不再在主页签下面再套第二排页签。
-  const [routingView, setRoutingView] = useState<"settings" | "requests">("settings");
+  // 三种路由视图放在对应的主标签下，避免与全局操作混在一起。
+  const [routingView, setRoutingView] = useState<"settings" | "dynamic" | "requests">("settings");
 
   // 命令的结果当作保存推给所有在用的组件（侧栏状态卡、总览），不等下次轮询。
   const run: Run = makeRun(setBusy, publishGatewayPayload, notify);
@@ -137,7 +142,7 @@ export function GatewayPage({
   const loadFailed = !payload && error !== null && tab !== "usage";
 
   // 模型下拉里「我的组」旁的「管理」→ 路由页。
-  const nav = { openModelGroups: () => onTabChange("routing") };
+  const nav = { openModelGroups: () => { setRoutingView("settings"); onTabChange("routing"); }, openImageSettings: onOpenImageSettings };
 
   const refreshButton = (
     <button aria-label={t("刷新")} className="gw-icon-button" disabled={busy !== null || refreshing} onClick={() => void refresh()} title={t("刷新")} type="button">
@@ -146,9 +151,10 @@ export function GatewayPage({
   );
 
   const routingModeSwitch = tab === "routing" ? (
-    <div aria-label={t("路由")} className="mg-segmented gw-routing-view-switch" role="group">
+    <div aria-label={t("路由视图")} className="mg-segmented gw-routing-view-switch" role="group">
       <button aria-pressed={routingView === "settings"} data-active={routingView === "settings"} onClick={() => setRoutingView("settings")} type="button">{t("模型组")}</button>
-      <button aria-pressed={routingView === "requests"} data-active={routingView === "requests"} onClick={() => setRoutingView("requests")} type="button">{t("请求路由")}</button>
+      <button aria-pressed={routingView === "dynamic"} data-active={routingView === "dynamic"} onClick={() => setRoutingView("dynamic")} type="button">{t("动态路由")}</button>
+      <button aria-pressed={routingView === "requests"} data-active={routingView === "requests"} onClick={() => setRoutingView("requests")} type="button">{t("路由记录")}</button>
     </div>
   ) : null;
 
@@ -161,9 +167,10 @@ export function GatewayPage({
 
   return (
     <div className="mg-page gateway-page">
-      <TopbarActions>{tab === "usage" ? null : <>{routingModeSwitch}{refreshButton}</>}</TopbarActions>
+      <TopbarActions>{tab === "usage" ? null : refreshButton}</TopbarActions>
       <GatewayNavContext.Provider value={nav}>
       <div className="mg-content gw-content">
+        {routingModeSwitch}
         {payload && !payload.helperRunning && payload.agents.some((agent) => agent.enabled) ? (
           <div className="gw-alert" role="alert">
             <AlertTriangle className="h-4 w-4" />
@@ -187,7 +194,7 @@ export function GatewayPage({
             {payload ? extraSections : null}
           </>
         ) : null}
-        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
+        {tab === "routing" && !loadFailed ? <RoutingView busy={busy} notify={notify} onManageProviders={onManageProviders ? () => onManageProviders() : undefined} payload={payload} run={run} view={routingView} /> : null}
         {tab === "usage" ? <UsageView busy={busy} notify={notify} payload={payload} run={run} /> : null}
         {tab === "gateway" && !loadFailed ? (
           <>
@@ -208,8 +215,43 @@ const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fa
 const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 
-/** 路由页：你建的组和自动组，每张卡片上直接改路由方式、会话固定、隐藏成员，手动模式下点成员锁定。 */
-function RoutingView({ payload, busy, run, view, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "requests"; onManageProviders?: () => void }) {
+/** 路由页：你建的组、动态路由规则和自动组。 */
+function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; notify: Notify; onManageProviders?: () => void }) {
+  const dynamicModels = useMemo(() => {
+    const items: Array<{ value: string; label: string }> = [];
+    const seen = new Set<string>();
+    for (const group of payload?.groups ?? []) {
+      const value = `${GROUP_MODEL_PREFIX}${group.id}`;
+      if (!seen.has(value)) {
+        seen.add(value);
+        items.push({ value, label: `${t("模型组")} · ${group.name} (${value})` });
+      }
+    }
+    for (const provider of payload?.pool ?? []) {
+      for (const model of provider.models) {
+        const qualified = `${provider.id}/${model}`;
+        if (!seen.has(qualified)) {
+          seen.add(qualified);
+          items.push({ value: qualified, label: `${provider.name} / ${model}` });
+        }
+      }
+    }
+    return items;
+  }, [payload?.groups, payload?.pool]);
+  const dynamicAgents = useMemo(
+    () => (payload?.agents ?? []).map((a) => ({ id: a.agent, label: a.name })),
+    [payload?.agents],
+  );
+  if (view === "dynamic") {
+    return (
+      <DynamicRoutingPanel
+        agents={dynamicAgents}
+        availableModels={dynamicModels}
+        notify={(msg) => void notify(t("动态路由"), msg, "ok")}
+        onSaved={() => void refreshGateway()}
+      />
+    );
+  }
   return view === "settings" ? <RoutingSettings busy={busy} onManageProviders={onManageProviders} payload={payload} run={run} /> : <RecentRouteFeed payload={payload} />;
 }
 
@@ -1257,6 +1299,17 @@ function GatewayView({
   const [copied, setCopied] = useState<string | null>(null);
   // 刚换过 token 的 Agent：那一行给个「复制新 token」，方便贴到手动填过 token 的地方。
   const [rotated, setRotated] = useState<string | null>(null);
+  const [redactionText, setRedactionText] = useState(() =>
+    (payload?.gateway.redaction?.rules ?? []).map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern)).join("\n"),
+  );
+  useEffect(() => {
+    setRedactionText(
+      (payload?.gateway.redaction?.rules ?? [])
+        .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
+        .join("\n"),
+    );
+  }, [payload?.gateway.redaction]);
+  const [captureBusy, setCaptureBusy] = useState(false);
   if (!payload) return null;
   const mode = payload.gateway.keyPolicy.mode;
   const disableOnAuthError = payload.gateway.keyPolicy.disableOnAuthError !== false;
@@ -1268,16 +1321,24 @@ function GatewayView({
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
   const redaction = payload.gateway.redaction ?? { enabled: false, builtinPatterns: true, rules: [] };
   const redactionEnabled = redaction.enabled === true;
-  const [redactionText, setRedactionText] = useState(() =>
-    (redaction.rules ?? []).map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern)).join("\n"),
-  );
-  useEffect(() => {
-    setRedactionText(
-      (payload.gateway.redaction?.rules ?? [])
-        .map((r) => (r.isRegex ? `regex:${r.pattern}` : r.pattern))
-        .join("\n"),
-    );
-  }, [payload.gateway.redaction]);
+  const toggleCapture = async () => {
+    const next = !payload.gateway.bodyCapture;
+    if (captureBusy) return;
+    setCaptureBusy(true);
+    try {
+      if (next && !(await confirmEnableBodyCapture())) return;
+      const result = await invoke<{ status: string; message?: string; enabled?: boolean }>("request_inspect_request", {
+        action: "setEnabled", payload: { enabled: next },
+      });
+      if (result.status !== "ok" || result.enabled !== next) throw new Error(result.message || t("操作失败"));
+      await refreshGateway();
+      await notify(t("报文抓包"), next ? t("已开启请求报文抓包。") : t("已关闭请求报文抓包。"), "ok");
+    } catch (error) {
+      await notify(t("报文抓包"), String(error), "failed");
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
   const saveRedaction = (nextEnabled: boolean, nextBuiltin: boolean, rawLines: string) => {
     const rules = rawLines
       .split(/\r?\n/)
@@ -1374,8 +1435,8 @@ function GatewayView({
         </CxRow>
         <details className="cx-set-disclosure" open={defaultAdvancedOpen || undefined}>
           <summary>
-            {t("更多设置与接入地址")}
-            <span className="cx-set-summary-hint">{t("模型后缀 · WebSocket · 超时 · 各 Agent 地址")}</span>
+            {t("连接与接入地址")}
+            <span className="cx-set-summary-hint">{t("模型后缀 · WebSocket · 超时 · 接入地址")}</span>
           </summary>
           <CxRow detail={suffixHint} title={t("模型名后带供应商")}>
             <Switch
@@ -1401,58 +1462,6 @@ function GatewayView({
               onToggle={() => void run("local-login-discovery", "save_gateway_local_login_discovery", { enabled: !localDiscovery }, t("保存本地服务选项"), true)}
             />
           </CxRow>
-          <CxRow
-            detail={t("默认让子智能体继承父回合的模型和供应商，避免被悄悄换到别家；打开后按 Codex 实际请求的模型发送，例如 code review 指定了别的模型。")}
-            title={t("子智能体使用自己请求的模型")}
-          >
-            <Switch
-              pending={busy !== null}
-              label={t("子智能体使用自己请求的模型")}
-              on={subagentFollow}
-              onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: !subagentFollow }, t("保存子智能体模型策略"), true)}
-            />
-          </CxRow>
-          <CxRow
-            detail={t("请求发往上游前将 API Key、私钥和自定义敏感词替换为占位符，模型返回时自动还原；默认关闭。")}
-            title={t("敏感数据脱敏（实验）")}
-          >
-            <Switch
-              pending={busy !== null}
-              label={t("敏感数据脱敏（实验）")}
-              on={redactionEnabled}
-              onToggle={() => void saveRedaction(!redactionEnabled, redaction.builtinPatterns !== false, redactionText)}
-            />
-          </CxRow>
-          {redactionEnabled ? (
-            <div style={{ padding: "8px 16px 12px", display: "grid", gap: 8 }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                <input
-                  checked={redaction.builtinPatterns !== false}
-                  onChange={(event) => void saveRedaction(true, event.target.checked, redactionText)}
-                  type="checkbox"
-                />
-                <span>{t("内置常见密钥识别（OpenAI / GitHub / AWS / PEM 私钥等）")}</span>
-              </label>
-              <textarea
-                aria-label={t("自定义脱敏词或正则")}
-                onChange={(event) => setRedactionText(event.target.value)}
-                placeholder={t("每行一条敏感词；以 regex: 开头表示正则表达式")}
-                rows={3}
-                style={{ width: "100%", fontFamily: "var(--font-mono, monospace)", fontSize: 12 }}
-                value={redactionText}
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button
-                  className="cx-secondary"
-                  disabled={busy !== null}
-                  onClick={() => void saveRedaction(true, redaction.builtinPatterns !== false, redactionText)}
-                  type="button"
-                >
-                  {t("保存脱敏规则")}
-                </button>
-              </div>
-            </div>
-          ) : null}
           {extraSettings}
           {glanceAgents(payload.agents).map((agent) => {
             const binding = payload.gateway.bindings[agent.agent];
@@ -1483,6 +1492,91 @@ function GatewayView({
             );
           })}
         </details>
+        <GatewayExtrasPanel
+          busy={busy !== null}
+          notify={notify}
+          onChanged={() => void refreshGateway()}
+          redactionEnabled={redactionEnabled}
+          captureEnabled={Boolean(payload.gateway.bodyCapture)}
+          requestOptions={
+            <>
+              <CxRow
+                detail={t("默认让子智能体继承父回合的模型和供应商，避免被悄悄换到别家；打开后按 Codex 实际请求的模型发送，例如 code review 指定了别的模型。")}
+                title={t("子智能体使用自己请求的模型")}
+              >
+                <Switch
+                  pending={busy !== null}
+                  label={t("子智能体使用自己请求的模型")}
+                  on={subagentFollow}
+                  onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: !subagentFollow }, t("保存子智能体模型策略"), true)}
+                />
+              </CxRow>
+              {subagentFollow ? (
+                <CxRow
+                  detail={t("子智能体只指定模型名时，优先用父回合明确选定且提供该模型的供应商。保留角色分工和自定义路由；无法确认时按常规路由，可能使用其他供应商。")}
+                  title={t("优先使用父回合的供应商")}
+                >
+                  <Switch
+                    pending={busy !== null}
+                    label={t("优先使用父回合的供应商")}
+                    on={payload.gateway.subagentPreferParentProvider === true}
+                    onToggle={() => void run("subagentModel", "save_gateway_subagent_model_policy", { followRequest: true, preferParentProvider: !payload.gateway.subagentPreferParentProvider }, t("保存子智能体模型策略"), true)}
+                  />
+                </CxRow>
+              ) : null}
+              <CxRow
+                detail={t("请求发往上游前将 API Key、私钥和自定义敏感词替换为占位符，模型返回时自动还原；默认关闭。")}
+                title={t("敏感数据脱敏（实验）")}
+              >
+                <Switch
+                  pending={busy !== null}
+                  label={t("敏感数据脱敏（实验）")}
+                  on={redactionEnabled}
+                  onToggle={() => void saveRedaction(!redactionEnabled, redaction.builtinPatterns !== false, redactionText)}
+                />
+              </CxRow>
+              {redactionEnabled ? (
+                <div style={{ padding: "8px 16px 12px", display: "grid", gap: 8 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                    <input
+                      checked={redaction.builtinPatterns !== false}
+                      onChange={(event) => void saveRedaction(true, event.target.checked, redactionText)}
+                      type="checkbox"
+                    />
+                    <span>{t("内置常见密钥识别（OpenAI / GitHub / AWS / PEM 私钥等）")}</span>
+                  </label>
+                  <textarea
+                    aria-label={t("自定义脱敏词或正则")}
+                    onChange={(event) => setRedactionText(event.target.value)}
+                    placeholder={t("每行一条敏感词；以 regex: 开头表示正则表达式")}
+                    rows={3}
+                    style={{ width: "100%", fontFamily: "var(--font-mono, monospace)", fontSize: 12 }}
+                    value={redactionText}
+                  />
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      className="cx-secondary"
+                      disabled={busy !== null}
+                      onClick={() => void saveRedaction(true, redaction.builtinPatterns !== false, redactionText)}
+                      type="button"
+                    >
+                      {t("保存脱敏规则")}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          }
+          captureControl={
+            <CxRow
+              detail={t("仅在内存保留最近 80 条请求与响应。正文可能含对话和密钥，关闭后已有记录仍保留到清空或退出。")}
+              title={t("请求报文抓包与重放")}
+            >
+              <Switch disabled={busy !== null || captureBusy} pending={captureBusy} label={t("请求报文抓包与重放")}
+                on={Boolean(payload.gateway.bodyCapture)} onToggle={() => void toggleCapture()} />
+            </CxRow>
+          }
+        />
       </CxCard>
     </CxSection>
   );

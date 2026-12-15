@@ -194,4 +194,4 @@ export function useGatewayViewState<T>(key: string | null, initial: T, override?
 }
 
 /** 网关页里的跳转入口（只在网关页里有；总览、托盘里的模型下拉拿不到就不显示对应链接）。 */
-export const GatewayNavContext = createContext<{ openModelGroups?: () => void }>({});
+export const GatewayNavContext = createContext<{ openModelGroups?: () => void; openImageSettings?: () => void }>({});

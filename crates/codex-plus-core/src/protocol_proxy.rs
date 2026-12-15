@@ -1323,11 +1323,10 @@ fn stream_failure_detail(code: Option<&str>, message: Option<&str>) -> String {
     parts.join("，")
 }
 
-/// 流内终态失败是否值得重试。只认容量/过载，避免把上下文超限等永久错误重放；
-/// 额度耗尽、登录失效即使文案里带 overloaded 也不重试。
-/// 整段缓冲读到 EOF 却没有终态事件时记的失败码（#3563）。
+/// 整段缓冲没有终态或预读期间首字前断流时记的失败码（#3563、#3716）。
 const STREAM_INCOMPLETE_CODE: &str = "stream_incomplete";
 
+/// 流内只重试断流、容量与过载错误。额度耗尽、登录失效即使带 overloaded 也不重试。
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
     if failure_is_quota_or_auth(code, message) {
         return false;
@@ -1373,6 +1372,8 @@ async fn peek_responses_stream_start(
     let mut scanned = 0usize;
     let mut first_output_at_ms: Option<u64> = None;
     let mut visible_deadline: Option<Instant> = None;
+    // 只在响应还没有产生内容时自动恢复断流。未知数据不能当作空响应重放。
+    let mut lifecycle_only = true;
     loop {
         if buffered.len() > STREAM_RETRY_PEEK_MAX_BYTES {
             return forward_replay_safe(buffered, first_output_at_ms);
@@ -1393,7 +1394,20 @@ async fn peek_responses_stream_start(
         };
         let chunk = match tokio::time::timeout(wait, upstream.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            // EOF、读失败、宽限到期或预读超时：原样放行已缓冲前缀。
+            // 只收到创建/排队事件就断开时，沿用已有避震预算与退避。不开避震、
+            // 尚有未解析的残帧、已开始生成或只到达预读时限时，都不能据此重发。
+            Ok(Ok(None)) | Ok(Err(_))
+                if policy.mode != StreamCommitMode::PreOutputOnly
+                    && lifecycle_only
+                    && scanned == buffered.len() =>
+            {
+                return StreamStartPeek::Failed {
+                    prefix: buffered,
+                    code: Some(STREAM_INCOMPLETE_CODE.to_string()),
+                    message: Some("upstream stream ended before first output".to_string()),
+                    first_output_at_ms,
+                };
+            }
             Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                 return forward_replay_safe(buffered, first_output_at_ms);
             }
@@ -1402,15 +1416,11 @@ async fn peek_responses_stream_start(
         while let Some(boundary) = next_sse_boundary(&buffered, scanned) {
             let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
             scanned = boundary;
-            let Some(sse_event) = sse_block_type(&block) else {
+            let Some(event) = sse_block_type(&block) else {
+                lifecycle_only &= block.lines().all(|line| line.is_empty() || line.starts_with(':'));
                 continue;
             };
-            // 与 ResponsesSseTransformer 一致：data JSON 的 type 优先，回退 SSE
-            // event: 名。少数上游两者不一致，只认 event: 会把可见内容当成未知事件。
-            let event = sse_block_json(&block)
-                .and_then(|json| json.get("type").and_then(Value::as_str).map(str::to_string))
-                .filter(|event| !event.is_empty())
-                .unwrap_or_else(|| sse_event.clone());
+            lifecycle_only &= is_pre_output_stream_event(&event);
             if first_output_at_ms.is_none() && !is_pre_output_stream_event(&event) {
                 first_output_at_ms = Some(current_epoch_ms());
                 // 请求日志的「首字耗时」仍按上游第一段输出计；预读可能还要
@@ -3120,7 +3130,7 @@ impl NativeResponsesSseObserver {
             }
             self.event_tail.rotate_left(1);
             self.event_tail[3] = *byte;
-            if self.event_tail.ends_with(b"\n\n") || self.event_tail == *b"\r\n\r\n" {
+            if self.event_tail.ends_with(b"\n\n") || self.event_tail.ends_with(b"\n\r\n") {
                 self.observe_event();
                 self.event_prefix.clear();
                 self.event_tail = [0; 4];
@@ -3203,6 +3213,7 @@ mod native_responses_observer_tests {
         for payload in [
             "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"text\":\"摘要\"}\r\n\r\n",
             "data: {\"response\":{},\"type\":\"response.completed\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\r\n",
         ] {
             let mut observer = NativeResponsesSseObserver::default();
             for byte in payload.as_bytes().chunks(1) {
@@ -3867,19 +3878,20 @@ fn sse_block_type(block: &str) -> Option<String> {
             data_parts.push(data);
         }
     }
-    if let Some(name) = event_name.filter(|name| !name.is_empty()) {
-        return Some(name);
+    // 与转发层一致：部分中转固定写 event: message，真实终态只在 data.type。
+    // 整段缓冲漏掉完成事件会把正常 EOF 当成断流，重复发起已经完成的请求。
+    #[derive(serde::Deserialize)]
+    struct EventType {
+        #[serde(rename = "type")]
+        name: String,
     }
+    // 只反序列化顶层类型，不为完成事件中回显的长消息、图片等再次构建整棵 JSON。
     let data = data_parts.join("\n");
-    let data = data.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return None;
-    }
-    serde_json::from_str::<Value>(data).ok().and_then(|json| {
-        json.get("type")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    })
+    serde_json::from_str::<EventType>(data.trim())
+        .ok()
+        .map(|event| event.name)
+        .filter(|name| !name.is_empty())
+        .or_else(|| event_name.filter(|name| !name.is_empty()))
 }
 
 fn upstream_has_terminal_failure(body: &[u8], content_type: &str) -> bool {
@@ -5027,6 +5039,8 @@ async fn open_responses_proxy_request_once(
     let mut reasoning_content_retried = false;
     // 上游明确拒收别家签发的压缩检查点、已生成文字交接后重发过（#3533）：每个请求最多一次。
     let mut foreign_compaction_handoff_retried = false;
+    // #3745：只对本次请求中明确拒收重复 namespace 的候选合并历史，换候选恢复原始分布。
+    let mut merge_namespaces_for = None;
     // 聚合中转在 200 流里偶发拒收 image_gen 命名空间工具（#3565）：同一成员内原样重发、再去掉生图工具重发。
     let mut tool_retry = responses_tool_retry::ResponsesToolRetry::default();
     let mut request_trace = crate::request_log::RequestTrace {
@@ -5423,6 +5437,9 @@ async fn open_responses_proxy_request_once(
         {
             return Ok(extension_rejected_response(&reason)?);
         }
+        if merge_namespaces_for == Some(attempt) && !replaying_tool_request {
+            dedupe_responses_tool_search_outputs(&mut upstream_body);
+        }
         request_trace.bind_upstream_model(&upstream_body);
         if let Some(id) = live_request_id {
             crate::request_log::update_running_route(id, &request_trace, is_stream);
@@ -5654,15 +5671,20 @@ async fn open_responses_proxy_request_once(
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
         let inspect_foreign_reasoning =
             foreign_reasoning_handled && (foreign_rejection_possible || content_rejection_possible);
+        let inspect_namespaces = status_code == 400
+            && wire_api == UpstreamWireApi::Responses
+            && !via_gateway
+            && merge_namespaces_for != Some(attempt)
+            && has_duplicate_search_namespaces(&upstream_body);
         if (400..500).contains(&status_code)
-            && (foreign_compaction_possible || inspect_foreign_reasoning)
+            && (foreign_compaction_possible || inspect_foreign_reasoning || inspect_namespaces)
         {
             let mut error_text = String::new();
             let mut rejection = None;
             let sent_body = &upstream_body;
             let inspected = crate::responses_exec_transport::inspect_error_body(
                 upstream,
-                |status, _, body| {
+                |status, content_type, body| {
                     if foreign_reasoning_handled
                         && content_rejection_possible
                         && crate::foreign_reasoning::is_reasoning_content_rejection(
@@ -5679,9 +5701,16 @@ async fn open_responses_proxy_request_once(
                         && crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status, body)
                     {
                         rejection = Some(HistoryRejection::EncryptedContent);
-                    }
-                    if rejection.is_some() {
                         error_text = String::from_utf8_lossy(body).into_owned();
+                    } else if inspect_namespaces {
+                        let message =
+                            upstream_error_message(status, content_type, body).to_ascii_lowercase();
+                        if message.contains("duplicate namespace name")
+                            && (message.contains("in input[")
+                                || message.contains("namespace names must be unique"))
+                        {
+                            rejection = Some(HistoryRejection::DuplicateNamespace);
+                        }
                     }
                     rejection.is_some()
                 },
@@ -5731,6 +5760,11 @@ async fn open_responses_proxy_request_once(
                                 &foreign_scope,
                                 &mut foreign_compaction_dropped,
                             )
+                        }
+                        Some(HistoryRejection::DuplicateNamespace) => {
+                            merge_namespaces_for = Some(attempt);
+                            retry_reasons.push("responses_duplicate_namespace".to_string());
+                            true
                         }
                         None => false,
                     };
@@ -6841,9 +6875,11 @@ fn prepare_foreign_reasoning_retry(
     true
 }
 
-/// 上游拒收历史里的推理内容属于哪一类。
+/// 上游拒收历史项的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryRejection {
+    /// 多次检索返回了同名工具命名空间（#2156 / #2166）。
+    DuplicateNamespace,
     /// 别家签发的加密内容校验不过（#2777）。
     EncryptedContent,
     /// 推理项不许带明文 content（#2917）。
@@ -8230,7 +8266,7 @@ async fn upstream_request_parts(
                 }),
             );
         }
-        dedupe_responses_tool_search_outputs(&mut body);
+        // 续聊上游会校验已接收的历史，不能把后续检索的新工具并回旧 output（#3745）。
         normalize_responses_item_ids(&mut body);
     }
 
@@ -11267,21 +11303,9 @@ impl ChatSseState {
 }
 
 fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let lf = buffer.find("\n\n").map(|index| (index, 2));
-    let crlf = buffer.find("\r\n\r\n").map(|index| (index, 4));
-    let (index, delimiter_len) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    let block = buffer[..index].to_string();
-    buffer.drain(..index + delimiter_len);
+    let end = next_sse_boundary(buffer.as_bytes(), 0)?;
+    let block = buffer[..end].trim_end_matches(['\r', '\n']).to_string();
+    buffer.drain(..end);
     Some(block)
 }
 
@@ -11682,59 +11706,58 @@ fn downgrade_callless_function_outputs(body: &mut Value) -> Vec<String> {
     names
 }
 
-/// Responses 上游要求同一请求里的 namespace 名称唯一。
-/// Codex 客户端在多轮 tool_search 后可能把多个历史 `tool_search_output` 都回放到
-/// 下一请求（#2156 / #2166）。同名工具/namespace 只在**第一次声明它的 output** 里
-/// 保留一份，并合并后续检索新增的子工具；后面的 output 去掉重复项但**本身保留**，
-/// 否则对应的 `tool_search_call` 没有输出配对，严格上游会换成另一个 400。
+fn search_namespace_name(tool: &Value) -> Option<&str> {
+    if tool.get("type").and_then(Value::as_str) != Some("namespace") {
+        return None;
+    }
+    tool.get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+fn search_output_namespaces(body: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    body.get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool_search_output"))
+        .filter_map(|item| item.get("tools").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|tool| search_namespace_name(tool).map(|name| (name, tool)))
+}
+
+fn has_duplicate_search_namespaces(body: &Value) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    search_output_namespaces(body).any(|(name, _)| !seen.insert(name))
+}
+
+/// 仅在上游明确要求 namespace 唯一时重试（#2156 / #2166）。在首次声明处合并子工具，
+/// 保留所有 output 与 call_id 的配对，普通函数和其它历史项不动。
 fn dedupe_responses_tool_search_outputs(body: &mut Value) {
+    let mut merged = Vec::new();
+    for (_, tool) in search_output_namespaces(body) {
+        merge_namespace_definition(&mut merged, tool);
+    }
     let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
-    let tool_key = |tool: &Value| -> Option<(String, String)> {
-        let name = tool.get("name").and_then(Value::as_str).filter(|name| !name.is_empty())?;
-        let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
-        Some((kind.to_string(), name.to_string()))
-    };
-    let mut merged_namespaces = Vec::new();
-    let mut output_count = 0;
-    for item in items.iter() {
+    for item in items {
         if item.get("type").and_then(Value::as_str) != Some("tool_search_output") {
             continue;
         }
-        output_count += 1;
-        for tool in item.get("tools").and_then(Value::as_array).into_iter().flatten() {
-            merge_namespace_definition(&mut merged_namespaces, tool);
-        }
-    }
-    if output_count < 2 {
-        return;
-    }
-    let mut declared = std::collections::HashSet::new();
-    for item in items.iter_mut() {
-        if item.get("type").and_then(Value::as_str) != Some("tool_search_output") {
-            continue;
-        }
-        let Some(tools) = item.get("tools").and_then(Value::as_array).cloned() else {
+        let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) else {
             continue;
         };
-        let mut kept = Vec::new();
-        for tool in tools {
-            let Some(key) = tool_key(&tool) else {
-                kept.push(tool);
-                continue;
+        tools.retain_mut(|tool| {
+            let Some(name) = search_namespace_name(tool) else {
+                return true;
             };
-            if !declared.insert(key.clone()) {
-                continue;
-            }
-            let merged = merged_namespaces
-                .iter()
-                .find(|candidate| tool_key(candidate).as_ref() == Some(&key))
-                .cloned()
-                .unwrap_or(tool);
-            kept.push(merged);
-        }
-        item["tools"] = Value::Array(kept);
+            let Some(index) = merged.iter().position(|entry| entry["name"] == name) else {
+                return false;
+            };
+            *tool = merged.swap_remove(index);
+            true
+        });
     }
 }
 
@@ -19108,7 +19131,7 @@ impl ResponsesSseTransformer {
             self.event_tail.rotate_left(1);
             self.event_tail[3] = byte;
             let boundary =
-                self.event_tail.ends_with(b"\n\n") || self.event_tail == *b"\r\n\r\n";
+                self.event_tail.ends_with(b"\n\n") || self.event_tail.ends_with(b"\n\r\n");
             if self.passthrough_event.is_some() {
                 out.push(byte);
                 if boundary {
@@ -20000,6 +20023,29 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
         let result = replace_sse_data_line(original, "{\"new\":2}");
         assert!(result.starts_with("event: test\n"), "event line lost: {:?}", result);
         assert!(result.contains("data:{\"new\":2}"));
+    }
+
+    #[test]
+    fn mixed_sse_line_endings_keep_real_completion_across_chunks() {
+        let mut transformer = ResponsesSseTransformer::default();
+        let completed = b"data: {\"type\":\"response.completed\"}\n\r\n";
+        let mut out = Vec::new();
+        for byte in completed.chunks(1) {
+            out.extend(transformer.push_bytes(byte));
+        }
+        assert_eq!(out, completed.as_slice());
+        assert!(transformer.finish().is_none());
+
+        let mut chat = super::ChatSseToResponsesConverter::default();
+        let delta = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\r\n";
+        chat.push_bytes(delta);
+        assert!(!chat.has_terminal_event(), "仅有增量不能判成功");
+        let stop = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\r\n";
+        for byte in stop.chunks(1) {
+            chat.push_bytes(byte);
+        }
+        assert!(chat.has_terminal_event());
+        assert!(String::from_utf8(chat.finish()).unwrap().contains("response.completed"));
     }
 
     #[test]

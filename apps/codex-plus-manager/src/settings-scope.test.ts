@@ -62,7 +62,7 @@ test("Computer Use 只在 macOS 主侧栏出现，位于 MCP 与会话之间，�
       continue;
     }
     const i = labels.indexOf("Computer Use");
-    assert.deepEqual(labels.slice(i - 1, i + 2), ["MCP 与 Skills", "Computer Use", "会话"]);
+    assert.deepEqual(labels.slice(i - 1, i + 2), ["工具与提示词", "Computer Use", "会话"]);
     action(tree, "Computer Use").onClick();
     assert.deepEqual(navigated, ["computerUse"]);
   }

@@ -69,6 +69,7 @@ export function ProviderFormDialog({
   onRefreshQuota,
   keyList,
   accessField,
+  renderFilesField,
   resetCredits,
   submitLabel,
   defaultProtocol,
@@ -89,6 +90,8 @@ export function ProviderFormDialog({
   keyList?: ReactNode;
   /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
   accessField?: ReactNode;
+  /** Files API 只读已保存的供应商，草稿变更时禁止开启。 */
+  renderFilesField?: (dirty: boolean) => ReactNode;
   onRefreshQuota?: () => void;
   resetCredits?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
@@ -448,6 +451,7 @@ export function ProviderFormDialog({
               })}
             </div>
             {editing ? accessField : null}
+            {editing ? renderFilesField?.(dirty) : null}
             </> : (
               <label className="pf-field">
                 <span>{t("HTTP 代理")}</span>

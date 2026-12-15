@@ -87,6 +87,7 @@ export function diagnosticEvidenceLabel(code: string): string {
     endpoint_host_mismatch: "主机与本地服务配置不符",
     endpoint_port_mismatch: "端口与本地服务配置不符",
     endpoint_path_mismatch: "路径与本地服务配置不符",
+    workspace_backend_stale: "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex",
     selection_changed: "当前供应商或模型已改变",
     managed_config_changed: "托管配置已改变",
   };

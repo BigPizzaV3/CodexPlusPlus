@@ -23,10 +23,12 @@ pub async fn image_mcp_request(
     bodies: Option<BTreeMap<String, String>>,
     config: Option<ImageGenerationConfig>,
     agent_models: Option<BTreeMap<String, String>>,
+    codex_enabled: Option<bool>,
+    inline_urls: Option<bool>,
 ) -> Result<Value, String> {
     let bodies = bodies.unwrap_or_default();
     match action.as_deref().unwrap_or("status") {
-        "save" => save(bodies, config, agent_models).map_err(|error| format!("{error:#}")),
+        "save" => save(bodies, config, agent_models, codex_enabled, inline_urls).map_err(|error| format!("{error:#}")),
         _ => status(bodies).map_err(|error| format!("{error:#}")),
     }
 }
@@ -35,9 +37,22 @@ fn save(
     bodies: BTreeMap<String, String>,
     config: Option<ImageGenerationConfig>,
     agent_models: Option<BTreeMap<String, String>>,
+    codex_enabled: Option<bool>,
+    inline_urls: Option<bool>,
 ) -> anyhow::Result<Value> {
     let store = GatewayStore::default();
     store.update(|gateway| {
+        if let Some(enabled) = codex_enabled {
+            gateway.codex_image_disabled = !enabled;
+            // 迁移旧版由模型下拉写入的关闭值。
+            if enabled && gateway.image_model_for(&ToolId::Codex).eq_ignore_ascii_case("off") {
+                gateway.image_models.remove("codex");
+            }
+        }
+        if let Some(inline) = inline_urls {
+            gateway.image_keep_urls.retain(|id| id != "codex");
+            if !inline { gateway.image_keep_urls.push("codex".into()); }
+        }
         if let Some(next_config) = config.clone() {
             gateway.image_config = next_config.normalized();
         }
@@ -93,7 +108,7 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
     for agent in &MODEL_AGENTS {
         agent_models.insert(
             agent.as_str().to_string(),
-            Value::String(with_ext.image_model_for(agent).to_string()),
+            Value::String(with_ext.image_models.get(agent.as_str()).cloned().unwrap_or_default()),
         );
     }
     let auto_choice = codex_plus_core::gateway::images::auto_choice(&with_ext)
@@ -110,6 +125,8 @@ fn status(bodies: BTreeMap<String, String>) -> anyhow::Result<Value> {
         "config": with_ext.image_config,
         "imageOptions": options,
         "agentModels": agent_models,
+        "codexEnabled": !with_ext.image_model_for(&ToolId::Codex).eq_ignore_ascii_case("off"),
+        "inlineUrls": with_ext.inline_image_urls_for(&ToolId::Codex),
         "autoChoice": auto_choice,
     }))
 }

@@ -51,7 +51,20 @@ export function isVersionSkipped(candidate: string, skipped: string): boolean {
     const b = right[index] ?? 0;
     if (a !== b) return a < b;
   }
-  return true;
+  // 与 Rust compare_version_tags 一致：同号正式版高于预发布版，忽略构建元数据。
+  const prerelease = (value: string) => value.split("+", 1)[0].match(/-(.+)$/)?.[1].trim().toLowerCase();
+  const a = prerelease(candidate);
+  const b = prerelease(skipped);
+  if (!a || !b) return !b;
+  const identifiers = (value: string) => value.split(".").map(part => /^\d+$/.test(part) ? Number(part) : part);
+  const from = identifiers(a);
+  const to = identifiers(b);
+  for (let index = 0; index < Math.min(from.length, to.length); index++) {
+    if (from[index] === to[index]) continue;
+    if (typeof from[index] !== typeof to[index]) return typeof from[index] === "number";
+    return from[index] < to[index];
+  }
+  return from.length <= to.length;
 }
 
 export class UpdateNotifications {

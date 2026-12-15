@@ -229,12 +229,22 @@
   let codexPlusLastAppScope = null;
 
   function codexPlusFindAppScope() {
+    const isAppScope = (value) => value && typeof value === "object" && typeof value.get === "function"
+      && (value.scope?.__scopeBrand === "AppScope" || (!value.scope?.__scopeBrand && value.node));
     const scopeFromFiber = (fiber) => {
+      // 首屏和侧栏重建时，Provider 及 useContext 依赖可能已就绪，消费它们的 useMemo 还没挂上。
+      const provided = fiber.memoizedProps?.value;
+      if (provided?.scope?.__scopeBrand === "AppScope" && isAppScope(provided)) return provided;
+      let context = fiber.dependencies?.firstContext;
+      for (let index = 0; context && index < 64; index += 1, context = context.next) {
+        const value = context.memoizedValue;
+        if (value?.scope?.__scopeBrand === "AppScope" && isAppScope(value)) return value;
+      }
       let hook = fiber?.memoizedState;
       for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
         const state = hook.memoizedState;
         const scope = Array.isArray(state) ? state[0] : (state?.current ?? state);
-        if (scope && typeof scope === "object" && typeof scope.get === "function" && scope.node) return scope;
+        if (isAppScope(scope)) return scope;
       }
       return null;
     };
@@ -347,11 +357,15 @@
       if (!scope) codexPlusLastAppScope = null;
     }
     if (!scope) {
-      // issue #3480：切回旧会话时 fiber 链可能还在重建，短退避重试再报错。
-      for (let attempt = 0; attempt < 8 && !scope; attempt += 1) {
-        if (!codexPlusInjectionStillCurrent()) break; // 页面已重注入，旧实例不再空转
-        await new Promise((resolve) => setTimeout(resolve, 250));
+      // 冷启动常超过原先的 2 秒。保持扫描次数有界，后段拉开间隔；已捕获客户端时直接复用。
+      for (const delay of [250, 250, 500, 1000, 1000, 1500, 2000, 2000]) {
+        if (!codexPlusInjectionStillCurrent()) break;
+        const fallback = codexPlusFallbackNativeHostClient(hostId);
+        if (fallback) return fallback;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (!codexPlusInjectionStillCurrent()) break;
         scope = codexPlusFindAppScope();
+        if (scope) break;
       }
     }
     if (!scope) {

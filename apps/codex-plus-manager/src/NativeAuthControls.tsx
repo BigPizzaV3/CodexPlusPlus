@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Check, Loader2, RefreshCw, RotateCw } from "lucide-react";
 import { t } from "./i18n";
+import { CODEX_GATEWAY_RELAY_ID, enhancementPlatform } from "./app-shared";
 import { loginIdentityArgs, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
 import { AppSelect } from "./AppSelect";
 import { CxCard, CxRow } from "./cx-layout";
@@ -116,9 +117,11 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
           ? { text: t(state.restartBlockedReason), tone: "muted", role: "status" }
           : state?.localLoginLaunchHint && value === "local"
             ? { text: t(state.localLoginLaunchHint), tone: "muted", role: "status" }
-          : state?.managed
-            ? { text: t("更改登录选择后，请关闭所有 Codex 实例并重新启动。"), tone: "muted", role: "status" }
-            : null;
+            : value === "none" && enhancementPlatform === "windows" && form?.relayProfilesEnabled && form.activeRelayId === CODEX_GATEWAY_RELAY_ID
+              ? { text: t("不登录时，Codex 自带的 Computer Use 可能无法列出应用和窗口。可保留模型中转，在这里选择 ChatGPT 账号并点击「应用」，再退出所有 Codex 实例并重启。"), tone: "muted", role: "status" }
+              : state?.managed
+                ? { text: t("更改登录选择后，请关闭所有 Codex 实例并重新启动。"), tone: "muted", role: "status" }
+                : null;
   const noSavedAccounts = Boolean(state && state.accounts.length === 0);
   return (
     <CxCard className="native-auth-control">

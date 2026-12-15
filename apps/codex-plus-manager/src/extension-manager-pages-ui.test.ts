@@ -162,7 +162,7 @@ test("被顶替的页面仍显示所在分组的页签条", () => {
   const replaced = appText.indexOf("{extensionPageView ?? (<>");
   const head = appText.indexOf('<header className="cx-page-head"');
   assert.ok(head >= 0 && replaced > head);
-  // 「本地服务」「用量」「MCP 与 Skills」的页签条都在「拓展页面 ?? 内置页面」那一块的外面、标题行的下面：
+  // 「本地服务」「用量」「工具与提示词」的页签条都在「拓展页面 ?? 内置页面」那一块的外面、标题行的下面：
   // 页面被拓展顶替时照常渲染，同组的其它页还能直接切过去。
   for (const tabs of ["<CustomizeTabs ", "<UsageTabs ", "<LocalServiceTabs "]) {
     const at = appText.indexOf(tabs, head);

@@ -92,6 +92,16 @@ test("update preferences default to automatic checks for old settings and parse 
   assert.equal(isVersionSkipped("nightly-2", "nightly"), false);
 });
 
+test("跳过 Beta 只隐藏该版本及更早版本，后续 Beta、RC 和同号正式版仍提醒", () => {
+  const skipped = "v2.9.13-beta.3";
+  for (const version of ["2.9.12", "2.9.13-beta", "2.9.13-beta.2", "2.9.13-BETA.3+build.2"]) {
+    assert.equal(isVersionSkipped(version, skipped), true, version);
+  }
+  for (const version of ["2.9.13-beta.3.1", "2.9.13-beta.10", "2.9.13-rc.1", "2.9.13", "2.9.13+build-1"]) {
+    assert.equal(isVersionSkipped(version, skipped), false, version);
+  }
+});
+
 test("侧栏卡片提醒：跳过此版本、今日不再提示会藏起来；关闭弹窗只关弹窗，卡片还在", () => {
   const today = new Date(2026, 10, 3);
   const notifications = new UpdateNotifications(() => ({ getItem: () => null, setItem: () => {} }));

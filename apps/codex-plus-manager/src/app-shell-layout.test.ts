@@ -94,13 +94,13 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   const home = render("home");
   // Computer Use 的平台可见性和顺序由 settings-scope 覆盖。
   const nav = views(home).filter(({ props }) => props["data-nav"] && props["data-nav"] !== "computerUse");
-  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "MCP 与 Skills", "会话", "用量", "本地服务"]);
+  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务"]);
   nav.forEach(({ props }) => props.onClick());
   assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
   assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
-  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "computerUse"]);
+  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
-  for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills"],
+  for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
     usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"] })) {
     for (const route of pages) {
       const selected = views(render(route)).filter(({ props }) => props["aria-current"]);
@@ -146,7 +146,7 @@ test("当前 Agent 再点只折叠，切换后展开，收起列表不可聚焦�
     assert.equal(byClass(open, "cx-side-subitem").filter((item) => words(item) === "万物皆拓展").length, 1);
   }
   const tabs = api.mount(api.CustomizeTabs, { route: "skills", activeTool: "claude", onNavigate: noop })();
-  assert.deepEqual(views(tabs).filter(({ props }) => props.role === "tab").map(words), ["MCP", "Skills"]);
+  assert.deepEqual(views(tabs).filter(({ props }) => props.role === "tab").map(words), ["MCP", "Skills", "提示词"]);
   assert.equal(routes.visibleActiveTool("grok"), "codex");
   assert.ok(routes.hiddenSidebarTools.has("grok"));
   assert.match(entry.getText(), /!hiddenSidebarTools\.has\(tool\.id\)/);
@@ -583,7 +583,7 @@ test("齿轮打开通用；深链到日志或诊断只选中对应分类，其�
     assert.equal(evaluate(initial("settingsLogsShown"), { route: "home", settingsSections }), false);
   }
   for (const screen of ["GlobalSettingsScreen", "AboutScreen"]) assert.equal(prop(screen, "sections"), "settingsSections");
-  assert.match(entry.getText(), /if \(!settingsLogsShown\) return;\s*void refreshLogs\(true\);\s*void refreshDiagnostics\(true\)/);
+  assert.match(entry.getText(), /if \(!settingsLogsShown\) return;\s*void refreshLogs\(true\);\s*void refreshDiagnostics\("silent"\)/);
   assert.match(functionSource("AboutScreen"), /shown\("app-settings-logs"\) \? <div[^>]+id="app-settings-logs"/);
   assert.match(functionSource("GlobalSettingsScreen"), /shown\("app-settings-doctor"\) \? <ConfigDoctorPanel/);
 });
@@ -777,6 +777,24 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   assert.match(readSource("./CodexPoolEditHost.tsx"), /resetCredits=\{entry\.account === "chatgpt" \? <ResetCreditsRow/);
   assert.match(readSource("./ProviderFormDialog.tsx"), /subscriptionEditing \? resetCredits : null/);
   assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef \}/);
+});
+
+test("Windows 聚合不登录时提示原生 Computer Use 的复测方法，保留登录异常提示优先级（#3742）", () => {
+  const auth = component("NativeAuthControl", parse(readSource("./NativeAuthControls.tsx")));
+  const notice = (overrides: Props = {}) => evaluate(initial("notice", auth), {
+    pending: false, error: "", value: "none", state: { managed: true },
+    enhancementPlatform: "windows", CODEX_GATEWAY_RELAY_ID: managedId,
+    form: { relayProfilesEnabled: true, activeRelayId: managedId }, ...overrides,
+  })?.text;
+  assert.match(notice(), /Computer Use.*中转.*ChatGPT.*应用.*重启/);
+  for (const overrides of [
+    { enhancementPlatform: "macos" }, { enhancementPlatform: "linux" },
+    { form: { relayProfilesEnabled: true, activeRelayId: "direct" } },
+    { form: { relayProfilesEnabled: false, activeRelayId: managedId } },
+    { value: "account:ref" }, { value: "local" }, { pending: true },
+  ]) assert.doesNotMatch(notice(overrides), /Computer Use/);
+  assert.equal(notice({ state: { managed: true, drift: "登录状态不一致" } }), "登录状态不一致");
+  assert.equal(notice({ state: { managed: true, restartBlockedReason: "无法重启" } }), "无法重启");
 });
 
 test("虚拟账号与供应商登录区分，阻止不可用身份，应用选择只提交类型和引用", async () => {

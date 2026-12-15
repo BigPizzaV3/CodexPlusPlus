@@ -62,6 +62,20 @@ test("时间：当天只显示时分秒，跨天带月日", () => {
   assert.equal(formatLogTime(null, now), "");
 });
 
+test("崩溃摘要区分未请求、读取失败、没有记录和最近一次应用错误", () => {
+  const summary = (windowsCrashes?: unknown) => diagnosticFacts(JSON.stringify({ windowsCrashes }));
+  assert.deepEqual(summary(), []);
+  assert.equal(summary({ status: "unavailable" })[0].status, "无法读取事件日志");
+  assert.equal(summary({ status: "ok", events: [] })[0].status, "未找到相关记录");
+  const facts = summary({ status: "ok", events: [
+    { timeMs: 1797000000456, app: "codex.exe", module: "KERNELBASE.dll", exceptionCode: "0xC0000409" },
+    { timeMs: 1797000000123, app: "codex-plus-plus.exe", exceptionCode: "0xC0000409" },
+  ] });
+  assert.equal(facts.length, 1);
+  assert.equal(facts[0].tone, "warn");
+  assert.match(facts[0].value ?? "", /codex\.exe · KERNELBASE\.dll · 0xC0000409$/);
+});
+
 test("诊断报告挑出版本、Codex 应用、快捷方式和最近启动；不是 JSON 时不挑", () => {
   const report = JSON.stringify({
     generatedAtMs: 1,

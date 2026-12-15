@@ -4,6 +4,7 @@ import { isValidAutoCompactPercent, normalizeAutoCompactEditing, normalizeAutoCo
 import {
   builtinEntryToImportDocument,
   synchronizeModelMetadataLiteSupport,
+  synchronizeModelMetadataImageSupport,
   builtinMetadataQueryState,
   builtinRowBackfillValue,
   cancelActiveImportDraft,
@@ -725,6 +726,18 @@ describe("model metadata helpers", () => {
     const limits = synchronizeModelMetadataDocumentLimits(document, "glm-5.3[1M]", "512000", "80%");
     assert.ok(limits, "压缩同步应命中带后缀的行名");
     assert.strictEqual(JSON.parse(limits!).models[0].auto_compact_token_limit, 409600);
+  });
+
+  it("图像输入覆盖可保存、可撤销，保留音频、Lite 和其他模型", () => {
+    const slug = "gpt-6.3-astra";
+    const builtin = builtinEntryToImportDocument({ slug, input_modalities: ["text", "audio"], base_instructions: "template" });
+    const edit = synchronizeModelMetadataImageSupport(builtin, slug, "supported", builtin)!;
+    assert.deepEqual(edit.preview.metadata, { input_modalities: ["text", "audio", "image"] });
+    assert.equal(synchronizeModelMetadataImageSupport(edit.document, slug, "inherit", builtin)?.document, builtin);
+    const existing = JSON.stringify({ models: [{ slug, input_modalities: ["text", "image"], use_responses_lite: true }, { slug: "other" }] });
+    const next = synchronizeModelMetadataImageSupport(existing, slug, "unsupported", builtin)!;
+    assert.deepEqual(next.preview.metadata, { input_modalities: ["text"], use_responses_lite: true });
+    assert.deepEqual(JSON.parse(next.document).models[1], { slug: "other" });
   });
 
   it("内置 Lite 值不是逐模型覆盖，显式选择只写 Lite，继承可撤销", () => {

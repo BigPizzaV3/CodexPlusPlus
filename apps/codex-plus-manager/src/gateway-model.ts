@@ -80,6 +80,8 @@ export type GatewaySettings = {
   hideOwnModels?: string[];
   /** 子智能体按 Codex 实际请求的模型发送，不继承父回合身份（默认关）。 */
   subagentModelFollowRequest?: boolean;
+  /** 按子请求的模型发送时，优先沿用明确的父供应商（默认关）。 */
+  subagentPreferParentProvider?: boolean;
   /** 敏感数据脱敏与还原配置（#3181）。 */
   redaction?: {
     enabled?: boolean;
@@ -93,6 +95,14 @@ export type GatewaySettings = {
     coordinatorGroup: string;
     workerGroup: string;
     reviewerGroup: string;
+  };
+  /** 请求报文抓包与重放开关（默认关闭）。 */
+  bodyCapture?: boolean;
+  /** 动态路由（规则路由与可选意图分类）。 */
+  dynamicRouting?: {
+    enabled?: boolean;
+    rules?: unknown[];
+    intent?: unknown;
   };
 };
 
@@ -173,6 +183,7 @@ export type GatewayPoolEntry = {
   /** new-api 访问令牌（打码，#2793）：只用来查账户余额；没配置为空。令牌原文不出后端。 */
   newapiAccess?: NewApiAccessView | null;
   /** 自定义请求头（#3075）：敏感头只有打码后的 `masked`；订阅账号等不开放编辑的为空。旧版后端没有。 */
+  responsesFiles?: boolean;
   customHeaders?: ProviderHeaderView[];
   /** 这家的全部 Key / 登录账号（打码），各自的设置和额度。旧版后端没有。 */
   credentials?: CredentialView[];
@@ -1838,15 +1849,13 @@ export type UsageSummary = {
   costs: UsageCost[];
 };
 export type ProviderBalance = { providerId: string; provider: string; baseUrl: string; amount?: number | null; currency: string; error?: string | null; note?: string | null };
-export type UsageRange = "today" | "7d" | "30d" | "all";
+export type UsageRange = "today" | "yesterday" | "7d" | "30d" | "all";
 
-/** 统计范围从哪一刻开始（本地时间当天零点往前推）；「全部」没有起点。 */
-export function usageRangeStart(range: UsageRange, now: Date = new Date()): number | undefined {
-  const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
-  if (!days) return undefined;
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  start.setDate(start.getDate() - (days - 1));
-  return start.getTime();
+/** 本地日历范围，含起点、不含终点。昨天可能有 23 或 25 小时。 */
+export function usageRangeBounds(range: UsageRange, now: Date = new Date()) {
+  const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
+  const midnight = (offset: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+  return { sinceMs: days ? midnight(1 - days) : null, untilMs: range === "yesterday" ? midnight(0) : null };
 }
 
 /** 请求页的供应商筛选：`unknown` 为真表示「未知」（没有供应商归属的请求），和 null（全部供应商）是两种状态。 */

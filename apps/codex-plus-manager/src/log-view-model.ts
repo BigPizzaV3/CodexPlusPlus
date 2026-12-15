@@ -198,5 +198,41 @@ export function diagnosticFacts(report: string): DiagnosticFact[] {
   pushStatus("静默启动入口", pick(parsed, ["overview", "silent_shortcut"]), ["path"]);
   pushStatus("管理入口", pick(parsed, ["overview", "management_shortcut"]), ["path"]);
   pushStatus("最近一次启动", pick(parsed, ["overview", "latest_launch"]), ["phase", "message"]);
+  const layout = parsed.codexLayout;
+  if (isRecord(layout)) {
+    if (layout.status === "unavailable") {
+      facts.push({ label: "Codex 侧栏", status: "请从管理器启动 Codex 并只保留一个主窗口", tone: "warn" });
+    } else {
+      const shell = layout.shell === "rail" ? "独立图标栏" : layout.shell === "classic" ? "经典宽侧栏" : "侧栏未显示或未识别";
+      facts.push({ label: "Codex 侧栏", status: shell });
+      const tips = new Map([
+        ["noPortal", "未找到输入区，请打开对话后再检查"],
+        ["notDetected", "未识别到提示，请在修改文件期间检查"],
+        ["hidden", "控件已生成，但当前不可见"],
+        ["obstructed", "提示可能被遮挡，请检查悬浮层"],
+        ["visible", "提示可见且中心未被遮挡"],
+      ]);
+      const status = layout.settingsOpen === true ? "请先退出 Codex++ 嵌入页再检查"
+        : tips.get(String(layout.changeIndicator)) ?? "未知";
+      facts.push({ label: "原生文件改动提示", status, tone: !layout.settingsOpen && layout.changeIndicator === "visible" ? "ok" : "warn" });
+    }
+  }
+  const crashes = parsed.windowsCrashes;
+  if (isRecord(crashes)) {
+    const label = "近 7 天应用错误";
+    if (crashes.status !== "ok" || !Array.isArray(crashes.events)) {
+      facts.push({ label, status: "无法读取事件日志", tone: "warn" });
+    } else if (!crashes.events.length) {
+      facts.push({ label, status: "未找到相关记录" });
+    } else {
+      // 不把时间接近的两个进程误判成因果关系。完整事件和偏移量留在报告中。
+      const latest = crashes.events.find(isRecord);
+      if (latest) {
+        const time = typeof latest.timeMs === "number" ? formatLogTime(latest.timeMs) : "";
+        const value = [time, latest.app, latest.module, latest.exceptionCode].filter(Boolean).join(" · ");
+        facts.push({ label, status: "最近一条", value, tone: "warn" });
+      }
+    }
+  }
   return facts;
 }

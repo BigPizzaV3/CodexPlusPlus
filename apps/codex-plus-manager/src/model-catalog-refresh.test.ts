@@ -129,6 +129,34 @@ function queryClient(entries: Array<{ queryKey: any[]; state: { data: any } }>) 
 const nativeQueryKey = (host = "local", provider = "gateway") =>
   ["models", "list", host, "no-auth", 100, provider, "fixture-catalog"];
 
+it("refreshes the local provider label and config only on a source switch, before the model list", async () => {
+  const dependencies = [["config", "read-response", "local", null, "values"]];
+  const views = [
+    ["config", "user", "local"], ["config", "effective", "local", "/tmp/project", "required"],
+    ["user-saved-config", "local", null], ["gateway-oauth", "read", "0.178.0-alpha.5", "apikey", undefined],
+  ];
+  const other = [
+    ["config", "effective", "ssh:other"], ["config", "read-response", "ssh:other"],
+    ["user-saved-config", "ssh:other"], ["gateway-oauth", "read", "ssh:other"],
+    ["config", "requirements", "local"], ["accounts", "check"], ["threads", "local"],
+  ];
+  const models = nativeQueryKey();
+  const { client, pending } = queryClient([...views, ...other, ...dependencies, models]
+    .map(queryKey => ({ queryKey, state: { data: {} } })));
+  const r = runtime({ testQueryClient: client });
+  await load(r, ["a/sol"]);
+  assert.deepEqual(pending.splice(0).map(p => p.key), [models]);
+  r.update({ ...r.settings(), activeRelayId: "direct", relayProfiles: [{ id: "direct", relayMode: "pureApi" }] });
+  r.pending.shift()!.resolve({ ...catalog(["sol"]), model_provider: "direct" });
+  await settle();
+  assert.deepEqual(pending.splice(0).map(p => p.key), [...dependencies, ...views, models]);
+  r.update(r.settings());
+  r.update({ ...r.settings(), modelCatalogFingerprint: "catalog-2" });
+  r.pending.shift()!.resolve({ ...catalog(["new"]), model_provider: "direct" });
+  await settle();
+  assert.deepEqual(pending.map(p => p.key), [models]);
+});
+
 it("invalidates local queries without modifying a same-key last page", async () => {
   const local = { queryKey: nativeQueryKey(), state: { data: { data: [
     { model: "a/old", displayName: "Old", isDefault: true },
@@ -490,6 +518,20 @@ it("catalog patches respect hidden entries and never alter selected model or rea
   assert.equal(value.models[0].hidden, true);
   assert.equal(value.models[1].hidden, false);
   assert.deepEqual([...value.hiddenModels], ["group/1"]);
+});
+
+it("restores native image input after removing a text-only override with unchanged model IDs (#3723)", async () => {
+  const r = runtime();
+  const model = "gpt-6.3-astra";
+  const native = { model, hidden: false, inputModalities: ["text", "image", "audio"] };
+  const value = { hostId: "local", models: [native] };
+  await load(r, [model], { [model]: { input_modalities: ["text"] } });
+  r.api.patch(value);
+  assert.deepEqual(value.models[0].inputModalities, ["text"]);
+  await load(r, [model]);
+  r.api.patch(value);
+  assert.deepEqual(value.models[0].inputModalities, ["text", "image", "audio"]);
+  assert.equal(r.api.patch(value), false);
 });
 
 it("catalog image capability reaches native descriptors only when declared (#3042)", async () => {

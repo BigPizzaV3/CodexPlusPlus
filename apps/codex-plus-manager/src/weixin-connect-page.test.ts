@@ -191,7 +191,7 @@ test("Codex 左侧图标栏的「微信连接」入口：紧跟远程控制，�
   // 旧外壳的一处共享图标栏监听排除内置入口。
   assert.equal(renderer.split("#${codexPlusRailRemoteId}, #${codexPlusRailWeixinId}, #${codexPlusRailTasksId}`)) return;").length - 1, 1);
   assert.match(renderer, /#\$\{codexPlusRailWeixinId\} > button/, "扫描调度排除自己的节点");
-  assert.match(renderer, /codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId, codexPlusRailExtensionsId, codexPlusRailSponsorId\]\.forEach\(\(id\) => \{/, "第三方入口排在内置之后");
+  assert.match(renderer, /for \(const \{ id \} of codexPlusNavEntrySpecs\(\)\) \{[\s\S]{0,250}cursor = node;[\s\S]{0,80}entries\.forEach/, "两种侧栏都将第三方入口排在内置入口之后");
   assert.match(source, /data-codex-plus-active-tab="\$\{codexPlusWeixinConnectTab\}"/);
   assert.match(source, /markCodexPlusExtensionNode\(overlay, "builtin-weixin-connect"\)/);
   assert.match(source, /setCodexPlusSidebarNavActive\(true, "weixin"\)/);

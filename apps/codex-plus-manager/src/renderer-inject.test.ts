@@ -952,11 +952,12 @@ describe("renderer injection header compatibility", () => {
       getAttribute(key: string) { return this.attrs.get(key); }
       hasAttribute(key: string) { return this.attrs.has(key); }
       removeAttribute(key: string) { this.attrs.delete(key); }
+      closest() { return null; }
       cloneNode() { return Object.assign(new NavNode(), { attrs: new Map(this.attrs) }); }
       querySelector(selector: string): NavNode | undefined { return selector === "button" ? this.child : undefined; }
       querySelectorAll(_selector: string): NavNode[] { return []; }
       addEventListener(type: string, fn: (event: unknown) => void) { if (type === "click") this.click = fn; }
-      appendChild(child: NavNode) { child.parentElement = this; if (child.id) entries.set(child.id, child); else this.child = child; }
+      appendChild(child: NavNode) { child.parentElement = this; if (child.id) entries.set(child.id, child); else this.child ??= child; }
       insertBefore(child: NavNode) { this.appendChild(child); }
       remove() { entries.delete(this.id); }
       getBoundingClientRect() { return { width: 62, height: 600 }; }
@@ -982,7 +983,7 @@ describe("renderer injection header compatibility", () => {
     const api = new Function("document", "HTMLElement", "events", "template", `
       ${rendererSource("installCodexPlusNavigationEntries", "installCodexPlusRailNavigation", "installCodexPlusSidebarNavigation",
         "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton",
-        "codexPlusPageIcons", "codexPlusLogoDataUrl", "codexPlusDefaultExtensionIconPath", "codexPlusFoldedPages",
+        "codexPlusPageIcons", "codexPlusNavEntrySpecs", "createCodexPlusSidebarButton", "codexPlusDefaultExtensionIconPath", "codexPlusFoldedPages",
         "setCodexPlusSidebarNavActive", "codexPlusRailSelector", "codexPlusMenuId", "codexPlusPageClass", "selectors", "codexPlusSidebarNavId",
         "codexPlusRailPluginMarketId", "codexPlusSidebarPluginMarketId", "codexPlusRailNavId", "codexPlusRailTasksId", "codexPlusRailSponsorId",
         "codexPlusRailExtensionsId", "codexPlusRailProviderId", "codexPlusRailRemoteId", "codexPlusRailWeixinId", "codexPlusRailPeekSpec",
@@ -5799,6 +5800,18 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.equal(env.waits.length, 1);
     assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
     assert.notEqual(env.state().last, staleScope);
+  });
+
+  it("冷启动超过两秒后才挂载的界面仍能就绪，持续不可用时停止扫描", async () => {
+    const atom = {};
+    const manager = { forHost: (hostId: string) => ({ hostId }) };
+    const scope = { get: (candidate: unknown) => candidate === atom ? manager : null };
+    const slow = await buildClient({ manager, atom, cachedAtom: atom, scopes: [...Array(6).fill(null), scope] });
+    assert.deepEqual(await slow.client(), { hostId: "local" });
+    assert.ok(slow.waits.reduce((sum, ms) => sum + ms, 0) > 2000);
+    const missing = await buildClient({ manager, atom, scopes: [] });
+    await assert.rejects(missing.client(), /界面还没准备好/);
+    assert.equal(missing.findCalls(), 9);
   });
 
   it("扫不到 manager 原子时回退复用已登记的原生客户端（#3577）", async () => {

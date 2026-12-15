@@ -2164,6 +2164,13 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         || (saved_endpoint_matches && saved_real_upstream)
 }
 
+pub(crate) fn is_managed_relay_transport(profile: &RelayProfile, url: &str) -> bool {
+    (is_loopback_responses_endpoint(url.trim())
+        && crate::protocol_proxy::is_managed_protocol_proxy_base_url(url))
+        || (profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+            && is_managed_codex_gateway_url(url))
+}
+
 fn managed_proxy_base_urls_for_profile(profile: &RelayProfile) -> Vec<String> {
     let mut known = crate::protocol_proxy::managed_protocol_proxy_base_urls();
     // 升级前已经迁移过的版本没有历史端口文件。只从既有归属校验确认的
@@ -2411,7 +2418,11 @@ pub(crate) fn apply_official_profile_to_home(
     )?;
     with_model_catalog_rollback(home, profile, || {
         // 旧API目录指针已移除；仍按本官方profile明确声明的窗口/元数据重新生成。
-        let config = apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)?;
+        let config = if uses_native_official_catalog(profile) {
+            config
+        } else {
+            apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)?
+        };
         let auth = official_profile_auth_for_switch(home, &profile.auth_contents)?;
         // 空配置是官方默认模式的合法状态，不能经过API入口的非空断言。
         let backup_path = write_codex_live_atomic(home, Some(&config), Some(auth.as_bytes()))?;
@@ -3715,6 +3726,43 @@ fn notify_points_to_codex_install(item: &Item) -> bool {
     })
 }
 
+/// Windows 绝对路径：盘符 + 分隔符，或 UNC。
+fn windows_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || path.starts_with(r"\\")
+}
+
+/// Windows 桌面管道随启动变化。即使程序还在，也不能把快照里的管道写回去盖住插件。
+/// 只处理托管的启动参数，带禁用、工具限制或审批设置等额外字段的条目保留（#3742）。
+fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
+    let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let Some(entry) = servers.get("cua_repl").and_then(Item::as_table_like) else {
+        return;
+    };
+    let managed = entry
+        .get("command")
+        .and_then(Item::as_str)
+        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path));
+    let has_pipe = entry
+        .get("env")
+        .and_then(Item::as_table_like)
+        .and_then(|env| env.get("SKY_CUA_NATIVE_PIPE_DIRECTORY"))
+        .and_then(Item::as_str)
+        .is_some_and(|pipe| !pipe.trim().is_empty());
+    let transport_only = entry
+        .iter()
+        .all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"));
+    if managed && has_pipe && transport_only {
+        servers.remove("cua_repl");
+    }
+}
+
 /// Codex 托管的条目以 live 为准（#2583）。
 ///
 /// 快照（例如首次导入的「系统默认」）、模板与通用配置里的同名条目只是当时的副本，
@@ -3949,6 +3997,7 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     remove_unsupported_approval_policies(&mut target_doc);
     let live_text = read_optional_text(&home.join("config.toml"))?;
     if live_text.trim().is_empty() {
+        discard_snapshot_cua_pipe(&mut target_doc);
         repair_merged_mcp_servers(&mut target_doc, &HashMap::new());
         remove_stale_codex_managed_mcp_servers(&mut target_doc);
         return Ok(normalize_optional_toml(target_doc));
@@ -3983,6 +4032,9 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
     // 还要用 live 补齐条目内缺失的键，并清掉混进父表的 env 键。
     // 例外：Codex 自身托管的条目（node_repl / cua_repl）与 notify 带版本化路径，
     // 以 live 为准，避免旧快照把已删除的目录写回（#2583）。
+    if live_doc.get("mcp_servers").and_then(|servers| servers.get("cua_repl")).is_none() {
+        discard_snapshot_cua_pipe(&mut target_doc);
+    }
     prefer_live_codex_managed_entries(&mut target_doc, &live_doc);
     repair_mcp_servers_from_live(&mut target_doc, &live_doc);
     // 写盘前兜底：用 live 补过仍缺 command / url 的条目（模板减出来的残表，或 live 里本来就坏的），
@@ -4940,6 +4992,18 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
             return Ok(false);
         }
     }
+    // 旧版可能只因导入的默认模型命中内置模板就生成了一份静态目录（#3734）。
+    // 只解除当前纯官方账号自己的指针，保留文件、外部目录和显式覆写。
+    let profile = settings.active_relay_profile();
+    if uses_native_official_catalog(&profile)
+        && active_provider_id(&doc).is_none()
+        && filename == std::ffi::OsStr::new(&format!("{}.json", sanitize_catalog_filename(&profile.id)))
+    {
+        doc.remove("model_catalog_json");
+        crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())
+            .context("恢复官方模型目录失败")?;
+        return Ok(true);
+    }
     let catalog_text = std::fs::read_to_string(&catalog_path).context("读取待升级模型目录失败")?;
     let mut catalog: Value = serde_json::from_str(&catalog_text).context("解析待升级模型目录失败")?;
     let models = catalog.get_mut("models").and_then(Value::as_array_mut)
@@ -4980,6 +5044,22 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
     crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())
         .context("更新升级后的模型目录指针失败")?;
     Ok(true)
+}
+
+/// 系统默认账号导入时会把当时选中的模型复制到 model_list。仅有模型名不代表
+/// 要锁定官方目录，否则 Codex 无法再从当前登录账号获取新模型（#3734）。
+pub(crate) fn uses_native_official_catalog(profile: &RelayProfile) -> bool {
+    crate::official_login::is_official_login_profile(profile)
+        && profile.model_insert_mode == crate::settings::RelayModelInsertMode::Patch
+        && !profile.disable_tool_search
+        && !profile.model_list.contains('[')
+        && !profile.model.contains('[')
+        && (profile.model_list.trim().is_empty()
+            || (profile.context_window.trim().is_empty()
+                && !matches!(profile.multi_agent.trim(), "v1" | "v2")))
+        && [&profile.model_windows, &profile.model_auto_compact, &profile.model_metadata]
+            .iter()
+            .all(|field| matches!(field.trim(), "" | "{}"))
 }
 
 fn apply_model_catalog_to_config_with_live_policy(
@@ -5401,7 +5481,19 @@ pub(crate) fn parse_model_metadata_map(metadata_json: &str) -> anyhow::Result<se
         if normalized.is_empty() {
             continue;
         }
-        canonical.insert(normalized.to_ascii_lowercase(), metadata.clone());
+        // 注入层接受两种拼写，但原生 app-server 和网关能力交集只读 snake_case。
+        // 先在用户覆写内归一，再覆盖内置模板，避免能贴图却无法发送（#3723）。
+        let mut metadata = metadata.clone();
+        let fields = metadata.as_object_mut().expect("已验证模型元数据为对象");
+        for (camel, snake) in [
+            ("inputModalities", "input_modalities"),
+            ("supportsImageDetailOriginal", "supports_image_detail_original"),
+        ] {
+            if let Some(value) = fields.remove(camel) {
+                fields.entry(snake).or_insert(value);
+            }
+        }
+        canonical.insert(normalized.to_ascii_lowercase(), metadata);
     }
     Ok(canonical)
 }
@@ -5473,6 +5565,20 @@ mod managed_catalog_predicate_tests {
     use crate::model_suffix::ModelCatalogEntry;
     use serde_json::{Value, json};
     use std::collections::HashSet;
+
+    #[test]
+    fn sparse_catalog_defaults_to_no_experimental_tools_and_preserves_declared_tools() {
+        let mut catalog = json!({"models": [
+            {"slug": "partial"},
+            {"slug": "null", "experimental_supported_tools": null},
+            {"slug": "declared", "experimental_supported_tools": ["fixture-tool"]}
+        ]});
+        super::fill_required_catalog_fields(&mut catalog);
+        let models = &catalog["models"];
+        assert_eq!(models[0]["experimental_supported_tools"], json!([]));
+        assert_eq!(models[1]["experimental_supported_tools"], json!([]));
+        assert_eq!(models[2]["experimental_supported_tools"], json!(["fixture-tool"]));
+    }
 
     #[test]
     fn fast_metadata_modes_preserve_other_tiers_and_never_leak_the_private_marker() {
@@ -5679,7 +5785,9 @@ pub(crate) fn apply_model_metadata_overrides(
             model["default_reasoning_level"] = Value::Null;
             model["supports_reasoning_summaries"] = json!(false);
         }
-        crate::model_suffix::apply_model_fast_support(model, user_override.get("codex_plus_fast_support"));
+        if let Some(supported) = crate::model_suffix::model_fast_override(user_override) {
+            crate::model_suffix::apply_model_fast_support(model, supported);
+        }
     }
     Ok(serde_json::to_string_pretty(&catalog)?)
 }
@@ -5699,6 +5807,10 @@ pub(crate) fn fill_required_catalog_fields(catalog: &mut Value) {
         };
         if !model.get("supports_reasoning_summaries").is_some_and(Value::is_boolean) {
             model.insert("supports_reasoning_summaries".to_string(), json!(false));
+        }
+        // 0.178 读取精简缓存与兼容层合成的目录时要求此数组；没有声明时不借用别的模型的工具。
+        if !model.get("experimental_supported_tools").is_some_and(Value::is_array) {
+            model.insert("experimental_supported_tools".to_string(), json!([]));
         }
     }
 }
@@ -6908,6 +7020,18 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
     let has_managed_proxy_config = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|base_url| {
             crate::protocol_proxy::is_managed_protocol_proxy_base_url(&base_url)
+                || (profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                    && is_managed_codex_gateway_url(&base_url)
+                    // 不能把旧网关快照内的本地令牌转给第三方。只恢复已保存且能
+                    // 确认当前使用的 Key 属于这个直连供应商的地址。
+                    && valid_relay_endpoint(&profile.base_url)
+                    && !is_managed_codex_gateway_url(&profile.base_url)
+                    && (profile.upstream_base_url.trim().is_empty()
+                        || normalize_relay_endpoint(&profile.upstream_base_url)
+                            == normalize_relay_endpoint(&profile.base_url))
+                    && (profile.selected_api_key().is_some()
+                        || (!profile.api_key.trim().is_empty()
+                            && relay_profile_api_key(profile) == profile.api_key.trim())))
                 || saved_proxy_endpoint_has_real_upstream(profile, &base_url)
         });
     if profile.has_model_routes()
@@ -7191,6 +7315,15 @@ fn complete_relay_profile_config_with_proxy_port(
     let uses_openai_provider = session_provider_id == "openai";
     if uses_openai_provider && profile.protocol != RelayProtocol::Responses {
         anyhow::bail!("OpenAI 会话身份仅支持 Responses API");
+    }
+    // 切回直连时，旧快照的网关地址不能继续覆盖真实供应商（#3220）。
+    // 保留用户同路径的其它端口以及网关自身的配置。
+    if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
+        for key in [OPENAI_BASE_URL_KEY, "chatgpt_base_url"] {
+            if doc.get(key).and_then(Item::as_str).is_some_and(is_managed_codex_gateway_url) {
+                doc.remove(key);
+            }
+        }
     }
     update_remote_control_openai_base_url_with_known(
         &mut doc,
@@ -9535,18 +9668,8 @@ mod window_value_parsing_tests {
 
 #[cfg(test)]
 mod stale_codex_managed_mcp_tests {
-    use super::{mcp_arg_local_path_text, remove_stale_codex_managed_mcp_servers_with};
+    use super::{mcp_arg_local_path_text, remove_stale_codex_managed_mcp_servers_with, windows_is_absolute};
     use toml_edit::DocumentMut;
-
-    /// 模拟 Windows 的绝对路径判断：盘符 + 分隔符，或 UNC。
-    fn windows_is_absolute(path: &str) -> bool {
-        let bytes = path.as_bytes();
-        (bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/'))
-            || path.starts_with(r"\\")
-    }
 
     /// 模拟 Windows 文件系统：分隔符等价、大小写不敏感。
     fn windows_fs(existing: &'static [&'static str]) -> impl Fn(&str) -> bool {
@@ -9568,6 +9691,68 @@ mod stale_codex_managed_mcp_tests {
         let exists = windows_fs(existing);
         remove_stale_codex_managed_mcp_servers_with(&mut doc, &windows_is_absolute, &exists);
         doc.to_string()
+    }
+
+    #[test]
+    fn windows_snapshot_pipe_never_shadows_bundled_or_live_cua() {
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = format!(
+            r#"[mcp_servers.cua_repl]
+command = '{NEW_NODE}'
+args = ['{NEW_CUA_REPL}']
+[mcp_servers.cua_repl.env]
+SKY_CUA_NATIVE_PIPE_DIRECTORY = 'old-session'
+[mcp_servers.other]
+command = 'node'
+"#
+        );
+        // #2583 的文件检查会保留这个仍可启动的运行时，管道不能因此跟着快照写回。
+        let existing = run(&snapshot, &[NEW_NODE, NEW_CUA_REPL]);
+        assert!(existing.contains("old-session"));
+        let mut doc: DocumentMut = existing.parse().unwrap();
+        super::discard_snapshot_cua_pipe(&mut doc);
+        assert!(!doc.to_string().contains("cua_repl"));
+
+        let render = || super::preserve_live_app_settings(home.path(), &snapshot).unwrap();
+        assert!(!render().contains("cua_repl"));
+        let config = home.path().join("config.toml");
+        std::fs::write(&config, "[features]\ncomputer_use = true\n").unwrap();
+        let out = render();
+        assert!(!out.contains("cua_repl"), "{out}");
+        assert!(out.contains("[mcp_servers.other]"), "{out}");
+        assert!(out.contains("computer_use = true"), "{out}");
+        std::fs::write(
+            config,
+            "[mcp_servers.cua_repl]\ncommand = 'node'\n[mcp_servers.cua_repl.env]\nSKY_CUA_NATIVE_PIPE_DIRECTORY = 'current-session'\n",
+        )
+        .unwrap();
+        let out = render();
+        assert!(out.contains("current-session"), "{out}");
+        assert!(!out.contains("old-session"), "{out}");
+    }
+
+    #[test]
+    fn windows_snapshot_preserves_custom_cua_and_managed_cua_without_pipe() {
+        let no_pipe = format!("[mcp_servers.cua_repl]\ncommand = '{NEW_NODE}'\n");
+        let mut doc: DocumentMut = no_pipe.parse().unwrap();
+        super::discard_snapshot_cua_pipe(&mut doc);
+        assert_eq!(doc.to_string(), no_pipe);
+
+        for (command, pipe, extra) in [
+            ("node", "custom", ""),
+            (r"C:\tools\node.exe", "custom", ""),
+            ("/opt/OpenAI/Codex/runtimes/cua_node/node", "custom", ""),
+            (NEW_NODE, "  ", ""),
+            (NEW_NODE, "old-session", "enabled = false\n"),
+            (NEW_NODE, "old-session", "enabled_tools = ['js_reset']\n"),
+        ] {
+            let text = format!(
+                "[mcp_servers.cua_repl]\ncommand = '{command}'\n{extra}env = {{ SKY_CUA_NATIVE_PIPE_DIRECTORY = '{pipe}' }}\n"
+            );
+            let mut doc: DocumentMut = text.parse().unwrap();
+            super::discard_snapshot_cua_pipe(&mut doc);
+            assert_eq!(doc.to_string(), text);
+        }
     }
 
     #[test]

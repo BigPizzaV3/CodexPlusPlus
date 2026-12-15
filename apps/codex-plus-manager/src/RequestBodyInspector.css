@@ -1,0 +1,757 @@
+/* 请求报文检查与一键重放面板：颜色全部取自 styles.css 的主题令牌，自动跟随深浅色主题。 */
+
+.rbi-root {
+  --rbi-surface: hsl(var(--card));
+  --rbi-sunken: hsl(var(--surface-sunken));
+  --rbi-muted: hsl(var(--muted));
+  --rbi-border: hsl(var(--border));
+  --rbi-ink: hsl(var(--foreground));
+  --rbi-subtle: hsl(var(--muted-foreground));
+  --rbi-ok: hsl(var(--status-success));
+  --rbi-warn: hsl(var(--status-warning));
+  --rbi-err: hsl(var(--status-error));
+
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rbi-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rbi-empty {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-empty-error {
+  color: var(--rbi-err);
+}
+
+.rbi-spin {
+  animation: rbi-rotate 0.9s linear infinite;
+}
+
+@keyframes rbi-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 顶部标签栏 */
+.rbi-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rbi-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--rbi-border);
+  background: hsl(var(--muted) / 0.7);
+}
+
+.rbi-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--rbi-subtle);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rbi-tab:hover {
+  color: var(--rbi-ink);
+}
+
+.rbi-tab.is-missing {
+  opacity: 0.62;
+}
+
+.rbi-tab[data-active="true"] {
+  background: var(--rbi-surface);
+  color: var(--rbi-ink);
+  font-weight: 500;
+  opacity: 1;
+  box-shadow: var(--shadow-xs);
+}
+
+.rbi-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--rbi-ok);
+  opacity: 0.85;
+}
+
+/* 主面板容器 */
+.rbi-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--rbi-border);
+  border-radius: var(--radius-md);
+  background: var(--rbi-surface);
+  min-width: 0;
+}
+
+.rbi-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rbi-meta-left,
+.rbi-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rbi-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--rbi-border);
+  background: hsl(var(--muted) / 0.7);
+  color: var(--rbi-subtle);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.rbi-badge-warn,
+.rbi-status-warn {
+  color: var(--rbi-warn);
+  border-color: hsl(var(--status-warning) / 0.4);
+  background: hsl(var(--status-warning) / 0.12);
+}
+
+.rbi-status-ok {
+  color: var(--rbi-ok);
+  border-color: hsl(var(--status-success) / 0.4);
+  background: hsl(var(--status-success) / 0.12);
+}
+
+.rbi-status-error {
+  color: var(--rbi-err);
+  border-color: hsl(var(--status-error) / 0.4);
+  background: hsl(var(--status-error) / 0.12);
+}
+
+.rbi-meta-stat {
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.rbi-target-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--rbi-ink);
+}
+
+.rbi-url {
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: hsl(var(--muted) / 0.7);
+  color: var(--rbi-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rbi-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+/* 脱敏请求头展开区 */
+.rbi-headers-box {
+  padding: 8px 10px;
+  border: 1px solid var(--rbi-border);
+  border-radius: var(--radius-sm);
+  background: var(--rbi-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rbi-headers-note {
+  font-size: 11px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-headers-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 4px 14px;
+  margin: 0;
+}
+
+.rbi-headers-list > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.rbi-headers-list dt {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-headers-list dd {
+  margin: 0;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rbi-headers-list code {
+  font-family: var(--font-mono);
+  color: var(--rbi-ink);
+}
+
+/* 代码展示框 */
+.rbi-code {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--rbi-border);
+  border-radius: var(--radius-sm);
+  background: var(--rbi-sunken);
+  color: var(--rbi-ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rbi-code-replay {
+  max-height: 300px;
+}
+
+.rbi-stage-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--rbi-subtle);
+  border: 1px dashed var(--rbi-border);
+  border-radius: var(--radius-sm);
+  background: hsl(var(--muted) / 0.25);
+}
+
+/* 分段切换器（转换对比 & 重放模式共用） */
+.rbi-segment {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rbi-border);
+  background: hsl(var(--muted) / 0.65);
+}
+
+.rbi-segment button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--rbi-subtle);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.rbi-segment button:hover {
+  color: var(--rbi-ink);
+}
+
+.rbi-segment button[data-active="true"] {
+  background: var(--rbi-surface);
+  color: var(--rbi-ink);
+  font-weight: 500;
+  box-shadow: var(--shadow-xs);
+}
+
+.rbi-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--rbi-subtle);
+  cursor: pointer;
+}
+
+.rbi-checkbox input {
+  margin: 0;
+  accent-color: hsl(var(--primary));
+}
+
+/* 转换对比 */
+.rbi-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rbi-diff-stats em {
+  font-style: normal;
+  font-weight: 600;
+}
+
+.rbi-diff-stats .is-add {
+  color: var(--rbi-ok);
+}
+
+.rbi-diff-stats .is-del {
+  color: var(--rbi-err);
+}
+
+.rbi-key-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--rbi-border);
+  border-radius: var(--radius-sm);
+  background: hsl(var(--muted) / 0.35);
+}
+
+.rbi-key-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-key-diff-head small {
+  font-size: 11px;
+}
+
+.rbi-key-diff-none {
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-key-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.rbi-key-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rbi-border);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.rbi-key-chip code {
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+
+.rbi-key-chip small {
+  color: var(--rbi-subtle);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rbi-key-chip.is-added {
+  border-color: hsl(var(--status-success) / 0.4);
+  background: hsl(var(--status-success) / 0.1);
+}
+
+.rbi-key-chip.is-added .rbi-key-op {
+  color: var(--rbi-ok);
+}
+
+.rbi-key-chip.is-removed {
+  border-color: hsl(var(--status-error) / 0.4);
+  background: hsl(var(--status-error) / 0.1);
+}
+
+.rbi-key-chip.is-removed .rbi-key-op {
+  color: var(--rbi-err);
+}
+
+.rbi-key-chip.is-changed {
+  border-color: hsl(var(--status-warning) / 0.4);
+  background: hsl(var(--status-warning) / 0.1);
+}
+
+.rbi-key-chip.is-changed .rbi-key-op {
+  color: var(--rbi-warn);
+}
+
+.rbi-inline-note {
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-diff-table-wrap {
+  border: 1px solid var(--rbi-border);
+  border-radius: var(--radius-sm);
+  background: var(--rbi-sunken);
+  overflow: hidden;
+}
+
+.rbi-diff-colheads {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border-bottom: 1px solid var(--rbi-border);
+  background: hsl(var(--muted) / 0.55);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--rbi-subtle);
+}
+
+.rbi-diff-colheads > span {
+  padding: 5px 10px;
+}
+
+.rbi-diff-colheads > span + span {
+  border-left: 1px solid var(--rbi-border);
+}
+
+.rbi-diff-rows {
+  max-height: 360px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rbi-diff-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.rbi-diff-cell {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  min-width: 0;
+}
+
+.rbi-diff-cell + .rbi-diff-cell {
+  border-left: 1px solid var(--rbi-border);
+}
+
+.rbi-diff-cell.is-add {
+  background: hsl(var(--status-success) / 0.13);
+}
+
+.rbi-diff-cell.is-del {
+  background: hsl(var(--status-error) / 0.13);
+}
+
+.rbi-diff-lineno {
+  padding: 1px 6px;
+  text-align: right;
+  color: var(--rbi-subtle);
+  opacity: 0.7;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.rbi-diff-text {
+  padding: 1px 8px 1px 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--rbi-ink);
+}
+
+.rbi-diff-gap {
+  padding: 4px 10px;
+  text-align: center;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--rbi-subtle);
+  background: hsl(var(--muted) / 0.4);
+  border-block: 1px solid var(--rbi-border);
+}
+
+/* 一键重放面板 */
+.rbi-replay-panel {
+  gap: 10px;
+}
+
+.rbi-replay-controls {
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rbi-replay-hint {
+  font-size: 12px;
+  color: var(--rbi-subtle);
+  overflow-wrap: anywhere;
+}
+
+.rbi-direct-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 12px;
+}
+
+.rbi-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rbi-field > label {
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-model-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rbi-input {
+  flex: 1;
+  min-width: 140px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid hsl(var(--input));
+  border-radius: var(--radius-sm);
+  background: var(--rbi-sunken);
+  color: var(--rbi-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rbi-input:focus {
+  outline: none;
+  border-color: hsl(var(--ring));
+  box-shadow: var(--focus-ring);
+}
+
+.rbi-inline-warn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px solid hsl(var(--status-warning) / 0.45);
+  border-radius: var(--radius-sm);
+  background: hsl(var(--status-warning) / 0.1);
+  color: var(--rbi-warn);
+  font-size: 12px;
+}
+
+.rbi-editor-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rbi-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-textarea {
+  width: 100%;
+  min-height: 150px;
+  max-height: 340px;
+  padding: 9px 11px;
+  resize: vertical;
+  border: 1px solid hsl(var(--input));
+  border-radius: var(--radius-sm);
+  background: var(--rbi-sunken);
+  color: var(--rbi-ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.rbi-textarea:focus {
+  outline: none;
+  border-color: hsl(var(--ring));
+  box-shadow: var(--focus-ring);
+}
+
+.rbi-textarea.is-invalid {
+  border-color: hsl(var(--status-error) / 0.7);
+}
+
+.rbi-field-error {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--rbi-err);
+}
+
+.rbi-replay-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rbi-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  font-size: 12.5px;
+}
+
+.rbi-replay-footnote {
+  font-size: 11.5px;
+  color: var(--rbi-subtle);
+}
+
+.rbi-replay-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid hsl(var(--status-error) / 0.45);
+  border-radius: var(--radius-sm);
+  background: hsl(var(--status-error) / 0.1);
+  color: var(--rbi-err);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.rbi-replay-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rbi-border);
+}
+
+.rbi-replay-summary {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--rbi-ink);
+}
+
+.rbi-root {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.rbi-segment {
+  flex-wrap: wrap;
+}
+
+/* 以日志详情的可用宽度为准，侧栏展开时也能切到单栏。 */
+@container (max-width: 640px) {
+  .rbi-diff-colheads,
+  .rbi-diff-cell[data-empty="true"],
+  .rbi-diff-row.is-same .rbi-diff-cell + .rbi-diff-cell {
+    display: none;
+  }
+
+  .rbi-diff-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rbi-diff-cell + .rbi-diff-cell {
+    border-left: 0;
+  }
+
+  .rbi-diff-cell:is(.is-del, .is-add)::before {
+    content: attr(data-stage);
+    grid-column: 1 / -1;
+    padding: 3px 8px 0;
+    color: var(--rbi-subtle);
+    font: 11px var(--font-sans);
+  }
+
+  .rbi-key-chip small {
+    white-space: normal;
+  }
+
+  .rbi-direct-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

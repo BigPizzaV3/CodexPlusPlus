@@ -1,20 +1,38 @@
 (() => {
   const root = typeof window === "object" ? window : {};
   const id = "[A-Za-z_$][\\w$]*";
-  const call = `\\(0,${id}\\.${id}\\)`;
+  // 26.1212 起 Rspack 将部分 `(0, n.fn)(...)` 优化为直接成员调用 `n.fn(...)`。
+  const call = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const literal = '"[A-Za-z]\\w*"';
   const allow = (host, auth) => `window.__codexPlusNativeFastUnlock?.runtime?.allow?.(${host},${auth})===true`;
   const gates = [
     {
       kind: "ui-access",
-      pattern: [
-        `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),`,
-        `(?<variable>${id})=(?<gate>\\k<identity>\\?\\.authMethod==="chatgpt"\\|\\|\\k<identity>\\?\\.authMethod==="personalAccessToken"(?:\\|\\|\\k<identity>\\?\\.authMethod===${literal})*),`,
-        `(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
-        `[^]{0,1500}?serviceTierAccess:`,
-      ].join(""),
-      distinct: ["host", "identity"],
-      replacement: g => `(${g.gate}||${allow(g.host, `${g.identity}?.authMethod`)})`,
+      // 26.1212 起将 authMethod 白名单判断抽成独立辅助函数并经 React Compiler 槽位按 authMethod 缓存；
+      // 放行逻辑挂在缓存读取后的局部绑定上，避免 hostId 切换或运行期开关变更被单键缓存污染。
+      patterns: [
+        [
+          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),`,
+          `(?<variable>${id})=(?<gate>\\k<identity>\\?\\.authMethod==="chatgpt"\\|\\|\\k<identity>\\?\\.authMethod==="personalAccessToken"(?:\\|\\|\\k<identity>\\?\\.authMethod===${literal})*),`,
+          `(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
+          `[^]{0,1500}?serviceTierAccess:`,
+        ].join(""),
+        [
+          `function (?<helper>${id})\\((?<param>${id})\\)\\{return(?:"chatgpt"===\\k<param>\\|\\|"personalAccessToken"===\\k<param>(?:\\|\\|${literal}===\\k<param>)*| \\k<param>==="chatgpt"\\|\\|\\k<param>==="personalAccessToken"(?:\\|\\|\\k<param>===${literal})*)\\}`,
+          `[^]{0,500}?`,
+          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),(?<auth>${id})=\\k<identity>\\?\\.authMethod;`,
+          // 两个槽位可重排，但各自的读写必须配对，结果不能覆盖身份。
+          `(?<cache>${id})\\[(?<authSlot>\\d+)\\]!==\\k<auth>\\?\\((?<cached>${id})=\\k<helper>\\(\\k<auth>\\),`,
+          `\\k<cache>\\[\\k<authSlot>\\]=\\k<auth>,\\k<cache>\\[(?!\\k<authSlot>\\])(?<resultSlot>\\d+)\\]=\\k<cached>\\):\\k<cached>=\\k<cache>\\[\\k<resultSlot>\\];`,
+          `(?<gate>let (?<variable>${id})=\\k<cached>),(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;`,
+          `[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
+          `[^]{0,1500}?serviceTierAccess:`,
+        ].join(""),
+      ],
+      distinct: g => (g.cached ? ["host", "identity", "auth", "cached", "variable"] : ["host", "identity"]),
+      replacement: g => (g.cached
+        ? `let ${g.variable}=(${g.cached}||${allow(g.host, g.auth)})`
+        : `(${g.gate}||${allow(g.host, `${g.identity}?.authMethod`)})`),
     },
     {
       kind: "request-access",
@@ -149,7 +167,8 @@
       if (matches.length !== 1) continue;
       const { factory, match } = matches[0];
       const g = match.groups;
-      const bindings = gate.distinct.map(name => g[name]);
+      const distinctNames = typeof gate.distinct === "function" ? gate.distinct(g) : gate.distinct;
+      const bindings = distinctNames.map(name => g[name]);
       if (new Set(bindings).size !== bindings.length) return failed("shadowed-bindings");
       const offset = match[0].indexOf(g.gate);
       if (offset < 0 || offset !== match[0].lastIndexOf(g.gate)) return failed("unsupported-shape");

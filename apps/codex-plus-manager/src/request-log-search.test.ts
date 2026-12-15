@@ -11,10 +11,12 @@ const finish = app.indexOf(end, begin);
 assert.ok(begin >= 0 && finish > begin, "找不到请求列表筛选逻辑");
 
 // 执行页面实际的 useMemo 回调，覆盖搜索与其他本地筛选的组合。
+import { requestDispatch, requestPurpose } from "./request-purpose.ts";
 const select = new Function(
+  "t", "requestPurpose", "requestDispatch",
   "entries", "query", "filter", "sessionFilter", "agentScope", "requestLogAgent", "displayNames",
   app.slice(begin + start.length, finish),
-);
+).bind(null, (value: string) => value, requestPurpose, requestDispatch);
 
 const base = {
   state: "success",
@@ -32,7 +34,7 @@ const base = {
 };
 const rows = [
   { ...base, id: "429", statusCode: 429, success: false, error: "rate limited" },
-  { ...base, id: "503", statusCode: 503, success: false, error: "unavailable", agent: "claude", threadId: "thread-b" },
+  { ...base, purpose: "memory_extract", id: "503", statusCode: 503, success: false, error: "unavailable", agent: "claude", threadId: "thread-b" },
   { ...base, id: "retried", statusCode: 200, attempts: 2, autoRetries: 1, attemptDetails: [{ code: "429" }] },
 ];
 
@@ -50,6 +52,7 @@ test("可按最终 HTTP 状态码搜索，不把重试明细当作最终状态",
 
 test("现有文本搜索与状态、会话和 Agent 筛选仍然组合生效", () => {
   assert.deepEqual(ids("  "), ["429", "503", "retried"]);
+  assert.deepEqual(ids("记忆提取"), ["503"]);
   assert.deepEqual(ids("EXAMPLE"), ["429", "503", "retried"]);
   assert.deepEqual(ids("provider-a"), ["429", "503", "retried"]);
   assert.deepEqual(ids("/v1/responses"), ["429", "503", "retried"]);

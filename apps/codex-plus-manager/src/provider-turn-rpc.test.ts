@@ -18,8 +18,11 @@ function installedCapnweb() {
     readSync(fd, header, 0, header.length, 0);
     const json = Buffer.alloc(header.readUInt32LE(12));
     readSync(fd, json, 0, json.length, 16);
-    let entry = JSON.parse(json.toString());
-    for (const part of "webview/assets/async/885188.3857056929.js".split("/")) entry = entry.files[part];
+    const assets = JSON.parse(json.toString()).files.webview.files.assets.files.async.files;
+    // 26.1212 的 Capnweb 模块与导出名都已变化。只运行核对过的客户端分片，
+    // 遇到未知版本明确失败，不猜测其它 JS 文件。
+    const entry = assets["907092.949ff1e625.js"] ?? assets["885188.3857056929.js"];
+    assert.ok(entry, "此版本的 Capnweb 测试分片尚未核对");
     const bytes = Buffer.alloc(entry.size);
     readSync(fd, bytes, 0, bytes.length, 8 + header.readUInt32LE(4) + Number(entry.offset));
     source = bytes.toString();
@@ -28,7 +31,8 @@ function installedCapnweb() {
   }
   const modules = new Function(`${source.replaceAll("export const ", "const ")}\nreturn __webpack_modules__`)();
   const cap: any = {};
-  modules.Fkn8({}, cap, {
+  const install = modules.ZG9f ?? modules.Fkn8;
+  install({}, cap, {
     d(target: any, getters: any, values: any) {
       Object.assign(target, values);
       for (const [key, get] of Object.entries(getters)) {
@@ -36,7 +40,7 @@ function installedCapnweb() {
       }
     },
   });
-  return cap;
+  return { TF: cap.TF ?? cap.T, ab: cap.ab ?? cap.a };
 }
 
 function runtime() {

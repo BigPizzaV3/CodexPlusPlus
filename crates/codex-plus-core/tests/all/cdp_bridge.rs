@@ -3431,6 +3431,7 @@ const window = {{}};
 const codexRemoteSessionActiveProfile = () => ({{ id: "custom", relayMode }});
 const codexPlusModelUnlockEnabled = () => true;
 const codexPlusBackendSettingsLoaded = true;
+const codexModelCatalogRuntime = {{}};
 const codexPlusModelCollectionSnapshots = new WeakMap();
 const codexPlusModelDefaultSnapshots = new WeakMap();
 {function_source}

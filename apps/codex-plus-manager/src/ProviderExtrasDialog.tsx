@@ -204,8 +204,8 @@ export function ProviderGatewayProxyFields({
   proxy,
   onChangeMode,
   onChangeProxy,
-  title = t("代理"),
-  subtitle = t("这个供应商的请求怎么走代理"),
+  title = t("本地服务代理"),
+  subtitle = t("聚合模式下经本地服务转发给这个供应商的代理"),
   autoFocusInput = true,
 }: {
   mode: GatewayProxyMode;

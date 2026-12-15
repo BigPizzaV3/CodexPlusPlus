@@ -1192,6 +1192,20 @@ async fn attempt_native(
         )
     };
     let (builder, compressed) = build_native_request(relay.compresses_zstd_request_body());
+    if crate::gateway::capture::is_enabled()
+        && let Some(id) = request.live_request_id
+        && let Ok(bytes) = serde_json::to_vec(&body)
+    {
+        crate::gateway::capture::record_outbound(
+            id,
+            &endpoint,
+            "anthropic",
+            &relay.id,
+            &relay.name,
+            &candidate.upstream_model,
+            &bytes,
+        );
+    }
     let mut response = match crate::protocol_proxy::send_upstream_request_for_responses(
         builder,
         request.is_stream,

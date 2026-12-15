@@ -48,12 +48,16 @@ fn resolve_proxy_choice_with(
     target_url: Option<&str>,
     system_proxy: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> ProxyChoice {
-    if proxy_override.is_some_and(crate::relay_proxy::is_direct_proxy) {
+    let proxy_override = proxy_override.map(str::trim).filter(|value| !value.is_empty());
+    // 只设置 HTTP_PROXY 时，Auto 仍会让 reqwest 把本机请求送进代理（#3220）。
+    // 已知是本机目标时跳过系统代理与 PAC，供应商显式代理仍按请求应用 NO_PROXY。
+    if proxy_override.is_some_and(crate::relay_proxy::is_direct_proxy)
+        || (proxy_override.is_none()
+            && target_url.is_some_and(crate::ssh_remote_loopback::is_loopback_base_url))
+    {
         return ProxyChoice::Direct;
     }
     proxy_override
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| system_proxy(target_url))
         .or_else(|| std::env::var("HTTPS_PROXY").ok())
@@ -70,6 +74,15 @@ struct ClientOptions {
     total_timeout: Option<std::time::Duration>,
     redirect: Option<reqwest::redirect::Policy>,
     pool_idle_timeout: Option<std::time::Duration>,
+}
+
+/// 显式代理会关闭 reqwest 默认的代理排除规则。沿用它的环境变量优先级，
+/// 即使已有排除项，也要补齐回环地址，避免本机网关请求被转发给外部代理（#3220）。
+fn no_proxy_with_loopback() -> Option<reqwest::NoProxy> {
+    let inherited = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    reqwest::NoProxy::from_string(&crate::proxy::codex_launch_no_proxy_from(&inherited, None))
 }
 
 fn build_client_with_proxy_choice(
@@ -98,10 +111,9 @@ fn build_client_with_proxy_choice(
     match proxy {
         ProxyChoice::Direct => builder = builder.no_proxy(),
         ProxyChoice::Explicit(proxy) => {
-            // 显式代理会关掉 reqwest 自带的 NO_PROXY 处理，这里补回来；回环地址始终直连
-            let no_proxy = reqwest::NoProxy::from_env()
-                .or_else(|| reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
-            builder = builder.proxy(reqwest::Proxy::all(proxy.as_str())?.no_proxy(no_proxy));
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy.as_str())?.no_proxy(no_proxy_with_loopback()),
+            );
         }
         ProxyChoice::Auto => {}
     }
@@ -367,7 +379,16 @@ fn resolve_relay_proxy_choice(relay: &crate::settings::RelayProfile) -> ProxyCho
 /// 只有按实际目标地址求值才拿得到代理，不传就退回 reqwest 默认、直连上游失败（#3220）。
 /// 没填或不是 http(s) 地址时为 None，按不带地址的老办法求。
 fn relay_proxy_target_url(relay: &crate::settings::RelayProfile) -> Option<&str> {
-    let base_url = relay.base_url.trim();
+    let mut base_url = relay.base_url.trim();
+    // 旧快照可能只在 upstream_base_url 保存了模型列表等请求使用的真实地址。
+    // 对本机转发地址求 PAC 会误判为直连，普通供应商仍以当前 base_url 为准。
+    let upstream = relay.upstream_base_url.trim();
+    if !upstream.is_empty()
+        && (base_url.is_empty() || crate::relay_config::is_managed_relay_transport(relay, base_url))
+        && !crate::relay_config::is_managed_relay_transport(relay, upstream)
+    {
+        base_url = upstream;
+    }
     let scheme = base_url.split_once("://")?.0;
     (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         .then_some(base_url)
@@ -402,16 +423,11 @@ pub fn build_with_relay_proxy(
     let proxy = proxy.map(str::trim).filter(|value| !value.is_empty());
     let builder = match proxy {
         Some(proxy) if crate::relay_proxy::is_direct_proxy(proxy) => builder.no_proxy(),
-        Some(proxy) => {
-            // 与 build_proxied_client_with_timeouts 一致：补回 NO_PROXY，回环地址始终直连。
-            let no_proxy = reqwest::NoProxy::from_env()
-                .or_else(|| reqwest::NoProxy::from_string("localhost,127.0.0.1,::1"));
-            builder.proxy(
-                reqwest::Proxy::all(proxy)
-                    .context("供应商代理地址无效")?
-                    .no_proxy(no_proxy),
-            )
-        }
+        Some(proxy) => builder.proxy(
+            reqwest::Proxy::all(proxy)
+                .context("供应商代理地址无效")?
+                .no_proxy(no_proxy_with_loopback()),
+        ),
         None => builder,
     };
     Ok(apply_configured_ca_certificate(builder)?.build()?)
@@ -456,6 +472,87 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn relay_proxy_keeps_loopback_direct_with_existing_no_proxy() {
+        // 只给子进程设 NO_PROXY，避免影响并行测试使用的 HTTP 客户端。
+        const CHILD: &str = "CODEX_PLUS_TEST_RELAY_NO_PROXY";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "http_client::tests::relay_proxy_keeps_loopback_direct_with_existing_no_proxy",
+                ])
+                .env(CHILD, "1")
+                .env("NO_PROXY", "internal.test")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let local = MockServer::start().await;
+        let proxy = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&local)
+            .await;
+        let mut relay = relay_with_base_url(&local.uri());
+        relay.gateway_proxy = Some(proxy.uri());
+        let builder = reqwest::Client::builder()
+            .resolve("internal.test", *local.address())
+            .resolve("external.test", *local.address());
+        let custom = build_for_relay(builder, &relay).unwrap();
+        for client in [proxied_client_for_relay("test", &relay).unwrap(), custom.clone()] {
+            let response = client.get(local.uri()).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+        }
+        // 用户排除的域名仍然直连，其他域名继续走代理。两个域名均只解析到测试服务器。
+        let internal = custom.get("http://internal.test").send().await.unwrap();
+        assert_eq!(internal.status(), 200);
+        assert!(proxy.received_requests().await.unwrap().is_empty());
+        let external = custom.get("http://external.test").send().await.unwrap();
+        assert_eq!(external.status(), 404);
+        assert_eq!(proxy.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn relay_loopback_bypasses_http_only_environment_proxy() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        const CHILD: &str = "CODEX_PLUS_TEST_HTTP_ONLY_PROXY";
+        if std::env::var_os(CHILD).is_none() {
+            let proxy = MockServer::start().await;
+            let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "http_client::tests::relay_loopback_bypasses_http_only_environment_proxy",
+                ])
+                .env(CHILD, "1")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("ALL_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("REQUEST_METHOD")
+                .env("HTTP_PROXY", proxy.uri())
+                .env("NO_PROXY", "internal.test")
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+            assert!(proxy.received_requests().await.unwrap().is_empty());
+            return;
+        }
+        let local = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&local)
+            .await;
+        let url = format!("{}/gw/codex/v1/models", local.uri());
+        let choice = resolve_proxy_choice_with(None, Some(&url), |_| None);
+        let client = build_client_with_proxy_choice("test", &choice, ClientOptions::default()).unwrap();
+        assert_eq!(client.get(url).send().await.unwrap().status(), 200);
+    }
+
     #[test]
     fn relay_proxy_target_url_is_upstream_base_url() {
         assert_eq!(
@@ -482,6 +579,19 @@ mod tests {
         });
         assert_eq!(seen.as_deref(), Some("https://api.example.com/v1"));
         assert_eq!(choice, ProxyChoice::Explicit("http://127.0.0.1:7890".to_string()));
+    }
+
+    #[test]
+    fn relay_system_proxy_uses_real_upstream_behind_local_transport() {
+        for transport in ["http://127.0.0.1:57321/v1", "http://127.0.0.1:57321/gw/codex/v1", ""] {
+            let mut relay = relay_with_base_url(transport);
+            relay.upstream_base_url = " https://upstream.example.test/v1 ".into();
+            let choice = resolve_proxy_choice_with(None, relay_proxy_target_url(&relay), |url| {
+                assert_eq!(url, Some("https://upstream.example.test/v1"));
+                Some("http://127.0.0.1:7890".into())
+            });
+            assert_eq!(choice, ProxyChoice::Explicit("http://127.0.0.1:7890".into()));
+        }
     }
 
     /// 供应商自己填了代理或设成直连时，不再去求系统代理。

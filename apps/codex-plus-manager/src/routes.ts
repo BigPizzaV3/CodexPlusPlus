@@ -16,6 +16,7 @@ import {
   Smartphone,
   Network,
   ScanLine,
+  ScrollText,
   Settings,
   Store,
   Trash2,
@@ -38,7 +39,7 @@ import { t } from "@/i18n";
 /** 左侧 Agent 切换栏的工具标识。后端 `list_tools` 返回同名字符串。 */
 export type ToolId = string;
 
-export type Route = "home" | "relay" | "claudeProviders" | "claudeDesktopProviders" | "multiLaunch" | "claude" | "claudePatch" | "requestLog" | "sessions" | "context" | "skills" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "claudeExtensions" | "pluginMarket" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "settings" | "agentSettings" | "extension";
+export type Route = "home" | "relay" | "claudeProviders" | "claudeDesktopProviders" | "multiLaunch" | "claude" | "claudePatch" | "requestLog" | "sessions" | "context" | "skills" | "prompts" | "weixin" | "enhance" | "dreamSkin" | "userScripts" | "claudeExtensions" | "pluginMarket" | "agentCache" | "agentCollaboration" | "computerUse" | "remoteControl" | "hub" | "gateway" | "gatewayProviders" | "gatewayRouting" | "gatewayUsage" | "gatewaySettings" | "settings" | "agentSettings" | "extension";
 /** 进来的路由可以是旧 id（见 route-aliases.ts），由 `navigate` 换成现在的页面。 */
 export type RouteTarget = Route | RouteAlias;
 export const isKnownRoute = (target: string): target is Route => routes.some((item) => item.id === target);
@@ -73,6 +74,7 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "sessions", get label() { return t("会话"); }, icon: MessagesSquare },
   { id: "context", label: "MCP", icon: Network },
   { id: "skills", label: "Skills", icon: BookOpen },
+  { id: "prompts", get label() { return t("提示词"); }, icon: ScrollText },
   { id: "weixin", get label() { return t("微信连接"); }, icon: ScanLine, tool: "codex" },
   // 启动急救：增强总开关、独立模式补丁、本地拓展总开关、下次启动跳过拓展、恢复默认皮肤都在这一页。
   { id: "enhance", get label() { return t("启动急救"); }, icon: LifeBuoy, tool: "codex" },
@@ -127,14 +129,14 @@ export const lastAgentRoute = new Map<string, Route>();
 /**
  * 与具体 Agent 无关的应用级页面：网关、工具、关于、整体设置。打开它们时侧栏里没有 Agent 处于选中态。
  * Computer Use 同时接入 Claude Code / Claude Desktop / DSH 等多个客户端，不属于任何一个 Agent，
- * 所以和「MCP 与 Skills」一样是侧栏第一组里的一项，而不是重复出现在每个 Agent 的页面里。
+ * 所以和「工具与提示词」一样是侧栏第一组里的一项，而不是重复出现在每个 Agent 的页面里。
  */
-export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "computerUse", "agentCollaboration", "agentCache", "settings"];
+export const globalNavigationRoutes: Route[] = ["home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "prompts", "computerUse", "agentCollaboration", "agentCache", "settings"];
 /** 本地服务的几页：⌘K 里的顺序（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
 export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
-/** ⌘K「全局管理」分组：用量、会话、MCP、Skills、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
-export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "computerUse"];
+/** ⌘K「全局管理」分组：用量、会话、MCP、Skills、提示词、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
+export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
 export const navAliasRoute: Partial<Record<Route, Route>> = { requestLog: "gatewayUsage" };
 /** 网关的各个页签由侧栏直接选中，页内不再显示标签条。 */
@@ -199,8 +201,8 @@ export const settingsModeRoutes = new Set<Route>(["settings", "agentSettings", "
 /** 「本地服务」一页的两个页签（服务与接入、路由），侧栏里只有一个「本地服务」入口；旧的设置路由也算这一页。 */
 export const localServiceRoutes: Route[] = ["gateway", "gatewayRouting"];
 export const isLocalServiceRoute = (route: Route) => route === "gatewaySettings" || localServiceRoutes.includes(route);
-/** 「MCP 与 Skills」一页：两个胶囊切换。万物皆拓展在各 Agent 的页签里，不放在这里。 */
-export const customizeRoutes: Route[] = ["context", "skills"];
+/** 「工具与提示词」一页：三个胶囊切换（MCP / Skills / 提示词）。万物皆拓展在各 Agent 的页签里，不放在这里。 */
+export const customizeRoutes: Route[] = ["context", "skills", "prompts"];
 
 export function routeTitle(route: Route) {
   return routes.find((item) => item.id === route)?.label ?? t("首页");
@@ -220,6 +222,7 @@ export function routeSubtitle(route: Route) {
     sessions: t("Codex、Claude Code、Grok 的本地会话放在一起：在终端继续，Codex 会话还能删除、归档与修复"),
     context: t("同时管理 Codex、Claude Code、Grok 的 MCP 服务器：每列一个 Agent，打开即写入它的配置"),
     skills: t("从 GitHub 仓库安装 Skill，按 Agent 启用到 Codex、Claude Code 或 Grok"),
+    prompts: t("集中管理多套全局系统提示词预设，按需无损同步到 Codex、Claude Code、Gemini CLI、OpenCode 与 Grok"),
     weixin: t("通过个人微信连接本机 Codex 会话"),
     enhance: t("Codex 打不开或显示异常时用：增强总开关、独立模式补丁、本地拓展与恢复默认皮肤"),
     dreamSkin: t("Codex 打不开或显示异常时用：增强总开关、独立模式补丁、本地拓展与恢复默认皮肤"),

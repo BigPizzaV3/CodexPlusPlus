@@ -15,14 +15,16 @@ pub(super) async fn deliver_http_stream(
     foreign_client: bool,
     log: &mut ProxyRequestLog,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
-    let mut sink = ExtensionResponseSink::new(stream, path, request).await;
+    let id = log.entry.id.clone();
+    let mut capture = super::DownstreamCaptureSink { inner: stream, live_request_id: &id };
+    let mut sink = ExtensionResponseSink::new(&mut capture, path, request).await;
     let mut terminal = None;
     let result = forward_upstream_stream(
         &mut sink, upstream, request, session_headers, session_headers.thread_id,
         foreign_client, &mut terminal, log,
     ).await?;
     sink.finish().await?;
-    sink.inner.shutdown().await?;
+    sink.inner.inner.shutdown().await?;
     if result.0.is_none() {
         log.record_stream(None, None, None);
         if sink.is_unmodified() {

@@ -381,7 +381,7 @@ const gateway = ok({
     { id: "auto:kimi-k2-turbo", name: "kimi-k2-turbo", mode: "inOrder", sticky: "cache", members: [{ model: "kimi/kimi-k2-turbo", weight: 1 }, { model: "newapi-pool/kimi-k2-turbo", weight: 1 }], hidden: false, customized: false },
   ],
   agents: [
-    { agent: "codex", name: "Codex", version: "26.1029", enabled: true, baseUrl: "http://127.0.0.1:63130/codex", defaultModel: "group/coding", models: [] },
+    { agent: "codex", name: "Codex", version: "26.1029", enabled: true, baseUrl: "http://127.0.0.1:63130/codex", defaultModel: "group/coding", models: ["group/coding", "deepseek-v4-pro", "kimi-k2-turbo"] },
     { agent: "claude", name: "Claude Code", version: "2.9.12", enabled: true, baseUrl: "http://127.0.0.1:63130/claude", defaultModel: "deepseek-v4-pro", models: [] },
     { agent: "grok", name: "Grok", enabled: false, baseUrl: "http://127.0.0.1:63130/grok", defaultModel: "", models: [] },
   ],
@@ -748,7 +748,15 @@ const settingsResult = () => ok({ revision: "web-preview", settings: demoSetting
 export async function invoke<T = unknown>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   switch (command) {
     case "list_tools": return tools as T;
+    case "test_gateway_provider": return ok({ ok: true, model: args.model, wireApi: "chat", httpStatus: 200, firstTokenMs: 180, totalMs: 260, reply: "OK", cooldownSeconds: args.id === "zhipu" ? 42 : undefined }) as T;
     case "load_gateway": return gateway as T;
+    case "save_gateway_subagent_model_policy": {
+      Object.assign(gateway.gateway, {
+        subagentModelFollowRequest: args.followRequest === true,
+        ...(typeof args.preferParentProvider === "boolean" ? { subagentPreferParentProvider: args.preferParentProvider } : {}),
+      });
+      return { ...gateway, gateway: { ...gateway.gateway } } as T;
+    }
     case "save_gateway_options": {
       if (typeof args.keyRotation === "string") gateway.gateway.keyPolicy.mode = args.keyRotation;
       if (typeof args.restoreOnExit === "boolean") gateway.gateway.restoreOnExit = args.restoreOnExit;
@@ -776,8 +784,18 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         { windowMinutes: 10080, usedPercent: 42, deltaPercent: 18, observedCostUsd: 21.6, equivalentFullUsd: 120, remainingUsd: 69.6, requestCount: 34, unpricedRequests: 0, confidence: "high", basis: "interval", fromMs: Date.now() - 172_800_000, toMs: Date.now(), note: "基于本机同区间实测百分比增量与 API 基准价推算" },
       ],
     } as T;
-    case "get_native_auth_state":
-    case "set_codex_login_identity": return ok(nativeAuthState) as T;
+    case "get_native_auth_state": return ok({ ...nativeAuthState }) as T;
+    case "set_codex_login_identity": {
+      // 照参数切换登录身份：选「虚拟账号」点「应用」后停在虚拟账号上（宣传片里会演示这一步）。
+      const kind = String(args.kind ?? "none");
+      Object.assign(nativeAuthState, {
+        localLogin: kind === "local",
+        selection: kind === "account" ? { mode: "account", accountRef: String(args.accountRef ?? "") } : { mode: kind },
+        actualAccountRef: kind === "account" ? String(args.accountRef ?? "") : null,
+        actualLabel: kind === "local" ? L("虚拟账号", "Virtual account") : kind === "account" ? "demo@example.com" : "",
+      });
+      return ok({ ...nativeAuthState }) as T;
+    }
     case "start_gateway_subscription_login": return ok({ start: { message: "", state: {} } }) as T;
     case "scan_agent_cache": return ok({ report: agentCacheReport }) as T;
     case "fetch_provider_models": return ok({ models: ["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"], endpoint: "https://api.anthropic.com/v1/models" }) as T;
@@ -906,7 +924,16 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     } as T;
     case "weixin_connect_status": return ok({ state: "disconnected", message: "演示模式", accountId: "", hasToken: false, lastPeerId: "", lastMessageAtMs: 0, processedMessages: 0, failedMessages: 0, recentFailures: [] }) as T;
     case "load_local_sessions":
-    case "list_local_sessions": return ok({ dbPath: "演示模式", dbPaths: [], sessions: demoCodexSessions(), offset: 0, limit: 50, hasMore: false, totalCount: 4 }) as T;
+    case "list_local_sessions": {
+      const request = (args.request ?? {}) as { sourceGroupKey?: string; query?: string; archived?: boolean };
+      const sessions = demoCodexSessions().map((row, i) => {
+        const source = i < 3 ? "vscode" : "cli";
+        return { ...row, source, sourceGroupKey: JSON.stringify(["auto", source, null]) };
+      }).filter(row => request.archived !== true && (!request.query || row.title.includes(request.query)));
+      const sourceGroups = ["vscode", "cli"].map(source => ({ key: JSON.stringify(["auto", source, null]), kind: "auto", source, label: source, count: sessions.filter(row => row.source === source).length }));
+      const filtered = sessions.filter(row => !request.sourceGroupKey || row.sourceGroupKey === request.sourceGroupKey);
+      return ok({ dbPath: "演示模式", dbPaths: [], sessions: filtered, sourceGroups, sourceGroupKey: request.sourceGroupKey ?? null, sourceRulesRevision: "demo", query: request.query ?? "", archived: request.archived, offset: 0, limit: 50, hasMore: false, totalCount: filtered.length }) as T;
+    }
     // 多开演示数据：主 Codex 与两个供应商身份的实例都在运行。
     case "list_codex_multi_instances": return ok({ instances: [
       { instanceId: "main", label: L("主 Codex", "Main Codex"), isMain: true, pid: 31877, debugPort: 9229, status: "running", running: true, startedAtMs: Date.now() - 2 * 3_600_000 },
@@ -1055,7 +1082,14 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       pluginDir: "",
     } as T;
     // Agent 协作演示数据（settings 组追加）：协作页没有快照时整页只剩报错。
-    case "agent_collaboration_request": return (args.action === "mcp_config"
+    case "agent_collaboration_request":
+      if (args.action === "discuss") {
+        const turn = args.payload as { answers: string[] };
+        return [L("演示提案：先小范围试用。", "Demo proposal: start with a small pilot."),
+          L("演示审阅：还需要明确验收标准。", "Demo review: specify acceptance criteria."),
+          L("演示结论：先确定标准，再试用并复查结果。", "Demo conclusion: define criteria, run a pilot, then review.")][turn.answers.length] as T;
+      }
+      return (args.action === "mcp_config"
       ? { codexToml: "[mcp_servers.codex-plus-agents]\ncommand = \"codex-plus\"", claudeJson: "{\n  \"mcpServers\": {}\n}", command: "codex-plus", args: ["agents-mcp"] }
       : {
         config: { enabled: true, defaultAgentId: "deepseek", maxRuntimeMinutes: 10, agents: [
@@ -1074,6 +1108,150 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         integration: { status: "connected", message: "已登记到 ~/.codex/config.toml", home: "~/.codex" },
         capabilities: { maxQueuedPerAgent: 8, maxConcurrentTasksLimit: 4 },
       }) as T;
+    case "resource_import_request": {
+      const action = String(args.action ?? "");
+      if (action === "loadPending" || action === "dismissPending") {
+        return ok({ pending: null, fingerprint: "" }) as T;
+      }
+      if (action === "buildSkillLink") return ok({ url: "codexplusplus://v1/import/skill?repo=demo/repo&id=demo" }) as T;
+      if (action === "buildMcpLink") return ok({ url: "codexplusplus://v1/import/mcp?configB64=" + btoa(JSON.stringify({ mcpServers: { demo: { url: "https://example.invalid/mcp" } } })) }) as T;
+      if (action === "buildProviderLink" || action === "buildPromptLink") {
+        return ok({ url: "codexplusplus://v1/import/provider?name=Demo&baseUrl=https%3A%2F%2Fapi.example.com%2Fv1&apiKey=YOUR_API_KEY&wireApi=responses&target=pool" }) as T;
+      }
+      return ok({ kind: "mcp", importedCount: 1, agents: ["codex"] }) as T;
+    }
+    case "request_inspect_request": {
+      const action = String(args.action ?? "");
+      if (action === "status") return ok({ enabled: true, count: 1 }) as T;
+      if (action === "setEnabled") return ok({ enabled: Boolean((args.payload as { enabled?: boolean } | undefined)?.enabled) }) as T;
+      if (action === "listIds") return ok({ ids: ["demo-req-1"] }) as T;
+      if (action === "getCapture") {
+        const id = String((args.payload as { id?: string } | undefined)?.id ?? "demo-req-1");
+        return ok({
+          capture: {
+            id,
+            timestampMs: Date.now() - 12_000,
+            agent: "claude",
+            method: "POST",
+            path: "/gw/claude/v1/messages",
+            wireApi: "responses",
+            relayId: "demo-openai",
+            relayName: "OpenAI Relay",
+            model: "claude-sonnet-4-6",
+            upstreamModel: "gpt-5.4",
+            stream: false,
+            statusCode: 200,
+            upstreamStatus: 200,
+            outboundUrl: "https://api.example.com/v1/responses",
+            inboundHeaders: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+            inboundRequest: { content: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 1024, messages: [{ role: "user", content: "Hello!" }] }, null, 2), bytes: 112, truncated: false },
+            outboundRequest: { content: JSON.stringify({ model: "gpt-5.4", max_output_tokens: 1024, input: [{ role: "user", content: [{ type: "input_text", text: "Hello!" }] }] }, null, 2), bytes: 148, truncated: false },
+            upstreamResponse: { content: JSON.stringify({ id: "resp_1", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "Hi there!" }] }] }, null, 2), bytes: 132, truncated: false },
+            downstreamResponse: { content: JSON.stringify({ id: "msg_1", type: "message", role: "assistant", content: [{ type: "text", text: "Hi there!" }] }, null, 2), bytes: 118, truncated: false },
+          },
+        }) as T;
+      }
+      if (action === "replay") {
+        return ok({
+          result: { statusCode: 200, durationMs: 320, responseBody: JSON.stringify({ ok: true, replayed: true }, null, 2), truncated: false, targetLabel: "本地网关", replayedPath: "/gw/claude/v1/messages" },
+        }) as T;
+      }
+      return ok() as T;
+    }
+    case "cloud_sync_request": {
+      const action = String(args.action ?? "");
+      const demoConfig = {
+        enabled: true,
+        backend: "webDav",
+        webdav: { url: "https://dav.jianguoyun.com/dav/", username: "demo@example.com", password: "********", remotePath: "codex-plus/sync-v1.enc.json" },
+        s3: { endpoint: "https://account.r2.cloudflarestorage.com", region: "auto", bucket: "codex-plus-sync", prefix: "codex-plus", accessKeyId: "AKIA***", secretAccessKey: "********", forcePathStyle: true },
+        scope: { includeSettings: true, includeGateway: true, includeRelaySidecars: true, includePromptPresets: true, preserveLocalPaths: true },
+        deviceId: "macbook-pro-demo",
+        deviceName: "MacBook Pro",
+        lastPushAtMs: Date.now() - 3_600_000,
+        lastPullAtMs: Date.now() - 7_200_000,
+        lastRemoteSha256: "e3b0c44298fc1c14",
+        lastRemoteDevice: "MacBook Pro",
+      };
+      if (action === "checkResource" || action === "previewResource") {
+        const link = String((args.payload as { link?: string })?.link ?? "");
+        const chat = /^https:\/\/chatgpt\.com\/c\/([a-zA-Z0-9][a-zA-Z0-9-]{7,127})$/.exec(link);
+        if (chat && action === "checkResource") return ok({ label: `ChatGPT · ${chat[1]}` }) as T;
+        const kind = /^codexplusplus:\/\/(?:v1\/)?import\/(skill|mcp)\?/i.exec(link)?.[1]?.toLowerCase();
+        if (!kind) throw new Error("请选择有效的 Skill 或 MCP 分享链接");
+        return ok({ label: kind === "skill" ? "Skill · demo" : "MCP · demo" }) as T;
+      }
+      if (action === "test") return ok({ result: { ok: true, latencyMs: 142, message: "WebDAV 连接正常" } }) as T;
+      if (action === "previewPull") return ok({ preview: { schema: 1, appVersion: "2.9.11", deviceId: "win-office", deviceName: "Office PC", createdAtMs: Date.now() - 1_800_000, remoteSha256: "abcdef01", hasSettings: true, hasGateway: true, hasRelaySidecars: true, hasPromptPresets: true, providerCount: 4, gatewayProviderCount: 5, gatewayGroupCount: 2, promptPresetCount: 3, conflict: false } }) as T;
+      return ok({ config: demoConfig, hasWebdavPassword: true, hasS3Secret: true }) as T;
+    }
+    case "dynamic_route_request": {
+      const action = String(args.action ?? "");
+      const demoRouting = {
+        enabled: true,
+        rules: [
+          { id: "rule-long-ctx", name: L("长上下文切大窗口", "Long context → 1M model"), enabled: true, agents: [], sourceModels: [], condition: { type: "contextTokensOver", minTokens: 80000 }, targetModel: "group/default" },
+          { id: "rule-thinking", name: L("思考模式切推理模型", "Thinking → reasoning model"), enabled: true, agents: ["claude", "codex"], sourceModels: [], condition: { type: "thinkingEnabled" }, targetModel: "openai/gpt-5.4" },
+          { id: "rule-bg", name: L("后台/摘要任务切轻量模型", "Background → fast model"), enabled: true, agents: [], sourceModels: [], condition: { type: "backgroundTask" }, targetModel: "deepseek/deepseek-flash" },
+        ],
+        intent: {
+          enabled: true,
+          classifierModel: "deepseek/deepseek-flash",
+          timeoutMs: 2500,
+          maxPromptChars: 1500,
+          agents: [],
+          routes: [
+            { intent: "simple_qa", description: L("简单概念问答或翻译", "Simple Q&A or translation"), targetModel: "deepseek/deepseek-flash" },
+            { intent: "deep_coding", description: L("复杂架构设计与重构", "Complex architecture & refactoring"), targetModel: "openai/gpt-5.4" },
+          ],
+        },
+      };
+      if (action === "dryRun") {
+        return ok({ matched: { targetModel: "openai/gpt-5.4", reason: "dynamic_rule:思考模式切推理模型", ruleId: "rule-thinking", ruleName: "思考模式切推理模型", viaIntent: false } }) as T;
+      }
+      return ok({ dynamicRouting: (args.payload as { dynamicRouting?: unknown } | undefined)?.dynamicRouting ?? demoRouting }) as T;
+    }
+    case "prompt_presets_request": {
+      const demoPresets = [
+        { id: "preset-strict", name: L("中文严谨工程规范", "Strict Engineering Rules"), description: L("先查再改、保持最小改动并补齐单测", "Verify before editing, minimal diffs, add unit tests"), content: "# 工程规范\n\n- 先读代码再动手修改\n- 改动后必须跑对应单测\n- 回复简洁直接", tags: ["工程", "通用"], updatedAtMs: Date.now() - 86_400_000 },
+        { id: "preset-review", name: L("代码审查专家", "Code Reviewer"), description: L("重点检查并发、安全边界与向后兼容", "Focus on concurrency, security boundaries, and compatibility"), content: "# Code Review\n\n只输出高信噪比的阻塞项与边界风险。", tags: ["Review"], updatedAtMs: Date.now() - 172_800_000 },
+      ];
+      const demoAgents = [
+        { agent: "codex", label: "Codex", fileName: "AGENTS.md", filePath: "~/.codex/AGENTS.md", fileExists: true, hasManagedBlock: true, activePresetId: "preset-strict", managedContent: demoPresets[0].content, userContentPreview: "# 我的个人规则...", fullContent: "# 我的个人规则\n\n<!-- codexpp-prompt:start -->\n" + demoPresets[0].content + "\n<!-- codexpp-prompt:end -->\n" },
+        { agent: "claude", label: "Claude Code", fileName: "CLAUDE.md", filePath: "~/.claude/CLAUDE.md", fileExists: true, hasManagedBlock: false, activePresetId: null, managedContent: null, userContentPreview: "# Claude 个人偏好", fullContent: "# Claude 个人偏好\n" },
+        { agent: "gemini", label: "Gemini CLI", fileName: "GEMINI.md", filePath: "~/.gemini/GEMINI.md", fileExists: false, hasManagedBlock: false, activePresetId: null, managedContent: null, userContentPreview: "", fullContent: "" },
+        { agent: "opencode", label: "OpenCode", fileName: "AGENTS.md", filePath: "~/.config/opencode/AGENTS.md", fileExists: false, hasManagedBlock: false, activePresetId: null, managedContent: null, userContentPreview: "", fullContent: "" },
+        { agent: "grok", label: "Grok", fileName: "GROK.md", filePath: "~/.grok/GROK.md", fileExists: false, hasManagedBlock: false, activePresetId: null, managedContent: null, userContentPreview: "", fullContent: "" },
+      ];
+      const action = String(args.action ?? "");
+      if (action === "buildShareLink") return ok({ url: "codexplusplus://v1/import/prompt?name=Demo&contentB64=SGVsbG8" }) as T;
+      return ok({ presets: demoPresets, agents: demoAgents, preset: demoPresets[0], agentStatus: demoAgents[0] }) as T;
+    }
+    case "gateway_extras_request": {
+      const action = String(args.action ?? "");
+      const demoCompression = {
+        enabled: true, minChars: 4000, headLines: 40, tailLines: 30,
+        stripAnsi: true, dedupeBlankLines: true, compactGitDiff: true, compactTestLogs: true, compactFileListings: true,
+        applyToAllTools: false, allowTools: [],
+      };
+      const demoOtlp = {
+        enabled: true, endpoint: "http://127.0.0.1:4318", serviceName: "codex-plus-gateway",
+        exportTraces: true, exportMetrics: true, headers: [{ key: "Authorization", value: "********" }], timeoutMs: 5000,
+      };
+      const demoOtlpStatus = { enabled: true, exportedCount: 42, failedCount: 0, droppedCount: 0, lastExportAtMs: Date.now() - 15_000, lastError: null };
+      if (action === "previewToolCompression") {
+        return ok({ skippedByWhitelist: false, beforeChars: 6420, afterChars: 1840, savedChars: 4580, estimatedTokensSaved: 1145, strategies: ["strip_ansi", "compact_test_logs"], compressedText: "running 120 tests\n... [Codex++ 已折叠 118 条通过用例] ...\ntest result: ok. 120 passed; 0 failed" }) as T;
+      }
+      if (action === "testOtlp") {
+        return ok({ result: { ok: true, latencyMs: 38, tracesSent: true, metricsSent: true, message: "OTLP 连通正常" }, otlpStatus: demoOtlpStatus }) as T;
+      }
+      return ok({
+        toolOutputCompression: demoCompression,
+        defaultAllowTools: ["bash", "shell", "exec_command", "run_command", "grep", "find"],
+        otlp: demoOtlp,
+        otlpStatus: demoOtlpStatus,
+      }) as T;
+    }
     default: return ok() as T;
   }
 }

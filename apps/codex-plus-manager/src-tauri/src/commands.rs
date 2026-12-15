@@ -10459,6 +10459,7 @@ pub async fn load_request_flow(limit: Option<usize>, include_thread_titles: Opti
 pub async fn load_request_logs(
     limit: Option<usize>,
     since_ms: Option<u64>,
+    until_ms: Option<u64>,
     agent: Option<String>,
     relay_id: Option<String>,
     relay_unknown: Option<bool>,
@@ -10466,7 +10467,9 @@ pub async fn load_request_logs(
     cursor: Option<codex_plus_core::request_log::RequestLogCursor>,
 ) -> CommandResult<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        load_request_logs_blocking(limit, since_ms, agent, relay_id, relay_unknown, model, cursor)
+        load_request_logs_blocking(
+            limit, (since_ms, until_ms), agent, relay_id, relay_unknown, model, cursor,
+        )
     })
     .await
     .unwrap_or_else(|error| {
@@ -10479,7 +10482,7 @@ pub async fn load_request_logs(
 
 fn load_request_logs_blocking(
     limit: Option<usize>,
-    since_ms: Option<u64>,
+    (since_ms, until_ms): (Option<u64>, Option<u64>),
     agent: Option<String>,
     relay_id: Option<String>,
     relay_unknown: Option<bool>,
@@ -10490,6 +10493,7 @@ fn load_request_logs_blocking(
     let present = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let filter = codex_plus_core::request_log::RequestLogFilter {
         since_ms,
+        until_ms,
         agent: present(agent),
         relay_id: present(relay_id),
         relay_unknown: relay_unknown.unwrap_or(false),
@@ -10552,6 +10556,7 @@ fn decorate_request_log_entries(
         let db_paths = codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(&home);
         codex_plus_data::local_session_titles(&db_paths, &thread_ids)
     };
+    let captured_ids = codex_plus_core::gateway::capture::captured_ids();
     entries
         .iter()
         .map(|entry| {
@@ -10569,6 +10574,11 @@ fn decorate_request_log_entries(
             {
                 object.insert("cost".to_string(), json!(cost));
             }
+            if captured_ids.contains(&entry.id)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("hasCapture".to_string(), json!(true));
+            }
             value
         })
         .collect()
@@ -10576,6 +10586,7 @@ fn decorate_request_log_entries(
 
 #[tauri::command]
 pub fn clear_request_logs() -> CommandResult<Value> {
+    codex_plus_core::gateway::capture::clear();
     match codex_plus_core::request_log::clear_request_logs() {
         Ok(()) => ok("请求日志已清空。", json!({})),
         Err(error) => failed(&format!("清空请求日志失败：{error}"), json!({})),
@@ -10781,8 +10792,27 @@ pub async fn clear_logs() -> CommandResult<LogsPayload> {
 }
 
 #[tauri::command]
-pub async fn copy_diagnostics() -> CommandResult<DiagnosticsPayload> {
-    match tauri::async_runtime::spawn_blocking(diagnostics_report).await {
+pub async fn copy_diagnostics(
+    include_windows_crashes: Option<bool>,
+    include_layout: Option<bool>,
+) -> CommandResult<DiagnosticsPayload> {
+    let layout = if include_layout == Some(true) {
+        Some(crate::layout_snapshot::collect().await)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let crashes = if include_windows_crashes == Some(true) {
+        Some(crate::windows_crash_summary::collect().await)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let crashes = {
+        let _ = include_windows_crashes;
+        None
+    };
+    match tauri::async_runtime::spawn_blocking(move || diagnostics_report(crashes, layout)).await {
         Ok(report) => ok("诊断报告已生成。", DiagnosticsPayload { report }),
         Err(error) => failed(
             &format!("生成诊断报告失败：{error}"),
@@ -13199,7 +13229,7 @@ pub(crate) fn default_user_script_manager() -> UserScriptManager {
     codex_plus_core::user_scripts::default_user_script_manager()
 }
 
-fn diagnostics_report() -> String {
+fn diagnostics_report(windows_crashes: Option<Value>, layout: Option<Value>) -> String {
     let (codex_app_path, entrypoints, latest_launch, runtime_health) = load_overview_payload();
     let overview = ok(
         "概览已加载。",
@@ -13227,7 +13257,7 @@ fn diagnostics_report() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    serde_json::to_string_pretty(&json!({
+    let mut report = json!({
         "generatedAtMs": generated_at_ms,
         "version": codex_plus_core::version::VERSION,
         "overview": overview.payload,
@@ -13243,8 +13273,15 @@ fn diagnostics_report() -> String {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH
         }
-    }))
-    .unwrap_or_else(|error| format!("诊断报告序列化失败：{error}"))
+    });
+    if let Some(summary) = windows_crashes {
+        report["windowsCrashes"] = summary;
+    }
+    if let Some(snapshot) = layout {
+        report["codexLayout"] = snapshot;
+    }
+    serde_json::to_string_pretty(&report)
+        .unwrap_or_else(|error| format!("诊断报告序列化失败：{error}"))
 }
 
 fn load_overview_payload() -> (

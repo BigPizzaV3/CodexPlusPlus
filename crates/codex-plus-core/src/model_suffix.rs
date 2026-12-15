@@ -389,8 +389,10 @@ pub fn model_ui_metadata_with_override(slug: &str, user_override: Option<&Value>
             }
         }
     }
-    let fast_mode = user_override.and_then(|user| user.get("codex_plus_fast_support"));
-    apply_model_fast_support(&mut metadata, fast_mode);
+    let fast_override = user_override.and_then(model_fast_override);
+    if let Some(supported) = fast_override {
+        apply_model_fast_support(&mut metadata, supported);
+    }
     let levels = metadata
         .get("supported_reasoning_levels")
         .and_then(Value::as_array)
@@ -521,20 +523,22 @@ pub fn model_ui_metadata_with_override(slug: &str, user_override: Option<&Value>
     }
     // 内置空数组不代表用户禁用；只有用户 JSON 中明确的数组才覆盖硬名单。
     // 此标记仅属于 /model-catalog 的 UI 响应，不写入原生 models.json。
-    if let Some(user) = user_override {
-        let declaration = match fast_mode.and_then(Value::as_str) {
-            Some("supported") => Some(true),
-            Some("unsupported") => Some(false),
-            _ => user.get("service_tiers").and_then(Value::as_array)
-                .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "priority")))
-                .or_else(|| user.get("additional_speed_tiers").and_then(Value::as_array)
-                    .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "fast")))),
-        };
-        if let Some(supported) = declaration {
-            ui["prioritySupportOverride"] = json!(supported);
-        }
+    if let Some(supported) = fast_override {
+        ui["prioritySupportOverride"] = json!(supported);
     }
     Some(ui)
+}
+
+/// 只读供应商显式覆盖的字段，不把模板继承的另一种档位格式当成用户声明。
+pub(crate) fn model_fast_override(user: &serde_json::Map<String, Value>) -> Option<bool> {
+    match user.get("codex_plus_fast_support").and_then(Value::as_str) {
+        Some("supported") => Some(true),
+        Some("unsupported") => Some(false),
+        _ => user.get("service_tiers").and_then(Value::as_array)
+            .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "priority")))
+            .or_else(|| user.get("additional_speed_tiers").and_then(Value::as_array)
+                .map(|tiers| tiers.iter().any(|tier| model_speed_tier_is(tier, "fast")))),
+    }
 }
 
 pub(crate) fn model_speed_tier_is(tier: &Value, expected: &str) -> bool {
@@ -543,12 +547,7 @@ pub(crate) fn model_speed_tier_is(tier: &Value, expected: &str) -> bool {
 }
 
 /// 生成原生 catalog 和 UI 元数据共用解释；私有声明不进入 Codex 的模型 schema。
-pub(crate) fn apply_model_fast_support(model: &mut Value, declaration: Option<&Value>) {
-    let supported = match declaration.and_then(Value::as_str) {
-        Some("supported") => true,
-        Some("unsupported") => false,
-        _ => return,
-    };
+pub(crate) fn apply_model_fast_support(model: &mut Value, supported: bool) {
     for (field, tier, added) in [
         ("service_tiers", "priority", json!({"id":"priority", "name":"Fast", "description":"Priority processing declared for this provider."})),
         ("additional_speed_tiers", "fast", json!("fast")),
@@ -649,7 +648,14 @@ fn resolve_builtin_metadata_at(slug: &str, stage: LookupStage) -> Option<Resolve
             entry,
         });
     }
-    bundled_template_entry(slug, stage).map(|entry| ResolvedBuiltinMetadata {
+    let mut entry = bundled_template_entry(slug, stage)?;
+    // 与 20-menu.js 的两个内置 Fast 模型一致。旧静态目录没有完整的 priority
+    // 声明，0.178 起即使开关亮着，CLI 也会丢弃该档位。仅补精确匹配的静态
+    // 条目，不污染作为其它模型底板的首条模板，也不改官方实时缓存。
+    if slug.eq_ignore_ascii_case("gpt-5.5") || slug.eq_ignore_ascii_case("gpt-5.4") {
+        apply_model_fast_support(&mut entry, true);
+    }
+    Some(ResolvedBuiltinMetadata {
         slug: slug.to_string(),
         source: "官方内置",
         entry,

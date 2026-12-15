@@ -263,6 +263,8 @@ export function PendingProviderImportDialog({
           <Metric label={t("导入到")} value={toPool ? t("共享供应商") : t("直连模式供应商")} />
           <Metric label="Base URL" value={request.baseUrl || t("未填写")} />
           <Metric label={t("协议")} value={providerImportWireApiLabel(request.wireApi)} />
+          {request.model ? <Metric label={t("默认模型")} value={request.model} /> : null}
+          {request.modelList ? <Metric label={t("模型列表")} value={request.modelList.split(/\r?\n/).filter(Boolean).join(", ")} /> : null}
           {toPool ? null : <Metric label={t("模式")} value={providerImportRelayModeLabel(request.relayMode)} />}
           <Metric label="API Key" value={maskSecret(request.apiKey)} />
         </div>
@@ -274,13 +276,13 @@ export function PendingProviderImportDialog({
         <div className="hint-line" role="note">
           {t("安全提示：网页链接中的自定义 config.toml 和 auth.json 不会执行；管理工具只会使用上方字段生成受管配置。")}
         </div>
-        <Toolbar>
+        <div className="app-dialog-actions">
+          <Button onClick={onDismiss} variant="secondary">{t("取消")}</Button>
           <Button onClick={onConfirm}>
             <Download className="h-4 w-4" />
             {t("确认导入")}
           </Button>
-          <Button onClick={onDismiss} variant="secondary">{t("取消")}</Button>
-        </Toolbar>
+        </div>
       </div>
     </div>
   );
@@ -351,6 +353,9 @@ function providerImportWireApiLabel(value: string): string {
   }
   if (normalized === "anthropic" || normalized === "anthropic_messages" || normalized === "anthropic-messages" || normalized === "messages") {
     return "Anthropic Messages";
+  }
+  if (normalized === "gemini" || normalized === "google" || normalized === "google_gemini" || normalized === "google-gemini") {
+    return "Gemini";
   }
   return "Responses";
 }

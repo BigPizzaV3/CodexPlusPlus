@@ -846,11 +846,17 @@ pub async fn handle_bridge_request(
         // 会话维护（Codex 设置页「会话」分组）：会改会话库，只给内置页面用，不在拓展白名单里。
         "/session-index/repair" => ctx.data.repair_session_index().await,
         "/session-index/report" => ctx.data.session_index_repair_report().await,
-        "/export-markdown" => result_value(
-            ctx.data
-                .export_markdown(session_from_payload(&payload))
-                .await,
-        ),
+        "/export-markdown" => {
+            let session = session_from_payload(&payload);
+            // 旧调用方不传主机。显式归属不明或远端的请求不能按同名 ID 查本机库。
+            if (payload.get("host_id").is_some() || payload.get("hostId").is_some())
+                && session.host_id.as_deref() != Some("local")
+            {
+                Err(anyhow::anyhow!("本地导出仅支持本机会话"))
+            } else {
+                result_value(ctx.data.export_markdown(session).await)
+            }
+        }
         "/thread-usage-history" => {
             ctx.data
                 .thread_usage_history(session_from_payload(&payload))

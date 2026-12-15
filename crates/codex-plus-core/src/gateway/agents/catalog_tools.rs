@@ -274,6 +274,23 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         let doc = set.yaml(&credentials)?;
         // 只认 version 1 的布局，别的交给 dsh 自己迁移
         if doc.scalar("version").as_deref() == Some("1") {
+            // yaml_set_child 只会合并块状映射。流式映射的左花括号也可能在注释后的下一行。
+            if let Some(block) = doc.block("refs") {
+                let mut lines = block.lines();
+                let inline = line_value(lines.next().unwrap_or_default());
+                let first = if inline.is_empty() {
+                    lines
+                        .find(|line| is_content(line))
+                        .unwrap_or_default()
+                        .trim_start()
+                } else {
+                    inline.as_str()
+                };
+                // 仅同一行的空映射可直接替换。锚点、别名和标签也可能指向流式映射。
+                if inline != "{}" && first.starts_with(['{', '&', '*', '!']) {
+                    bail!(".credentials.yaml 的 refs 无法安全合并，请先改为按行展开的普通映射再接入 dsh");
+                }
+            }
             yaml_set_child(doc, "refs", DSH_KEY_ENV, Some(&json!(wiring.token)));
         }
     }
@@ -2508,6 +2525,48 @@ mod tests {
             files[".config/goose/config.yaml"],
             "GOOSE_PROVIDER: \"codexplus\"\nGOOSE_MODEL: \"ds/deepseek-chat\"\n"
         );
+    }
+
+    #[test]
+    fn dsh_rejects_flow_refs_without_changing_credentials() {
+        for refs in [
+            "refs:\n  {\n    other: keep\n  }\n",
+            "refs: # existing\n  # comment\n\n  {other: keep}\n",
+            "refs: {\n  other: keep\n}\n",
+            "refs: {other: keep}\n",
+            "refs:\r\n  # comment\r\n  {other: keep}\r\n",
+            "refs: &existing {other: keep}\n",
+            "refs:\n  !!map {other: keep}\n",
+            "existing: &existing {other: keep}\nrefs: *existing\n",
+        ] {
+            let home = Home::new();
+            let original = format!("version: 1\n{refs}");
+            let path = home.put(".dsh/.credentials.yaml", &original);
+            let mut set = FileSet::new();
+            let err = write_dsh(&home.env, &wiring(DSH.id), &mut set).unwrap_err();
+            assert!(err.to_string().contains("refs"));
+            assert_eq!(set.yaml(&path).unwrap().render(), original);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn dsh_merges_empty_and_block_refs_only_for_v1() {
+        let path = ".dsh/.credentials.yaml";
+        for (refs, sibling) in [("refs: {}\n", ""), ("refs:\n  other: keep\n", "  other: keep\n")] {
+            let home = Home::new();
+            home.put(path, &format!("version: 1\n{refs}"));
+            let files = home.connect(&DSH);
+            assert_eq!(
+                files[path],
+                format!("version: 1\nrefs:\n  CODEXPLUS_GATEWAY_KEY: \"cpx-gw-test\"\n{sibling}")
+            );
+            home.put(path, &files[path]);
+            assert!(!home.connect(&DSH).contains_key(path));
+        }
+        let home = Home::new();
+        home.put(path, "version: 2\nrefs: {other: keep}\n");
+        assert!(!home.connect(&DSH).contains_key(path));
     }
 
     #[test]

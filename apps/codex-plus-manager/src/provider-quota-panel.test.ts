@@ -20,7 +20,7 @@ function harness() {
         const index = cursor++;
         if (!(index in hooks)) hooks[index] = typeof initial === "function" ? initial() : initial;
         return [hooks[index], (value: any) => { hooks[index] = typeof value === "function" ? value(hooks[index]) : value; }];
-      }, useEffect: () => {},
+      }, useEffect: () => {}, useId: () => "quota-tooltip",
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "@tauri-apps/api/core": { invoke: () => assert.fail("collapsed quota details must not read history") },
@@ -33,7 +33,7 @@ function harness() {
     "./ProviderQuotaPanel.css": {},
   };
   const exports: Record<string, any> = {};
-  vm.runInNewContext(ts.transpileModule(readFileSync(new URL("./ProviderQuotaPanel.tsx", import.meta.url), "utf8"), {
+  vm.runInNewContext(ts.transpileModule(readFileSync(new URL("./ProviderQuotaPanel.tsx", import.meta.url), "utf8") + "\nexport { QuotaChart };", {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText, { exports, require: (name: string) => { assert.ok(name in modules, `unexpected import ${name}`); return modules[name]; } });
   return { render: (name: string, props: unknown) => { cursor = 0; return exports[name](props) as Element; } };
@@ -80,4 +80,17 @@ test("供应商详情按实际时长显示窗口，用量页日历由账号卡�
   assert.doesNotMatch(usage, /QuotaCalendar/);
   const panel = readFileSync(new URL("./ProviderQuotaPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /<QuotaCalendar\s[^>]+entry=\{entry\}\s+minutes=\{calendarWindow.minutes\}/);
+});
+
+test("美元折算只显示当前且未过期的额度采样", () => {
+  const entry = account();
+  const now = entry.quota!.updatedAtMs;
+  const values = [{ windowMinutes: 300, toMs: now, usedPercent: 0, deltaPercent: 10,
+    observedCostUsd: 5, equivalentFullUsd: 50, remainingUsd: 50, requestCount: 5, confidence: "medium", note: "参考" }];
+  const ui = harness();
+  const render = (at: number) => text(ui.render("QuotaChart", { entry, windows: entry.quota!.windows, history: [], values, now: at }));
+  assert.match(render(now), /剩余约 \$50/);
+  assert.doesNotMatch(render(now + 3_600_000), /剩余约 \$/);
+  values[0].toMs -= 1;
+  assert.doesNotMatch(render(now), /剩余约 \$/);
 });

@@ -375,16 +375,16 @@
         flex: 0 0 auto;
       }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon {
-        width: 20px;
-        height: 20px;
-        flex: 0 0 20px;
+        width: var(--icon-leading-size, 16px);
+        height: var(--icon-leading-size, 16px);
+        flex: 0 0 var(--icon-leading-size, 16px);
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
-      #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon svg {
-        width: 19px;
-        height: 19px;
+      #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon :is(svg, .codex-plus-ext-icon) {
+        width: 100%;
+        height: 100%;
         display: block;
       }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status {
@@ -2239,6 +2239,16 @@
       .codex-plus-remote-page .codex-plus-row > :not(:first-child) { max-width: 60%; }
       .codex-plus-remote-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
       .codex-plus-remote-controls .codex-plus-action-button { padding: 0 12px; white-space: nowrap; }
+      .codex-plus-remote-page .codex-plus-remote-controls:has([data-codex-remote-action="openBrowser"]) { flex-shrink: 0; }
+      /* 配对权限和生成按钮放在同一操作区，不让说明文字挤成窄列。 */
+      .codex-plus-remote-page .codex-plus-settings [data-codex-remote-pair-row] {
+        flex-direction: column; align-items: stretch; gap: 12px;
+      }
+      .codex-plus-remote-page .codex-plus-settings [data-codex-remote-pair-row] > .codex-plus-remote-controls {
+        max-width: 100%; justify-content: space-between;
+      }
+      .codex-plus-remote-page .codex-plus-remote-segmented { max-width: 100%; flex-wrap: wrap; }
+      .codex-plus-remote-page .codex-plus-remote-segmented button { flex: 1 0 auto; }
       .codex-plus-remote-banner { margin: -24px 0 24px; padding: 8px 12px; border-radius: 8px; font-size: 13px; line-height: 18px;
         background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover)); color: var(--codex-plus-text-secondary); }
       .codex-plus-remote-banner[data-tone="warn"] { color: var(--codex-plus-warning); }

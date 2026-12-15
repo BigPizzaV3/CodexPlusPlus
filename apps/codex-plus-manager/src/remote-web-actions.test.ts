@@ -433,3 +433,11 @@ test("推理强度滑块 Max/Persistent 档位判定与 Fast 模式切换逻辑�
   assert.equal(ps.nextServiceTierForModel({ serviceTiers: [{ id: "fast" }, { id: "ultrafast" }] }, "fast"), "ultrafast");
   assert.equal(ps.nextServiceTierForModel({ serviceTiers: [{ id: "fast" }, { id: "ultrafast" }] }, "ultrafast"), null);
 });
+
+test("手机模型入口只能在有列表时展开，推理强度档位可直接触控且有选中态", () => {
+  const slider = section("function createPowerSlider(", "const syncMeta =");
+  assert.match(slider, /if \(onOpenModelList\)[\s\S]+aria-haspopup[\s\S]+viewToggle\.disabled = true/);
+  assert.match(slider, /btn\.onclick = \(\) => commitIndex\(idx\)/);
+  assert.match(html, /\.ps-legend button \{[^}]*min-height: 38px/);
+  assert.match(script, /btn\.setAttribute\("aria-pressed", String\(i === previewIdx\)\)/);
+});

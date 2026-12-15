@@ -553,6 +553,7 @@ function AgentDetail({
   /** 去对应 Agent 的供应商页管理（弹窗里是关掉弹窗再去）。 */
   onManage: (agent?: string) => void;
 }) {
+  const { openImageSettings } = useContext(GatewayNavContext);
   // 「Agent 接入」页里 Claude Desktop 的绑定 id 是 `claude-desktop`；`claude` 是 Claude Code（命令行），
   // 两行都要能展开档位，但只有前者有本地启动器。
   const isClaude = agent.agent === "claude" || agent.agent === "claude-desktop";
@@ -791,6 +792,11 @@ function AgentDetail({
               pinProvider
               value={draft.memoryConsolidationModel}
             />
+          </SetLine>
+        ) : null}
+        {agent.agent === "codex" && openImageSettings ? (
+          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
+            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
           </SetLine>
         ) : null}
         <SetLine hint={t("池里没有的模型名怎么处理")} title={t("未知模型名")}>

@@ -176,6 +176,11 @@ export function ProviderTestDialog({
                 <div><dt>{t("模型")}</dt><dd className="pt-mono">{result.model}</dd></div>
                 {usedKey ? <div><dt>Key</dt><dd className="pt-mono">{usedKey}</dd></div> : null}
               </dl>
+              {hints.length ? (
+                <ul className="pt-hints">
+                  {hints.map((hint) => <li key={hint.text}>{hint.args.length ? tf(hint.text, hint.args) : t(hint.text)}</li>)}
+                </ul>
+              ) : null}
               {result.ok ? (
                 result.reply ? (
                   <div className="pt-block">
@@ -185,21 +190,12 @@ export function ProviderTestDialog({
                 ) : (
                   <p className="pf-note">{t("上游没有返回文字（输出额度可能都用在思考上了），但请求本身是通的。")}</p>
                 )
-              ) : (
-                <>
-                  {hints.length ? (
-                    <ul className="pt-hints">
-                      {hints.map((hint) => <li key={hint.text}>{hint.args.length ? tf(hint.text, hint.args) : t(hint.text)}</li>)}
-                    </ul>
-                  ) : null}
-                  {result.error ? (
-                    <div className="pt-block">
-                      <span>{t("错误原文")}</span>
-                      <pre className="pt-text pt-error">{result.error}</pre>
-                    </div>
-                  ) : null}
-                </>
-              )}
+              ) : result.error ? (
+                <div className="pt-block">
+                  <span>{t("错误原文")}</span>
+                  <pre className="pt-text pt-error">{result.error}</pre>
+                </div>
+              ) : null}
             </section>
           ) : null}
         </div>

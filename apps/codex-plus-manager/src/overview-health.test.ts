@@ -26,6 +26,28 @@ test("本地服务可运行而无需转换协议，未启动的调试器不报�
   assert.deepEqual(titles, ["协议转换", "调试连接状态"]);
 });
 
+test("超时预设只在主动选择后调整三项时间，保留重试策略与其他自定义值", () => {
+  const form = { upstreamStreamHeaderTimeoutSecs: 0, upstreamConnectTimeoutSecs: 0,
+    upstreamStreamIdleTimeoutSecs: 480, protocolProxyAutoRetryMaxAttempts: 7, helperMaxRequestBodyMib: 128 };
+  const changes: unknown[] = [];
+  const render = (draft: unknown) => ui.mount(ui.SharedServiceSettings, {
+    overview, form: draft, onFormChange: (next: unknown) => changes.push(next),
+  })();
+  const preset = (draft: unknown) => find(render(draft), p => p.ariaLabel === "超时预设").props;
+  const initial = preset(form);
+  assert.equal(initial.value, "custom");
+  initial.onChange("custom");
+  assert.deepEqual(changes, []);
+  initial.onChange("slow");
+  assert.deepEqual(changes[0], { ...form, upstreamStreamHeaderTimeoutSecs: 600,
+    upstreamConnectTimeoutSecs: 15, upstreamStreamIdleTimeoutSecs: 600 });
+  assert.equal(preset(changes[0]).value, "slow");
+  preset(changes[0]).onChange("default");
+  assert.deepEqual(changes[1], { ...form, upstreamStreamHeaderTimeoutSecs: null,
+    upstreamConnectTimeoutSecs: 5, upstreamStreamIdleTimeoutSecs: 300 });
+  assert.equal(preset(changes[1]).value, "default");
+});
+
 test("仅在检测到未挂载的桌面时提供重启操作", () => {
   for (const unattached of [true, false]) {
     const items = ui.healthItems({ ...overview, runtime_health: {

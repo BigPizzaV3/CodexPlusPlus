@@ -35,6 +35,7 @@ function mount(agent: string, codexRun?: object, status = {}) {
   const modules: Record<string, unknown> = {
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     react: {
+      useContext: () => ({ openImageSettings: () => calls.push(["openImageSettings"]) }),
       useState(initial: any) {
         const index = cursor++;
         if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
@@ -177,4 +178,16 @@ test("详情保留原生折叠，窄窗允许换行，路径可收缩而标签�
   assert.equal(value(".gw-agent .gw-detail-row.gw-detail-foot", "grid-template-columns"), "minmax(0, 1fr) auto");
   assert.equal(value(".gw-agent > .gw-agent-row.cx-row", "flex-wrap", "(max-width: 860px)"), "wrap");
   assert.equal(value(".gw-agent-row .gw-picker-button > .gw-picker-label", "flex"), "none");
+});
+
+
+test("仅 Codex 详情提供直达生图设置的按钮，不会顺带切换模型", () => {
+  for (const agent of ["codex", "grok"]) {
+    const { row, components, calls } = mount(agent);
+    const detail = components.AgentDetail(one(row, components.AgentDetail));
+    const open = elements(detail).find(({ props }) => props.children === "打开生图设置");
+    assert.equal(Boolean(open), agent === "codex");
+    open?.props.onClick();
+    assert.deepEqual(calls, agent === "codex" ? [["openImageSettings"]] : []);
+  }
 });
