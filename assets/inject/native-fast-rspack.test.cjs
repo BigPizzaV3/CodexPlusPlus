@@ -47,6 +47,20 @@ const interactivePrepFixtures = () => providerAwareFixtures().map(({ key, source
     : source,
 }));
 
+// 26.1212+ 结构：UI 将 authMethod 校验抽为独立辅助函数并经 React Compiler 槽位缓存，
+// Request 改为直接成员调用（无 `(0, n.fn)` 逗号包装）。
+const cachedHelperFixtures = () => [
+  {
+    key: "UI",
+    source: 'UI(e,t,n){function isOfficial(a){return"chatgpt"===a||"personalAccessToken"===a||"amazonBedrock"===a}let cache=[];function access(arg){let cached,query,allowed,fallback="local",host=arg?.hostId??fallback,identity=n.account(host),auth=identity?.authMethod;cache[0]!==auth?(cached=isOfficial(auth),cache[0]=auth,cache[1]=cached):cached=cache[1];let ok=cached,method=identity?.authMethod??null;cache[2]!==host||cache[3]!==method?(query={authMethod:method,hostId:host},cache[2]=host,cache[3]=method,cache[4]=query):query=cache[4];return{serviceTierAccess:ok?{fast:true}:null}}e.exports=access;e.exports.isOfficial=isOfficial}',
+  },
+  {
+    key: "Request",
+    source: 'function(e,t,n){const access=async function(scope,host){let auth=await n.auth(scope,host);if("chatgpt"!==auth&&"personalAccessToken"!==auth&&"amazonBedrock"!==auth)return null;let requirements=await n.requirements(scope,host,{priority:"critical"});return scope.query.setData(n.key,{authMethod:auth,hostId:host},requirements),n.parse(requirements)};e.exports=access}',
+  },
+  interactivePrepFixtures()[2],
+];
+
 function load(source, window, dependency) {
   const factory = source.startsWith("function(")
     ? vm.runInNewContext(`(${source})`, { window })
@@ -148,7 +162,7 @@ test("Rspack rejects invalid, shadowed and already patched factories", () => {
   }
 });
 
-for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures], ["interactive-prep", interactivePrepFixtures]]) {
+for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures], ["interactive-prep", interactivePrepFixtures], ["cached-helper-26.1212", cachedHelperFixtures]]) {
   test(`Rspack ${shape} UI and request access preserve auth, host and opt-in boundaries`, async () => {
     const factories = rspack.planFactories(makeFixtures()).factories;
     for (const enabled of [true, false]) for (const localApi of [true, false]) {
@@ -582,4 +596,58 @@ test("Rspack prepare preserves gate match counts on incomplete-gates and ambiguo
     "queue-default-access": 1,
     "queue-explicit-access": 0,
   });
+});
+
+test("Rspack 26.1212 cached helper ui-access and direct-call request-access preserve host/runtime boundaries (#3741)", async () => {
+  const plan = rspack.planFactories(cachedHelperFixtures());
+  assert.equal(plan.ok, true, JSON.stringify(plan.diagnostics));
+  assert.deepEqual(plan.diagnostics.matches, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 1,
+  });
+  for (const factory of plan.factories) {
+    new vm.Script(factory.source.startsWith("function(") ? `(${factory.source})` : `({${factory.source}})`);
+  }
+
+  // 验证 React Compiler 槽位按 authMethod 单键缓存时，同实例从 remote 切回 local 仍能实时放行，
+  // 且动态关闭 runtime 开关后立即收紧；原始导出的 isOfficial 辅助函数本身不被改写。
+  const window = context(true, false);
+  const ui = load(plan.factories.find(f => f.key === "UI").source, window, {
+    account: () => ({ authMethod: "apiKey" }),
+  });
+  assert.equal(ui.isOfficial("apiKey"), false);
+  assert.equal(ui.isOfficial("chatgpt"), true);
+  assert.equal(ui({ hostId: "remote" }).serviceTierAccess, null);
+  assert.deepEqual({ ...ui({ hostId: "local" }).serviceTierAccess }, { fast: true });
+  window.__codexPlusNativeFastUnlock.runtime.update({ enhancementsEnabled: false, codexAppNativeFastUnlock: true });
+  assert.equal(ui({ hostId: "local" }).serviceTierAccess, null);
+
+  // 新旧 UI 或 Request 同时出现时必须判为 ambiguous-gates。
+  const duplicateUi = [...cachedHelperFixtures(), { key: "LegacyUI", source: fixtures()[0].source.replace(/^UI/, "LegacyUI") }];
+  const duplicateUiPlan = rspack.planFactories(duplicateUi);
+  assert.equal(duplicateUiPlan.ok, false);
+  assert.equal(duplicateUiPlan.diagnostics.reason, "ambiguous-gates");
+  assert.equal(duplicateUiPlan.diagnostics.matches["ui-access"], 2);
+
+  const duplicateReq = [...cachedHelperFixtures(), { key: "LegacyReq", source: fixtures()[1].source.replace(/^Request/, "LegacyReq") }];
+  const duplicateReqPlan = rspack.planFactories(duplicateReq);
+  assert.equal(duplicateReqPlan.ok, false);
+  assert.equal(duplicateReqPlan.diagnostics.reason, "ambiguous-gates");
+  assert.equal(duplicateReqPlan.diagnostics.matches["request-access"], 2);
+
+  // 辅助函数名不匹配或缓存槽位被改写时安全拒绝。
+  for (const [before, after] of [
+    ["cached=isOfficial(auth)", "cached=otherHelper(auth)"],
+    ['return"chatgpt"===a||"personalAccessToken"===a', 'return"other"===a||"personalAccessToken"===a'],
+    ["let ok=cached", "let ok=otherVar"],
+  ]) {
+    const mutated = cachedHelperFixtures();
+    mutated[0].source = mutated[0].source.replace(before, after);
+    const failed = rspack.planFactories(mutated);
+    assert.equal(failed.ok, false, before);
+    assert.equal(failed.diagnostics.reason, "incomplete-gates", before);
+    assert.equal(failed.diagnostics.matches["ui-access"], 0, before);
+  }
 });
