@@ -9,7 +9,7 @@ import { ArrowDownAZ, ArrowDownUp, ArrowDownZA, BookOpen, ChevronDown, ChevronsD
 import { t, tf } from "./i18n";
 import { appConfirm, appPrompt } from "./app-dialog";
 import { matchesManagementQuery, skillRepoKey } from "./management-model";
-import { hasSkillUpdate, mergeScopedSkill, mergeSkillCatalog, skillAttention, type SkillCatalog } from "./skill-catalog";
+import { hasSkillUpdate, mergeScopedSkill, mergeSkillCatalog, skillAttention, skillUpdateRoute, type SkillCatalog } from "./skill-catalog";
 import { AgentColumnScroll, useAgentColumns } from "./AgentColumnSettings";
 import { AgentToggle, Menu, MenuItem, PageButton as Button, PageHeader } from "./ManagementPages";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxRow, CxStatusIcon, CxToolbar } from "./cx-layout";
@@ -17,11 +17,11 @@ import { AgentGlyph } from "./hub-shared";
 import type { ManagementAgent } from "./agent-columns";
 import "./ManagementPages.css";
 import { aggregateSkillGroupItems, applySkillBundleGroups, customSkillGroupKey, groupSkills, legacySkillCustomGroupName, migrateSkillGroupAssignments, migrateSkillInstanceAssignments, moveSkillGroup, nextSkillGroupSortDirection, readSkillGroupStorage, skillBundleExportGroups, skillBundleSelections, skillGroupAssignment, skillGroupIdentityKey, skillIdentityKey, sortSkillGroupKeys, sortSkillGroupsByName, type SkillGroup, type SkillGroupSortDirection } from "./skill-groups";
-import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry, type PendingSkillBatchOperation } from "./skill-agent-batch";
+import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry, type PendingSkillBatchOperation, type SkillUpdateTarget } from "./skill-agent-batch";
 import { SkillSourceMatchDrawer, type SourceSelection } from "./SkillSourceMatchDrawer";
 import { SkillDuplicatesDrawer } from "./SkillDuplicatesDrawer";
 import { SkillBundleExportDrawer } from "./SkillBundleExportDrawer";
-import { SkillInPlaceUpdateDrawer } from "./SkillInPlaceUpdateDrawer";
+import { SkillInPlaceUpdateDrawer, type SkillUpdatePreview } from "./SkillInPlaceUpdateDrawer";
 import { SkillVersionPicker, type VersionTask } from "./SkillVersionPicker";
 import { ok, sourceLabel, SkillBackupsDrawer, SkillDetailDrawer, SkillRepoDrawer, type DetailTab, type Notify, type Repo, type RepoInspection, type Result, type Skill, type SkillBackup, type SkillBundleImportResult, type SkillMatchContext, type SkillPayload, type SourceApplyResult } from "./SkillDrawers";
 
@@ -95,6 +95,11 @@ function GroupAgentSelect({ group, agent, busy, operations, count, prepareSkill,
 const SKILL_GROUP_PAGE = 50;
 const SYNC_COPIES_HINT = "比较各位置的版本，选择保留哪一份。同步前自动备份。";
 
+function previewTarget(skill: Skill): SkillUpdateTarget {
+  const localPath = skill.updateOwner === "manager" ? skill.managedSourceDir : skill.originalDir || skill.managedSourceDir;
+  return { id: skill.id, repoKey: skill.repoKey, localPath: localPath! };
+}
+
 /** 行里的操作；页面传进来的对象引用不变，行组件只在自己的数据变化时重画。 */
 type SkillRowActions = {
   openDetails: (skill: Skill, locations?: boolean) => void;
@@ -103,7 +108,7 @@ type SkillRowActions = {
   setVersionTask: (task: VersionTask) => void;
   assignGroup: (skill: Skill, group: string) => void;
   install: (skill: Skill) => void;
-  update: (skill: Skill, inPlace: boolean) => void;
+  update: (skill: Skill, preview: boolean) => void;
   toggle: (skill: Skill, agent: string, enabled: boolean) => Promise<void>;
   run: (command: string, args: Record<string, unknown>) => Promise<boolean>;
 };
@@ -118,10 +123,7 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, conflict, guar
   agentColumns: string[]; batchOperations: PendingSkillBatchOperation[]; customGroupNames: string[]; assignment: string;
   agentSkillsDirs?: Record<string, string>; actions: SkillRowActions;
 }) {
-  const inPlaceUpdate = Boolean(s.originalDir && s.updateOwner !== "manager");
-  // 与分组更新（updateTargets）一致：共享位置、未授权渠道的 Skill 后端会拒绝，不显示必然失败的按钮。
-  const managerUpdate = (!s.originalDir && !(s.updateOwner === "" && s.installChannel)) || s.updateOwner === "manager";
-  const canUpdate = inPlaceUpdate || (managerUpdate && !s.locations?.some((location) => location.rootKind === "shared"));
+  const route = skillUpdateRoute(s, guarded);
   const writing = busy || !!update || batchOperations.some(op => op.skillIds.includes(s.id));
   const attention = skillAttention(s, conflict);
   const needsSync = s.managedSourceStatus === "needs-sync";
@@ -146,7 +148,8 @@ function SkillRowView({ skill: s, repo, busy, toggleBusy, update, conflict, guar
     {needsSync && <Button title={syncCopiesHint} disabled={writing} onClick={() => actions.setVersionTask({ id: s.id, mode: "resolve" })}>{t("同步工作副本")}</Button>}
     {update ? <span role="status"><Button disabled onClick={() => {}}>{t(update.command === "local" ? "处理中…" : update.command === "uninstall_skill" ? "卸载排队中" : update.repoKey !== s.repoKey ? "同 ID 操作中" : update.state === "queued" ? "排队中" : update.command === "install_skill" ? "安装中" : "更新中")}</Button></span>
       : !s.installed && !s.bundled ? <Button disabled={guarded || writing} onClick={() => actions.install(s)}>{t("安装")}</Button>
-      : s.installed && s.updateAvailable && !guarded && canUpdate ? <Button disabled={writing} onClick={() => actions.update(s, inPlaceUpdate)}>{t("更新")}</Button> : null}
+      : route === "review" && !needsSync ? <Button onClick={() => actions.openDetails(s, true)}>{t("查看更新")}</Button>
+      : route && route !== "review" ? <Button disabled={writing} onClick={() => actions.update(s, route === "preview")}>{t("更新")}</Button> : null}
     <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
       {agentColumns.map((agent) => {
         const unbound = agent !== "codex" && !agentSkillsDirs?.[agent];
@@ -416,6 +419,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const unverifiedToggles = useRef(new Map<string, boolean>());
   const batchOperations = useSyncExternalStore(skillBatchRegistry.subscribe, skillBatchRegistry.getSnapshot, skillBatchRegistry.getSnapshot);
   const updates = useSyncExternalStore(skillBatchRegistry.subscribeUpdates, skillBatchRegistry.getUpdates, skillBatchRegistry.getUpdates);
+  const reviews = useSyncExternalStore(skillBatchRegistry.subscribeReviews, skillBatchRegistry.getReviews, skillBatchRegistry.getReviews);
   const updateFailures = useSyncExternalStore(skillBatchRegistry.subscribeFailures, skillBatchRegistry.getFailures, skillBatchRegistry.getFailures);
   const [repoOpen, setRepoOpen] = useState(false);
   const [detail, setDetail] = useState<Skill | null>(null);
@@ -427,7 +431,7 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const [backupsOpen, setBackupsOpen] = useState(false);
   const [bundleExportOpen, setBundleExportOpen] = useState(false);
-  const [updateTarget, setUpdateTarget] = useState<{ id: string; repoKey: string; localPath?: string } | null>(null);
+  const [updateTarget, setUpdateTarget] = useState<SkillUpdateTarget | null>(null);
   const [repoSelection, setRepoSelection] = useState<string | null>(null);
   const { columns: agentColumns, button: agentSettings } = useAgentColumns("skills", managementAgents, connected, !data,
     next => { onManagementAgentsChange(next); void reloadLocal(); });
@@ -494,13 +498,32 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
       else setBusy(false);
     }
   };
-  const queueUpdate = (command: "install_skill" | "update_skill", args: { repoKey: string; id: string }) => {
+  const queueUpdate = (command: "install_skill" | "update_skill", args: SkillUpdateTarget,
+    preview?: { request?: Promise<SkillUpdatePreview>; reviewed?: boolean }) => {
     return skillBatchRegistry.enqueueUpdate(args.id, command, async () => {
       let outcome: { success: boolean; message: string };
       try {
-        if (command === "update_skill") {
+        let execute: { previewId: string; allowLocalChanges: boolean } | undefined;
+        if (preview) {
+          const result = await (preview.request ?? invoke<SkillUpdatePreview>("preview_skill_in_place_update", { ...args, localPath: args.localPath || null }));
+          if (!ok(result)) throw new Error(result.message);
+          const reason = result.conflicts[0] || (result.localChanges ? t("本地文件已修改")
+            : !result.currentHash ? t("未记录更新基线") : result.localOnlyFiles?.length ? t("含本地独有文件") : "");
+          if (result.identical || result.conflicts.length || !preview.reviewed && reason) {
+            await invoke("discard_skill_in_place_update_preview", { previewId: result.previewId });
+            if (!result.identical || result.conflicts.length) {
+              skillBatchRegistry.setReview(args, { ...args, reason, selectLocation: !!result.conflicts.length });
+              if (!skillPageCache.mounted) void notify("Skills", `${args.id} · ${t("更新待确认")}：${reason}`, "pending");
+            } else {
+              skillBatchRegistry.setReview(args);
+              void notify("Skills", `${args.id} · ${t("本地文件与仓库一致，无需更新。")}`, "ok");
+            }
+            return;
+          }
+          execute = { previewId: result.previewId, allowLocalChanges: !!preview.reviewed && result.localChanges };
+        } else if (command === "update_skill") {
           const checkRequest = ++dataRequest.current;
-          const current = await invoke<SkillPayload>("list_installed_skills");
+          const current = await invoke<SkillPayload>("list_installed_skills", { id: args.id });
           if (!current.inventoryOk) throw new Error(current.message);
           const installed = current.skills.filter((skill) => skill.id === args.id && skill.installed && !skill.bundled);
           if (installed.length !== 1 || installed[0].conflict) {
@@ -513,9 +536,11 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
           }
         }
         const request = ++dataRequest.current;
-        const result = await invoke<SkillPayload>(command, args);
+        scopedRequests.current.set(args.id, request);
+        const result = execute ? await invoke<SkillPayload>("execute_skill_in_place_update", { ...execute, scoped: true }) : await invoke<SkillPayload>(command, { ...args, scoped: true });
         applyCurrentPayload(request, result);
         outcome = { success: ok(result), message: result.message };
+        if (outcome.success) skillBatchRegistry.setReview(args);
       } catch (error) {
         outcome = { success: false, message: String(error) };
       } finally {
@@ -529,7 +554,15 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
   };
   const queueGroupUpdates = (skills: Skill[]) => {
     let skipped = 0;
-    for (const skill of skills) if (!queueUpdate("update_skill", { repoKey: skill.repoKey, id: skill.id })) skipped++;
+    for (const skill of skills) {
+      const route = skillUpdateRoute(skill, guardedIds.has(skill.id));
+      const target = { id: skill.id, repoKey: skill.repoKey };
+      if (route === "review") {
+        skillBatchRegistry.setReview(target, { ...target, selectLocation: true, reason: t("请按安装位置管理") });
+      } else if (route === "preview") {
+        if (!queueUpdate("update_skill", previewTarget(skill), {})) skipped++;
+      } else if (route === "manager" && !queueUpdate("update_skill", target)) skipped++;
+    }
     if (skipped) void notify("Skills", tf("跳过 {0} 个已在操作中的 Skill", [skipped]), "ok");
   };
   const runBatch = async (items: Skill[], agent: string, enabled: boolean, groupKey?: string) => {
@@ -640,11 +673,15 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
           return result;
         } finally { skillBatchRegistry.notifySettled(batchOwner.current); }
       });
-      if (!ok(result)) await notify("Skills", result.message, "failed");
-      return ok(result);
+      if (!ok(result)) { await notify("Skills", result.message, "failed"); return null; }
+      const saved = result.repos.find(item => skillRepoKey(item) === skillRepoKey(repo))
+        || result.repos.find(item => item.owner === repo.owner && item.name === repo.name && item.subdir === repo.subdir
+          && item.branch === (repo.branch === "main" ? "master" : "main"));
+      if (!saved) throw new Error(t("仓库未添加，请检查地址和网络。"));
+      return saved;
     } catch (error) {
       await notify("Skills", String(error), "failed");
-      return false;
+      return null;
     } finally {
       setBusy(false);
     }
@@ -729,16 +766,6 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     const result = await invoke<RepoInspection>("inspect_skill_repo", { repo });
     if (ok(result)) await reloadLocal();
     return result;
-  };
-  const addMatchingRepo = async (repo: Repo) => {
-    try {
-      const result = await inspectRepo(repo);
-      if (!ok(result)) { await notify("Skills", result.message, "failed"); return null; }
-      return await saveRepo(result.repo) ? result.repo : null;
-    } catch (error) {
-      await notify("Skills", String(error), "failed");
-      return null;
-    }
   };
   const applySourceMatches = async (selections: SourceSelection[]): Promise<Result> => {
     setBusy(true);
@@ -938,8 +965,8 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
     assignGroup: assignSkillGroup,
     toggle: (skill, agent, enabled) => runBatch([skill], agent, enabled),
     install: (skill) => { queueUpdate("install_skill", { repoKey: skill.repoKey, id: skill.id }); },
-    update: (skill, inPlace) => {
-      if (inPlace) setUpdateTarget({ id: skill.id, repoKey: skill.repoKey, localPath: skill.originalDir || undefined });
+    update: (skill, preview) => {
+      if (preview) setUpdateTarget(previewTarget(skill));
       else queueUpdate("update_skill", { repoKey: skill.repoKey, id: skill.id });
     },
     run,
@@ -1022,6 +1049,21 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
             onClick={() => setGroupExpanded(new Map(allGroups.map((group) => [group.key, true])))}><ChevronsDown size={16}/></button>
         </> : null}
       </>} />
+    {reviews.length > 0 && <CxBanner tone="warn" icon={<CloudDownload />} title={<span role="status">{tf("{0} 项更新待确认", [reviews.length])}</span>}
+      detail={<span className="cx-skill-failures">{reviews.map(item => {
+        const skill = knownSkills.find(s => s.installed && s.id === item.id && (s.repoKey === item.repoKey || s.locations?.some(loc => loc.repoKey === item.repoKey)))
+          ?? knownSkills.find(s => s.installed && s.id === item.id);
+        return <span className="cx-skill-review" key={JSON.stringify([item.id, item.repoKey, item.localPath])}>
+          <button type="button" className="cx-secondary" disabled={!skill || skillBatchRegistry.isWriting(item.id)}
+            title={item.localPath || item.repoKey} onClick={() => {
+              if (item.selectLocation) openDetails(skill!, true);
+              else setUpdateTarget(item);
+            }}>{item.id} · {t("查看更新")}</button>
+          <span>{item.reason}</span>
+          <button type="button" className="mg-icon-button" title={t("忽略本次提醒")} aria-label={`${item.id} · ${t("忽略本次提醒")}`}
+            onClick={() => skillBatchRegistry.setReview(item)}><X size={14}/></button>
+        </span>;
+      })}</span>}/>}
     {updateFailures && <CxBanner tone="warn" icon={<X />} title={<span role="status" aria-live="polite">{tf("{0} 次 Skill 操作失败", [updateFailures.count])}</span>}
       detail={<span className="cx-skill-failures" role="list" tabIndex={0} aria-label={t("失败的 Skill 列表")}>{updateFailures.details.map((detail) => <span role="listitem" key={JSON.stringify([detail.repoKey, detail.id])}><span>{detail.repoKey}</span> · <strong>{detail.id}</strong>{t("：")}{detail.message}</span>)}</span>}>
       <button type="button" className="mg-icon-button" aria-label={t("关闭 Skill 失败摘要")} title={t("关闭 Skill 失败摘要")} onClick={skillBatchRegistry.clearFailures}><X size={16}/></button>
@@ -1038,11 +1080,12 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
         const shownItems = group.items.slice(0, rowLimits[group.key] ?? SKILL_GROUP_PAGE);
         const hiddenRows = group.items.length - shownItems.length;
         const allGroupItems = (tab === "installed" ? allGroups : discoverGroups).find((item) => item.key === group.key)?.items || group.items;
-        const updateTargets = group.items.filter((skill) => skill.installed && !skill.bundled && !guardedIds.has(skill.id) && !skill.conflict
-          && (!skill.originalDir || skill.updateOwner === "manager") && !(skill.updateOwner === "" && skill.installChannel)
-          && !skill.locations?.some((location) => location.rootKind === "shared") && skill.updateAvailable);
+        const attentionCount = group.items.filter(skill => skill.installed && (skillAttention(skill, conflictIds.has(skill.id)) || skillCodexStatusError(skill))).length;
+        const available = group.items.filter(skill => skillUpdateRoute(skill, guardedIds.has(skill.id)));
+        const availableCount = available.length;
+        const updateTargets = available.filter(skill => !skillBatchRegistry.isWriting(skill.id));
         const pendingUpdates = group.items.filter((skill) => skill.installed && !skill.bundled && updates.some((item) => item.command === "update_skill" && item.id === skill.id && item.repoKey === skill.repoKey)).length;
-        const hasUpdates = pendingUpdates > 0 || updateTargets.length > 0;
+        const hasUpdates = pendingUpdates > 0 || availableCount > 0;
         const updateLabel = `${group.label} · ${tf("更新组内可更新 Skill（{0}）", [updateTargets.length])}${pendingUpdates ? ` · ${tf("进行中或排队 {0} 项", [pendingUpdates])}` : ""}`;
         const movable = group.kind === "repo" || group.kind === "custom";
         return <SortableSkillGroup group={group} key={group.key} disabled={!movable || !!query.trim() || busy}>{(handle) => <>
@@ -1050,10 +1093,12 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
             {handle}
             <button type="button" className="cx-skill-group-toggle" aria-expanded={!collapsed} onClick={() => setGroupExpanded((old) => { const next = new Map(old); next.set(group.key, collapsed); return next; })}>
               <ChevronDown size={14} className={collapsed ? "mg-chevron-collapsed" : ""}/><strong title={group.label}>{group.label}</strong><span className="cx-section-count">{group.items.length}</span>
+              {attentionCount > 0 && <CxBadge tone="warn">{tf("{0} 项需留意", [attentionCount])}</CxBadge>}
+              {availableCount > 0 && <CxBadge tone="ok">{tf("{0} 项可更新", [availableCount])}</CxBadge>}
             </button>
             <div className="cx-skill-group-aside">
               {pendingUpdates > 0 && <small role="status">{tf("更新中 · {0}", [pendingUpdates])}</small>}
-              {hasUpdates && <button type="button" className="mg-icon-button" aria-label={updateLabel} title={updateLabel} disabled={busy || !updateTargets.length || pendingUpdates > 0}
+              {hasUpdates && <button type="button" className="mg-icon-button cx-skill-update-group" aria-label={updateLabel} title={updateLabel} disabled={busy || !updateTargets.length}
                 onClick={() => queueGroupUpdates(updateTargets)}><CloudDownload size={15}/></button>}
               <div className="cx-agent-toggles" role="group" aria-label={`${group.label} · ${t("全选")}`}>
                 {agentColumns.map((agent) => <GroupAgentSelect group={group} agent={agent} key={agent}
@@ -1096,16 +1141,22 @@ export function SkillsPage({ notify, managementAgents, onManagementAgentsChange,
       onDeleteBackup={(backup) => void deleteBackup(backup)}
       onUpdate={(repoKey, localPath) => { setUpdateTarget({ id: currentDetail.id, repoKey, localPath }); leaveDetail(); }}
       />}
-    {matchTarget && <SkillSourceMatchDrawer repos={data?.repos || []} id={matchTarget.id} localPath={matchTarget.localPath}
+    {matchTarget && <SkillSourceMatchDrawer repos={data?.repos || []} id={matchTarget.id} localPath={matchTarget.localPath} searchAll={matchTarget.searchAll}
       agentLabel={matchTarget.agentLabel} currentRepoKey={matchTarget.currentRepoKey} currentRepoPath={matchTarget.currentRepoPath}
       localSkillIds={knownSkills.filter((skill) => skill.installed && !skill.bundled
         && (!skill.repoPath || !skill.repoKey.includes("/"))).map((skill) => skill.id)}
-      onClose={() => { setMatchTarget(null); backToDetail(); }} onAddRepo={addMatchingRepo} onApply={applySourceMatches}/>}
+      onClose={() => { setMatchTarget(null); backToDetail(); }} onAddRepo={saveRepo} onApply={applySourceMatches}/>}
     {duplicatesOpen && <SkillDuplicatesDrawer onClose={() => { setDuplicatesOpen(false); backToDetail(); }} onArchive={(previewId, id, kind) => run("archive_skill_duplicate", { previewId, id, kind })}/>}
     {bundleExportOpen && <SkillBundleExportDrawer groups={bundleGroups} busy={busy} onClose={() => setBundleExportOpen(false)} onExport={(selected) => void exportSkillBundle(selected)}/>}
     {backupsOpen && <SkillBackupsDrawer backups={data?.backups || []} busy={busy} onClose={() => setBackupsOpen(false)} onRestore={(backup) => void restoreBackup(backup)} onRestoreTo={openBackup("restore")} onDelete={(backup) => void deleteBackup(backup)} onExport={openBackup("export")}/>}
     {versionTask && <SkillVersionPicker task={versionTask} roots={{ ...(data?.codexSkillsDir && { codex: data.codexSkillsDir }), ...data?.agentSkillsDirs, ...(data?.sharedSkillsDir && { shared: data.sharedSkillsDir }) }} onClose={() => setVersionTask(current => current === versionTask ? null : current)} onRun={(action) => run("manage_skill_version", { action }, versionTask.id)}/>}
-    {updateTarget && <SkillInPlaceUpdateDrawer id={updateTarget.id} repoKey={updateTarget.repoKey} localPath={updateTarget.localPath} onClose={() => { setUpdateTarget(null); backToDetail(); }} onExecute={(previewId) => run("execute_skill_in_place_update", { previewId })}/>}
+    {updateTarget && <SkillInPlaceUpdateDrawer id={updateTarget.id} repoKey={updateTarget.repoKey} localPath={updateTarget.localPath}
+      onClose={() => { setUpdateTarget(null); backToDetail(); }} onQueue={(request, reviewed) => {
+        if (!queueUpdate("update_skill", updateTarget, { request, reviewed })) return false;
+        setUpdateTarget(null);
+        setReturnDetail(null);
+        return true;
+      }}/>}
   </div>;
 }
 

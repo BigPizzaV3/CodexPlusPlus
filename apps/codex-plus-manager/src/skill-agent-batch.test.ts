@@ -25,6 +25,16 @@ test("pending uninstall reserves its ID across observers until released", () => 
   registry.releaseLocal("alpha");
 });
 
+test("resolving a group review keeps reminders for independent locations", () => {
+  const registry = new SkillBatchRegistry();
+  const target = { id: "alpha", repoKey: "demo/repo@main" };
+  for (const localPath of [undefined, "codex/alpha", "claude/alpha"]) {
+    registry.setReview({ ...target, localPath }, { ...target, localPath, reason: "review" });
+  }
+  registry.setReview({ ...target, localPath: "codex/alpha" });
+  assert.deepEqual(registry.getReviews().map(item => item.localPath), ["claude/alpha"]);
+});
+
 test("one queue wave aggregates bounded failure details and exact totals", async () => {
   const registry = new SkillBatchRegistry();
   const reports: Array<{ completed: number; failed: number; details: string[] }> = [];

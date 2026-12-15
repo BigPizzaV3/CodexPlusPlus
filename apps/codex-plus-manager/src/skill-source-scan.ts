@@ -16,6 +16,8 @@ type ScanRequest = (command: string, args: Record<string, unknown>) => Promise<u
 export type SkillSourceScanSnapshot = {
   status: "idle" | "scanning" | "paused" | "complete";
   repos: SkillRepository[];
+  selectedPath?: string;
+  manifest?: boolean;
   currentRepo: string;
   candidates: SkillSourceCandidate[];
   warnings: string[];
@@ -35,7 +37,7 @@ export class SkillSourceScan {
   };
   private listeners = new Set<() => void>();
   private generation = 0;
-  private running = false;
+  private running?: number;
   private evidenceRunning = false;
   private evidenceIds: string[] = [];
   private evidenceProgress = 0;
@@ -62,21 +64,27 @@ export class SkillSourceScan {
       this.restart(repos, localIds);
       return;
     }
-    for (const repo of repos) this.addRepo(repo);
+    if (this.snapshot.selectedPath === undefined) for (const repo of repos) this.addRepo(repo);
   }
 
-  restart(repos: SkillRepository[], localIds: string[]) {
+  restart(repos: SkillRepository[], localIds: string[], selectedPath?: string, manifest = false, justSaved = false) {
+    // 切换指定仓库与全部仓库时不等上一轮的慢请求；旧结果由 generation 丢弃。
+    if (selectedPath !== undefined || this.snapshot.selectedPath !== undefined) this.running = undefined;
     this.generation++;
     this.evidenceIds = [...localIds];
     this.evidenceProgress = 0;
     this.consumed.clear();
     this.publish({
-      status: repos.length || localIds.length ? "scanning" : "complete", repos: [...repos], currentRepo: "",
+      status: repos.length || localIds.length ? "scanning" : "complete", repos: [...repos], selectedPath, manifest, currentRepo: "",
       candidates: [], warnings: [], progress: 0, evidence: [], evidenceErrors: [],
       evidenceScanning: localIds.length > 0,
     });
     this.pumpEvidence();
-    this.pump();
+    this.pump(justSaved);
+  }
+
+  focus(repo?: SkillRepository, path = "", manifest = false, justSaved = false) {
+    this.restart(repo ? [repo] : [], [this.id!], path, manifest, justSaved);
   }
 
   addRepo(repo: SkillRepository) {
@@ -158,14 +166,14 @@ export class SkillSourceScan {
     });
   }
 
-  private pump() {
+  private pump(justSaved = false) {
     if (this.running || this.snapshot.status !== "scanning") return;
     if (this.snapshot.progress >= this.snapshot.repos.length) {
       this.finishIfComplete();
       return;
     }
-    this.running = true;
     const generation = this.generation;
+    this.running = generation;
     void (async () => {
       while (generation === this.generation && this.snapshot.status === "scanning"
         && this.snapshot.progress < this.snapshot.repos.length) {
@@ -174,7 +182,7 @@ export class SkillSourceScan {
         this.publish({ currentRepo: repoKey });
         try {
           const result = await this.request("find_skill_repository_matches", {
-            repoKey, id: this.id || null, localPath: this.localPath || null,
+            repoKey, id: this.id || null, localPath: this.localPath || null, ...(justSaved && { justSaved: true }),
           }) as ScanResult;
           if (generation !== this.generation) return;
           if (result.status !== "ok") this.publish({ warnings: [...this.snapshot.warnings, `${repoKey}：${result.message}`] });
@@ -182,8 +190,12 @@ export class SkillSourceScan {
             const matches = result.matches.map((match) => ({ ...match, previewId: result.previewId, manual: false }));
             const manual = this.id ? (result.manualCandidates || []).filter((match) => match.localId === this.id)
               .map((match) => ({ ...match, previewId: result.previewId, manual: true })) : [];
+            const path = this.snapshot.selectedPath;
+            const options = [...matches, ...manual];
+            const exact = this.snapshot.manifest || options.some((item) => item.repoPath === path);
             this.publish({
-              candidates: [...this.snapshot.candidates, ...[...matches, ...manual]
+              candidates: [...this.snapshot.candidates, ...options
+                .filter((item) => !path || (exact ? item.repoPath === path : item.repoPath.startsWith(`${path}/`)))
                 .filter((candidate) => !this.consumed.has(candidate.localId))],
               warnings: [...this.snapshot.warnings, ...result.warnings],
             });
@@ -196,7 +208,8 @@ export class SkillSourceScan {
       }
       if (generation === this.generation) this.finishIfComplete();
     })().finally(() => {
-      this.running = false;
+      if (this.running !== generation) return;
+      this.running = undefined;
       if (this.snapshot.status === "scanning") this.pump();
     });
   }

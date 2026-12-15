@@ -18,10 +18,10 @@ import { AgentGlyph } from "./hub-shared";
 import "./SkillDetail.css";
 
 export type Result = { status: string; message: string };
-export type Notify = (title: string, message: string, status?: "ok" | "failed") => Promise<void>;
+export type Notify = (title: string, message: string, status?: "ok" | "failed" | "pending") => Promise<void>;
 export type SkillLocation = { manifestPath: string; rootKind: string; managed: boolean; enabled: boolean; statusError?: string | null; originalPath?: string | null; selectable?: boolean;
   associationPath?: string | null; repoKey?: string; repoPath?: string; contentHash?: string; remoteHash?: string; updateAvailable?: boolean; updateOwner?: string };
-export type SkillMatchContext = { agentLabel?: string; currentRepoKey?: string; currentRepoPath?: string };
+export type SkillMatchContext = { agentLabel?: string; currentRepoKey?: string; currentRepoPath?: string; searchAll?: boolean };
 export type Skill = { id: string; name: string; description: string; repoKey: string; repoPath?: string; displayGroupRepoKey?: string | null; installed: boolean; enabled: boolean; bundled: boolean; updateAvailable: boolean;
   contentHash?: string; remoteHash?: string;
   /** 已经启用到哪些 Agent（codex / claude / grok）。 */
@@ -84,7 +84,7 @@ export function SkillRepoUrlInput({ value, onChange, onSubmit, disabled, busy, i
 }
 export function SkillRepoDrawer({ repos, catalog, counts, initialKey, busy, updates, conflictIds, onClose, onSave, onDelete, onInspect, onOpenUrl, onOpenSkill, onRun }: {
   repos: Repo[]; catalog: Skill[]; counts: Record<string, number>; initialKey: string | null; busy: boolean; onClose: () => void;
-  onSave: (repo: Repo, previousKey?: string) => Promise<boolean>; onDelete: (repo: Repo) => void;
+  onSave: (repo: Repo, previousKey?: string) => Promise<Repo | null>; onDelete: (repo: Repo) => void;
   onInspect: (repo: Repo) => Promise<RepoInspection>; onOpenUrl: (url: string) => void;
   conflictIds: Set<string>;
   updates: ReturnType<SkillBatchRegistry["getUpdates"]>; onOpenSkill: (skill: Skill) => void; onRun: (command: "install_skill", args: { repoKey: string; id: string }) => void;
@@ -367,7 +367,7 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
     if (!await confirmUnify(skill.id, versions, single)) return false;
     return onRun({ kind: "unify", id: skill.id, root: single.root, revisions: revisionsOf(versions) });
   };
-  const openOrigin = async (origin: Origin, action: "match" | "update") => {
+  const openOrigin = async (origin: Origin, action: "match" | "search" | "update") => {
     let path = origin.path;
     if (prepareUnified) {
       if (!await resolve() || !active.current) return;
@@ -376,7 +376,7 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
     }
     if (action === "update") onUpdate(origin.repoKey, path);
     else onMatch(path, { agentLabel: origin.roots.map(versionLabel).join(" / ") || versionLabel("source"),
-      currentRepoKey: origin.repoKey, currentRepoPath: origin.repoPath });
+      currentRepoKey: origin.repoKey, currentRepoPath: origin.repoPath, ...(action === "search" && { searchAll: true }) });
   };
   const tabs = [
     { id: "versions", label: t("本地版本"), count: verifying ? null : locations.length, icon: <HardDrive size={16}/> },
@@ -497,6 +497,7 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
               <div className="sk-actions">
                 {repo && <Button primary disabled={sourceLocked} onClick={() => void openOrigin(source, "update")}>
                   <CloudDownload size={15}/>{t(source.available ? "预览更新" : "检查更新")}</Button>}
+                <Button primary={!repo} disabled={sourceLocked} onClick={() => void openOrigin(source, "search")}><Search size={14}/>{t("查询匹配仓库")}</Button>
                 <Button disabled={sourceLocked} title={matchLabel} aria-label={matchLabel} onClick={() => void openOrigin(source, "match")}><Edit3 size={14}/>{matchLabel}</Button>
               </div>
             </article>;

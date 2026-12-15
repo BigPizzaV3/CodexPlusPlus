@@ -83,3 +83,12 @@ export function skillAttention(skill: Skill, conflict: boolean) {
 export function hasSkillUpdate(skill: Skill) {
   return skill.updateAvailable || Boolean(skill.locations?.some(location => location.updateAvailable));
 }
+
+// 行操作和分组操作使用同一条路径；多来源不可按 ID 猜测要覆盖的安装。
+export function skillUpdateRoute(skill: Skill, guarded: boolean) {
+  if (!skill.installed || skill.bundled || !hasSkillUpdate(skill)) return null;
+  if (guarded || skillAttention(skill, !!skill.conflict) || !skill.updateAvailable) return "review";
+  if (skill.originalDir && skill.updateOwner !== "manager") return "preview";
+  if (skill.updateOwner === "" && skill.installChannel || skill.locations?.some(location => location.rootKind === "shared")) return "review";
+  return skill.managedSourceDir ? "preview" : "manager";
+}

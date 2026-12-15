@@ -8,7 +8,7 @@ import { aggregateSkillGroupItems, applySkillBundleGroups, customSkillGroupKey, 
 import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry } from "./skill-agent-batch.ts";
 import { orderAgentColumns, defaultColumns, type ManagementAgent } from "./agent-columns.ts";
 import { drawerFixture } from "./skill-drawer-fixture.ts";
-import { hasSkillUpdate, mergeScopedSkill, mergeSkillCatalog, skillAttention } from "./skill-catalog.ts";
+import { hasSkillUpdate, mergeScopedSkill, mergeSkillCatalog, skillAttention, skillUpdateRoute } from "./skill-catalog.ts";
 
 type Element = { type: any; props: Record<string, any>; children: any[] };
 type FixtureSkill = { id: string; name: string; description: string; repoKey: string; installed: boolean; enabled: boolean; bundled: boolean; updateAvailable: boolean; agents: string[]; managed: boolean; originalDir?: string | null; managedSourceDir?: string | null; updateOwner?: string; instanceKey?: string; conflict?: string | null; conflictKind?: "independent" | "equal-independent" | "managed-modified" | null; safeDisableAgents?: string[]; safeToggleAgents?: string[]; locations?: Array<{ manifestPath: string; rootKind: string; managed: boolean; enabled: boolean; statusError?: string | null; originalPath?: string | null; associationPath?: string | null; selectable?: boolean }>; displayInstances?: FixtureSkill[] };
@@ -19,7 +19,7 @@ type FixtureServer = { status: string; message: string; skills: FixtureSkill[]; 
 const source = readFileSync(new URL("./SkillsPage.tsx", import.meta.url), "utf8");
 const file = ts.createSourceFile("SkillsPage.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 // 页面函数连同它的数据 hook、行组件一起放进沙箱执行。
-const pageFunctions = ["useSkillsData", "SkillRowView", "SkillsPage"].map((name) => file.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name));
+const pageFunctions = ["previewTarget", "useSkillsData", "SkillRowView", "SkillsPage"].map((name) => file.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name));
 assert.ok(pageFunctions.every(Boolean));
 const page = pageFunctions.at(-1)!;
 const syncHint = file.statements.find(node => ts.isVariableStatement(node) && node.getText(file).startsWith("const SYNC_COPIES_HINT ="));
@@ -248,7 +248,7 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
     SKILL_GROUP_PAGE: 50,
     t: (value: string) => value, tf: (value: string, args: any[]) => value.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
     aggregateSkillGroupItems, groupSkills, legacySkillCustomGroupName, migrateSkillGroupAssignments, migrateSkillInstanceAssignments, moveSkillGroup, nextSkillGroupSortDirection, readSkillGroupStorage, skillGroupAssignment, skillGroupIdentityKey, skillIdentityKey, sortSkillGroupKeys, sortSkillGroupsByName, customSkillGroupKey,
-    applySkillBundleGroups, skillBundleExportGroups, skillBundleSelections, hasSkillUpdate, mergeSkillCatalog, skillAttention,
+    applySkillBundleGroups, skillBundleExportGroups, skillBundleSelections, hasSkillUpdate, mergeSkillCatalog, skillAttention, skillUpdateRoute,
     // 系统的打开 / 保存对话框：返回 hooks.pick，没设就当用户取消。
     openDialog: async () => hooks.pick ?? null, saveDialog: async () => hooks.pick ?? null,
     skillRepoKey,
@@ -1125,6 +1125,71 @@ test("updates of an associated original open a preview instead of entering the o
   ui.unmount();
 });
 
+test("group updates use the row's original directory, exclude filtered items and do not block other rows", async () => {
+  const ui = createHarness();
+  const repoKey = "owner/repo@main";
+  ui.server.skills = ["original", "hidden"].map(id => ({ ...skill(id, repoKey), originalDir: `C:/skills/${id}`, updateOwner: "in_place", updateAvailable: true }));
+  ui.render(); await tick(); ui.search("original");
+  let finish!: () => void;
+  ui.hooks.mutation = async (command, args) => {
+    if (command === "preview_skill_in_place_update") {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { status: "ok", previewId: "approved", currentHash: "old", localChanges: false, conflicts: [] };
+    }
+    assert.equal(command, "execute_skill_in_place_update");
+    assert.deepEqual(structuredClone(args), { previewId: "approved", allowLocalChanges: false, scoped: true });
+    return structuredClone(ui.server);
+  };
+  const button = ui.find(node => node.props.className?.includes("cx-skill-update-group"));
+  assert.match(button.props.title, /可更新 Skill（1）/);
+  button.props.onClick(); await tick();
+  assert.deepEqual(structuredClone(ui.requests.at(-1)?.args), { id: "original", repoKey, localPath: "C:/skills/original" });
+  ui.search("");
+  const other = ui.rowElements("repo:owner/repo", repoKey, "hidden");
+  assert.equal(other.find(node => node.type === "AgentToggle")!.props.disabled, false);
+  assert.equal(ui.registry.getUpdates().length, 1);
+  finish(); await tick();
+  assert.equal(ui.calls.filter(cmd => cmd === "execute_skill_in_place_update").length, 1);
+  assert.equal(ui.registry.getFailures(), null);
+  ui.unmount();
+});
+
+test("a queued drawer request survives navigation and never silently authorizes uncertain files", async () => {
+  for (const change of [{ localChanges: true }, { currentHash: "" }, { localOnlyFiles: ["notes.md"] }, { conflicts: ["different"] }, { identical: true }, {}]) {
+    const ui = createHarness();
+    const repoKey = "one/repo@main";
+    ui.server.skills = [{ ...skill("alpha", repoKey), originalDir: "C:/alpha", updateAvailable: true }];
+    ui.render(); await tick(); ui.render();
+    ui.rowElements("repo:one/repo", repoKey, "alpha").find(node => node.children.includes("更新"))!.props.onClick();
+    ui.render();
+    let finish!: (preview: any) => void;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const drawer = ui.find(node => node.type === "SkillInPlaceUpdateDrawer");
+    assert.equal(drawer.props.onQueue(pending, false), true);
+    assert.equal(drawer.props.onQueue(pending, false), false);
+    ui.unmount();
+    const next = createHarness("{}", { server: ui.server, registry: ui.registry, cache: ui.cache });
+    next.render();
+    ui.hooks.mutation = async () => structuredClone(ui.server);
+    finish({ status: "ok", previewId: "once", conflicts: [], currentHash: "known", localChanges: false, ...change });
+    await tick(); next.render();
+    const clean = !Object.keys(change).length;
+    assert.equal(ui.calls.includes("preview_skill_in_place_update"), false);
+    assert.equal(ui.calls.includes("execute_skill_in_place_update"), clean);
+    assert.equal(ui.calls.includes("discard_skill_in_place_update_preview"), !clean);
+    assert.equal(next.registry.getReviews().length, clean || change.identical ? 0 : 1);
+    if (!clean && !change.identical) {
+      next.find(node => node.children.includes("查看更新")).props.onClick(); next.render();
+      const review = next.find(node => node.type === (change.conflicts ? "SkillDetailDrawer" : "SkillInPlaceUpdateDrawer"));
+      if (!change.conflicts) assert.equal(review.props.localPath, "C:/alpha");
+      review.props.onClose(); next.render();
+      assert.equal(next.registry.getReviews().length, 1);
+    }
+    assert.equal(next.registry.getUpdates().length, 0);
+    next.unmount();
+  }
+});
+
 test("individual toggles queue independently, recheck every affected id once and revert failures", async () => {
   const ui = createHarness();
   ui.server.skills = ["first", "second"].map(id => skill(id, "a/repo@main"));
@@ -1274,6 +1339,27 @@ test("a single switch is reusable before the scan finishes, and a stale scan can
   assert.equal(toggle().props.enabled, false);
   scans[1](); await tick(); ui.render();
   assert.equal(toggle().props.enabled, false);
+  ui.unmount();
+});
+
+test("managed updates with a working directory open a preview and forward the local-edit decision", async () => {
+  const ui = createHarness();
+  ui.server.skills = [{ ...skill("alpha", "owner/repo@main"), originalDir: "C:/other/alpha", managedSourceDir: "C:/managed/alpha", updateOwner: "manager", updateAvailable: true }];
+  ui.render(); await tick(); ui.render();
+  const row = ui.rowElements("repo:owner/repo", "owner/repo@main", "alpha");
+  row.find(node => node.type === "Button" && node.children.includes("更新"))!.props.onClick(); ui.render();
+  const preview = ui.find(node => node.type === "SkillInPlaceUpdateDrawer");
+  assert.equal(preview.props.localPath, "C:/managed/alpha");
+  assert.equal(ui.registry.getUpdates().length, 0);
+  ui.hooks.mutation = async (command, args) => {
+    assert.equal(command, "execute_skill_in_place_update");
+    assert.deepEqual(structuredClone(args), { previewId: "preview", allowLocalChanges: true, scoped: true });
+    return structuredClone(ui.server);
+  };
+  assert.equal(preview.props.onQueue(Promise.resolve({ status: "ok", previewId: "preview", conflicts: [], localChanges: true }), true), true);
+  await tick();
+  assert.equal(ui.calls.filter(command => command === "execute_skill_in_place_update").length, 1);
+  assert.equal(ui.registry.getFailures(), null);
   ui.unmount();
 });
 
@@ -2441,6 +2527,29 @@ test("an Agent without a bound directory has no row or group toggle", async () =
   assert.equal(toggle.props.disabled, true);
   assert.equal(toggle.props.hint, "未适配此 Agent 的 Skills 目录");
   assert.equal(ui.groupSelect("repo:a/repo", "claude").props.busy, true);
+  ui.unmount();
+});
+
+test("a grouped Skill and its closed section show both copy divergence and a location update", async () => {
+  const ui = createHarness(JSON.stringify({ names: ["one", "two", "three"] }));
+  const repoKey = "owner/repo@main";
+  const id = "deep-research";
+  const copies = ["claude", "codex"].map(rootKind => ({
+    ...skill(id, repoKey), instanceKey: `${id}:${rootKind}`, agents: [rootKind],
+    conflict: "统一管理的版本已改变", conflictKind: "managed-modified" as const,
+    locations: [{ rootKind, manifestPath: `${rootKind}/${id}/SKILL.md`, enabled: true, managed: true,
+      updateAvailable: rootKind === "codex" }],
+  }));
+  ui.server.skills = copies;
+  ui.render(); await tick(); ui.render();
+  const head = ui.groupHead("repo:owner/repo");
+  assert.equal(head.props["aria-expanded"], false);
+  const labels = head.children.filter(node => node?.type === "CxBadge").map(node => node.children[0]);
+  assert.deepEqual(labels, ["1 项需留意", "1 项可更新"]);
+  const row = ui.rowElements("repo:owner/repo", "", id, copies[0]);
+  assert.ok(row.some(node => node.type === "CxBadge" && node.children.includes("待同步")));
+  assert.ok(row.some(node => node.type === "CxBadge" && node.children.includes("可更新")));
+  assert.equal(row.some(node => node.type === "Button" && node.children.includes("更新")), false);
   ui.unmount();
 });
 

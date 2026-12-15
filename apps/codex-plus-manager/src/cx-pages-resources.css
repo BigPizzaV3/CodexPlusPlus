@@ -647,6 +647,28 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   gap: 8px;
 }
 
+:root .shell .cx-skill-group-aside .cx-skill-update-group:not(:disabled) {
+  color: hsl(var(--status-success));
+  background: hsl(var(--status-success) / 0.09);
+}
+
+:root .shell .cx-skill-group-aside .cx-skill-update-group:not(:disabled):hover {
+  background: hsl(var(--status-success) / 0.18);
+}
+
+:root .shell .cx-skill-review {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+
+:root .shell .cx-skill-review .cx-secondary {
+  white-space: normal;
+  height: auto;
+  min-height: 28px;
+}
+
 /* 批量开关：全开实心、部分开半实心（虚线描边），全关描边。 */
 :root .shell .cx-skill-batch[aria-pressed="mixed"] {
   border-style: dashed;

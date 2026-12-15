@@ -77,6 +77,7 @@ test("a selectable physical installation associates its exact path with or witho
 
 test("multiple association targets stay tied to their locations", async () => {
   const matched: string[] = [];
+  const queries: string[] = [];
   const elements = await drawerFixture().detail({
     skill: { id: "alpha", name: "Alpha", repoKey: "", description: "", installed: true, bundled: false,
       managedSourceDir: "C:/managed/alpha", locations: [
@@ -85,11 +86,14 @@ test("multiple association targets stay tied to their locations", async () => {
         { manifestPath: "C:/codex/alpha/SKILL.md", associationPath: "C:/managed/alpha", rootKind: "codex",
           managed: true, enabled: true },
       ] },
-    tab: "updates", onMatch: (path: string) => matched.push(path),
+    tab: "updates", onMatch: (path: string, context: { searchAll?: boolean }) => (context.searchAll ? queries : matched).push(path),
   });
   elements.filter(item => item.type === "Button" && item.children.includes("关联 GitHub 仓库"))
     .forEach((item) => item.props.onClick());
+  elements.filter(item => item.type === "Button" && item.children.includes("查询匹配仓库"))
+    .forEach((item) => item.props.onClick());
   assert.deepEqual(matched, ["C:/agents/alpha", "C:/managed/alpha"]);
+  assert.deepEqual(queries, matched);
 });
 
 test("Agent locations that share a source expose one association target", async () => {
@@ -103,6 +107,7 @@ test("Agent locations that share a source expose one association target", async 
     tab: "updates", onMatch: (path: string) => matched.push(path),
   });
   assert.equal(elements.filter(item => item.children.includes("此来源由多个安装位置共用")).length, 1);
+  assert.equal(elements.filter(item => item.children.includes("查询匹配仓库")).length, 1);
   assert.ok(elements.some(item => item.children.includes("共享 / Claude Code")));
   elements.filter(item => item.props["aria-label"] === "关联 GitHub 仓库").forEach(item => item.props.onClick());
   assert.deepEqual(matched, ["C:/shared/alpha"]);
@@ -259,6 +264,9 @@ test("only unified installations prompt to resolve edits and block updating dive
     const links = updates.filter(item => item.children.includes("修改 GitHub 仓库关联"));
     assert.equal(links.length, 2);
     for (const button of links) assert.equal(button.props.disabled, managementMode === "unified");
+    const queries = updates.filter(item => item.children.includes("查询匹配仓库"));
+    assert.equal(queries.length, 2);
+    for (const button of queries) assert.equal(button.props.disabled, managementMode === "unified");
     assert.equal(updates.some(item => item.children.includes("仅本地管理")), managementMode === "independent");
   }
 });
@@ -274,7 +282,7 @@ test("detail and backup drawers allow closing during an update but keep mutation
     drawer[0].props.onClose();
   }
   assert.equal(closed, 2);
-  for (const label of ["检查更新", "修改 GitHub 仓库关联"]) {
+  for (const label of ["检查更新", "查询匹配仓库", "修改 GitHub 仓库关联"]) {
     assert.equal(detail.find(item => item.children.includes(label))?.props.disabled, true);
   }
   const actions = drawerFixture().render("SkillBackupList", { backups: [{ id: "alpha", skillId: "alpha", backedUpAt: "2026-01-01" }], busy: true });
@@ -327,7 +335,7 @@ test("default unification waits for approval, preserves a sole binding, and rout
   local.find(item => item.children.includes("建立同步基准"))!.props.onClick();
   await tick();
   assert.deepEqual(actions, [{ kind: "unify", id: "alpha", root: "codex", revisions: { codex: "codex-1", shared: "shared-1" } }]);
-  for (const outcome of ["cancel", "failed", "update", "match"]) {
+  for (const outcome of ["cancel", "failed", "update", "match", "search"]) {
     const calls: unknown[] = [];
     const elements = await drawerFixture({ versions, confirm: async message => {
       assert.ok(message.includes("owner/repo@main / alpha"));
@@ -337,17 +345,17 @@ test("default unification waits for approval, preserves a sole binding, and rout
       skill, tab: "updates",
       onRun: async (action: any) => { calls.push(structuredClone(action)); return outcome !== "failed"; },
       onUpdate: (repo: string, path: string) => calls.push([repo, path]),
-      onMatch: (path: string, context: any) => calls.push([context.currentRepoKey, path]),
+      onMatch: (path: string, context: any) => calls.push([context.currentRepoKey, path, !!context.searchAll]),
     });
     assert.deepEqual(calls, []);
     assert.equal(elements.filter(node => node.type === "article").length, 1);
-    const label = outcome === "match" ? "修改 GitHub 仓库关联" : "检查更新";
+    const label = outcome === "match" ? "修改 GitHub 仓库关联" : outcome === "update" ? "检查更新" : "查询匹配仓库";
     elements.find(item => item.children.includes(label))!.props.onClick();
     await tick();
     const expected: unknown[] = ["confirm"];
     if (outcome !== "cancel") expected.push({ kind: "unify", id: "alpha", root: "codex", revisions: { codex: "codex-1", shared: "shared-1" } });
     if (outcome === "update") expected.push(["owner/repo@main", original]);
-    if (outcome === "match") expected.push(["owner/repo@main", original]);
+    if (outcome === "match" || outcome === "search") expected.push(["owner/repo@main", original, outcome === "search"]);
     assert.deepEqual(calls, expected);
   }
 });
@@ -381,29 +389,47 @@ test("an unbound copy never borrows a different path's update source", async () 
 
 test("update preview separates managed copies, following paths and skipped locations", async () => {
   const calls: Array<{ command: string; args: any }> = [];
-  const executions: string[] = [];
+  const executions: [string, boolean][] = [];
+  const prompts: string[] = [];
   const fixture = drawerFixture({
+    confirm: async message => { prompts.push(message); return prompts.length > 1; },
     invoke: async (command: string, args: any) => {
       calls.push({ command, args });
       return { status: "ok", message: "", previewId: "confirmed-preview", repoKey: args.repoKey, repoPath: "alpha",
-        targetPath: args.localPath, currentHash: "old", nextHash: "new", conflicts: [],
+        targetPath: args.localPath, currentHash: "old", nextHash: "new", currentVersion: "1.0", nextVersion: "2.0", localChanges: true, conflicts: [],
         managedPaths: ["C:/codex/alpha"], followedPaths: ["C:/gemini/alpha"], skippedPaths: ["C:/claude/alpha"] };
     },
   });
   const props = { id: "alpha", repoKey: "one/repo@main", localPath: "C:/agents/alpha", onClose: () => {},
-    onExecute: async (id: string) => { executions.push(id); return true; } };
+    onQueue: (request: Promise<{ previewId: string }>, reviewed: boolean) => {
+      void request.then(result => executions.push([result.previewId, reviewed]));
+      return true;
+    } };
   const elements = await fixture.mount("SkillInPlaceUpdateDrawer", props);
+  assert.equal(elements[0].props.title, "预览更新");
+  for (const label of ["1.0", "2.0"]) assert.ok(elements.some(item => item.type === "strong" && item.children.includes(label)));
   assert.equal(calls[0].command, "preview_skill_in_place_update");
   assert.equal(calls[0].args.localPath, "C:/agents/alpha");
   assert.ok(elements.some((item) => item.type === "strong" && item.children.includes("将同步的受控副本")));
   assert.ok(elements.some((item) => item.type === "strong" && item.children.includes("将随原件或受控副本更新的路径")));
   assert.ok(elements.some((item) => item.type === "li" && item.children.includes("C:/gemini/alpha")));
   assert.ok(elements.some((item) => item.type === "strong" && item.children.includes("独立或归属未确认的安装，保持不变")));
-  const confirm = elements.find((item) => item.type === "button" && item.children.includes("确认接管并更新"));
+  const confirm = elements.find(item => item.type === "button" && item.children.includes("备份并更新"));
   assert.ok(confirm);
   assert.equal(confirm.props.disabled, false);
-  await confirm.props.onClick(); await tick();
-  const done = fixture.render("SkillInPlaceUpdateDrawer", props);
-  assert.deepEqual(executions, ["confirmed-preview"]);
-  assert.ok(done.some((item) => item.type === "p" && item.children.includes("原位更新已完成，原版本已保存到备份。")));
+  confirm.props.onClick(); await tick();
+  assert.ok(prompts[0].includes(props.localPath));
+  assert.equal(executions.length, 0);
+  confirm.props.onClick(); await tick();
+  assert.deepEqual(executions, [["confirmed-preview", true]]);
+  assert.equal(calls.length, 1);
+});
+
+test("identical and conflicting previews cannot execute an update", async () => {
+  for (const identical of [true, false]) {
+    const fixture = drawerFixture({ invoke: async () => ({ status: "ok", identical, conflicts: identical ? [] : ["conflict"] }) });
+    const elements = await fixture.mount("SkillInPlaceUpdateDrawer", { id: "alpha" });
+    assert.equal(elements.some(item => item.children.includes("备份并更新") && !item.props.disabled), false);
+    assert.ok(elements.some(item => item.children.includes(identical ? "本地文件与仓库一致，无需更新。" : "存在冲突，无法更新")));
+  }
 });

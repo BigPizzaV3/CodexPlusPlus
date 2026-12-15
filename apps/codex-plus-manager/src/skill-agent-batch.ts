@@ -4,6 +4,8 @@ export type SkillAgentState = { installed: boolean; bundled: boolean; enabled: b
   locations?: Array<{ statusError?: string | null }> };
 export type SkillBatchOperation = { groupKey: string; agent: string; enabled: boolean; skillIds: string[] };
 export type PendingSkillBatchOperation = SkillBatchOperation & { settledSkillIds: string[]; successfulSkillIds?: string[]; owner: symbol };
+export type SkillUpdateTarget = { id: string; repoKey: string; localPath?: string };
+type SkillReview = SkillUpdateTarget & { reason: string; selectLocation?: boolean };
 
 const MAX_SKILL_UPDATES = 4;
 const MAX_SKILL_UPDATES_PER_REPO = 2;
@@ -31,6 +33,23 @@ export class SkillBatchRegistry {
     if (this.updateSummary.details.length < 3) {
       this.updateSummary.details.push(bounded);
     }
+  }
+  // 只保存待确认的位置，不保留仓库压缩包；打开时重新核对本地文件和远端。
+  private reviews: SkillReview[] = [];
+  private reviewListeners = new Set<() => void>();
+  subscribeReviews = (listener: () => void) => { this.reviewListeners.add(listener); return () => { this.reviewListeners.delete(listener); }; };
+  getReviews = () => this.reviews;
+  setReview(target: SkillUpdateTarget, review?: SkillReview) {
+    const next = this.reviews.filter(item => {
+      if (item.id !== target.id || item.repoKey !== target.repoKey) return true;
+      // 处理指定位置后，同时撤下本组的“请选择安装位置”，保留其他位置各自的提醒。
+      if (!review && !item.localPath) return false;
+      return item.localPath !== target.localPath;
+    });
+    if (!review && next.length === this.reviews.length) return;
+    if (review) next.push(review);
+    this.reviews = next;
+    for (const listener of this.reviewListeners) listener();
   }
   private updates: { id: string; repoKey: string; command: "install_skill" | "update_skill" | "uninstall_skill" | "local"; state: "queued" | "running" }[] = [];
   private pendingUpdates: { id: string; repo: string; work: () => Promise<void> }[] = [];
