@@ -28,7 +28,7 @@ mod in_place_update;
 mod backup_usage;
 
 pub use source_match::{SkillRepositoryMatchApplied, SkillRepositoryMatchApply, SkillRepositoryMatchPreview, SkillRepositoryMatchSelection, SkillSourceEvidence};
-pub use in_place_update::SkillInPlaceUpdatePreview;
+pub use in_place_update::{InPlaceUpdate, SkillInPlaceUpdatePreview};
 pub use backup_usage::SkillBackupUsage;
 
 mod archive;
@@ -2133,7 +2133,6 @@ impl SkillsManager {
                 && entry.locations.iter().all(|location| location.managed && !location.selectable)
             {
                 entry.managed_source_status = Some("needs-sync".into());
-                entry.update_available = false;
                 visible.push(entry);
                 continue;
             }
@@ -6435,7 +6434,8 @@ mod tests {
             id: "alpha".into(), name: "alpha".into(), description: String::new(),
             repo_key: "example/repo@main".into(), repo_path: "skills/alpha".into(), content_hash: "new".into(),
         };
-        let preview = manager.preview_skill_in_place_update_for_instance("alpha", &original, remote, Vec::new()).unwrap();
+        let zip = repo_zip(&[("repo-main/skills/alpha/SKILL.md", "---\nname: alpha\n---\nnew")]);
+        let preview = manager.preview_skill_in_place_update_for_instance("alpha", &original, remote, zip).unwrap();
         assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
         assert!(!preview.managed_paths.contains(&source));
         assert!(preview.managed_paths.contains(&copy));
@@ -8446,6 +8446,53 @@ mod tests {
     fn zip_skill(repo: &SkillRepo, zip: &[u8], path: &str) -> RemoteSkill {
         parse_skills_from_zip(repo, zip, &BTreeMap::new()).unwrap()
             .into_iter().find(|skill| skill.repo_path == path).unwrap()
+    }
+
+    #[test]
+    fn package_installed_skill_updates_from_the_selected_hidden_subtree_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager(&temp);
+        let repo = guarded_repo(&manager);
+        let original = manager.linked_dir().join("alpha");
+        let old = "---\nname: alpha\nmetadata:\n  version: \"49\"\n---\nold";
+        write_skill(&original, old);
+        let zip = repo_zip(&[
+            ("kit-main/.agents/skills/alpha/SKILL.md", "---\nname: alpha\nmetadata:\n  version: \"64\"\n---\nnew"),
+            ("kit-main/.agents/skills/alpha/references/guide.md", "selected"),
+            ("kit-main/.cursor-plugin/skills/alpha/SKILL.md", "---\nname: alpha\nmetadata:\n  version: \"77\"\n---\nother"),
+            ("kit-main/README.md", "unrelated"),
+        ]);
+        let remote = parse_skills_from_zip(&repo, &zip, &BTreeMap::new()).unwrap();
+        let matches = manager.preview_repository_matches_for_instance(&repo, &remote, "alpha", &original).unwrap();
+        assert_eq!(matches.matches.len(), 2);
+        let path = ".agents/skills/alpha";
+        let selected = remote.iter().find(|item| item.repo_path == path).unwrap();
+        let result = manager.apply_repository_matches(&[SkillRepositoryMatchSelection {
+            preview_id: matches.preview_id, local_id: "alpha".into(), local_path: Some(original.clone()),
+            repo_key: repo.key(), repo_path: path.into(), manual: false,
+        }], &remote).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(std::fs::read_to_string(original.join(SKILL_MANIFEST_FILE)).unwrap(), old);
+        let preview = manager.preview_skill_in_place_update_for_instance(
+            "alpha", &original, selected.clone(), zip.clone(),
+        ).unwrap();
+        assert!(!preview.identical);
+        assert!(preview.current_hash.is_empty());
+        assert_eq!(preview.current_version.as_deref(), Some("49"));
+        assert_eq!(preview.next_version.as_deref(), Some("64"));
+        let state = manager.execute_skill_in_place_update(&preview.preview_id, selected).unwrap();
+        assert_eq!(skill_declared_version(&original).as_deref(), Some("64"));
+        assert_eq!(std::fs::read_to_string(original.join("references/guide.md")).unwrap(), "selected");
+        assert!(!original.join("README.md").exists());
+        let repeated = manager.preview_skill_in_place_update_for_instance(
+            "alpha", &original, selected.clone(), zip,
+        ).unwrap();
+        assert!(repeated.identical);
+        assert!(manager.execute_skill_in_place_update(&repeated.preview_id, selected).is_err());
+        assert_eq!(manager.try_list_backups().unwrap().len(), 1);
+        let backup = &state.update_backup_groups.values().next().unwrap().backup_ids[0];
+        manager.restore_backup(backup).unwrap();
+        assert_eq!(std::fs::read_to_string(original.join(SKILL_MANIFEST_FILE)).unwrap(), old);
     }
 
     #[test]

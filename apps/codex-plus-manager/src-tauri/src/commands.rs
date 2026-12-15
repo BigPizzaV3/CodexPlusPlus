@@ -9099,33 +9099,32 @@ pub async fn preview_skill_in_place_update(
     local_path: Option<String>,
 ) -> CommandResult<codex_plus_core::skills::SkillInPlaceUpdatePreview> {
     let result = async {
-        let manager = default_skills_manager()?;
-        let inventory = manager.try_local_inventory()?;
-        let repo_path = if let Some(path) = local_path.as_deref() {
-            let path = std::path::Path::new(path);
-            inventory.iter().filter(|skill| skill.id == id).find_map(|skill| {
-                skill.locations.iter()
-                    .find(|location| location.original_path.as_deref() == Some(path) && location.repo_key == repo_key)
-                    .map(|location| location.repo_path.clone())
-                    .or_else(|| (skill.original_dir.as_deref() == Some(path) && skill.repo_key == repo_key)
-                        .then(|| skill.repo_path.clone()))
-            })
-        } else {
-            inventory.iter().find(|skill| skill.id == id && skill.repo_key == repo_key)
-                .map(|skill| skill.repo_path.clone())
-        }.ok_or_else(|| anyhow::anyhow!("未找到指定位置已关联的 Skill"))?;
-        let remote = resolve_skill_repo_for_operation(&manager, &repo_key).await?
-            .into_iter().find(|skill| skill.repo_path == repo_path)
-            .ok_or_else(|| anyhow::anyhow!("仓库中已找不到该 Skill 路径"))?;
-        let repo = manager.list_repos().into_iter().find(|repo| repo.key() == repo_key)
-            .ok_or_else(|| anyhow::anyhow!("仓库已不存在"))?;
-        let zip = codex_plus_core::skills::download_repo_zip(&repo).await?;
-        match local_path.as_deref() {
-            Some(path) => manager.preview_skill_in_place_update_for_instance(
-                &id, std::path::Path::new(path), remote, zip,
-            ),
-            None => manager.preview_skill_in_place_update(&id, remote, zip),
-        }
+        let (manager, id, local_path, repo_path, guard, snapshot) = tauri::async_runtime::spawn_blocking(move || {
+            let manager = default_skills_manager()?;
+            let local_path = local_path.map(PathBuf::from);
+            let repo_path = manager.in_place_update_repo_path(&id, local_path.as_deref(), &repo_key)?;
+            let _coordination = skills_repo_coordination();
+            let guard = manager.capture_repo_guard(&repo_key)?;
+            let normalized = codex_plus_core::skills::normalize_repo(guard.repo.clone())?;
+            anyhow::ensure!(normalized.key() == repo_key, "仓库配置已变化，请先重新检查仓库");
+            Ok::<_, anyhow::Error>((manager, id, local_path, repo_path, guard, repo_skill_cache_snapshot(&repo_key)))
+        }).await??;
+        // 预览本就需要压缩包；直接从同一份内容读取目录与版本，避免先查整棵树、再抓取逐个清单。
+        let zip = codex_plus_core::skills::download_repo_zip(&guard.repo).await?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let skills = codex_plus_core::skills::parse_skills_from_zip(&guard.repo, &zip, &snapshot.skills)?;
+            {
+                let _coordination = skills_repo_coordination();
+                anyhow::ensure!(manager.repo_guard_is_current(&guard)?, "仓库在检查期间已改变，请重试");
+                store_repo_skills_if_current(&guard.repo.key(), &skills, &snapshot);
+            }
+            let remote = skills.into_iter().find(|skill| skill.repo_path == repo_path)
+                .ok_or_else(|| anyhow::anyhow!("仓库中已找不到该 Skill 路径"))?;
+            match local_path {
+                Some(path) => manager.preview_skill_in_place_update_for_instance(&id, &path, remote, zip),
+                None => manager.preview_skill_in_place_update(&id, remote, zip),
+            }
+        }).await?
     }.await;
     match result {
         Ok(preview) => ok("请检查原目录及更新版本。", preview),
@@ -9142,26 +9141,36 @@ pub fn discard_skill_in_place_update_preview(preview_id: String) {
 }
 
 #[tauri::command]
-pub async fn execute_skill_in_place_update(preview_id: String) -> CommandResult<SkillsPayload> {
-    let manager = match default_skills_manager() {
-        Ok(manager) => manager,
-        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
-    };
+pub async fn execute_skill_in_place_update(
+    preview_id: String,
+    allow_local_changes: Option<bool>,
+) -> Result<CommandResult<SkillsPayload>, String> {
+    static EXECUTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let manager = tauri::async_runtime::spawn_blocking(default_skills_manager)
+        .await.map_err(|error| format!("初始化 Skill 管理器失败：{error}"))?
+        .map_err(|error| format!("{error:#}"))?;
     let result = async {
-        let expected = manager.in_place_update_preview_remote(&preview_id)?;
+        let permit = EXECUTING.try_acquire().map_err(|_| anyhow::anyhow!("已有 4 个更新在执行，请稍后重试"))?;
+        let worker = manager.clone();
+        let (expected, update) = tauri::async_runtime::spawn_blocking(move ||
+            worker.take_in_place_update_preview(&preview_id)
+        ).await??;
         let observed = resolve_skill_repo_for_operation(&manager, &expected.repo_key).await?
             .into_iter().find(|skill| skill.repo_path == expected.repo_path)
             .ok_or_else(|| anyhow::anyhow!("预览后仓库中已找不到该 Skill，请重新预览"))?;
         let worker = manager.clone();
-        tauri::async_runtime::spawn_blocking(move ||
-            worker.execute_skill_in_place_update(&preview_id, &observed)
-        ).await.map_err(|error| anyhow::anyhow!("原位更新任务失败：{error}"))??;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            worker.execute_claimed_skill_update(update, &observed, allow_local_changes == Some(true))
+        }).await.map_err(|error| anyhow::anyhow!("原位更新任务失败：{error}"))??;
         Ok::<_, anyhow::Error>(())
     }.await;
-    match result {
-        Ok(()) => ok("Skill 已原位更新，原版本已备份。", current_skills_payload(&manager)),
-        Err(error) => failed(&format!("原位更新失败：{error:#}"), current_skills_payload(&manager)),
-    }
+    let payload = tauri::async_runtime::spawn_blocking(move || current_skills_payload(&manager))
+        .await.map_err(|error| format!("读取更新后的 Skill 列表失败：{error}"))?;
+    Ok(match result {
+        Ok(()) => ok("Skill 已原位更新，原版本已备份。", payload),
+        Err(error) => failed(&format!("原位更新失败：{error:#}"), payload),
+    })
 }
 
 /// 导入 cc-switch 已安装的 Skills。cc-switch 的 Skill 文件位于
@@ -9505,6 +9514,13 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
             Ok(manager) => manager,
             Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
         };
+        let message = match &action {
+            SkillVersionAction::Backup { .. } => "已创建 Skill 备份。",
+            SkillVersionAction::RestoreTo { .. } => "已恢复到所选位置，备份仍保留。",
+            SkillVersionAction::Unify { .. } => "已同步各位置的内容和更新来源。",
+            SkillVersionAction::Separate { .. } => "各安装位置已独立管理。",
+            _ => "Skill 版本操作已完成。",
+        };
         let result = match action {
             SkillVersionAction::Backup { id, root, revision } => manager.backup_local_version(&id, &root, &revision),
             SkillVersionAction::RestoreTo { backup, root, revision } => manager.restore_skill_backup_to(&backup, &root, revision.as_deref()),
@@ -9518,7 +9534,7 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
             SkillVersionAction::Export { backup, directory } => manager.export_skill_backup(&backup, &directory),
         };
         let payload = current_skills_payload(&manager);
-        match result { Ok(()) => ok("Skill 版本操作已完成。", payload), Err(e) => failed(&format!("Skill 版本操作失败：{e:#}"), payload) }
+        match result { Ok(()) => ok(message, payload), Err(e) => failed(&format!("Skill 版本操作失败：{e:#}"), payload) }
     }).await.map_err(|e| e.to_string())
 }
 

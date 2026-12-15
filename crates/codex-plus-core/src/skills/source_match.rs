@@ -117,8 +117,9 @@ fn github_repositories(text: &str) -> BTreeSet<String> {
         let mut parts = rest.split('/');
         let Some(owner) = parts.next() else { continue };
         let Some(repo) = parts.next() else { continue };
-        let repo = repo.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '.')
-            .trim_end_matches(".git");
+        // 仓库根链接常紧跟 Markdown 的右括号、查询串或说明文字。
+        let repo = repo.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'))
+            .next().unwrap().trim_end_matches('.').trim_end_matches(".git");
         let valid = |part: &str| !part.is_empty()
             && part.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
         if valid(owner) && valid(repo) && owner != "." && owner != ".." && repo != "." && repo != ".." {
@@ -155,8 +156,12 @@ fn plausible_match(id: &str, name: &str, remote: &RemoteSkill, local_hash: &str)
     (exact || names.iter().any(|name| !name.is_empty() && targets.contains(name)), exact)
 }
 
-/// 复用远端清单的哈希格式：相对路径与 Git blob ID 的排序列表。
 pub(super) fn local_repository_hash(root: &Path) -> anyhow::Result<String> {
+    Ok(local_repository_snapshot(root)?.0)
+}
+
+/// 复用远端清单的哈希格式，同时保留相对路径，供更新预览列出仅在本地的文件。
+pub(super) fn local_repository_snapshot(root: &Path) -> anyhow::Result<(String, Vec<String>)> {
     fn visit(root: &Path, directory: &Path, files: &mut Vec<(String, String)>) -> anyhow::Result<()> {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
@@ -205,13 +210,13 @@ pub(super) fn local_repository_hash(root: &Path) -> anyhow::Result<String> {
     visit(root, root, &mut files)?;
     files.sort();
     let mut hash = Sha256::new();
-    for (path, blob) in files {
+    for (path, blob) in &files {
         hash.update(path.as_bytes());
         hash.update([0]);
         hash.update(blob.as_bytes());
         hash.update([0]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok((format!("{:x}", hash.finalize()), files.into_iter().map(|(path, _)| path).collect()))
 }
 
 impl SkillsManager {
@@ -1470,6 +1475,14 @@ mod tests {
         assert!(preview.matches[0].conflict.as_ref().unwrap().contains("多个独立"));
         assert!(manager.apply_repository_matches(&[selection(&preview, &preview.matches[0], false)], &remote)
             .unwrap().applied.is_empty());
+    }
+
+    #[test]
+    fn repository_evidence_keeps_markdown_root_links_with_prose_and_query_strings() {
+        let repos = github_repositories(
+            "See [project](https://github.com/example/project) for more.\nhttps://github.com/org/other.git?ref=main",
+        );
+        assert_eq!(repos, BTreeSet::from(["example/project".into(), "org/other".into()]));
     }
 
     #[test]
