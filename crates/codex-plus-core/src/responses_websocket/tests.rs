@@ -812,6 +812,11 @@ async fn isolated(name: &str) -> bool {
         .env(crate::paths::STATE_DIR_ENV, temp.path().join("state"))
         .env("CODEX_HOME", temp.path().join("home"))
         .kill_on_drop(true);
+    // 未优化的网关任务在 Windows/Linux 的默认测试栈上会溢出。仅测试子进程
+    // 对齐常驻 helper 的 8 MiB 线程栈，release 测试仍使用原有栈预算。
+    if cfg!(debug_assertions) {
+        command.env("RUST_MIN_STACK", "8388608");
+    }
     let output = tokio::time::timeout(Duration::from_secs(25), command.output())
         .await
         .expect("isolated WS test timed out")
