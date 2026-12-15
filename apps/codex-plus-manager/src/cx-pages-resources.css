@@ -547,6 +547,31 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   display: flex;
   flex-direction: column;
   gap: 14px;
+  container-type: inline-size;
+}
+
+:root .shell .cx-skill-groups .cx-agent-toggles {
+  max-width: min(42cqi, 480px);
+  padding-block: 2px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+:root .shell .cx-skill-agent-scroll {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  align-self: flex-end;
+  flex: none;
+  margin: 0 50px -8px 0;
+  overflow-x: auto;
+  background: hsl(var(--background));
+  scrollbar-color: hsl(var(--muted-foreground)) hsl(var(--muted));
+}
+
+:root .shell .cx-skill-agent-scroll > div {
+  height: 1px;
 }
 
 :root .shell .cx-skill-groups .mg-skill-group {

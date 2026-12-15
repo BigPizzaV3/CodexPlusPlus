@@ -6,13 +6,11 @@ import ts from "typescript";
 import { readAppSource } from "./app-source.test-helper.ts";
 import { createElement, Fragment } from "react";
 import { action, entry as poolEntry, find, gatewayData, gatewayUI, nodes as views, text as words } from "./gateway-ui.test-helper.ts";
-import * as agents from "./sidebar-agents.ts";
 import * as gateway from "./gateway-model.ts";
 import { runningInstancesForProfile } from "./multi-launch-model.ts";
 import { loginIdentityArgs } from "./native-auth-model.ts";
 import * as notice from "./notice-model.ts";
 import { resolveRouteAlias } from "./route-aliases.ts";
-import { resolveSkillAgentColumns } from "./skill-agent-batch.ts";
 import { installSwitchOnlyClicks } from "./switch-only.ts";
 import { TOUR_STEPS } from "./onboarding-model.ts";
 
@@ -495,12 +493,15 @@ test("直连供应商编辑使用弹窗，多开和连接列表保留在背景�
   for (const cmd of ["save_gateway_provider_extras", "save_gateway_provider_limits"]) assert.ok(nodes(detail, ts.isStringLiteral).some((node) => node.text === cmd));
 });
 
-test("Skills 分组与每行共用可见列，隐藏内置 Agent 不影响自动发现的扩展 Agent", () => {
+test("Skills 分组与每行共用管理面板的可见列，独立于侧栏隐藏设置", () => {
   const file = parse(readSource("./SkillsPage.tsx"));
   const page = component("SkillsPage", file);
-  const columns = evaluate(initial("agentColumns", page), { ...agents, resolveSkillAgentColumns, MCP_AGENTS: ["codex", "claude", "grok"],
-    hiddenAgents: ["claude"], showGrok: false, data: { agentSkillsDirs: { dsh: "test", grok: "test", claude: "test" } } });
-  assert.deepEqual(columns, ["codex", "dsh"]);
+  const hook = nodes(page, ts.isCallExpression).find((call) => call.expression.getText() === "useAgentColumns");
+  assert.ok(hook && ts.isVariableDeclaration(hook.parent));
+  assert.deepEqual(hook.arguments.slice(0, 3).map(arg => arg.getText()), ['"skills"', "managementAgents", "connected"]);
+  assert.match(hook.parent.name.getText(), /columns: agentColumns/);
+  assert.doesNotMatch(page.getText(), /hiddenSidebarAgents|filterVisibleMcpAgents/);
+  assert.ok(tags(page).some(tag => tag.tagName.getText() === "AgentColumnScroll"));
   assert.equal(prop("SkillRow", "agentColumns", page), "agentColumns");
   for (const [root, control] of [[page, "GroupAgentSelect"], [component("SkillRowView", file), "AgentToggle"]] as const) {
     const map = nodes(root, ts.isCallExpression).find((call) => call.expression.getText() === "agentColumns.map");

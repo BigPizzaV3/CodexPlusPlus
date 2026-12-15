@@ -16,6 +16,7 @@ test("本地导入：取消不写入，失败留在发现页，成功后才切�
     return picked;
   } });
   const render = ui.mount(ui.SkillsPage, {
+    managementAgents: [], connected: [], onManagementAgentsChange: () => assert.fail("导入不应修改 Agent 配置"),
     notify: async (_title: string, message: string) => { notices.push(message); },
   });
   const tabs = () => find(render(), p => p.label === "Skills").props;

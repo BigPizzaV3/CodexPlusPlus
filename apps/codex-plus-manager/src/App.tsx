@@ -16,7 +16,7 @@ import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensio
 import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
-import { draftFromBinding, bindingFromDraft, maskAccountName, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
+import { connectedAgents, draftFromBinding, bindingFromDraft, maskAccountName, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
 import type { NativeAuthResult } from "./native-auth-model";
 import { ChatGptHistory } from "./ChatGptHistory";
 import { SessionAgentTabs, type SessionTab } from "./SessionAgentTabs";
@@ -167,6 +167,7 @@ import {
   visibleActiveTool,
 } from "./routes";
 import { filterVisibleSessionAgents, filterVisibleSidebarTools, normalizeHiddenSidebarAgents, resolveVisibleSessionTab } from "./sidebar-agents";
+import { registerManagementAgents, type ManagementAgent } from "./agent-columns";
 import { HomeScreen } from "./HomeScreen";
 import {
   ResourceImportDialog,
@@ -3898,7 +3899,27 @@ export function App() {
   }, [activeTool, hiddenSidebarAgents, route]);
 
   const gatewaySnapshot = useSyncExternalStore(subscribeGatewayState, getGatewayState, getGatewayState);
-  // Grok 已从侧栏固定隐藏：MCP、Skills 与会话页仅在 Grok 已接入本地服务时展示它（#3516）。
+  const connectedSkillAgents = useMemo(() => connectedAgents(gatewaySnapshot.payload), [gatewaySnapshot.payload]);
+  const [managementAgents, setManagementAgents] = useState<ManagementAgent[]>([]);
+  const updateManagementAgents = (agents: ManagementAgent[]) => {
+    registerManagementAgents(agents);
+    setManagementAgents(agents);
+  };
+  const managingAgents = route === "context" || route === "skills";
+  useEffect(() => {
+    if (!managingAgents) return;
+    let active = true;
+    void invoke<ManagementAgent[]>("list_management_agents").then(agents => {
+      if (active) updateManagementAgents(agents);
+    }, error => {
+      if (active) {
+        updateManagementAgents([]);
+        void actions.showMessage(t("读取 Agent 列表失败"), stringifyError(error), "failed");
+      }
+    });
+    return () => { active = false; };
+  }, [managingAgents]);
+  // Grok 的会话页签仍跟随本地服务；MCP 和 Skills 使用各自的列设置。
   const grokVisible = Boolean(gatewaySnapshot.payload?.agents?.some((item) => item.agent === "grok" && item.enabled));
 
   // 会话页当前选中的 Agent 页签被用户隐藏时，回退到第一个可见的 Agent 页签。
@@ -4280,8 +4301,9 @@ export function App() {
               imageSettingsRequested={imageSettingsRequested}
               onImageRequestHandled={() => setImageSettingsRequested(false)}
               entries={mcpPageEntries}
-              hiddenAgents={hiddenSidebarAgents}
-              showGrok={grokVisible}
+              managementAgents={managementAgents}
+              onManagementAgentsChange={updateManagementAgents}
+              connected={connectedSkillAgents}
               onSave={(kind, id, body) => actions.applyContextEntry(settingsForm, kind, id, body)}
               onDelete={(entry) => actions.applyContextEntry(settingsForm, entry.kind, entry.id, null)}
               onRefresh={async () => { await Promise.all([actions.refreshLiveContextEntries(), actions.refreshRelayFiles()]); }}
@@ -4294,7 +4316,7 @@ export function App() {
               notify={actions.showMessage}
             />
           ) : null}
-          {route === "skills" ? <SkillsPage hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} showGrok={grokVisible} /> : null}
+          {route === "skills" ? <SkillsPage managementAgents={managementAgents} onManagementAgentsChange={updateManagementAgents} notify={actions.showMessage} connected={connectedSkillAgents} /> : null}
           {route === "prompts" ? <PromptsPage notify={(message) => void actions.showMessage(t("提示词"), message, "ok")} /> : null}
           {route === "weixin" ? (
             <WeixinConnectScreen

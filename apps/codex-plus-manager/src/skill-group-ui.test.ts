@@ -5,8 +5,8 @@ import vm from "node:vm";
 import { skillRepoKey } from "./management-model.ts";
 import ts from "typescript";
 import { aggregateSkillGroupItems, applySkillBundleGroups, customSkillGroupKey, groupSkills, legacySkillCustomGroupName, migrateSkillGroupAssignments, migrateSkillInstanceAssignments, moveSkillGroup, nextSkillGroupSortDirection, readSkillGroupStorage, skillBundleExportGroups, skillBundleSelections, skillGroupAssignment, skillGroupIdentityKey, skillIdentityKey, sortSkillGroupKeys, sortSkillGroupsByName } from "./skill-groups.ts";
-import { mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry } from "./skill-agent-batch.ts";
-import { filterVisibleMcpAgents as realFilterVisibleMcpAgents } from "./sidebar-agents.ts";
+import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry } from "./skill-agent-batch.ts";
+import { orderAgentColumns, defaultColumns, type ManagementAgent } from "./agent-columns.ts";
 
 type Element = { type: any; props: Record<string, any>; children: any[] };
 type FixtureSkill = { id: string; name: string; description: string; repoKey: string; installed: boolean; enabled: boolean; bundled: boolean; updateAvailable: boolean; agents: string[]; managed: boolean; originalDir?: string | null; managedSourceDir?: string | null; updateOwner?: string; instanceKey?: string; conflict?: string | null; conflictKind?: "independent" | "equal-independent" | "managed-modified" | null; safeDisableAgents?: string[]; safeToggleAgents?: string[]; locations?: Array<{ manifestPath: string; rootKind: string; managed: boolean; enabled: boolean; statusError?: string | null; originalPath?: string | null; associationPath?: string | null; selectable?: boolean }>; displayInstances?: FixtureSkill[] };
@@ -226,7 +226,7 @@ test("working copy sync actions explain direction, backup and GitHub behavior on
 type FixtureCache = { value: FixtureServer | null; localStartedAt: number; catalogStartedAt: number;
   localPending: Promise<FixtureServer> | null; catalogPending: Promise<FixtureServer> | null; mounted: number };
 
-function createHarness(saved = "{}", shared?: { server: FixtureServer; registry: SkillBatchRegistry; cache?: FixtureCache }, pageProps?: { hiddenAgents?: readonly string[]; showGrok?: boolean }) {
+function createHarness(saved = "{}", shared?: { server: FixtureServer; registry: SkillBatchRegistry; cache?: FixtureCache }, pageProps?: { hiddenAgents?: readonly string[]; showGrok?: boolean; connected?: readonly string[] }) {
   const slots: any[] = [];
   const effects: Array<() => void> = [];
   const cleanups = new Map<number, () => void>();
@@ -243,7 +243,8 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
   let renderQueued = false;
   let autoCommit = true;
   let unmounted = false;
-  const server = shared?.server ?? { status: "ok", message: "ok", skills: [skill("builtin", "", true), skill("alpha", "a/repo@main"), skill("zeta", "z/repo@main")],
+  const server: FixtureServer = shared?.server ?? { status: "ok", message: "ok", skills: [skill("builtin", "", true), skill("alpha", "a/repo@main"), skill("zeta", "z/repo@main")],
+    agentSkillsDirs: { claude: "C:/claude/skills", grok: "C:/grok/skills" },
     inventoryOk: true, repos: [] as FixtureRepo[], repositorySkills: [], repoCounts: {} as Record<string, number>, repoErrors: [], skillsDir: "", codexSkillsDir: "", backups: [] as FixtureBackup[], backupsOk: true };
   const registry = shared?.registry ?? new SkillBatchRegistry();
   const cache: FixtureCache = shared?.cache ?? { value: null, localStartedAt: 0, catalogStartedAt: 0, localPending: null, catalogPending: null, mounted: 0 };
@@ -251,6 +252,8 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
   let elements: Element[] = [];
   const context: Record<string, any> = {
     exports: {}, jsx: (type: any, props: any, ...children: any[]) => ({ type, props: props || {}, children }), fragment: "fragment",
+    window: new EventTarget(), AgentColumnScroll: "AgentColumnScroll",
+    useAgentColumns: (_page: string, columns: ManagementAgent[], connected: string[] = []) => ({ columns: orderAgentColumns(columns.map(agent => agent.id), defaultColumns, connected) }),
     useState: (initial: any) => {
       const index = cursor++;
       if (!(index in slots)) slots[index] = typeof initial === "function" ? initial() : initial;
@@ -306,15 +309,8 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
     skillRepoKey,
     matchesManagementQuery: (values: string[], query: string) => !query || values.some((value) => value?.toLowerCase().includes(query.toLowerCase())),
     LOCAL_IMPORT_REPO_KEY: "local",
-    repoUrl: () => "", SkillVersionPicker: "SkillVersionPicker", MCP_AGENTS: ["codex", "claude", "grok"],
-    filterVisibleMcpAgents: pageProps
-      ? realFilterVisibleMcpAgents
-      : (agents: readonly string[], hidden?: readonly string[]) => {
-          const set = new Set(hidden ?? []);
-          const filtered = agents.filter((agent) => !set.has(agent));
-          return filtered.length ? filtered : [...agents];
-        },
-    mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchTargets, skillCodexStatusError, skillBatchRegistry: registry, skillPageCache: cache,
+    repoUrl: () => "", SkillVersionPicker: "SkillVersionPicker",
+    mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchTargets, skillCodexStatusError, skillBatchRegistry: registry, skillPageCache: cache,
     appPrompt: async () => prompts.shift() ?? null, appConfirm: async (message: string) => hooks.confirm ? hooks.confirm(message) : true,
   };
   for (const name of ["PageHeader", "Button", "memo", "CxToolbar", "CxFilters", "CxRow", "CxBadge", "CxBanner", "CxCard", "CxEmpty", "CxLoading", "CxStatusIcon", "AgentToggle", "Menu", "MenuItem", "SortableSkillGroup", "GroupAgentSelect", "DndContext", "SortableContext",
@@ -338,7 +334,9 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
   function render(flush = true) {
     autoCommit = flush;
     cursor = 0; elements = []; effects.length = 0;
-    collect(context.exports.SkillsPage({ ...(pageProps ?? {}), notify: async (title: string, message: string, status: string) => { notices.push({ title, message, status }); } }), elements);
+    const managementAgents = ["codex", ...Object.keys(server.agentSkillsDirs ?? { claude: "", grok: "" })]
+      .map(id => ({ id, name: id, skills: `/home/${id}/skills` }));
+    collect(context.exports.SkillsPage({ ...pageProps, managementAgents, notify: async (title: string, message: string, status: string) => { notices.push({ title, message, status }); } }), elements);
     if (flush) flushEffects();
   }
   const find = (predicate: (node: Element) => boolean) => {
@@ -2217,6 +2215,17 @@ test("sub-drawers opened from a skill's details return to those details when clo
   ui.unmount();
 });
 
+test("an Agent without a bound directory has no row or group toggle", async () => {
+  const ui = createHarness();
+  ui.server.agentSkillsDirs = { claude: "" };
+  ui.render(); await tick(); ui.render();
+  const toggle = ui.rowElements("repo:a/repo", "a/repo@main", "alpha").find(node => node.type === "AgentToggle" && node.props.agent === "claude")!;
+  assert.equal(toggle.props.disabled, true);
+  assert.equal(toggle.props.hint, "未适配此 Agent 的 Skills 目录");
+  assert.equal(ui.groupSelect("repo:a/repo", "claude").props.busy, true);
+  ui.unmount();
+});
+
 test("empty inventory, no-match search and long groups each get their own state", async () => {
   const empty = createHarness();
   empty.server.skills = [];
@@ -2248,7 +2257,7 @@ test("empty inventory, no-match search and long groups each get their own state"
   ui.unmount();
 });
 
-test("extra installed skill agents share AgentToggle pills and group select-all without leaking hidden core agents", async () => {
+test("agent management is independent of sidebar visibility and uses the same columns for group actions", async () => {
   const ui = createHarness("{}", undefined, { showGrok: false });
   ui.server.agentSkillsDirs = {
     claude: "~/.claude/skills",
@@ -2278,8 +2287,8 @@ test("extra installed skill agents share AgentToggle pills and group select-all 
   );
   assert.deepEqual(
     row.filter((node) => node.type === "AgentToggle").map((node) => node.props.agent),
-    ["codex", "claude", "dsh", "opencode"],
-    "已安装的 dsh/opencode 应纳入统一 AgentToggle 列，且未接入本地服务的 grok 不应泄漏出来",
+    ["codex", "claude", "grok", "dsh", "opencode"],
+    "侧栏未显示的 Grok 和扩展 Agent 都可以独立管理",
   );
 
   const groupNodes: Element[] = [];
@@ -2292,7 +2301,7 @@ test("extra installed skill agents share AgentToggle pills and group select-all 
   collectGroup(ui.group("repo:a/repo").children[0]("handle"));
   assert.deepEqual(
     groupNodes.filter((node) => node.type === "GroupAgentSelect").map((node) => node.props.agent),
-    ["codex", "claude", "dsh", "opencode"],
+    ["codex", "claude", "grok", "dsh", "opencode"],
     "分组标题全选栏应与行内 Agent 列一致，包含 dsh 和 opencode",
   );
 
@@ -2306,16 +2315,18 @@ test("extra installed skill agents share AgentToggle pills and group select-all 
   ui.unmount();
 
   // 当 Grok 已接入本地服务（showGrok=true）时，Grok 也应同时出现在行内 AgentToggle 与分组全选栏。
-  const withGrok = createHarness("{}", undefined, { showGrok: true });
+  const withGrok = createHarness("{}", undefined, { showGrok: true, connected: ["grok", "dsh"] });
   withGrok.server.agentSkillsDirs = {
     claude: "~/.claude/skills",
     grok: "~/.grok/skills",
     dsh: "~/.dsh/skills",
   };
   withGrok.render(); await tick(); withGrok.render();
+  const columns = ["grok", "dsh", "codex", "claude"];
+  assert.ok(withGrok.find(node => node.type === "AgentColumnScroll"));
   assert.deepEqual(
     withGrok.rowElements("repo:a/repo", "a/repo@main", "alpha").filter((node) => node.type === "AgentToggle").map((node) => node.props.agent),
-    ["codex", "claude", "grok", "dsh"],
+    columns,
   );
   const withGrokGroupNodes: Element[] = [];
   const collectWithGrok = (node: any) => {
@@ -2327,7 +2338,7 @@ test("extra installed skill agents share AgentToggle pills and group select-all 
   collectWithGrok(withGrok.group("repo:a/repo").children[0]("handle"));
   assert.deepEqual(
     withGrokGroupNodes.filter((node) => node.type === "GroupAgentSelect").map((node) => node.props.agent),
-    ["codex", "claude", "grok", "dsh"],
+    columns,
   );
   withGrok.unmount();
 });

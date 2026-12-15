@@ -9,14 +9,14 @@ import { ArrowDownAZ, ArrowDownUp, ArrowDownZA, BookOpen, ChevronDown, ChevronsD
 import { t, tf } from "./i18n";
 import { appConfirm, appPrompt } from "./app-dialog";
 import { matchesManagementQuery, skillRepoKey } from "./management-model";
+import { AgentColumnScroll, useAgentColumns } from "./AgentColumnSettings";
 import { AgentToggle, Menu, MenuItem, PageButton as Button, PageHeader } from "./ManagementPages";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxRow, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AgentGlyph } from "./hub-shared";
-import { MCP_AGENTS } from "./agent-mcp-model";
-import { filterVisibleMcpAgents } from "./sidebar-agents";
+import type { ManagementAgent } from "./agent-columns";
 import "./ManagementPages.css";
 import { aggregateSkillGroupItems, applySkillBundleGroups, customSkillGroupKey, groupSkills, legacySkillCustomGroupName, migrateSkillGroupAssignments, migrateSkillInstanceAssignments, moveSkillGroup, nextSkillGroupSortDirection, readSkillGroupStorage, skillBundleExportGroups, skillBundleSelections, skillGroupAssignment, skillGroupIdentityKey, skillIdentityKey, sortSkillGroupKeys, sortSkillGroupsByName, type SkillGroup, type SkillGroupSortDirection } from "./skill-groups";
-import { mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry, type PendingSkillBatchOperation } from "./skill-agent-batch";
+import { mergeSkillAgentResult, skillAgentLabel, skillAgents, skillBatchHasPending, skillBatchState, skillBatchTargets, skillCodexStatusError, SkillBatchRegistry, type PendingSkillBatchOperation } from "./skill-agent-batch";
 import { SkillSourceMatchDrawer, type SourceSelection } from "./SkillSourceMatchDrawer";
 import { SkillDuplicatesDrawer } from "./SkillDuplicatesDrawer";
 import { SkillBundleExportDrawer } from "./SkillBundleExportDrawer";
@@ -128,6 +128,7 @@ function SkillRowView({ skill: s, repo, busy, update, conflict, guarded, codexTo
     {update ? <span title={update.repoKey !== s.repoKey ? t("同 ID 操作中") : undefined}><Button disabled onClick={() => {}}>{t(update.command === "uninstall_skill" ? "卸载排队中" : update.repoKey !== s.repoKey ? "同 ID 操作中" : update.state === "queued" ? "排队中" : update.command === "install_skill" ? "安装中" : "更新中")}</Button></span> : !s.installed && !s.bundled ? <Button disabled={guarded} onClick={() => actions.install(s)}>{t("安装")}</Button> : s.installed && s.updateAvailable && !guarded && canUpdate ? <Button onClick={() => actions.update(s, inPlaceUpdate)}>{t("更新")}</Button> : null}
     <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
       {agentColumns.map((agent) => {
+        const unbound = agent !== "codex" && !agentSkillsDirs?.[agent];
         const safeDisable = guarded && s.conflictKind === "managed-modified"
           && s.safeDisableAgents?.includes(agent) && skillAgents(s).includes(agent);
         const safeCodex = guarded && agent === "codex" && codexToggleSafe;
@@ -136,9 +137,9 @@ function SkillRowView({ skill: s, repo, busy, update, conflict, guarded, codexTo
         return <AgentToggle agent={agent} key={agent} name={s.name || s.id}
           enabled={s.installed && !(agent === "codex" && statusError) && (batchSuccess ? batchSuccess.enabled : skillAgents(s).includes(agent))}
           statusUnknown={agent === "codex" && !!statusError}
-          disabled={busy || !s.installed || s.bundled || (agent === "codex" && !!statusError) || (guarded && skillAgents(s).includes(agent) && !safeDisable && !safeCodex) || skillBatchHasPending(batchOperations, [s], agent)}
+          disabled={unbound || busy || !s.installed || s.bundled || (agent === "codex" && !!statusError) || (guarded && skillAgents(s).includes(agent) && !safeDisable && !safeCodex) || skillBatchHasPending(batchOperations, [s], agent)}
           title={agentSkillsDirs?.[agent]}
-          hint={agent === "codex" && statusError ? tf("状态未知：{0}", [statusError]) : backupModifiedCopy ? t("停用并备份已修改的受控副本") : (safeCodex || (safeDisable && agent === "codex")) ? t("只修改 Codex 的技能启用状态") : conflict ? s.conflict || t("同名 Skill 内容存在冲突") : guarded ? t("请按安装位置管理") : !s.installed ? t("未安装") : s.bundled ? t("Codex 自带，只读") : undefined}
+          hint={unbound ? t("未适配此 Agent 的 Skills 目录") : agent === "codex" && statusError ? tf("状态未知：{0}", [statusError]) : backupModifiedCopy ? t("停用并备份已修改的受控副本") : (safeCodex || (safeDisable && agent === "codex")) ? t("只修改 Codex 的技能启用状态") : conflict ? s.conflict || t("同名 Skill 内容存在冲突") : guarded ? t("请按安装位置管理") : !s.installed ? t("未安装") : s.bundled ? t("Codex 自带，只读") : undefined}
           onToggle={async () => {
             if (needsSync && !skillAgents(s).includes(agent)) {
               if (await actions.syncCopies(s)) await actions.run("set_skill_enabled_for", {agent, id: s.id, enabled: true});
@@ -331,7 +332,7 @@ function useSkillsData(notify: Notify) {
   return { data, setDataState, batchOwner, mounted, dataRequest, loading, refreshingCatalog, loadError, load, reloadLocal, applyCurrentPayload };
 }
 
-export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify: Notify; hiddenAgents?: readonly string[]; showGrok?: boolean }) {
+export function SkillsPage({ notify, managementAgents, onManagementAgentsChange, connected }: { notify: Notify; managementAgents: ManagementAgent[]; onManagementAgentsChange: (agents: ManagementAgent[]) => void; connected?: readonly string[] }) {
   const { data, setDataState, batchOwner, mounted, dataRequest, loading, refreshingCatalog, loadError, load, reloadLocal, applyCurrentPayload } = useSkillsData(notify);
   const [tab, setTab] = useState<"discover" | "installed">("installed");
   const [query, setQuery] = useState("");
@@ -351,11 +352,8 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
   const [bundleExportOpen, setBundleExportOpen] = useState(false);
   const [updateTarget, setUpdateTarget] = useState<{ id: string; repoKey: string; localPath?: string } | null>(null);
   const [repoSelection, setRepoSelection] = useState<string | null>(null);
-  // 每个 Agent 一列（含后端探测到的扩展 Agent，如 DeepSeek Harness / OpenCode）。数组是每个 SkillRow 的属性，用 useMemo 保持引用稳定，避免行的 memo 失效。
-  const agentColumns = useMemo<string[]>(
-    () => resolveSkillAgentColumns(filterVisibleMcpAgents(MCP_AGENTS, hiddenAgents, showGrok), data?.agentSkillsDirs, MCP_AGENTS),
-    [hiddenAgents, showGrok, data?.agentSkillsDirs],
-  );
+  const { columns: agentColumns, button: agentSettings } = useAgentColumns("skills", managementAgents, connected, !data,
+    next => { onManagementAgentsChange(next); void reloadLocal(); });
   // 显式折叠/展开记录：分组数 <= 3 时默认展开，更多分组默认折叠。
   const [groupExpanded, setGroupExpanded] = useState<Map<string, boolean>>(new Map());
   // 每组展开了多少行（默认 SKILL_GROUP_PAGE）。
@@ -882,6 +880,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
       </Menu>
     </>} />
     <CxToolbar query={query} onQuery={setQuery} placeholder={t("搜索 Skills 或仓库")}>
+      {agentSettings}
       <button type="button" className="cx-primary" onClick={openRepoWorkspace}><Link size={15}/>{t("管理仓库")}</button>
     </CxToolbar>
     <CxFilters label="Skills" value={tab} onChange={(next) => { setTab(next); if (next === "installed" && tab !== next) void load("list_installed_skills", true); }}
@@ -911,6 +910,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
     </CxBanner>}
     {data?.repoErrors?.length ? <CxBanner tone="warn" icon={<Link />} title={t(data.inventoryOk && data.backupsOk ? "部分仓库读取失败" : "Skill 数据读取失败")} detail={<span className="cx-skill-repo-errors">{data.repoErrors.map((e) => <span key={e}>{e}</span>)}</span>} /> : null}
     <div className="cx-skill-groups" aria-busy={pageLoading} data-columns={agentColumns.length}>
+      {groups.length > 0 && <AgentColumnScroll/>}
       {emptyState ? <CxCard>{emptyState}</CxCard> : null}
       {groups.length ?
         <DndContext sensors={groupSensors} collisionDetection={closestCenter} onDragEnd={handleGroupDragEnd}>
@@ -939,7 +939,7 @@ export function SkillsPage({ notify, hiddenAgents, showGrok = false }: { notify:
                 onClick={() => queueGroupUpdates(updateTargets)}><CloudDownload size={15}/></button>}
               <div className="cx-agent-toggles" role="group" aria-label={`${group.label} · ${t("全选")}`}>
                 {agentColumns.map((agent) => <GroupAgentSelect group={group} agent={agent} key={agent}
-                  busy={busy || skillBatchHasPending(batchOperations, allGroupItems, agent)} operations={batchOperations}
+                  busy={busy || (agent !== "codex" && !data?.agentSkillsDirs?.[agent]) || skillBatchHasPending(batchOperations, allGroupItems, agent)} operations={batchOperations}
                   prepareSkill={batchSkill}
                   onChange={(enabled) => { void runBatch(group, agent, enabled).catch((error) => notify("Skills", String(error), "failed")); }}/>)}
               </div>

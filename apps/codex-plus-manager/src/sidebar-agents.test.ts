@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  filterVisibleMcpAgents,
   filterVisibleSessionAgents,
   filterVisibleSidebarTools,
   normalizeHiddenSidebarAgents,
@@ -79,14 +78,7 @@ test("设置 → 通用有「显示的 Agent」开关，并连到侧栏、首页
   assert.match(readSource("./cursor-ui.css"), /:root \.shell \.gw-switch\.is-on:disabled/);
 });
 
-test("隐藏的 Agent 联动过滤 MCP、Skills 与会话页签，并在当前会话页签被隐藏时自动回退（#3368 / #3516）", () => {
-  // 默认 Grok 未接入本地服务时不展示（#3516）。
-  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], []), ["codex", "claude"]);
-  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], ["claude"]), ["codex"]);
-  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], ["codex"]), ["claude"]);
-  // Grok 已接入本地服务时才展示 Grok 列。
-  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], [], true), ["codex", "claude", "grok"]);
-  assert.deepEqual(filterVisibleMcpAgents(["codex", "claude", "grok"], ["claude"], true), ["codex", "grok"]);
+test("隐藏的 Agent 仍联动过滤会话，MCP 与 Skills 独立使用完整的管理清单", () => {
 
   // 会话页的 Claude 页签包含 Claude Desktop 会话：仅当两者都隐藏时才隐去；Grok 未接入时不展示。
   assert.deepEqual(filterVisibleSessionAgents(["codex", "claude", "grok"], ["claude"]), ["codex", "claude"]);
@@ -102,6 +94,9 @@ test("隐藏的 Agent 联动过滤 MCP、Skills 与会话页签，并在当前�
   const app = readAppSource();
   assert.match(app, /<SessionAgentTabs hiddenAgents=\{hiddenSidebarAgents\}[\s\S]*?showGrok=\{grokVisible\}/);
   assert.match(app, /<SessionsView agent=\{sessionTab\} hiddenAgents=\{hiddenSidebarAgents\}[\s\S]*?showGrok=\{grokVisible\}/);
-  assert.match(app, /<McpPage[\s\S]*?hiddenAgents=\{hiddenSidebarAgents\}[\s\S]*?showGrok=\{grokVisible\}/);
-  assert.match(app, /<SkillsPage hiddenAgents=\{hiddenSidebarAgents\}[\s\S]*?showGrok=\{grokVisible\}/);
+  for (const component of ["McpPage", "SkillsPage"]) {
+    const usage = app.slice(app.indexOf(`<${component}`)).split("/>")[0];
+    assert.match(usage, /managementAgents=\{managementAgents\}/);
+    assert.doesNotMatch(usage, /hiddenAgents=|showGrok=/);
+  }
 });

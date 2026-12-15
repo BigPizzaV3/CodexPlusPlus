@@ -818,6 +818,11 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "list_installed_skills":
     case "refresh_skill_catalog": return demoSkills as T;
     case "refresh_plugin_market": return demoPluginMarket as T;
+    case "list_management_agents": return [
+      { id: "codex", name: "Codex", installed: true, skills: "~/.codex/skills", mcp: "~/.codex/config.toml" },
+      { id: "claude", name: "Claude Code", installed: true, skills: "~/.claude/skills", mcp: "~/.claude.json" },
+      { id: "grok", name: "Grok", installed: true, skills: "~/.grok/skills", mcp: "~/.grok/config.toml" },
+    ] as T;
     case "load_agent_mcp":
     case "save_agent_mcp": return ok({ config: demoAgentMcp[String(args.agent)] }) as T;
     case "load_gateway_usage": return gatewayUsage as T;
