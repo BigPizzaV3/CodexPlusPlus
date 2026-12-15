@@ -66,6 +66,7 @@ pub mod sessions;
 pub mod speed;
 pub mod store;
 mod subagent_models;
+pub use subagent_models::sync_agent_role_configs;
 pub mod subscriptions;
 pub mod usage;
 

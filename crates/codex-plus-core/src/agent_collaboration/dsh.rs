@@ -148,6 +148,9 @@ mod tests {
                 prompt: "test".to_owned(),
                 cwd: temp.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         let path = prepare_overlay(&store, &task, &agent).unwrap().unwrap();

@@ -989,6 +989,67 @@ impl Default for KeyPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Coordinator,
+    Worker,
+    Reviewer,
+}
+
+impl AgentRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "coordinator" | "codex_plus_coordinator" => Some(Self::Coordinator),
+            "worker" | "codex_plus_worker" => Some(Self::Worker),
+            "reviewer" | "codex_plus_reviewer" => Some(Self::Reviewer),
+            _ => None,
+        }
+    }
+
+    pub fn agent_type(self) -> &'static str {
+        match self {
+            Self::Coordinator => "codex_plus_coordinator",
+            Self::Worker => "codex_plus_worker",
+            Self::Reviewer => "codex_plus_reviewer",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiAgentRouting {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    /// 只把经 Codex++ 委派的 Codex CLI 子任务按角色模型组启动。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_codex_cli_tasks: bool,
+    #[serde(default)]
+    pub coordinator_group: String,
+    #[serde(default)]
+    pub worker_group: String,
+    #[serde(default)]
+    pub reviewer_group: String,
+}
+
+impl MultiAgentRouting {
+    pub fn group_for(&self, role: AgentRole) -> &str {
+        match role {
+            AgentRole::Coordinator => &self.coordinator_group,
+            AgentRole::Worker => &self.worker_group,
+            AgentRole::Reviewer => &self.reviewer_group,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySettings {
@@ -1086,6 +1147,9 @@ pub struct GatewaySettings {
         skip_serializing_if = "crate::gateway::redaction::RedactionSettings::is_default"
     )]
     pub redaction: crate::gateway::redaction::RedactionSettings,
+    /// 原生子智能体与显式使用 Codex++ Gateway 的 Codex CLI 协作角色路由；默认关闭。
+    #[serde(default, skip_serializing_if = "is_default_multi_agent_routing")]
+    pub multi_agent_routing: MultiAgentRouting,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1138,6 +1202,7 @@ impl Default for GatewaySettings {
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
             redaction: crate::gateway::redaction::RedactionSettings::default(),
+            multi_agent_routing: MultiAgentRouting::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
@@ -1153,6 +1218,10 @@ pub fn group_owner(agent: &str) -> &str {
         "claude-desktop-local" => "claude-desktop",
         other => other,
     }
+}
+
+fn is_default_multi_agent_routing(value: &MultiAgentRouting) -> bool {
+    value == &MultiAgentRouting::default()
 }
 
 impl GatewaySettings {

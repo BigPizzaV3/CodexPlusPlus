@@ -201,8 +201,12 @@ fn task(id: &str, updated_at_ms: u64) -> TaskRecord {
         parent_task_id: Some("SECRET_PARENT".to_string()),
         created_at_ms: 1,
         updated_at_ms,
+        queued_at_ms: 0,
         cancel_requested: true,
         progress: "SECRET_PROGRESS".to_string(),
+        role: None,
+        model_group: None,
+        requires_approval: false,
     }
 }
 

@@ -8,12 +8,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Store, TaskRecord, TaskRequest, executor, is_terminal};
+use crate::gateway::store::AgentRole;
 
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
 const MAX_CONCURRENT_WAITS: usize = 8;
 
-const INSTRUCTIONS: &str = "在当前 Codex 对话中承接用户的自然语言委派。用户明确要求 DeepSeek/DeepSeek Harness 时调用 delegate_to_deepseek；明确要求 Claude/Claude Code 时调用 delegate_to_claude_code；明确要求另一个 Codex 时调用 delegate_to_codex；明确要求 Google Antigravity、Antigravity 或反重力时调用 delegate_to_antigravity，不能用默认 Agent 替换用户点名的对象。用户泛指委派给其他 Agent、未指定对象时使用 delegate_task，省略 agentId 会采用 Codex++ 配置的默认 Agent；显式 agentId 始终优先。用户的委派请求已构成执行该任务的授权，不要再要求每次确认，也不要让用户去管理面板手工提交任务。提供完整、自包含的 prompt 和已存在的绝对 cwd。工具可能编辑该目录并消耗原生 CLI 账户额度，权限仍由各 CLI 控制。返回 queued/taskId 只代表任务已接收；先继续独立工作，再用 wait_task（每次最多 30 秒）或 get_task 收取结果，必须把结果带回当前对话。pending=true 时可继续工作并稍后查询；只有 task.status=completed 才能报告子任务成功，failed/cancelled/interrupted 必须如实说明，结果不确定时禁止自动重发。同一 Agent 可以同时运行多个任务（并发上限在 Codex++ 中按 Agent 设置，默认 1），互不依赖的子任务可以连续派发、各自用 taskId 收取；运行中的任务达到上限时新任务会排队（返回 queued 和排队进度），任一任务结束后按提交顺序自动启动，不同 Agent 可并行。并发任务各自独立进程和会话，但会在各自 cwd 中直接改文件：可能同时运行的任务应使用不同的 cwd（例如各自的 git worktree），返回 cwdWarning 时说明同目录有其他任务可能同时运行；只有排队已满、目标未启用或不可用时才报错，此时报告该目标的问题，不擅自改派。continueTaskId 只续本工具先前创建的同 Agent、同目录已完成 CLI 会话。这些是外部 harness/CLI 协作任务，不是原生 spawn_agent 子树，也不能接管或唤醒同窗口中已有桌面会话。";
+const INSTRUCTIONS: &str = "在当前 Codex 对话中承接用户的自然语言委派。用户明确要求 DeepSeek/DeepSeek Harness 时调用 delegate_to_deepseek；明确要求 Claude/Claude Code 时调用 delegate_to_claude_code；明确要求另一个 Codex 时调用 delegate_to_codex；明确要求 Google Antigravity、Antigravity 或反重力时调用 delegate_to_antigravity，不能用默认 Agent 替换用户点名的对象。用户泛指委派给其他 Agent、未指定对象时使用 delegate_task，省略 agentId 会采用 Codex++ 配置的默认 Agent；显式 agentId 始终优先。按任务分配 worker/reviewer/coordinator 角色；代码审查、安全审计和高风险改动复核优先 reviewer，架构设计、复杂规划与任务拆分优先 coordinator，常规实现交给 worker。提供完整、自包含的 prompt 和已存在的绝对 cwd。每个 MCP 委派任务都会进入 awaiting_approval，必须等待用户在 Codex++ 管理器批准后才能启动；queued/awaiting_approval 只代表已接收，不代表执行。返回 taskId 后用 wait_task（每次最多 30 秒）或 get_task 收取结果，必须把结果带回当前对话。pending=true 时可继续独立工作并稍后查询；只有 task.status=completed 才能报告子任务成功，failed/cancelled/interrupted 必须如实说明，结果不确定时禁止自动重发。同一 Agent 可以同时运行多个任务（并发上限在 Codex++ 中按 Agent 设置，默认 1）；并发任务应使用不同 cwd（例如各自的 git worktree），不要在共享工作目录中并行编辑。continueTaskId 只续本工具先前创建的同 Agent、同目录已完成 CLI 会话。这些是外部 CLI 协作任务，不是原生 spawn_agent 子树，也不能接管或唤醒同窗口中已有桌面会话。";
 
 enum InputLine {
     Data(Vec<u8>),
@@ -253,6 +254,10 @@ struct DelegateArguments {
     cwd: String,
     #[serde(default)]
     continue_task_id: Option<String>,
+    #[serde(default)]
+    role: Option<AgentRole>,
+    #[serde(default)]
+    model_group: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +267,24 @@ struct FixedDelegateArguments {
     cwd: String,
     #[serde(default)]
     continue_task_id: Option<String>,
+    #[serde(default)]
+    role: Option<AgentRole>,
+    #[serde(default)]
+    model_group: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendTaskArguments {
+    agent_id: String,
+    prompt: String,
+    cwd: String,
+    #[serde(default)]
+    continue_task_id: Option<String>,
+    #[serde(default)]
+    role: Option<AgentRole>,
+    #[serde(default)]
+    model_group: Option<String>,
 }
 
 fn delegation_request(store: &Store, name: &str, arguments: Value) -> anyhow::Result<TaskRequest> {
@@ -277,6 +300,9 @@ fn delegation_request(store: &Store, name: &str, arguments: Value) -> anyhow::Re
             prompt: arguments.prompt,
             cwd: arguments.cwd,
             continue_task_id: arguments.continue_task_id,
+            role: arguments.role,
+            model_group: arguments.model_group,
+            requires_approval: true,
         });
     }
     let agent_id = match name {
@@ -287,20 +313,26 @@ fn delegation_request(store: &Store, name: &str, arguments: Value) -> anyhow::Re
         _ => anyhow::bail!("未知委派工具"),
     };
     let arguments: FixedDelegateArguments = serde_json::from_value(arguments)
-        .context("固定 Agent 委派仅接受 prompt、cwd、continueTaskId；不能通过 agentId 改派")?;
+        .context("固定 Agent 委派不能通过 agentId 改派")?;
     Ok(TaskRequest {
         agent_id: agent_id.to_owned(),
         prompt: arguments.prompt,
         cwd: arguments.cwd,
         continue_task_id: arguments.continue_task_id,
+        role: arguments.role,
+        model_group: arguments.model_group,
+        requires_approval: true,
     })
 }
 
 fn dispatch_task(store: &Store, request: TaskRequest) -> anyhow::Result<Value> {
-    let task = store.submit(request)?;
-    executor::spawn_task(store.clone(), task.id.clone());
+    // 所有 MCP 入口只能提交待审任务，启动权留在管理器的批准操作。
+    let task = store.submit(TaskRequest {
+        requires_approval: true,
+        ..request
+    })?;
     let mut result = json!({"taskId": task.id, "task": task, "pending": true,
-        "next": "任务已接收，queued 不代表成功；同一 Agent 运行中的任务未达并发上限时直接启动，达到上限时排队，任一任务结束后按提交顺序自动启动（见 task.progress）。继续独立工作，随后使用 wait_task/get_task 查询这个 taskId，将终态和答案带回当前对话；不要重复派发。"});
+        "next": "任务已接收；awaiting_approval 表示等待用户在 Codex++ 管理器批准，queued 表示已批准并等待启动。不要重复派发，随后使用 wait_task/get_task 查询同一 taskId，将终态和答案带回当前对话。"});
     // 不强制分目录：同一 cwd 有其他可能同时运行的任务时只给一句提示（#2800）。
     if let Ok(count) = store.overlapping_cwd_tasks(&task.id)
         && count > 0
@@ -337,9 +369,19 @@ fn wait_arguments(arguments: Value) -> anyhow::Result<WaitArguments> {
 fn wait_snapshot(task: TaskRecord, timed_out: bool) -> Value {
     let pending = !is_terminal(&task.status);
     let succeeded = task.status == "completed";
-    let queued = task.status == "queued";
+    let next = if task.status == "awaiting_approval" {
+        "任务等待用户批准。继续独立工作或稍后使用同一 taskId 查询；不要重发任务。"
+    } else if task.status == "queued" {
+        "任务已批准但仍在排队，轮到后自动启动。继续独立工作或稍后使用同一 taskId 查询；不要重发任务。"
+    } else if pending {
+        "任务仍在运行。继续独立工作或稍后使用同一 taskId 查询；不要重发任务。"
+    } else if succeeded {
+        "任务已完成，将答案带回当前对话。"
+    } else {
+        "任务未成功完成，向用户如实说明 task.status 和 task.error，不要自动重发或报告成功。"
+    };
     json!({"taskId": task.id, "task": task, "pending": pending, "timedOut": timed_out && pending, "succeeded": succeeded,
-        "next": if queued { "任务仍在排队，轮到后自动启动（见 task.progress）。继续独立工作或稍后用同一 taskId 调用 wait_task/get_task；不要重发任务。" } else if pending { "任务仍在运行。继续独立工作或稍后用同一 taskId 调用 wait_task/get_task；不要重发任务。" } else if succeeded { "任务已完成，将答案带回当前对话。" } else { "任务未成功完成，向用户如实汇报 task.status 和 task.error，不要自动重发或报告成功。" }})
+        "next": next})
 }
 
 async fn wait_task(store: &Store, arguments: Value) -> anyhow::Result<Value> {
@@ -389,8 +431,17 @@ fn call_tool(store: &Store, name: &str, arguments: Value) -> anyhow::Result<Valu
             dispatch_task(store, delegation_request(store, name, arguments)?)
         }
         "send_task" => {
-            let request: TaskRequest =
+            let arguments: SendTaskArguments =
                 serde_json::from_value(arguments).context("send_task 参数无效")?;
+            let request = TaskRequest {
+                agent_id: arguments.agent_id,
+                prompt: arguments.prompt,
+                cwd: arguments.cwd,
+                continue_task_id: arguments.continue_task_id,
+                role: arguments.role,
+                model_group: arguments.model_group,
+                requires_approval: true,
+            };
             dispatch_task(store, request)
         }
         "get_task" => Ok(serde_json::to_value(store.task(required_id(&arguments)?)?)?),
@@ -431,7 +482,9 @@ fn tool_definitions() -> Vec<Value> {
     let fixed_schema = json!({"type": "object", "properties": {
         "prompt": {"type": "string", "maxLength": 65536, "description": "自包含的子任务、必要背景与验收标准"},
         "cwd": {"type": "string", "description": "已存在的绝对工作目录"},
-        "continueTaskId": {"type": ["string", "null"], "description": "可选：继续本工具先前创建的同 Agent、同目录已完成任务"}
+        "continueTaskId": {"type": ["string", "null"], "description": "可选：继续本工具先前创建的同 Agent、同目录已完成任务"},
+        "role": {"type": "string", "enum": ["coordinator", "worker", "reviewer"], "description": "可选角色；默认按任务内容分配"},
+        "modelGroup": {"type": "string", "description": "可选 Codex++ Gateway 模型组 ID；仅 Codex CLI 且显式启用 Gateway 路由时使用"}
     }, "required": ["prompt", "cwd"], "additionalProperties": false});
     let mut delegate_schema = fixed_schema.clone();
     delegate_schema["properties"]["agentId"] = json!({"type": "string", "enum": ["codex", "deepseek", "claude", "antigravity"], "description": "可选；省略时使用 Codex++ 默认 Agent，明确指定时优先使用该目标"});
@@ -441,12 +494,12 @@ fn tool_definitions() -> Vec<Value> {
         json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false});
     vec![
         json!({"name": "list_agents", "description": "只读：列出默认 Agent、固定 CLI worker 与启用状态。available 只验证本机文件，不代表登录成功；配置在 Codex++ 中管理。", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}, "annotations": {"readOnlyHint": true}}),
-        json!({"name": "delegate_to_deepseek", "description": "把用户指定的子任务交给 DeepSeek Harness。用户点名 DeepSeek 时使用本工具，固定目标不受默认 Agent 设置影响。异步启动真实外部 CLI，可能编辑 cwd 并消耗账户额度；返回 taskId 后先做独立工作，再 wait_task/get_task 收取结果带回当前对话。不是原生 spawn_agent 子树，不接管已有桌面会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队、按提交顺序自动启动，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
-        json!({"name": "delegate_to_claude_code", "description": "把用户指定的子任务交给 Claude Code。用户点名 Claude/Claude Code 时使用本工具，固定目标不受默认 Agent 设置影响。异步启动真实外部 CLI，可能编辑 cwd 并消耗账户额度；返回 taskId 后先做独立工作，再 wait_task/get_task 收取结果带回当前对话。调用的是 Claude Code harness，不是 Claude Desktop 普通 Chat，也不接管已有会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队、按提交顺序自动启动，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
-        json!({"name": "delegate_to_codex", "description": "把子任务交给另一个 Codex CLI 会话。用户明确要求另一个 Codex 时使用本工具，固定目标不受默认 Agent 设置影响。可能编辑 cwd 并消耗账户额度；异步返回 taskId 后先做独立工作，再 wait_task/get_task 收结果。不是当前对话原生 spawn_agent 子树，也不接管已有桌面会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队、按提交顺序自动启动，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
+        json!({"name": "delegate_to_deepseek", "description": "把用户指定的子任务交给 DeepSeek Harness。用户点名 DeepSeek 时使用本工具，固定目标不受默认 Agent 设置影响。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动 CLI；可能编辑 cwd 并消耗账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收取结果带回当前对话。不是原生 spawn_agent 子树，不接管已有桌面会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
+        json!({"name": "delegate_to_claude_code", "description": "把用户指定的子任务交给 Claude Code。用户点名 Claude/Claude Code 时使用本工具，固定目标不受默认 Agent 设置影响。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动 CLI；可能编辑 cwd 并消耗账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收取结果带回当前对话。调用的是 Claude Code harness，不是 Claude Desktop 普通 Chat，也不接管已有会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
+        json!({"name": "delegate_to_codex", "description": "把子任务交给另一个 Codex CLI 会话。用户明确要求另一个 Codex 时使用本工具，固定目标不受默认 Agent 设置影响。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动 CLI；可能编辑 cwd 并消耗账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收结果。不是当前对话原生 spawn_agent 子树，也不接管已有桌面会话。同一 Agent 可并发执行多个任务（上限按 Agent 配置，默认 1），达到上限时排队，排队已满会报错；并发任务请使用不同 cwd 避免互相修改相同文件。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
         json!({"name": "delegate_to_antigravity", "description": "把用户指定的子任务交给 Google Antigravity CLI。用户明确要求 Google Antigravity、Antigravity 或反重力时使用本工具，固定目标不受默认 Agent 设置影响。使用官方 agy CLI 的 stream-json 协议，可能编辑 cwd 并消耗账户额度；返回 taskId 后再 wait_task/get_task 收取结果。支持显式会话续聊，不接管已经打开的 Antigravity 桌面会话。只有 CLI 退出成功、根 conversation_id 一致、result.status=SUCCESS 且存在 result.response 才算完成。失败不自动重发。", "inputSchema": fixed_schema, "annotations": dispatch_annotations}),
-        json!({"name": "delegate_task", "description": "用户泛指委派给其他 Agent 时使用：省略 agentId 会路由到 Codex++ 配置的默认 Agent，显式 agentId 始终优先。目标未启用或不可用时直接报错，不改派别家。可能编辑 cwd 并消耗原生 CLI 账户额度；异步返回 taskId 后先做独立工作，再 wait_task/get_task 收取终态及答案并带回当前对话。不是原生 spawn_agent 子树，不接管已有桌面会话。", "inputSchema": delegate_schema, "annotations": dispatch_annotations}),
-        json!({"name": "send_task", "description": "兼容入口：向显式 agentId 异步派发真实 CLI 任务。可能编辑 cwd 并消耗账户额度；continueTaskId 只续本工具创建的同 Agent、同目录已完成会话。返回 taskId 后先做独立工作，再 wait_task/get_task 收结果；queued 不代表成功；同一 Agent 运行中的任务达到并发上限时排队，失败不自动重发；并发任务请使用不同 cwd。不唤醒已有桌面会话。", "inputSchema": send_schema, "annotations": dispatch_annotations}),
+        json!({"name": "delegate_task", "description": "用户泛指委派给其他 Agent 时使用：省略 agentId 会路由到 Codex++ 配置的默认 Agent，显式 agentId 始终优先。目标未启用或不可用时直接报错，不改派别家。任务进入 awaiting_approval，用户批准后才启动；可能编辑 cwd 并消耗原生 CLI 账户额度。返回 taskId 后先做独立工作，再 wait_task/get_task 收取终态及答案并带回当前对话。不是原生 spawn_agent 子树，不接管已有桌面会话。", "inputSchema": delegate_schema, "annotations": dispatch_annotations}),
+        json!({"name": "send_task", "description": "兼容入口：向显式 agentId 提交真实 CLI 任务。任务进入 awaiting_approval，用户在 Codex++ 管理器批准后才启动；可能编辑 cwd 并消耗账户额度。continueTaskId 只续本工具创建的同 Agent、同目录已完成会话。返回 taskId 后先做独立工作，再 wait_task/get_task 收结果；queued 不代表成功；同一 Agent 运行中的任务达到并发上限时排队，失败不自动重发；并发任务请使用不同 cwd。不唤醒已有桌面会话。", "inputSchema": send_schema, "annotations": dispatch_annotations}),
         json!({"name": "wait_task", "description": "只读：用 taskId 等待先前委派任务，timeoutMs 为 0..30000，默认最多等待 30 秒；终态立即返回。返回 task、pending、timedOut、succeeded。pending=true 时继续独立工作并稍后查询同一 taskId；只有 task.status=completed 才成功，failed/cancelled/interrupted 必须如实报告，绝不因此自动重发。", "inputSchema": {"type": "object", "properties": {"taskId": {"type": "string"}, "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 30000, "default": 30000}}, "required": ["taskId"], "additionalProperties": false}, "annotations": {"readOnlyHint": true}}),
         json!({"name": "get_task", "description": "只读：立即查询任务持久化状态与输出。completed/failed/cancelled/interrupted 为终态；只有 completed 代表成功，interrupted 表示结果不确定，不应自动重发。把子任务结果带回当前对话。", "inputSchema": id_schema, "annotations": {"readOnlyHint": true}}),
         json!({"name": "list_tasks", "description": "只读：活跃任务优先，随后列出最近的持久化协作任务，最多 50 条；不会启动 Agent。", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": false}, "annotations": {"readOnlyHint": true}}),
@@ -477,6 +530,28 @@ mod tests {
 
     fn delegate_arguments(directory: &tempfile::TempDir) -> Value {
         json!({"prompt": "检查给定实现并返回结论", "cwd": directory.path().to_str().unwrap()})
+    }
+
+    #[test]
+    fn mcp_cannot_bypass_approval_or_start_a_rejected_task() {
+        let (directory, store) = configured_store();
+        for tool in ["delegate_to_codex", "delegate_task", "send_task"] {
+            let mut args = delegate_arguments(&directory);
+            if tool != "delegate_to_codex" {
+                args["agentId"] = json!("codex");
+            }
+            args["requiresApproval"] = json!(false);
+            assert!(call_tool(&store, tool, args.clone()).is_err());
+            args.as_object_mut().unwrap().remove("requiresApproval");
+            let result = call_tool(&store, tool, args).unwrap();
+            let id = result["taskId"].as_str().unwrap();
+            assert_eq!(result["task"]["status"], "awaiting_approval");
+            assert!(call_tool(&store, "approve_task", json!({"taskId": id})).is_err());
+            assert!(!store.claim(id).unwrap());
+            store.reject(id).unwrap();
+            assert!(store.approve(id).is_err());
+            assert!(!store.claim(id).unwrap());
+        }
     }
 
     #[test]
@@ -568,13 +643,14 @@ mod tests {
         assert_eq!(response["pending"], true);
         assert_eq!(response["timedOut"], true);
         assert_eq!(response["succeeded"], false);
-        assert_eq!(response["task"]["status"], "queued");
+        assert_eq!(response["task"]["status"], "awaiting_approval");
         assert!(
             wait_task(&store, json!({"taskId": task.id, "timeoutMs": 30001}))
                 .await
                 .is_err()
         );
 
+        store.approve(&task.id).unwrap();
         store.claim(&task.id).unwrap();
         let finish_store = store.clone();
         let finish_id = task.id.clone();

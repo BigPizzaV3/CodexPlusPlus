@@ -16,6 +16,7 @@ use tokio::process::{Child, Command};
 use super::antigravity_windows;
 
 use super::{AgentConfig, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, QueueTurn, Store, TaskRecord};
+use crate::gateway::store::GatewayStore;
 
 /// 排在队首（前面只剩正在运行的那个）时检查是否轮到的间隔；本进程内任务结束时会立即唤醒，不必等满。
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -490,11 +491,25 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
         None
     };
     let mut command = Command::new(executable);
+    let model = if provider == Provider::Codex {
+        if let Some(group_id) = task.model_group.as_deref() {
+            let gateway = GatewayStore::default()
+                .load()
+                .context("无法读取 Codex++ Gateway 配置，未启动 Codex CLI")?;
+            gateway
+                .codex_cli_role_model(group_id)
+                .context("任务快照中的 Gateway 模型组不可用，未启动 Codex CLI")?
+        } else {
+            agent.model.clone()
+        }
+    } else {
+        agent.model.clone()
+    };
     configure_cli(
         &mut command,
         provider,
         &task.session_id,
-        &agent.model,
+        &model,
         overlay.as_deref(),
     );
     command
@@ -1611,6 +1626,9 @@ mod tests {
                 prompt: "literal $(do-not-run) `no-command` \" '\n中文任务".to_owned(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         assert!(store.claim(&task.id).unwrap());
@@ -1757,6 +1775,9 @@ mod tests {
             ),
             cwd: directory.path().to_string_lossy().into_owned(),
             continue_task_id: None,
+            role: None,
+            model_group: None,
+            requires_approval: false,
         };
         let task = store.submit(request).unwrap();
         assert!(store.claim(&task.id).unwrap());
@@ -1777,6 +1798,9 @@ mod tests {
             prompt: "Recall the exact marker from the previous turn. Reply with only that marker. Do not use tools or access files.".to_owned(),
             cwd: directory.path().to_string_lossy().into_owned(),
             continue_task_id: Some(task.id),
+            role: None,
+            model_group: None,
+            requires_approval: false,
         }).unwrap();
         assert!(store.claim(&follow_up.id).unwrap());
         let resumed = run_task(&store, &follow_up.id).await.unwrap();
@@ -1978,6 +2002,9 @@ mod tests {
                 prompt: "literal $(do-not-run) `no-command` \" ' $HOME\n第二行".to_owned(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         assert!(store.claim(&task.id).unwrap());
@@ -2134,6 +2161,9 @@ mod tests {
                 prompt: "排在后面".to_owned(),
                 cwd: directory.path().to_string_lossy().into_owned(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         let waiter_store = store.clone();
@@ -2166,6 +2196,9 @@ mod tests {
                 prompt: prompt.to_owned(),
                 cwd: directory.to_string_lossy().into_owned(),
                 continue_task_id: None,
+            role: None,
+            model_group: None,
+            requires_approval: false,
             })
             .unwrap()
     }
@@ -2436,6 +2469,9 @@ mod tests {
                 prompt: "Reply only OK.".to_owned(),
                 cwd: temp.path().to_string_lossy().to_string(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
 
