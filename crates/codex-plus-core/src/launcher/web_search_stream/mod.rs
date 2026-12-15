@@ -55,6 +55,14 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
     terminal: &mut Option<crate::request_log::FinalResponseUsage>,
     log: &mut ProxyRequestLog,
 ) -> anyhow::Result<(Option<String>, Option<String>, Option<u64>)> {
+    let live_request_id = wait
+        .live_request_id()
+        .or(context.live_request_id.as_deref())
+        .map(str::to_string);
+    let wait = UpstreamWait::from_parts(
+        live_request_id.as_deref(),
+        wait.idle_timeout(),
+    );
     let mut stream = SearchStream {
         sink,
         wait,
@@ -74,14 +82,12 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
         Ok(reason) => reason,
         Err(error) => {
             let reason = error.to_string();
-            stream.log.record_stream(Some(&reason), None, None);
+            stream.log.record_stream(Some(&reason), stream.log.entry.usage.clone(), None);
             if error.is::<std::io::Error>() {
                 return Err(error);
             }
-            if !converter.has_failed() {
-                let failed = converter.fail_web_search_calls(reason.clone(), Some("stream_error".into()));
-                stream.send(&failed).await?;
-            }
+            let failed = converter.fail_web_search_calls(reason.clone(), Some("stream_error".into()));
+            stream.send(&failed).await?;
             return Ok((Some(reason), None, stream.first_output_at_ms));
         }
     };
@@ -639,6 +645,9 @@ where
         if converter.has_failed() {
             return Ok(Some("上游返回错误事件".to_string()));
         }
+        if converter.saw_done() {
+            break;
+        }
     }
     Ok(None)
 }
@@ -748,12 +757,22 @@ async fn send_web_search_followup_without_extra_retry(
     _search_round: usize,
 ) -> anyhow::Result<Result<crate::protocol_proxy::UpstreamProxyResponse, WebSearchFollowupFailure>>
 {
-    let send = stream.wait(Box::pin(crate::protocol_proxy::send_web_search_followup_request(
-        context, request, session_headers,
-    ))).await?;
+    let send = stream.wait(Box::pin(
+        crate::protocol_proxy::send_web_search_followup_request(
+            context,
+            request,
+            session_headers,
+        ),
+    )).await?;
     let response = match send {
         Ok(response) => response,
-        Err(error) => return Ok(Err(classify_web_search_followup_send_error(&error))),
+        Err(error) => {
+            let error_chain = crate::protocol_proxy::error_chain(&error);
+            if error_chain.contains("手动取消") || error_chain.contains("空闲超时") {
+                return Err(error);
+            }
+            return Ok(Err(classify_web_search_followup_send_error(&error)));
+        }
     };
     Ok(classify_web_search_followup_response(response))
 }
@@ -1042,6 +1061,10 @@ async fn finish_web_search_with_model_summary(
     {
         Ok(response) => response,
         Err(error) => {
+            let error_chain = crate::protocol_proxy::error_chain(&error);
+            if error_chain.contains("手动取消") || error_chain.contains("空闲超时") {
+                return Err(error);
+            }
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "web_search.summary_fallback",
                 serde_json::json!({

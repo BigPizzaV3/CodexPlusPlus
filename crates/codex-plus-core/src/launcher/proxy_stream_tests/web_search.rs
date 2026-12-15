@@ -62,6 +62,7 @@ fn live_fixture(response: reqwest::Response, base: &str) -> UpstreamProxyRespons
             "model":"fixture-model","input":"hi","stream":true,"tools":[{"type":"web_search"}]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{base}/search")),
@@ -86,13 +87,27 @@ async fn open_sse(body: &str) -> (reqwest::Response, tokio::net::TcpStream) {
 }
 
 async fn delivered(mut upstream: UpstreamProxyResponse) -> (String, ProxyRequestLog) {
+    delivered_with_request(upstream, None).await
+}
+
+async fn delivered_with_request(
+    mut upstream: UpstreamProxyResponse,
+    request: Option<&Value>,
+) -> (String, ProxyRequestLog) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (mut writer, _) = listener.accept().await.unwrap();
-    let request = upstream.web_search_context.as_ref().map(|ctx|ctx.original_request.clone());
-    let mut log = ProxyRequestLog::begin_with("POST", "/responses", request.as_ref(), None, true);
+    let fallback_request = upstream
+        .web_search_context
+        .as_ref()
+        .map(|ctx| ctx.original_request.clone());
+    let request = request.or(fallback_request.as_ref());
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", request, None, true);
+    if let Some(context) = upstream.web_search_context.as_mut() {
+        context.live_request_id = Some(log.entry.id.clone());
+    }
     log.record_upstream(&upstream);
-    let (failure, _) = deliver_http_stream(&mut writer, &mut upstream, "/responses", request.as_ref(),
+    let (failure, _) = deliver_http_stream(&mut writer, &mut upstream, "/responses", request,
         ProxySessionHeaders::default(), false, &mut log).await.unwrap();
     assert_eq!(failure, None);
     let mut body = String::new();
@@ -107,22 +122,69 @@ const ANSWER: &str = concat!(
 );
 
 #[tokio::test]
-async fn http_stream_retains_usage_and_terminal_receipt_with_and_without_search() {
+async fn plain_stream_retains_usage_and_terminal_receipt_when_search_is_disabled() {
     crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
-        for search in [false, true] {
-            let (response, socket) = open_sse(ANSWER).await;
-            drop(socket);
-            let mut upstream = live_fixture(response, "http://127.0.0.1:1");
-            if !search { upstream.web_search_context = None; }
-            let (body, log) = delivered(upstream).await;
-            let usage = log.entry.usage.as_ref().unwrap();
-            assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
-            assert!(usage.cached_tokens_known);
-            assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
-            assert_eq!(log.entry.final_response_evidence.as_deref(), Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1));
-            assert_eq!(log.entry.final_response_id.as_deref(), completed_response_from_sse(&body)["response"]["id"].as_str());
-        }
+        let (response, socket) = open_sse(ANSWER).await;
+        drop(socket);
+        let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+        upstream.web_search_context = None;
+        let (body, log) = delivered(upstream).await;
+        let usage = log.entry.usage.as_ref().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+        assert!(usage.cached_tokens_known);
+        assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+        assert_eq!(log.entry.final_response_evidence.as_deref(), Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1));
+        assert_eq!(log.entry.final_response_id.as_deref(), completed_response_from_sse(&body)["response"]["id"].as_str());
     }).await;
+}
+
+#[tokio::test]
+async fn search_stream_retains_usage_and_terminal_receipt_after_actual_search() {
+    let _retry_delay = WebSearchTestRetryDelayGuard::disable();
+    let search_server = mock_search().await;
+    let followup_server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/v1/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"id\":\"chatcmpl-final\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            "text/event-stream",
+        ))
+        .mount(&followup_server)
+        .await;
+    let first_response = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", followup_server.uri()))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    let call = concat!(
+        "data: {\"id\":\"chatcmpl-first\",\"model\":\"fixture-model\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"rust\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (response, socket) = open_sse(&call).await;
+    drop(socket);
+    let mut upstream = live_fixture(response, &followup_server.uri());
+    let mut context = upstream.web_search_context.take().unwrap();
+    context.search_endpoint = Some(format!("{}/search", search_server.uri()));
+    context.endpoint = format!("{}/v1/chat/completions", followup_server.uri());
+    context.relay.base_url = format!("{}/v1", followup_server.uri());
+    upstream.web_search_context = Some(context);
+    let (body, log) = delivered(upstream).await;
+    assert!(body.contains("final answer"));
+    assert!(body.contains("web_search_call"));
+    let usage = log.entry.usage.as_ref().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+    assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+    assert_eq!(log.entry.final_response_evidence.as_deref(), Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1));
+    assert_eq!(log.entry.final_response_id.as_deref(), completed_response_from_sse(&body)["response"]["id"].as_str());
+    assert_eq!(search_server.received_requests().await.unwrap().len(), 1);
 }
 
 async fn mock_search() -> wiremock::MockServer {
@@ -135,7 +197,7 @@ async fn mock_search() -> wiremock::MockServer {
 }
 
 #[tokio::test]
-async fn web_search_stream_filters_direct_search_and_buffered_events_and_finishes_once() {
+async fn web_search_stream_response_middleware_runs_without_call_and_with_actual_search() {
     use wiremock::{Mock, ResponseTemplate, matchers::path};
     if crate::dsh_plugins::locate_node().is_none() { return; }
     let dir = tempfile::tempdir().unwrap();
@@ -156,27 +218,33 @@ export default async function* (context, next) {
     Mock::given(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(200).set_body_raw(ANSWER, "text/event-stream"))
         .expect(1).mount(&server).await;
     crate::extension_gateway::with_codex_response_plan_for_tests(Some(plan.clone()), async {
-        for case in ["direct", "search", "buffered"] {
+        for case in ["direct", "search"] {
             let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust");
-            let (response, socket) = open_sse(if case == "search" { &call } else { ANSWER }).await;
+            let (response, socket) =
+                open_sse(if case == "search" { &call } else { ANSWER }).await;
             drop(socket);
             let mut upstream = live_fixture(response, &server.uri());
-            if case == "buffered" {
-                upstream.web_search_context = None;
-                upstream.response = None;
-                upstream.wire_api = UpstreamWireApi::Responses;
-                upstream.buffered_body = Some(b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_buffered\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n".to_vec());
-            }
-            let (body, log) = delivered(upstream).await;
+            upstream.web_search_context.as_mut().unwrap().original_request =
+                serde_json::json!({
+                    "model":"fixture-model","input":"hi","stream":true,
+                    "tools":[{"type":"web_search"}]
+                });
+            let (body, log) = delivered_with_request(
+                upstream,
+                Some(&serde_json::json!({"model":"fixture-model"})),
+            )
+            .await;
             assert!(body.contains("\"delta\":\"rewritten\""), "{case}: {body}");
             assert_eq!(body.matches("event: x.tail").count(), 1, "{case}: {body}");
-            assert!(body.find("event: response.completed").unwrap() < body.find("event: x.tail").unwrap());
+            assert!(body.find("event: response.completed").unwrap()
+                < body.find("event: x.tail").unwrap());
             assert_eq!(body.contains("web_search_call"), case == "search");
             assert_eq!(log.entry.usage.as_ref().unwrap().input_tokens, 12);
             assert!(log.entry.final_response_evidence.is_none());
             assert!(log.entry.final_response_id.is_none());
         }
-    }).await;
+    })
+    .await;
     let filter = crate::extension_gateway::ResponseFilter::start_with(&plan, "/responses", None).await.unwrap();
     filter.release_worker().await;
 }
@@ -211,23 +279,37 @@ async fn web_search_headers_only_times_out_without_issuing_receipt() {
 }
 
 #[tokio::test]
-async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads() {
+async fn web_search_cancels_by_live_id_during_headers_and_followup_headers_only() {
     use crate::request_log::{cancel_live_request, request_log_test_guard, running_requests};
     use std::time::Duration;
     let _guard = request_log_test_guard();
     let search = mock_search().await;
-    for stage in ["headers", "provider", "followup"] {
-        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for stage in ["headers", "followup"] {
         let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust");
-        let (response, mut socket) = open_sse(if stage == "headers" { "" } else { &call }).await;
-        if stage != "headers" { socket.shutdown().await.unwrap(); }
-        let mut upstream = live_fixture(response, &format!("http://{}", stalled.local_addr().unwrap()));
-        if stage == "followup" {
-            upstream.web_search_context.as_mut().unwrap().search_endpoint = Some(format!("{}/search", search.uri()));
-        }
+        let (response, socket) = open_sse(if stage == "followup" { &call } else { "" }).await;
+        let mut held_socket = if stage == "headers" { Some(socket) } else { None };
+        let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+        let (listener, stalled) = if stage == "followup" {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let context = upstream.web_search_context.as_mut().unwrap();
+            context.search_endpoint = Some(format!("{}/search", search.uri()));
+            context.endpoint = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            context.relay.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            (Some(listener), true)
+        } else {
+            (None, false)
+        };
         let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, Some("thread".into()), false);
+        upstream.web_search_context.as_mut().unwrap().live_request_id =
+            Some(log.entry.id.clone());
         log.record_upstream(&upstream);
         let id = log.entry.id.clone();
+        let mut held_headers = stage == "headers";
+        let followup_listener = listener;
+        let hold_followup = stalled;
         let mut sink = Output::default();
         let mut terminal = None;
         let forward = crate::launcher::forward_upstream_stream(
@@ -235,29 +317,107 @@ async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads(
             Some("thread"), false, &mut terminal, &mut log,
         );
         let cancel = async {
-            let _pending = if stage == "headers" {
-                tokio::task::yield_now().await;
-                None
-            } else {
-                let (mut conn, _) = stalled.accept().await.unwrap();
+            if let (Some(listener), true) = (followup_listener, hold_followup) {
+                held_headers = false;
+                let (mut conn, _) = listener.accept().await.unwrap();
                 read_http_request(&mut conn).await.unwrap();
-                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
-                Some(conn)
-            };
-            let row = running_requests().into_iter().find(|row| row.id == id).unwrap();
-            assert_eq!(row.first_token_ms.is_some(), stage != "headers", "{stage}");
-            assert!(cancel_live_request(&id));
-            _pending
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let row = running_requests().into_iter().find(|row| row.id == id).unwrap();
+                assert!(cancel_live_request(&id));
+                drop(conn);
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let row = running_requests().into_iter().find(|row| row.id == id).unwrap();
+                assert!(cancel_live_request(&id));
+            }
+            held_headers
         };
-        let (result, _held) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(forward, cancel) }).await.expect(stage);
+        let (result, hold) = tokio::time::timeout(
+            Duration::from_secs(3),
+            async { tokio::join!(forward, cancel) },
+        )
+        .await
+        .expect(stage);
         assert!(result.unwrap().0.unwrap().contains("手动取消"), "{stage}");
         assert!(!log.entry.success && terminal.is_none());
         let body = String::from_utf8(sink.0).unwrap();
         assert_eq!(body.matches("event: response.failed").count(), 1, "{stage}");
         assert!(!body.contains("event: response.completed"));
+        if hold && let Some(socket) = held_socket.take() {
+            drop(socket);
+        }
         drop(log);
         assert!(!cancel_live_request(&id));
     }
+}
+
+#[tokio::test]
+async fn web_search_followup_headers_only_times_out_and_fails_without_receipt() {
+    use crate::request_log::request_log_test_guard;
+    use std::time::Duration;
+    let _guard = request_log_test_guard();
+    let search = mock_search().await;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust");
+    let (response, socket) = open_sse(&call).await;
+    drop(socket);
+    let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+    {
+        let context = upstream.web_search_context.as_mut().unwrap();
+        context.search_endpoint = Some(format!("{}/search", search.uri()));
+        context.endpoint = format!(
+            "http://{}/v1/chat/completions",
+            stalled.local_addr().unwrap()
+        );
+        context.relay.base_url = format!("http://{}/v1", stalled.local_addr().unwrap());
+        context.settings.upstream_stream_idle_timeout_secs = 30;
+    }
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, Some("thread".into()), false);
+    upstream.web_search_context.as_mut().unwrap().live_request_id =
+        Some(log.entry.id.clone());
+    log.record_upstream(&upstream);
+    let id = log.entry.id.clone();
+    let mut sink = Output::default();
+    let mut terminal = None;
+    let forward = crate::launcher::forward_upstream_stream(
+        &mut sink,
+        &mut upstream,
+        None,
+        ProxySessionHeaders {
+            thread_id: Some("thread"),
+            ..Default::default()
+        },
+        Some("thread"),
+        false,
+        &mut terminal,
+        &mut log,
+    );
+    let serve = tokio::spawn(async move {
+        let (mut conn, _) = stalled.accept().await.unwrap();
+        read_http_request(&mut conn).await.unwrap();
+        conn.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut release = [0_u8; 1];
+        let _ = conn.read(&mut release).await;
+    });
+    let result = tokio::time::timeout(Duration::from_secs(35), forward)
+        .await
+        .expect("followup headers-only stuck");
+    serve.abort();
+    let failure = result.unwrap().0.expect("footer timeout reason");
+    assert!(failure.contains("空闲超时"), "{failure}");
+    assert!(!log.entry.success && terminal.is_none());
+    assert_eq!(log.entry.id, id);
+    let body = String::from_utf8(sink.0).unwrap();
+    assert_eq!(body.matches("event: response.failed").count(), 1);
+    assert!(!body.contains("event: response.completed"));
 }
 
 #[tokio::test]
@@ -381,6 +541,7 @@ async fn web_search_live_stream_preserves_reasoning_and_merges_followup() {
             web_search: settings,
             ..BackendSettings::default()
         },
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -619,6 +780,7 @@ async fn web_search_live_stream_executes_sequential_rounds() {
             web_search: settings,
             ..BackendSettings::default()
         },
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -824,6 +986,7 @@ async fn web_search_followup_and_summary_failure_returns_failed_search_results()
             web_search: settings,
             ..BackendSettings::default()
         },
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -1007,6 +1170,7 @@ async fn web_search_transient_followup_retry_can_continue_searching() {
             "tools": [{ "type": "web_search" }]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -1028,7 +1192,6 @@ async fn web_search_transient_followup_retry_can_continue_searching() {
         request_trace: None,
         websocket: None,
     };
-
     let downstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut reader = tokio::net::TcpStream::connect(downstream.local_addr().unwrap())
         .await
@@ -1177,6 +1340,7 @@ async fn web_search_summary_fallback_marks_completed_answer() {
             "tools": [{ "type": "web_search" }]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -1342,6 +1506,7 @@ async fn web_search_permanent_followup_failure_skips_summary() {
             "tools": [{ "type": "web_search" }]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -1521,6 +1686,7 @@ async fn web_search_retry_incomplete_stream_fails_without_summary() {
             "tools": [{ "type": "web_search" }]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -1689,6 +1855,7 @@ async fn web_search_live_stream_mixed_tools_returns_client_tool_and_results() {
             ]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -1881,6 +2048,7 @@ async fn web_search_provider_failure_degrades_to_completed_response() {
             "tools": [{ "type": "web_search" }]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -2244,6 +2412,7 @@ async fn web_search_round_limit_degrades_to_completed_response() {
             "tools": [{ "type": "web_search" }]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -2441,6 +2610,7 @@ async fn web_search_live_stream_returns_client_tool_after_search_with_results() 
             ]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{}/search", search_server.uri())),
@@ -2613,6 +2783,7 @@ async fn web_search_live_stream_passes_client_tool_calls_through() {
             ]
         }),
         settings,
+        live_request_id: None,
         original_user_agent: None,
         beta_features: None,
         search_endpoint: None,

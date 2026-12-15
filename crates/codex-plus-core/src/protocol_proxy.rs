@@ -2686,6 +2686,7 @@ pub(crate) struct WebSearchExecutionContext {
     pub(crate) chat_request: Value,
     pub(crate) original_request: Value,
     pub(crate) settings: crate::settings::BackendSettings,
+    pub(crate) live_request_id: Option<String>,
     pub(crate) original_user_agent: Option<String>,
     pub(crate) beta_features: Option<String>,
     pub(crate) search_endpoint: Option<String>,
@@ -2987,6 +2988,14 @@ pub async fn send_upstream_request_with_header_timeout(
     timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
     let timeout = timeout.into();
+    send_upstream_request_with_header_timeout_and_live_id(request, timeout, None).await
+}
+
+async fn send_upstream_request_with_header_timeout_and_live_id(
+    request: reqwest::RequestBuilder,
+    timeout: Option<Duration>,
+    live_request_id: Option<&str>,
+) -> anyhow::Result<reqwest::Response> {
     // 拓展网关中间件加的请求头（只在模型请求的那次 future 里有）。
     let mut request = request;
     for (name, value) in crate::extension_gateway::extension_headers() {
@@ -3005,17 +3014,41 @@ pub async fn send_upstream_request_with_header_timeout(
         let mut request = request.context("构造上游请求失败")?;
         crate::extension_gateway::refresh_response_passthrough(&mut request);
         let attempt_started = Instant::now();
-        let execute_result = match attempt_timeout {
-            Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(anyhow::anyhow!(
-                        "上游请求超过 {} 秒未返回响应头",
-                        timeout.unwrap_or(limit).as_secs()
-                    ));
+        let execute = client.execute(request);
+        enum HeaderWait {
+            Response(Result<reqwest::Response, reqwest::Error>),
+            Cancelled,
+            TimedOut,
+        }
+        let header_wait = tokio::select! {
+            biased;
+            result = execute => HeaderWait::Response(result),
+            _ = async {
+                if let Some(limit) = attempt_timeout {
+                    tokio::time::sleep(limit).await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
-            },
-            None => client.execute(request).await,
+            } => HeaderWait::TimedOut,
+            _ = async {
+                if let Some(id) = live_request_id {
+                    crate::request_log::wait_cancelled(Some(id)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => HeaderWait::Cancelled,
+        };
+        let execute_result = match header_wait {
+            HeaderWait::Response(result) => result,
+            HeaderWait::Cancelled => {
+                return Err(anyhow::anyhow!("请求已在请求日志中手动取消"));
+            }
+            HeaderWait::TimedOut => {
+                return Err(anyhow::anyhow!(
+                    "上游请求超过 {} 秒未返回响应头",
+                    timeout.unwrap_or(UPSTREAM_HEADER_TIMEOUT).as_secs()
+                ));
+            }
         };
         match execute_result {
             Ok(response) => return Ok(response),
@@ -5528,6 +5561,7 @@ async fn open_responses_proxy_request_once(
             send_responses_upstream_request(
                 &relay, &endpoint, &upstream_body, wire_api, is_stream,
                 original_user_agent, beta_features, session_headers, official_credential.as_ref(),
+                live_request_id,
                 header_timeout,
             ).await
         };
@@ -5609,6 +5643,7 @@ async fn open_responses_proxy_request_once(
                         beta_features,
                         session_headers,
                         official_credential.as_ref(),
+                        live_request_id,
                         header_timeout,
                     )
                         .await
@@ -5818,6 +5853,7 @@ async fn open_responses_proxy_request_once(
                     upstream = send_responses_upstream_request(
                         &relay, &endpoint, &adapted, wire_api, is_stream,
                         original_user_agent, beta_features, session_headers, official_credential.as_ref(),
+                        live_request_id,
                         header_timeout,
                     ).await?;
                 }
@@ -6089,6 +6125,7 @@ async fn open_responses_proxy_request_once(
                 beta_features,
                 session_headers,
                 official_credential.as_ref(),
+                live_request_id,
                 header_timeout,
             )
             .await
@@ -6687,6 +6724,7 @@ async fn open_responses_proxy_request_once(
                     chat_request: upstream_body.clone(),
                     original_request: request_json.clone(),
                     settings,
+                    live_request_id: live_request_id.map(str::to_string),
                     original_user_agent: original_user_agent.map(str::to_string),
                     beta_features: beta_features.map(str::to_string),
                     search_endpoint: None,
@@ -6989,6 +7027,7 @@ async fn prepare_foreign_compaction_handoff(
             beta_features,
             session_headers,
             official_credential,
+            None,
             Duration::from_secs(60),
         )
         .await
@@ -7737,6 +7776,7 @@ pub(crate) async fn send_web_search_followup_request(
         context.beta_features.as_deref(),
         session_headers,
         None,
+        context.live_request_id.as_deref(),
         upstream_stream_header_timeout(),
     )
     .await
@@ -8703,6 +8743,7 @@ async fn non_stream_web_search_orchestration(
             beta_features,
             session_headers,
             None,
+            wait.live_request_id(),
             upstream_stream_header_timeout(),
         )))
         .await?
@@ -9037,6 +9078,7 @@ async fn send_non_stream_web_search_summary(
         beta_features,
         session_headers,
         None,
+        wait.live_request_id(),
         upstream_stream_header_timeout(),
     ))
     .await?
@@ -9431,6 +9473,7 @@ async fn send_responses_upstream_request(
     beta_features: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
+    live_request_id: Option<&str>,
     header_timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
@@ -9440,7 +9483,12 @@ async fn send_responses_upstream_request(
         original_user_agent, beta_features, session_headers, official_credential,
         want_zstd,
     )?;
-    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    let response = send_upstream_request_with_header_timeout_and_live_id(
+        builder,
+        header_timeout,
+        live_request_id,
+    )
+    .await?;
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
     // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
     if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
@@ -9458,7 +9506,12 @@ async fn send_responses_upstream_request(
             original_user_agent, beta_features, session_headers, official_credential,
             false,
         )?;
-        return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
+        return send_upstream_request_with_header_timeout_and_live_id(
+            fallback_builder,
+            header_timeout,
+            live_request_id,
+        )
+        .await;
     }
     Ok(response)
 }
@@ -17699,6 +17752,7 @@ mod relay_custom_header_tests {
             None,
             None,
             ProxySessionHeaders::default(),
+            None,
             None,
             Duration::from_secs(5),
         )

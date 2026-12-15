@@ -3873,7 +3873,9 @@ async fn handle_protocol_proxy_connection_inner(
     if crate::gateway::capture::is_enabled() {
         crate::gateway::capture::set_downstream_response(&live_request_id, 200, &body);
     }
-    request_log.entry.usage = request_log.entry.usage.take().or(usage);
+    if request_log.entry.usage.is_none() {
+        request_log.entry.usage = usage;
+    }
     let final_usage = (upstream.wire_api == crate::protocol_proxy::UpstreamWireApi::ChatCompletions)
         .then(|| crate::request_log::converted_final_response_usage(&response_json, request_log.entry.usage.clone()))
         .flatten();
@@ -5986,6 +5988,18 @@ impl<'a> UpstreamWait<'a> {
         Self { live_request_id, idle: upstream_stream_idle_timeout_for_settings(settings) }
     }
 
+    pub(crate) fn live_request_id(&self) -> Option<&'a str> {
+        self.live_request_id
+    }
+
+    pub(crate) fn idle_timeout(&self) -> std::time::Duration {
+        self.idle
+    }
+
+    pub(crate) fn from_parts(live_request_id: Option<&'a str>, idle: std::time::Duration) -> Self {
+        Self { live_request_id, idle }
+    }
+
     pub(crate) async fn run<T>(&self, future: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
         tokio::select! {
             biased;
@@ -6045,7 +6059,7 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
             &mut None, &mut log,
         )
         .await?;
-    Ok((failure, log.entry.usage.take(), detail, first_output_at_ms))
+    Ok((failure, log.entry.usage.clone(), detail, first_output_at_ms))
 }
 
 // 先登记已观察到的计量与失败；下游断开不能抹去上游的真实结果。
