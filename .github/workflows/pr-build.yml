@@ -61,6 +61,10 @@ jobs:
           node scripts/prepare-sherpa-cache.mjs
           cargo clean --package sherpa-onnx-sys
       - name: Rust tests
+        # 桌面任务的缓存可能记住了系统 -llzma，独立 Ubuntu runner 没有开发库。
+        # lzma-sys 跟踪此变量并从随包源码静态构建；MSVC 本来就走静态分支。
+        env:
+          LZMA_API_STATIC: "1"
         run: cargo test -p codex-plus-data -- --test-threads=1
 
   windows-artifacts:

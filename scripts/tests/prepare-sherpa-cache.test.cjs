@@ -136,7 +136,8 @@ test("parallel jobs keep serial data coverage and share the matching platform ca
   const serial = "cargo test -p codex-plus-data -- --test-threads=1";
   assert.match(data, /if: github\.event_name != 'workflow_dispatch'/);
   assert.doesNotMatch(data, /^    (?:needs|continue-on-error):/m);
-  assert.ok(data.includes(serial));
+  const rust = data.split(/\n      - name: /).find(step => step.includes(serial));
+  assert.match(rust || "", /LZMA_API_STATIC: "1"/, "独立数据测试不能依赖桌面任务安装的 liblzma 开发库");
   assert.ok(data.includes("shared-key: ${{ matrix.cache_key }}"));
   assert.match(data, /save-if: false/);
   const pairs = [...data.matchAll(/- runner: (\S+)\s+cache_key: (\S+)/g)].map(([, runner, key]) => [runner, key]);
