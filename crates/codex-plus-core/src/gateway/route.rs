@@ -792,6 +792,32 @@ pub fn model_entry_members(
     }
 }
 
+/// 按 Codex 自己的模型组视图确认并返回可路由的组。
+///
+/// 角色路由由 Codex Desktop 和 Codex CLI 使用；这里统一处理共享组回退、
+/// Codex 独立组可见性和 Codex 绑定的供应商池限制。
+pub fn codex_routable_group(
+    gateway: &GatewaySettings,
+    group_id: &str,
+) -> anyhow::Result<GatewayGroup> {
+    let scoped = gateway.for_agent(&ToolId::Codex);
+    let gateway = scoped.as_ref();
+    let group = gateway
+        .group(group_id)
+        .filter(|group| !group.disabled)
+        .with_context(|| format!("Codex 作用域中模型组 {group_id} 不存在或已停用"))?;
+    if group.members.is_empty() {
+        bail!("Codex 作用域中的模型组 {group_id} 没有成员");
+    }
+    let binding = gateway
+        .active_binding(&ToolId::Codex)
+        .context("Codex 尚未接入 Codex++ Gateway，不能路由模型组")?;
+    if model_entry_members(gateway, binding, &group.model_id()).is_empty() {
+        bail!("Codex 作用域中的模型组 {group_id} 当前没有可路由成员");
+    }
+    Ok(group.clone())
+}
+
 /// 列表里有几家供应商提供这个模型（按模型名，不分大小写）。
 pub fn serving_count(relays: &[&RelayProfile], model: &str) -> usize {
     relays.iter().filter(|relay| serves(relay, model)).count()
@@ -2678,6 +2704,63 @@ mod tests {
             .into_iter()
             .map(|candidate| (candidate.relay.id, candidate.upstream_model))
             .collect()
+    }
+
+    fn codex_group_gateway(shared_groups: Vec<GatewayGroup>) -> GatewaySettings {
+        let mut gateway = gateway("deepseek-v4-pro");
+        gateway.groups = shared_groups;
+        gateway.bindings.insert(
+            "codex".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "deepseek-v4-pro".to_string(),
+                ..AgentBinding::default()
+            },
+        );
+        gateway
+    }
+
+    #[test]
+    fn codex_routable_group_falls_back_to_shared_groups() {
+        let gateway = codex_group_gateway(vec![group(
+            "shared-review",
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-pro")],
+        )]);
+        assert_eq!(
+            codex_routable_group(&gateway, "shared-review")
+                .unwrap()
+                .model_id(),
+            "group/shared-review"
+        );
+    }
+
+    #[test]
+    fn codex_routable_group_uses_only_codex_groups_after_customization() {
+        let mut gateway = codex_group_gateway(vec![group(
+            "shared-review",
+            GroupMode::InOrder,
+            vec![member("ds/deepseek-v4-pro")],
+        )]);
+        gateway.agent_groups.insert(
+            "codex".to_string(),
+            vec![group(
+                "codex-review",
+                GroupMode::InOrder,
+                vec![member("ds/deepseek-v4-pro")],
+            )],
+        );
+
+        assert_eq!(
+            codex_routable_group(&gateway, "codex-review")
+                .unwrap()
+                .model_id(),
+            "group/codex-review"
+        );
+        assert!(
+            codex_routable_group(&gateway, "shared-review").is_err(),
+            "Codex 独立设置模型组后，共享组不再属于 Codex 的可见列表"
+        );
     }
 
     #[test]

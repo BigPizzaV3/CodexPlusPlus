@@ -1182,17 +1182,8 @@ fn resolve_task_model_group(
     if group_id.is_empty() {
         bail!("此角色尚未配置 Gateway 模型组");
     }
-    let group = gateway
-        .group(group_id)
-        .filter(|group| !group.disabled)
-        .context("所选角色模型组不存在或已停用")?;
-    let binding = gateway
-        .active_binding(&crate::tools::ToolId::Codex)
-        .context("Codex 尚未接入 Codex++ Gateway，不能路由角色模型组")?;
-    if crate::gateway::route::model_entry_members(&gateway, binding, &group.model_id()).is_empty()
-    {
-        bail!("所选角色模型组当前没有 Codex 可用的成员");
-    }
+    let group = crate::gateway::route::codex_routable_group(&gateway, group_id)
+        .context("所选角色模型组在 Codex 作用域中不存在、已停用或不可路由")?;
     Ok(Some(group.id.clone()))
 }
 

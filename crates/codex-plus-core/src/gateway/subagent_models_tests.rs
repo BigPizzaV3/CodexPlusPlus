@@ -432,9 +432,34 @@ fn persisted_native_spawn_metadata_overrides_a_preselected_supplier() {
 #[test]
 fn native_spawn_role_routes_to_its_gateway_group() {
     let fixture = Fixture::new();
-    let gateway = role_gateway();
+    let mut gateway = role_gateway();
+    gateway.agent_groups.insert(
+        "codex".into(),
+        vec![
+            GatewayGroup {
+                id: "codex-coordinator-group".into(),
+                name: "Codex Coordinator".into(),
+                members: vec![GroupMember {
+                    model: "inherit-b/gpt-6.1-sol".into(),
+                    weight: 1,
+                }],
+                ..Default::default()
+            },
+            GatewayGroup {
+                id: "codex-review-group".into(),
+                name: "Codex Review".into(),
+                members: vec![GroupMember {
+                    model: "inherit-a/gpt-6.1-terra".into(),
+                    weight: 1,
+                }],
+                ..Default::default()
+            },
+        ],
+    );
+    gateway.multi_agent_routing.coordinator_group = "codex-coordinator-group".into();
+    gateway.multi_agent_routing.reviewer_group = "codex-review-group".into();
     fixture
-        .apply(&gateway, "parent", "turn", None, "group/coordinator-group")
+        .apply(&gateway, "parent", "turn", None, "group/codex-coordinator-group")
         .unwrap();
     fixture.add_native_spawn_role("child", "parent", "codex_plus_reviewer");
     let child = fixture
@@ -443,10 +468,10 @@ fn native_spawn_role_routes_to_its_gateway_group() {
             "child",
             "turn",
             Some(("parent", "turn")),
-            "group/coordinator-group",
+            "group/codex-coordinator-group",
         )
         .unwrap();
-    assert_eq!(child["model"], "group/reviewer-group");
+    assert_eq!(child["model"], "group/codex-review-group");
     assert_eq!(
         AgentRole::parse("codex_plus_reviewer"),
         Some(AgentRole::Reviewer)
@@ -538,6 +563,32 @@ fn role_config_sync_refuses_to_remove_a_user_edited_managed_file() {
     assert!(sync_agent_role_configs(&home, &state, &disabled).is_err());
     assert_eq!(std::fs::read_to_string(&worker_file).unwrap(), edited);
     assert!(state.join(ROLE_MANIFEST_FILE).is_file());
+}
+
+#[test]
+fn role_config_sync_keeps_preexisting_matching_user_file_after_disable() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let state = temp.path().join("codex-plus-state");
+    let role_dir = home.join("agents");
+    std::fs::create_dir_all(&role_dir).unwrap();
+    let reviewer = role_dir.join("codex_plus_reviewer.toml");
+    let original = role_config_text(AgentRole::Reviewer, "reviewer-group");
+    std::fs::write(&reviewer, &original).unwrap();
+
+    let routing = role_gateway().multi_agent_routing;
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    sync_agent_role_configs(&home, &state, &MultiAgentRouting::default()).unwrap();
+
+    assert_eq!(std::fs::read_to_string(&reviewer).unwrap(), original);
+    assert!(
+        !role_dir.join("codex_plus_coordinator.toml").exists(),
+        "本次启用创建的协调者配置应在停用时清理"
+    );
+    assert!(
+        !role_dir.join("codex_plus_worker.toml").exists(),
+        "本次启用创建的执行者配置应在停用时清理"
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -113,7 +113,8 @@ pub fn sync_agent_role_configs(
         validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
         std::fs::create_dir_all(state_dir)?;
         std::fs::create_dir_all(&role_dir)?;
-        validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
+        let managed_now =
+            validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
         for (name, contents) in &desired {
             let path = role_dir.join(name);
             if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
@@ -121,7 +122,10 @@ pub fn sync_agent_role_configs(
                     .with_context(|| format!("写入 Codex 角色配置失败：{}", path.display()))?;
             }
         }
-        manifest.files = desired;
+        manifest.files = desired
+            .into_iter()
+            .filter(|(name, _)| managed_now.contains(name))
+            .collect();
         let contents = serde_json::to_vec_pretty(&manifest)?;
         crate::settings::atomic_write(&manifest_path, &contents)
             .context("写入 Codex++ 角色配置所有权清单失败")?;
@@ -148,13 +152,16 @@ fn validate_managed_role_directory(
     role_dir: &Path,
     desired: &BTreeMap<String, String>,
     previously_managed: &BTreeMap<String, String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut managed = BTreeSet::new();
     match std::fs::symlink_metadata(role_dir) {
         Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
             bail!("Codex agents 目录不能是符号链接或普通文件")
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(desired.keys().cloned().collect());
+        }
         Err(error) => return Err(error).context("无法检查 Codex agents 目录"),
     }
 
@@ -162,7 +169,12 @@ fn validate_managed_role_directory(
         let path = role_dir.join(name);
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if desired.contains_key(name) {
+                    managed.insert(name.clone());
+                }
+                continue;
+            }
             Err(error) => return Err(error).context("无法检查 Codex agent 文件"),
         };
         if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -175,8 +187,11 @@ fn validate_managed_role_directory(
         if !was_managed && !is_desired {
             bail!("Codex agent 文件已存在或被用户修改，不会覆盖：{}", path.display());
         }
+        if was_managed {
+            managed.insert(name.clone());
+        }
     }
-    Ok(())
+    Ok(managed)
 }
 
 fn barrier_path(path: &Path) -> PathBuf {
@@ -467,11 +482,7 @@ fn persisted_native_spawn(
     Ok(None)
 }
 
-fn role_model(
-    gateway: &GatewaySettings,
-    binding: &super::store::AgentBinding,
-    role: AgentRole,
-) -> anyhow::Result<Option<String>> {
+fn role_model(gateway: &GatewaySettings, role: AgentRole) -> anyhow::Result<Option<String>> {
     if !gateway.multi_agent_routing.enabled {
         return Ok(None);
     }
@@ -479,18 +490,9 @@ fn role_model(
     if group_id.is_empty() {
         return Ok(None);
     }
-    let group = gateway
-        .group(group_id)
-        .filter(|group| !group.disabled)
+    let group = route::codex_routable_group(gateway, group_id)
         .with_context(|| format!("角色 {} 配置的模型组已删除或停用", role.as_str()))?;
-    if group.members.is_empty() {
-        bail!("角色 {} 配置的模型组没有可路由成员", role.as_str());
-    }
-    let model = group.model_id();
-    if route::model_entry_members(gateway, binding, &model).is_empty() {
-        bail!("角色 {} 配置的模型组当前不可用于 Codex", role.as_str());
-    }
-    Ok(Some(model))
+    Ok(Some(group.model_id()))
 }
 
 fn recorded_model(
@@ -837,7 +839,7 @@ fn decide_at(
     let role_model_override = if identity.child && !explicit {
         identity
             .role
-            .map(|role| role_model(gateway, binding, role))
+            .map(|role| role_model(gateway, role))
             .transpose()?
             .flatten()
     } else {

@@ -8,7 +8,7 @@ import { AppSelect } from "./AppSelect";
 import { Switch } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
 import { agentQueueState, DEFAULT_MAX_CONCURRENT_TASKS_LIMIT, normalizeConcurrency } from "./agent-collaboration-queue";
-import { groupDisplayName, type GatewayResult } from "./gateway-model";
+import { groupDisplayName, groupsForAgent, type GatewayResult } from "./gateway-model";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { getLanguage, t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
@@ -262,7 +262,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   };
   const roleGroupOptions = [
     { value: "", label: "未设置" },
-    ...(payload?.groups ?? []).filter((group) => !group.disabled)
+    ...groupsForAgent(payload, "codex").filter((group) => !group.disabled)
       .map((group) => ({ value: group.id, label: group.name || group.id })),
   ];
   const saveRoleRouting = async (routing: typeof roleRouting) => {

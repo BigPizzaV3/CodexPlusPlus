@@ -54,6 +54,7 @@ import {
   imageModelLabel,
   quotaEntries,
   quotaSupported,
+  groupsForAgent,
   type GatewayAgentView,
   type GatewayPayload,
 } from "./gateway-model.ts";
@@ -116,6 +117,22 @@ test("Agent 能用的模型：池里打开的供应商的模型 + 有成员的�
   assert.equal(modelRoutable(payload(), "deepseek/anything-new"), true, "<供应商 id>/<模型> 总能路由");
   assert.equal(modelRoutable(payload(), "unknown/anything"), false);
   assert.equal(modelRoutable(payload(), "nope"), false);
+});
+
+test("按 Agent 读取模型组：Codex 独立组优先，共享组作为未单独配置时的回退", () => {
+  assert.deepEqual(groupsForAgent(payload(), "codex").map((group) => group.id), ["daily"]);
+  const data = payload();
+  data.agentGroups = [{
+    agent: "codex",
+    name: "Codex",
+    connected: true,
+    customized: true,
+    groups: [{ id: "codex-review", name: "Codex Review", mode: "inOrder", members: [{ model: "deepseek/deepseek-v4-pro", weight: 1 }] }],
+    unavailable: {},
+  }];
+
+  assert.deepEqual(groupsForAgent(data, "codex").map((group) => group.id), ["codex-review"]);
+  assert.deepEqual(groupsForAgent(data, "claude").map((group) => group.id), ["daily"]);
 });
 
 test("校验：池里要有能用的供应商，模型要能路由，窗口格式正确", () => {
