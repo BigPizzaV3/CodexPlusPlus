@@ -1237,6 +1237,10 @@ impl UserScriptManager {
     /// 清单最后写，写入中途失败时旧清单仍在。不删除包里已有的其他文件。
     /// 返回脚本 key 与清单校验结果（`error` 非空表示包写好了但不会被加载）。
     pub fn write_extension_package(&self, write: &ExtensionWrite) -> anyhow::Result<Value> {
+        self.write_extension_fields(write, None)
+    }
+
+    pub(crate) fn write_extension_fields(&self, write: &ExtensionWrite, supplied: Option<&Map<String, Value>>) -> anyhow::Result<Value> {
         validate_extension_id(&write.id)?;
         crate::extension_backend::invalidate_scan_cache();
         let file_count = write.files.len() + write.assets.len();
@@ -1316,29 +1320,37 @@ impl UserScriptManager {
             .canonicalize()
             .context("无法解析用户脚本目录")?;
         let directory = root.join(&write.id);
-        match fs::symlink_metadata(&directory) {
+        let fresh_manifest = || json!({"id": write.id, "engines": {"codexpp": EXTENSION_API_VERSION}});
+        let (mut manifest, supplied) = match fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 anyhow::bail!("{} 已存在且不是普通目录，未写入", directory.display());
             }
             Ok(_) => {
                 let manifest = directory.join(EXTENSION_MANIFEST_FILE);
-                let existing_id = fs::read_to_string(&manifest)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                    .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned));
-                if existing_id.as_deref() != Some(write.id.as_str()) {
+                let bytes = fs::read(&manifest).with_context(|| format!(
+                    "{} 已存在但不是 id 为 {} 的拓展包，未覆盖", directory.display(), write.id
+                ))?;
+                let existing: Value = serde_json::from_slice(&bytes).context("已有拓展清单不是合法 JSON，未覆盖")?;
+                if existing["id"].as_str() != Some(write.id.as_str()) {
                     anyhow::bail!(
                         "{} 已存在但不是 id 为 {} 的拓展包，未覆盖",
                         directory.display(),
                         write.id
                     );
                 }
+                // 只有对话增量编辑才继承省略的声明；整包替换不能复活已经撤销的钩子和任务。
+                if supplied.is_some() { (existing, supplied) } else { (fresh_manifest(), None) }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&directory)
                     .with_context(|| format!("无法创建拓展目录 {}", directory.display()))?;
+                (fresh_manifest(), None)
             }
             Err(error) => return Err(error).context("无法检查拓展目录"),
+        };
+        let provided = |key: &str| supplied.is_none_or(|fields| fields.contains_key(key));
+        if provided("routes") && !manifest["permissions"].is_null() && !manifest["permissions"].is_object() {
+            anyhow::bail!("已有清单的 permissions 不是对象，未覆盖");
         }
         for (path, content) in &write.files {
             let target = directory.join(path);
@@ -1372,16 +1384,21 @@ impl UserScriptManager {
             }
             crate::settings::atomic_write(&target, bytes).with_context(|| format!("无法写入 {path}"))?;
         }
-        let manifest = json!({
-            "id": write.id,
-            "name": write.name,
-            "version": if write.version.trim().is_empty() { "0.1.0" } else { write.version.trim() },
-            "description": write.description,
-            "engines": { "codexpp": EXTENSION_API_VERSION },
-            "renderer": renderer,
-            "permissions": { "routes": write.routes },
-        });
-        let mut manifest = manifest;
+        if provided("name") {
+            manifest["name"] = json!(write.name);
+        }
+        if provided("version") {
+            manifest["version"] = json!(if write.version.trim().is_empty() { "0.1.0" } else { write.version.trim() });
+        }
+        if provided("description") {
+            manifest["description"] = json!(write.description);
+        }
+        if provided("renderer") {
+            manifest["renderer"] = json!(renderer);
+        }
+        if provided("routes") {
+            manifest["permissions"]["routes"] = json!(write.routes);
+        }
         if let Some(hooks) = &write.hooks {
             manifest["hooks"] = hooks.clone();
         }
@@ -1404,7 +1421,8 @@ impl UserScriptManager {
             manifest["providers"] = providers.clone();
         }
         for (key, item) in &write.extra {
-            if matches!(key.as_str(), "skills" | "agents" | "mcpServers" | "instructions" | "schedules" | "prompts" | "resources" | "manager" | "preload" | "launch" | "replaces" | "instances" | "dsh" | "claudeDesktop") {
+            if matches!(key.as_str(), "author" | "homepage" | "license" | "keywords" | "preview" | "screenshots"
+                | "skills" | "agents" | "mcpServers" | "instructions" | "schedules" | "prompts" | "resources" | "manager" | "preload" | "launch" | "replaces" | "instances" | "dsh" | "claudeDesktop") {
                 manifest[key.as_str()] = item.clone();
             }
         }

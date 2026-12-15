@@ -210,6 +210,48 @@ async fn write_read_and_disable_round_trip_without_codex() {
 }
 
 #[tokio::test]
+async fn editing_a_published_package_keeps_its_source_cover_and_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = creator(&temp);
+    let (error, written) = call(&service, "codexpp_extension_write", json!({
+        "id": "notes", "name": "Notes", "author": "Alice", "preview": "assets/cover.png",
+        "screenshots": ["assets/demo.png"], "files": {"renderer.js": "// v1", "settings.html": "<p>Notes</p>"},
+    })).await;
+    assert!(!error, "{written}");
+    let file = service.manager.user_dir().join("notes/codexpp.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(manifest["author"], "Alice");
+    assert_eq!(manifest["preview"], "assets/cover.png");
+    assert_eq!(manifest["screenshots"], json!(["assets/demo.png"]));
+    manifest["repository"] = json!("alice/notes");
+    manifest["remixedFrom"] = json!({"id":"notes-v1","repo":"bob/notes-v1"});
+    manifest["icon"] = json!("assets/icon.svg");
+    manifest["settings"] = json!({"page": "settings.html"});
+    manifest["engines"] = json!({"codexpp": ">=1.0.0", "other": 3});
+    manifest["permissions"]["extra"] = json!({"mode":"local"});
+    manifest["renderer"] = json!("renderer.js");
+    manifest["custom"] = json!({"nested":[1,2]});
+    manifest["claudeDesktop"] = json!({"renderer":"renderer.js"});
+    fs::write(&file, manifest.to_string()).unwrap();
+    let (error, updated) = call(&service, "codexpp_extension_write", json!({
+        "version": "1.1.0", "files": {"renderer.js": "// v2"}
+    })).await;
+    assert!(!error, "{updated}");
+    assert!(updated["extension"]["package"].get("preview").is_none());
+    assert!(updated["extension"]["package"].get("screenshots").is_none());
+    let current: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    manifest["version"] = json!("1.1.0");
+    assert_eq!(current, manifest);
+    let (error, updated) = call(&service, "codexpp_extension_write", json!({
+        "routes": ["/diagnostics/log"], "screenshots": [], "files": {"renderer.js": "// v3"}
+    })).await;
+    assert!(!error, "{updated}");
+    manifest["permissions"]["routes"] = json!(["/diagnostics/log"]);
+    manifest["screenshots"] = json!([]);
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(), manifest);
+}
+
+#[tokio::test]
 async fn conversation_keeps_its_extension_across_interleaved_calls_and_restart() {
     let temp = tempfile::tempdir().unwrap();
     let service = creator(&temp);
@@ -517,6 +559,26 @@ async fn conversation_configuration_uses_current_target_and_preserves_other_thre
     ).await;
     assert!(!error, "{configured}");
     assert_eq!(configured["conversation"], json!({"threadId": "fresh-thread", "extensionId": "alpha"}));
+}
+
+#[test]
+fn full_package_replacement_revokes_omitted_capabilities() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = creator(&temp).manager;
+    let mut original = write("demo", &[("renderer.js", ""), ("hooks/run.mjs", ""), ("backend/main.mjs", "")]);
+    original.hooks = Some(json!({"PreToolUse": [{"script":"hooks/run.mjs"}]}));
+    original.backend = Some(json!({"script":"backend/main.mjs"}));
+    original.extra.insert("schedules".into(), json!([{"method":"tick", "everyMinutes":5}]));
+    let first = manager.write_extension_package(&original).unwrap();
+    assert!(first["manifestError"].is_null(), "{first}");
+    assert_eq!(manager.enabled_extension_hooks().unwrap().len(), 1);
+    let replacement = write("demo", &[("renderer.js", "// replacement")]);
+    manager.write_extension_package(&replacement).unwrap();
+    let package = manager.read_extension_package("demo").unwrap();
+    for key in ["hooks", "backend", "schedules"] {
+        assert!(package["manifest"].get(key).is_none(), "{key}");
+    }
+    assert!(manager.enabled_extension_hooks().unwrap().is_empty());
 }
 
 #[tokio::test]
