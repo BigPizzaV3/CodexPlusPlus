@@ -36,7 +36,8 @@ const bundle = buildSync({
     export { repoUrl, sourceLabel } from './SkillDrawers';
     export { SkillsPage } from './SkillsPage';
     export { Avatar, makeRun, moveOptionFocus } from './gateway-ui';
-    export { publishGatewayPayload, takeGatewayJump, getGatewayState } from './gateway-store';
+    export { publishGatewayPayload, takeGatewayJump, getGatewayState, subscribeGatewayState } from './gateway-store';
+    export { connectedAgents, glanceAgents } from './gateway-model';
   ` },
   platform: "node", format: "cjs", bundle: true, write: false, packages: "external", jsx: "automatic",
   loader: { ".css": "empty" }, define: { "import.meta.url": JSON.stringify(import.meta.url) },

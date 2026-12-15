@@ -15,6 +15,7 @@ import { GatewayExtrasPanel } from "./GatewayExtrasPanel";
 import { t, tf } from "./i18n";
 import {
   glanceAgents,
+  orderGatewayAgents,
   appendGroupMembers,
   batchMemberRows,
   bindingFromDraft,
@@ -239,8 +240,8 @@ function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { 
     return items;
   }, [payload?.groups, payload?.pool]);
   const dynamicAgents = useMemo(
-    () => (payload?.agents ?? []).map((a) => ({ id: a.agent, label: a.name })),
-    [payload?.agents],
+    () => orderGatewayAgents(payload?.agents ?? []).map((a) => ({ id: a.agent, label: a.name })),
+    [payload],
   );
   if (view === "dynamic") {
     return (
@@ -261,7 +262,7 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
   const [query, setQuery] = useGatewayViewState("routing.query", "");
   // 路由组按 Agent 各自一份（#2972）：已接入的 Agent 排在前面，默认选第一个。旧版后端没有 agentGroups 时不分 Agent。
   const [agentPick, setAgentPick] = useGatewayViewState("routing.agent", "");
-  const agentViews = payload?.agentGroups ?? [];
+  const agentViews = orderGatewayAgents(payload?.agentGroups ?? []);
   const current = agentViews.find((view) => view.agent === agentPick) ?? agentViews[0] ?? null;
   const agent = current?.agent;
   const unavailable = current?.unavailable ?? NO_UNAVAILABLE;

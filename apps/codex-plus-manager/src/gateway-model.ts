@@ -970,10 +970,25 @@ export const GATEWAY_AGENT_NAMES: Record<string, string> = { claude: "Claude Cod
 /** 内置的三个 Agent：总览、托盘里总是列出。 */
 export const BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
 
+let agentDisplayOrder = new Map<string, number>();
+
+export function rememberGatewayAgentOrder(ids: string[]) {
+  agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+}
+
+/** 只调整已接入的展示顺序，不改变后端返回的绑定顺序。新接入的排在已排序的后面。 */
+export function orderGatewayAgents<T extends { agent: string } & ({ enabled: boolean } | { connected: boolean })>(agents: T[]): T[] {
+  if (!agentDisplayOrder.size) return agents;
+  const rank = (item: T) => ("enabled" in item ? item.enabled : item.connected)
+    ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size
+    : agentDisplayOrder.size + 1;
+  return [...agents].sort((a, b) => rank(a) - rank(b));
+}
+
 /** 总览、托盘这类一屏看全的地方：内置的三个，加上已经接入网关的通用 Agent；
  * 本机装了但没接入的只在「Agent 接入」页里列出。 */
 export function glanceAgents<T extends { agent: string; enabled: boolean }>(agents: T[] | undefined): T[] {
-  return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+  return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
 }
 
 export function agentName(agent: string): string {
@@ -1496,7 +1511,7 @@ export function routeNarrative(agent: string, record: RouteRecordView, payload: 
 
 /** 已接入网关的 Agent（它们共用整个池）。 */
 export function connectedAgents(payload: GatewayPayload | null): GatewayAgentId[] {
-  return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+  return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
 }
 
 export type DispatchProvider = { id: string; name: string; baseUrl: string; excludedBy: GatewayAgentId[] };

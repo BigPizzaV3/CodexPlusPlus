@@ -63,6 +63,10 @@
   border-top: 1px solid hsl(var(--cx-row-divider));
 }
 
+:root .shell .gw-agent:has(> .gw-agent-row[data-dragging]) {
+  background: hsl(var(--card));
+}
+
 :root .shell .gw-agent > .gw-agent-row.cx-row {
   display: flex;
   min-height: 60px;
