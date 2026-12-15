@@ -138,7 +138,7 @@ pub(super) async fn open_with_cache_session(
         crate::request_log::update_running_context(id, &request.responses_body);
     }
     let mut recorder = RouteRecorder::new(plan, request.live_request_id);
-    let mut result = open_candidates(settings, plan, request, &mut recorder, cache_session).await;
+    let mut result = Box::pin(open_candidates(settings, plan, request, &mut recorder, cache_session)).await;
     if let Ok(outcome) = &mut result
         && let GatewayUpstream::Pipeline(response) = &mut outcome.upstream
         && let Some(ready) = response.websocket.as_mut()
@@ -328,7 +328,7 @@ async fn open_candidates(
                             attempt_native(candidate, passthrough, &request).await
                         }
                         None => {
-                            attempt_pipeline(settings, candidate, &request, has_more, cache_session).await
+                            Box::pin(attempt_pipeline(settings, candidate, &request, has_more, cache_session)).await
                         }
                     }
                 } => res,
@@ -986,14 +986,16 @@ async fn attempt_pipeline(
             has_more_candidates: has_more,
         }),
     };
-    let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
-        &body,
-        settings.clone(),
-        forced,
-        request.user_agent,
-        request.upstream_path,
-        session_headers,
-        request.live_request_id,
+    let mut response = match Box::pin(
+        crate::protocol_proxy::open_responses_proxy_request_for_relay(
+            &body,
+            settings.clone(),
+            forced,
+            request.user_agent,
+            request.upstream_path,
+            session_headers,
+            request.live_request_id,
+        ),
     )
     .await
     {

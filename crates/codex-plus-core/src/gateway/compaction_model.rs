@@ -271,7 +271,7 @@ pub async fn open(
     let (model, reason) = match decision {
         Decision::NotApplicable => {
             return Ok((
-                pipeline::open(settings, main_plan, request).await?,
+                Box::pin(pipeline::open(settings, main_plan, request)).await?,
                 Vec::new(),
             ));
         }
@@ -289,7 +289,7 @@ pub async fn open(
                 client: request.client,
                 queue_timeout: request.queue_timeout,
             };
-            let detail = match pipeline::open(settings, &route.plan, attempt).await {
+            let detail = match Box::pin(pipeline::open(settings, &route.plan, attempt)).await {
                 Ok(outcome) if outcome.upstream.is_success() => {
                     log(agent, &route.model, None, None);
                     return Ok((
@@ -317,7 +317,7 @@ pub async fn open(
     if reason != Fallback::Failed {
         log(agent, &model, Some(reason), None);
     }
-    let outcome = pipeline::open(settings, main_plan, request).await?;
+    let outcome = Box::pin(pipeline::open(settings, main_plan, request)).await?;
     Ok((outcome, vec![fallback_reason(reason, &model)]))
 }
 

@@ -1496,6 +1496,18 @@ fn settings_payload_value(
                 .unwrap_or(false);
             dictation.insert("apiKeyConfigured".to_string(), json!(configured));
         }
+        if let Some(web_search) = object.get_mut("webSearch").and_then(Value::as_object_mut) {
+            for (key, configured_key) in [
+                ("exaApiKey", "exaApiKeyConfigured"),
+                ("tavilyApiKey", "tavilyApiKeyConfigured"),
+            ] {
+                let configured = web_search
+                    .remove(key)
+                    .and_then(|value| value.as_str().map(|value| !value.trim().is_empty()))
+                    .unwrap_or(false);
+                web_search.insert(configured_key.to_string(), json!(configured));
+            }
+        }
         object.insert(
             "managedSessionConnection".to_string(),
             managed_session_connection,
@@ -1772,6 +1784,28 @@ mod dictation_privacy_tests {
         assert!(!result.to_string().contains("fake-stepwise-private-key"));
         let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
         assert_eq!(empty["codexAppStepwiseApiKeyConfigured"], false);
+    }
+
+    #[test]
+    fn web_search_settings_bridge_removes_provider_keys_and_reports_status() {
+        const EXA_SENTINEL: &str = "SENTINEL_EXA_KEY_DO_NOT_LEAK";
+        const TAVILY_SENTINEL: &str = "SENTINEL_TAVILY_KEY_DO_NOT_LEAK";
+
+        let mut settings = BackendSettings::default();
+        settings.web_search.exa_api_key = EXA_SENTINEL.to_string();
+        settings.web_search.tavily_api_key = TAVILY_SENTINEL.to_string();
+        let result = settings_payload_value(settings, String::new(), false).unwrap();
+
+        assert!(result["webSearch"].get("exaApiKey").is_none());
+        assert!(result["webSearch"].get("tavilyApiKey").is_none());
+        assert_eq!(result["webSearch"]["exaApiKeyConfigured"], true);
+        assert_eq!(result["webSearch"]["tavilyApiKeyConfigured"], true);
+        assert!(!result.to_string().contains(EXA_SENTINEL));
+        assert!(!result.to_string().contains(TAVILY_SENTINEL));
+
+        let empty = settings_payload_value(BackendSettings::default(), String::new(), false).unwrap();
+        assert_eq!(empty["webSearch"]["exaApiKeyConfigured"], false);
+        assert_eq!(empty["webSearch"]["tavilyApiKeyConfigured"], false);
     }
 
     #[test]

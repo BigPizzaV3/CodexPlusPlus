@@ -157,6 +157,7 @@ pub mod user_scripts;
 pub mod version;
 pub mod vision;
 pub mod watcher;
+pub mod web_search;
 pub mod whale;
 pub mod whale_full;
 pub mod work_view;

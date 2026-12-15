@@ -8,6 +8,7 @@ import type { ExtensionHost } from "./extension-host-model";
 import type { LocalSessionFilter, ManagedSession, SessionProjectCount, SessionSourceGroupSummary, SessionSourceRule } from "./management-model";
 import type { WhaleBalanceSettings } from "./whale-settings";
 import type { DictationSettings } from "./dictation-settings";
+import type { WebSearchSettings } from "./web-search-settings";
 import type { RelayModelRoute } from "./model-routes";
 import type { RelayApiKey } from "./provider-api-keys";
 import type { FrontendRecoveryReport } from "./history-recovery-report";
@@ -83,6 +84,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   claudeDesktopLocal?: ClaudeLocalConfig;
   codexExtraArgs: string[];
   dictation: DictationSettings;
+  webSearch: WebSearchSettings;
   providerSyncEnabled: boolean;
   /** 「启动前修复会话索引」与 providerSyncEnabled 分开（#2846）：只补投影、不改会话归属。 */
   sessionIndexRepairEnabled?: boolean;

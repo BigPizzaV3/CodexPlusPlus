@@ -166,7 +166,7 @@ async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
         terminal["response"]["service_tier"] = json!("priority");
         send(&mut ws, terminal).await;
     });
-    let Opened { mut response, .. } = open_request(
+    let Opened { mut response, .. } = prepare_request(
         String::new(),
         create(""),
         ClientHeaders::read("GET /gw/codex/v1/responses HTTP/1.1\r\nthread-id: ws-thread\r\n"),
