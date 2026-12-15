@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 
 mod source_match;
 mod in_place_update;
+mod installer;
+pub use installer::{InstallerInfo, InstallerLink, InstallerRequest};
 mod backup_usage;
 
 pub use source_match::{SkillRepositoryMatchApplied, SkillRepositoryMatchApply, SkillRepositoryMatchPreview, SkillRepositoryMatchSelection, SkillSourceEvidence};
@@ -141,6 +143,8 @@ pub struct SkillsState {
     independent_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_agent_paths: BTreeMap<String, [u64; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    installer_receipts: BTreeMap<String, installer::Receipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +200,7 @@ impl Default for SkillsState {
             unified_baselines: BTreeMap::new(),
             independent_ids: BTreeSet::new(),
             shared_agent_paths: BTreeMap::new(),
+            installer_receipts: BTreeMap::new(),
         }
     }
 }
@@ -2952,6 +2957,9 @@ impl SkillsManager {
     fn install_guarded_zip(
         &self, zip: &[u8], guard: &SkillDownloadGuard, expected: Option<&RemoteSkill>,
     ) -> anyhow::Result<RemoteSkill> {
+        if !guard.install_only {
+            self.ensure_separate_update(&guard.id, std::iter::empty())?;
+        }
         {
             let coordination = skills_coordination();
             self.validate_download_guard_unlocked(guard, &coordination)?;
@@ -3853,6 +3861,9 @@ impl SkillsManager {
                 .unwrap_or_else(|| (id.to_owned(), None))
         };
         let group_messages = |backup_id: &str| {
+            if state.installer_receipts.values().any(|r| r.contains_backup(backup_id)) {
+                return (None, Some("删除后将无法联合回退到此版本，其他备份文件会保留".into()));
+            }
             let group = state.update_backup_groups.values()
                 .find(|group| group.backup_ids.iter().any(|id| id == backup_id));
             let restore_blocked = group.and_then(|group| {
@@ -4084,7 +4095,7 @@ impl SkillsManager {
             return Ok(current);
         }
         if let Some(origin) = current.backup_origins.get(backup_id).cloned() {
-            anyhow::ensure!(!matches!(origin.purpose.as_str(), "snapshot" | "before-restore" | "before-sync"),
+            anyhow::ensure!(!matches!(origin.purpose.as_str(), "snapshot" | "before-restore" | "before-sync" | "installer"),
                 "请选择要恢复到的安装位置，快照将保留在备份中");
             anyhow::ensure!(origin.purpose != "update", "此旧版更新备份缺少完整的备份组记录，不能自动恢复");
             if matches!(origin.purpose.as_str(), "disabled" | "managed-source" | "local-version") {

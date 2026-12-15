@@ -16,8 +16,8 @@ pub struct LocalSkillVersion {
     repo_key: String,
     repo_path: String,
     comparison_error: Option<String>,
-    linked: bool,
-    managed: bool,
+    pub(super) linked: bool,
+    pub(super) managed: bool,
     #[serde(skip)]
     pub(super) digest: Option<[u8; 32]>,
     #[serde(skip)]
