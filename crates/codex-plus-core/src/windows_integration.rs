@@ -1370,6 +1370,17 @@ impl TrackedWindowsProcess {
         }))
     }
 
+    /// 只从已确认退出的原始句柄取退出码，避免 PID 复用或把 STILL_ACTIVE 当成退出码。
+    pub fn exit_code(&self) -> anyhow::Result<Option<u32>> {
+        use std::os::windows::io::AsRawHandle;
+        if self.is_alive()? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(HANDLE(self.handle.as_raw_handle()), &mut code) }?;
+        Ok(Some(code))
+    }
+
     pub fn is_alive(&self) -> anyhow::Result<bool> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -2055,6 +2066,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(held.is_alive().unwrap());
+        let tracked = TrackedWindowsProcess::capture(child.0.id(), &std::env::current_exe().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracked.exit_code().unwrap(), None);
         assert_eq!(child_process_birth_id(&child.0), Some(held.birth_id));
         let environment = held.stop_environment().unwrap();
         assert_eq!(
@@ -2080,5 +2095,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!held.is_alive().unwrap());
+        assert_eq!(tracked.exit_code().unwrap(), Some(0));
     }
 }
