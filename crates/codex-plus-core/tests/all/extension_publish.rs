@@ -29,6 +29,22 @@ fn good_manifest() -> Value {
 }
 
 #[test]
+fn preflight_checks_declared_entry_versions_without_editing_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let manager = manager(root);
+    let source = "// @version 0.9.1\nconst VERSION = '0.9.1';";
+    let mut manifest = good_manifest();
+    manifest["renderer"] = json!(["./main.js", "missing.js"]);
+    write_package(root, "notes", manifest, &[("main.js", source), ("dep.js", "// @version 0.8.1")]);
+    let report = check(&manager, root, "notes").unwrap();
+    assert!(report.errors.iter().any(|s| s.contains("missing.js")));
+    assert_eq!(report.warnings.iter().filter(|s| s.contains("0.9.1")).count(), 1);
+    assert!(!report.warnings.iter().any(|s| s.contains("0.8.1")));
+    assert_eq!(fs::read_to_string(manager.user_dir().join("notes/main.js")).unwrap(), source);
+}
+
+#[test]
 fn checks_manifest_secrets_and_package_shape() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

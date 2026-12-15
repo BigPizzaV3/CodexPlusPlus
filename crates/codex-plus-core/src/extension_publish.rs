@@ -217,6 +217,45 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
     if !secrets.is_empty() {
         errors.push(format!("发现 {} 处疑似密钥或敏感文件，移除后再发布", secrets.len()));
     }
+    // 只查看已入包的入口文件头；版本常量不一定代表包版本，不能自动改写源码。
+    let version = text("version");
+    let entries = match &manifest["renderer"] {
+        Value::Array(items) => items.as_slice(),
+        Value::Null => &[],
+        item => std::slice::from_ref(item),
+    };
+    for item in entries {
+        let entry = item.as_str().unwrap_or_default().trim_start_matches("./");
+        if !files.iter().any(|(file, size)| file == entry && *size > 0 && *size <= MAX_BYTES) {
+            errors.push(format!("发布包中缺少有效的 renderer 入口：{entry}"));
+            continue;
+        }
+        let source = match std::fs::read_to_string(dir.join(entry)) {
+            Ok(source) => source,
+            Err(error) => {
+                errors.push(format!("无法读取 renderer 入口 {entry}：{error}"));
+                continue;
+            }
+        };
+        for line in source.lines().take(64).map(str::trim) {
+            let declared = if let Some(comment) = line.strip_prefix("//") {
+                let mut parts = comment.split_whitespace();
+                if parts.next() != Some("@version") { continue; }
+                parts.next().unwrap_or_default()
+            } else if let Some(("const VERSION", value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                value.trim_end_matches(';').trim_matches(['"', '\''])
+            } else {
+                continue;
+            };
+            let declared = declared.trim_start_matches('v');
+            if is_semver(declared) && declared != version {
+                let message = format!("{entry} 声明版本 {declared}，与清单版本 {version} 不一致，发布不会改写脚本");
+                if !warnings.contains(&message) {
+                    warnings.push(message);
+                }
+            }
+        }
+    }
     let has = |names: &[&str]| files.iter().any(|(file, _)| names.iter().any(|name| file.eq_ignore_ascii_case(name)));
     let has_readme = has(&["README.md", "README", "README.zh.md"]);
     let has_license = has(&["LICENSE", "LICENSE.md", "LICENSE.txt"]);
