@@ -581,12 +581,12 @@
     // 严格锁死仅解析 "local"（不接收外部 hostId 参数），只校验并返回有效本机客户端。
     window.__codexPlusResolveLocalHostClient = async () => {
       const client = await codexPlusAppServerClient("local");
-      return client
-        && client.hostId === "local"
-        && client.disposed !== true
-        && typeof client.sendRequest === "function"
-        ? client
-        : null;
+      if (!client || client.disposed === true || typeof client.sendRequest !== "function") return null;
+      if (typeof client.hostId === "string") return client.hostId === "local" ? client : null;
+      // 新版跨进程代理的属性也是代理。只暴露已核实归属的请求入口，保留原方法的接收者。
+      if (typeof client.getHostId !== "function" ||
+          await client.getHostId() !== "local") return null;
+      return { hostId: "local", sendRequest: (method, params) => client.sendRequest(method, params) };
     };
     // 后台、工具、钩子经 CDP 调：window.__codexPlusUiCall("ask", 参数)。
     window.__codexPlusUiCall = (name, params) => {

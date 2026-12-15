@@ -84,6 +84,78 @@ pub fn install(
     })
 }
 
+/// 程序搬迁只改 command。未接入、用户停用、其他实例和自定义启动方式都不接管。
+fn repoint_command(
+    spec: &ManagedMcp,
+    contents: &str,
+    executable: &Path,
+    state_dir: &Path,
+    live: bool,
+) -> anyhow::Result<Option<String>> {
+    validate_launch_paths(executable, state_dir)?;
+    let mut document = parse_config(contents)?;
+    let Some(entry) = server_entry(spec, &document)? else {
+        // 只在 Codex 里配置过的用户没有托管副本，不为此新建条目。
+        return Ok((!live).then(|| contents.to_owned()));
+    };
+    let Some(server) = entry.as_table_like() else {
+        return Ok(None);
+    };
+    if server.get("url").is_some()
+        || server.get("enabled").is_some_and(|value| value.as_bool() != Some(true))
+        || !args_match(spec, server.get("args").and_then(Item::as_array), state_dir)
+    {
+        return Ok(None);
+    }
+    let Some(command) = server.get("command").and_then(Item::as_str) else {
+        return Ok(None);
+    };
+    if !Path::new(command).is_absolute() {
+        return Ok(None);
+    }
+    if Some(command) == executable.to_str() {
+        return Ok(Some(contents.to_owned()));
+    }
+    let server = document["mcp_servers"][spec.server_id].as_table_like_mut().unwrap();
+    set_value_preserving_decor(server, "command", Value::from(path_text(executable)?));
+    Ok(Some(document.to_string()))
+}
+
+pub fn repoint_context(
+    spec: &ManagedMcp,
+    contents: &str,
+    executable: &Path,
+    state_dir: &Path,
+) -> anyhow::Result<String> {
+    repoint_command(spec, contents, executable, state_dir, false)?
+        .context("托管 MCP 条目已停用或与当前实例不一致，未更新程序路径")
+}
+
+/// 只读预判；提交时在锁内重新检查归属，避免和用户取消接入竞争。
+pub fn can_repoint(
+    spec: &ManagedMcp,
+    home: &Path,
+    executable: &Path,
+    state_dir: &Path,
+) -> anyhow::Result<bool> {
+    let Some(contents) = read_config(&home.join("config.toml"))? else {
+        return Ok(false);
+    };
+    Ok(repoint_command(spec, &contents, executable, state_dir, true)?.is_some())
+}
+
+pub fn repoint_live(
+    spec: &ManagedMcp,
+    home: &Path,
+    executable: &Path,
+    state_dir: &Path,
+) -> anyhow::Result<InstallReceipt> {
+    commit_live(spec, home, executable, state_dir, |contents| {
+        repoint_command(spec, contents, executable, state_dir, true)?
+            .context("MCP 接入状态已变化，未更新程序路径")
+    })
+}
+
 /// 取消接入：把 live config 里本工具的条目置为 `enabled = false`，Codex 新会话就不再加载它的工具，
 /// 省下工具清单占用的上下文。条目本身和用户加在上面的字段都保留，重新接入时原样启用。
 pub fn disable(
