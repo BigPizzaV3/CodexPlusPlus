@@ -926,6 +926,56 @@ async fn handle_gemini_models(
     Ok(())
 }
 
+/// 正文标识可能包含敏感信息。用原值的摘要区分会话，不能依赖每次请求重新编号的脱敏占位符。
+fn dsh_cache_digest(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::new()
+        .chain_update(b"dsh:session:")
+        .chain_update(id.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+/// DSH 的 Chat 请求不一定带会话 ID。只用到第一条用户消息为止的前缀做缓存路由，
+/// 后续追加的工具结果和追问不影响它。没有用户消息时不能把公共系统提示当作会话。
+fn dsh_chat_cache_session(
+    agent: &ToolId,
+    dialect: &Dialect,
+    mut header: impl FnMut(&str) -> Option<String>,
+    request: &Value,
+    session: Option<&str>,
+) -> Option<String> {
+    if agent.as_str() != "dsh" || !matches!(dialect, Dialect::Chat { .. }) {
+        return None;
+    }
+    for name in ["thread-id", "session-id", "x-dsh-session-id", "x-thread-id"] {
+        if let Some(id) = header(name) {
+            return Some(id);
+        }
+    }
+    for object in [request, &request["metadata"]] {
+        for key in [
+            "thread_id", "threadId", "session_id", "sessionId", "conversation_id", "conversationId",
+        ] {
+            if let Some(id) = object[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(dsh_cache_digest(id));
+            }
+        }
+    }
+    if let Some(id) = session.map(str::trim).filter(|id| !id.is_empty()) {
+        return Some(id.to_string());
+    }
+    let messages = request.get("messages")?.as_array()?;
+    crate::gateway::chatgpt_backend::conversation_key("dsh:chat:", messages)
+}
+
 /// 对话入口：Claude Code 与通用 Agent 的 Anthropic Messages、通用 Agent 的 Chat Completions 和 Gemini。
 #[allow(clippy::too_many_arguments)]
 async fn handle_claude_messages(
@@ -980,9 +1030,32 @@ async fn handle_claude_messages(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
-    let session = header_value_from_headers(headers, "x-claude-code-session-id")
-        .or_else(|| header_value_from_headers(headers, "session_id"))
-        .or_else(|| header_value_from_headers(headers, "x-session-id"))
+    let mut request = request;
+    // DSH 会将会话头补进已脱敏的正文，所有来源都要先检查。单独匹配，避免把
+    // 只存在于请求头的原值加入模型回复的占位符还原表。
+    let mut cache_redaction = if agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. }) {
+        crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction)
+    } else {
+        None
+    };
+    let mut protect = |key: &mut String| {
+        if let Some(redaction) = cache_redaction.as_mut()
+            && redaction.redact_str(key) != *key
+        {
+            *key = dsh_cache_digest(key);
+        }
+    };
+    if let Some(Value::String(key)) = request.get_mut("prompt_cache_key") {
+        protect(key);
+    }
+    let mut session_header = |name: &str| {
+        let mut value = header_value_from_headers(headers, name)?;
+        protect(&mut value);
+        Some(value)
+    };
+    let session = session_header("x-claude-code-session-id")
+        .or_else(|| session_header("session_id"))
+        .or_else(|| session_header("x-session-id"))
         .or_else(|| {
             request
                 .get("prompt_cache_key")
@@ -1002,11 +1075,13 @@ async fn handle_claude_messages(
     request_log.set_agent(&agent);
     let live_request_id = request_log.entry.id.clone();
 
+    let cache_session =
+        dsh_chat_cache_session(&agent, &dialect, session_header, &request, session.as_deref());
     let plan = match route::resolve_plan_for_request(
         gateway,
         &agent,
         &client_model,
-        session.as_deref(),
+        cache_session.as_deref().or(session.as_deref()),
         &request,
     ) {
         Ok(plan) => plan,
@@ -1017,7 +1092,6 @@ async fn handle_claude_messages(
         }
     };
     let mut redaction_session = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
-    let mut request = request;
     if let Some(session) = redaction_session.as_mut() {
         session.redact_json_value(&mut request);
     }
@@ -1030,7 +1104,7 @@ async fn handle_claude_messages(
         }
     };
     let input_estimate = dialect.estimate_input_tokens(&request);
-    let outcome = pipeline::open(
+    let outcome = pipeline::open_with_cache_session(
         &settings,
         &plan,
         GatewayRequest {
@@ -1055,6 +1129,7 @@ async fn handle_claude_messages(
             client: Some(&*stream),
             queue_timeout: key_pool::LIMIT_QUEUE_TIMEOUT,
         },
+        cache_session.as_deref(),
     )
     .await;
     let outcome = match outcome {
@@ -1784,6 +1859,230 @@ mod tests {
     use super::*;
     use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn dsh_chat_cache_scopes_fallback_to_the_conversation_prefix() {
+        let dsh = ToolId::parse("dsh");
+        let chat = Dialect::Chat {
+            include_usage: false,
+        };
+        let key = |request: &Value| dsh_chat_cache_session(&dsh, &chat, |_| None, request, None);
+        let mut request = json!({"messages": [{"role":"system","content":"rules"}]});
+        assert_eq!(key(&request), None);
+        request["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"first task"}));
+        let first = key(&request).unwrap();
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":"follow up"}),
+        ]);
+        assert_eq!(key(&request).as_deref(), Some(first.as_str()));
+        request["messages"][1]["content"] = json!("different task");
+        assert_ne!(key(&request).unwrap(), first);
+        request["metadata"] = json!({"sessionId":"real-session"});
+        let session = key(&request).unwrap();
+        assert_eq!(session.len(), 36);
+        request["messages"][1]["content"] = json!("another task");
+        assert_eq!(key(&request).unwrap(), session);
+        request["metadata"]["sessionId"] = json!("other-session");
+        assert_ne!(key(&request).unwrap(), session);
+        assert_eq!(
+            dsh_chat_cache_session(&dsh, &Dialect::Anthropic, |_| None, &request, None),
+            None
+        );
+        assert_eq!(
+            dsh_chat_cache_session(&ToolId::parse("pi"), &chat, |_| None, &request, None),
+            None
+        );
+    }
+
+    async fn dsh_responses_gateway() -> (GatewaySettings, wiremock::MockServer) {
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"resp_1","object":"response","model":"m","status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "dsh-cache".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{}/v1", upstream.uri()),
+                api_key: "mock".into(),
+                model_list: "m".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.bindings.insert(
+            "dsh".into(),
+            AgentBinding {
+                enabled: true,
+                model: "m".into(),
+                ..Default::default()
+            },
+        );
+        (gateway, upstream)
+    }
+
+    async fn send_dsh_chat(gateway: &GatewaySettings, header: &str, body: &Value) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        handle_claude_messages(
+            &mut server,
+            gateway,
+            ToolId::parse("dsh"),
+            Dialect::Chat {
+                include_usage: false,
+            },
+            "POST",
+            "/gw/dsh/v1/chat/completions",
+            &format!("POST / HTTP/1.1\r\n{header}\r\n"),
+            &serde_json::to_vec(body).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_reaches_pure_api_responses() {
+        let (gateway, upstream) = dsh_responses_gateway().await;
+        for (header, key) in [
+            ("", None),
+            ("Session-Id: explicit", None),
+            ("Thread-Id: thread", Some("client-key")),
+        ] {
+            let mut body = json!({"model":"m","messages":[{"role":"user","content":"first task"}]});
+            if let Some(key) = key {
+                body["prompt_cache_key"] = json!(key);
+            }
+            send_dsh_chat(&gateway, header, &body).await;
+        }
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = requests[0].body_json::<Value>().unwrap();
+        let generated = first["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(generated.len(), 36);
+        for (request, session, cache) in [
+            (&requests[0], generated, generated),
+            (&requests[1], "explicit", "explicit"),
+            (&requests[2], "thread", "client-key"),
+        ] {
+            assert_eq!(request.headers["session-id"], session);
+            assert_eq!(request.headers["thread-id"], session);
+            assert_eq!(
+                request.body_json::<Value>().unwrap()["prompt_cache_key"],
+                cache
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_keeps_redacted_ids_out_of_upstream_headers_and_body() {
+        use crate::gateway::redaction::RedactionRule;
+
+        const CUSTOMER: &str = "CUSTOMER-482731";
+        let (mut gateway, upstream) = dsh_responses_gateway().await;
+        gateway.redaction.enabled = true;
+        gateway.redaction.rules.push(RedactionRule {
+            id: "customer".into(),
+            name: "客户编号".into(),
+            pattern: CUSTOMER.into(),
+            is_regex: false,
+            enabled: true,
+        });
+        let mut body = json!({
+            "model":"m",
+            "metadata":{"sessionId":CUSTOMER},
+            "messages":[{"role":"user","content":"first task"}]
+        });
+        send_dsh_chat(&gateway, "", &body).await;
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":"follow up"}),
+        ]);
+        send_dsh_chat(&gateway, "", &body).await;
+        body["prompt_cache_key"] = json!("client-key");
+        send_dsh_chat(&gateway, "", &body).await;
+        body["prompt_cache_key"] = json!(format!("client-{CUSTOMER}"));
+        send_dsh_chat(&gateway, "", &body).await;
+        // 没有其他会话标识时，客户端缓存键也可能被用作会话头。
+        body.as_object_mut().unwrap().remove("metadata");
+        send_dsh_chat(&gateway, "", &body).await;
+
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        let session = requests[0].headers["session-id"].to_str().unwrap();
+        assert_eq!(session.len(), 36);
+        for request in &requests {
+            for value in request.headers.values() {
+                assert!(!String::from_utf8_lossy(value.as_bytes()).contains(CUSTOMER));
+            }
+            assert!(!String::from_utf8_lossy(&request.body).contains(CUSTOMER));
+        }
+        let keyed = requests[3].body_json::<Value>().unwrap();
+        let digest = keyed["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(digest.len(), 36);
+        assert_ne!(digest, session);
+        for (request, session, cache) in [
+            (&requests[0], session, session),
+            (&requests[1], session, session),
+            (&requests[2], session, "client-key"),
+            (&requests[3], session, digest),
+            (&requests[4], digest, digest),
+        ] {
+            assert_eq!(request.headers["session-id"], session);
+            assert_eq!(request.headers["thread-id"], session);
+            assert_eq!(
+                request.body_json::<Value>().unwrap()["prompt_cache_key"],
+                cache
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_protects_explicit_and_fallback_session_headers() {
+        use crate::gateway::redaction::RedactionRule;
+        const ID: &str = "CUSTOMER-482731";
+        let (mut gateway, upstream) = dsh_responses_gateway().await;
+        gateway.redaction.enabled = true;
+        gateway.redaction.rules.push(RedactionRule {
+            id: "customer".into(), name: "客户编号".into(), pattern: ID.into(),
+            is_regex: false, enabled: true,
+        });
+        let body = json!({"model":"m", "messages":[{"role":"user","content":ID}]});
+        let headers = ["Thread-Id", "Session-Id", "X-DSH-Session-Id", "X-Thread-Id",
+                       "X-Claude-Code-Session-Id", "Session_Id", "X-Session-Id"];
+        for header in headers {
+            send_dsh_chat(&gateway, &format!("{header}: {ID}"), &body).await;
+        }
+        send_dsh_chat(&gateway, "Session-Id: ordinary", &body).await;
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), headers.len() + 1);
+        let digest = dsh_cache_digest(ID);
+        for (i, request) in requests.iter().enumerate() {
+            let expected = if i == headers.len() { "ordinary" } else { &digest };
+            assert_eq!(request.headers["session-id"], expected);
+            assert_eq!(request.headers["thread-id"], expected);
+            assert_eq!(request.body_json::<Value>().unwrap()["prompt_cache_key"], expected);
+            assert!(!String::from_utf8_lossy(&request.body).contains(ID));
+            assert!(request.headers.values().all(|v| !String::from_utf8_lossy(v.as_bytes()).contains(ID)));
+        }
+    }
 
     async fn models_response(gateway: &GatewaySettings, agent: &ToolId, gemini: bool) -> Value {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
