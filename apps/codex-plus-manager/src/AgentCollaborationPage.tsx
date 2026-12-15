@@ -850,7 +850,15 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
                 </>
               )}
             </div></div>
-            <dl className="agent-collaboration-task-meta"><dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd>{selected.role && <><dt>{t("角色")}</dt><dd>{t(roleLabels[selected.role])}</dd></>}{selected.modelGroup && <><dt>{t("模型组快照")}</dt><dd>group/{selected.modelGroup}</dd></>}<dt>{t("任务 ID")}</dt><dd>{selected.id}</dd><dt>{t("更新时间")}</dt><dd>{formatTime(selected.updatedAtMs)}</dd>{selected.sessionId && <><dt>{t("会话 ID")}</dt><dd>{selected.sessionId}</dd></>}{selected.parentTaskId && <><dt>{t("接续任务")}</dt><dd>{selected.parentTaskId}</dd>}</dl>
+            <dl className="agent-collaboration-task-meta">
+              <dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd>
+              {selected.role && <><dt>{t("角色")}</dt><dd>{t(roleLabels[selected.role])}</dd></>}
+              {selected.modelGroup && <><dt>{t("模型组快照")}</dt><dd>group/{selected.modelGroup}</dd></>}
+              <dt>{t("任务 ID")}</dt><dd>{selected.id}</dd>
+              <dt>{t("更新时间")}</dt><dd>{formatTime(selected.updatedAtMs)}</dd>
+              {selected.sessionId && <><dt>{t("会话 ID")}</dt><dd>{selected.sessionId}</dd></>}
+              {selected.parentTaskId && <><dt>{t("接续任务")}</dt><dd>{selected.parentTaskId}</dd></>}
+            </dl>
             <div className="agent-collaboration-output">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                 <h4>{t("任务内容")}</h4>
