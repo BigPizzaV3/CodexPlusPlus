@@ -1975,11 +1975,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dsh_chat_cache_keeps_redacted_ids_out_of_upstream_headers_and_body() {
+    const CUSTOMER: &str = "CUSTOMER-482731";
+
+    async fn redacted_dsh_gateway() -> (GatewaySettings, wiremock::MockServer) {
         use crate::gateway::redaction::RedactionRule;
 
-        const CUSTOMER: &str = "CUSTOMER-482731";
         let (mut gateway, upstream) = dsh_responses_gateway().await;
         gateway.redaction.enabled = true;
         gateway.redaction.rules.push(RedactionRule {
@@ -1989,6 +1989,50 @@ mod tests {
             is_regex: false,
             enabled: true,
         });
+        (gateway, upstream)
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_redacts_explicit_and_fallback_headers() {
+        let digest = dsh_cache_digest(CUSTOMER);
+        for name in [
+            "X-DSH-Session-Id", "thread-id", "session-id", "x-thread-id",
+            "x-claude-code-session-id", "session_id", "x-session-id",
+        ] {
+            let (gateway, upstream) = redacted_dsh_gateway().await;
+            let mut body = json!({
+                "model":"m",
+                "messages":[{"role":"user","content":CUSTOMER}]
+            });
+            // 回退头要在没有正文会话标识时才能被选中。
+            if name == "X-DSH-Session-Id" {
+                body["metadata"] = json!({"sessionId":CUSTOMER});
+            }
+            let header = format!("{name}: {CUSTOMER}");
+            send_dsh_chat(&gateway, &header, &body).await;
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"ok"}),
+                json!({"role":"user","content":"follow up"}),
+            ]);
+            send_dsh_chat(&gateway, &header, &body).await;
+            send_dsh_chat(&gateway, &format!("{name}: ordinary"), &body).await;
+            let requests = upstream.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            for (request, expected) in requests.iter().zip([digest.as_str(), &digest, "ordinary"]) {
+                for value in request.headers.values() {
+                    assert!(!String::from_utf8_lossy(value.as_bytes()).contains(CUSTOMER), "{name}");
+                }
+                assert!(!String::from_utf8_lossy(&request.body).contains(CUSTOMER), "{name}");
+                assert_eq!(request.headers["session-id"], expected, "{name}");
+                assert_eq!(request.headers["thread-id"], expected, "{name}");
+                assert_eq!(request.body_json::<Value>().unwrap()["prompt_cache_key"], expected, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_keeps_redacted_ids_out_of_upstream_headers_and_body() {
+        let (gateway, upstream) = redacted_dsh_gateway().await;
         let mut body = json!({
             "model":"m",
             "metadata":{"sessionId":CUSTOMER},
@@ -2035,36 +2079,6 @@ mod tests {
                 request.body_json::<Value>().unwrap()["prompt_cache_key"],
                 cache
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn dsh_chat_cache_protects_explicit_and_fallback_session_headers() {
-        use crate::gateway::redaction::RedactionRule;
-        const ID: &str = "CUSTOMER-482731";
-        let (mut gateway, upstream) = dsh_responses_gateway().await;
-        gateway.redaction.enabled = true;
-        gateway.redaction.rules.push(RedactionRule {
-            id: "customer".into(), name: "客户编号".into(), pattern: ID.into(),
-            is_regex: false, enabled: true,
-        });
-        let body = json!({"model":"m", "messages":[{"role":"user","content":ID}]});
-        let headers = ["Thread-Id", "Session-Id", "X-DSH-Session-Id", "X-Thread-Id",
-                       "X-Claude-Code-Session-Id", "Session_Id", "X-Session-Id"];
-        for header in headers {
-            send_dsh_chat(&gateway, &format!("{header}: {ID}"), &body).await;
-        }
-        send_dsh_chat(&gateway, "Session-Id: ordinary", &body).await;
-        let requests = upstream.received_requests().await.unwrap();
-        assert_eq!(requests.len(), headers.len() + 1);
-        let digest = dsh_cache_digest(ID);
-        for (i, request) in requests.iter().enumerate() {
-            let expected = if i == headers.len() { "ordinary" } else { &digest };
-            assert_eq!(request.headers["session-id"], expected);
-            assert_eq!(request.headers["thread-id"], expected);
-            assert_eq!(request.body_json::<Value>().unwrap()["prompt_cache_key"], expected);
-            assert!(!String::from_utf8_lossy(&request.body).contains(ID));
-            assert!(request.headers.values().all(|v| !String::from_utf8_lossy(v.as_bytes()).contains(ID)));
         }
     }
 
