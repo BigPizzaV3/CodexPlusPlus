@@ -39,6 +39,8 @@ import {
   foreignCompactionDropped,
   FOREIGN_COMPACTION_DROPPED_REASON,
   pickerSections,
+  strictTargetAvailable,
+  memoryTargetFromPicker,
   presetAdded,
   presetHost,
   providerDraftFromEntry,
@@ -899,4 +901,49 @@ test("ChatGPT 账号的生图模型显示成不带版本号的 GPT Image，其�
   assert.equal(imageModelLabel("gpt-image-2", true), "GPT Image");
   assert.equal(imageModelLabel("gpt-image-2", false), "gpt-image-2");
   assert.equal(imageModelLabel("flux-kontext-pro", false), "flux-kontext-pro");
+});
+
+test("全局聚合记忆提取与整合模型（#3718）随绑定草稿往返，并在高级设置中固定供应商", () => {
+  const legacy = { ...blankBinding(), enabled: true, model: "gpt-6.1-sol" };
+  const initial = draftFromBinding(legacy) as Record<string, unknown>;
+  assert.equal(initial.memoryExtractModel, "");
+  assert.equal(initial.memoryConsolidationModel, "");
+  const draft = {
+    ...draftFromBinding(legacy),
+    memoryExtractModel: " workbuddy/deepseek-v4.1-flash ",
+    memoryConsolidationModel: " backup/deepseek-v4-pro ",
+  } as Parameters<typeof bindingFromDraft>[0];
+  const saved = bindingFromDraft(draft, legacy) as Record<string, unknown>;
+  assert.equal(saved.memoryExtractModel, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(saved.memoryConsolidationModel, "backup/deepseek-v4-pro");
+  const roundtripped = draftFromBinding(saved as unknown as typeof legacy) as Record<string, unknown>;
+  assert.equal(roundtripped.memoryExtractModel, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(roundtripped.memoryConsolidationModel, "backup/deepseek-v4-pro");
+  const data = payload();
+  const [first, second] = pickerSections(data, "", initials).map((section) => section.items[0]);
+  const picked = bindingFromDraft({
+    ...draftFromBinding(legacy),
+    memoryExtractModel: first.providerModel!,
+    memoryExtractTarget: memoryTargetFromPicker(first),
+    memoryConsolidationModel: second.providerModel!,
+    memoryConsolidationTarget: memoryTargetFromPicker(second),
+  }, legacy);
+  const restored = draftFromBinding(JSON.parse(JSON.stringify(picked)));
+  assert.deepEqual(restored.memoryExtractTarget, { kind: "provider", ...first.defaultModelSelection });
+  assert.deepEqual(restored.memoryConsolidationTarget, { kind: "provider", ...second.defaultModelSelection });
+  const target = restored.memoryExtractTarget!;
+  const slug = restored.memoryExtractModel;
+  data.pool[1].models.push(slug);
+  assert.equal(strictTargetAvailable(data, slug, [], target), true);
+  assert.equal(strictTargetAvailable(data, slug, [data.pool[0].id], target), false);
+  assert.equal(strictTargetAvailable(data, slug, [data.pool[0].id], { kind: "auto" }), true);
+  assert.equal(strictTargetAvailable(data, slug, [], { ...first.defaultModelSelection!, kind: "provider", providerSource: "changed" }), false);
+  const removed = { ...first.defaultModelSelection!, kind: "provider" as const, providerRemoved: true };
+  assert.equal(strictTargetAvailable(data, slug, [], removed), false);
+  assert.deepEqual(memoryTargetFromPicker(first, removed), { ...target, reselect: true });
+  data.pool[0].models = [];
+  assert.equal(strictTargetAvailable(data, slug, [], target), false);
+  const agents = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8");
+  assert.match(agents, /title=\{t\("记忆提取模型"\)\}/);
+  assert.match(agents, /title=\{t\("记忆整合模型"\)\}/);
 });

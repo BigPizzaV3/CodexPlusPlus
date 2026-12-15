@@ -1837,6 +1837,7 @@ ${key} = ${value}`]);
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
+    memoryTargetFromPicker: () => memoryTargetFromPicker,
     modelDispatch: () => modelDispatch,
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
@@ -1885,6 +1886,7 @@ ${key} = ${value}`]);
     slugify: () => slugify,
     speedOf: () => speedOf,
     splitModels: () => splitModels,
+    strictTargetAvailable: () => strictTargetAvailable,
     subscriptionBlockReason: () => subscriptionBlockReason,
     toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
@@ -2267,6 +2269,10 @@ ${count + 1}`;
       titleModel: source.titleModel ?? "",
       compactionModel: source.compactionModel ?? "",
       compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+      memoryExtractModel: source.memoryExtractModel ?? "",
+      memoryExtractTarget: source.memoryExtractTarget,
+      memoryConsolidationModel: source.memoryConsolidationModel ?? "",
+      memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
       poolExclude: [...source.poolExclude ?? []],
@@ -2362,6 +2368,10 @@ ${count + 1}`;
       titleModel: draft.titleModel.trim(),
       compactionModel: draft.compactionModel.trim(),
       compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+      memoryExtractModel: draft.memoryExtractModel.trim(),
+      memoryExtractTarget: draft.memoryExtractTarget,
+      memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
+      memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
       poolExclude: [...draft.poolExclude],
@@ -2451,6 +2461,25 @@ ${count + 1}`;
     if (disabledGroup(payload, model)) return false;
     const lower = model.trim().toLowerCase();
     return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
+  }
+  function memoryTargetFromPicker(item, previous) {
+    if (item.defaultModelSelection) {
+      const reselect = previous?.kind === "provider" && previous.providerRemoved;
+      return { kind: "provider", ...item.defaultModelSelection, ...reselect ? { reselect: true } : {} };
+    }
+    return { kind: item.model.startsWith(GROUP_MODEL_PREFIX) ? "group" : "auto" };
+  }
+  function strictTargetAvailable(payload, model, exclude, target) {
+    const slug = modelSlugFromRowName(model.trim());
+    if (!slug || !payload) return true;
+    if (target?.kind === "provider") {
+      const upstream = modelSlugFromRowName(target.upstreamModel);
+      return !target.providerRemoved && slug === `${target.providerId}/${upstream}` && servingProviders(payload, upstream, exclude).some((entry) => entry.id === target.providerId && (entry.source ?? "") === target.providerSource);
+    }
+    if (target?.kind === "group") {
+      return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+    }
+    return target?.kind === "auto" && servingProviders(payload, slug, exclude).length > 0;
   }
   function validateDraft(draft, payload, retainedModel, retainedSelection) {
     if (payload) {

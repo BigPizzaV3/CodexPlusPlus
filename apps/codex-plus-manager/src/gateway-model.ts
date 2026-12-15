@@ -20,6 +20,10 @@ export type ClaudeRoleModels = { opus: string; sonnet: string; haiku: string; su
 
 export type DefaultModelSelection = { providerId: string; upstreamModel: string; providerSource: string; providerRemoved?: boolean };
 
+export type MemoryTarget =
+  | ({ kind: "provider"; reselect?: boolean } & DefaultModelSelection)
+  | { kind: "group" | "auto" };
+
 export type AgentBinding = {
   enabled: boolean;
   model: string;
@@ -35,6 +39,12 @@ export type AgentBinding = {
   compactionModel?: string;
   /** 改发到压缩模型时用的推理强度；空或没有是沿用原请求。 */
   compactionReasoningEffort?: string;
+  /** 记忆提取模型（#3718，Codex 用）：写入 `[memories].extract_model = "cpx-memory/extract"` 并严格路由到指定供应商/模型；空或没有是不单独指定。 */
+  memoryExtractModel?: string;
+  memoryExtractTarget?: MemoryTarget;
+  /** 记忆整合模型（#3718，Codex 用）：写入 `[memories].consolidation_model = "cpx-memory/consolidation"` 并严格路由到指定供应商/模型；空或没有是不单独指定。 */
+  memoryConsolidationModel?: string;
+  memoryConsolidationTarget?: MemoryTarget;
   contextWindow?: number | null;
   claudeEnableEffort: boolean;
   /** 这个 Agent 不用的池内供应商（「挑选」里取消勾选的）。 */
@@ -537,6 +547,10 @@ export type BindingDraft = {
   titleModel: string;
   compactionModel: string;
   compactionReasoningEffort: string;
+  memoryExtractModel: string;
+  memoryExtractTarget?: MemoryTarget;
+  memoryConsolidationModel: string;
+  memoryConsolidationTarget?: MemoryTarget;
   contextWindow: string;
   claudeEnableEffort: boolean;
   poolExclude: string[];
@@ -570,6 +584,10 @@ export function draftFromBinding(binding: AgentBinding | undefined): BindingDraf
     titleModel: source.titleModel ?? "",
     compactionModel: source.compactionModel ?? "",
     compactionReasoningEffort: source.compactionReasoningEffort ?? "",
+    memoryExtractModel: source.memoryExtractModel ?? "",
+    memoryExtractTarget: source.memoryExtractTarget,
+    memoryConsolidationModel: source.memoryConsolidationModel ?? "",
+    memoryConsolidationTarget: source.memoryConsolidationTarget,
     contextWindow: source.contextWindow ? String(source.contextWindow) : "",
     claudeEnableEffort: source.claudeEnableEffort,
     poolExclude: [...(source.poolExclude ?? [])],
@@ -709,6 +727,10 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
     titleModel: draft.titleModel.trim(),
     compactionModel: draft.compactionModel.trim(),
     compactionReasoningEffort: draft.compactionReasoningEffort.trim(),
+    memoryExtractModel: draft.memoryExtractModel.trim(),
+    memoryExtractTarget: draft.memoryExtractTarget,
+    memoryConsolidationModel: draft.memoryConsolidationModel.trim(),
+    memoryConsolidationTarget: draft.memoryConsolidationTarget,
     contextWindow: window && Number.isFinite(window) ? window : null,
     claudeEnableEffort: draft.claudeEnableEffort,
     poolExclude: [...draft.poolExclude],
@@ -832,6 +854,30 @@ export function modelRoutable(payload: GatewayPayload | null, model: string, exc
   if (disabledGroup(payload, model)) return false;
   const lower = model.trim().toLowerCase();
   return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
+}
+
+/** 从实际点选的条目记录身份，不能用当前池里的模型名反推供应商。 */
+export function memoryTargetFromPicker(item: PickerItem, previous?: MemoryTarget): MemoryTarget {
+  if (item.defaultModelSelection) {
+    const reselect = previous?.kind === "provider" && previous.providerRemoved;
+    return { kind: "provider", ...item.defaultModelSelection, ...(reselect ? { reselect: true } : {}) };
+  }
+  return { kind: item.model.startsWith(GROUP_MODEL_PREFIX) ? "group" : "auto" };
+}
+
+/** 与记忆请求的严格路由一致，失效的固定目标即使短名被复用也不能恢复。 */
+export function strictTargetAvailable(payload: GatewayPayload | null, model: string, exclude: string[], target?: MemoryTarget): boolean {
+  const slug = modelSlugFromRowName(model.trim());
+  if (!slug || !payload) return true;
+  if (target?.kind === "provider") {
+    const upstream = modelSlugFromRowName(target.upstreamModel);
+    return !target.providerRemoved && slug === `${target.providerId}/${upstream}` &&
+      servingProviders(payload, upstream, exclude).some((entry) => entry.id === target.providerId && (entry.source ?? "") === target.providerSource);
+  }
+  if (target?.kind === "group") {
+    return payload.groups.some((group) => !group.disabled && groupModelId(group.id).toLowerCase() === slug.toLowerCase() && group.members.length > 0);
+  }
+  return target?.kind === "auto" && servingProviders(payload, slug, exclude).length > 0;
 }
 
 /** 表单校验：返回错误文案（中文原文，界面再翻译），没问题返回 null。 */
