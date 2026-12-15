@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use codex_plus_core::app_paths::{
     build_codex_executable, codex_app_version, derive_packaged_app_user_model_id,
     find_bundled_codex_cli, find_latest_codex_app_dir, find_latest_codex_app_dir_from_roots,
-    find_linux_codex_app, find_macos_codex_app, normalize_codex_app_path,
+    find_macos_codex_app, normalize_codex_app_path,
     resolve_codex_app_dir_with_saved, user_data_candidates_from,
 };
 use codex_plus_core::launcher::{
@@ -738,7 +738,7 @@ fn app_paths_linux_finds_codex_app_from_search_roots_avoiding_empty_opt() {
 
     let roots = vec![opt, usr_lib];
     assert_eq!(
-        find_linux_codex_app(&roots).as_deref(),
+        codex_plus_core::app_paths::find_linux_codex_app(&roots).as_deref(),
         Some(chatgpt_dir.as_path())
     );
 }
@@ -1101,13 +1101,6 @@ fn launcher_macos_open_command_appends_extra_codex_arguments_after_args() {
 #[test]
 fn ports_windows_falls_back_to_ephemeral_when_requested_is_busy() {
     let selected = select_platform_loopback_port_with(9229, true, |_| false, || 43001);
-
-    assert_eq!(selected, 43001);
-}
-
-#[test]
-fn ports_packaged_debug_falls_back_to_ephemeral_when_requested_is_busy() {
-    let selected = select_packaged_codex_debug_port_with(9229, |_| false, |_| false, || 43001);
 
     assert_eq!(selected, 43001);
 }

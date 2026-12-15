@@ -1,77 +1,180 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import postcss from "postcss";
+import ts from "typescript";
+import * as model from "./gateway-model.ts";
+import * as safety from "./gateway-agent-safety.ts";
+import * as providers from "./codex-unified-providers.ts";
+import { EN_PLAIN } from "./i18n-en.ts";
 
-const source = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8");
+const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+const source = ts.transpileModule(`${read("./GatewayAgents.tsx")}\nexport { AgentRow, AgentDetail, ModelPicker };`, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
 
-test("Agent 接入：状态用短标签、整行点击展开", () => {
-  const row = source.slice(source.indexOf('className="gw-agent-row cx-row"'), source.indexOf("<ModelPicker", source.indexOf('className="gw-agent-row cx-row"')));
-  assert.match(row, /className="gw-agent-badge"/);
-  assert.match(row, /onToggleExpand\(\);/);
-  assert.doesNotMatch(source, /打开「接入」后|的模型列表里有 \{1\} 个模型|tf\("模型 \{0\}"/);
+type Element = { type: string | Function; props: Record<string, any> };
+const jsx = (type: Element["type"], props: Element["props"]) => ({ type, props });
+function elements(tree: any): Element[] {
+  if (Array.isArray(tree)) return tree.flatMap(elements);
+  return tree?.props ? [tree, ...elements(tree.props.children)] : [];
+}
+function one(tree: any, type: Element["type"]) {
+  const found = elements(tree).filter((element) => element.type === type);
+  assert.equal(found.length, 1, String(typeof type === "function" ? type.name : type));
+  return found[0].props;
+}
+
+// 实际执行行、下拉和详情，只替换宿主命令、叶子组件和 React 的状态存储。
+function mount(agent: string, codexRun?: object, status = {}) {
+  const calls: any[][] = [];
+  const state: any[] = [];
+  let cursor = 0;
+  let mounted = false;
+  const modules: Record<string, unknown> = {
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    react: {
+      useState(initial: any) {
+        const index = cursor++;
+        if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
+        return [state[index], (value: any) => { state[index] = typeof value === "function" ? value(state[index]) : value; }];
+      },
+      useEffect: (fn: () => void) => { if (!mounted) fn(); },
+      useRef: (current: unknown) => ({ current }),
+    },
+    "./gateway-model": model, "./gateway-agent-safety": safety, "./codex-unified-providers": providers,
+    "./i18n": { t: (value: string) => value, tf: (value: string, args: string[]) => value.replace("{0}", args[0]) },
+    "@tauri-apps/api/core": { invoke: async (command: string, args?: unknown) => {
+      calls.push([command, args]);
+      return command === "claude_local_status" ? { status: "ok", supported: true, ...status } : { status: "failed", message: "启动失败" };
+    } },
+  };
+  const components: Record<string, any> = {};
+  const leaves = new Proxy({}, { get: (_, name) => name });
+  new Function("exports", "require", source)(components, (id: string) => modules[id] ?? leaves);
+  function render() {
+    cursor = 0;
+    const tree = components.AgentRow({
+      agent: { agent, name: agent, enabled: true, defaultModel: "", configPath: `/test/${agent}` },
+      payload: { gateway: { bindings: {} }, pool: [], groups: [] }, busy: null, expanded: true, codexRun,
+      onToggleExpand: () => calls.push(["expand"]),
+      run: (_: string, command: string, args: unknown) => calls.push([command, args]),
+      notify: (...args: any[]) => calls.push(args),
+    });
+    mounted = true;
+    return tree;
+  }
+  const row = render();
+  const controls = () => elements(render()).find(({ props }) => props.className === "cx-row-controls")!.props.children;
+  const runButtons = () => elements(controls()).filter(({ props }) => props.className?.split(" ").includes("gw-agent-run"));
+  function runButton() {
+    const [button] = runButtons();
+    assert.equal(runButtons().length, 1);
+    const order = elements(controls()).map(({ type, props }) => props.className?.includes("gw-agent-run") ? "run" : type);
+    assert.deepEqual(order.filter((item) => [components.ModelPicker, "run", "Switch"].includes(item)), [components.ModelPicker, "run", "Switch"]);
+    return button.props;
+  }
+  return { row, render, components, calls, runButtons, runButton };
+}
+
+test("已接入行显示状态，点击主体展开，点击开关先预览，确认时携带本行 token", () => {
+  const { row, render, calls } = mount("codex");
+  const items = elements(row);
+  assert.ok(items.find(({ props }) => props.className === "gw-agent-badge")?.props.children);
+  items.find(({ props }) => props.className?.split(" ").includes("gw-agent-row"))!.props.onClick({
+    currentTarget: { contains: () => true }, target: { closest: () => null },
+  });
+  const toggle = one(row, "Switch");
+  assert.equal(toggle.label, "codex 接入 Codex++");
+  toggle.onToggle();
+  assert.deepEqual(calls, [["expand"]]);
+  one(render(), "AgentDisconnectDialog").onApply("preview");
+  assert.deepEqual(calls[1], ["disable_gateway_binding", { agent: "codex", previewToken: "preview" }]);
 });
 
-test("模型下拉底部只有一个「用默认（不经 Codex++）」：它就是断开并还原，不再重复放一个同效果的按钮", () => {
-  const source = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8");
-  assert.doesNotMatch(source, /t\("断开并还原配置"\)/);
-  assert.equal(source.match(/onClick=\{onDisconnect\}/g)?.length, 2, "下拉里一个、展开详情里一个");
+test("默认模型标签在选择按钮内，唯一的还原入口先打开预览", () => {
+  const { row, components, render, calls } = mount("claude");
+  const picker = components.ModelPicker({ ...one(row, components.ModelPicker), open: true });
+  const trigger = one(picker, "button");
+  assert.equal(trigger["aria-haspopup"], "listbox");
+  assert.ok(elements(trigger.children).some(({ props }) => props.children === "默认模型"));
+  const action = one(one(picker, components.ModelList).head, "button");
+  assert.ok(action.children.includes("用默认（不经 Codex++）"));
+  action.onClick();
+  assert.equal(one(render(), "AgentDisconnectDialog").agent.agent, "claude");
+  assert.deepEqual(calls, []);
 });
 
-test("Agent 默认模型标签属于选择按钮，配置路径使用当前 Agent 定位", () => {
-  const picker = source.slice(source.indexOf("function ModelPicker("), source.indexOf("/** 没接入时 Agent"));
-  assert.match(picker, /<button[^>]*className="gw-picker-button"[^>]*>[\s\S]*?<span className="gw-picker-label">\{t\("默认模型"\)\}<\/span>/);
-  const revealButton = source.split("\n").find((line) => line.includes('aria-label={t("在文件管理器中显示配置文件")}')) ?? "";
-  assert.match(revealButton, /"reveal_gateway_agent_config", \{ agent: agent\.agent \}/);
-  assert.match(source, /className="gw-detail-label gw-detail-file" title=\{agent\.configPath \?\? ""\}/);
-  assert.match(readFileSync(new URL("./i18n-en.ts", import.meta.url), "utf8"), /"在文件管理器中显示配置文件": "Show configuration file in file manager"/);
+test("详情定位当前 Agent 的配置，断开操作走同一预览", () => {
+  const { row, components, render, calls } = mount("grok");
+  const detail = components.AgentDetail(one(row, components.AgentDetail));
+  const label = "在文件管理器中显示配置文件";
+  assert.equal(EN_PLAIN[label], "Show configuration file in file manager");
+  assert.ok(elements(detail).some(({ props }) => props.title === "/test/grok"));
+  elements(detail).find(({ props }) => props["aria-label"] === label)!.props.onClick();
+  const actions = elements(detail).filter(({ props }) => props.children === "断开并还原");
+  assert.equal(actions.length, 1);
+  actions[0].props.onClick();
+  assert.equal(one(render(), "AgentDisconnectDialog").agent.agent, "grok");
+  assert.deepEqual(calls, [["reveal_gateway_agent_config", { agent: "grok" }]]);
+  assert.equal(elements(one(detail, "details").children)[0].type, "summary");
 });
 
-test("详情折叠标题保留原生交互，路径与模型选择器可伸缩", () => {
-  const providers = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
-  const styles = readFileSync(new URL("./cx-pages-gateway.css", import.meta.url), "utf8");
-  assert.match(source, /<details className="gw-detail-advanced">\s*<summary>/);
-  assert.match(providers, /<details className="gw-detail-advanced gw-pool-more">\s*<summary>/);
-  assert.match(styles, /gw-detail-advanced > summary svg \{[^}]*right: 100%;/);
-  assert.match(styles, /gw-detail-row\.gw-detail-foot \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto;/);
-  assert.match(styles, /gw-agent-row\.cx-row \{[^}]*flex-wrap: wrap;/);
-  assert.match(styles, /gw-picker-button > \.gw-picker-label \{[^}]*flex: none;/);
+test("Codex 仅主窗口提供启停，忙碌或无法启动时说明原因，运行中仍可停止", () => {
+  assert.equal(mount("codex").runButtons().length, 0);
+  const actions: string[] = [];
+  const run = { running: false, busy: false, onStart: () => actions.push("start"), onStop: () => actions.push("stop") };
+  for (const running of [false, true]) {
+    const button = mount("codex", { ...run, running, unavailableReason: running ? "未找到" : null }).runButton();
+    assert.equal(button["aria-label"], running ? "停止 Codex" : "启动 Codex");
+    assert.equal(button.disabled, false);
+    button.onClick({ stopPropagation() {} });
+  }
+  assert.deepEqual(actions, ["start", "stop"]);
+  for (const busy of [false, true]) {
+    const disabled = mount("codex", { ...run, busy, unavailableReason: "未找到" }).runButton();
+    assert.equal(disabled.disabled, true);
+    assert.equal(disabled.title, busy ? "处理中…" : "未找到");
+  }
 });
 
-test("Codex 行有启动 / 停止键：只有主窗口传了 codexRun 才显示，缺省不显示", () => {
-  // 主窗口把侧栏那份运行时对象透传下来；总览里的接入弹窗不传，就只留模型与开关。
-  assert.match(source, /export type CodexRunControls = \{/);
-  assert.match(source, /codexRun\?: CodexRunControls;/);
-  assert.match(source, /\{isCodex && codexRun \? \(/);
-  assert.match(source, /aria-label=\{codexRun\.running \? t\("停止 Codex"\) : t\("启动 Codex"\)\}/);
-  // 未运行 Play「启动 Codex」、运行中 Square「停止 Codex」、busy 转圈；不可用时置灰并把原因放进 title。
-  assert.match(source, /disabled=\{codexRun\.busy \|\| \(!codexRun\.running && Boolean\(codexRun\.unavailableReason\)\)\}/);
-  assert.match(source, /title=\{codexRun\.busy \? t\("处理中…"\) : codexRun\.running \? t\("停止 Codex"\) : codexRun\.unavailableReason \?\? t\("启动 Codex"\)\}/);
-  assert.match(source, /\(codexRun\.running \? codexRun\.onStop : codexRun\.onStart\)\(\);/);
-  assert.match(source, /<Switch pending=\{busy !== null\} label=\{tf\("\{0\} 接入 Codex\+\+"/);
-  // 和 Claude 行同一个位置：模型选择器和接入开关之间。
-  const controls = source.slice(source.indexOf('<div className="cx-row-controls">'), source.indexOf("<Switch", source.indexOf('<div className="cx-row-controls">')));
-  assert.match(controls, /<ModelPicker/);
-  assert.match(controls, /isCodex && codexRun/);
-  assert.match(controls, /canLaunchClaudeDesktop && claudeRun/);
+test("只有 Claude Desktop 探测本地状态，启动失败通知页面，残留进程可停止", async () => {
+  for (const id of ["claude", "grok"]) {
+    const agent = mount(id, { running: true });
+    await setImmediate();
+    assert.deepEqual(agent.calls, []);
+    assert.equal(agent.runButtons().length, 0);
+  }
+  for (const localProcess of [false, true]) {
+    const agent = mount("claude-desktop", undefined, { localProcess });
+    await setImmediate();
+    const button = agent.runButton();
+    assert.equal(button["aria-label"], localProcess ? "停止本地服务" : "启动 Claude");
+    assert.equal(button["data-running"], localProcess);
+    button.onClick({ stopPropagation() {} });
+    await setImmediate();
+    assert.deepEqual(agent.calls, [
+      ["claude_local_status", undefined], ["claude_local_action", { action: localProcess ? "stop" : "launch" }],
+      ["Claude 本地模式", "启动失败", "failed"], ["claude_local_status", undefined],
+    ]);
+  }
 });
 
-test("Claude Desktop 行有本地启动 / 停止键，其它 Agent 不显示", () => {
-  // 只有 Claude Desktop 有可启停的本地启动器；Codex 的启动入口在侧栏和总览，Grok 没有本地启动器。
-  // 绑定 id 是 `claude-desktop`（`claude` 是 Claude Code 命令行），两者都要认成 Claude。
-  assert.match(source, /const isClaude = agent\.agent === "claude" \|\| agent\.agent === "claude-desktop";/);
-  assert.match(source, /const canLaunchClaudeDesktop = agent\.agent === "claude-desktop";/);
-  assert.match(source, /\{canLaunchClaudeDesktop && claudeRun \? \(/);
-  assert.doesNotMatch(source, /\{isClaude && claudeRun \? \(/, "Claude Code 行不该出现本地启动键");
-  assert.match(source, /if \(canLaunchClaudeDesktop\) void refreshClaudeRun\(\);/);
-  assert.match(source, /className="gw-icon-button gw-agent-run"/);
-  assert.match(source, /data-running=\{claudeRun\.running\}/);
-  assert.match(source, /invoke<ClaudeLocalRunStatus>\("claude_local_status"\)/);
-  assert.match(source, /invoke<ClaudeLocalRunStatus>\("claude_local_action", \{ action \}\)/);
-  // 放在模型选择器和接入开关之间，和页面里其它图标按钮同尺寸。
-  const controls = source.slice(source.indexOf('<div className="cx-row-controls">'), source.indexOf("<Switch", source.indexOf('<div className="cx-row-controls">')));
-  assert.match(controls, /<ModelPicker/);
-  assert.match(controls, /gw-agent-run/);
-  assert.doesNotMatch(source, /agent\.agent === "grok" && claudeRun/);
-  // 失败走页面已有的 notify，不自己弹 alert。
-  assert.match(source, /await notify\(t\("Claude 本地模式"\), result\.message \?\? t\("操作失败"\), "failed"\)/);
+test("详情保留原生折叠，窄窗允许换行，路径可收缩而标签保持宽度", () => {
+  assert.match(read("./GatewayProviders.tsx"), /<details className="gw-detail-advanced gw-pool-more">\s*<summary>/);
+  const css = postcss.parse(read("./cx-pages-gateway.css"));
+  function value(selector: string, prop: string, media?: string) {
+    let result: string | undefined;
+    css.walkRules((rule) => {
+      if (!rule.selectors.includes(`:root .shell ${selector}`)) return;
+      if ((rule.parent?.type === "atrule" ? rule.parent.params : undefined) !== media) return;
+      rule.walkDecls(prop, (decl) => { result = decl.value; });
+    });
+    return result;
+  }
+  assert.equal(value(".gw-detail-advanced > summary svg", "right"), "100%");
+  assert.equal(value(".gw-agent .gw-detail-row.gw-detail-foot", "grid-template-columns"), "minmax(0, 1fr) auto");
+  assert.equal(value(".gw-agent > .gw-agent-row.cx-row", "flex-wrap", "(max-width: 860px)"), "wrap");
+  assert.equal(value(".gw-agent-row .gw-picker-button > .gw-picker-label", "flex"), "none");
 });

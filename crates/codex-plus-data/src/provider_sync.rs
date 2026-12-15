@@ -8924,16 +8924,21 @@ mod deleted_thread_tombstone_tests {
     fn tombstones_are_capped_by_dropping_the_oldest() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join(".codex");
-        fs::create_dir_all(&home).unwrap();
-
-        for index in 0..MAX_THREAD_TOMBSTONES + 3 {
-            record_thread_tombstone(&home, &format!("thread-{index:05}")).unwrap();
+        // 直接准备差一条满额的真实文件。只在达到上限和连续溢出时做原子写，
+        // 不为构造夹具反复读写并刷盘 4095 次。
+        let path = thread_tombstone_path(&home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let ids: Vec<_> = (0..MAX_THREAD_TOMBSTONES + 3)
+            .map(|index| format!("thread-{index:05}"))
+            .collect();
+        let seed = MAX_THREAD_TOMBSTONES - 1;
+        fs::write(&path, serde_json::to_vec(&ids[..seed]).unwrap()).unwrap();
+        for (dropped, id) in ids[seed..].iter().enumerate() {
+            record_thread_tombstone(&home, id).unwrap();
+            let saved: Vec<String> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved, ids[dropped..dropped + MAX_THREAD_TOMBSTONES]);
         }
-
-        let ids = load_thread_tombstones(&home);
-        assert_eq!(ids.len(), MAX_THREAD_TOMBSTONES);
-        assert!(!ids.contains("thread-00000"), "最旧的墓碑先被丢掉");
-        assert!(ids.contains(&format!("thread-{:05}", MAX_THREAD_TOMBSTONES + 2)));
+        assert_eq!(load_thread_tombstones(&home), ids[3..].iter().cloned().collect());
     }
 
     /// 同一条会话重复删除只留一条墓碑。

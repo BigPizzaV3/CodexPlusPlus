@@ -314,7 +314,7 @@ fn weixin_bridge_helpers_report_cursor_and_resolve_cards() {
         assert!(!jiajia.is_configured());
         let (rev, last) = jiajia.cursor();
         assert_eq!((rev, last), (2, 2));
-        let mut updates = jiajia.subscribe();
+        let updates = jiajia.subscribe();
         jiajia.resolve_card(2);
         assert!(updates.has_changed().unwrap(), "改了要通知订阅方");
         let changed = jiajia.changed_since(rev);

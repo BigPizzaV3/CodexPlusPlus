@@ -627,6 +627,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-pacman
+          # 标签的缓存无法跨版本复用，不能让每次发版挤掉 main 的测试缓存。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check sherpa-onnx prebuilt cache
         shell: bash
@@ -729,6 +731,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-rpm-fedora41
+          # 标签的缓存无法跨版本复用，不能让每次发版挤掉 main 的测试缓存。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check sherpa-onnx prebuilt cache
         shell: bash

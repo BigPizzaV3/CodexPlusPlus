@@ -1,24 +1,59 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
+import { action, entry, find, gatewayData, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 
-const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+const price = { currency: "USD", input: 2, cachedInput: 1, output: 4 };
+const provider = entry("priced", { price, modelPrices: { m: { ...price, input: 3 } }, proxy: "direct" });
 
-test("价格行外面有一键同步，不用打开弹窗", () => {
-  assert.match(read("GatewayProviders.tsx"), /"sync_gateway_provider_prices", \{ id: entry\.id \}/);
+function details() {
+  const ui = gatewayUI();
+  const calls: unknown[] = [];
+  const run = async (_key: string, command: string, args: unknown) => calls.push([command, args]);
+  const view = ui.mount(ui.ProvidersView, { payload: gatewayData(provider), busy: null, run });
+  const row = () => find(view(), p => p.entry === provider);
+  row().props.onToggleExpand();
+  const render = ui.mount(row());
+  const edit = (label: string) => {
+    action(render(), label).onClick();
+    const dialog = ui.mount(find(render(), p => p.section && p.onSave));
+    const submit = () => find(dialog(), p => p.onSubmit).props.onSubmit({ preventDefault() {} });
+    return { dialog, submit };
+  };
+  return { render, edit, calls };
+}
+
+test("详情行一键同步当前供应商的价格，无需打开编辑弹窗", () => {
+  const { render, calls } = details();
+  action(render(), "同步").onClick();
+  assert.deepEqual(calls, [["sync_gateway_provider_prices", { id: provider.id }]]);
+  assert.ok(!nodes(render()).some(n => n.props.section === "price"));
 });
 
-test("价格和代理是两个弹窗，各自保存时不动另一项", () => {
-  const providers = read("GatewayProviders.tsx");
-  assert.match(providers, /setExtrasOpen\("price"\)/);
-  assert.match(providers, /setExtrasOpen\("proxy"\)/);
-  const dialog = read("ProviderExtrasDialog.tsx");
-  assert.match(dialog, /onSave\(entry\.price \?\? null, null, proxyValue\)/);
-  assert.match(dialog, /modelPricesFromRows\(perModel, currency\), entry\.proxy \?\? ""\)/);
+test("修改单个模型的价格保留兜底价格和直连代理设置", () => {
+  const { render, edit, calls } = details();
+  assert.match(text(render()), /不使用代理（直连）/);
+  const { dialog, submit } = edit("编辑价格");
+  find(dialog(), p => p.onChangeRow).props.onChangeRow("m", { input: "7.5" });
+  submit();
+  assert.deepEqual(calls, [["save_gateway_provider_extras", {
+    id: provider.id, price, modelPrices: { m: { ...price, input: 7.5 } }, proxy: "direct",
+  }]]);
 });
 
-test("代理三种：沿用系统代理、单独代理、不使用代理（直连）（#2760）", () => {
-  const dialog = read("ProviderExtrasDialog.tsx");
-  assert.match(dialog, /proxyMode === "direct" \? DIRECT_PROXY : proxyMode === "custom" \? proxy\.trim\(\) : ""/);
-  assert.match(read("GatewayProviders.tsx"), /isDirectProxy\(entry\.proxy\) \? <span>\{t\("不使用代理（直连）"\)\}/);
+test("代理三种模式分别保存，非法自定义地址拒绝提交，价格不变", () => {
+  for (const [mode, expected] of [["custom", "http://localhost:8888"], ["system", ""], ["direct", "direct"]]) {
+    const { edit, calls } = details();
+    const { dialog, submit } = edit("编辑代理");
+    const fields = () => find(dialog(), p => p.onChangeMode).props;
+    assert.equal(fields().mode, "direct");
+    assert.equal(fields().proxy, "");
+    fields().onChangeMode("custom");
+    fields().onChangeProxy("bad-address");
+    submit();
+    assert.deepEqual(calls, []);
+    fields().onChangeProxy(" http://localhost:8888 ");
+    fields().onChangeMode(mode);
+    submit();
+    assert.deepEqual(calls, [["save_gateway_provider_extras", { id: provider.id, price, modelPrices: null, proxy: expected }]]);
+  }
 });

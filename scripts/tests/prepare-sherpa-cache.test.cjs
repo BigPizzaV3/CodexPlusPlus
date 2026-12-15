@@ -22,7 +22,7 @@ async function fixture(t) {
   return { root, target, cache, temporary, run: () => prepareSherpaCache(target, temporary) };
 }
 
-for (const platform of ["win-x64-static-MT-Release", "linux-x64-static", "osx-x64-static", "osx-arm64-static"]) {
+for (const platform of ["win-x64-static-MT-Release", "linux-x64-static"]) {
   for (const missing of [null, "sherpa-onnx-c-api", "onnxruntime"]) {
     test(`${platform}: ${missing ? `quarantines missing ${missing}` : "keeps a complete package"}`, async t => {
       const f = await fixture(t);
@@ -108,31 +108,48 @@ test("the CLI honors the target and runner temporary directories", async t => {
   assert.equal(fs.readdirSync(f.temporary).length, 1);
 });
 
-test("macOS universal builds validate the cache and refresh both targets before linking", () => {
-  const workflow = fs.readFileSync(path.join(__dirname, "../../.github/workflows/pr-build.yml"), "utf8");
-  const job = workflow.split("  macos-dmg:")[1].split(/\n  [a-z][\w-]*:/)[0];
-  const cache = job.indexOf("- name: Cache Rust dependencies");
-  const prepare = job.indexOf("- name: Check sherpa-onnx prebuilt cache");
-  const build = job.indexOf("- name: Build universal macOS DMG");
-  assert.ok(cache >= 0 && prepare > cache && build > prepare);
-  const step = job.slice(prepare, build);
-  assert.match(step, /node scripts\/prepare-sherpa-cache\.mjs/);
-  assert.match(step, /for target in x86_64-apple-darwin aarch64-apple-darwin; do\s+cargo clean --release --package sherpa-onnx-sys --target "\$target"/);
-});
+const workflow = fs.readFileSync(path.join(__dirname, "../../.github/workflows/pr-build.yml"), "utf8").replaceAll("\r\n", "\n");
+function jobBody(id) {
+  const body = workflow.split(`\n  ${id}:\n`)[1]?.split(/\n  [a-z][\w-]*:/)[0];
+  assert.ok(body, `missing CI job: ${id}`);
+  return body;
+}
 
-test("both CI jobs repair caches and invalidate build scripts before Rust tests", () => {
-  const workflow = fs.readFileSync(path.join(__dirname, "../../.github/workflows/pr-build.yml"), "utf8");
-  for (const job of ["windows-artifacts", "linux-deb"]) {
-    const body = workflow.split(`  ${job}:`)[1].split(/\n  [a-z][\w-]*:/)[0];
+test("every Rust test job repairs native dependencies after cache restore", () => {
+  for (const job of ["windows-artifacts", "linux-deb", "data-tests"]) {
+    const body = jobBody(job);
     const cache = body.indexOf("- name: Cache Rust dependencies");
     const prepare = body.indexOf("- name: Check sherpa-onnx prebuilt cache");
     const tests = body.indexOf("- name: Rust tests");
     assert.ok(cache >= 0 && prepare > cache && tests > prepare, `${job}: prepare before compilation`);
     const step = body.slice(prepare).split(/\n      - name:/)[0];
     assert.match(step, /shell: bash/);
-    assert.match(step, /node --test scripts\/tests\/prepare-sherpa-cache\.test\.cjs/);
+    if (job !== "data-tests") assert.match(step, /node --test scripts\/tests\/prepare-sherpa-cache\.test\.cjs/);
     assert.match(step, /node scripts\/prepare-sherpa-cache\.mjs/);
     assert.match(step, /cargo clean --package sherpa-onnx-sys/);
     assert.doesNotMatch(step, /\n        if:/, "cache recovery also runs when only build-script outputs were restored");
+  }
+});
+
+test("parallel jobs keep serial data coverage and share the matching platform cache read-only", () => {
+  const data = jobBody("data-tests");
+  const serial = "cargo test -p codex-plus-data -- --test-threads=1";
+  assert.match(data, /if: github\.event_name != 'workflow_dispatch'/);
+  assert.doesNotMatch(data, /^    (?:needs|continue-on-error):/m);
+  assert.ok(data.includes(serial));
+  assert.ok(data.includes("shared-key: ${{ matrix.cache_key }}"));
+  assert.match(data, /save-if: false/);
+  const pairs = [...data.matchAll(/- runner: (\S+)\s+cache_key: (\S+)/g)].map(([, runner, key]) => [runner, key]);
+  for (const id of ["windows-artifacts", "linux-deb"]) {
+    const job = jobBody(id);
+    const runner = job.match(/(?:- runner|runs-on): (?!\$)(\S+)/)?.[1];
+    const cache = job.match(/^ +shared-key: (\S+)/m)?.[1];
+    assert.equal(pairs.filter(([os, key]) => os === runner && key === cache).length, 1, id);
+    assert.ok(job.includes("cargo test --workspace --exclude codex-plus-data"));
+    // 手动打包仍须先过数据测试；Windows 定向执行时 workspace 已包含数据层。
+    const step = job.split(/\n      - name: /).find(block => block.includes(serial));
+    assert.match(step || "", /if: github\.event_name == 'workflow_dispatch'/);
+    assert.ok(job.indexOf(serial) < job.indexOf("cargo build --release"), id);
+    if (id === "windows-artifacts") assert.match(step, /matrix\.run_tests && !inputs\.rust_test_filter/);
   }
 });

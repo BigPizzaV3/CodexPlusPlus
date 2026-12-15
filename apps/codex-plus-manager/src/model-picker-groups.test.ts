@@ -415,7 +415,7 @@ it("同一菜单扫描保留当前供应商，重新打开时回到供应商入�
     observe(list: unknown) { observed.push(list); }
     disconnect() { disconnected++; }
   }
-  const state = { activeList: firstList, activeGroupId: "b", observer: new Observer() };
+  const state = { activeList: firstList, activeGroupId: "b", collapsed: new Set(["a"]), observer: new Observer() };
   const observe = new Function(
     "codexPlusModelPickerGroupsState", "codexPlusModelPickerClear", "MutationObserver",
     "codexPlusModelPickerNeedsRescan", "codexPlusModelPickerScheduleRescan",
@@ -428,6 +428,7 @@ it("同一菜单扫描保留当前供应商，重新打开时回到供应商入�
   observe(secondList);
   assert.equal(state.activeGroupId, "");
   assert.equal(state.activeList, secondList);
+  assert.deepEqual([...state.collapsed], ["a"], "换列表不能清空已折叠的分组");
   assert.deepEqual(cleared, [firstList]);
   assert.deepEqual(observed, [secondList]);
   assert.equal(disconnected, 1);

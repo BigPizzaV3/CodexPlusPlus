@@ -46,61 +46,16 @@ fn bridge_script_defines_expected_globals_and_binding() {
     assert!(script.contains("Number.isFinite(window.__codexSessionDeleteSeq)"));
 }
 
-#[test]
-fn dictation_renderer_contract_harness() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("core crate should live under crates/codex-plus-core");
-    let output = Command::new("node")
-        .arg(repo.join("assets/inject/dictation.test.cjs"))
-        .output()
-        .expect("node should run the dictation renderer contract harness");
-    assert!(
-        output.status.success(),
-        "dictation harness failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 /// Codex++ 设置页的分组导航（40-backend-settings.js）：左栏列哪些分组、切换与记住选择。
 #[test]
 fn settings_groups_renderer_harness() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("core crate should live under crates/codex-plus-core");
-    let output = Command::new("node")
-        .arg("--test")
-        .arg(repo.join("assets/inject/settings-groups.test.cjs"))
-        .output()
-        .expect("node should run the settings groups harness");
-    assert!(
-        output.status.success(),
-        "settings groups harness failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    super::ui_issue_regressions::run_inject_tests(&["settings-groups.test.cjs"]);
 }
 
 /// Codex++ 设置页里的语音输入 / 下一步建议服务配置与原生浏览器状态（46-service-settings.js）。
 #[test]
 fn service_settings_renderer_harness() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("core crate should live under crates/codex-plus-core");
-    let output = Command::new("node")
-        .arg(repo.join("assets/inject/service-settings.test.cjs"))
-        .output()
-        .expect("node should run the service settings harness");
-    assert!(
-        output.status.success(),
-        "service settings harness failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    super::ui_issue_regressions::run_inject_tests(&["service-settings.test.cjs"]);
 }
 
 #[test]
@@ -2828,20 +2783,7 @@ fn injection_script_loads_backend_settings_before_initial_scan() {
 
 #[test]
 fn conversation_view_scope_regressions() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .unwrap();
-    let output = Command::new("node")
-        .arg(repo.join("assets/inject/conversation-view.test.cjs"))
-        .output()
-        .expect("node should run the conversation view regression harness");
-    assert!(
-        output.status.success(),
-        "conversation view harness failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    super::ui_issue_regressions::run_inject_tests(&["conversation-view.test.cjs"]);
 }
 
 #[test]

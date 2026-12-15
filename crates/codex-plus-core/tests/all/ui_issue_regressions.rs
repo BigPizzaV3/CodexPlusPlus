@@ -1,48 +1,27 @@
+//! 只执行没有被管理器 npm test 收录的独立渲染器夹具。
+//! 管理器单测和类型检查分别由 npm test、npm run check 负责，不在 Cargo 里重复启动。
+
+use std::path::Path;
 use std::process::Command;
 
-#[test]
-fn renderer_and_manager_ui_behaviors() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = Command::new("node")
-        .arg("--test")
-        .arg("src/*.test.ts")
-        .current_dir(root.join("apps/codex-plus-manager"))
+#[track_caller]
+pub(super) fn run_inject_tests(files: &[&str]) {
+    assert!(!files.is_empty());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/inject");
+    let mut node = Command::new("node");
+    // 单文件直接执行，避免 node --test 再起一个子进程。多文件由 Node 做进程隔离。
+    if files.len() > 1 {
+        node.arg("--test");
+    }
+    let output = node
+        .args(files.iter().map(|name| dir.join(name)))
         .output()
-        .expect("node is required for renderer and manager UI tests");
+        .expect("node is required for renderer tests");
     assert!(
         output.status.success(),
-        "{}\n{}",
+        "{files:?} exited with {}\n{}\n{}",
+        output.status,
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn session_delete_renderer_behaviors() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = Command::new("node")
-        .args(["--test", "src/session-delete-runtime.test.ts"])
-        .current_dir(root.join("apps/codex-plus-manager"))
-        .output()
-        .expect("node is required for session deletion UI tests");
-    assert!(output.status.success(), "{}\n{}",
-        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-}
-
-#[test]
-fn manager_ui_typecheck() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let manager = root.join("apps/codex-plus-manager");
-    let output = Command::new("node")
-        .arg(manager.join("node_modules/typescript/bin/tsc"))
-        .args(["--noEmit", "-p", "tsconfig.json"])
-        .current_dir(&manager)
-        .output()
-        .expect("node is required for manager UI checks");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
     );
 }

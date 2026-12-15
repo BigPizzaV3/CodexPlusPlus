@@ -262,14 +262,15 @@ fn undo_fails_for_unknown_backup_table_without_executing_it() {
             .contains("unknown restore table")
     );
     let db = Connection::open(&db_path).unwrap();
-    let table_exists = db
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evil_table'",
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'evil_table'",
             [],
-            |_| Ok(()),
+            |row| row.get::<_, i64>(0),
         )
-        .is_ok();
-    assert!(!table_exists);
+        .unwrap(),
+        0
+    );
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM sessions WHERE id = 's1'", [], |row| {
             row.get::<_, i64>(0)

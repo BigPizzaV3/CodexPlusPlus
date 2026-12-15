@@ -27,6 +27,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 常规 PR / main：数据层只依赖 core，不需要桌面构建或前端产物。
+  # 在独立 runner 与主套件并行，进程内仍串行，避免大行夹具争抢共享内存预算。
+  # 手动打包时保留原先的就地验证，确保数据层失败时不会继续上传对应平台的安装包。
+  data-tests:
+    if: github.event_name != 'workflow_dispatch'
+    name: Data tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            cache_key: windows
+          - runner: ubuntu-24.04
+            cache_key: linux-linux-deb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cache_key }}
+          save-if: false
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --package sherpa-onnx-sys
+      - name: Rust tests
+        run: cargo test -p codex-plus-data -- --test-threads=1
+
   windows-artifacts:
     name: Windows artifacts (${{ matrix.windows_arch }})
     runs-on: ${{ matrix.runner }}
@@ -112,12 +148,14 @@ jobs:
         if: matrix.run_tests
         run: >-
           node --test
-          assets/inject/native-fast-unlock.test.cjs
-          assets/inject/native-fast-module.test.cjs
-          assets/inject/native-fast-settings.test.cjs
           assets/inject/native-fast-rspack.test.cjs
-          assets/inject/native-predictions.test.cjs
           scripts/tests/check-native-fast.test.cjs
+
+      # 完整 Cargo 套件已执行 unlock（含 module、settings）和 predictions。
+      # 手动筛选 Rust 测试时仍须保留这两份原生脚本回归。
+      - name: Native renderer tests for filtered Rust runs
+        if: matrix.run_tests && inputs.rust_test_filter
+        run: node --test assets/inject/native-fast-unlock.test.cjs assets/inject/native-predictions.test.cjs
 
       - name: Check native browser inspector bundle
         if: matrix.run_tests
@@ -146,7 +184,7 @@ jobs:
           }
 
       - name: Data tests (shared memory budget)
-        if: ${{ matrix.run_tests && !inputs.rust_test_filter }}
+        if: github.event_name == 'workflow_dispatch' && matrix.run_tests && !inputs.rust_test_filter
         timeout-minutes: 60
         # 大行索引用例共享进程级缓冲预算，避免不同夹具并发耗尽预算而提前返回 partial。
         run: cargo test -p codex-plus-data -- --test-threads=1
@@ -259,8 +297,6 @@ jobs:
         run: >-
           node --test
           assets/inject/native-fast-unlock.test.cjs
-          assets/inject/native-fast-module.test.cjs
-          assets/inject/native-fast-settings.test.cjs
           assets/inject/native-fast-rspack.test.cjs
           assets/inject/native-predictions.test.cjs
           scripts/tests/check-native-fast.test.cjs
@@ -353,7 +389,8 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux
+          # 原 key: linux + job id linux-deb；显式写出相同键供 data-tests 复用。
+          shared-key: linux-linux-deb
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check sherpa-onnx prebuilt cache
@@ -374,8 +411,9 @@ jobs:
             libayatana-appindicator3-dev libjavascriptcoregtk-4.1-dev \
             libwebkit2gtk-4.1-dev libsoup-3.0-dev libz3-dev"
           apt="sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15"
-          try_install() {
-            timeout 480 bash -c "$apt update -qq && $apt install -y --no-install-recommends $pkgs"
+          # 限时只包住下载，避免超时时打断 dpkg 解包，导致换源后也无法重试。
+          download_deps() {
+            timeout "$1" bash -c "$apt update -qq && $apt install -y --no-install-recommends --download-only $pkgs"
           }
           # 新版 runner 的源写成 mirror+file:/etc/apt/apt-mirrors.txt（里面是 azure 镜像），旧版直接写 azure 地址，两种都换。
           use_official_mirror() {
@@ -388,13 +426,12 @@ jobs:
             done
           }
           # 域名都解析不了时 apt 要白等好几分钟才放弃（2026-11-11 实测），先探一下，不通直接换。
-          if ! getent hosts azure.archive.ubuntu.com >/dev/null; then
+          # 默认镜像卡住时尽早切换，官方源保留原来的完整预算。
+          if ! timeout 10 getent hosts azure.archive.ubuntu.com >/dev/null || ! download_deps 120; then
             use_official_mirror
+            download_deps 480
           fi
-          if ! try_install; then
-            use_official_mirror
-            try_install
-          fi
+          $apt install -y --no-install-recommends --no-download $pkgs
       - name: Install frontend dependencies
         working-directory: apps/codex-plus-manager
         run: npm ci
@@ -406,11 +443,7 @@ jobs:
       - name: Native Fast regression tests
         run: >-
           node --test
-          assets/inject/native-fast-unlock.test.cjs
-          assets/inject/native-fast-module.test.cjs
-          assets/inject/native-fast-settings.test.cjs
           assets/inject/native-fast-rspack.test.cjs
-          assets/inject/native-predictions.test.cjs
           scripts/tests/check-native-fast.test.cjs
 
       - name: Check native browser inspector bundle
@@ -430,6 +463,7 @@ jobs:
         run: cargo test --workspace --exclude codex-plus-data
 
       - name: Data tests (shared memory budget)
+        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 60
         # 与 Windows 一致，只串行化共用全局缓冲预算的 data 测试。
         run: cargo test -p codex-plus-data -- --test-threads=1
@@ -501,6 +535,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-pacman
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Prepare non-root build user
         shell: bash

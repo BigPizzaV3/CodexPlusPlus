@@ -580,6 +580,7 @@ async fn encrypted_agent_content_degrades_to_placeholder_before_chat_upstream() 
         let _ = stop.send(());
         let request = upstream.await.unwrap();
         let result = result.expect("不可读加密内容应降级为占位说明而不是拒绝请求");
+        assert!(result.is_success(), "unexpected HTTP status: {}", result.status_code);
         let request = request.expect("降级后的请求应照常发给 Chat 上游");
         let sent = request.1.to_string();
         assert!(sent.contains("[Context note]"), "上游应收到占位说明");

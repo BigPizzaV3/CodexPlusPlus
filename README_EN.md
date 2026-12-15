@@ -306,6 +306,7 @@ Restart the client after connecting. Fully quit Claude Desktop before connecting
 cd apps/codex-plus-manager
 npm ci
 npm run check
+npm test
 npm run vite:build
 
 cd ../..

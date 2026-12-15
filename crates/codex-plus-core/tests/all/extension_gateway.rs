@@ -49,7 +49,7 @@ async fn request_middlewares_chain_in_order_and_failures_keep_the_request() {
         &[("gateway/c.mjs", r#"export default async (body) => ({ ...body, instructions: `${body.instructions}|C` });"#)]);
 
     let mut request = json!({"model": "gpt", "instructions": "原始", "input": []});
-    apply_request_with(&manager, &mut request, "/v1/responses").await;
+    apply_request_with(&manager, &mut request, "/v1/responses").await.unwrap();
     assert_eq!(request["instructions"], "原始|A:/v1/responses|C", "按 key 顺序串联，坏中间件被跳过");
     assert_eq!(request["model"], "gpt");
 
@@ -57,7 +57,7 @@ async fn request_middlewares_chain_in_order_and_failures_keep_the_request() {
     manager.set_script_enabled("user:a-prefix", false).unwrap();
     manager.set_script_enabled("user:c-suffix", false).unwrap();
     let mut untouched = json!({"instructions": "原始"});
-    apply_request_with(&manager, &mut untouched, "/v1/responses").await;
+    apply_request_with(&manager, &mut untouched, "/v1/responses").await.unwrap();
     assert_eq!(untouched["instructions"], "原始");
 }
 
@@ -255,7 +255,7 @@ async fn middlewares_run_once_when_the_launcher_forwards_to_the_local_gateway() 
     EXTENSIONS_ALREADY_APPLIED
         .scope(true, async {
             let mut request = json!({"instructions": "原始"});
-            apply_request(&mut request, "/v1/responses").await;
+            apply_request(&mut request, "/v1/responses").await.unwrap();
             assert_eq!(request, json!({"instructions": "原始"}));
             assert!(ResponseFilter::start("/v1/responses", None).await.is_none());
         })

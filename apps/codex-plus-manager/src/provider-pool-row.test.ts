@@ -1,31 +1,51 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { PointerSensor, KeyboardSensor } from "@dnd-kit/core";
+import { action, entry, find, gatewayData, gatewayUI, nodes } from "./gateway-ui.test-helper.ts";
 
-const source = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
-const css = readFileSync(new URL("./GatewayPage.css", import.meta.url), "utf8");
-
-test("共享供应商排序用 dnd-kit（指针事件，不用 HTML5 拖放）：跟手移动、松手有位移动画，开启 / 关闭两组各自排序", () => {
-  // 桌面端 webview 会拦截 HTML5 拖放，原生 draggable 拖不动；dnd-kit 的 PointerSensor 走指针事件。
-  assert.doesNotMatch(source, /^\s+draggable\b/m);
-  assert.doesNotMatch(source, /onDrop=/);
-  assert.match(source, /useSensor\(PointerSensor, \{ activationConstraint: \{ distance: 4 \} \}\)/);
-  assert.match(source, /<DndContext collisionDetection=\{closestCenter\}/);
-  assert.match(source, /<SortableContext items=\{group\.map\(\(entry\) => entry\.id\)\} strategy=\{verticalListSortingStrategy\}>/);
-  assert.match(source, /const \{ attributes, listeners, setNodeRef, transform, transition, isDragging \} = useSortable\(\{ id: entry\.id \}\);/);
-  assert.match(source, /transition: isDragging \? "none" : transition \?\? "transform 200ms ease"/);
-  // 组内排序回填原槽位：另一组折叠着也不会被挤到队尾。
-  assert.match(source, /const next = reorderProviderSlots\(initial, groupOrder\);/);
-  assert.match(source, /sortableList\(collapseOff \? onList : visible, "gw-card gw-pool-card"/);
-  assert.match(source, /offOpen \? sortableList\(offList, "gw-card gw-pool-card gw-pool-off-card"\)/);
+test("共享供应商支持指针和键盘排序，松手只提交本组变动，保留另一组的槽位", () => {
+  const ui = gatewayUI();
+  const payload = gatewayData(entry("a"), entry("b", { enabled: false }), entry("c"), entry("d", { enabled: false }));
+  const calls: unknown[] = [];
+  const run = async (_key: string, command: string, args: unknown) => calls.push([command, args]);
+  const view = ui.mount(ui.ProvidersView, { payload, run });
+  const groups = () => nodes(view()).filter(n => n.props.onDragEnd).map(n => n.props);
+  const drag = (group: any, from: string, to: string) => group.onDragEnd({ active: { id: from }, over: { id: to } });
+  const [active] = groups();
+  // 桌面 WebView 会拦截原生 HTML 拖放。
+  assert.ok(active.sensors.includes(PointerSensor));
+  assert.ok(active.sensors.includes(KeyboardSensor));
+  drag(active, "a", "b");
+  drag(active, "a", "a");
+  assert.deepEqual(calls, []);
+  drag(active, "a", "c");
+  find(view(), p => p["aria-expanded"] === false).props.onClick();
+  drag(groups()[1], "b", "d");
+  assert.deepEqual(calls, [
+    ["reorder_gateway_providers", { ids: ["c", "b", "a", "d"] }],
+    ["reorder_gateway_providers", { ids: ["a", "d", "c", "b"] }],
+  ]);
 });
 
-test("供应商行整行点击展开，「添加供应商」在右上角", () => {
-  assert.match(source, /className="gw-pool-row"\s+onClick=/);
-  assert.match(source, /gw-provider-search-row">[\s\S]*?gw-primary-button[\s\S]*?添加供应商/);
-  assert.doesNotMatch(source, /gw-add-row/);
+test("点击供应商行展开详情，操作行内按钮不折叠，添加入口打开同一个目录", () => {
+  const ui = gatewayUI();
+  const view = ui.mount(ui.ProvidersView, { payload: gatewayData(entry("a")), busy: null });
+  const row = () => ui.mount(find(view(), p => p.entry?.id === "a"))();
+  const clickRow = (button: boolean) => find(row(), p => p.onClick && !p.type).props.onClick({
+    target: { closest: (selector: string) => button && selector.includes("button") },
+  });
+  assert.equal(action(row(), "详情")["aria-expanded"], false);
+  clickRow(false);
+  clickRow(true);
+  assert.equal(action(row(), "详情")["aria-expanded"], true);
+  action(row(), "详情").onClick();
+  assert.equal(action(row(), "详情")["aria-expanded"], false);
+  action(view(), "添加供应商").onClick();
+  assert.equal(find(view(), p => p.startWith === "catalog").type, ui.ProviderAdder);
 });
 
-test("明细最后一行在正式版样式顺序下也用自适应标签列，不压到按钮", () => {
+test("正式版样式下明细末行的标签自适应，操作列允许收缩", () => {
+  const css = readFileSync(new URL("./GatewayPage.css", import.meta.url), "utf8");
   assert.match(css, /\.shell \.gw-detail-row\.gw-detail-foot \{\s*grid-template-columns: auto minmax\(0, 1fr\);/);
 });

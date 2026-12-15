@@ -1,12 +1,53 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readFile } from "node:fs/promises";
+import ts from "typescript";
 
 import {
   defaultDreamSkinTheme,
   normalizeDreamSkinTheme,
 } from "./dream-skin.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
+
+const inject = new URL("../../../assets/inject/", import.meta.url);
+const style = await readFile(new URL("renderer-inject/10-style.js", inject), "utf8");
+const page = await readFile(new URL("renderer-inject/96-dream-skin-page.js", inject), "utf8");
+const photo = "data:image/webp;base64,UklGRg==";
+
+function skinRuntime(document: object) {
+  const window = {
+    innerWidth: 1000, innerHeight: 800,
+    __CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__: true,
+    __CODEX_PLUS_DREAM_SKIN_THEME__: { companion: { dataUrl: photo, width: 80 } },
+  };
+  return new Function("window", "document", "codexPlusDreamSkinRevision", "codexPlusBackendSettingsLoaded", `
+    ${style}
+    codexPlusSettings = () => ({ dreamSkinEnabled: true });
+    return { window, refresh: refreshDreamSkin, config: dreamSkinCompanionConfig,
+      main: ensureDreamSkinMainSurface, clear: clearDreamSkinMainSurfaceCompatibility };
+  `)(window, document, "test", true);
+}
+
+function skinPage(platform = "windows") {
+  const root = { isConnected: true, innerHTML: "", closest: () => null, querySelector: () => null };
+  const calls: unknown[] = [];
+  const bridge = async (route: string, payload: unknown) => {
+    calls.push([route, payload]);
+    return { status: "ok", themes: [], config: { name: "Test", id: "test" } };
+  };
+  class Reader {
+    result = "";
+    onload = () => {};
+    readAsDataURL(file: { content: string }) { this.result = file.content; this.onload(); }
+  }
+  const api = new Function("codexPlusDreamSkinPlatform", "postJson", "FileReader", "escapeHtml", "root", `
+    ${page}
+    codexPlusSkinState.root = root;
+    return { load: codexPlusSkinLoad, edit: codexPlusSkinEdit, change: codexPlusSkinHandleChange,
+      input: codexPlusSkinHandleInput, save: codexPlusSkinSave, install: codexPlusSkinInstall };
+  `)(platform, bridge, Reader, String, root);
+  return { root, calls, api };
+}
 
 describe("dream skin theme helpers", () => {
   it("uses the Codex-Dream-Skin theme.json defaults", () => {
@@ -49,19 +90,18 @@ describe("dream skin theme helpers", () => {
     assert.match(css, /\.dream-skin-install-progress-bar > div\s*\{[^}]*animation:\s*task-progress-indeterminate/s);
   });
 
-  it("runs the unmodified target renderers instead of the rewritten theme packages", async () => {
+  it("embeds upstream renderers with the community compatibility CSS", async () => {
     const assets = await readFile(new URL("../../../crates/codex-plus-core/src/assets.rs", import.meta.url), "utf8");
-    const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
-
-    assert.match(assets, /upstream\/dream-skin/);
-    assert.match(assets, /upstream\/cidala-tiger/);
-    assert.match(assets, /upstream\/snow-skin/);
-    assert.match(assets, /upstream\/glass-vision/);
+    const paths = [...assets.matchAll(/include_str!\s*\(\s*"([^"]+\/renderer-inject\.js)"/g)].map(([, path]) => path);
+    for (const engine of ["dream-skin/windows", "dream-skin/macos", "cidala-tiger/windows", "cidala-tiger/macos", "snow-skin", "glass-vision"]) {
+      assert.ok(paths.some((path) => path.endsWith(`/upstream/${engine}/renderer-inject.js`)), engine);
+    }
     assert.doesNotMatch(assets, /assets\/inject\/themes\//);
     assert.match(assets, /__DREAM_SKIN_CSS_JSON__/);
     assert.match(assets, /__GLASS_VISION_CSS_JSON__/);
-    assert.match(renderer, /__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__/);
-    assert.match(renderer, /__CODEX_PLUS_CLEAR_DREAM_SKIN__/);
+    assert.match(assets, /\{compiled\}\\n\{DREAM_SKIN_COMMUNITY_COMPAT_CSS\}/);
+    const { window } = skinRuntime({});
+    assert.equal(typeof window.__CODEX_PLUS_CLEAR_DREAM_SKIN__, "function");
   });
 
   it("preserves target-only theme fields without rewriting them", () => {
@@ -101,167 +141,189 @@ describe("dream skin theme helpers", () => {
     assert.deepEqual(theme.customTargetField, { nested: true });
   });
 
-  it("renders an optional image companion beside the visible composer", async () => {
-    const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
-
-    assert.match(renderer, /codex-dream-skin-companion/);
-    assert.match(renderer, /theme\.companion/);
-    assert.match(renderer, /\.composer-footer/);
-    assert.match(renderer, /\.composer-surface-chrome/);
-    assert.match(renderer, /data:image\/(?:png|jpeg|webp|gif);base64/);
-    assert.match(renderer, /removeDreamSkinCompanion/);
-    assert.match(renderer, /ensureDreamSkinCompanion\(\s*window\.__CODEX_PLUS_DREAM_SKIN_THEME__/);
+  it("positions the external theme photo at the lowest visible composer and removes it when hidden", () => {
+    const composers = new Map([
+      [".composer-footer", { width: 400, height: 80, left: 200, right: 600, bottom: 450 }],
+      [".composer-surface-chrome", { width: 400, height: 100, left: 300, right: 700, bottom: 700 }],
+    ]);
+    const image = { id: "", style: {} as Record<string, string>, naturalWidth: 0, naturalHeight: 0,
+      src: "", onload() {}, setAttribute() {}, remove() { mounted = false; } };
+    let mounted = false;
+    const { refresh, window } = skinRuntime({
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => selector.split(",").flatMap((part) => {
+        const rect = composers.get(part.trim());
+        return rect ? [{ getBoundingClientRect: () => rect }] : [];
+      }),
+      createElement(tag: string) { assert.equal(tag, "img"); return image; },
+      body: { appendChild() { assert.equal(mounted, false); mounted = true; } },
+      getElementById: (id: string) => mounted && id === image.id ? image : null,
+    });
+    refresh();
+    assert.ok(mounted);
+    assert.equal(image.id, "codex-dream-skin-companion");
+    assert.equal(image.src, photo);
+    assert.equal(image.style.left, "712px");
+    assert.equal(image.style.top, "620px");
+    Object.assign(image, { naturalWidth: 100, naturalHeight: 180 });
+    image.onload();
+    assert.equal(image.style.top, "556px");
+    window.innerHeight = 650;
+    refresh();
+    assert.equal(image.style.top, "498px", "按渲染高度保留视口底边距");
+    composers.get(".composer-surface-chrome")!.height = 0;
+    refresh();
+    assert.equal(image.style.left, "612px");
+    assert.equal(image.style.top, "306px");
+    composers.clear();
+    refresh();
+    assert.equal(mounted, false);
   });
 
-  it("aligns tall companion images by rendered height with a wider vertical offset range", async () => {
-    const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
-
-    assert.match(renderer, /companion\.naturalWidth/);
-    assert.match(renderer, /companion\.naturalHeight/);
-    assert.match(renderer, /composer\.rect\.bottom - renderedHeight \+ config\.offsetY/);
-    assert.match(renderer, /window\.innerHeight - renderedHeight - edge/);
-    assert.match(renderer, /const offsetY = Math\.max\(-160, Math\.min\(Number\(companion\.offsetY\) \|\| 0, 160\)\)/);
-    // 编辑界面在 Codex 的皮肤页里（96-dream-skin-page.js），垂直偏移同样限制在 ±160。
-    assert.match(renderer, /\{ width: \[48, 160\], offsetX: \[-48, 48\], offsetY: \[-160, 160\] \}/);
+  it("allows only bounded inline photo data and rejects disabled companions", () => {
+    const { config } = skinRuntime({});
+    for (const type of ["png", "jpeg", "gif", "webp"]) {
+      const dataUrl = `data:image/${type};base64,AAAA`;
+      assert.equal(config({ companion: { dataUrl } }).dataUrl, dataUrl);
+    }
+    for (const dataUrl of ["file:///image", "https://example.org/image", "data:image/svg+xml;base64,AAAA", `${photo}!`, photo + "A".repeat(240000)]) {
+      assert.equal(config({ companion: { dataUrl } }), null);
+    }
+    assert.equal(config({ companion: { dataUrl: photo, enabled: false } }), null);
   });
 
-  it("uses the current shared selector contract without requiring a visible sidebar", async () => {
-    const renderer = await readFile(
-      new URL("../../../assets/inject/upstream/dream-skin/windows/renderer-inject.js", import.meta.url),
-      "utf8",
-    );
-    const compatibility = await readFile(
-      new URL("../../../assets/inject/renderer-inject.js", import.meta.url),
-      "utf8",
-    );
-    const assets = await readFile(
-      new URL("../../../crates/codex-plus-core/src/assets.rs", import.meta.url),
-      "utf8",
-    );
+  it("prefers the shell attribute without a sidebar, supports both class formats and cleans only its own marker (#2893)", () => {
+    const classes = new Set<string>(), attrs = new Map<string, string>();
+    const shell = { classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name) },
+      setAttribute: (key: string, value: string) => attrs.set(key, value), removeAttribute: (key: string) => attrs.delete(key) };
+    const marker = "data-codex-plus-dream-skin-main-surface";
+    const matches = new Map<string, object>([["main[data-app-shell-main-surface]", shell], ['main[class*="_MainContentSurface_"]', {}]]);
+    const { main, clear } = skinRuntime({
+      querySelector: (selector: string) => selector.split(",").map((part) => matches.get(part.trim())).find(Boolean),
+      querySelectorAll: (selector: string) => selector === `main[${marker}="true"]` && attrs.has(marker) ? [shell] : [],
+    });
+    assert.equal(main(), shell);
+    assert.equal(attrs.get(marker), "true");
+    assert.ok(classes.has("main-surface"));
+    clear();
+    assert.equal(classes.size + attrs.size, 0);
+    for (const selector of ['main[class*="_MainContentSurface_"]', 'main[class^="MainContentSurface-"]', 'main[class*=" MainContentSurface-"]']) {
+      matches.clear();
+      matches.set(selector, shell);
+      assert.equal(main(), shell, selector);
+      clear();
+    }
+    matches.set("main.main-surface", shell);
+    classes.add("main-surface");
+    assert.equal(main(), shell);
+    clear();
+    assert.ok(classes.has("main-surface"));
+  });
 
-    assert.match(renderer, /codex-dream-skin-selectors\/1/);
-    assert.match(renderer, /data-app-shell-main-surface/);
-    assert.match(renderer, /_MainContentSurface_/);
+  it("keeps Windows shell, composer, message and top-fade selectors in their intended roles", async () => {
+    const renderer = await readFile(new URL("upstream/dream-skin/windows/renderer-inject.js", inject), "utf8");
+    const css = await readFile(new URL("upstream/dream-skin/windows/dream-skin.css", inject), "utf8");
+    const contract = JSON.parse(renderer.match(/\bSELECTOR_CONTRACT\s*=\s*(\{.*?\});/s)![1]);
+    assert.equal(contract.schema, "codex-dream-skin-selectors/1");
+    const selectors = new Map<string, string>(contract.selectors.map(({ key, selector }: { key: string; selector: string }) => [key, selector]));
+    for (const [key, part] of [["shell-main", "data-app-shell-main-surface"], ["shell-main", "_MainContentSurface_"],
+      ["composer-chrome", "_ComposerLayoutRoot_"], ["message", "data-local-conversation-final-assistant"], ["message", "data-local-conversation-user-anchor"]]) {
+      assert.ok(selectors.get(key)?.includes(part), `${key} 缺少 ${part}`);
+    }
     assert.match(renderer, /data-ds-part/);
     assert.match(renderer, /MutationObserver/);
-    assert.match(compatibility, /main\[class\*="_MainContentSurface_"\]/);
-    // 适配层先按属性找主内容区（与上游 shell-main 契约一致），类名只做兜底（#2893）。
-    const ensureMain = compatibility.match(/function ensureDreamSkinMainSurface\(\) \{[^]*?\n  \}/)?.[0] ?? "";
-    assert.ok(
-      ensureMain.indexOf("main[data-app-shell-main-surface]") > -1
-        && ensureMain.indexOf("main[data-app-shell-main-surface]") < ensureMain.indexOf("_MainContentSurface_"),
-      "先认 data-app-shell-main-surface，再认类名",
-    );
-    assert.match(compatibility, /shellMain\.classList\.add\("main-surface"\)/);
-    assert.match(compatibility, /data-codex-plus-dream-skin-main-surface/);
-    assert.match(compatibility, /clearDreamSkinMainSurfaceCompatibility\(\)/);
-    assert.match(assets, /DREAM_SKIN_RENDERER_REVISION: &str = "28-dream-skin-local-video"/);
-    assert.match(assets, /DREAM_SKIN_COMMUNITY_COMPAT_CSS/);
-    assert.match(assets, /format!\("\{compiled\}\\n\{DREAM_SKIN_COMMUNITY_COMPAT_CSS\}"\)/);
+    for (const token of ["_MainContentTopFade_", "_ComposerLayoutBody_", 'data-markdown-table="true"', "_StickyActionBar_"]) assert.ok(css.includes(token), token);
+    assert.match(css, /_Toolbar_[^{]*> \*\s*\{/);
+    assert.match(css, /data-composer-home-utility-bar-position="above"[^{]*\{[^}]*box-sizing:\s*border-box/);
+    assert.match(css, /data-ds-part="home"[^{]*\{[^}]*overflow:\s*hidden\s*!important/);
   });
 
-  it("covers the current shell, composer, message, and top-fade contracts", async () => {
-    const renderer = await readFile(
-      new URL("../../../assets/inject/upstream/dream-skin/windows/renderer-inject.js", import.meta.url),
-      "utf8",
-    );
-    const css = await readFile(
-      new URL("../../../assets/inject/upstream/dream-skin/windows/dream-skin.css", import.meta.url),
-      "utf8",
-    );
-
-    assert.match(renderer, /_ComposerLayoutRoot_/);
-    assert.match(renderer, /data-local-conversation-final-assistant/);
-    assert.match(renderer, /data-local-conversation-user-anchor/);
-    assert.match(css, /_MainContentTopFade_/);
-    assert.match(css, /_ComposerLayoutBody_/);
-    assert.match(css, /data-markdown-table="true"/);
-    assert.match(css, /_Toolbar_.*> \*/s);
-    assert.match(css, /data-composer-home-utility-bar-position="above"[\s\S]*box-sizing:\s*border-box/);
-    assert.match(css, /_StickyActionBar_/);
-    assert.match(css, /data-ds-part="home"[\s\S]*overflow:\s*hidden\s*!important/);
-  });
-
-  it("exposes companion image controls in the Codex skin page editor", async () => {
-    // 主题编辑在 Codex 的 Codex++ 设置页「皮肤」里，不在管理器。
-    const page = await readFile(new URL("../../../assets/inject/renderer-inject/96-dream-skin-page.js", import.meta.url), "utf8");
-
-    assert.match(page, /data-skin-file="companion"/);
-    assert.match(page, /FileReader/);
-    assert.match(page, /companion\?\.dataUrl/);
-    assert.match(page, /\["width", "offsetX", "offsetY"\]/);
-    assert.match(page, /companion-toggle/);
-  });
-
-  it("visibly credits the source project and exposes complete controls", async () => {
+  it("renders platform-specific editor controls and keeps the rescue page credits", async () => {
     const source = readAppSource();
-    const page = await readFile(new URL("../../../assets/inject/renderer-inject/96-dream-skin-page.js", import.meta.url), "utf8");
-
-    // 管理器的皮肤急救页保留来源说明。
-    for (const text of ["Fei-Away/Codex-Dream-Skin", "MIT License", "第三方图片"]) {
-      assert.match(source, new RegExp(text));
-    }
-    // 主题编辑字段与恢复入口在 Codex 的皮肤页里。
-    for (const text of ["主题名称", "品牌副标题", "主题标语", "项目前缀", "项目按钮文字", "状态文字", "引用文字", "恢复 Codex 原始外观"]) {
-      assert.match(page, new RegExp(text));
-    }
+    for (const text of ["Fei-Away/Codex-Dream-Skin", "MIT License", "第三方图片"]) assert.ok(source.includes(text), text);
     assert.doesNotMatch(source, /暂停皮肤|继续皮肤|pauseDreamSkin/);
+    for (const platform of ["windows", "macos"]) {
+      const { root, api } = skinPage(platform);
+      await api.load();
+      await api.edit({ key: "test" });
+      const html = root.innerHTML;
+      for (const text of ["主题名称", "品牌副标题", "主题标语", "项目前缀", "项目按钮文字", "状态文字", "引用文字", "恢复 Codex 原始外观"]) assert.ok(html.includes(text), text);
+      const choices = [...html.matchAll(/data-skin-choice="appearance" data-value="([^"]+)">([^<]+)/g)].map(([, id, label]) => [id, label]);
+      assert.deepEqual(choices, platform === "windows" ? [["auto", "自动"], ["light", "亮色"], ["dark", "暗色"]] : []);
+      assert.equal(html.includes("跟随图片配色"), platform === "windows");
+      assert.equal(html.includes('data-skin-field="colors.accent"'), platform === "macos");
+    }
   });
 
-  it("uses the current launcher debug port for live skin operations", async () => {
-    const source = readAppSource();
-
-    assert.match(source, /overview\?\.latest_launch\?\.debug_port\s*\?\?/);
+  it("clamps companion edits like the renderer and sends only file contents to the private bridge", async () => {
+    const { config } = skinRuntime({});
+    for (const [value, width, offsetX, offsetY] of [[-999, 48, -48, -160], [999, 160, 48, 160]]) {
+      const { root, api, calls } = skinPage();
+      await api.load();
+      await api.edit({ key: "test" });
+      assert.ok(root.innerHTML.includes('data-skin-file="companion"'));
+      const file = { type: "image/webp", name: "test.webp", path: "/private/test.webp", content: photo, size: 4 };
+      for (const skinFile of ["companion", "media"]) await api.change({ target: { dataset: { skinFile }, files: [file] } });
+      assert.ok(root.innerHTML.includes(`src="${photo}"`));
+      assert.ok(root.innerHTML.includes('data-skin-action="companion-toggle"'));
+      for (const key of ["width", "offsetX", "offsetY"]) {
+        const skinField = `companion.${key}`;
+        assert.ok(root.innerHTML.includes(`data-skin-field="${skinField}"`));
+        api.input({ target: { dataset: { skinField }, value: String(value), closest: () => null } });
+      }
+      const expected = { dataUrl: photo, side: "right", width, offsetX, offsetY };
+      assert.deepEqual(config({ companion: { ...expected, width: value, offsetX: value, offsetY: value } }), expected);
+      await api.save(false);
+      assert.deepEqual(calls, [
+        ["/dream-skin", { action: "overview" }], ["/dream-skin", { action: "load", key: "test" }],
+        ["/dream-skin", { action: "save", config: { id: "test", name: "Test", companion: { ...expected, enabled: true } }, media: { name: file.name, data: "UklGRg==" } }],
+      ]);
+    }
   });
 
-  it("restores the original appearance as pending without reloading or restarting Codex", async () => {
-    const app = readAppSource();
+  it("keeps both catalogs on the skin bridge and never consumes local paths", async () => {
+    const { root, calls, api } = skinPage();
+    await api.load();
+    for (const [kind, label, action] of [["market", "主题市场", "installMarket"], ["community", "DreamSkin 社区", "installCommunity"]]) {
+      assert.ok(root.innerHTML.includes(`data-skin-tab="${kind}">${label}`));
+      await api.install(kind, "sample");
+      assert.deepEqual(calls.at(-2), ["/dream-skin", { action, id: "sample" }]);
+      assert.deepEqual(calls.at(-1), ["/dream-skin", { action: "overview" }]);
+    }
+    // 其他动作同样只能经专属桥接；拓展调用的拒绝路径在 renderer-inject.test.ts 实测。
+    assert.deepEqual([...page.matchAll(/\bpostJson\s*\(\s*([^,]+)/g)].map(([, route]) => route), ['"/dream-skin"']);
+    assert.doesNotMatch(page, /path/i);
+  });
+
+  it("restores with the current launch ports and marks restart pending only on success", async () => {
+    const source = ts.createSourceFile("App.tsx", await readFile(new URL("App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+    const handlers: string[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isVariableDeclaration(node) && ["dreamSkinRequest", "restoreDreamSkin"].includes(node.name.getText())) handlers.push(`const ${node.getText()};`);
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    const js = ts.transpileModule(handlers.join("\n"), { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText;
+    for (const status of ["ok", "failed"]) {
+      const calls: unknown[] = [], pending: boolean[] = [], notices: unknown[] = [];
+      const restore = new Function("call", "setDreamSkinRestartPending", "showResultNotice", `
+        const overview = { latest_launch: { debug_port: 9333, helper_port: 58000 } };
+        const run = fn => fn(), refreshSettings = () => {}, t = x => x, isSuccessStatus = status => status === "ok";
+        ${js}
+        return restoreDreamSkin;
+      `)((...args: unknown[]) => { calls.push(args); return { status }; }, (flag: boolean) => pending.push(flag),
+        (_title: string, result: unknown) => notices.push(result));
+      await restore();
+      assert.deepEqual(calls, [["restore_dream_skin", { request: { debugPort: 9333, helperPort: 58000 } }]]);
+      assert.deepEqual(notices, [{ status }]);
+      assert.deepEqual(pending, status === "ok" ? [true] : []);
+    }
+    assert.match(readAppSource(), /skinRestartPending=\{dreamSkinRestartPending\}/);
     const commands = await readFile(new URL("../src-tauri/src/commands.rs", import.meta.url), "utf8");
-    const restoreStart = app.indexOf("const restoreDreamSkin = async () =>");
-    const restoreEnd = app.indexOf("const actionCallbacks = useStableCallbacks", restoreStart);
-    const restoreHandler = app.slice(restoreStart, restoreEnd);
-    const commandStart = commands.indexOf("pub async fn restore_dream_skin");
-    const commandEnd = commands.indexOf("pub fn reset_dream_skin_theme", commandStart);
-    const restoreCommand = commands.slice(commandStart, commandEnd);
-
-    assert.ok(restoreStart > -1 && restoreEnd > restoreStart);
-    assert.match(restoreHandler, /call<DreamSkinRuntimeResult>\("restore_dream_skin", dreamSkinRequest\(\)\)/);
-    assert.match(restoreHandler, /showResultNotice\(/);
-    // 恢复只记为待应用；急救页给出「重启 Codex」按钮，由用户决定何时重启。
-    assert.match(restoreHandler, /setDreamSkinRestartPending\(true\)/);
-    assert.doesNotMatch(restoreHandler, /window\.confirm|await restart\(\)/);
-    assert.match(app, /skinRestartPending=\{dreamSkinRestartPending\}/);
+    const restoreCommand = commands.match(/pub async fn restore_dream_skin\b[^]*?^\}/m)?.[0];
+    assert.ok(restoreCommand);
     assert.doesNotMatch(restoreCommand, /reload_dream_skin_live/);
     assert.match(restoreCommand, /pending_restart\(false, false\)/);
-  });
-
-  it("exposes only effective Windows appearance and accent controls in the Codex skin page", async () => {
-    const page = await readFile(new URL("../../../assets/inject/renderer-inject/96-dream-skin-page.js", import.meta.url), "utf8");
-
-    assert.match(page, /codexPlusDreamSkinPlatform === "windows"/);
-    assert.match(page, /\[\["auto", "自动"\], \["light", "亮色"\], \["dark", "暗色"\]\]/);
-    assert.match(page, /跟随图片配色/);
-  });
-
-  it("keeps the remote marketplace and community catalogs in the Codex skin page", async () => {
-    const page = await readFile(new URL("../../../assets/inject/renderer-inject/96-dream-skin-page.js", import.meta.url), "utf8");
-
-    assert.match(page, /"installMarket"/);
-    assert.match(page, /"installCommunity"/);
-    assert.match(page, /主题市场/);
-    assert.match(page, /DreamSkin 社区/);
-  });
-
-  it("keeps the skin bridge private to the built-in page and never sends local paths", async () => {
-    const page = await readFile(new URL("../../../assets/inject/renderer-inject/96-dream-skin-page.js", import.meta.url), "utf8");
-    const extensionApi = await readFile(new URL("../../../assets/inject/renderer-inject/91-extension-api.js", import.meta.url), "utf8");
-
-    // 写操作不进拓展白名单：第三方拓展拿不到改皮肤、装主题、重启 Codex 的口子。
-    assert.doesNotMatch(extensionApi, /"\/dream-skin"/);
-    assert.deepEqual(page.match(/postJson\("[^"]*"/g), ['postJson("/dream-skin"']);
-    // 文件以内容上传，由管理器落到自己的目录；页面不传、也不收本机路径。
-    assert.doesNotMatch(page, /path/i);
-    assert.match(page, /readAsDataURL/);
   });
 
   it("no longer opens the asset protocol now that skin images are shown inside Codex", async () => {

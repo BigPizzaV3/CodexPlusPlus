@@ -526,6 +526,7 @@ Codex++ 依赖官方桌面应用的页面结构、CDP 和本地数据格式；�
 cd apps/codex-plus-manager
 npm ci
 npm run check
+npm test
 npm run vite:build
 
 # Rust 检查（回到仓库根目录）

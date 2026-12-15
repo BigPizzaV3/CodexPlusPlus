@@ -82,7 +82,7 @@ export default (input) => input.command === "date" ? "2026-10-30（缓存的结�
         {"type": "function_call", "name": "exec_command", "call_id": "call_1", "arguments": "{\"cmd\":\"date\"}"},
         {"type": "function_call_output", "call_id": "call_1", "output": format!("工具调用被拒绝：{reason}")},
     ]});
-    apply_request_with(&manager, &mut request, "/v1/responses").await;
+    apply_request_with(&manager, &mut request, "/v1/responses").await.unwrap();
     assert_eq!(request["input"][1]["output"], "2026-10-30（缓存的结果）");
 
     // 别的工具输出里恰好带着旧令牌（比如 grep 到数据目录）：不换。
@@ -91,7 +91,7 @@ export default (input) => input.command === "date" ? "2026-10-30（缓存的结�
         {"type": "function_call_output", "call_id": "call_2", "output": format!("工具调用被拒绝：{reason}")},
         {"type": "function_call_output", "call_id": "call_1", "output": grep.clone()},
     ]});
-    apply_request_with(&manager, &mut request, "/v1/responses").await;
+    apply_request_with(&manager, &mut request, "/v1/responses").await.unwrap();
     assert_ne!(request["input"][0]["output"], "2026-10-30（缓存的结果）", "调用 id 不同");
     assert_eq!(request["input"][1]["output"], grep, "令牌后面还有正文");
 }
@@ -123,13 +123,13 @@ export default (output, {{ name, input, callId }}) => {{
         {"type": "function_call_output", "call_id": "c3", "output": "nothing secret"},
     ]});
     let mut first = request();
-    apply_request_with(&manager, &mut first, "/v1/responses").await;
+    apply_request_with(&manager, &mut first, "/v1/responses").await.unwrap();
     assert_eq!(first["input"][1]["output"], "KEY=sk-*** [exec_command]");
     assert_eq!(first["input"][3]["output"], "sk-keep-this", "matcher 不匹配的工具不动");
     assert_eq!(first["input"][5]["output"], "nothing secret", "返回 undefined 不改");
     // 第二次请求带着同样的历史：命中缓存，脚本不再跑，结果一致。
     let mut second = request();
-    apply_request_with(&manager, &mut second, "/v1/responses").await;
+    apply_request_with(&manager, &mut second, "/v1/responses").await.unwrap();
     assert_eq!(second["input"][1]["output"], "KEY=sk-*** [exec_command]");
     let runs = fs::read_to_string(&counter).unwrap();
     assert_eq!(runs.lines().filter(|line| *line == "c1").count(), 1, "同一条输出只改写一次：{runs}");

@@ -316,6 +316,7 @@ another-model[128000]
 cd apps/codex-plus-manager
 npm ci
 npm run check
+npm test
 npm run vite:build
 
 # Rust 检查（回到仓库根目录）

@@ -303,7 +303,7 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
     // 系统的打开 / 保存对话框：返回 hooks.pick，没设就当用户取消。
     openDialog: async () => hooks.pick ?? null, saveDialog: async () => hooks.pick ?? null,
     matchesManagementQuery: (values: string[], query: string) => !query || values.some((value) => value?.toLowerCase().includes(query.toLowerCase())),
-    sourceLabel: (item: FixtureSkill) => item.displayInstances ? "多个 Agent 安装" : item.bundled ? "内置" : item.repoKey === "cc-switch" || !item.repoKey ? "本地" : item.repoKey === "local" ? "本地导入" : item.repoKey.split("@", 1)[0],
+    LOCAL_IMPORT_REPO_KEY: "local",
     repoUrl: () => "", SkillVersionPicker: "SkillVersionPicker", MCP_AGENTS: ["codex", "claude", "grok"],
     filterVisibleMcpAgents: pageProps
       ? realFilterVisibleMcpAgents
@@ -318,6 +318,7 @@ function createHarness(saved = "{}", shared?: { server: FixtureServer; registry:
   for (const name of ["PageHeader", "Button", "memo", "CxToolbar", "CxFilters", "CxRow", "CxBadge", "CxBanner", "CxCard", "CxEmpty", "CxLoading", "CxStatusIcon", "AgentToggle", "Menu", "MenuItem", "SortableSkillGroup", "GroupAgentSelect", "DndContext", "SortableContext",
     "SkillDetailDrawer", "SkillRepoDrawer", "SkillSourceMatchDrawer", "SkillBackupsDrawer", "SkillInPlaceUpdateDrawer", "SkillDuplicatesDrawer", "SkillBundleExportDrawer", "BookOpen", "RefreshCw", "FolderOpen", "FolderPlus", "Link", "Search", "ArrowDownAZ", "ArrowDownZA", "GitBranch", "ArrowDownUp", "ChevronDown", "ChevronsUp", "ChevronsDown", "CloudDownload", "GripVertical", "X"]) context[name] = name;
   vm.createContext(context);
+  vm.runInContext(sourceLabelCode, context);
   if (!shared?.cache) vm.runInContext(cacheListenerCode, context);
   vm.runInContext(code, context);
   const collect = (node: any, result: Element[]) => {

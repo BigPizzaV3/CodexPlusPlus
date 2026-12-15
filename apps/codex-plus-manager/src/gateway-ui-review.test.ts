@@ -4,38 +4,32 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   agentModels,
+  blankBinding,
   dispatchStatus,
   maskAccountText,
   memberLabel,
   memberStatus,
   modelDispatch,
   modelDisplay,
-  parseWeight,
-  relayFilterArgs,
-  relayFilterFromFocus,
   type GatewayPayload,
 } from "./gateway-model.ts";
 import { hubAgents, hubFeed, hubPoolState } from "./hub-overview-model.ts";
-import { readAppSource } from "./app-source.test-helper.ts";
+import { action, entry, find, gatewayData, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function dialogTitle(tree: unknown) {
+  const label = find(tree, p => p.role === "dialog" && p["aria-modal"]).props["aria-labelledby"];
+  assert.ok(label);
+  return text(find(tree, p => p.id === label));
+}
 
 function payload(): GatewayPayload {
-  return {
-    gateway: { version: 1, bindings: {}, keyPolicy: { mode: "sticky" }, restoreOnExit: false },
-    port: 57321,
-    helperRunning: true,
-    pool: [
-      { id: "chatgpt-1", name: "ChatGPT Pro · 1000000001@example.com", baseUrl: "", protocol: "responses", official: true, models: ["gpt-5.5"], keyCount: 1, enabled: true, source: "login:chatgpt", account: "chatgpt" },
-      { id: "copilot-1", name: "Copilot · BigPizzaV3", baseUrl: "", protocol: "chatCompletions", official: true, models: ["claude-sonnet-5", "GPT-5.5"], keyCount: 1, enabled: true, source: "login:copilot", account: "copilot" },
-    ],
-    groups: [],
-    agents: [],
-    health: { keys: [], providers: [] },
-    codexProviders: [],
-    claudeProviders: [],
-    grokProfiles: [],
-  } as GatewayPayload;
+  return gatewayData(
+    entry("chatgpt-1", { name: "ChatGPT Pro · 1000000001@example.com", baseUrl: "", official: true, models: ["gpt-5.5"], source: "login:chatgpt", account: "chatgpt" }),
+    entry("copilot-1", { name: "Copilot · BigPizzaV3", baseUrl: "", protocol: "chatCompletions", official: true, models: ["claude-sonnet-5", "GPT-5.5"], source: "login:copilot", account: "copilot" }),
+  );
 }
 
 test("重启清空冷却记录后，已查到的耗尽窗口仍显示红色并同步到模型矩阵", () => {
@@ -133,23 +127,46 @@ test("后端提示文字里的账号打码：「」里的名字和裸邮箱，�
   assert.equal(maskAccountText("已添加「ChatGPT Pro · 1000000001@example.com」，3 个模型。"), "已添加「ChatGPT Pro · 10****01@example.com」，3 个模型。");
   assert.equal(maskAccountText("已更新「Copilot · BigPizzaV3」的登录。"), "已更新「Copilot · Bi****V3」的登录。");
   assert.equal(maskAccountText("登录失败：me@example.com 没有订阅"), "登录失败：m***@example.com 没有订阅");
+  assert.equal(maskAccountText("10****01@example.com"), "10****01@example.com");
   assert.equal(maskAccountText("已添加「DeepSeek」。"), "已添加「DeepSeek」。");
 });
 
-test("界面上显示供应商名的地方都打码（含悬停提示、无障碍名）", () => {
-  assert.match(read("gateway-ui.tsx"), /title=\{maskAccountName\(name\)\}/);
-  assert.doesNotMatch(read("gateway-ui.tsx"), /title=\{name\}/);
-  assert.match(read("ProviderExtrasDialog.tsx"), /tf\("\{0\} 的价格", \[maskAccountName\(entry\.name\)\]\)/);
-  assert.match(read("ProviderFormDialog.tsx"), /tf\("编辑 \{0\}", \[maskAccountName\(form\.entry\.name\)\]\)/);
-  const providers = read("GatewayProviders.tsx");
-  assert.match(providers, /tf\("\{0\} 参与调度", \[maskAccountName\(entry\.name\)\]\)/);
-  assert.match(providers, /<strong>\{maskAccountName\(item\.name\)\}<\/strong>/);
-  assert.doesNotMatch(providers, /<strong>\{item\.name\}<\/strong>/);
-  const usage = read("GatewayUsage.tsx");
-  assert.match(usage, /title=\{maskAccountName\(balance\.provider\)\}/);
-  assert.doesNotMatch(usage, /title=\{group\.label\}/);
-  // 提示（toast）里的后端文案统一过 maskAccountText。
-  assert.match(read("gateway-ui.tsx"), /notify\(title, maskAccountText\(result\.message\), "ok"\)/);
+test("供应商名在头像悬停、调度开关、编辑按钮和价格弹窗标题里都脱敏", () => {
+  const ui = gatewayUI();
+  const data = payload();
+  const account = data.pool[0];
+  const masked = "ChatGPT Pro · 10****01@example.com";
+  for (const plain of [true, false]) {
+    assert.equal(ui.mount(ui.Avatar, { name: account.name, plain })().props.title, masked);
+  }
+  const pool = ui.mount(ui.ProvidersView, { payload: data, busy: null });
+  const row = () => find(pool(), p => p.entry === account);
+  row().props.onToggleExpand();
+  const render = ui.mount(row());
+  assert.equal(find(render(), p => p.onToggle).props.label, `${masked} 参与调度`);
+  assert.ok(!text(render()).includes(account.name));
+  action(render(), `编辑 ${masked}`).onClick();
+  const edit = ui.mount(find(pool(), p => p.form))();
+  assert.equal(dialogTitle(edit), `编辑 ${masked}`);
+  action(render(), "编辑价格").onClick();
+  const dialog = ui.mount(find(render(), p => p.section === "price"))();
+  assert.ok(dialogTitle(dialog).includes(masked));
+  assert.ok(!text(dialog).includes(account.name));
+  assert.match(read("GatewayUsage.tsx"), /title=\{maskAccountName\(balance\.provider\)\}/);
+});
+
+test("成功、失败和异常提示均对后端消息脱敏，成功响应立即更新共享快照", async () => {
+  const message = "me@example.com";
+  const notices: string[] = [];
+  const ui = gatewayUI(async status => {
+    if (status === "throw") throw Error(message);
+    return { status, message, ...(status === "ok" ? payload() : {}) };
+  });
+  const run = ui.makeRun(() => {}, ui.publishGatewayPayload, (_title: string, msg: string) => notices.push(msg));
+  for (const status of ["ok", "failed", "throw"]) assert.equal(await run("k", status, {}, "test"), status === "ok");
+  assert.equal(ui.getGatewayState().payload.pool[0].id, "chatgpt-1");
+  assert.equal(notices.length, 3);
+  for (const notice of notices) assert.ok(notice.includes("m***@example.com") && !notice.includes(message));
 });
 
 test("冷却 / 熔断没有剩余时间时不显示空的「 ·  后恢复」；剩余时间取有值的最小值", () => {
@@ -187,116 +204,139 @@ test("总览：读取中、空池、全部关闭分开显示；最近请求没�
   };
   assert.equal(hubFeed(data)[0].requested, "gpt-5.5");
   assert.equal(hubAgents(null, { running: true, providerName: "ChatGPT · me@example.com" })[0].detail, "ChatGPT · m***@example.com");
-
-  const hub = read("HubOverview.tsx");
-  assert.match(hub, /poolState === "loading" \? <p className="hub-empty">\{error \? t\("读取失败"\) : t\("读取中…"\)\}<\/p>/);
-  assert.match(hub, /\{!payload && error \? <GatewayLoadError error=\{error\} \/> : null\}/, "读不到本地服务状态时给重试，不再一直读取中");
-  assert.match(hub, /poolState === "allOff"/);
-  assert.match(hub, /\? t\("正在读取本地服务状态…"\)/);
-  assert.match(read("GatewayPage.tsx"), /\{!payload \? <CxCard><CxLoading \/><\/CxCard> : null\}/);
 });
 
-test("路由说明的失败原因按标记翻译，不再按「是不是汉字开头」猜", () => {
-  const hub = read("HubOverview.tsx");
-  assert.doesNotMatch(hub, /一-龥/);
-  assert.match(hub, /typeof arg === "object" \? t\(arg\.zh\) : arg/);
-  assert.match(read("GatewayProviders.tsx"), /\$\{keyLabel\(entry\.keys, key\.keyId\)\}\$\{t\("："\)\}/);
+test("总览初次读取失败可重试，错误详情脱敏，恢复后显示共享池", async () => {
+  let failed = true;
+  const ui = gatewayUI(async () => failed ? { status: "failed", message: "me@example.com" } : payload());
+  const hub = ui.mount(ui.HubOverview, { codex: {} });
+  assert.match(text(hub()), /读取中/);
+  await ui.refreshGateway();
+  const error = ui.mount(find(hub(), p => p.error))();
+  assert.equal(find(error, p => p.detail).props.detail, "m***@example.com");
+  failed = false;
+  action(error, "重试").onClick();
+  await settle();
+  assert.ok(!nodes(hub()).some(n => n.props.error));
+  assert.match(text(hub()), /10\*{4}01@example.com/);
 });
 
-test("权重输入：删空、输入到一半不改值，失焦后规范成 ≥ 1 的整数", () => {
-  assert.equal(parseWeight(""), null);
-  assert.equal(parseWeight("  "), null);
-  assert.equal(parseWeight("abc"), null);
-  assert.equal(parseWeight("15"), 15);
-  assert.equal(parseWeight("0"), 1);
-  assert.equal(parseWeight("2.7"), 2);
-  const page = read("GatewayPage.tsx");
-  assert.match(page, /value=\{weightText\[index\] \?\? String\(member\.weight\)\}/);
-  assert.match(page, /onBlur=\{\(\) => \{\s*setWeightText/);
-});
+function groupEditor() {
+  const ui = gatewayUI();
+  ui.publishGatewayPayload(payload());
+  const page = ui.mount(ui.GatewayPage, { tab: "routing" })();
+  const routing = ui.mount(find(page, p => p.view === "settings"))();
+  const settings = ui.mount(routing);
+  action(settings(), "新建组").onClick();
+  const editor = ui.mount(find(settings(), p => p.onSave));
+  return { ui, settings, editor };
+}
 
-test("「从上游获取」的勾选列表里按回车不提交表单", () => {
-  const form = read("ProviderFormDialog.tsx");
-  const picker = form.slice(form.indexOf("function ModelPicker("));
-  assert.match(picker, /if \(event\.key === "Enter"\) event\.preventDefault\(\);/);
-});
-
-test("用量页快速切换范围：只认最后一次读取的结果", () => {
-  const usage = read("GatewayUsage.tsx");
-  assert.match(usage, /const id = \+\+latest\.current;/);
-  assert.match(usage, /if \(id !== latest\.current\) return;/);
-});
-
-test("网关页改了数据立刻推给侧栏和总览", () => {
-  const page = read("GatewayPage.tsx");
-  assert.match(page, /makeRun\(setBusy, publishGatewayPayload, notify\)/);
-  assert.match(read("HubOverview.tsx"), /export \{ useGatewayPayload \};/);
-  assert.match(read("gateway-store.ts"), /export function publishGatewayPayload/);
-});
-
-test("轮询时不重复算：筛选条 useMemo、组编辑器的空排除列表是常量", () => {
-  const page = read("GatewayPage.tsx");
-  assert.match(page, /exclude=\{NO_EXCLUDE\}/);
-  assert.doesNotMatch(page, /exclude=\{\[\]\}/);
-  assert.match(read("GatewayAgents.tsx"), /const filters = useMemo\(/);
-});
-
-test("订阅登录不占全局 busy，可取消：关掉验证码弹窗即取消，后端能中止登录任务", () => {
-  const providers = read("GatewayProviders.tsx");
-  assert.match(providers, /"finish_gateway_copilot_login", \{ code, skipAgents: skip, providerId \}, title, false, \{ background: true \}\)/);
-  assert.match(providers, /BROWSER_LOGIN_COMMANDS\[kind\], skip \|\| providerId \? \{ skipAgents: skip, providerId \} : undefined, title, false, \{ background: true \}\)/);
-  assert.match(providers, /invoke\("cancel_gateway_login"\)/);
-  assert.match(providers, /<DeviceCodeDialog code=\{deviceCode\} notify=\{notify\} onCancel=\{cancel\} \/>/);
-  assert.match(providers, /<LoginPendingBar /);
-  const ui = read("gateway-ui.tsx");
-  assert.match(ui, /if \(!options\.background\) setBusy\(key\);/);
-  assert.match(ui, /if \(result\.status === "cancelled"\) return false;/);
-  const lib = read("../src-tauri/src/lib.rs");
-  assert.match(lib, /gateway_commands::cancel_gateway_login,/);
-  const commands = read("../src-tauri/src/gateway_commands.rs");
-  assert.match(commands, /pub fn cancel_gateway_login\(\)/);
-  for (const name of ["login_gateway_chatgpt", "finish_gateway_copilot_login", "login_gateway_grok", "login_gateway_chatgpt_api"]) {
-    const start = commands.indexOf(`pub async fn ${name}(`);
-    const body = commands.slice(start, commands.indexOf("\n}\n", start));
-    assert.match(body, /cancellable_login\(async move \{/, name);
-    assert.match(body, /login_response\(outcome, &before\)\.await/, name);
+test("权重输入编辑时保留原文，失焦时回退到有效值并规范为正整数", () => {
+  const { editor } = groupEditor();
+  action(editor(), "按权重").onClick();
+  find(editor(), p => p.onAdd && p.members).props.onAdd(["gpt-5.5"]);
+  const weight = () => find(editor(), p => p.type === "number" && p.onBlur).props;
+  for (const [value, expected] of [["15", "15"], ["", "15"], ["  ", "15"], ["abc", "15"], ["0", "1"], ["2.7", "2"]]) {
+    weight().onChange({ currentTarget: { value } });
+    assert.equal(weight().value, value);
+    weight().onBlur();
+    assert.equal(weight().value, expected);
   }
 });
 
-test("本机订阅导入读取具名 start，再将原始登录状态交给完成命令", () => {
-  const providers = read("GatewayProviders.tsx");
-  const login = providers.slice(providers.indexOf("const loginSubscription = async"), providers.indexOf("/** 登录订阅账号："));
-  assert.match(login, /"start_gateway_subscription_login", \{ kind: item\.id, method, input \}/);
-  assert.match(login, /if \(result\.status !== "ok"\)/);
-  assert.match(login, /if \(!result\.start\)/);
-  assert.match(login, /start = result\.start;/);
-  assert.doesNotMatch(login, /result\.payload/, "CommandResult 把结果摊平，不能再从 payload 取登录状态");
-  assert.match(login, /"finish_gateway_subscription_login", \{ kind: item\.id, start, skipAgents: skip, providerId \}/);
-  const preview = read("../web-preview/tauri-web-shim.ts");
-  const shimStart = preview.slice(preview.indexOf('case "start_gateway_subscription_login":'), preview.indexOf('case "finish_gateway_subscription_login":'));
-  assert.match(shimStart, /return ok\(\{ start: \{/);
-  assert.doesNotMatch(shimStart, /payload:/);
+test("上游模型搜索拦截回车，但不拦截普通输入", () => {
+  const ui = gatewayUI();
+  const picker = ui.mount(ui.ModelPicker, { picker: { query: "", rows: [], selected: new Set(), fetched: 0 } })();
+  const search = find(picker, p => p.onKeyDown && p.onChange);
+  const prevented: string[] = [];
+  for (const key of ["Enter", "a"]) search.props.onKeyDown({ key, preventDefault: () => prevented.push(key) });
+  assert.deepEqual(prevented, ["Enter"]);
 });
 
-test("「挑选」弹层挂在 body 上，紧凑规则用 .gw-portal 前缀", () => {
-  assert.match(read("GatewayPage.css"), /\.gw-portal \.gw-select-item \{/);
-  assert.doesNotMatch(read("styles.css"), /\.shell \.gw-select-item/);
+test("设备码和浏览器登录不占全局忙状态，取消通知后端，旧登录结束不清除新登录", async () => {
+  const commands: string[] = [], busy: unknown[] = [], statuses: string[] = [];
+  const finishes: Array<(value: object) => void> = [];
+  const ui = gatewayUI(async command => {
+    commands.push(command);
+    if (command === "start_gateway_copilot_login") return { status: "ok", userCode: "ABCD", deviceCode: "device" };
+    if (command === "cancel_gateway_login") return { status: "ok" };
+    return new Promise(resolve => finishes.push(resolve));
+  });
+  const notify = (_title: string, _message: string, status: string) => statuses.push(status);
+  const run = ui.makeRun((key: unknown) => busy.push(key), ui.publishGatewayPayload, notify);
+  const account = ui.mount(() => ui.useAccountLogin(payload(), run, notify));
+  const first = account().login("copilot");
+  await settle();
+  const dialog = ui.mount(account().dialog)();
+  assert.match(text(dialog), /ABCD/);
+  action(dialog, "取消登录").onClick();
+  assert.equal(account().pending, null);
+  const second = account().login("chatgpt");
+  finishes[0]({ status: "cancelled" });
+  await first;
+  assert.equal(account().pending, "chatgpt");
+  action(ui.mount(account().dialog)(), "取消登录").onClick();
+  finishes[1]({ status: "cancelled" });
+  await second;
+  assert.deepEqual(commands, ["start_gateway_copilot_login", "finish_gateway_copilot_login", "cancel_gateway_login", "login_gateway_chatgpt", "cancel_gateway_login"]);
+  assert.deepEqual(busy, []);
+  assert.deepEqual(statuses, ["info"]);
 });
 
-test("模型选择器顶部的供应商按钮是筛选，不是滚动到那一段", () => {
-  const source = read("GatewayAgents.tsx");
-  assert.match(source, /onClick=\{\(\) => pickScope\(\{ section: section\.key \}\)\}/);
-  assert.match(source, /pickerSections\(payload, query, avatarOf, exclude, skipGroup, sectionOnly,/);
-  assert.match(source, /if \(sectionOnly\) return all\.filter\(\(section\) => section\.key === sectionOnly\)/);
-  assert.doesNotMatch(source, /scrollTop = node\.offsetTop/);
+test("取消命令已注册，所有登录入口均接入后端可取消任务", () => {
+  assert.match(read("../src-tauri/src/lib.rs"), /gateway_commands::cancel_gateway_login,/);
+  const commands = read("../src-tauri/src/gateway_commands.rs").replaceAll("\r\n", "\n");
+  for (const name of ["login_gateway_chatgpt", "finish_gateway_copilot_login", "login_gateway_grok", "login_gateway_chatgpt_api", "finish_gateway_subscription_login"]) {
+    const start = commands.indexOf(`pub async fn ${name}(`);
+    assert.notEqual(start, -1, name);
+    const body = commands.slice(start, commands.indexOf("\n}\n", start));
+    assert.match(body, /cancellable_login\(/, name);
+    assert.match(body, /login_response\(/, name);
+  }
 });
 
-test("上下文窗口按模型在共享供应商里填，Agent 页只留兜底的默认窗口", () => {
-  const providers = read("GatewayProviders.tsx");
-  assert.match(providers, /"save_gateway_provider_windows", \{ id: entry\.id, windows: modelWindows, fallback, autoCompact \}/);
-  const dialog = read("ProviderWindowsDialog.tsx");
-  assert.match(dialog, /next\[model\] = windowText\(match\.context\)/, "按公开资料填写用 models.dev 的 limit.context");
-  assert.match(read("GatewayAgents.tsx"), /title=\{t\("默认窗口"\)\}/);
+test("本机订阅导入只接受成功响应的具名 start，保留登录状态原样传回", async () => {
+  const data = gatewayData();
+  data.subscriptions = [{ id: "sample", name: "Sample", methods: ["importLocal"], note: "" }];
+  const start = { state: { nonce: "sample" }, message: "" };
+  for (const result of [{ status: "ok", start }, { status: "failed", start }, { status: "ok", payload: start }]) {
+    const calls: any[] = [], failures: string[] = [];
+    const ui = gatewayUI(async (command, args) => { calls.push([command, args]); return result; });
+    const notify = (_title: string, _msg: string, status: string) => failures.push(status);
+    const run = (...args: any[]) => calls.push(args.slice(1, 3));
+    ui.mount(() => ui.useAccountLogin(data, run, notify))().importLocal("sample");
+    await settle();
+    assert.deepEqual(calls[0], ["start_gateway_subscription_login", { kind: "sample", method: "importLocal", input: "" }]);
+    if (result.status === "ok" && result.start) {
+      assert.equal(calls[1][0], "finish_gateway_subscription_login");
+      assert.equal(calls[1][1].start, start);
+      assert.equal(calls[1][1].kind, "sample");
+    } else {
+      assert.equal(calls.length, 1);
+      assert.deepEqual(failures, ["failed"]);
+    }
+  }
+});
+
+test("共享供应商按公开资料填写窗口，只更新命中模型，保留其他模型、默认窗口和压缩阈值", async () => {
+  const ui = gatewayUI(async () => ({ status: "ok", prices: [{ model: "m", price: { context: 128000 } }] }));
+  const provider = entry("a", { models: ["m", "other"], modelWindows: { other: 64000 }, contextWindow: 32000,
+    autoCompact: { models: { m: 80 }, fallback: 75 } });
+  const calls: unknown[] = [];
+  const run = async (_key: string, command: string, args: unknown) => calls.push([command, args]);
+  const pool = ui.mount(ui.ProvidersView, { payload: gatewayData(provider), busy: null, run });
+  const row = () => find(pool(), p => p.entry === provider);
+  row().props.onToggleExpand();
+  const details = ui.mount(row());
+  action(details(), "编辑上下文窗口").onClick();
+  const dialog = ui.mount(find(details(), p => p.onSave && p.entry));
+  action(dialog(), "按公开资料填写").onClick();
+  await settle();
+  find(dialog(), p => p.onSubmit).props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(calls, [["save_gateway_provider_windows", {
+    id: "a", windows: { m: 128000, other: 64000 }, fallback: 32000, autoCompact: provider.autoCompact,
+  }]]);
 });
 
 test("生图模型在 Agent 接入里按 Agent 选；共享供应商按模型改思考等级，存的是和直连模式同格式的模型资料", () => {
@@ -313,117 +353,134 @@ test("生图模型在 Agent 接入里按 Agent 选；共享供应商按模型改
   assert.match(read("GatewayProviders.tsx"), /"save_gateway_provider_metadata", \{ id: entry\.id, modelMetadata \}/);
 });
 
-test("用量与请求日志并成一页：两个页签各是一条路由，统计表点一行跳到请求并筛选", () => {
-  const app = readAppSource();
-  assert.match(app, /route === "gatewayUsage" \|\| route === "requestLog" \? <UsageTabs onChange=\{\(next\) => void navigate\(next\)\} value=\{route\} \/> : null/);
-  assert.match(app, /match: \["gatewayUsage", "requestLog"\]/, "在请求页签时侧栏「用量」也是选中");
-  assert.match(app, /useEffect\(\(\) => onOpenRequestLog\(\(focus\) => \{/);
-  assert.match(read("GatewayUsage.tsx"), /onClick=\{\(\) => openRequestLog\(split === "agent"/);
-  assert.match(read("GatewayUsage.tsx"), /\{ relayId: group\.key, relayLabel: maskAccountName\(group\.label\), range \}/, "按供应商 id 精确筛，时间段跟着统计页");
-  assert.match(read("GatewayUsage.tsx"), /\{ model: group\.key, range \}/);
-  assert.match(app, /const args = silent && cursorRef\.current \? \{ \.\.\.filterRef\.current, cursor: cursorRef\.current \} : filterRef\.current;/, "时间段、供应商、模型在后端筛，先截 300 条再筛会漏；自动刷新带游标只读新增");
-  assert.match(app, /invoke<RequestLogsResult>\("load_request_logs", args\)/);
-  assert.match(app, /entry\.statusCode \|\| \(entry\.success \? "OK" : "ERR"\)/);
-  assert.match(read("GatewayPage.tsx"), /<TopbarActions>\{tab === "usage" \? null : <>\{routingModeSwitch\}\{refreshButton\}<\/>\}<\/TopbarActions>/, "用量页签只留一个刷新");
-});
-
-test("统计里点「未知」供应商：请求页按「无供应商」筛，不退化成不筛（null）", () => {
-  // 「全部供应商」：没有筛选，后端不收到任何供应商条件。
-  assert.equal(relayFilterFromFocus({}), null);
-  assert.deepEqual(relayFilterArgs(null), { relayId: null, relayUnknown: false });
-
-  // 「未知」行的 relayId 是空串：必须得到一个筛选状态，而不是 null。
-  const unknown = relayFilterFromFocus({ relayUnknown: true, relayLabel: "未知" });
-  assert.notEqual(unknown, null, "「未知」和「全部供应商」是两种筛选状态");
-  assert.equal(unknown?.unknown, true);
-  assert.deepEqual(relayFilterArgs(unknown), { relayId: null, relayUnknown: true });
-  assert.notDeepEqual(relayFilterArgs(unknown), relayFilterArgs(null));
-  // 即使带着空 relayId 进来也一样，不能被 `relayId ? … : null` 吞掉。
-  assert.notEqual(relayFilterFromFocus({ relayId: "", relayUnknown: true }), null);
-
-  // 普通供应商仍按 id 精确筛，不带「未知」标记。
-  const named = relayFilterFromFocus({ relayId: "relay-a", relayLabel: "供应商 A" });
-  assert.deepEqual(named, { id: "relay-a", label: "供应商 A" });
-  assert.deepEqual(relayFilterArgs(named), { relayId: "relay-a", relayUnknown: false });
-
-  const usage = read("GatewayUsage.tsx");
-  assert.match(usage, /\{ relayUnknown: true, relayLabel: t\("未知"\), range \}/, "空 key 的供应商行点击带「未知」标记");
-  const app = readAppSource();
-  assert.match(app, /useState<RelayFilter \| null>\(\(\) => relayFilterFromFocus\(initialFocus\)\)/);
-  assert.match(app, /\.\.\.relayFilterArgs\(relayFilter\),/, "「未知」要把 relayUnknown 传给 load_request_logs");
-  assert.doesNotMatch(app, /relayId: relayFilter\?\.id \?\? null/, "不能再用 relayFilter?.id 拼参数，空 id 会变成不筛");
-});
-
-test("启动落在首页（赞助商推荐），不落在上次那个 Agent 的概览", () => {
-  const app = readAppSource();
-  const body = app.slice(app.indexOf("function loadInitialRoute(): Route {"), app.indexOf("function initialTourOpen"));
-  assert.match(body, /return "home";\r?\n\}/);
-  assert.doesNotMatch(body, /return "overview"/);
-});
-
-test("保存之后才回来的轮询结果作废；新手引导的 Esc 走 Esc 栈", () => {
-  const store = read("gateway-store.ts");
-  assert.match(store, /generation \+= 1;/, "推新数据时版本加一");
-  assert.match(store, /if \(started === generation\) \{/, "共享数据的轮询丢掉旧答复");
-  const page = read("GatewayPage.tsx");
-  assert.doesNotMatch(page, /invoke<GatewayResult>\("load_gateway"\)/, "本地服务页不再自己读：回前台刷新和路由页轮询都走共享存储（丢旧答复见 gateway-store.test.ts）");
-  assert.match(page, /refreshGateway\(\)/);
-  const tour = read("OnboardingTour.tsx");
-  assert.match(tour, /useEscapeLayer\(true, \(\) => onClose\(false\)\)/);
-  assert.doesNotMatch(tour, /event\.key === "Escape"/, "不再自己监听 Esc");
-});
-
-
-test("更换 token 先确认（危险操作），写明谁要跟着改；换完给「复制新 token」", () => {
-  const page = read("GatewayPage.tsx");
-  const rotate = page.slice(page.indexOf("const rotate = async"), page.indexOf("const keyRotationHint"));
-  assert.match(rotate, /await appConfirm\(/);
-  assert.match(rotate, /danger: true/);
-  assert.match(rotate, /手动填过旧 token 的地方/);
-  assert.ok(rotate.indexOf("if (!ok) return;") < rotate.indexOf("\"rotate_gateway_token\""), "确认之后才调用");
-  assert.match(page, /onClick=\{\(\) => void rotate\(agent\.agent, agent\.name\)\}/);
-  assert.match(page, /rotated === agent\.agent && binding\?\.token/);
-});
-
-test("网关弹窗走 useModalShell：标题作无障碍名称，组编辑器改过后关闭先确认；挂在 body 上的浮层不被外层焦点圈拉走", () => {
-  const page = read("GatewayPage.tsx");
-  const editor = page.slice(page.indexOf("function GroupEditor("));
-  assert.match(editor, /const dirty = pattern\.trim\(\) !== "" \|\| JSON\.stringify\(\[name, mode, sticky, members, imageInputModel\]\) !== initial;/);
-  assert.match(editor, /<strong id=\{titleId\}>/);
-  assert.match(editor, /onClick=\{\(\) => void requestClose\(\)\} size="sm" type="button" variant="ghost">\{t\("取消"\)\}/);
-  assert.match(editor, /<Input autoFocus data-autofocus /, "焦点圈先落到名称输入框，不是右上角的关闭");
-  const providers = read("GatewayProviders.tsx");
-  for (const name of ["function ProviderCatalog(", "function ImportDialog(", "function DeviceCodeDialog("]) {
-    const body = providers.slice(providers.indexOf(name), providers.indexOf("\n}\n", providers.indexOf(name)));
-    assert.match(body, /<strong id=\{titleId\}>/, name);
-    assert.match(body, /\{\.\.\.dialogProps\}/, name);
+test("用量快速切换只接纳最后一次结果，点明细按时间和准确的供应商、模型或 Agent 查日志", async t => {
+  const pending = new Map<string, (value: object) => void>();
+  const requests: any[] = [];
+  const ui = gatewayUI(async (command, args) => {
+    if (command === "load_gateway_usage") return new Promise(resolve => pending.set(args.range, resolve));
+    if (command === "load_request_logs") requests.push(args);
+    return { status: "ok", entries: [] };
+  });
+  // 两个页面实际通过 window 事件传递筛选条件；不用真实浏览器或桌面命令。
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
+  let unsubscribe: (() => void) | undefined;
+  t.after(() => {
+    unsubscribe?.();
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  const page = ui.mount(ui.GatewayPage, { tab: "usage" })();
+  const usage = ui.mount(find(page, p => p.run && "payload" in p));
+  const counts = { inputTokens: 5, outputTokens: 1, cachedTokens: 0, calls: 1, errors: 0 };
+  const group = (key: string, label = key) => ({ ...counts, key, label });
+  const summary = { status: "ok", totals: counts, byProvider: [group("relay-a", "ChatGPT · me@example.com"), group("")],
+    byModel: [group("model-a")], byAgent: [group("claude")] };
+  action(usage(), "7 天").onClick();
+  action(usage(), "30 天").onClick();
+  pending.get("30d")!(summary);
+  await settle();
+  pending.get("7d")!({ ...summary, byProvider: [group("old")] });
+  await settle();
+  const rows = () => nodes(usage()).filter(n => n.props.role === "button" && n.props.onClick);
+  const log = (initialFocus: object) => {
+    const screen = ui.mount(ui.RequestLogScreen, { initialFocus });
+    find(screen(), p => p.label === "自动刷新").props.onToggle();
+    action(screen(), "刷新").onClick();
+  };
+  const focuses: any[] = [];
+  unsubscribe = ui.onOpenRequestLog((focus: object) => { focuses.push(focus); log(focus); });
+  assert.equal(rows().length, 2);
+  assert.match(text(rows()[0]), /ChatGPT · m\*{3}@example.com/);
+  assert.ok(!nodes(rows()[0]).some(n => n.props.title?.includes("me@example.com")));
+  for (const row of rows()) row.props.onClick();
+  for (const tab of ["按模型", "按 Agent"]) {
+    action(usage(), tab).onClick();
+    rows()[0].props.onClick();
   }
-  assert.match(read("GatewayAgents.tsx"), /<div aria-modal="true" className=\{`gw-popover gw-portal \$\{className\}`\} ref=\{panelRef\} role="dialog"/);
+  assert.deepEqual(focuses, [
+    { range: "30d", relayId: "relay-a", relayLabel: "ChatGPT · m***@example.com" },
+    { range: "30d", relayUnknown: true, relayLabel: "未知" },
+    { range: "30d", model: "model-a" }, { range: "30d", agent: "claude" },
+  ]);
+  assert.ok(requests.every(args => args.sinceMs > 0));
+  log({});
+  log({ relayId: "", relayUnknown: true });
+  assert.deepEqual(requests.map(r => [r.relayId, r.relayUnknown, r.model, r.agent]), [
+    ["relay-a", false, null, null], [null, true, null, null], [null, false, "model-a", null],
+    [null, false, null, "claude"], [null, false, null, null], [null, true, null, null],
+  ]);
 });
 
-test("路由页成员状态按数据算一次，组卡片按内容判断重渲染；请求流没变不换新数组", () => {
-  const page = read("GatewayPage.tsx");
-  assert.match(page, /const views = useMemo\(\s*\(\) => memberViews\(payload,/);
-  assert.match(page, /const GroupCard = memo\(function GroupCard\(/);
-  assert.match(page, /\}, sameGroupCard\);/);
-  const member = page.slice(page.indexOf("function RouteMember("), page.indexOf("const body = ("));
-  assert.doesNotMatch(member, /memberTarget\(|dispatchStatus\(|speedOf\(/, "成员行不再自己扫池子");
-  assert.match(read("RequestFlow.tsx"), /setEntries\(\(previous\) => keepIfSame\(previous, next\)\);/);
+test("启动默认落在首页，统计与请求日志共用用量入口和页签", () => {
+  const app = read("App.tsx");
+  const start = app.indexOf("function loadInitialRoute()");
+  assert.notEqual(start, -1);
+  assert.match(app.slice(start, app.indexOf("\n}", start)).trimEnd(), /return "home";$/);
+  assert.match(app, /route === "gatewayUsage" \|\| route === "requestLog" \? <UsageTabs/);
+  assert.match(read("AppSidebar.tsx"), /match: \["gatewayUsage", "requestLog"\]/);
 });
 
-test("网关设置不再把说明原样再放一份悬停提示；模型选择器、批量添加是真正的列表框，方向键能走", () => {
-  const page = read("GatewayPage.tsx");
-  for (const hint of ["keyRotationHint", "restoreHint", "suffixHint", "websocketHint", "discoveryHint"]) {
-    assert.doesNotMatch(page, new RegExp(`tooltip=\\{${hint}\\}`), hint);
+test("更换 token 必须先确认，取消不发送命令；成功后只有目标 Agent 可复制新 token", async () => {
+  const calls: unknown[] = [];
+  const ui = gatewayUI(async (cmd, args) => { calls.push([cmd, args]); return { status: "ok", message: "" }; });
+  const data = gatewayData();
+  for (const agent of ["codex", "claude"]) {
+    data.agents.push({ agent, name: agent, enabled: true, baseUrl: "", models: [], defaultModel: "" });
+    data.gateway.bindings[agent] = { ...blankBinding(), token: `fake-${agent}` };
   }
-  assert.equal(page.match(/默认让子智能体继承父回合的模型和供应商/g)?.length, 1);
-  assert.match(read("i18n-en.ts"), /"添加直连供应商": "Add direct provider",/);
-  const ui = read("gateway-ui.tsx");
-  assert.match(ui, /export function moveOptionFocus\(container: HTMLElement, key: string\): boolean/);
-  const agents = read("GatewayAgents.tsx");
-  assert.match(agents, /role="listbox">\{section\.items\.map/);
-  assert.match(agents, /className="gw-mp-list" onKeyDown=\{\(event\) => \{ if \(moveOptionFocus\(event\.currentTarget, event\.key\)\) event\.preventDefault\(\); \}\}/);
-  const batch = page.slice(page.indexOf("function BatchMemberPicker("), page.indexOf("function GroupEditor("));
-  assert.match(batch, /role="listbox"/);
-  assert.match(batch, /moveOptionFocus\(listRef\.current, "Home"\)/);
+  ui.publishGatewayPayload(data);
+  const page = ui.mount(ui.GatewayPage, { tab: "gateway", notify: async () => {} })();
+  const view = ui.mount(find(page, p => p.defaultAdvancedOpen));
+  const rotate = () => {
+    action(view(), "更换 token").onClick();
+    const dialog = ui.mount(ui.mount(ui.AppDialogHost)())();
+    assert.ok(find(dialog, p => p["data-danger"]));
+    assert.match(text(dialog), /手动填过旧 token/);
+    return dialog;
+  };
+  action(rotate(), "取消").onClick();
+  await settle();
+  assert.deepEqual(calls, []);
+  const dialog = rotate();
+  assert.deepEqual(calls, []);
+  action(dialog, "更换 token").onClick();
+  await settle();
+  assert.deepEqual(calls, [["rotate_gateway_token", { agent: "codex" }]]);
+  assert.equal(text(view()).match(/复制新 token/g)?.length, 1);
+  assert.doesNotMatch(text(view()), /fake-/);
+});
+
+test("组编辑器以标题命名，修改后取消先确认；拒绝丢弃则保留输入", async () => {
+  const { ui, settings, editor } = groupEditor();
+  assert.match(dialogTitle(editor()), /新建模型组/);
+  const name = () => find(editor(), p => p.autoFocus && p.onChange).props;
+  name().onChange({ currentTarget: { value: "未保存" } });
+  action(editor(), "取消").onClick();
+  const dialog = ui.mount(ui.mount(ui.AppDialogHost)())();
+  action(dialog, "取消").onClick();
+  await settle();
+  assert.ok(find(settings(), p => p.onSave));
+  assert.equal(name().value, "未保存");
+});
+
+test("列表键盘导航跨段移动，跳过停用项并在首尾停止，不吞掉其他按键", () => {
+  const { ui, editor } = groupEditor();
+  action(editor(), "按模型批量添加").onClick();
+  const batch = ui.mount(find(editor(), p => p.onAdd && p.members))();
+  const listbox = find(batch, p => p.role === "listbox");
+  assert.ok(nodes(listbox).some(n => n.props.role === "option"));
+  const visited: number[] = [];
+  const options = [0, 1, 2].map(index => ({
+    focus() { ui.document.activeElement = this; },
+    scrollIntoView() { visited.push(index); },
+  }));
+  const list = { querySelectorAll: (selector: string) => selector.includes(':not([aria-disabled="true"])') ? [options[0], options[2]] : options };
+  for (const key of ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp", "ArrowUp", "End", "Home", "Enter"]) {
+    let prevented = false;
+    listbox.props.onKeyDown({ key, currentTarget: list, preventDefault() { prevented = true; } });
+    assert.equal(prevented, key !== "Enter");
+  }
+  assert.equal(ui.moveOptionFocus({ querySelectorAll: () => [] }, "End"), false);
+  assert.deepEqual(visited, [0, 2, 2, 0, 0, 2, 0]);
 });

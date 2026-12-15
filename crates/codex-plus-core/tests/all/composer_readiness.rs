@@ -1,19 +1,6 @@
-use std::process::Command;
-
 #[test]
 fn mixed_key_composer_recovers_stalled_native_home_reads() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/inject/composer-readiness.test.cjs");
-    let output = Command::new("node")
-        .arg(path)
-        .output()
-        .expect("node is required for renderer tests");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    super::ui_issue_regressions::run_inject_tests(&["composer-readiness.test.cjs"]);
 }
 
 #[test]

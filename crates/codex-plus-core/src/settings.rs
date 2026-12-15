@@ -5557,15 +5557,24 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_existing_file_and_removes_temp_file() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         std::fs::write(&path, b"old").unwrap();
+        let check = |expected: &[u8]| {
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
+                .map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(entries, [path.clone()], "不应遗留临时文件");
+        };
 
+        let failed = atomic_write_with(&path, |file| {
+            std::io::Write::write_all(file, b"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(failed.is_err());
+        check(b"old");
         atomic_write(&path, b"new").unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert!(!dir.join("settings.json.tmp").exists());
-        std::fs::remove_dir_all(dir).unwrap();
+        check(b"new");
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //!
 //! 只跑某个文件的用例：`cargo test -p codex-plus-core --test all relay_config::`
 
+#![deny(duplicate_macro_attributes)]
+
 mod common;
 
 mod ads;

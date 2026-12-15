@@ -1,77 +1,174 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { describe, it } from "node:test";
-import { readAppSource } from "./app-source.test-helper.ts";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import postcss from "postcss";
+import ts from "typescript";
+import * as registry from "./popover-layer.ts";
 
-// Windows 检出（core.autocrlf）下源码是 CRLF，多行契约断言必须先把换行归一化，
-// 否则同一份代码在 macOS 绿、在 Windows CI 红。
-const readText = async (name: string) =>
-  (await readFile(new URL(name, import.meta.url), "utf8")).replace(/\r\n/g, "\n");
+const read = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
+const hook = ts.transpileModule(read("./use-popover-layer.ts"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
 
-const app = readAppSource();
-const hookSource = await readText("./use-popover-layer.ts");
-const styles = await readText("./styles.css");
-// AppSelect 抽成了独立模块，全应用共用。
-const selectSource = await readText("./AppSelect.tsx");
-
-function componentSource(name: string) {
-  // 终止行必须是顶格单独一个 }（`}: {` 这种行首是 } 的不算）。
-  const source = name === "AppSelect" ? selectSource : app;
-  const match = source.match(new RegExp(`^(?:export )?function ${name}[<(][^]*?^\\}$`, "m"));
-  assert.ok(match, `missing ${name}`);
-  return match[0];
+// 用真实的布局计算和单开注册表。只替代宿主事件、React 挂载和外层 Esc 栈。
+function mount(id: string) {
+  const listeners = new Map<string, EventListener>();
+  const host = {
+    addEventListener(type: string, listener: EventListener, options?: boolean | AddEventListenerOptions) {
+      if (type === "pointerdown" || type === "scroll") assert.ok(options === true || (options && options.capture), type);
+      listeners.set(type, listener);
+    },
+    removeEventListener(type: string, listener: EventListener) {
+      assert.equal(listeners.get(type), listener);
+      listeners.delete(type);
+    },
+  };
+  const frame = new Map<number, () => void>();
+  const win = { ...host, innerWidth: 800, innerHeight: 600,
+    requestAnimationFrame: (fn: () => void) => { frame.set(1, fn); return 1; },
+    cancelAnimationFrame: (key: number) => frame.delete(key),
+  };
+  const effects: (() => void | (() => void))[] = [];
+  let escape!: () => void;
+  let focused = false;
+  let layout: registry.PopoverLayout | undefined;
+  const changes: boolean[] = [];
+  const react = {
+    useId: () => id, useRef: (current: unknown) => ({ current }), useCallback: (fn: Function) => fn,
+    useState: () => [layout, (next: registry.PopoverLayout) => { layout = next; }],
+    useLayoutEffect: (fn: () => void) => effects.push(fn),
+    useEffect: (fn: () => () => void) => effects.push(fn),
+  };
+  const modules: Record<string, unknown> = {
+    react, "./popover-layer": registry,
+    "./use-escape-layer": { useEscapeLayer: (open: boolean, fn: () => void) => { if (open) escape = fn; } },
+  };
+  const exports: Record<string, any> = {};
+  new Function("exports", "require", "window", "document", hook)(exports, (name: string) => modules[name], win, {
+    ...host, documentElement: { style: {} },
+  });
+  const render = () => exports.usePopoverLayer({ open: true, onOpenChange: (open: boolean) => changes.push(open) });
+  const { rootRef, menuRef } = render();
+  const rect = { top: 30, bottom: 50, left: 10, right: 110, width: 100, height: 20 };
+  rootRef.current = { contains: (target: unknown) => target === "trigger", getBoundingClientRect: () => rect,
+    querySelector: () => ({ focus: () => { focused = true; } }) };
+  menuRef.current = { contains: (target: unknown) => target === "option", offsetHeight: 82, clientHeight: 80, scrollHeight: 80 };
+  const cleanup = effects.map((effect) => effect());
+  return {
+    changes, rect, escape, focused: () => focused, style: () => render().menuStyle,
+    send(type: string, target = "outside") {
+      const listener = listeners.get(type);
+      assert.ok(listener, type);
+      listener({ target } as unknown as Event);
+    },
+    paint() { const callback = frame.get(1); assert.ok(callback); frame.clear(); callback(); },
+    unmount() {
+      for (const dispose of cleanup) dispose?.();
+      assert.equal(listeners.size, 0);
+      assert.equal(frame.size, 0);
+    },
+  };
 }
 
-describe("manager popover layer contract", () => {
-  // 回归：「点其他地方收不起来 / 多个下拉同时展开」。
-  // WKWebView 里点非可聚焦元素不触发 blur，relatedTarget 判定靠不住。
-  it("下拉不再用 onBlur + relatedTarget 收", () => {
-    for (const name of ["AppSelect", "ModelReasoningLevelsCell"]) {
-      assert.doesNotMatch(componentSource(name), /relatedTarget/, name);
+for (const event of ["pointerdown", "focusin"]) {
+  test(`${event} 在触发器和菜单内保持打开，移到外面无需 blur 就能关闭`, () => {
+    const layer = mount(event);
+    layer.send(event, "trigger");
+    layer.send(event, "option");
+    assert.deepEqual(layer.changes, []);
+    layer.send(event);
+    assert.deepEqual(layer.changes, [false]);
+    layer.unmount();
+    assert.equal(registry.openPopoverCount(), 0);
+  });
+}
+
+test("第二个下拉打开后卸载旧菜单不影响新菜单，Esc 关闭并还焦点", () => {
+  const first = mount("first");
+  const next = mount("next");
+  assert.deepEqual(first.changes, [false]);
+  first.unmount();
+  assert.equal(registry.openPopoverCount(), 1);
+  assert.deepEqual(next.changes, []);
+  next.escape();
+  assert.deepEqual(next.changes, [false]);
+  assert.ok(next.focused());
+  next.unmount();
+  assert.equal(registry.openPopoverCount(), 0);
+});
+
+test("固定菜单跟随触发器，滚出视口关闭，卸载取消待执行的定位", () => {
+  const layer = mount("scroll");
+  const initial = layer.style();
+  assert.equal(initial.position, "fixed");
+  assert.equal(initial.left, 10);
+  assert.equal(initial.width, 100);
+  Object.assign(layer.rect, { top: 40, bottom: 60 });
+  layer.send("resize");
+  layer.paint();
+  assert.equal(layer.style().top, initial.top + 10);
+  assert.deepEqual(layer.changes, []);
+  Object.assign(layer.rect, { top: -40, bottom: -20 });
+  layer.send("scroll");
+  layer.paint();
+  assert.deepEqual(layer.changes, [false]);
+  layer.send("scroll");
+  layer.unmount();
+});
+
+// 检查同一个 portal 的目标和菜单属性，避免匹配到同文件其它弹层。
+for (const [file, name, menu] of [
+  ["AppSelect", "AppSelect", "app-select-menu-portal"],
+  ["RelayEditor", "ModelReasoningLevelsCell", "relay-reasoning-menu"],
+  ["WeixinPage", "SearchablePathPicker", "weixin-search-menu-portal"],
+  ["WeixinPage", "SearchableWorkDirSourcePicker", "weixin-search-menu-portal"],
+]) {
+  test(`${name} 的列表挂在 body，使用统一的外点处理和定位`, () => {
+    const source = ts.createSourceFile(`${file}.tsx`, read(`./${file}.tsx`), ts.ScriptTarget.Latest, true);
+    const component = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    assert.ok(component);
+    const calls: ts.CallExpression[] = [];
+    const refs: string[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isCallExpression(node)) calls.push(node);
+      if (ts.isJsxAttribute(node) && node.name.getText() === "ref" && node.initializer) refs.push(node.initializer.getText());
+      if (ts.isPropertyAccessExpression(node)) assert.notEqual(node.name.text, "relatedTarget");
+      ts.forEachChild(node, visit);
     }
+    visit(component);
+    const hooks = calls.filter((call) => call.expression.getText() === "usePopoverLayer");
+    assert.equal(hooks.length, 1);
+    const binding = hooks[0].parent;
+    assert.ok(ts.isVariableDeclaration(binding) && ts.isObjectBindingPattern(binding.name));
+    const fields = new Map(binding.name.elements.map((item) => [(item.propertyName ?? item.name).getText(), item.name.getText()]));
+    assert.ok(refs.includes(`{${fields.get("rootRef")}}`));
+    assert.ok(!calls.some((call) => call.expression.getText() === "document.addEventListener" && ts.isStringLiteral(call.arguments[0]) && call.arguments[0].text === "pointerdown"));
+    const portal = calls.find((call) => call.expression.getText() === "createPortal");
+    assert.equal(portal?.arguments[1].getText(), "document.body");
+    const list = portal?.arguments[0];
+    assert.ok(list && ts.isJsxElement(list));
+    const attrs = new Map(list.openingElement.attributes.properties.filter(ts.isJsxAttribute).map((attr) => [attr.name.getText(), attr.initializer?.getText()]));
+    assert.ok(attrs.get("className")?.includes(menu));
+    if (name === "ModelReasoningLevelsCell") assert.ok(attrs.get("className")?.includes("app-select-menu-portal"));
+    assert.equal(attrs.get("ref"), `{${fields.get("menuRef")}}`);
+    assert.equal(attrs.get("style"), `{${fields.get("menuStyle")}}`);
   });
+}
 
-  it("usePopoverLayer 用 document 上的 pointerdown 判定外点关闭并登记单开", () => {
-    const hook = hookSource;
-    assert.match(hook, /document\.addEventListener\("pointerdown", handlePointerDown, true\)/);
-    assert.match(hook, /rootRef\.current\?\.contains\(target\) \|\| menuRef\.current\?\.contains\(target\)/);
-    assert.match(hook, /registerOpenPopover\(layerId, close\)/);
-    assert.match(hook, /releaseOpenPopover\(layerId\)/);
-    // Esc 走全局的 Esc 栈：只关最上层，不连带关掉外面的弹窗。
-    assert.match(hook, /useEscapeLayer\(open, \(\) => \{/);
-    assert.match(hook, /isTriggerVisible\(trigger/);
-  });
-
-  it("菜单 portal 到 body 并用 fixed 内联坐标，摆脱父级 overflow 裁剪", () => {
-    assert.match(hookSource, /position: "fixed"/);
-
-    const select = componentSource("AppSelect");
-    assert.match(select, /createPortal\(/);
-    assert.match(select, /app-select-menu app-select-menu-portal/);
-    assert.match(select, /document\.body/);
-    assert.doesNotMatch(select, /className="app-select-menu"/);
-
-    const reasoning = componentSource("ModelReasoningLevelsCell");
-    assert.match(reasoning, /app-select-menu app-select-menu-portal relay-reasoning-menu/);
-    assert.match(reasoning, /document\.body/);
-  });
-
-  it("搜索型下拉同样走 portal 弹层，不再各自维护外点监听", () => {
-    for (const name of ["SearchablePathPicker", "SearchableWorkDirSourcePicker"]) {
-      const source = componentSource(name);
-      assert.match(source, /usePopoverLayer\(\{ open, onOpenChange: setOpen/, name);
-      assert.match(source, /weixin-search-menu weixin-search-menu-portal/, name);
-      assert.match(source, /document\.body/, name);
-      assert.doesNotMatch(source, /document\.addEventListener\("pointerdown"/, name);
-    }
-  });
-
-  it("样式里保留 portal 弹层的层级与视口边界", () => {
-    assert.match(styles, /\.app-select-menu-portal,\n\.weixin-search-menu-portal \{/);
-    assert.match(styles, /z-index: 240/);
-    assert.match(styles, /max-width: calc\(100vw - 16px\)/);
-    // 菜单搬出单元格后，字号规则要挂在菜单自身的类名上，否则会退回默认字号。
-    assert.match(styles, /\.relay-reasoning-menu \.app-select-option \{/);
-    assert.match(styles, /\.app-select-menu\.text-xs \.app-select-option \{/);
-  });
+test("两种 Portal 都限制在视口内，字号脱离原单元格仍然生效", () => {
+  const styles = postcss.parse(read("./styles.css"));
+  function value(selector: string, property: string) {
+    let result: string | undefined;
+    styles.walkRules((rule) => {
+      if (rule.selectors.includes(selector)) rule.walkDecls(property, (decl) => { result = decl.value; });
+    });
+    return result;
+  }
+  for (const selector of [".app-select-menu-portal", ".weixin-search-menu-portal"]) {
+    assert.equal(value(selector, "z-index"), "240");
+    assert.equal(value(selector, "max-width"), "calc(100vw - 16px)");
+  }
+  for (const selector of [".relay-reasoning-menu", ".app-select-menu.text-xs"]) {
+    assert.equal(value(`${selector} .app-select-option`, "font-size"), "12px");
+  }
 });

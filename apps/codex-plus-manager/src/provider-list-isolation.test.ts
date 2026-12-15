@@ -1,85 +1,80 @@
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
-import {test} from "node:test";
-import vm from "node:vm";
-import ts from "typescript";
-import {normalizeAggregateDefaultRelayId,normalizeAggregateMembers} from "./aggregate-members.ts";
-import { appDeclarationSource, readAppSource } from "./app-source.test-helper.ts";
-const text=readAppSource() + "\n" + readFileSync(new URL("./relay-profile-editing.ts", import.meta.url), "utf8");
-const app=ts.createSourceFile("App.tsx",text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-const names=["RelayProfileList","removeRelayProfile","relayProfileDeleteIssue","duplicateRelayProfile","reorderRelayProfiles","normalizeAggregateConfig"];
-const source=app.statements.filter(n=>ts.isFunctionDeclaration(n)&&names.includes(n.name?.text??"")).map(n=>n.getText(app).replace(/^export /, "")).join("\n");
-const code=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,jsxFactory:"jsx",target:ts.ScriptTarget.ES2022}}).outputText;
-const ctx=vm.createContext({
-  jsx:(type:any,props:any,...children:any[])=>({type,props,children}),
-  useSensors:(...v:any[])=>v,useSensor:()=>null,PointerSensor:0,KeyboardSensor:0,sortableKeyboardCoordinates:0,
-  DndContext:"dnd",SortableContext:"sortable",CxCard:"cx-card",SortableRelayProfileCard:"card",verticalListSortingStrategy:0,closestCenter:0,
-  isAggregateRelayProfile:(p:any)=>p.relayMode==="aggregate",normalizeAggregateRelayProfile:(p:any)=>p,
-  normalizeAggregateDefaultRelayId,normalizeAggregateMembers,normalizeAggregateRoutes:(v:any)=>v??[],clampAggregateWeight:(v:any)=>v,clampAggregateRoutePriority:(v:any)=>v,
-  aggregateStrategyOptions:[{value:"failover"},{value:"conversationRoundRobin"},{value:"requestRoundRobin"},{value:"weightedRoundRobin"}],normalizeRelayModelRoutes:(v:any)=>v??[],
-  syncLegacyRelayFields:(s:any)=>({...s,activeRelayId:s.relayProfiles.some((p:any)=>p.id===s.activeRelayId)?s.activeRelayId:s.relayProfiles[0]?.id}),
-  defaultSettings:{relayProfiles:[{id:"default"}]},t:(s:string)=>s,tf:(s:string,args:any[])=>s.replace("{0}",args[0]),
+import test from "node:test";
+import { find, gatewayData, gatewayUI } from "./gateway-ui.test-helper.ts";
+import type { BackendSettings, RelayProfile } from "./app-types.ts";
+
+const ui = gatewayUI();
+const ids = (form: BackendSettings) => form.relayProfiles.map(p => p.id);
+function direct(id: string): RelayProfile {
+  return { ...ui.createRelayProfile(ui.defaultSettings), id, name: id, relayMode: "pureApi", baseUrl: "https://example.test", apiKey: "fake", model: "m" };
+}
+
+function fixture(activeRelayId = "agg"): BackendSettings {
+  const members = ["member", "unused"].map(profileId => ({ profileId, weight: 1 }));
+  const aggregate = { ...direct("agg"), relayMode: "aggregate", aggregate: { members, routes: [], defaultRelayId: "member" } };
+  return { ...ui.defaultSettings, activeRelayId, relayProfilesEnabled: true,
+    relayProfiles: [direct("default"), direct("member"), direct("unused"), aggregate] };
+}
+
+test("实际直连列表排序时，隐藏的托管条目保留原位，当前供应商不会被切换", () => {
+  const managed = ui.CODEX_GATEWAY_RELAY_ID;
+  const form = { ...fixture("first"), relayProfiles: [direct("first"), direct(managed), direct("last")] };
+  const saved: BackendSettings[] = [];
+  ui.publishGatewayPayload(gatewayData());
+  const screen = ui.mount(ui.RelayScreen, { form, actions: { saveSettingsValue: async (next: BackendSettings) => saved.push(next) } });
+  const list = ui.mount(find(screen(), p => p.onAdd && p.mode === "direct"));
+  const rows = ui.mount(find(list(), p => p.renderRow && p.onReorder));
+  const items = find(rows(), p => Array.isArray(p.items) && p.strategy).props.items;
+  assert.deepEqual(items, ["relay:first", "relay:last"]);
+  rows().props.onDragEnd({ active: { id: items[1] }, over: { id: items[0] } });
+  assert.equal(saved.length, 1);
+  assert.deepEqual(ids(saved[0]), ["last", managed, "first"]);
+  assert.equal(saved[0].activeRelayId, "first");
+  assert.deepEqual(ids(form), ["first", managed, "last"]);
 });
-vm.runInContext(code,ctx);
-const fixture=():any=>({activeRelayId:"agg",relayProfiles:[{id:"default",relayMode:"pureApi"},{id:"member",relayMode:"pureApi"},{id:"unused",relayMode:"pureApi"},{id:"agg",relayMode:"aggregate",aggregate:{members:[{profileId:"member",weight:1},{profileId:"unused",weight:1}],routes:[]}}]});
-test("provider page passes complete settings to mutations and filters only visible cards",()=>{
-  const parent=appDeclarationSource("RelayScreen");
-  const list=parent.slice(parent.indexOf("<CodexProviderList"),parent.indexOf("/>",parent.indexOf("<CodexProviderList")));
-  assert.match(list,/form=\{normalized\}/);assert.match(list,/profiles=\{visibleProfiles\}/);
-  assert.match(list,/onFormChange=\{saveRelaySettings\}/);
-  const form=fixture(),visible=form.relayProfiles.slice(0,3);let saved:any;let savedViaFormChange=false;
-  const tree=ctx.RelayProfileList({form,visibleProfiles:visible,onFormChange:()=>{savedViaFormChange=true},onReorder:(v:any)=>{saved=v}});
-  const sortable=tree.children[0],cards=sortable.children[0].children[0];
-  assert.deepEqual([...sortable.props.items],["default","member","unused"]);
-  for(const card of cards)assert.equal(card.props.form,form);
-  tree.props.onDragEnd({active:{id:"unused"},over:{id:"default"}});
-  assert.equal(saved.activeRelayId,"agg");assert.equal(saved.relayProfiles.length,4);
-  assert.equal(saved.relayProfiles.find((p:any)=>p.id==="agg"),form.relayProfiles[3]);
-  // 拖拽排序只走 onReorder 的乐观更新路径，不再借道 onFormChange。
-  assert.equal(savedViaFormChange,false);
-});
-test("deleting an inactive direct profile preserves the hidden active aggregate and removes its references",()=>{
-  const form=fixture();const next=ctx.removeRelayProfile(form,"unused");
-  assert.equal(next.activeRelayId,"agg");
-  assert.deepEqual(next.relayProfiles.map((p:any)=>p.id),["default","member","agg"]);
-  assert.deepEqual(next.relayProfiles[2].aggregate.members.map((m:any)=>m.profileId),["member"]);
-  assert.equal(form.relayProfiles.length,4);
-});
-test("copy and reorder preserve the hidden active provider and the other page's complete configuration",()=>{
-  const form=fixture();
-  for(const next of [ctx.duplicateRelayProfile(form,"member"),ctx.reorderRelayProfiles(form,"unused","default")]){
-    assert.equal(next.activeRelayId,"agg");
-    assert.equal(next.relayProfiles.find((p:any)=>p.id==="agg"),form.relayProfiles[3]);
-    assert.ok(next.relayProfiles.some((p:any)=>p.id==="member"));
+
+test("删除非默认成员后清理引用，不论当前是否选中聚合供应商", () => {
+  for (const active of ["agg", "default"]) {
+    const form = fixture(active);
+    assert.equal(ui.relayProfileDeleteIssue(form, "unused"), null);
+    const next: BackendSettings = ui.removeRelayProfile(form, "unused");
+    assert.equal(next.activeRelayId, active);
+    assert.deepEqual(ids(next), ["default", "member", "agg"]);
+    assert.deepEqual(next.relayProfiles[2].aggregate?.members.map(m => m.profileId), ["member"]);
+    assert.equal(form.relayProfiles[3].aggregate?.members.length, 2);
   }
 });
-test("deletion guard protects active direct and inactive aggregate default and last members",()=>{
-  const form=fixture();
-  form.activeRelayId="default";
-  assert.match(ctx.relayProfileDeleteIssue(form,"default"),/当前正在使用/);
-  assert.equal(ctx.removeRelayProfile(form,"default"),form);
-  form.relayProfiles[3].aggregate.defaultRelayId="member";
-  assert.match(ctx.relayProfileDeleteIssue(form,"member"),/默认成员/);
-  assert.equal(ctx.removeRelayProfile(form,"member"),form);
-  form.relayProfiles[3].aggregate.members=[{profileId:"member"}];
-  form.relayProfiles[3].aggregate.defaultRelayId="";
-  assert.match(ctx.relayProfileDeleteIssue(form,"member"),/最后成员/);
-  assert.equal(ctx.removeRelayProfile(form,"member"),form);
+
+test("复制或排序时真实归一化逻辑保留聚合成员和当前身份", () => {
+  const form = fixture();
+  const copy = ui.duplicateRelayProfile(form, "member");
+  assert.equal(copy.relayProfiles.length, 5);
+  assert.notEqual(copy.relayProfiles[2].id, "member");
+  const reordered = ui.reorderRelayProfiles(form, "unused", "default");
+  assert.deepEqual(ids(reordered), ["unused", "default", "member", "agg"]);
+  for (const next of [copy, reordered] as BackendSettings[]) {
+    assert.equal(next.activeRelayId, "agg");
+    const group = next.relayProfiles.find(p => p.id === "agg")?.aggregate;
+    assert.deepEqual(group?.members.map(m => m.profileId), ["member", "unused"]);
+    assert.equal(group?.defaultRelayId, "member");
+  }
 });
-test("deletion guard normalizes stale members and protects a failover last member",()=>{
-  const form=fixture();
-  form.activeRelayId="default";
-  form.relayProfiles[3].aggregate={strategy:"weightedRoundRobin",modelAggregationEnabled:false,members:[{profileId:"member",weight:3},{profileId:"ghost",weight:1}],defaultRelayId:"ghost",routes:[]};
-  assert.match(ctx.relayProfileDeleteIssue(form,"member"),/最后成员/);
-  assert.equal(ctx.removeRelayProfile(form,"member"),form);
-  assert.equal(ctx.relayProfileDeleteIssue(form,"unused"),null);
-});
-test("non-default aggregate members remain deletable and are scrubbed",()=>{
-  const form=fixture();
-  form.activeRelayId="default";
-  form.relayProfiles[3].aggregate.members=[{profileId:"member"},{profileId:"unused"}];
-  form.relayProfiles[3].aggregate.defaultRelayId="member";
-  assert.equal(ctx.relayProfileDeleteIssue(form,"unused"),null);
-  const next=ctx.removeRelayProfile(form,"unused");
-  assert.deepEqual(next.relayProfiles[2].aggregate.members.map((m:any)=>m.profileId),["member"]);
+
+test("保护当前项、默认成员和最后一个有效成员；已失效引用不能绕过保护", () => {
+  const form = fixture("default");
+  const blocked = (id: string, reason: RegExp) => {
+    assert.match(ui.relayProfileDeleteIssue(form, id), reason);
+    assert.equal(ui.removeRelayProfile(form, id), form);
+  };
+  blocked("default", /当前正在使用/);
+  blocked("member", /默认成员/);
+  const group = form.relayProfiles[3].aggregate!;
+  group.defaultRelayId = "";
+  group.members = [{ profileId: "member", weight: 3 }];
+  blocked("member", /最后成员/);
+  group.strategy = "weightedRoundRobin";
+  group.defaultRelayId = "ghost";
+  group.members.push({ profileId: "ghost", weight: 1 });
+  blocked("member", /最后成员/);
+  assert.equal(ui.relayProfileDeleteIssue(form, "unused"), null);
 });

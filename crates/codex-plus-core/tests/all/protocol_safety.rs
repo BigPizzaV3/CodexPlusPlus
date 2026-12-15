@@ -405,11 +405,8 @@ fn same_named_client_search_survives_json_and_sse_round_trip() {
 /// 发给普通供应商的流式请求仍按 120 秒。
 #[tokio::test]
 async fn compaction_requests_wait_longer_for_upstream_headers() {
-    // 诊断日志路径是进程级状态，与其它测试模块串行。
-    let _state = crate::common::global_state_lock();
-    let temp = tempfile::tempdir().unwrap();
-    let log_path = temp.path().join("codex-plus.log");
-    codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
+    let _state = crate::common::IsolatedTestState::new();
+    let log_path = codex_plus_core::diagnostic_log::diagnostic_log_path();
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -444,9 +441,9 @@ async fn compaction_requests_wait_longer_for_upstream_headers() {
         )
         .await
         .unwrap();
-        let _ = result.read_body().await;
+        result.read_body().await.unwrap();
     }
-    codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
+    codex_plus_core::diagnostic_log::flush_diagnostic_log().unwrap();
 
     let contents = std::fs::read_to_string(&log_path).unwrap();
     let timeouts: Vec<u64> = contents

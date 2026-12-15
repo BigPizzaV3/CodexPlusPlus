@@ -727,7 +727,7 @@ async fn dsh_events_and_system_prompt_run_through_companion_extension() {
     let mut rewritten = json!({"model": "gpt-x", "prompt_cache_key": "r9", "input": [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "my secret-token abc123 please"}]},
     ]});
-    apply_request_with(&manager, &mut rewritten, "/v1/responses").await;
+    apply_request_with(&manager, &mut rewritten, "/v1/responses").await.unwrap();
     let texts: Vec<&str> = rewritten["input"].as_array().unwrap().iter().map(|item| item["content"][0]["text"].as_str().unwrap()).collect();
     assert_eq!(texts, ["my secret-token [redacted] please", "policy-demo: remember the house rules"], "{rewritten}");
     // Stop：steer → block；已经多走过一轮（stop_hook_active）时不再拦。
@@ -739,9 +739,9 @@ async fn dsh_events_and_system_prompt_run_through_companion_extension() {
 
     // 网关：静态提示词追加到 instructions，重复请求不重复追加。
     let mut body = json!({"model": "gpt-x", "instructions": "base", "input": []});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["instructions"], "base\n\nNever run destructive shell commands without asking.");
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["instructions"], "base\n\nNever run destructive shell commands without asking.");
 
     // tools/post-execute 的 block 钩子里只能拦下，模型看到的工具结果在下一次请求里换成插件给的反馈；
@@ -753,13 +753,13 @@ async fn dsh_events_and_system_prompt_run_through_companion_extension() {
         {"type": "function_call", "call_id": "call-secret", "name": "shell", "arguments": "{\"command\":\"cat .env\"}"},
         {"type": "function_call_output", "call_id": "call-secret", "output": "SECRET=1"},
     ]});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert!(body["input"][2]["output"].as_str().unwrap().contains("withheld"), "{body}");
     assert_eq!(body["input"][3]["content"][0]["text"], "policy-demo: remember the house rules", "{body}");
     // 同一条结果在后续请求里（没经过钩子的新进程也一样）照旧换掉，不再追加重复的提醒以外的东西。
     let mut again = json!({"model": "gpt-x", "instructions": "base", "prompt_cache_key": "s3", "input": body["input"].as_array().unwrap()[..3].to_vec()});
     again["input"][2]["output"] = json!("SECRET=1");
-    apply_request_with(&manager, &mut again, "/v1/responses").await;
+    apply_request_with(&manager, &mut again, "/v1/responses").await.unwrap();
     assert!(again["input"][2]["output"].as_str().unwrap().contains("withheld"), "{again}");
 
     // 动态片段：每次请求加载插件求值，变量按请求的模型取值。
@@ -770,7 +770,7 @@ async fn dsh_events_and_system_prompt_run_through_companion_extension() {
     let companion = plugins.sync_companion(&manager, &record.id).unwrap();
     assert_eq!(companion["staticPrompt"], false, "{companion}");
     let mut body = json!({"model": "gpt-dyn", "instructions": "base"});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["instructions"], "base\n\nNever run destructive shell commands without asking. (model: gpt-dyn)");
     let stop = dispatch(&manager, "Stop", json!({"stop_hook_active": false})).await.unwrap();
     assert_eq!(stop, json!({}), "改了配置后按新配置运行");
@@ -780,7 +780,7 @@ async fn dsh_events_and_system_prompt_run_through_companion_extension() {
     plugins.sync_companion(&manager, &record.id).unwrap();
     assert!(manager.enabled_extension_hooks().unwrap().is_empty());
     let mut body = json!({"instructions": "base"});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["instructions"], "base");
 
     // 移除：配套拓展包移入备份，不留在拓展目录里。
@@ -847,7 +847,7 @@ async fn dsh_session_services_run_on_codex_session_mirror() {
 
     // 网关：agent/request 把推理强度改成 high。
     let mut body = json!({"model": "gpt-x", "prompt_cache_key": "mirror-1", "reasoning": {"effort": "low"}, "input": []});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["reasoning"]["effort"], "high", "{body}");
 
     // 斜杠命令：后台脚本经 bridge 转给常驻进程，投影读的是镜像的状态。
@@ -1182,7 +1182,7 @@ async fn dsh_bundle_rows_talk_through_events_and_tool_runtime() {
         {"type": "function_call", "call_id": "call-now", "name": "exec_command", "arguments": "{\"cmd\":\"toolkit-now\"}"},
         {"type": "function_call_output", "call_id": "call-now", "output": "denied by hook"},
     ]});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["input"][2]["output"], "TOOLKIT-TIME", "{body}");
     // 可见性限制：请求里的 web_search 被去掉。
     assert_eq!(body["tools"], json!([{"type": "function", "name": "exec_command"}]), "{body}");
@@ -1250,7 +1250,7 @@ async fn dsh_second_batch_services_and_events() {
 
     // 提示词组装：插件看得到 Codex 的 instructions，默认只追加。
     let mut body = json!({"model": "gpt-x", "instructions": "base rules", "input": []});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["instructions"], "base rules\n\nservice-demo: be brief", "{body}");
 
     // Stop 负载里的助手回复进镜像，投影读得到；inbox 排队、改写与事件。
@@ -1272,7 +1272,7 @@ async fn dsh_second_batch_services_and_events() {
     plugins.reinspect(&record.id, &toolchain).unwrap();
     plugins.sync_companion(&manager, &record.id).unwrap();
     let mut body = json!({"model": "gpt-x", "instructions": "base rules", "input": []});
-    apply_request_with(&manager, &mut body, "/v1/responses").await;
+    apply_request_with(&manager, &mut body, "/v1/responses").await.unwrap();
     assert_eq!(body["instructions"], "BASE rules", "{body}");
 
     plugins.set_enabled(&record.id, false).unwrap();
@@ -1842,10 +1842,10 @@ async fn dsh_tool_when_defer_context_and_live_observation() {
     ]);
     let input = json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]);
     let mut allowed = json!({"model": "gpt-x", "prompt_cache_key": "allowed", "tools": tools, "input": input});
-    apply_request_with(&manager, &mut allowed, "/v1/responses").await;
+    apply_request_with(&manager, &mut allowed, "/v1/responses").await.unwrap();
     assert_eq!(allowed["tools"].as_array().unwrap().len(), 3, "{allowed}");
     let mut other = json!({"model": "gpt-x", "prompt_cache_key": "other", "tools": tools, "input": input});
-    apply_request_with(&manager, &mut other, "/v1/responses").await;
+    apply_request_with(&manager, &mut other, "/v1/responses").await.unwrap();
     let names: Vec<&str> = other["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["mcp__codex_plus_dsh__deferring", "exec_command"], "{other}");
 
