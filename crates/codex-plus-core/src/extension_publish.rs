@@ -624,14 +624,23 @@ impl StepLog<'_> {
     }
 }
 
+struct PublicationLock(std::fs::File);
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        // 并行启动子进程时可能暂时共享文件描述符。显式解锁，不等最后一份副本关闭。
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 impl Publisher {
     /// 管理器、侧栏和其他实例共用工作副本和发布记录；写操作不排队重放。
-    fn lock_publication(&self) -> anyhow::Result<std::fs::File> {
+    fn lock_publication(&self) -> anyhow::Result<PublicationLock> {
         std::fs::create_dir_all(&self.config_dir)?;
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(self.config_dir.join("extension_publish.lock"))?;
         lock.try_lock_exclusive().context("无法锁定发布目录，请确认没有其他发布操作正在进行")?;
-        Ok(lock)
+        Ok(PublicationLock(lock))
     }
 
     pub fn new(config_dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
@@ -1053,6 +1062,24 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_lock_releases_even_while_an_inherited_handle_remains_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let publisher = Publisher {
+            gh: temp.path().join("unused-gh"),
+            git: temp.path().join("unused-git"),
+            config_dir: temp.path().to_owned(),
+            remote_template: String::new(),
+            git_env: Vec::new(),
+        };
+        let guard = publisher.lock_publication().unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(publisher.lock_publication().is_err());
+        drop(guard);
+        let _next = publisher.lock_publication().unwrap();
+        drop(inherited);
+    }
 
     #[cfg(windows)]
     #[test]
