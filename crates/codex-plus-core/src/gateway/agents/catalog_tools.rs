@@ -274,6 +274,21 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         let doc = set.yaml(&credentials)?;
         // 只认 version 1 的布局，别的交给 dsh 自己迁移
         if doc.scalar("version").as_deref() == Some("1") {
+            // yaml_set_child 只会合并块状映射。流式映射的左花括号也可能在注释后的下一行。
+            if let Some(block) = doc.block("refs") {
+                let mut lines = block.lines();
+                let inline = line_value(lines.next().unwrap_or_default());
+                let flow = if inline.is_empty() {
+                    lines
+                        .find(|line| is_content(line))
+                        .is_some_and(|line| line.trim_start().starts_with('{'))
+                } else {
+                    inline.starts_with('{') && inline != "{}"
+                };
+                if flow {
+                    bail!(".credentials.yaml 的 refs 是流式映射，请先改为按行展开的映射再接入 dsh");
+                }
+            }
             yaml_set_child(doc, "refs", DSH_KEY_ENV, Some(&json!(wiring.token)));
         }
     }
@@ -2508,6 +2523,24 @@ mod tests {
             files[".config/goose/config.yaml"],
             "GOOSE_PROVIDER: \"codexplus\"\nGOOSE_MODEL: \"ds/deepseek-chat\"\n"
         );
+    }
+
+    #[test]
+    fn dsh_rejects_flow_refs_without_changing_credentials() {
+        for refs in [
+            "refs:\n  {\n    other: keep\n  }\n",
+            "refs: # existing\n  # comment\n\n  {other: keep}\n",
+            "refs: {\n  other: keep\n}\n",
+            "refs: {other: keep}\n",
+        ] {
+            let home = Home::new();
+            let original = format!("version: 1\n{refs}");
+            let path = home.put(".dsh/.credentials.yaml", &original);
+            let mut set = FileSet::new();
+            let err = write_dsh(&home.env, &wiring(DSH.id), &mut set).unwrap_err();
+            assert!(err.to_string().contains("refs"));
+            assert_eq!(set.yaml(&path).unwrap().render(), original);
+        }
     }
 
     #[test]
