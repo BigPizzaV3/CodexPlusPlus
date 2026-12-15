@@ -338,6 +338,39 @@ test("复制 MCP 链接只携带可见且已启用的目标，不回填已停用
   assert.deepEqual(writes, ["claude"]);
 });
 
+test("已连接和停用的 MCP 均按实际关联显示更新按钮和分组提示，保留菜单入口", () => {
+  const { render, button, nodes } = fixture();
+  const targets: string[] = [];
+  const installers = {
+    byMcp: new Map([["my-alias", "tool"]]),
+    states: { tool: { phase: "idle", available: true, latest: "2.0.0", info: { version: "1.0.0" } } },
+    open: (id: string) => targets.push(id),
+  };
+  const draw = (enabled: boolean) => render("McpPage", { entries: [{ id: "my-alias", kind: "mcp", enabled, tomlBody: 'command = "node"' }],
+    managementAgents: catalog, connected: ["codex"], installers });
+  for (const enabled of [true, false]) {
+    draw(enabled);
+    assert.ok(nodes.find(n => n.type === "CxSection" && n.props.title === (enabled ? "已连接" : "未启用"))?.props.aside);
+    nodes.find(n => n.props["aria-label"] === "my-alias · 可更新")!.props.onClick();
+  }
+  button("管理联合更新").onClick();
+  assert.deepEqual(targets, ["tool", "tool", "tool"]);
+  installers.byMcp.clear();
+  draw(true);
+  assert.ok(!nodes.some(n => n.children.includes("管理联合更新") || n.props["aria-label"] === "my-alias · 可更新"));
+});
+
+test("其他 Agent 的同名服务没有 Codex 的联合管理按钮", async () => {
+  const { render, nodes } = fixture();
+  const draw = () => render("McpPage", { entries: [], managementAgents: catalog, connected: ["claude"],
+    installers: { byMcp: new Map([["one", "tool"]]), states: { tool: { available: true } } } });
+  draw();
+  await tick();
+  draw();
+  assert.ok(nodes.some(n => n.type === "CxRow" && n.props.title === "one"));
+  assert.ok(!nodes.some(n => n.children.includes("管理联合更新") || n.props["aria-label"] === "one · 可更新"));
+});
+
 test("MCP 新建切换 TOML 后仍可选目标，后续不可见的 Agent 不参与保存", async () => {
   const { render, nodes, button } = fixture();
   const saved: string[] = [];

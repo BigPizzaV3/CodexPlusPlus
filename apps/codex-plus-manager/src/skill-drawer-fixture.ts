@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
-import { skillAgentLabel } from "./skill-agent-batch.ts";
+import { skillAgentLabel, SkillBatchRegistry } from "./skill-agent-batch.ts";
 
 export type Element = { type: any; props: Record<string, any>; children: any[] };
 export const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -16,7 +16,7 @@ export function collect(node: any, result: Element[] = []): Element[] {
   return result;
 }
 
-const modules = ["SkillVersionPicker", "SkillDrawers", "SkillInPlaceUpdateDrawer"].map(name => {
+const modules = ["SkillVersionPicker", "SkillDrawers", "SkillInPlaceUpdateDrawer", "SkillInstaller"].map(name => {
   const source = readFileSync(new URL(`./${name}.tsx`, import.meta.url), "utf8");
   return ts.transpileModule(source, {
     compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", jsxFragmentFactory: "fragment", module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -45,8 +45,9 @@ export function drawerFixture(options: {
     useRef: (current: any) => slots[cursor++] ??= { current },
   };
   const components: Record<string, any> = {};
+  const storage = new Map<string, string>();
   const imports: Record<string, any> = {
-    react, "./SkillVersionPicker": components, "./skill-agent-batch": { skillAgentLabel },
+    react, "./SkillVersionPicker": components, "./skill-agent-batch": { skillAgentLabel, skillBatchRegistry: new SkillBatchRegistry() },
     "./ManagementPages": { ManagementDrawer: "ManagementDrawer", PageButton: "Button", SearchBox: "SearchBox" },
     "./hub-shared": { AgentGlyph: "AgentGlyph" }, "./SkillFileTimes": { SkillFileTimes: "SkillFileTimes" },
     "./SkillBackupUsage": { SkillBackupUsage: "SkillBackupUsage" }, "./SkillListViewport": {}, "./skill-groups": {},
@@ -61,6 +62,7 @@ export function drawerFixture(options: {
   };
   for (const code of modules) vm.runInNewContext(code, {
     exports: components, fragment: "fragment",
+    localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) },
     jsx: (type: any, props: any, ...children: any[]) => ({ type, props: props || {}, children }),
     require: (name: string) => {
       if (name.endsWith(".css")) return {};
@@ -80,5 +82,9 @@ export function drawerFixture(options: {
     return render(component, props);
   };
   const detail = (props: object) => mount("SkillDetailDrawer", { localRevision: 1, backups: [], busy: false, tab: "versions", ...props });
-  return { components, render, mount, detail };
+  const installers = (notify: (...args: string[]) => void, refresh: () => void) => {
+    cursor = 0;
+    return components.useSkillInstallers(notify, refresh);
+  };
+  return { components, render, mount, detail, installers };
 }

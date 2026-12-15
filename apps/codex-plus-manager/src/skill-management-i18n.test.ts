@@ -17,7 +17,7 @@ test("Skills version management and sync messages have English translations", ()
     }
     ts.forEachChild(node, visit);
   };
-  for (const file of ["SkillVersionPicker.tsx", "SkillsPage.tsx", "SkillDrawers.tsx", "SkillInPlaceUpdateDrawer.tsx", "SkillSourceMatchDrawer.tsx", "AgentColumnSettings.tsx", "AgentColumnDialog.tsx"]) {
+  for (const file of ["SkillVersionPicker.tsx", "SkillsPage.tsx", "SkillDrawers.tsx", "SkillInstaller.tsx", "SkillInPlaceUpdateDrawer.tsx", "SkillSourceMatchDrawer.tsx", "AgentColumnSettings.tsx", "AgentColumnDialog.tsx"]) {
     const tree = ts.createSourceFile(file, readFileSync(new URL(file, import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     if (file !== "SkillsPage.tsx" && file !== "SkillDrawers.tsx") visit(tree);
     else for (const node of tree.statements) {

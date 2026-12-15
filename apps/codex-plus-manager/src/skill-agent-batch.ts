@@ -133,6 +133,8 @@ export class SkillBatchRegistry {
   remove(operation: PendingSkillBatchOperation) { this.publish(this.operations.filter((item) => item !== operation)); }
 }
 
+export const skillBatchRegistry = new SkillBatchRegistry();
+
 export function skillAgents(skill: SkillAgentState): string[] {
   return skill.agents ?? (skill.enabled ? ["codex"] : []);
 }

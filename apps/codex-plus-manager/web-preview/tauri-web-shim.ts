@@ -823,6 +823,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       { id: "claude", name: "Claude Code", installed: true, skills: "~/.claude/skills", mcp: "~/.claude.json" },
       { id: "grok", name: "Grok", installed: true, skills: "~/.grok/skills", mcp: "~/.grok/config.toml" },
     ] as T;
+    case "list_skill_installers": return [] as T;
     case "load_agent_mcp":
     case "save_agent_mcp": return ok({ config: demoAgentMcp[String(args.agent)] }) as T;
     case "load_gateway_usage": return gatewayUsage as T;

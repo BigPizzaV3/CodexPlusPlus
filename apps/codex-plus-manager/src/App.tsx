@@ -39,6 +39,7 @@ import { BACKEND_SETTINGS_CHANGED_EVENT } from "./settings-events";
 import type { ExtensionHost } from "./extension-host-model";
 import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
 import { McpPage } from "./ManagementPages";
+import { useSkillInstallers } from "./SkillInstaller";
 import { ProjectSessionPage } from "./ProjectSessionPage";
 import { sameLocalSessionFilter, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type SessionSourceRule } from "./management-model";
 import { managerNavigationDestination, type ManagerNavigationIntent } from "./enhancement-navigation";
@@ -3906,6 +3907,14 @@ export function App() {
     setManagementAgents(agents);
   };
   const managingAgents = route === "context" || route === "skills";
+  const { installers, drawer: installerDrawer } = useSkillInstallers(actions.showMessage, () => {
+    void actions.refreshLiveContextEntries();
+    void actions.refreshRelayFiles();
+  });
+  useEffect(() => {
+    if (managingAgents) installers.discover();
+    else installers.close();
+  }, [managingAgents, mcpPageEntries]);
   useEffect(() => {
     if (!managingAgents) return;
     let active = true;
@@ -4306,6 +4315,7 @@ export function App() {
               imageSettingsRequested={imageSettingsRequested}
               onImageRequestHandled={() => setImageSettingsRequested(false)}
               entries={mcpPageEntries}
+              installers={installers}
               managementAgents={managementAgents}
               onManagementAgentsChange={updateManagementAgents}
               connected={connectedSkillAgents}
@@ -4321,7 +4331,7 @@ export function App() {
               notify={actions.showMessage}
             />
           ) : null}
-          {route === "skills" ? <SkillsPage managementAgents={managementAgents} onManagementAgentsChange={updateManagementAgents} notify={actions.showMessage} connected={connectedSkillAgents} /> : null}
+          {route === "skills" ? <SkillsPage managementAgents={managementAgents} onManagementAgentsChange={updateManagementAgents} notify={actions.showMessage} connected={connectedSkillAgents} installers={installers} /> : null}
           {route === "prompts" ? <PromptsPage notify={(message) => void actions.showMessage(t("提示词"), message, "ok")} /> : null}
           {route === "weixin" ? (
             <WeixinConnectScreen
@@ -4508,6 +4518,7 @@ export function App() {
           </PageErrorBoundary>
         </section>
       </main>
+      {managingAgents && installerDrawer}
       {updatePrompt && !wizardOpen && !tourOpen ? (
         <UpdateDialog
           update={updatePrompt}

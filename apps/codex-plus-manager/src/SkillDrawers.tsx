@@ -11,6 +11,7 @@ import { parseSkillRepository } from "./skill-repository";
 import { SkillListViewport } from "./SkillListViewport";
 import { skillIdentityKey, type SkillBundleSkill } from "./skill-groups";
 import type { SkillBatchRegistry } from "./skill-agent-batch";
+import type { InstallerState } from "./SkillInstaller";
 import { SkillBackupUsage } from "./SkillBackupUsage";
 import { SkillFileTimes } from "./SkillFileTimes";
 import { backupDate, compareSkillVersions, confirmSeparate, confirmUnify, revisionsOf, versionLabel, type LocalSkillVersion } from "./SkillVersionPicker";
@@ -233,7 +234,7 @@ export function SkillBackupList({ backups, busy, onRestore, onDelete, onExport, 
   const purposes: Record<string, string> = {
     snapshot: t("手动备份"), "before-sync": t("同步前备份"), "before-restore": t("恢复前备份"),
     duplicate: t("重复副本归档"), "managed-source": t("受控源归档"), disabled: t("停用副本备份"),
-    update: t("更新前备份"), "local-version": t("卸载前备份"),
+    update: t("更新前备份"), "local-version": t("卸载前备份"), installer: t("联合更新前备份"),
   };
   return <div className="sk-backups">{backups.map((backup) => <article key={backup.id}>
     <div className="sk-backup-summary">
@@ -252,7 +253,7 @@ export function SkillBackupList({ backups, busy, onRestore, onDelete, onExport, 
       <small>{tf("备份位置：{0}", [backup.backupPath || t("未知")])}</small>
       <small>{tf("恢复位置：{0}", [backup.restorePath || t("未记录")])}</small>
       {!backup.missing && <SkillFileTimes id={backup.skillId} backupId={backup.id}/>}
-      {!["snapshot", "before-sync", "before-restore"].includes(backup.purpose || "") && <Button disabled={busy || !!backup.missing || !!backup.restoreBlockedReason} onClick={() => onRestore(backup)}>{t(backup.purpose === "update" ? "整组恢复到原位置" : "恢复到原位置")}</Button>}
+      {!["snapshot", "before-sync", "before-restore", "installer"].includes(backup.purpose || "") && <Button disabled={busy || !!backup.missing || !!backup.restoreBlockedReason} onClick={() => onRestore(backup)}>{t(backup.purpose === "update" ? "整组恢复到原位置" : "恢复到原位置")}</Button>}
     </details>
   </article>)}</div>;
 }
@@ -304,7 +305,8 @@ export type DetailTab = "versions" | "updates" | "backups";
  * Skill 详情是这个 Skill 的操作中心：概览（来源、介绍）、安装位置（各 Agent 的路径和关联）、备份、更新。
  * 从这里打开的关联来源、更新预览、仓库、受控源抽屉关上后会回到这里（由页面负责）。
  */
-export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifying = false, onClose, onOpenUrl, onOpenRepo, onMatch, onRestore, onRestoreTo, onDeleteBackup, onUpdate, onManageSource, onExport, onArchive, onLocal, tab, onTab, onRefresh, onResolve, onRun }: {
+export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifying = false, installer, onInstaller, onClose, onOpenUrl, onOpenRepo, onMatch, onRestore, onRestoreTo, onDeleteBackup, onUpdate, onManageSource, onExport, onArchive, onLocal, tab, onTab, onRefresh, onResolve, onRun }: {
+  installer?: InstallerState; onInstaller: () => void;
   skill: Skill; localRevision: number; verifying?: boolean; tab: DetailTab; onTab: (tab: DetailTab) => void;
   onRefresh: () => void; onResolve: () => void; onRun: (action: Record<string, unknown>) => Promise<boolean>;
   onLocal: () => void; onArchive: () => void; onExport: (backup: SkillBackup) => void;
@@ -378,6 +380,8 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
     else onMatch(path, { agentLabel: origin.roots.map(versionLabel).join(" / ") || versionLabel("source"),
       currentRepoKey: origin.repoKey, currentRepoPath: origin.repoPath, ...(action === "search" && { searchAll: true }) });
   };
+  const jointSource = (source: Origin) => installer && (!installer.info || source.roots.some(root =>
+    root === installer.info!.root || Object.hasOwn(installer.info!.targets, root)));
   const tabs = [
     { id: "versions", label: t("本地版本"), count: verifying ? null : locations.length, icon: <HardDrive size={16}/> },
     { id: "updates", label: t("来源与更新"), count: null, icon: <GitBranch size={16}/> },
@@ -398,7 +402,7 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
         <nav className="sk-tabs" aria-label={t("Skill 详情")}>
           {tabs.map(item => <button key={item.id} type="button" aria-pressed={tab === item.id} onClick={() => onTab(item.id)}>
             {item.icon}{item.label}{item.count !== null && <span>{item.count}</span>}
-            {!verifying && item.id === "updates" && [...sources.values()].some(s => s.available) && <small>{t("可更新")}</small>}
+            {!verifying && item.id === "updates" && (installer?.available || [...sources.values()].some(s => s.available && !jointSource(s))) && <small>{t("可更新")}</small>}
           </button>)}
           <button className="mg-icon-button" type="button" disabled={busy || loading} onClick={onRefresh} aria-label={t("刷新已安装")} title={t("刷新已安装")}><RefreshCw size={15}/></button>
         </nav>
@@ -477,11 +481,19 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
           {!!locations.length && <div className="sk-actions sk-remove"><button className="mg-link-button sk-danger" type="button" disabled={locked} onClick={onArchive}><Trash2 size={14}/>{t("卸载本地版本")}</button></div>}
         </>}
         {tab === "updates" && <>
-          {!sources.size && <p className="mg-muted">{t("没有可单独关联的安装位置。")}</p>}
+          {installer && <div className="sk-toolbar sk-joint">
+            <div><strong>{t("安装器联合管理")}</strong>
+              {installer.info && <small>{installer.info.package} · {installer.info.version}{installer.available && ` → ${installer.latest}`}</small>}
+              {installer.error && <small role="alert">{installer.error}</small>}
+            </div>
+            <Button primary onClick={onInstaller}><CloudDownload size={15}/>{t(installer.available ? "联合更新" : "管理联合更新")}</Button>
+          </div>}
+          {!sources.size && !installer && <p className="mg-muted">{t("没有可单独关联的安装位置。")}</p>}
           {[...sources].map(([key, source]) => {
             const label = source.roots.map(versionLabel).join(" / ") || versionLabel("source");
             const { repoKey, repoPath } = source;
             const repo = repoFromKey(repoKey);
+            const joint = jointSource(source);
             const matchLabel = t(repo ? "修改 GitHub 仓库关联" : "关联 GitHub 仓库");
             return <article className="sk-origin" key={key}>
               <div className="sk-toolbar"><strong>{label}</strong>
@@ -495,7 +507,7 @@ export function SkillDetailDrawer({ skill, localRevision, backups, busy, verifyi
                 <dt>{t("更新方式")}</dt><dd>{t(source.owner === "manager" ? "Codex++ 管理" : source.owner === "in_place" ? "Codex++ 原位维护" : "未接管")}</dd>
               </dl>}
               <div className="sk-actions">
-                {repo && <Button primary disabled={sourceLocked} onClick={() => void openOrigin(source, "update")}>
+                {repo && !joint && <Button primary disabled={sourceLocked} onClick={() => void openOrigin(source, "update")}>
                   <CloudDownload size={15}/>{t(source.available ? "预览更新" : "检查更新")}</Button>}
                 <Button primary={!repo} disabled={sourceLocked} onClick={() => void openOrigin(source, "search")}><Search size={14}/>{t("查询匹配仓库")}</Button>
                 <Button disabled={sourceLocked} title={matchLabel} aria-label={matchLabel} onClick={() => void openOrigin(source, "match")}><Edit3 size={14}/>{matchLabel}</Button>

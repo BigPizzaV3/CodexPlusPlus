@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLA
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { Eye, EyeOff, Globe, ImageIcon, LoaderCircle, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
+import { CloudDownload, Eye, EyeOff, Globe, ImageIcon, LoaderCircle, MoreHorizontal, Plus, RefreshCw, Search, Server, TriangleAlert, Upload, X } from "lucide-react";
 import { t, tf } from "./i18n";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AppSelect } from "./AppSelect";
@@ -15,6 +15,7 @@ import { AgentGlyph } from "./hub-shared";
 import { AgentColumnScroll, useAgentColumns } from "./AgentColumnSettings";
 import { editedEnabledState, mcpOn, mcpPresent, mergeMcpRows, type AgentMcpConfig, type McpAgentId, type McpRow } from "./agent-mcp-model";
 import type { ManagementAgent } from "./agent-columns";
+import type { SkillInstallers } from "./SkillInstaller";
 import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow, type DeepseekToolsStatus } from "./deepseek-tools-model";
 import { IMAGE_RATIO_PRESETS, IMAGE_SERVER_ID, IMAGE_SIZE_PRESETS, imageBodies, imageMcpAgents, isImageMcpAgent, isImageRow, type ImageExtraParam, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
 import { skillAgentLabel } from "./skill-agent-batch";
@@ -212,12 +213,12 @@ async function copyMcpDeepLink(row: McpRow, notify: Notify) {
 }
 
 /** Codex 走公共配置；其它 Agent 由后端根据注册的配置路径转换格式并在写前备份。 */
-export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents }: {
+export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries, onSave, onDelete, onRefresh, onImport, notify, managementAgents, onManagementAgentsChange, connected: connectedAgents, installers }: {
   imageSettingsRequested?: boolean; onImageRequestHandled?: () => void;
   entries: ContextEntry[]; onSave: (kind: "mcp" | "plugin", id: string, body: string) => Promise<boolean>;
   onDelete: (entry: ContextEntry) => Promise<boolean>; onRefresh: () => Promise<void>;
   onImport: (json: string) => Promise<boolean>; notify: Notify; connected: readonly string[];
-  managementAgents: ManagementAgent[]; onManagementAgentsChange: (agents: ManagementAgent[]) => void;
+  managementAgents: ManagementAgent[]; onManagementAgentsChange: (agents: ManagementAgent[]) => void; installers?: SkillInstallers;
 }) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false); const lock = useRef(false);
@@ -442,7 +443,10 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
       <Menu><MenuItem onClick={() => setDeepseekOpen(true)}>{t("设置 Key 与能力")}</MenuItem>{stale.length ? <MenuItem onClick={updateDeepseekEntries}>{t("更新启动路径")}</MenuItem> : null}</Menu>
     </CxRow>;
   };
-  const refreshAll = async () => { await Promise.all([onRefresh(), loadAgents()]); };
+  const refreshAll = async () => {
+    installers?.discover(true);
+    await Promise.all([onRefresh(), loadAgents()]);
+  };
   // 参照 Cursor 的 Customize · MCPs：搜索 + 主按钮一行；「已连接」「未启用」两节，每个服务器一行，
   // 右侧是各 Agent 的开关胶囊（替代原来的多列勾选矩阵）；列表末尾一行「新建服务器」。
   const connected = visible.filter((row) => agents.some((agent) => mcpOn(row, agent)));
@@ -456,8 +460,22 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
       return Boolean(agentConfigs[agent]?.entries?.some((item) => item.id === row.id));
     });
   };
+  const installerId = (row: McpRow) => row.byAgent.codex && installers?.byMcp.get(row.id);
+  const updateCount = (rows: McpRow[]) => {
+    const count = rows.filter(row => {
+      const id = installerId(row);
+      return id && installers!.states[id]?.available && installers!.states[id]?.phase === "idle";
+    }).length;
+    return count ? <CxBadge tone="ok">{tf("{0} 项可更新", [count])}</CxBadge> : null;
+  };
   const renderRow = (row: McpRow) => {
     const on = agents.filter((agent) => mcpOn(row, agent));
+    const id = installerId(row);
+    const state = id ? installers!.states[id] : undefined;
+    const running = state?.phase === "updating" || state?.phase === "rolling-back";
+    const label = running ? t("更新中") : state?.error ? t("联合检查失败")
+      : state?.available ? t(state.latest === state.info?.version ? "可修复" : "可更新")
+      : !state?.latest && state?.phase === "idle" ? t("检查更新") : "";
     return <CxRow
       key={`${kind}-${row.id}`}
       icon={<CxStatusIcon tone={on.length ? "ok" : "off"}><Server size={16} /></CxStatusIcon>}
@@ -466,6 +484,12 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
       detail={mcpSummary(row.body)}
       onClick={busy ? undefined : () => setEditor({ row })}
     >
+      {id && label && <button type="button" className="si-mcp-update cx-badge" data-tone={state?.error ? "warn" : state?.available ? "ok" : "neutral"}
+        title={state?.error || (state?.latest ? `${state.info!.version} → ${state.latest}` : t("管理联合更新"))}
+        aria-label={`${row.id} · ${label}`} onClick={() => installers!.open(id)}>
+        {running ? <LoaderCircle size={14} className="animate-spin"/> : state?.error ? <TriangleAlert size={14}/> : <CloudDownload size={14}/>}
+        <span>{label}</span>
+      </button>}
       <div className="cx-agent-toggles" role="group" aria-label={t("启用到 Agent")}>
         {agents.map((agent) => {
           const localOnly = managementAgents.find(item => item.id === agent)?.localOnly;
@@ -475,6 +499,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
         })}
       </div>
       <Menu>
+        {id && <MenuItem onClick={() => installers!.open(id)}>{t("管理联合更新")}</MenuItem>}
         <MenuItem onClick={() => setEditor({ row })}>{t("编辑")}</MenuItem>
         <MenuItem onClick={() => void copyValue(row.body, notify)}>{t("复制配置")}</MenuItem>
         <MenuItem onClick={() => void copyMcpDeepLink(row, notify)}>{t("复制一键导入链接")}</MenuItem>
@@ -494,8 +519,8 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
     {visible.length || deepseekVisible || imageVisible ? <div className="cx-mcp-groups">
       <AgentColumnScroll />
       {(deepseekVisible && deepseek) || (imageVisible && image) ? <CxSection title={t("Codex++ 提供")}><CxCard>{deepseekVisible && deepseek ? renderDeepseekRow(deepseek) : null}{imageVisible && image ? renderImageRow(image) : null}</CxCard></CxSection> : null}
-      {connected.length ? <CxSection title={t("已连接")} count={connected.length}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
-      {idle.length ? <CxSection title={t("未启用")} count={idle.length}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
+      {connected.length ? <CxSection title={t("已连接")} count={connected.length} aside={updateCount(connected)}><CxCard>{connected.map(renderRow)}</CxCard></CxSection> : null}
+      {idle.length ? <CxSection title={t("未启用")} count={idle.length} aside={updateCount(idle)}><CxCard>{idle.map(renderRow)}</CxCard></CxSection> : null}
     </div> : <CxCard>{!agents.length ? <CxEmpty title={t("没有可显示的 Agent")} /> : rows.length
       ? <CxEmpty title={tf("没有匹配的{0}", [noun])}><button className="cx-secondary" type="button" onClick={() => setQuery("")}>{t("清除搜索")}</button></CxEmpty>
       : kind === "mcp" && agentsLoading
