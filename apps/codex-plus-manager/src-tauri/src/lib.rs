@@ -524,6 +524,8 @@ pub fn run() {
             provider_lookup_commands::fetch_provider_models,
             provider_lookup_commands::lookup_model_prices,
             agent_launch_commands::open_agent_terminal,
+            agent_mcp_commands::list_management_agents,
+            agent_mcp_commands::save_management_agent_paths,
             agent_mcp_commands::load_agent_mcp,
             agent_mcp_commands::save_agent_mcp,
             cloud_sync_commands::cloud_sync_request,

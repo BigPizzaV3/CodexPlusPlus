@@ -1,8 +1,9 @@
-//! 「全局管理 · MCP」里 Claude Code 与 Grok 两列的读写命令。Codex 一列仍走公共配置（context entries）。
+//! 共享的 Agent 路径清单及 MCP 命令。Codex 一列仍走公共配置。
 
 use serde::Serialize;
 
 use codex_plus_core::agent_mcp::{self, AgentMcpConfig, McpAgent};
+use codex_plus_core::management_agents::{self, AgentPaths, ManagementAgent};
 
 use crate::commands::{CommandResult, failed, ok};
 
@@ -13,6 +14,33 @@ pub struct AgentMcpPayload {
     pub config: Option<AgentMcpConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+}
+
+fn detected_agents(agents: Vec<ManagementAgent>) -> Vec<ManagementAgent> {
+    management_agents::with_detection(
+        agents,
+        &crate::gateway_commands::cached_installed_generic_agents(),
+    )
+}
+
+#[tauri::command]
+pub async fn list_management_agents() -> Result<Vec<ManagementAgent>, String> {
+    tauri::async_runtime::spawn_blocking(|| management_agents::list().map(detected_agents))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn save_management_agent_paths(
+    paths: Vec<AgentPaths>,
+) -> Result<Vec<ManagementAgent>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        management_agents::save(paths).map(detected_agents)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|error| format!("{error:#}"))
 }
 
 fn agent_name(agent: McpAgent) -> &'static str {

@@ -5,6 +5,7 @@ pub mod ads;
 pub mod aggregate_catalog;
 pub mod agent_cache;
 pub mod agent_mcp;
+pub mod management_agents;
 pub mod agent_collaboration;
 pub mod agent_pet;
 pub mod anthropic_bridge;
