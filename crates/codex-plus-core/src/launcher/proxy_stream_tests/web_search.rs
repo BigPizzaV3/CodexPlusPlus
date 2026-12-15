@@ -6,7 +6,7 @@ use super::helpers::{
     web_search_diagnostic_events,
 };
 use crate::launcher::web_search_stream::WebSearchTestRetryDelayGuard;
-use crate::launcher::{forward_web_search_protocol_proxy_stream, read_http_request};
+use crate::launcher::{ProxyRequestLog, proxy_stream::deliver_http_stream, read_http_request};
 use crate::protocol_proxy::response_compatibility_tests::{
     non_stream_search_call_response, non_stream_text_response,
 };
@@ -18,6 +18,247 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static WEB_SEARCH_DIAGNOSTIC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+async fn deliver_search_fixture(
+    writer: &mut tokio::net::TcpStream,
+    upstream: &mut UpstreamProxyResponse,
+    context: WebSearchExecutionContext,
+    session_headers: ProxySessionHeaders<'_>,
+) -> anyhow::Result<Option<String>> {
+    let request = context.original_request.clone();
+    upstream.web_search_context = Some(context);
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", Some(&request), None, true);
+    log.record_upstream(upstream);
+    crate::launcher::write_http_stream_headers(writer, "200 OK", "text/event-stream").await?;
+    let (failure, _) = deliver_http_stream(
+        writer, upstream, "/responses", Some(&request), session_headers, false, &mut log,
+    ).await?;
+    assert_eq!(log.entry.success, failure.is_none());
+    Ok(failure)
+}
+
+fn live_fixture(response: reqwest::Response, base: &str) -> UpstreamProxyResponse {
+    use crate::settings::{BackendSettings, RelayProfile, RelayProtocol, WebSearchProvider};
+    let mut upstream = crate::launcher::final_response_gateway_tests::final_upstream();
+    upstream.wire_api = UpstreamWireApi::ChatCompletions;
+    upstream.response = Some(response);
+    let mut settings = BackendSettings::default();
+    settings.web_search.enabled = true;
+    settings.web_search.provider = WebSearchProvider::Exa;
+    settings.web_search.exa_api_key = "fixture".into();
+    upstream.web_search_context = Some(WebSearchExecutionContext {
+        relay: RelayProfile {
+            base_url: format!("{base}/v1"),
+            api_key: "fixture".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            ..RelayProfile::default()
+        },
+        endpoint: format!("{base}/v1/chat/completions"),
+        chat_request: serde_json::json!({
+            "model":"fixture-model","stream":true,"messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}}]
+        }),
+        original_request: serde_json::json!({
+            "model":"fixture-model","input":"hi","stream":true,"tools":[{"type":"web_search"}]
+        }),
+        settings,
+        original_user_agent: None,
+        beta_features: None,
+        search_endpoint: Some(format!("{base}/search")),
+    });
+    upstream
+}
+
+// 由调用方持有上游连接，可以在只收到响应头或部分正文时让流一直停住。
+async fn open_sse(body: &str) -> (reqwest::Response, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/stream", listener.local_addr().unwrap());
+    let send = reqwest::Client::builder().no_proxy().build().unwrap().get(url).send();
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_request(&mut socket).await.unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        socket
+    };
+    let (response, socket) = tokio::join!(send, serve);
+    (response.unwrap(), socket)
+}
+
+async fn delivered(mut upstream: UpstreamProxyResponse) -> (String, ProxyRequestLog) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut writer, _) = listener.accept().await.unwrap();
+    let request = upstream.web_search_context.as_ref().map(|ctx|ctx.original_request.clone());
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", request.as_ref(), None, true);
+    log.record_upstream(&upstream);
+    let (failure, _) = deliver_http_stream(&mut writer, &mut upstream, "/responses", request.as_ref(),
+        ProxySessionHeaders::default(), false, &mut log).await.unwrap();
+    assert_eq!(failure, None);
+    let mut body = String::new();
+    client.read_to_string(&mut body).await.unwrap();
+    (body, log)
+}
+
+const ANSWER: &str = concat!(
+    "data: {\"id\":\"chatcmpl-answer\",\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+    "data: [DONE]\n\n"
+);
+
+#[tokio::test]
+async fn http_stream_retains_usage_and_terminal_receipt_with_and_without_search() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        for search in [false, true] {
+            let (response, socket) = open_sse(ANSWER).await;
+            drop(socket);
+            let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+            if !search { upstream.web_search_context = None; }
+            let (body, log) = delivered(upstream).await;
+            let usage = log.entry.usage.as_ref().unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+            assert!(usage.cached_tokens_known);
+            assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+            assert_eq!(log.entry.final_response_evidence.as_deref(), Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1));
+            assert_eq!(log.entry.final_response_id.as_deref(), completed_response_from_sse(&body)["response"]["id"].as_str());
+        }
+    }).await;
+}
+
+async fn mock_search() -> wiremock::MockServer {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    Mock::given(path("/search")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "results":[{"title":"result","url":"https://example.org","content":"result"}]
+    }))).expect(1).mount(&server).await;
+    server
+}
+
+#[tokio::test]
+async fn web_search_stream_filters_direct_search_and_buffered_events_and_finishes_once() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    if crate::dsh_plugins::locate_node().is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("filter.mjs");
+    std::fs::write(&script, r#"
+export default async function* (context, next) {
+    for await (const event of next()) {
+        if (event.type === 'response.output_text.delta') event.delta = 'rewritten';
+        yield event;
+    }
+    yield {type:'x.tail', text:context.path};
+}"#).unwrap();
+    let middleware = crate::user_scripts::ExtensionGatewayMiddleware {
+        script, timeout_secs: 5, config: serde_json::json!({}), stage: "response".into(), order: 0,
+    };
+    let plan = vec![("filter".into(), middleware)];
+    let server = mock_search().await;
+    Mock::given(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(200).set_body_raw(ANSWER, "text/event-stream"))
+        .expect(1).mount(&server).await;
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(plan.clone()), async {
+        for case in ["direct", "search", "buffered"] {
+            let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust");
+            let (response, socket) = open_sse(if case == "search" { &call } else { ANSWER }).await;
+            drop(socket);
+            let mut upstream = live_fixture(response, &server.uri());
+            if case == "buffered" {
+                upstream.web_search_context = None;
+                upstream.response = None;
+                upstream.wire_api = UpstreamWireApi::Responses;
+                upstream.buffered_body = Some(b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_buffered\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n".to_vec());
+            }
+            let (body, log) = delivered(upstream).await;
+            assert!(body.contains("\"delta\":\"rewritten\""), "{case}: {body}");
+            assert_eq!(body.matches("event: x.tail").count(), 1, "{case}: {body}");
+            assert!(body.find("event: response.completed").unwrap() < body.find("event: x.tail").unwrap());
+            assert_eq!(body.contains("web_search_call"), case == "search");
+            assert_eq!(log.entry.usage.as_ref().unwrap().input_tokens, 12);
+            assert!(log.entry.final_response_evidence.is_none());
+            assert!(log.entry.final_response_id.is_none());
+        }
+    }).await;
+    let filter = crate::extension_gateway::ResponseFilter::start_with(&plan, "/responses", None).await.unwrap();
+    filter.release_worker().await;
+}
+
+#[derive(Default)]
+struct Output(Vec<u8>);
+impl crate::launcher::SseSink for Output {
+    async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn web_search_headers_only_times_out_without_issuing_receipt() {
+    use crate::launcher::{UpstreamWait, web_search_stream::forward_web_search_protocol_proxy_stream};
+    use std::time::Duration;
+    let (response, _socket) = open_sse("").await;
+    let mut upstream = live_fixture(response, "http://127.0.0.1:1");
+    let context = upstream.web_search_context.take().unwrap();
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, None, true);
+    log.record_upstream(&upstream);
+    let mut sink = Output::default();
+    let mut terminal = None;
+    let wait = UpstreamWait { live_request_id: None, idle: Duration::from_millis(30) };
+    let (failure, _, first) = tokio::time::timeout(Duration::from_secs(2), forward_web_search_protocol_proxy_stream(
+        &mut sink, &mut upstream, context, ProxySessionHeaders::default(), wait, &mut terminal, &mut log,
+    )).await.unwrap().unwrap();
+    assert!(failure.unwrap().contains("空闲超时"));
+    assert!(!log.entry.success && terminal.is_none() && first.is_none());
+    assert!(String::from_utf8(sink.0).unwrap().contains("event: response.failed"));
+}
+
+#[tokio::test]
+async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads() {
+    use crate::request_log::{cancel_live_request, request_log_test_guard, running_requests};
+    use std::time::Duration;
+    let _guard = request_log_test_guard();
+    let search = mock_search().await;
+    for stage in ["headers", "provider", "followup"] {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust");
+        let (response, mut socket) = open_sse(if stage == "headers" { "" } else { &call }).await;
+        if stage != "headers" { socket.shutdown().await.unwrap(); }
+        let mut upstream = live_fixture(response, &format!("http://{}", stalled.local_addr().unwrap()));
+        if stage == "followup" {
+            upstream.web_search_context.as_mut().unwrap().search_endpoint = Some(format!("{}/search", search.uri()));
+        }
+        let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, Some("thread".into()), false);
+        log.record_upstream(&upstream);
+        let id = log.entry.id.clone();
+        let mut sink = Output::default();
+        let mut terminal = None;
+        let forward = crate::launcher::forward_upstream_stream(
+            &mut sink, &mut upstream, None, ProxySessionHeaders { thread_id: Some("thread"), ..Default::default() },
+            Some("thread"), false, &mut terminal, &mut log,
+        );
+        let cancel = async {
+            let _pending = if stage == "headers" {
+                tokio::task::yield_now().await;
+                None
+            } else {
+                let (mut conn, _) = stalled.accept().await.unwrap();
+                read_http_request(&mut conn).await.unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+                Some(conn)
+            };
+            let row = running_requests().into_iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.first_token_ms.is_some(), stage != "headers", "{stage}");
+            assert!(cancel_live_request(&id));
+            _pending
+        };
+        let (result, _held) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(forward, cancel) }).await.expect(stage);
+        assert!(result.unwrap().0.unwrap().contains("手动取消"), "{stage}");
+        assert!(!log.entry.success && terminal.is_none());
+        let body = String::from_utf8(sink.0).unwrap();
+        assert_eq!(body.matches("event: response.failed").count(), 1, "{stage}");
+        assert!(!body.contains("event: response.completed"));
+        drop(log);
+        assert!(!cancel_live_request(&id));
+    }
+}
 
 #[tokio::test]
 async fn web_search_live_stream_preserves_reasoning_and_merges_followup() {
@@ -157,7 +398,7 @@ async fn web_search_live_stream_preserves_reasoning_and_merges_followup() {
         client_identity: &[],
     };
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -166,7 +407,6 @@ async fn web_search_live_stream_preserves_reasoning_and_merges_followup() {
         .await
         .unwrap();
         assert!(failure.is_none(), "web search stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -390,7 +630,7 @@ async fn web_search_live_stream_executes_sequential_rounds() {
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -399,7 +639,6 @@ async fn web_search_live_stream_executes_sequential_rounds() {
         .await
         .unwrap();
         assert!(failure.is_none(), "web search stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -597,7 +836,7 @@ async fn web_search_followup_and_summary_failure_returns_failed_search_results()
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
         let _retry_delay = WebSearchTestRetryDelayGuard::disable();
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -605,8 +844,7 @@ async fn web_search_followup_and_summary_failure_returns_failed_search_results()
         )
         .await
         .unwrap();
-        assert!(failure.is_none(), "web search stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
+        assert!(failure.is_some(), "response.failed 也必须记为失败");
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -798,7 +1036,7 @@ async fn web_search_transient_followup_retry_can_continue_searching() {
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
         let _retry_delay = WebSearchTestRetryDelayGuard::disable();
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -807,7 +1045,6 @@ async fn web_search_transient_followup_retry_can_continue_searching() {
         .await
         .unwrap();
         assert!(failure.is_none(), "web search stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -969,7 +1206,7 @@ async fn web_search_summary_fallback_marks_completed_answer() {
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
         let _retry_delay = WebSearchTestRetryDelayGuard::disable();
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -978,7 +1215,6 @@ async fn web_search_summary_fallback_marks_completed_answer() {
         .await
         .unwrap();
         assert!(failure.is_none(), "web search stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -1134,7 +1370,7 @@ async fn web_search_permanent_followup_failure_skips_summary() {
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -1142,8 +1378,7 @@ async fn web_search_permanent_followup_failure_skips_summary() {
         )
         .await
         .unwrap();
-        assert!(failure.is_none(), "web search stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
+        assert!(failure.is_some(), "response.failed 也必须记为失败");
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -1315,7 +1550,7 @@ async fn web_search_retry_incomplete_stream_fails_without_summary() {
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
         let _retry_delay = WebSearchTestRetryDelayGuard::disable();
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -1328,7 +1563,6 @@ async fn web_search_retry_incomplete_stream_fails_without_summary() {
             Some("二段响应缺少完成事件"),
             "incomplete followup stream must fail"
         );
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -1466,7 +1700,7 @@ async fn web_search_live_stream_mixed_tools_returns_client_tool_and_results() {
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -1478,7 +1712,6 @@ async fn web_search_live_stream_mixed_tools_returns_client_tool_and_results() {
             failure.is_none(),
             "mixed web search stream failed: {failure:?}"
         );
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -1659,7 +1892,7 @@ async fn web_search_provider_failure_degrades_to_completed_response() {
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -1671,7 +1904,6 @@ async fn web_search_provider_failure_degrades_to_completed_response() {
             failure.is_none(),
             "provider failure must degrade: {failure:?}"
         );
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -1828,6 +2060,7 @@ async fn web_search_partial_provider_failure_keeps_body_out_of_followup_request(
         .unwrap(),
     );
     let mut response = execute_web_search_round(
+        None,
         partial_response,
         relay,
         chat_completions_url(&format!("{}/v1", model_server.uri())),
@@ -2022,7 +2255,7 @@ async fn web_search_round_limit_degrades_to_completed_response() {
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -2031,7 +2264,6 @@ async fn web_search_round_limit_degrades_to_completed_response() {
         .await
         .unwrap();
         assert!(failure.is_none(), "round limit must degrade: {failure:?}");
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -2220,7 +2452,7 @@ async fn web_search_live_stream_returns_client_tool_after_search_with_results() 
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -2232,7 +2464,6 @@ async fn web_search_live_stream_returns_client_tool_after_search_with_results() 
             failure.is_none(),
             "search then patch stream failed: {failure:?}"
         );
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();
@@ -2393,7 +2624,7 @@ async fn web_search_live_stream_passes_client_tool_calls_through() {
         .unwrap();
     let (mut writer, _) = downstream.accept().await.unwrap();
     let forwarded = tokio::spawn(async move {
-        let (failure, _, _, _) = forward_web_search_protocol_proxy_stream(
+        let failure = deliver_search_fixture(
             &mut writer,
             &mut upstream,
             context,
@@ -2402,7 +2633,6 @@ async fn web_search_live_stream_passes_client_tool_calls_through() {
         .await
         .unwrap();
         assert!(failure.is_none(), "client tool stream failed: {failure:?}");
-        writer.shutdown().await.unwrap();
     });
     let mut response = Vec::new();
     reader.read_to_end(&mut response).await.unwrap();

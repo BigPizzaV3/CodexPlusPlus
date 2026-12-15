@@ -18,7 +18,7 @@ fn log_fixture() -> ProxyRequestLog {
     }
 }
 
-fn final_upstream() -> crate::protocol_proxy::UpstreamProxyResponse {
+pub(super) fn final_upstream() -> crate::protocol_proxy::UpstreamProxyResponse {
     let mut trace = crate::request_log::RequestTrace {
         relay_id: "final-supplier".into(),
         relay_name: "Final supplier".into(),

@@ -1,38 +1,81 @@
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
-use super::{SseSink, observe_protocol_proxy_output};
+use super::{ExtensionResponseSink, ProxyRequestLog, SseSink, observe_protocol_proxy_output};
+use crate::protocol_proxy::{ProxySessionHeaders, UpstreamProxyResponse};
+use crate::request_log::FinalResponseUsage;
 
-pub(crate) async fn forward_buffered_protocol_proxy_stream<S: SseSink>(
-    stream: &mut S,
-    body: &[u8],
-    wire_api: crate::protocol_proxy::UpstreamWireApi,
+/// HTTP 头已写出。只有中间件、末尾事件和连接都正常收尾后，才确认交付。
+pub(super) async fn deliver_http_stream(
+    stream: &mut tokio::net::TcpStream,
+    upstream: &mut UpstreamProxyResponse,
+    path: &str,
     request: Option<&Value>,
-    _thread_id: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
     foreign_client: bool,
-    live_request_id: Option<&str>,
-    final_response_usage: &mut Option<crate::request_log::FinalResponseUsage>,
-) -> anyhow::Result<(
-    Option<String>,
-    Option<crate::request_log::RequestUsage>,
-    Option<String>,
-    Option<u64>,
-)> {
-    if wire_api != crate::protocol_proxy::UpstreamWireApi::Responses {
-        stream.send(body).await?;
-        return Ok((None, None, None, None));
+    log: &mut ProxyRequestLog,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let mut sink = ExtensionResponseSink::new(stream, path, request).await;
+    let mut terminal = None;
+    let result = forward_upstream_stream(
+        &mut sink, upstream, request, session_headers, session_headers.thread_id,
+        foreign_client, &mut terminal, log,
+    ).await?;
+    sink.finish().await?;
+    sink.inner.shutdown().await?;
+    if result.0.is_none() {
+        log.record_stream(None, None, None);
+        if sink.is_unmodified() {
+            log.record_final_response(terminal);
+        }
     }
-    let mut first_output_at_ms = None;
-    observe_protocol_proxy_output(body, &mut first_output_at_ms, live_request_id);
-    let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::for_request(request)
-        .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
-        .stripping_backend_events(foreign_client);
-    let mut output = transformer.push_bytes(body);
-    output.extend(transformer.flush_pending());
-    if !output.is_empty() {
-        stream.send(&output).await?;
+    Ok(result)
+}
+
+/// 普通、缓冲和搜索流共享同一条 Responses 输出链。用量一经观察就保留在日志里，
+/// 这样即使下游中断，也不会丢失上游已计费的用量。
+pub(crate) async fn forward_upstream_stream<S: SseSink>(
+    sink: &mut S,
+    upstream: &mut UpstreamProxyResponse,
+    request: Option<&Value>,
+    session_headers: ProxySessionHeaders<'_>,
+    thread_id: Option<&str>,
+    foreign_client: bool,
+    terminal: &mut Option<FinalResponseUsage>,
+    log: &mut ProxyRequestLog,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let id = log.entry.id.clone();
+    let (failure, detail, first_output) = if let Some(body) = upstream.buffered_body.take() {
+        let mut first_output = None;
+        observe_protocol_proxy_output(&body, &mut first_output, Some(&id));
+        let mut transformer = crate::protocol_proxy::ResponsesSseTransformer::for_request(request)
+            .filling_message_phase(crate::protocol_proxy::message_phase_fill_enabled())
+            .stripping_backend_events(foreign_client);
+        let mut output = transformer.push_bytes(&body);
+        output.extend(transformer.flush_pending());
+        *terminal = transformer.final_response_usage();
+        log.entry.usage = transformer.take_usage();
+        let detail = transformer.take_failure_detail();
+        let failure = transformer.finish();
+        if let Some(reason) = failure.as_deref() {
+            log.record_stream(Some(reason), None, detail.clone());
+        }
+        sink.send(&output).await?;
+        (failure, detail, first_output)
+    } else if let Some(context) = upstream.web_search_context.take() {
+        let wait = super::UpstreamWait::new(Some(&id), &context.settings);
+        super::web_search_stream::forward_web_search_protocol_proxy_stream(
+            sink, upstream, context, session_headers, wait, terminal, log,
+        ).await?
+    } else {
+        let prefix = std::mem::take(&mut upstream.stream_prefix);
+        super::forward_protocol_proxy_stream_for_client_with_live_request(
+            sink, &prefix, upstream.take_response()?, upstream.wire_api, request,
+            thread_id, foreign_client, Some(&id), terminal, log,
+        ).await?
+    };
+    if let Some(at) = first_output {
+        log.mark_first_token_at(at);
     }
-    let usage = transformer.take_usage();
-    let detail = transformer.take_failure_detail();
-    *final_response_usage = transformer.final_response_usage();
-    Ok((None, usage, detail, first_output_at_ms))
+    Ok((failure, detail))
 }

@@ -1031,6 +1031,12 @@ async fn handle_claude_messages(
         }
     };
     let input_estimate = dialect.estimate_input_tokens(&request);
+    let session_headers = ProxySessionHeaders {
+        session_id: session.as_deref(),
+        thread_id: None,
+        opencode_session: None,
+        client_identity: &[],
+    };
     let outcome = pipeline::open(
         &settings,
         &plan,
@@ -1042,12 +1048,7 @@ async fn handle_claude_messages(
                 beta: beta.as_deref(),
             }),
             user_agent: user_agent.as_deref(),
-            session_headers: ProxySessionHeaders {
-                session_id: session.as_deref(),
-                thread_id: None,
-                opencode_session: None,
-                client_identity: &[],
-            },
+            session_headers,
             live_request_id: Some(live_request_id.as_str()),
             // 「请求避震」对新旧两套同时生效（只在用户打开时起作用）。
             auto_retry: true,
@@ -1176,49 +1177,20 @@ async fn handle_claude_messages(
                         .filter(|s| s.has_replacements())
                         .map(|s| s.stream_restorer(true)),
                 };
-                let mut explicit_chat_zero = false;
-                // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
-                let mut upstream_failure = None;
-                let mut upstream_detail = None;
-                let mut upstream_usage = None;
-                let delivery = {
-                    // 拓展的网关响应流中间件看到的是 Responses 事件，转换成客户端格式之前生效。
-                    let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
-                    if let Some(body) = response.buffered_body.take() {
-                        match filtered.send(&body).await {
-                            Ok(()) => filtered.finish().await,
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        let prefix = std::mem::take(&mut response.stream_prefix);
-                        let wire_api = response.wire_api;
-                        let (failure, detail, first_output_at_ms) =
-                            crate::launcher::forward_protocol_proxy_stream_with_live_request(
-                                &mut filtered,
-                                &prefix,
-                                response.take_response()?,
-                                wire_api,
-                                Some(&responses_body),
-                                session.as_deref(),
-                                Some(live_request_id.as_str()),
-                                &mut request_log,
-                            )
-                            .await?;
-                        upstream_failure = failure;
-                        upstream_detail = detail;
-                        upstream_usage = request_log.entry.usage.take();
-                        explicit_chat_zero = filtered.is_unmodified()
-                            && wire_api == UpstreamWireApi::ChatCompletions
-                            && upstream_usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
-                        if let Some(first_output_at_ms) = first_output_at_ms {
-                            request_log.mark_first_token_at(first_output_at_ms);
-                        }
-                        filtered.finish().await
-                    }
-                };
+                // 与直连共用搜索编排和用量记录，在转换成客户端格式前应用响应中间件。
+                let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
+                let (upstream_failure, upstream_detail) = crate::launcher::forward_upstream_stream(
+                    &mut filtered, &mut response, Some(&responses_body), session_headers,
+                    session.as_deref(), false, &mut None, &mut request_log,
+                ).await?;
+                let explicit_chat_zero = filtered.is_unmodified()
+                    && response.wire_api == UpstreamWireApi::ChatCompletions
+                    && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                let delivery = filtered.finish().await;
+                drop(filtered);
                 let tail = sink.converter.finish();
                 let converter_failure = sink.converter.failure().map(str::to_string);
-                if let Some(mut usage) = sink.converter.usage().or(upstream_usage) {
+                if let Some(mut usage) = sink.converter.usage() {
                     if explicit_chat_zero && usage.cached_tokens == 0 {
                         usage.cached_tokens_known = true;
                     }

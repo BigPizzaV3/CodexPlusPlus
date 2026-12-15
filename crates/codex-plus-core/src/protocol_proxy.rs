@@ -3696,20 +3696,32 @@ pub(crate) async fn read_limited_upstream_body(
     response: &mut reqwest::Response,
     limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    if let Some(content_length) = response.content_length()
-        && content_length > limit as u64
-    {
-        anyhow::bail!("上游响应体超过 {limit} 字节限制");
-    }
+    read_limited_body_with_wait(response, limit, None).await?
+}
 
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > limit {
-            anyhow::bail!("上游响应体超过 {limit} 字节限制");
-        }
-        body.extend_from_slice(&chunk);
+/// 外层错误是用户取消或空闲超时，必须立刻结束编排，不能触发搜索降级或重试。
+/// 内层保留原有的响应体读取错误处理。
+pub(crate) async fn read_limited_body_with_wait(
+    response: &mut reqwest::Response,
+    limit: usize,
+    wait: Option<crate::launcher::UpstreamWait<'_>>,
+) -> anyhow::Result<anyhow::Result<Vec<u8>>> {
+    if response.content_length().is_some_and(|length| length > limit as u64) {
+        return Ok(Err(anyhow::anyhow!("上游响应体超过 {limit} 字节限制")));
     }
-    Ok(body)
+    let mut body = Vec::new();
+    loop {
+        let next = match wait {
+            Some(wait) => wait.run(response.chunk()).await?,
+            None => response.chunk().await,
+        };
+        match next {
+            Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= limit => body.extend_from_slice(&chunk),
+            Ok(Some(_)) => return Ok(Err(anyhow::anyhow!("上游响应体超过 {limit} 字节限制"))),
+            Ok(None) => return Ok(Ok(body)),
+            Err(error) => return Ok(Err(error.without_url().into())),
+        }
+    }
 }
 
 fn usable_compaction_content(item: &Value) -> Option<&str> {
@@ -6683,6 +6695,7 @@ async fn open_responses_proxy_request_once(
                 response: Some(upstream),
             };
             return Box::pin(execute_web_search_round(
+                live_request_id,
                 upstream,
                 relay.clone(),
                 endpoint,
@@ -8380,6 +8393,7 @@ pub(crate) fn attach_upstream_json_body(
 }
 
 pub(crate) async fn execute_web_search_round(
+    live_request_id: Option<&str>,
     mut upstream: UpstreamProxyResponse,
     relay: crate::settings::RelayProfile,
     endpoint: String,
@@ -8391,6 +8405,7 @@ pub(crate) async fn execute_web_search_round(
     session_headers: ProxySessionHeaders<'_>,
     search_endpoint: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
+    let wait = crate::launcher::UpstreamWait::new(live_request_id, settings);
     let first_content_type = upstream.content_type.clone();
     let first_is_stream = upstream.is_stream;
     let first_body = if let Some(body) = upstream.buffered_body.take() {
@@ -8398,11 +8413,12 @@ pub(crate) async fn execute_web_search_round(
     } else {
         match upstream.take_response() {
             Ok(mut response) => {
-                match read_limited_upstream_body(
+                match read_limited_body_with_wait(
                     &mut response,
                     MAX_NATIVE_COMPACTION_PROBE_BODY_BYTES,
+                    Some(wait),
                 )
-                .await
+                .await?
                 {
                     Ok(body) => body,
                     Err(error) => {
@@ -8460,6 +8476,7 @@ pub(crate) async fn execute_web_search_round(
     }
 
     return Box::pin(non_stream_web_search_orchestration(
+        wait,
         first_response,
         search_calls,
         has_client_tool,
@@ -8477,6 +8494,7 @@ pub(crate) async fn execute_web_search_round(
 }
 
 async fn non_stream_web_search_orchestration(
+    wait: crate::launcher::UpstreamWait<'_>,
     mut current_response: crate::web_search::ParsedChatResponse,
     mut current_search_calls: Vec<crate::web_search::WebSearchToolCall>,
     mut current_has_client_tool: bool,
@@ -8496,12 +8514,12 @@ async fn non_stream_web_search_orchestration(
     let mut prior_output_items = Vec::new();
 
     loop {
-        let search_outputs = match crate::web_search::execute_web_search_calls_at(
+        let search_outputs = match wait.run(crate::web_search::execute_web_search_calls_at(
             &settings.web_search,
             &current_search_calls,
             search_endpoint,
-        )
-        .await
+        ))
+        .await?
         {
             Ok(outputs) => outputs,
             Err(error) => {
@@ -8535,6 +8553,7 @@ async fn non_stream_web_search_orchestration(
                     );
                 }
                 let summary = Box::pin(send_non_stream_web_search_summary(
+                    wait,
                     &relay,
                     &endpoint,
                     &current_chat_request,
@@ -8638,7 +8657,7 @@ async fn non_stream_web_search_orchestration(
             );
         }
 
-        let followup = match Box::pin(send_responses_upstream_request(
+        let followup = match wait.run(Box::pin(send_responses_upstream_request(
             &relay,
             &endpoint,
             &followup_request,
@@ -8649,8 +8668,8 @@ async fn non_stream_web_search_orchestration(
             session_headers,
             None,
             upstream_stream_header_timeout(),
-        ))
-        .await
+        )))
+        .await?
         {
             Ok(response) => response,
             Err(error) => {
@@ -8662,6 +8681,7 @@ async fn non_stream_web_search_orchestration(
                 };
                 let reason = format!("上游传输失败：{error_kind}");
                 let summary = Box::pin(send_non_stream_web_search_summary(
+                    wait,
                     &relay,
                     &endpoint,
                     &current_chat_request,
@@ -8704,6 +8724,7 @@ async fn non_stream_web_search_orchestration(
         if !(200..300).contains(&status_code) {
             let upstream_message = format!("HTTP {status_code}");
             let summary = Box::pin(send_non_stream_web_search_summary(
+                wait,
                 &relay,
                 &endpoint,
                 &current_chat_request,
@@ -8729,11 +8750,12 @@ async fn non_stream_web_search_orchestration(
         }
 
         let mut response = followup;
-        let followup_body = match read_limited_upstream_body(
+        let followup_body = match read_limited_body_with_wait(
             &mut response,
             MAX_NATIVE_COMPACTION_PROBE_BODY_BYTES,
+            Some(wait),
         )
-        .await
+        .await?
         {
             Ok(body) => body,
             Err(error) => {
@@ -8833,6 +8855,7 @@ async fn non_stream_web_search_orchestration(
                 })),
             )?);
             let summary = Box::pin(send_non_stream_web_search_summary(
+                wait,
                 &relay,
                 &endpoint,
                 &followup_request,
@@ -8925,6 +8948,7 @@ fn web_search_round_output_items(
 }
 
 async fn send_non_stream_web_search_summary(
+    wait: crate::launcher::UpstreamWait<'_>,
     relay: &crate::settings::RelayProfile,
     endpoint: &str,
     chat_request: &Value,
@@ -8967,7 +8991,7 @@ async fn send_non_stream_web_search_summary(
         );
     }
 
-    let mut response = match send_responses_upstream_request(
+    let mut response = match wait.run(send_responses_upstream_request(
         relay,
         endpoint,
         &summary_request,
@@ -8978,8 +9002,8 @@ async fn send_non_stream_web_search_summary(
         session_headers,
         None,
         upstream_stream_header_timeout(),
-    )
-    .await
+    ))
+    .await?
     {
         Ok(response) => response,
         Err(error) => {
@@ -9023,11 +9047,12 @@ async fn send_non_stream_web_search_summary(
         return Ok(None);
     }
 
-    let body = match read_limited_upstream_body(
+    let body = match read_limited_body_with_wait(
         &mut response,
         MAX_NATIVE_COMPACTION_PROBE_BODY_BYTES,
+        Some(wait),
     )
-    .await
+    .await?
     {
         Ok(body) => body,
         Err(error) => {
@@ -16546,6 +16571,7 @@ pub(crate) mod response_compatibility_tests {
             ..crate::settings::RelayProfile::default()
         };
         let mut response = execute_web_search_round(
+            None,
             non_stream_search_call_response("chatcmpl-provider-fail", "call_search", "Codex"),
             relay,
             chat_completions_url(&format!("{}/v1", model_server.uri())),
@@ -16672,6 +16698,7 @@ pub(crate) mod response_compatibility_tests {
             ..crate::settings::RelayProfile::default()
         };
         let mut response = execute_web_search_round(
+            None,
             non_stream_search_call_response("chatcmpl-search", "call_search", "Codex"),
             relay,
             chat_completions_url(&format!("{}/v1", model_server.uri())),
@@ -16788,6 +16815,7 @@ pub(crate) mod response_compatibility_tests {
         };
         let upstream = non_stream_search_call_response("chatcmpl-first", "call_first", "Codex");
         let mut response = execute_web_search_round(
+            None,
             upstream,
             relay,
             chat_completions_url(&format!("{}/v1", model_server.uri())),
@@ -16888,6 +16916,7 @@ pub(crate) mod response_compatibility_tests {
             ..crate::settings::RelayProfile::default()
         };
         let mut response = execute_web_search_round(
+            None,
             non_stream_search_call_response("chatcmpl-first", "call_first", "Codex"),
             relay,
             chat_completions_url(&format!("{}/v1", model_server.uri())),
@@ -17049,6 +17078,7 @@ pub(crate) mod response_compatibility_tests {
         });
 
         let mut response = execute_web_search_round(
+            None,
             upstream,
             relay,
             endpoint,

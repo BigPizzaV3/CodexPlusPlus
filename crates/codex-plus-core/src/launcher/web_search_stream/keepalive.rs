@@ -1,29 +1,27 @@
 use std::future::Future;
-use std::pin::Pin;
-
-use tokio::io::AsyncWriteExt;
+use crate::launcher::SseSink;
 
 pub(crate) async fn wait_with_web_search_keepalive<T>(
-    stream: &mut tokio::net::TcpStream,
-    future: Pin<Box<dyn Future<Output = T> + Send + '_>>,
+    stream: &mut impl SseSink,
+    future: impl Future<Output = T>,
 ) -> anyhow::Result<T> {
     wait_with_web_search_keepalive_at_interval(stream, future, super::WEB_SEARCH_KEEPALIVE_INTERVAL)
         .await
 }
 
 async fn wait_with_web_search_keepalive_at_interval<T>(
-    stream: &mut tokio::net::TcpStream,
-    future: Pin<Box<dyn Future<Output = T> + Send + '_>>,
+    stream: &mut impl SseSink,
+    future: impl Future<Output = T>,
     interval: std::time::Duration,
 ) -> anyhow::Result<T> {
-    let mut future = future;
+    tokio::pin!(future);
     let sleep = tokio::time::sleep(interval);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
             result = &mut future => return Ok(result),
             _ = &mut sleep => {
-                stream.write_all(super::WEB_SEARCH_KEEPALIVE).await?;
+                stream.send(super::WEB_SEARCH_KEEPALIVE).await?;
                 sleep
                     .as_mut()
                     .reset(tokio::time::Instant::now() + interval);
