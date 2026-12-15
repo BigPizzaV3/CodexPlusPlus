@@ -115,6 +115,67 @@ fn package_icon_resolves_to_an_asset_data_url_or_https_and_ignores_the_rest() {
 }
 
 #[test]
+fn package_card_uses_local_images_before_remote_and_never_duplicates_the_cover() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "notes", &[("assets/cover.png", b"local"), ("assets/second.png", b"second")]);
+    let mut manifest = json!({
+        "id": "notes", "renderer": "main.js", "version": "1.2.3", "author": "Alice",
+        "repository": "https://github.com/alice/notes.git/", "preview": "./assets/cover.png",
+        "screenshots": ["assets/cover.png", "second.png", "docs/demo.png", "../invalid.png"],
+    });
+    let file = manager.user_dir().join("notes/codexpp.json");
+    fs::write(&file, manifest.to_string()).unwrap();
+    let item = script(&manager, "user:notes");
+    let package = &item["package"];
+    assert_eq!(package["author"], "Alice");
+    assert_eq!(package["repo"], "alice/notes");
+    assert_eq!(package["channel"], "local");
+    let preview = package["preview"].as_str().unwrap();
+    assert!(preview.starts_with("codexpp-preview:user:notes:"));
+    assert!(!package.to_string().contains("base64,"));
+    manager.set_script_enabled("user:notes", false).unwrap();
+    assert_eq!(manager.extension_preview(preview).unwrap(), "data:image/png;base64,bG9jYWw=");
+    assert_eq!(package["screenshots"].as_array().unwrap().len(), 2);
+    let second = package["screenshots"][0].as_str().unwrap();
+    assert_eq!(manager.extension_preview(second).unwrap(), "data:image/png;base64,c2Vjb25k");
+    assert_eq!(package["screenshots"][1], "https://raw.githubusercontent.com/alice/notes/HEAD/docs/demo.png");
+    assert!(manager.extension_preview(&preview.replace("notes", "../notes")).is_err());
+    assert!(manager.extension_preview("file:///notes/assets/cover.png").is_err());
+
+    manifest["repository"] = Value::Null;
+    manifest["preview"] = Value::Null;
+    fs::write(file, manifest.to_string()).unwrap();
+    let item = script(&manager, "user:notes");
+    assert_eq!(item["package"]["preview"], package["preview"]);
+    assert_eq!(item["package"]["screenshots"].as_array().unwrap().len(), 1);
+
+    fs::write(manager.user_dir().join("notes/assets/cover.png"), b"modified").unwrap();
+    let changed = script(&manager, "user:notes");
+    assert_ne!(changed["package"]["preview"], package["preview"]);
+    assert!(manager.extension_preview(preview).is_err());
+    assert_eq!(manager.extension_preview(changed["package"]["preview"].as_str().unwrap()).unwrap(), "data:image/png;base64,bW9kaWZpZWQ=");
+}
+
+#[test]
+fn declared_root_and_docs_images_work_offline_without_exposing_other_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(&temp);
+    write_package(&temp, "notes", &[("cover.png", b"root"), ("assets/cover.png", b"other"), ("docs/demo.png", b"demo")]);
+    fs::write(manager.user_dir().join("outside.png"), b"outside").unwrap();
+    fs::write(manager.user_dir().join("notes/codexpp.json"), json!({
+        "id":"notes", "renderer":"main.js", "preview":"./cover.png",
+        "screenshots":["docs/demo.png", "../outside.png", "main.js", "cover.png"]
+    }).to_string()).unwrap();
+    let item = script(&manager, "user:notes");
+    let package = &item["package"];
+    let read = |src: &Value| manager.extension_preview(src.as_str().unwrap()).unwrap();
+    assert!(read(&package["preview"]).ends_with("cm9vdA=="));
+    assert_eq!(package["screenshots"].as_array().unwrap().len(), 1);
+    assert!(read(&package["screenshots"][0]).ends_with("ZGVtbw=="));
+}
+
+#[test]
 fn bundled_agent_pet_has_an_icon() {
     let temp = tempfile::tempdir().unwrap();
     materialize(&temp.path().join("bundled")).unwrap();

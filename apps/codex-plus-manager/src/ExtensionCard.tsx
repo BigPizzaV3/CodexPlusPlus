@@ -1,13 +1,47 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLink, Image as ImageIcon, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { CxBadge } from "./cx-layout";
-import { autoCoverPalette, formatAutoCoverLabels } from "./extension-ecosystem-model";
+import { autoCoverPalette, formatAutoCoverLabels, type ExtensionListing, type LocalExtension, type installedExtensions } from "./extension-ecosystem-model";
+import { ExtensionPreviewImage, ExtensionPreviewModal } from "./ExtensionEcosystem";
+import { ExtensionReadme, type ExtensionReadmeSource } from "./ExtensionReadme";
+import { useModalShell } from "./use-modal-shell";
 import { Menu, MenuItem } from "./ManagementPages";
 import { t, tf } from "./i18n";
 
 export type ExtensionCardStatus = { text: string; title?: string; highlight?: boolean };
+export type InstalledCardSource = {
+  listing?: ExtensionListing;
+  published?: boolean;
+  sha?: string;
+  badges?: ReactNode;
+  coverBadge?: ReactNode;
+  menu?: ReactNode;
+  maintenance?: ReactNode;
+  deleteRepo?: ReactNode;
+  onPublished?: () => Promise<void>;
+  status?: ExtensionCardStatus | null;
+  metadata?: ExtensionDetailInfo["metadata"];
+  busy?: boolean;
+};
+export type InstalledCards = {
+  find: ReturnType<typeof installedExtensions>["forPackage"];
+  render: (script: LocalExtension, source: InstalledCardSource) => ReactNode;
+};
+
+/** 后台刷新时跟随同一拓展的新清单；下架、换源或已安装后关闭原来的安装详情。 */
+export function useAvailableDetail<T extends Pick<ExtensionListing, "id" | "repo">>(items: T[] | undefined, installed: InstalledCards) {
+  const [selected, setSelected] = useState<T | null>(null);
+  const detail = selected && items?.find((item) => item.id === selected.id && item.repo.toLowerCase() === selected.repo.toLowerCase() && !installed.find(item));
+  useEffect(() => {
+    if (selected && !detail) setSelected(null);
+  }, [selected, detail]);
+  return [detail, setSelected] as const;
+}
+
+export type ExtensionDetailTab = "info" | "readme" | "settings" | "manager";
 
 export type ExtensionDetailInfo = {
   name: string;
@@ -16,6 +50,9 @@ export type ExtensionDetailInfo = {
   badges?: ReactNode;
   description?: string;
   images?: string[];
+  readme?: ExtensionReadmeSource;
+  settings?: ReactNode;
+  manager?: ReactNode;
   metadata: Array<{ label: string; value: ReactNode }>;
   tags?: string[];
   actions?: ReactNode;
@@ -46,43 +83,41 @@ export function ExtensionIcon({ src, name }: { src?: string; name: string }) {
   );
 }
 
-/**
- * 拓展详情弹窗（复刻「Codex 插件」页的原生 dialog 详情框）：
- * 展示图标、名称、徽章、完整简介、可选预览图、结构化元数据、标签和底部操作按钮。
- */
-export function ExtensionDetailDialog({
-  detail,
-  onClose,
-  onPreviewImages,
-}: {
+export function ExtensionDetailDialog({ detail, onClose, initialTab = "info" }: {
   detail: ExtensionDetailInfo | null;
   onClose: () => void;
-  onPreviewImages?: (name: string, images: string[]) => void;
+  initialTab?: ExtensionDetailTab;
 }) {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  return detail ? createPortal(
+    <ExtensionDetailContent detail={detail} onClose={onClose} initialTab={initialTab} />,
+    document.querySelector(".shell")!,
+  ) : null;
+}
+
+function ExtensionDetailContent({ detail, onClose, initialTab }: {
+  detail: ExtensionDetailInfo;
+  onClose: () => void;
+  initialTab: ExtensionDetailTab;
+}) {
   const titleId = useId();
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (detail && dialog && !dialog.open) {
-      dialog.showModal();
-    } else if (!detail && dialog?.open) {
-      dialog.close();
-    }
-  }, [detail]);
-
-  if (!detail) return null;
+  const { dialogProps, backdropProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const [preview, setPreview] = useState<{ images: string[]; index: number } | null>(null);
+  const [selected, setSelected] = useState(initialTab);
+  const [visited, setVisited] = useState(() => new Set([initialTab]));
+  const tabs: Array<{ id: ExtensionDetailTab; title: string }> = [{ id: "info", title: t("基本信息") }];
+  if (detail.readme) tabs.push({ id: "readme", title: t("介绍") });
+  if (detail.settings) tabs.push({ id: "settings", title: t("设置") });
+  if (detail.manager) tabs.push({ id: "manager", title: t("面板") });
+  const current = tabs.some((tab) => tab.id === selected) ? selected : "info";
+  const select = (tab: ExtensionDetailTab) => {
+    setSelected(tab);
+    setVisited((seen) => seen.has(tab) ? seen : new Set([...seen, tab]));
+  };
   const images = detail.images?.filter(Boolean) ?? [];
   return (
-    <dialog
-      aria-labelledby={titleId}
-      className="plugin-market-detail-dialog ext-detail-dialog"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) dialogRef.current?.close();
-      }}
-      onClose={onClose}
-      ref={dialogRef}
-    >
+    <>
+    <div className="modal-backdrop app-dialog-backdrop" {...backdropProps}>
+    <div className="plugin-market-detail-dialog ext-detail-dialog" {...dialogProps}>
       <div className="plugin-market-detail-heading">
         <span aria-hidden="true" className="ext-market-icon">
           <ExtensionIcon name={detail.name} src={detail.icon} />
@@ -94,49 +129,78 @@ export function ExtensionDetailDialog({
           </div>
           {detail.subtitle ? <span>{detail.subtitle}</span> : null}
         </div>
-        <Button aria-label={t("关闭详情")} autoFocus onClick={() => dialogRef.current?.close()} size="icon" variant="ghost">
+        <Button aria-label={t("关闭详情")} onClick={onClose} size="icon" variant="ghost">
           <X aria-hidden="true" />
         </Button>
       </div>
       <p className="plugin-market-detail-description">{detail.description || t("暂无描述。")}</p>
       {images.length ? (
         <div className="ext-detail-previews">
-          {images.slice(0, 4).map((img, index) => (
+          {images.map((img, index) => (
             <button
               aria-label={tf("查看 {0} 预览图", [detail.name])}
               className="ext-detail-preview-item"
-              key={`${img}:${index}`}
-              onClick={() => {
-                if (onPreviewImages) {
-                  dialogRef.current?.close();
-                  onPreviewImages(detail.name, images);
-                }
-              }}
+              key={img}
+              onClick={() => setPreview({ images, index })}
               type="button"
             >
-              <img alt="" decoding="async" loading="lazy" referrerPolicy="no-referrer" src={img} />
+              <ExtensionPreviewImage src={img} />
             </button>
           ))}
         </div>
       ) : null}
-      <dl className="plugin-market-detail-metadata">
-        {detail.metadata.filter((item) => item.value !== null && item.value !== undefined && item.value !== "").map((item, index) => (
-          <div key={`${item.label}:${index}`}>
-            <dt>{item.label}</dt>
-            <dd>{item.value}</dd>
-          </div>
+      <div className="ext-detail-tabs" role="tablist" aria-labelledby={titleId}>
+        {tabs.map(({ id, title }, index) => (
+          <button
+            key={id}
+            id={`${titleId}-tab-${id}`}
+            type="button"
+            role="tab"
+            aria-selected={current === id}
+            aria-controls={`${titleId}-${id}`}
+            tabIndex={current === id ? 0 : -1}
+            onClick={() => select(id)}
+            onKeyDown={(event) => {
+              const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+              if (next === undefined) return;
+              event.preventDefault();
+              const target = tabs[(next + tabs.length) % tabs.length].id;
+              select(target);
+              document.getElementById(`${titleId}-tab-${target}`)?.focus();
+            }}
+          >{title}</button>
         ))}
-        {detail.tags?.length ? (
-          <div>
-            <dt>{t("标签")}</dt>
-            <dd className="plugin-market-tags">
-              {detail.tags.map((tag, index) => <Badge key={`${tag}:${index}`} variant="outline">{tag}</Badge>)}
-            </dd>
-          </div>
-        ) : null}
-      </dl>
-      {detail.actions ? <div className="plugin-market-detail-actions">{detail.actions}</div> : null}
-    </dialog>
+      </div>
+      {/* 设置和说明按需挂载，切换时保留草稿、iframe 和图片滚动位置。 */}
+      {tabs.map(({ id }) => (
+        <div key={id} role="tabpanel" className={`ext-detail-panel ext-detail-${id}`} aria-labelledby={`${titleId}-tab-${id}`} id={`${titleId}-${id}`} hidden={current !== id}>
+          {id === "info" ? (
+            <dl className="plugin-market-detail-metadata">
+              {detail.metadata.filter((item) => item.value !== null && item.value !== undefined && item.value !== "").map((item, index) => (
+                <div key={`${item.label}:${index}`}>
+                  <dt>{item.label}</dt>
+                  <dd>{item.value}</dd>
+                </div>
+              ))}
+              {detail.tags?.length ? (
+                <div>
+                  <dt>{t("标签")}</dt>
+                  <dd className="plugin-market-tags">
+                    {detail.tags.map((tag, index) => <Badge key={`${tag}:${index}`} variant="outline">{tag}</Badge>)}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+          ) : !visited.has(id) ? null : id === "readme" ? (
+            <ExtensionReadme source={detail.readme!} onPreview={(url) => setPreview({ images: [url], index: 0 })} />
+          ) : detail[id]}
+        </div>
+      ))}
+      {detail.actions && (current === "info" || current === "readme") ? <div className="plugin-market-detail-actions">{detail.actions}</div> : null}
+    </div>
+    </div>
+    {preview ? <ExtensionPreviewModal images={preview.images} initialIndex={preview.index} name={detail.name} onClose={() => setPreview(null)} /> : null}
+    </>
   );
 }
 
@@ -157,12 +221,10 @@ export function ExtensionCover({
   seed?: string;
 }) {
   const [imgStatus, setImgStatus] = useState<"loading" | "loaded" | "failed">("loading");
-  useEffect(() => { setImgStatus("loading"); }, [preview]);
   const palette = autoCoverPalette(seed || subtitle || name);
   const { eyebrow, slug } = formatAutoCoverLabels(subtitle || "", name);
   const watermark = (slug.replace(/^codexpp-?/i, "").trim()[0] || name.trim()[0] || "C").toUpperCase();
   const chips = tags.map((tag) => tag.trim()).filter((tag) => tag && tag.toLowerCase() !== "codexpp-extension").slice(0, 2);
-  const wantImage = Boolean(preview && imgStatus !== "failed");
   const hasImage = Boolean(preview && imgStatus === "loaded");
   return (
     <span aria-hidden="true" className="ext-cover-stage" data-has-image={hasImage || undefined}>
@@ -183,18 +245,8 @@ export function ExtensionCover({
           </span>
         </span>
       ) : null}
-      {wantImage ? (
-        <img
-          alt=""
-          className="ext-cover-img"
-          data-loading={!hasImage ? "true" : undefined}
-          decoding="async"
-          loading="lazy"
-          onError={() => setImgStatus("failed")}
-          onLoad={() => setImgStatus("loaded")}
-          referrerPolicy="no-referrer"
-          src={preview}
-        />
+      {preview && imgStatus !== "failed" ? (
+        <ExtensionPreviewImage className="ext-cover-img" loading={!hasImage} onStatus={setImgStatus} src={preview} />
       ) : null}
       {hasImage && badge ? <span className="ext-cover-float-badge">{badge}</span> : null}
     </span>
@@ -217,12 +269,15 @@ export function ExtensionCard({
   badges,
   meta,
   footMeta,
+  footVersion,
   status,
+  stateTone,
   description,
   tags = [],
   primary,
   link,
   menu,
+  busy,
   dimmed,
   onOpenUrl,
 }: {
@@ -240,9 +295,11 @@ export function ExtensionCard({
   badges?: ReactNode;
   /** 作者 · 版本 · 协议 · 更新时间等完整事实，放悬停提示里。 */
   meta?: string;
-  /** 底栏左侧精简元信息（建议 2 项短事实，避免出现截断尾巴）；未传时退回 meta。 */
+  /** 作者和版本分开排版，长作者名不挤掉版本。 */
   footMeta?: string;
+  footVersion?: string;
   status?: ExtensionCardStatus | null;
+  stateTone?: string;
   description?: string;
   tags?: string[];
   /** 安装 / 更新 / 开关 / 已安装状态图标或按钮。 */
@@ -251,6 +308,7 @@ export function ExtensionCard({
   link?: { url: string; text: string } | null;
   /** 审核、卸载等次要操作（MenuItem），进三点菜单。 */
   menu?: ReactNode;
+  busy?: boolean;
   dimmed?: boolean;
   onOpenUrl: (url: string) => void;
 }) {
@@ -259,20 +317,25 @@ export function ExtensionCard({
   const mainAction = onOpenDetail ?? onPreview ?? (link ? () => onOpenUrl(link.url) : undefined);
   const coverSub = subtitle || link?.text || meta || "";
   const footText = footMeta ?? meta ?? subtitle ?? "";
+  const version = footVersion?.replace(/^(?=\d)/, "v");
   const body = (
     <>
       <ExtensionCover
+        key={preview}
         badge={coverBadge}
         name={name}
         preview={preview}
-        seed={link?.text || subtitle || name}
+        seed={subtitle || link?.text || name}
         subtitle={coverSub}
         tags={tags}
       />
       <span className="ext-cover-body">
         <span className="ext-cover-head">
-          <span aria-hidden="true" className="ext-market-icon">
-            <ExtensionIcon name={name} src={icon} />
+          <span aria-hidden="true" className="ext-local-icon-shell">
+            <span className="ext-market-icon">
+              <ExtensionIcon name={name} src={icon} />
+            </span>
+            {stateTone ? <i className="ext-local-status-dot" data-tone={stateTone} /> : null}
           </span>
           <span className="ext-market-row-text">
             <span className="ext-market-row-title">
@@ -293,7 +356,7 @@ export function ExtensionCard({
     </>
   );
   return (
-    <div className="ext-market-row ext-row ext-cover-card" data-muted={dimmed || undefined}>
+    <div className={`ext-market-row ext-row ext-cover-card${stateTone ? " ext-local-row" : ""}`} data-muted={dimmed || undefined}>
       {mainAction ? (
         <button
           aria-label={onOpenDetail ? tf("查看拓展 {0} 的详情", [name]) : onPreview ? tf("查看 {0} 预览图", [name]) : name}
@@ -311,12 +374,13 @@ export function ExtensionCard({
       )}
       <div className="ext-market-row-controls">
         <span className="ext-cover-meta" title={hover || footText || undefined}>
-          {footText}
+          <span className="ext-cover-author">{footText}</span>
+          {version ? <span className="ext-cover-version">· {version}</span> : null}
         </span>
         <span className="ext-cover-actions">
           {primary}
           {link || menu || (preview && onPreview) ? (
-            <span className="ext-market-row-more">
+            <span className="ext-market-row-more" inert={busy}>
               <Menu label={tf("{0} 的更多操作", [name])}>
                 {preview && onPreview ? (
                   <MenuItem onClick={onPreview}>

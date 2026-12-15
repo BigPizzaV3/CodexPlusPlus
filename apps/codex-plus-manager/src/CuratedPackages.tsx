@@ -1,5 +1,5 @@
 import { Children, useEffect, useState, type ReactNode } from "react";
-import { BadgeCheck, Check, Copy, Download, ExternalLink, Loader2, Plus, ShieldAlert, ShieldCheck, Wand2 } from "lucide-react";
+import { BadgeCheck, Copy, Download, ExternalLink, Loader2, Plus, ShieldAlert, ShieldCheck, Wand2 } from "lucide-react";
 import { CxBadge, CxBanner } from "./cx-layout";
 import { MenuItem } from "./ManagementPages";
 import { InstallDialog, request, type Prepared } from "./CommunityExtensionsPanel";
@@ -7,11 +7,11 @@ import {
   ExtensionPreviewModal,
   ExtensionRemixDialog,
   extensionDeepLinkUrl,
-  extensionWebPlazaUrl,
   type RemixResult,
 } from "./ExtensionEcosystem";
 import { errorText } from "./lib/utils";
-import { ExtensionCard, ExtensionDetailDialog, githubAvatar, type ExtensionDetailInfo } from "./ExtensionCard";
+import { ExtensionCard, ExtensionDetailDialog, githubAvatar, useAvailableDetail, type ExtensionDetailInfo, type InstalledCards } from "./ExtensionCard";
+import { extensionImages } from "./extension-ecosystem-model";
 import { CurationReviewDialog, curationRequest, useCurationStatus, type CuratedUpdate } from "./ExtensionCuration";
 import { t, tf } from "./i18n";
 import { parseMarketTime, type ScriptMarketSort } from "./script-market-model";
@@ -50,6 +50,7 @@ export type BlockedInstall = { id: string; repo: string };
  * （仓库与提交由后端从清单里查），确认框与社区栏共用，只是说明文字换成「已审核」。
  */
 export function CuratedPackagesSection({
+  installedCards,
   packages,
   blockedInstalled,
   search,
@@ -70,6 +71,7 @@ export function CuratedPackagesSection({
   onInstalled,
   onOpenUrl,
 }: {
+  installedCards: InstalledCards;
   packages: CuratedPackage[];
   blockedInstalled: BlockedInstall[];
   search: string;
@@ -111,7 +113,7 @@ export function CuratedPackagesSection({
   const [reviewing, setReviewing] = useState("");
   const [previewTarget, setPreviewTarget] = useState<{ name: string; images: string[] } | null>(null);
   const [remixTarget, setRemixTarget] = useState<{ name: string; repo: string } | null>(null);
-  const [detailItem, setDetailItem] = useState<CuratedPackage | null>(null);
+  const [detailItem, setDetailItem] = useAvailableDetail(packages, installedCards);
 
   const copyShare = async (text: string, label: string) => {
     try {
@@ -182,47 +184,57 @@ export function CuratedPackagesSection({
 
   const row = (item: CuratedPackage) => {
     const update = updates[item.repo.toLowerCase()];
-    const status = item.localSource
-      ? { text: t("本机"), title: t("你在本机编写并发布的拓展，在「本地拓展」里管理") }
-      : item.updateAvailable
-      ? { text: t("可更新"), highlight: true }
-      : null;
+    const local = installedCards.find(item);
+    const canUpdate = item.updateAvailable && local?.package?.channel !== "local";
+    const coverBadge = item.official ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge> : <CxBadge>{t("精选")}</CxBadge>;
+    const menu = (
+      <>
+        <MenuItem onClick={() => void copyShare(extensionDeepLinkUrl(item.repo, { id: item.id, channel: item.channel }), t("一键安装链接"))}>
+          <span className="ext-row-menu-item"><Copy size={14} />{t("复制一键安装链接")}</span>
+        </MenuItem>
+        {!local ? (
+          <MenuItem onClick={() => setRemixTarget({ name: item.name, repo: item.repo })}>
+            <span className="ext-row-menu-item"><Wand2 size={14} />{t("用 AI 改造（Remix）")}</span>
+          </MenuItem>
+        ) : null}
+        {curation?.maintainer ? (
+          <MenuItem disabled={reviewing !== ""} onClick={() => setReviewing(item.repo)}>
+            <span className="ext-row-menu-item"><ShieldCheck size={14} />{update ? tf("审核更新 {0}", [update.latestTag ?? update.latestSha.slice(0, 7)]) : t("审核")}</span>
+          </MenuItem>
+        ) : null}
+      </>
+    );
+    if (local) return installedCards.render(local, {
+      listing: item, sha: item.sha, coverBadge, menu, busy: preparing === item.id,
+      maintenance: (
+        <MenuItem disabled={preparing !== ""} onClick={() => void prepare(item)}>
+          <span className="ext-row-menu-item"><Download size={14} />{canUpdate ? t("更新") : t("重新安装")}</span>
+        </MenuItem>
+      ),
+      status: canUpdate ? { text: t("可更新"), highlight: true } : null,
+      metadata: [
+        { label: t("锁定提交"), value: item.sha.slice(0, 7) },
+        { label: t("更新时间"), value: item.updatedAt?.slice(0, 10) },
+      ],
+    });
     const facts = [
       item.author || item.repo.split("/")[0],
       item.tag ?? `v${item.version}`,
       tf("锁定 {0}", [item.sha.slice(0, 7)]),
       item.updatedAt ? tf("更新于 {0}", [item.updatedAt.slice(0, 10)]) : "",
     ].filter(Boolean).join(" · ");
-    // 已是审核版本时右侧显示绿色对勾，和「Codex 插件」页一致；未安装是 +，可更新是下载图标。
-    const showInstall = !item.localSource && (!item.installed || item.updateAvailable);
-    const images = [item.preview, ...(item.screenshots ?? [])].filter((img, idx, arr): img is string => Boolean(img) && arr.indexOf(img) === idx);
+    const images = extensionImages(item);
     return (
       <ExtensionCard
-        coverBadge={item.official ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge> : <CxBadge>{t("精选")}</CxBadge>}
+        coverBadge={coverBadge}
         description={item.description}
-        footMeta={[item.author || item.repo.split("/")[0], item.tag ?? `v${item.version}`].filter(Boolean).join(" · ")}
+        footMeta={item.author || item.repo.split("/")[0]}
+        footVersion={item.tag ?? item.version}
         icon={item.icon || githubAvatar(item.repo)}
         key={item.id}
-        link={{ url: `https://github.com/${item.repo}`, text: item.repo }}
+        link={{ url: `https://github.com/${item.repo}`, text: t("GitHub 仓库") }}
         subtitle={item.repo}
-        menu={
-          <>
-            <MenuItem onClick={() => setRemixTarget({ name: item.name, repo: item.repo })}>
-              <span className="ext-row-menu-item"><Wand2 size={14} />{t("用 AI 改造（Remix）")}</span>
-            </MenuItem>
-            <MenuItem onClick={() => void copyShare(extensionWebPlazaUrl(item.repo), t("拓展广场分享链接"))}>
-              <span className="ext-row-menu-item"><Copy size={14} />{t("复制拓展广场链接")}</span>
-            </MenuItem>
-            <MenuItem onClick={() => void copyShare(extensionDeepLinkUrl(item.repo, { id: item.id, channel: item.channel }), t("一键安装链接"))}>
-              <span className="ext-row-menu-item"><Download size={14} />{t("复制一键安装链接")}</span>
-            </MenuItem>
-            {curation?.maintainer ? (
-              <MenuItem disabled={reviewing !== ""} onClick={() => setReviewing(item.repo)}>
-                <span className="ext-row-menu-item"><ShieldCheck size={14} />{update ? tf("审核更新 {0}", [update.latestTag ?? update.latestSha.slice(0, 7)]) : t("审核")}</span>
-              </MenuItem>
-            ) : null}
-          </>
-        }
+        menu={menu}
         meta={facts}
         name={item.name}
         onOpenDetail={() => setDetailItem(item)}
@@ -230,40 +242,30 @@ export function CuratedPackagesSection({
         onPreview={images.length ? () => setPreviewTarget({ name: item.name, images }) : undefined}
         preview={images[0]}
         primary={
-          showInstall ? (
             <button
-              aria-label={item.updateAvailable ? tf("更新 {0}", [item.name]) : tf("安装 {0}", [item.name])}
+              aria-label={tf("安装 {0}", [item.name])}
               className="cx-icon-button ext-market-row-action ext-install-pill"
-              data-variant={item.updateAvailable ? "update" : undefined}
               disabled={preparing !== ""}
               onClick={() => void prepare(item)}
-              title={item.updateAvailable ? t("更新") : t("安装")}
+              title={t("安装")}
               type="button"
             >
-              {preparing === item.id ? <Loader2 className="animate-spin" /> : item.updateAvailable ? <Download /> : <Plus />}
-              <span>{preparing === item.id ? t("准备中") : item.updateAvailable ? t("更新") : t("安装")}</span>
+              {preparing === item.id ? <Loader2 className="animate-spin" /> : <Plus />}
+              <span>{preparing === item.id ? t("准备中") : t("安装")}</span>
             </button>
-          ) : (
-            <span aria-label={t("已安装")} className="ext-market-row-action ext-market-row-installed ext-install-pill" title={item.installedVersion ? tf("已安装 {0}", [item.installedVersion]) : t("已安装")}>
-              <Check aria-hidden="true" />
-              <span>{t("已安装")}</span>
-            </span>
-          )
         }
-        status={status}
         tags={item.tags}
       />
     );
   };
 
-  const installedPackages = sortPackages(visible.filter((item) => item.installed || item.localSource)).sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable));
-  const availablePackages = sortPackages(visible.filter((item) => !item.installed && !item.localSource));
+  const installedPackages = sortPackages(visible.filter((item) => installedCards.find(item))).sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable));
+  const availablePackages = sortPackages(visible.filter((item) => !installedCards.find(item)));
   const scriptRows = Children.toArray(children);
   const installedCount = installedPackages.length + installedScripts.length + extraInstalled.length;
   const availableCount = availablePackages.length + scriptRows.length + extraAvailable.length;
   const detailInfo: ExtensionDetailInfo | null = detailItem ? (() => {
-    const images = [detailItem.preview, ...(detailItem.screenshots ?? [])].filter((img, idx, arr): img is string => Boolean(img) && arr.indexOf(img) === idx);
-    const showInstall = !detailItem.localSource && (!detailItem.installed || detailItem.updateAvailable);
+    const images = extensionImages(detailItem);
     const repoUrl = `https://github.com/${detailItem.repo}`;
     return {
       name: detailItem.name,
@@ -272,13 +274,15 @@ export function CuratedPackagesSection({
       badges: detailItem.official ? <CxBadge tone="ok"><BadgeCheck size={12} />{t("官方")}</CxBadge> : <CxBadge>{t("精选")}</CxBadge>,
       description: detailItem.description,
       images,
+      readme: { repo: detailItem.repo, sha: detailItem.sha },
       metadata: [
+        { label: t("状态"), value: t("未安装") },
+        { label: t("标识"), value: detailItem.id },
         { label: t("版本"), value: detailItem.tag ?? `v${detailItem.version}` },
         { label: t("锁定提交"), value: detailItem.sha.slice(0, 7) },
         { label: t("仓库"), value: <button className="ext-detail-repo-link" onClick={() => onOpenUrl(repoUrl)} type="button">{detailItem.repo}<ExternalLink size={12} /></button> },
         { label: t("更新时间"), value: detailItem.updatedAt ? detailItem.updatedAt.slice(0, 10) : "" },
         { label: t("审核状态"), value: detailItem.official ? t("Codex++ 官方拓展，安装的是审核过的版本。") : t("经 Codex++ 审核的精选拓展，安装的是审核过的那一版；作者之后的改动要再审核才会更新。") },
-        { label: t("已安装"), value: detailItem.localSource ? tf("本机源码 {0}", [detailItem.installedVersion]) : detailItem.installed ? (detailItem.installedVersion || detailItem.installedSha.slice(0, 7)) : "" },
       ],
       tags: detailItem.tags,
       actions: (
@@ -292,16 +296,14 @@ export function CuratedPackagesSection({
           <button className="cx-secondary" onClick={() => onOpenUrl(repoUrl)} type="button">
             <ExternalLink aria-hidden="true" />GitHub
           </button>
-          {showInstall ? (
             <button
               className="cx-primary"
               disabled={preparing !== ""}
               onClick={() => { const target = detailItem; setDetailItem(null); void prepare(target); }}
               type="button"
             >
-              <Download aria-hidden="true" />{detailItem.updateAvailable ? t("更新") : t("安装")}
+              <Download aria-hidden="true" />{t("安装")}
             </button>
-          ) : null}
         </>
       ),
     };
@@ -346,9 +348,8 @@ export function CuratedPackagesSection({
       <ExtensionDetailDialog
         detail={detailInfo}
         onClose={() => setDetailItem(null)}
-        onPreviewImages={(name, images) => setPreviewTarget({ name, images })}
       />
-      {prepared ? <InstallDialog onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
+      {prepared ? <InstallDialog initialEnabled={installedCards.find(prepared)?.enabled} onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
       {previewTarget ? <ExtensionPreviewModal images={previewTarget.images} name={previewTarget.name} onClose={() => setPreviewTarget(null)} /> : null}
       {remixTarget ? (
         <ExtensionRemixDialog

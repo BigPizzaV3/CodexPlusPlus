@@ -1249,9 +1249,9 @@ fn publish_check_for_conversation(creator: &ExtensionCreator, arguments: Value, 
     payload["nextStep"] = json!(if !report.errors.is_empty() {
         "请先修复 errors 列出的必填项或移除疑似密钥，再重新体检。"
     } else if !report.has_preview {
-        "已通过基础校验！建议调用 codexpp_extension_screenshot(saveAs: \"assets/preview.png\", setPreview: true) 自动生成封面图，再到 Codex++ 管理器「万物皆拓展 → 本地 → 更多操作 → 发布到 GitHub」一键发布。"
+        "已通过基础校验！建议调用 codexpp_extension_screenshot(saveAs: \"assets/preview.png\", setPreview: true) 自动生成封面图，再到 Codex 侧栏或 Codex++ 管理器「拓展 → 本地 → 更多操作 → 发布到 GitHub」发布。"
     } else {
-        "已准备就绪！请引导用户打开 Codex++ 管理器「万物皆拓展 → 本地 → 更多操作 → 发布到 GitHub」完成一键发布与分享。"
+        "已准备就绪！请引导用户在 Codex 侧栏或 Codex++ 管理器「拓展 → 本地 → 更多操作 → 发布到 GitHub」完成发布与分享。"
     });
     Ok(payload)
 }
@@ -1290,9 +1290,13 @@ fn summarize_items(inventory: &Value, only: Option<&str>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// 清单里的拓展配置交给模型前把 secret 项打码。
+/// 对话摘要不复制卡片上的图片数据，拓展配置里的 secret 项打码。
 fn mask_package_secrets(package: &Value) -> Value {
-    let mut package = package.clone();
+    let Some(fields) = package.as_object() else { return Value::Null };
+    let mut package = Value::Object(fields.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "preview" | "screenshots"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect());
     if package.get("config").is_some() {
         package["config"] = user_scripts::mask_secret_config(&package["configSchema"], &package["config"]);
     }

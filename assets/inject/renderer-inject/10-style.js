@@ -1194,14 +1194,8 @@
         color: var(--codex-plus-text-tertiary);
         font-size: 13px;
       }
-      .codex-plus-extensions-detail-section { margin-top: 16px; }
-      .codex-plus-extensions-detail-section-title {
-        margin-bottom: 6px;
-        font-weight: 600;
-        font-size: 13px;
-        color: var(--codex-plus-text);
-      }
       .codex-plus-extensions-detail-section ul {
+        list-style: disc;
         margin: 0;
         padding-left: 18px;
         color: var(--codex-plus-text-secondary);
@@ -2608,6 +2602,14 @@
         padding: 0;
         container: codex-plus-discovery / inline-size;
       }
+      [data-codex-plus-active-tab="extensions"] .codex-plus-discovery {
+        max-width: calc(var(--container-page-extra-wide, 1440px) - 96px);
+      }
+      @container codex-plus-discovery-page (min-width: 901px) {
+        .${codexPlusPageClass} .codex-plus-modal-content[data-codex-plus-active-tab="extensions"] .codex-plus-modal-body {
+          padding: 12px 48px 48px;
+        }
+      }
       .codex-plus-discovery-header {
         display: flex;
         align-items: flex-start;
@@ -2797,13 +2799,13 @@
       .codex-plus-extension-badge[data-tone="ok"] { background: color-mix(in srgb, var(--codex-plus-success, #10a37f) 14%, transparent); color: var(--codex-plus-success, #10a37f); }
       .codex-plus-extension-badge[data-tone="warn"] { background: color-mix(in srgb, var(--codex-plus-warning, #d97706) 16%, transparent); color: var(--codex-plus-warning, #d97706); }
       .codex-plus-extension-badge[data-tone="danger"] { background: color-mix(in srgb, var(--codex-plus-danger, #dc2626) 14%, transparent); color: var(--codex-plus-danger, #dc2626); }
-      .codex-plus-extension-card[data-dimmed="true"] { opacity: .6; }
       a.codex-plus-extension-card-select, span.codex-plus-extension-card-select { text-decoration: none; }
       span.codex-plus-extension-card-select { cursor: default; }
       .codex-plus-extensions-notice { margin-top: 12px; border-radius: 8px; padding: 8px 12px; background: var(--codex-plus-bg-hover); color: var(--codex-plus-text-secondary); font-size: 13px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
       .codex-plus-extensions-notice[data-tone="error"] { background: color-mix(in srgb, var(--codex-plus-danger, #dc2626) 12%, transparent); color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-extensions-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 12px; padding: 2px 0; background: transparent; border: 0; }
       .codex-plus-extensions-banner-text { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; color: var(--codex-plus-text-secondary); font-size: 12.5px; line-height: 18px; }
+      .codex-plus-extensions-banner:has(.codex-plus-extensions-banner-switch) .codex-plus-extensions-banner-text { flex-flow: row wrap; gap: 2px 8px; flex: 1; }
       .codex-plus-extensions-banner-text strong { color: var(--codex-plus-text); font-weight: 500; }
       .codex-plus-extensions-banner-switch { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 8px; color: var(--codex-plus-text-secondary); font-size: 12.5px; }
       .codex-plus-extensions-pane-meta { margin-top: 6px; color: var(--codex-plus-text-secondary); font-size: 12px; line-height: 16px; }
@@ -2846,17 +2848,11 @@
       .codex-plus-dsh-index summary { cursor: pointer; }
       .codex-plus-dsh-market { margin-top: 8px; }
       .codex-plus-discovery-section-title {
-        margin: 32px 0 16px;
+        margin: 20px 0 10px;
         color: var(--codex-plus-text);
         font-size: 16px;
         font-weight: 550;
         line-height: 24px;
-      }
-      .codex-plus-extensions-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
-        gap: 11px;
-        align-items: stretch;
       }
       .codex-plus-discovery .codex-plus-ad-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; }
       /*
@@ -2922,25 +2918,17 @@
       }
       .codex-plus-extensions-grid > .codex-plus-extensions-detail-empty,
       .codex-plus-discovery .codex-plus-ad-empty { grid-column: 1 / -1; }
-      .codex-plus-extension-card {
-        display: flex;
-        flex-direction: column;
-        min-width: 0;
-        height: 100%;
-        box-sizing: border-box;
-        border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border));
-        border-radius: var(--codex-plus-card-radius, 12px);
-        padding: 0;
-        overflow: hidden;
-        background: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary));
-        transition: border-color .16s ease, transform .16s ease, box-shadow .16s ease, background-color .16s ease;
+      ${codexPlusExtensionCardsCss}
+      .codex-plus-extension-menu:not(:popover-open) { display: none; }
+      .codex-plus-extension-menu {
+        position: fixed;
+        inset: auto;
+        margin: 0;
+        max-height: calc(100vh - 24px);
+        overflow: auto;
       }
-      .codex-plus-extension-card:hover {
-        border-color: color-mix(in srgb, var(--codex-plus-text) 22%, var(--codex-plus-settings-card-border, var(--codex-plus-border)));
-        transform: translateY(-2px);
-        box-shadow: var(--shadow-card, 0 10px 26px rgba(0, 0, 0, .18));
-      }
-      .codex-plus-extension-card-select {
+      .codex-plus-extension-menu .codex-plus-menu-item[data-danger="true"] { color: var(--codex-plus-danger); }
+      .codex-plus-dsh-plugin .codex-plus-extension-card-select {
         display: flex;
         flex: 1 1 auto;
         flex-direction: column;
@@ -2956,185 +2944,6 @@
         text-align: left;
         cursor: pointer;
       }
-      /* 方案 C 紧凑等高封面：16:7.2 比例，一屏可展示更多拓展（跟随 Codex 明暗与主题变量自适应） */
-      .codex-plus-extension-cover {
-        position: relative;
-        display: block;
-        width: 100%;
-        aspect-ratio: 16 / 7.2;
-        overflow: hidden;
-        border-bottom: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border));
-        background: var(--codex-plus-bg-hover);
-      }
-      .codex-plus-extension-cover-img {
-        position: absolute;
-        inset: 0;
-        z-index: 2;
-        display: block;
-        width: 100%;
-        height: 100%;
-        object-fit: cover;
-        transition: transform .24s ease;
-      }
-      .codex-plus-extension-card:hover .codex-plus-extension-cover-img { transform: scale(1.025); }
-      .codex-plus-extension-cover-float {
-        position: absolute;
-        top: 8px;
-        right: 8px;
-        z-index: 3;
-        display: inline-flex;
-        align-items: center;
-      }
-      .codex-plus-extension-cover-auto {
-        position: relative;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        width: 100%;
-        height: 100%;
-        box-sizing: border-box;
-        padding: 8px 10px;
-        overflow: hidden;
-        background:
-          radial-gradient(circle at 88% 16%, color-mix(in srgb, var(--codex-plus-cover-accent, #6366f1) 34%, transparent), transparent 58%),
-          radial-gradient(circle at 12% 92%, color-mix(in srgb, var(--codex-plus-cover-accent-2, #8b5cf6) 22%, transparent), transparent 55%),
-          linear-gradient(135deg,
-            color-mix(in srgb, var(--codex-plus-cover-accent, #6366f1) 20%, var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary))),
-            color-mix(in srgb, var(--codex-plus-cover-accent-2, #8b5cf6) 12%, var(--codex-plus-bg-primary, var(--codex-plus-bg-secondary))));
-      }
-      .codex-plus-extension-cover-auto::after {
-        content: "";
-        position: absolute;
-        inset: 0;
-        pointer-events: none;
-        opacity: .16;
-        background-image: radial-gradient(color-mix(in srgb, var(--codex-plus-text) 26%, transparent) 0.75px, transparent 0.75px);
-        background-size: 14px 14px;
-      }
-      /* 8 套色相充分拉开的调色盘 */
-      .codex-plus-extension-cover-auto[data-palette="0"] { --codex-plus-cover-accent: #6366f1; --codex-plus-cover-accent-2: #a855f7; }
-      .codex-plus-extension-cover-auto[data-palette="1"] { --codex-plus-cover-accent: #10b981; --codex-plus-cover-accent-2: #06b6d4; }
-      .codex-plus-extension-cover-auto[data-palette="2"] { --codex-plus-cover-accent: #f59e0b; --codex-plus-cover-accent-2: #ea580c; }
-      .codex-plus-extension-cover-auto[data-palette="3"] { --codex-plus-cover-accent: #f43f5e; --codex-plus-cover-accent-2: #fb923c; }
-      .codex-plus-extension-cover-auto[data-palette="4"] { --codex-plus-cover-accent: #0ea5e9; --codex-plus-cover-accent-2: #3b82f6; }
-      .codex-plus-extension-cover-auto[data-palette="5"] { --codex-plus-cover-accent: #d946ef; --codex-plus-cover-accent-2: #8b5cf6; }
-      .codex-plus-extension-cover-auto[data-palette="6"] { --codex-plus-cover-accent: #84cc16; --codex-plus-cover-accent-2: #10b981; }
-      .codex-plus-extension-cover-auto[data-palette="7"] { --codex-plus-cover-accent: #f97316; --codex-plus-cover-accent-2: #e11d48; }
-      .codex-plus-extension-cover-watermark {
-        position: absolute;
-        right: 6px;
-        bottom: -14px;
-        z-index: 0;
-        pointer-events: none;
-        user-select: none;
-        color: color-mix(in srgb, var(--codex-plus-text) 7%, transparent);
-        font-size: 62px;
-        font-weight: 800;
-        line-height: 1;
-        letter-spacing: -0.06em;
-        transform: rotate(-8deg);
-      }
-      .codex-plus-extension-cover-top,
-      .codex-plus-extension-cover-bottom { position: relative; z-index: 1; }
-      .codex-plus-extension-cover-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-      .codex-plus-extension-cover-eyebrow {
-        display: inline-flex;
-        align-items: center;
-        max-width: 58%;
-        overflow: hidden;
-        padding: 2px 8px;
-        border-radius: 999px;
-        border: 1px solid color-mix(in srgb, var(--codex-plus-text) 14%, transparent);
-        background: color-mix(in srgb, var(--codex-plus-bg-primary, transparent) 58%, transparent);
-        color: color-mix(in srgb, var(--codex-plus-text) 86%, transparent);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 11px;
-        line-height: 15px;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        backdrop-filter: blur(8px);
-      }
-      .codex-plus-extension-cover-pill {
-        display: inline-flex;
-        align-items: center;
-        height: 20px;
-        padding: 0 8px;
-        border-radius: 999px;
-        border: 1px solid color-mix(in srgb, var(--codex-plus-text) 18%, transparent);
-        background: color-mix(in srgb, var(--codex-plus-bg-primary, #101218) 78%, transparent);
-        color: var(--codex-plus-text);
-        font-size: 11px;
-        font-weight: 550;
-        line-height: 18px;
-        backdrop-filter: blur(10px);
-      }
-      .codex-plus-extension-cover-pill[data-tone="ok"] {
-        border-color: color-mix(in srgb, var(--codex-plus-success, #10a37f) 42%, transparent);
-        color: color-mix(in srgb, var(--codex-plus-success, #10a37f) 76%, var(--codex-plus-text));
-      }
-      .codex-plus-extension-cover-pill[data-tone="warn"] {
-        border-color: color-mix(in srgb, var(--codex-plus-warning, #d97706) 44%, transparent);
-        color: color-mix(in srgb, var(--codex-plus-warning, #d97706) 76%, var(--codex-plus-text));
-      }
-      .codex-plus-extension-cover-bottom { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-      .codex-plus-extension-cover-slug {
-        overflow: hidden;
-        color: var(--codex-plus-text);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 11.5px;
-        font-weight: 600;
-        line-height: 1.25;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .codex-plus-extension-cover-chips { display: flex; flex-wrap: nowrap; gap: 4px; overflow: hidden; }
-      .codex-plus-extension-cover-chip {
-        flex: none;
-        padding: 0 6px;
-        border-radius: 999px;
-        border: 1px solid color-mix(in srgb, var(--codex-plus-text) 12%, transparent);
-        background: color-mix(in srgb, var(--codex-plus-bg-primary, transparent) 46%, transparent);
-        color: var(--codex-plus-text-secondary);
-        font-size: 10px;
-        line-height: 15px;
-      }
-      .codex-plus-extension-card-body {
-        display: flex;
-        flex: 1 1 auto;
-        flex-direction: column;
-        gap: 5px;
-        min-width: 0;
-        padding: 8px 10px 7px;
-      }
-      .codex-plus-extension-card-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
-      .codex-plus-extension-card-icon {
-        display: inline-flex;
-        flex: 0 0 28px;
-        align-items: center;
-        justify-content: center;
-        width: 28px;
-        height: 28px;
-        overflow: hidden;
-        box-sizing: border-box;
-        border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border));
-        border-radius: 7px;
-        background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover));
-        color: var(--codex-plus-text-secondary);
-      }
-      .codex-plus-extension-card-icon svg { width: 15px; height: 15px; }
-      .codex-plus-extension-card-icon img { width: 28px; height: 28px; object-fit: cover; display: block; }
-      .codex-plus-extension-card-copy { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
-      .codex-plus-extension-card-title {
-        overflow: hidden;
-        color: var(--codex-plus-text);
-        font-size: 13px;
-        font-weight: 600;
-        line-height: 17px;
-        white-space: nowrap;
-        text-overflow: ellipsis;
-      }
-      .codex-plus-extension-card-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
-      .codex-plus-extension-card-heading .codex-plus-extension-card-title { max-width: 100%; min-width: 0; }
       /* 「官方」徽标：与管理器精选栏的绿色小标签同义。 */
       .codex-plus-extension-official {
         display: inline-flex;
@@ -3153,67 +2962,10 @@
       .codex-plus-discovery-icon-button[data-busy="true"] svg { animation: codex-plus-ext-install-spin 1s linear infinite; }
       @keyframes codex-plus-ext-install-spin { to { transform: rotate(360deg); } }
       .codex-plus-discovery-icon-button:disabled { cursor: default; opacity: .5; }
-      .codex-plus-extension-card-description {
-        display: -webkit-box;
-        overflow: hidden;
-        -webkit-box-orient: vertical;
-        -webkit-line-clamp: 2;
-        min-height: 32px;
-        color: var(--codex-plus-text-secondary);
-        font-size: 12px;
-        line-height: 16.5px;
-      }
-      .codex-plus-extension-card-actions {
-        display: flex;
-        flex: 0 0 auto;
-        align-items: center;
-        justify-content: flex-end;
-        gap: 6px;
-        padding: 6px 10px;
-        border-top: 1px solid var(--codex-plus-border-subtle, var(--codex-plus-border));
-        background: color-mix(in srgb, var(--codex-plus-bg-hover) 45%, transparent);
-      }
-      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-discovery-icon-button {
-        border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border));
-        border-radius: 999px;
-        background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover));
-        color: var(--codex-plus-text);
-        transition: background-color .14s ease, border-color .14s ease, color .14s ease;
-      }
-      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill {
-        flex: 0 1 auto;
-        width: auto;
-        min-width: 0;
-        height: 24px;
-        padding: 0 9px;
-        gap: 4px;
-        font-family: inherit;
-        font-size: 12px;
-        font-weight: 550;
-        line-height: 16px;
-        white-space: nowrap;
-      }
-      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill > span {
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill svg {
-        width: 13px;
-        height: 13px;
-        flex: none;
-      }
-      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill[data-variant="update"] {
-        border-color: color-mix(in srgb, var(--codex-plus-switch-on, #3485ff) 48%, transparent);
-        background: color-mix(in srgb, var(--codex-plus-switch-on, #3485ff) 14%, transparent);
-        color: var(--codex-plus-switch-on, #3485ff);
-      }
-      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-discovery-icon-button:hover:not(:disabled) {
-        border-color: var(--codex-plus-switch-on, #3485ff);
-        background: var(--codex-plus-switch-on, #3485ff);
-        color: #ffffff;
-      }
       /* dsh 插件在单列手风琴列表里保持横向紧凑行样式 */
       .codex-plus-extension-card.codex-plus-dsh-plugin {
+        display: flex;
+        min-width: 0;
         flex-direction: row;
         align-items: center;
         gap: 12px;
@@ -3224,6 +2976,14 @@
         padding: 10px 8px;
         background: transparent;
       }
+      .codex-plus-dsh-plugin[data-dimmed="true"] { opacity: .6; }
+      .codex-plus-dsh-plugin .codex-plus-extension-card-icon {
+        display: grid; place-items: center; flex: none; width: 28px; height: 28px;
+        border: 1px solid var(--codex-plus-border); border-radius: 7px; color: var(--codex-plus-text-secondary);
+      }
+      .codex-plus-dsh-plugin .codex-plus-extension-card-icon svg { width: 15px; height: 15px; }
+      .codex-plus-dsh-plugin .codex-plus-extension-card-copy { display: grid; min-width: 0; gap: 2px; }
+      .codex-plus-dsh-plugin .codex-plus-extension-card-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .codex-plus-extension-card.codex-plus-dsh-plugin:hover {
         transform: none;
         box-shadow: none;
@@ -3235,29 +2995,112 @@
         gap: 12px;
       }
       .codex-plus-extension-card.codex-plus-dsh-plugin .codex-plus-extension-card-description {
+        overflow: hidden;
+        color: var(--codex-plus-text-secondary);
+        font-size: 12px;
         display: block;
         min-height: 0;
         white-space: nowrap;
         text-overflow: ellipsis;
       }
       .codex-plus-extension-card.codex-plus-dsh-plugin .codex-plus-extension-card-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
         padding: 0;
         border-top: 0;
         background: transparent;
       }
-      .codex-plus-discovery .codex-plus-extensions-detail { max-width: 900px; margin: 0 auto; padding: 0 0 24px; }
+      .codex-plus-discovery .codex-plus-extensions-detail { margin: 0 auto; padding: 0 0 24px; }
+      .codex-plus-extensions-page > .codex-plus-discovery-header:has(+ .codex-plus-extensions-detail > .codex-plus-extensions-back) { display: none; }
       .codex-plus-discovery .codex-plus-extensions-detail-head { align-items: center; border-bottom: 0; gap: 20px; padding-bottom: 20px; }
       .codex-plus-discovery .codex-plus-extensions-detail-title { font-size: 26px; line-height: 34px; overflow-wrap: anywhere; }
       .codex-plus-discovery .codex-plus-extensions-detail-icon img { width: 40px; height: 40px; object-fit: contain; border-radius: 8px; }
       .codex-plus-discovery .codex-plus-extensions-detail-description { font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
       .codex-plus-discovery .codex-plus-extensions-detail-actions { flex-wrap: wrap; }
       .codex-plus-discovery .codex-plus-extensions-detail-actions a.codex-plus-extensions-detail-button { display: inline-flex; align-items: center; text-decoration: none; }
-      .codex-plus-extensions-detail-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin: 0 0 18px; }
-      .codex-plus-extensions-detail-shot { display: block; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-radius: 10px; background: var(--codex-plus-bg-hover); }
+      .codex-plus-extensions-detail-gallery { display: flex; gap: 10px; overflow-x: auto; margin: 0 0 18px; }
+      .codex-plus-extensions-detail-shot { display: block; flex: none; width: min(240px, 100%); padding: 0; cursor: zoom-in; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-radius: 8px; background: var(--codex-plus-bg-hover); }
       .codex-plus-extensions-detail-shot img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .2s ease; }
       .codex-plus-extensions-detail-shot:hover img { transform: scale(1.02); }
-      .codex-plus-community-safety-box { padding: 14px 16px; border: 1px solid var(--codex-plus-settings-card-border, var(--codex-plus-border)); border-radius: var(--codex-plus-card-radius, 12px); background: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary)); }
-      .codex-plus-community-safety-box h3 { margin: 0 0 6px; color: var(--codex-plus-text); font-size: 14px; font-weight: 600; }
+      dialog.codex-plus-extension-publish[open] {
+        box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size;
+        position: fixed; inset: 0; margin: auto; padding: 0; width: min(620px, calc(100vw / var(--codex-plus-zoom, 1) - 32px));
+        max-height: calc(100vh / var(--codex-plus-zoom, 1) - 32px); border: 1px solid var(--codex-plus-border); border-radius: 8px;
+        background: var(--codex-plus-bg-elevated); box-shadow: var(--shadow-dropdown-overlay, 0 16px 56px rgb(0 0 0 / 24%));
+        color: var(--codex-plus-text); font: inherit; font-size: 13px; line-height: 1.5; text-align: left; overflow-wrap: anywhere;
+      }
+      .codex-plus-extension-publish::backdrop { background: rgb(0 0 0 / 38%); }
+      .codex-plus-extension-publish :is(header, footer), .codex-plus-publish-package, .codex-plus-publish-line,
+      .codex-plus-publish-options, .codex-plus-publish-repo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .codex-plus-extension-publish :is(header, footer) { flex: none; padding: 12px 20px; justify-content: space-between; }
+      .codex-plus-extension-publish footer { justify-content: flex-end; border-top: 1px solid var(--codex-plus-border); }
+      .codex-plus-extension-publish :is(h2, p, ul, ol, dl, dd, fieldset) { margin: 0; }
+      .codex-plus-extension-publish h2 { font-size: 16px; font-weight: 600; }
+      .codex-plus-extension-publish section {
+        display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 6px 20px 20px;
+        overflow: auto; overscroll-behavior: contain; user-select: text;
+      }
+      .codex-plus-extension-publish :is(p, dt), .codex-plus-publish-package span, .codex-plus-publish-repo span { color: var(--codex-plus-text-secondary); }
+      .codex-plus-publish-package { justify-content: space-between; }
+      .codex-plus-extension-publish section > button { justify-self: start; max-width: 100%; }
+      .codex-plus-extension-publish dl {
+        display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+        padding: 10px 12px; border-radius: 6px; background: var(--codex-plus-bg-hover); font-size: 12px;
+      }
+      .codex-plus-extension-publish fieldset {
+        display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; gap: 12px;
+        min-width: 0; padding: 0; border: none;
+      }
+      .codex-plus-extension-publish input {
+        flex: 1 1 108px; min-width: 0; min-height: 32px; box-sizing: border-box; padding: 4px 9px;
+        border: 1px solid var(--codex-plus-control-border); border-radius: 6px;
+        background: var(--codex-plus-control-bg); color: var(--codex-plus-text); font: inherit;
+      }
+      .codex-plus-extension-publish input:read-only { color: var(--codex-plus-text-secondary); }
+      .codex-plus-publish-options { gap: 4px; }
+      .codex-plus-publish-options button {
+        min-height: 30px; padding: 4px 8px; border-radius: 6px; border: 1px solid transparent;
+        background: transparent; font: inherit; font-size: 12px; color: var(--codex-plus-text-secondary); cursor: pointer;
+      }
+      .codex-plus-publish-options button:is(:enabled:hover, [aria-pressed="true"]) { background: var(--codex-plus-bg-hover); color: var(--codex-plus-text); }
+      .codex-plus-publish-options button[aria-pressed="true"] { border-color: var(--codex-plus-control-border); font-weight: 600; }
+      .codex-plus-extension-publish :is(input, button):disabled { opacity: .5; cursor: default; }
+      .codex-plus-extension-publish :is([hidden], p:empty, [data-codex-publish-result]:empty) { display: none; }
+      .codex-plus-extension-publish :is(ul, ol) { padding-left: 18px; list-style: disc; }
+      .codex-plus-extension-publish [data-codex-publish-warnings] { color: var(--codex-plus-warning); }
+      .codex-plus-extension-publish :is([role="alert"], [data-ok="false"]) { color: var(--codex-plus-danger); }
+      .codex-plus-extension-publish [data-codex-publish-feedback], .codex-plus-extension-publish [data-ok="true"]::marker { color: var(--codex-plus-success); }
+      .codex-plus-extension-publish progress { display: block; width: 100%; height: 6px; }
+      .codex-plus-extension-publish summary { cursor: pointer; font-weight: 500; margin: 6px 0; }
+      .codex-plus-extension-publish pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 8px; font-size: 12px; }
+      @container (max-width: 480px) {
+        .codex-plus-extension-publish dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .codex-plus-extension-publish fieldset { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+      }
+      dialog.codex-plus-extension-preview {
+        position: fixed; inset: 0; margin: auto; padding: 0; border: none;
+        background: transparent; max-width: 94vw; max-height: 90vh;
+      }
+      .codex-plus-extension-preview::backdrop { background: rgb(0 0 0 / 78%); }
+      .codex-plus-extension-preview > img { display: block; width: 94vw; height: 90vh; object-fit: contain; color: white; text-align: center; }
+      .codex-plus-extension-preview > .codex-plus-discovery-icon-button {
+        position: fixed; top: 16px; right: 16px; width: 36px; height: 36px;
+        background: var(--codex-plus-bg-primary); color: var(--codex-plus-text); border-radius: 50%;
+      }
+      .codex-plus-extension-preview > button[data-preview-step] {
+        top: 50%; transform: translateY(-50%); width: 40px; height: 40px;
+        background: rgb(24 24 24 / 72%); color: white; border: 1px solid rgb(255 255 255 / 25%);
+      }
+      .codex-plus-extension-preview > button[data-preview-step]:hover { background: rgb(24 24 24 / 95%); }
+      .codex-plus-extension-preview > button[data-preview-step="-1"] { left: 16px; right: auto; }
+      .codex-plus-extension-preview > button[data-preview-step] svg { width: 20px; height: 20px; }
+      .codex-plus-extension-preview > button[data-preview-step="1"] svg { transform: rotate(180deg); }
+      .codex-plus-extension-preview > output {
+        position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); padding: 4px 12px;
+        border-radius: 14px; background: rgb(24 24 24 / 76%); color: white; font: 500 13px/20px system-ui;
+        font-variant-numeric: tabular-nums; pointer-events: none;
+      }
       .codex-plus-community-safety-box p { margin: 0 0 10px; color: var(--codex-plus-text-secondary); font-size: 13px; line-height: 1.5; }
       .codex-plus-community-risk-list { display: flex; flex-wrap: wrap; gap: 6px; }
       .codex-plus-discovery .codex-plus-extensions-detail-button { min-height: 32px; box-sizing: border-box; }
@@ -3272,7 +3115,6 @@
       }
       .codex-plus-discovery .codex-plus-extensions-detail-link a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); }
       /* 详情页签与两栏（对齐 VS Code 扩展详情）：左边细节 / 设置 / 功能，右边安装与市场信息。 */
-      .codex-plus-discovery .codex-plus-extensions-detail { max-width: 1120px; }
       .codex-plus-discovery .codex-plus-extensions-detail-heading .codex-plus-extensions-detail-description { margin-top: 6px; }
       .codex-plus-extensions-detail-gear { display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 0; }
       .codex-plus-extensions-detail-gear svg { width: 16px; height: 16px; }
@@ -3283,17 +3125,19 @@
       }
       .codex-plus-extensions-detail-tabs button:hover { color: var(--codex-plus-text); }
       .codex-plus-extensions-detail-tabs button[aria-selected="true"] { border-bottom-color: var(--codex-plus-switch-on, #3485ff); color: var(--codex-plus-text); }
-      .codex-plus-extensions-detail-columns { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 32px; padding-top: 20px; }
+      .codex-plus-extensions-detail-columns { display: grid; grid-template-columns: minmax(0, 1fr) clamp(268px, 28%, 336px); gap: 28px; padding-top: 20px; }
       .codex-plus-extensions-detail-main { min-width: 0; }
       .codex-plus-extensions-detail-tabpanel[hidden] { display: none !important; }
       .codex-plus-extensions-readme-hint { color: var(--codex-plus-text-tertiary); font-size: 13px; line-height: 20px; }
-      .codex-plus-extensions-detail-aside { min-width: 0; font-size: 12px; line-height: 18px; color: var(--codex-plus-text-secondary); }
-      .codex-plus-extensions-detail-aside section { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--codex-plus-border-subtle); }
-      .codex-plus-extensions-detail-aside section:last-child { border-bottom: 0; }
-      .codex-plus-extensions-detail-aside h3 { margin: 0 0 8px; color: var(--codex-plus-text); font-size: 13px; font-weight: 600; }
-      .codex-plus-extensions-detail-aside dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; }
-      .codex-plus-extensions-detail-aside dt { color: var(--codex-plus-text-tertiary); }
-      .codex-plus-extensions-detail-aside dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+      .codex-plus-extensions-detail-aside {
+        min-width: 0; padding-left: 24px; border-left: 1px solid var(--codex-plus-border-subtle); align-self: start;
+        font-size: 13px; line-height: 20px; color: var(--codex-plus-text); overflow-wrap: anywhere;
+      }
+      .codex-plus-extensions-detail-aside section + section { padding-top: 16px; margin-top: 16px; border-top: 1px solid var(--codex-plus-border-subtle); }
+      .codex-plus-extensions-detail-aside h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+      .codex-plus-extensions-detail-aside dl { display: grid; grid-template-columns: 32% minmax(0, 1fr); gap: 6px 12px; margin: 0; }
+      .codex-plus-extensions-detail-aside dt { color: var(--codex-plus-text-secondary); }
+      .codex-plus-extensions-detail-aside dd { margin: 0; font-variant-numeric: tabular-nums; user-select: text; }
       .codex-plus-extensions-aside-links { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
       .codex-plus-extensions-detail-aside a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }
       .codex-plus-extensions-detail-aside a:hover { text-decoration: underline; }
@@ -3320,37 +3164,6 @@
       .codex-plus-ext-config-status { min-height: 18px; padding-top: 8px; color: var(--codex-plus-text-tertiary); font-size: 12px; }
       .codex-plus-ext-config-status[data-kind="ok"] { color: var(--codex-plus-success); }
       .codex-plus-ext-config-status[data-kind="error"] { color: var(--codex-plus-danger); }
-      /* README 的 Markdown 正文。 */
-      .codex-plus-markdown { color: var(--codex-plus-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
-      .codex-plus-markdown > :first-child { margin-top: 0; }
-      .codex-plus-markdown h1, .codex-plus-markdown h2, .codex-plus-markdown h3, .codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { margin: 1.4em 0 .6em; font-weight: 600; line-height: 1.3; }
-      .codex-plus-markdown h1 { font-size: 24px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }
-      .codex-plus-markdown h2 { font-size: 19px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }
-      .codex-plus-markdown h3 { font-size: 16px; }
-      .codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { font-size: 14px; }
-      .codex-plus-markdown p, .codex-plus-markdown ul, .codex-plus-markdown ol, .codex-plus-markdown blockquote, .codex-plus-markdown pre, .codex-plus-markdown .codex-plus-markdown-table { margin: 0 0 12px; }
-      /* Codex 自己的样式把列表符号清掉了，这里补回。 */
-      .codex-plus-markdown ul, .codex-plus-markdown ol { padding-left: 22px; }
-      .codex-plus-markdown ul { list-style: disc; }
-      .codex-plus-markdown ul ul { list-style: circle; }
-      .codex-plus-markdown ol { list-style: decimal; }
-      .codex-plus-markdown li { display: list-item; }
-      .codex-plus-markdown li + li { margin-top: 2px; }
-      .codex-plus-markdown li > ul, .codex-plus-markdown li > ol { margin: 2px 0 0; }
-      .codex-plus-markdown li.codex-plus-markdown-task { list-style: none; margin-left: -20px; }
-      .codex-plus-markdown li.codex-plus-markdown-task input { margin: 0 6px 0 0; vertical-align: -1px; }
-      .codex-plus-markdown a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }
-      .codex-plus-markdown a:hover { text-decoration: underline; }
-      .codex-plus-markdown code { padding: 1px 5px; border-radius: 4px; background: var(--codex-plus-bg-hover); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }
-      .codex-plus-markdown pre { overflow: auto; padding: 12px 14px; border-radius: 8px; background: var(--codex-plus-bg-hover); line-height: 1.5; }
-      .codex-plus-markdown pre code { padding: 0; background: transparent; font-size: 12px; white-space: pre; }
-      .codex-plus-markdown blockquote { padding: 0 0 0 12px; border-left: 3px solid var(--codex-plus-border); color: var(--codex-plus-text-secondary); }
-      .codex-plus-markdown hr { height: 1px; margin: 20px 0; border: 0; background: var(--codex-plus-border-subtle); }
-      .codex-plus-markdown img { max-width: 100%; vertical-align: middle; }
-      .codex-plus-markdown .codex-plus-markdown-table { overflow-x: auto; }
-      .codex-plus-markdown table { border-collapse: collapse; font-size: 13px; }
-      .codex-plus-markdown th, .codex-plus-markdown td { padding: 6px 12px; border: 1px solid var(--codex-plus-border-subtle); }
-      .codex-plus-markdown th { background: var(--codex-plus-bg-hover); font-weight: 600; }
       .codex-plus-discovery .codex-plus-toggle { flex: 0 0 32px; width: 32px; height: 20px; min-height: 20px; box-sizing: border-box; padding: 2px; background: var(--codex-plus-switch-off, #3a3a3a); cursor: pointer; }
       .codex-plus-discovery .codex-plus-toggle span { width: 16px; height: 16px; background: var(--codex-plus-switch-thumb, #fff); }
       .codex-plus-discovery .codex-plus-toggle[data-enabled="true"] { background: var(--codex-plus-switch-on, #3485ff); }
@@ -3361,7 +3174,7 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        margin: 0 0 24px;
+        margin: 0 0 16px;
         border: 0;
         border-radius: 8px;
         padding: 4px 0;
@@ -3402,12 +3215,15 @@
       @container codex-plus-discovery-page (max-width: 900px) {
         .codex-plus-discovery-header { flex-wrap: wrap; gap: 20px; }
         .codex-plus-discovery-toolbar { flex-basis: 100%; }
-        .codex-plus-discovery .codex-plus-extensions-detail-head { flex-wrap: wrap; }
-        .codex-plus-discovery .codex-plus-extensions-detail-actions { flex-basis: 100%; }
+      }
+      @container codex-plus-discovery (max-width: 700px) {
+        .codex-plus-discovery .codex-plus-extensions-detail-head { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; }
+        .codex-plus-discovery .codex-plus-extensions-detail-actions { grid-column: 1 / -1; }
+        .codex-plus-discovery .codex-plus-extensions-detail-actions:empty { display: none; }
         .codex-plus-extensions-detail-columns { grid-template-columns: minmax(0, 1fr); }
+        .codex-plus-extensions-detail-aside { padding: 20px 0 0; border-left: 0; border-top: 1px solid var(--codex-plus-border-subtle); }
       }
       @container codex-plus-discovery (max-width: 600px) {
-        .codex-plus-extensions-grid,
         .codex-plus-discovery .codex-plus-ad-list { grid-template-columns: minmax(0, 1fr); }
       }
       @container codex-plus-discovery-page (max-width: 700px) {

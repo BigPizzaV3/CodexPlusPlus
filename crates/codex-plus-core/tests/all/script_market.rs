@@ -152,6 +152,7 @@ fn curated_packages_blocked_list_and_official_owner_check() {
             { "id": "old-script", "name": "老脚本", "version": "1.0.0", "script_url": "https://example.com/a.js" },
             { "kind": "package", "id": "word-count", "name": "字数统计", "repo": "BigPizzaV3/codexpp-word-count", "tag": "v1.0.0", "sha": sha, "official": true },
             { "kind": "package", "id": "fake-official", "name": "假官方", "repo": "mallory/codexpp-fake", "sha": sha, "official": true },
+            { "kind": "package", "id": "../invalid", "repo": "mallory/invalid", "sha": sha },
             { "kind": "package", "id": "bad-sha", "name": "坏 sha", "repo": "alice/x", "sha": "main" },
         ],
         "packages": [{ "id": "notes", "name": "便签", "repo": "alice/codexpp-notes", "sha": sha.to_uppercase() }],

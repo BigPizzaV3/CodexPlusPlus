@@ -1,0 +1,329 @@
+/* 两个宿主共用布局；颜色随各自的明暗主题。 */
+:root .shell .ext-market-grid {
+  --ext-fg: hsl(var(--foreground));
+  --ext-sub: hsl(var(--muted-foreground));
+  --ext-bg: hsl(var(--card));
+  --ext-line: hsl(var(--border));
+  --ext-accent: hsl(var(--primary));
+  --ext-ok: hsl(var(--status-success));
+  --ext-warn: hsl(var(--status-warning));
+  --ext-danger: hsl(var(--status-error));
+}
+.codex-plus-extensions-grid {
+  --ext-fg: var(--codex-plus-text);
+  --ext-sub: var(--codex-plus-text-secondary);
+  --ext-bg: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary));
+  --ext-line: var(--codex-plus-settings-card-border, var(--codex-plus-border));
+  --ext-accent: var(--codex-plus-switch-on);
+  --ext-ok: var(--codex-plus-success);
+  --ext-warn: var(--codex-plus-warning);
+  --ext-danger: var(--codex-plus-danger);
+}
+:is(:root .shell .ext-market-grid, .codex-plus-extensions-grid) {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(224px, 100%), 1fr));
+  gap: 10px 12px;
+  min-width: 0;
+  align-items: stretch;
+}
+:is(:root .shell .ext-cover-card, .codex-plus-extension-card:not(.codex-plus-dsh-plugin)) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--ext-line);
+  border-radius: 8px;
+  color: var(--ext-fg);
+  background: var(--ext-bg);
+  font: 400 13px/18px "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  letter-spacing: 0;
+  transition: border-color .15s ease, box-shadow .15s ease;
+
+  &:hover, &:focus-within {
+    border-color: color-mix(in srgb, var(--ext-fg) 20%, var(--ext-line));
+    box-shadow: 0 2px 8px rgb(0 0 0 / 7%);
+  }
+  & :is(.ext-market-row-main, .codex-plus-extension-card-select) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    min-width: 0;
+    padding: 0;
+    text-align: start;
+    text-decoration: none;
+    border-radius: 7px 7px 0 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    letter-spacing: 0;
+    color: inherit;
+  }
+  & :is(button, a):not(:disabled) { cursor: pointer; }
+  & :is(button, a):focus-visible { outline: 2px solid var(--ext-accent); outline-offset: -2px; }
+  &[data-muted="true"] .ext-market-row-main,
+  &[data-dimmed="true"] .codex-plus-extension-card-select { opacity: .68; }
+
+  & :is(.ext-cover-stage, .codex-plus-extension-cover) {
+    position: relative;
+    display: block;
+    flex: none;
+    overflow: hidden;
+    border-radius: 7px 7px 0 0;
+    width: 100%;
+    aspect-ratio: 5 / 2;
+    min-height: 78px;
+    max-height: 90px;
+    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));
+  }
+  & :is(.ext-cover-img, .codex-plus-extension-cover-img) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  & .codex-plus-extension-cover[data-has-image="true"] .codex-plus-extension-cover-auto { display: none; }
+  & :is(.ext-cover-float-badge, .codex-plus-extension-cover-float) {
+    position: absolute;
+    top: 8px;
+    right: 12px;
+  }
+  & :is(.ext-cover-auto, .codex-plus-extension-cover-auto) {
+    --ink: #6f64cb;
+    &[data-palette="1"] { --ink: #008879; }
+    &[data-palette="2"] { --ink: #b87916; }
+    &[data-palette="3"] { --ink: #d4516f; }
+    &[data-palette="4"] { --ink: #227dcc; }
+    &[data-palette="5"] { --ink: #a0569e; }
+    &[data-palette="6"] { --ink: #519049; }
+    &[data-palette="7"] { --ink: #c3592f; }
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 3px;
+    padding: 8px 12px;
+    color: color-mix(in srgb, var(--ink) 33%, var(--ext-fg));
+    background: linear-gradient(120deg, color-mix(in srgb, var(--ink) 12%, var(--ext-bg)), color-mix(in srgb, var(--ink) 27%, var(--ext-bg)));
+  }
+  & :is(.ext-cover-watermark, .codex-plus-extension-cover-watermark) {
+    position: absolute;
+    bottom: -16px;
+    right: -4px;
+    color: var(--ink);
+    opacity: .16;
+    font: 800 86px/1 "Segoe UI", system-ui, sans-serif;
+  }
+  & :is(.ext-cover-auto-top, .codex-plus-extension-cover-top) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  & :is(.ext-cover-auto-bottom, .codex-plus-extension-cover-bottom) { position: relative; }
+  & :is(.ext-cover-eyebrow, .codex-plus-extension-cover-eyebrow, .ext-cover-slug, .codex-plus-extension-cover-slug, .ext-cover-chip, .codex-plus-extension-cover-chip) {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    line-height: 16px;
+  }
+  & :is(.ext-cover-slug, .codex-plus-extension-cover-slug) { font-size: 15px; line-height: 20px; font-weight: 650; }
+  & :is(.ext-cover-chips, .codex-plus-extension-cover-chips) { display: flex; gap: 8px; margin-top: 1px; }
+  & :is(.ext-cover-auto-badge .cx-badge, .ext-cover-float-badge .cx-badge, .codex-plus-extension-cover-pill) {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 7px;
+    height: 20px;
+    border: 0;
+    border-radius: 5px;
+    color: var(--ext-fg);
+    background: color-mix(in srgb, var(--ext-bg) 94%, transparent);
+    font-size: 11px;
+    font-weight: 550;
+    white-space: nowrap;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 8%);
+  }
+  & :is(.ext-cover-body, .codex-plus-extension-card-body) {
+    display: grid;
+    grid-template-rows: 38px 36px;
+    gap: 4px;
+    padding: 8px 12px;
+    min-width: 0;
+  }
+  & :is(.ext-cover-head, .codex-plus-extension-card-head) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  & :is(.ext-local-icon-shell, .ext-market-icon, .codex-plus-extension-card-icon) {
+    position: relative;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    box-sizing: border-box;
+  }
+  & .ext-local-status-dot {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    box-sizing: border-box;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 2px solid var(--ext-bg);
+    background: color-mix(in srgb, var(--ext-sub) 55%, transparent);
+    &[data-tone="ok"] { background: var(--ext-ok); }
+    &[data-tone="warn"] { background: var(--ext-warn); }
+    &[data-tone="danger"] { background: var(--ext-danger); }
+  }
+  & :is(.ext-market-icon, .codex-plus-extension-card-icon) {
+    overflow: hidden;
+    border: 1px solid var(--ext-line);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));
+    color: var(--ext-sub);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  & :is(.ext-market-icon img.ext-row-avatar, .codex-plus-extension-card-icon img):not([data-loading="true"]) {
+    display: block;
+    width: 30px;
+    height: 30px;
+    object-fit: cover;
+  }
+  & .codex-plus-extension-card-icon svg { width: 20px; height: 20px; }
+  & :is(.ext-market-row-text, .codex-plus-extension-card-copy) {
+    display: grid;
+    min-width: 0;
+    gap: 1px;
+  }
+  & :is(.ext-market-row-title, .codex-plus-extension-card-heading) { min-width: 0; }
+  & :is(.ext-market-row-title strong, .codex-plus-extension-card-title) {
+    display: block;
+    color: var(--ext-fg);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 14px;
+    line-height: 19px;
+    font-weight: 600;
+    letter-spacing: 0;
+  }
+  & :is(.ext-market-row-badges, .codex-plus-extension-card-badges) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    overflow: hidden;
+    max-height: 18px;
+    font-size: 11px;
+    line-height: 17px;
+    color: var(--ext-sub);
+  }
+  & :is(.ext-market-row-description, .codex-plus-extension-card-description) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font: inherit;
+    color: var(--ext-sub);
+  }
+  & :is(.ext-market-row-controls, .codex-plus-extension-card-actions) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    height: 40px;
+    box-sizing: border-box;
+    padding: 0 6px 0 12px;
+    border-top: 1px solid color-mix(in srgb, var(--ext-line) 75%, transparent);
+    color: var(--ext-sub);
+  }
+  & :is(.ext-cover-meta, .codex-plus-extension-card-meta) {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    &:has(span) { display: flex; gap: 4px; }
+    &, & > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    & > span + span { flex: none; max-width: 64%; }
+  }
+  & :is(.ext-cover-actions, .codex-plus-extension-card-buttons, .ext-market-row-more) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  & .toggle-switch-visual { width: 32px; height: 20px; }
+  & .toggle-switch-thumb { top: 2px; left: 2px; }
+  & .relay-bare-switch > input:checked ~ .toggle-switch-visual .toggle-switch-thumb { transform: translateX(12px); }
+  & .codex-plus-toggle[data-enabled="true"] { background: var(--ext-ok); }
+  & :is(.mg-icon-button, .cx-icon-button, .codex-plus-discovery-icon-button, .ext-install-pill) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: none;
+    color: var(--ext-sub);
+    & svg { width: 16px; height: 16px; }
+    &:is(.ext-install-pill, .codex-plus-install-pill) {
+      width: auto;
+      padding: 0 10px;
+      gap: 4px;
+      color: var(--ext-fg);
+      border-radius: 14px;
+      border: 1px solid var(--ext-line);
+      font: 550 12px/18px "Segoe UI", system-ui, sans-serif;
+      & svg { width: 14px; height: 14px; }
+    }
+    &:is(button):hover:not(:disabled), &[aria-expanded="true"] {
+      color: var(--ext-fg);
+      background: color-mix(in srgb, var(--ext-fg) 8%, transparent);
+    }
+  }
+}
+
+/* README 的 Markdown 正文。 */
+.codex-plus-markdown { color: var(--codex-plus-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.codex-plus-markdown > :first-child { margin-top: 0; }
+.codex-plus-markdown h1, .codex-plus-markdown h2, .codex-plus-markdown h3, .codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { margin: 1.4em 0 .6em; font-weight: 600; line-height: 1.3; }
+.codex-plus-markdown h1 { font-size: 24px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }
+.codex-plus-markdown h2 { font-size: 19px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }
+.codex-plus-markdown h3 { font-size: 16px; }
+.codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { font-size: 14px; }
+.codex-plus-markdown p, .codex-plus-markdown ul, .codex-plus-markdown ol, .codex-plus-markdown blockquote, .codex-plus-markdown pre, .codex-plus-markdown .codex-plus-markdown-table { margin: 0 0 12px; }
+/* Codex 自己的样式把列表符号清掉了，这里补回。 */
+.codex-plus-markdown ul, .codex-plus-markdown ol { padding-left: 22px; }
+.codex-plus-markdown ul { list-style: disc; }
+.codex-plus-markdown ul ul { list-style: circle; }
+.codex-plus-markdown ol { list-style: decimal; }
+.codex-plus-markdown li { display: list-item; }
+.codex-plus-markdown li + li { margin-top: 2px; }
+.codex-plus-markdown li > ul, .codex-plus-markdown li > ol { margin: 2px 0 0; }
+.codex-plus-markdown li.codex-plus-markdown-task { list-style: none; margin-left: -20px; }
+.codex-plus-markdown li.codex-plus-markdown-task input { margin: 0 6px 0 0; vertical-align: -1px; }
+.codex-plus-markdown a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }
+.codex-plus-markdown a:hover { text-decoration: underline; }
+.codex-plus-markdown code { padding: 1px 5px; border-radius: 4px; background: var(--codex-plus-bg-hover); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }
+.codex-plus-markdown pre { overflow: auto; padding: 12px 14px; border-radius: 8px; background: var(--codex-plus-bg-hover); line-height: 1.5; }
+.codex-plus-markdown pre code { padding: 0; background: transparent; font-size: 12px; white-space: pre; }
+.codex-plus-markdown blockquote { padding: 0 0 0 12px; border-left: 3px solid var(--codex-plus-border); color: var(--codex-plus-text-secondary); }
+.codex-plus-markdown hr { height: 1px; margin: 20px 0; border: 0; background: var(--codex-plus-border-subtle); }
+.codex-plus-markdown img { max-width: 100%; vertical-align: middle; }
+.codex-plus-markdown .codex-plus-markdown-table { overflow-x: auto; }
+.codex-plus-markdown table { border-collapse: collapse; font-size: 13px; }
+.codex-plus-markdown th, .codex-plus-markdown td { padding: 6px 12px; border: 1px solid var(--codex-plus-border-subtle); }
+.codex-plus-markdown th { background: var(--codex-plus-bg-hover); font-weight: 600; }

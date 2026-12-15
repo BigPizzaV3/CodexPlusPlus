@@ -20,6 +20,20 @@ pub const EXTENSION_API_VERSION: u64 = 1;
 /// 拓展包的清单文件名。目录里有它，目录才被当成拓展包。
 pub const EXTENSION_MANIFEST_FILE: &str = "codexpp.json";
 
+// 只通知管理器重新读取，配置值和运行时对象不经过跨进程事件。
+static USER_SCRIPTS_CHANGED: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn on_user_scripts_changed(listener: impl Fn(bool) + Send + Sync + 'static) {
+    assert!(USER_SCRIPTS_CHANGED.set(Box::new(listener)).is_ok());
+}
+
+pub fn notify_user_scripts_changed(published_changed: bool) {
+    if let Some(listener) = USER_SCRIPTS_CHANGED.get() {
+        listener(published_changed);
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("用户脚本热重载请求超时，执行结果尚未确认，请检查实际效果后再操作。")]
 pub struct ReloadOutcomeUnknown;
@@ -45,6 +59,14 @@ pub async fn reload_live_scripts(
         .as_deref()
         .context("Codex renderer has no WebSocket URL")?;
     reload_scripts_at(websocket, manager).await
+}
+
+pub async fn notify_live_publication(debug_port: u16) -> anyhow::Result<()> {
+    let targets = crate::cdp::list_targets(debug_port).await?;
+    let target = live_runtime_target(&targets)?;
+    let websocket = target.web_socket_debugger_url.as_deref().context("Codex renderer has no WebSocket URL")?;
+    crate::bridge::evaluate_script(websocket, "window.__codexPlusUserScripts?.publishedChanged?.()").await?;
+    Ok(())
 }
 
 /// 拓展配置改了以后先试着原地生效：页面里这个拓展的所有实例都用 `ctx.onConfigUpdate` 接住新配置时返回 `"applied"`，
@@ -575,6 +597,10 @@ impl UserScriptManager {
         self.delete_user_script_with_trash(key, &default_extension_trash_dir())
     }
 
+    fn community_store(&self) -> crate::extension_discovery::CommunityStore {
+        crate::extension_discovery::CommunityStore::new(self.user_dir.parent().unwrap_or(&self.user_dir))
+    }
+
     /// 同 [`Self::delete_user_script`]，拓展包（文件夹）移进 `trash_dir`。测试用它指定临时废纸篓。
     pub fn delete_user_script_with_trash(
         &self,
@@ -627,6 +653,10 @@ impl UserScriptManager {
         config.claude_scripts.remove(key);
         config.market.remove(key);
         self.save_config_unlocked(&config)?;
+        if !file_name.ends_with(".js") {
+            // 同名目录以后可能是另一个本地项目，不能继承已删除包的仓库和版本。
+            self.community_store().forget_install(file_name)?;
+        }
         Ok(config)
     }
 
@@ -729,7 +759,7 @@ impl UserScriptManager {
                     .assets
                     .iter()
                     .filter(|(relative, _)| markdown.contains(relative.as_str()))
-                    .map(|(relative, url)| (relative.clone(), Value::String(url.clone())))
+                    .map(|(relative, asset)| (relative.clone(), Value::String(asset.url.clone())))
                     .collect::<Map<String, Value>>()
             })
             .unwrap_or_default();
@@ -811,8 +841,29 @@ impl UserScriptManager {
         package
             .assets
             .get(&format!("assets/{normalized}"))
-            .cloned()
+            .map(|asset| asset.url.clone())
             .with_context(|| format!("拓展包里没有资源 {path}"))
+    }
+
+    /// 只允许读取当前清单登记的预览图，不接受调用方传入任意文件路径。
+    pub fn extension_preview(&self, src: &str) -> anyhow::Result<String> {
+        let (key, revision) = src.strip_prefix("codexpp-preview:").and_then(|s| s.rsplit_once(':'))
+            .context("预览图引用无效")?;
+        let (source, name) = key.split_once(':').context("拓展来源无效")?;
+        let directory = match source {
+            "user" => &self.user_dir,
+            "builtin" => &self.builtin_dir,
+            crate::bundled_extensions::BUNDLED_SOURCE => self.bundled_dir.as_ref().context("未配置随附拓展目录")?,
+            _ => anyhow::bail!("拓展来源无效"),
+        };
+        if std::path::Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) || name.contains(['\\', '/', ':']) {
+            anyhow::bail!("拓展目录名无效");
+        }
+        let package = load_extension_package(&directory.join(name));
+        package.previews.iter().filter_map(|path| package.image_asset(path))
+            .find(|asset| asset.revision == revision)
+            .map(|asset| asset.url.clone())
+            .context("预览图已更改或不存在")
     }
 
     pub fn set_extension_config(&self, key: &str, values: &Map<String, Value>) -> anyhow::Result<Value> {
@@ -1727,6 +1778,7 @@ impl UserScriptManager {
   const mode = window.__codexPlusUserScripts.prepareReload();
   if (mode === "page") return JSON.stringify({{ mode }});
   {bundle}
+  window.__codexPlusUserScripts.inventoryChanged?.();
   return JSON.stringify({{ mode, scripts: window.__codexPlusUserScripts.scripts }});
 }})()"#
         ))
@@ -1740,6 +1792,7 @@ impl UserScriptManager {
         let runtime_scripts = runtime_status
             .and_then(|value| value.get("scripts").or(Some(value)))
             .and_then(Value::as_object);
+        let installs = crate::extension_discovery::installed_records(&self.community_store(), self);
         Ok(self
             .scan_script_files(config)?
             .into_iter()
@@ -1777,7 +1830,11 @@ impl UserScriptManager {
                     "name": script.name,
                     "source": script.source,
                     "kind": if script.package.is_some() { "package" } else { "script" },
-                    "package": script.package.as_ref().map(|package| package.summary()),
+                    "package": script.package.as_ref().map(|package| {
+                        let installed = installs.get(&package.id)
+                            .filter(|_| script.key == extension_package_key(&package.id));
+                        package.summary(&script.key, installed)
+                    }),
                     "enabled": script.enabled,
                     "claude_enabled": script.package.as_ref()
                         .filter(|package| package.claude_desktop.is_some())
@@ -1931,7 +1988,10 @@ struct ExtensionPackage {
     name: Option<String>,
     version: String,
     description: String,
-    /// 图标（codexpp.json 的 `icon`）：包内 `assets/` 下的图片，或 https 地址。见 [`ExtensionPackage::icon_url`]。
+    author: String,
+    repo: Option<String>,
+    previews: Vec<String>,
+    /// 图标（codexpp.json 的 `icon`）：包内 `assets/` 下的图片，或 https 地址。
     icon: Option<String>,
     engine: u64,
     routes: Vec<String>,
@@ -1965,7 +2025,7 @@ struct ExtensionPackage {
     /// 包内 `locale/<语言>.json`：语言 id → 词条（`meta.title` / `meta.description` 是本地化的名称与描述）。
     locales: std::collections::BTreeMap<String, Value>,
     /// 包内 `assets/` 的资源：包内路径 → data URL，交给页面的 `ctx.asset(path)`。
-    assets: std::collections::BTreeMap<String, String>,
+    assets: BTreeMap<String, Arc<AssetCacheEntry>>,
     /// 超出大小上限而没有下发的资源。
     skipped_assets: Vec<String>,
     /// 技能、子 agent、外部 MCP 服务器、全局指令（同步进 Codex home）。
@@ -1995,7 +2055,7 @@ pub use claude_local::extensions::config::{
 };
 
 /// README 最多读这么多字节，超出的截断（页面上提示）。
-const EXTENSION_README_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const EXTENSION_README_MAX_BYTES: usize = 512 * 1024;
 /// 按这个顺序找 README（不分大小写）：中文版优先，其次通用版。
 const EXTENSION_README_NAMES: &[&str] = &["readme.zh-cn.md", "readme.zh.md", "readme.md", "readme.markdown", "readme"];
 
@@ -2307,27 +2367,46 @@ pub const EXTENSION_HOOK_EVENTS: &[&str] = &[
 pub const EXTENSION_HOOK_MAX_TIMEOUT_SECS: u64 = 100;
 
 impl ExtensionPackage {
-    /// 页面能直接用的图标地址：https 地址原样给；包内路径（写不写 `assets/` 前缀都认）换成 `assets/` 里那张图的 data URL。
-    /// 找不到、不是图片、超出资源大小上限都当没有图标，界面回退默认字形。
-    fn icon_url(&self) -> Option<String> {
-        let icon = self.icon.as_deref()?;
-        if icon.starts_with("https://") {
-            return Some(icon.to_string());
-        }
-        let normalized = icon.trim_start_matches("./");
-        let normalized = normalized.strip_prefix("assets/").unwrap_or(normalized);
-        self.assets
-            .get(&format!("assets/{normalized}"))
-            .filter(|url| url.starts_with("data:image/"))
-            .cloned()
+    /// 仅返回包内缓存的图片，路径可省略 `assets/` 前缀。
+    fn image_asset(&self, path: &str) -> Option<&AssetCacheEntry> {
+        let normalized = path.trim_start_matches("./");
+        self.assets.get(normalized).or_else(|| self.assets.get(&format!("assets/{normalized}")))
+            .filter(|asset| asset.url.starts_with("data:image/")).map(Arc::as_ref)
     }
 
-    fn summary(&self) -> Value {
+    fn summary(&self, key: &str, installed: Option<&crate::extension_discovery::InstallRecord>) -> Value {
+        let repo = self.repo.as_deref().or_else(|| installed.map(|r| r.repo.as_str())).unwrap_or_default();
+        let channel = installed.filter(|r| r.matches(repo, &self.version))
+            .map_or(crate::extension_discovery::CHANNEL_LOCAL, |r| r.channel.as_str());
+        let icon = self.icon.as_deref().and_then(|value| {
+            if value.starts_with("https://") { Some(value) } else { self.image_asset(value).map(|asset| asset.url.as_str()) }
+        });
+        // 清单会随设置和开关变化反复下发，只给出本地引用；仓库里的 docs/ 等路径只给地址。
+        let mut images = Vec::new();
+        for path in &self.previews {
+            let url = if let Some(asset) = self.image_asset(path) {
+                format!("codexpp-preview:{key}:{}", asset.revision)
+            } else if !repo.is_empty() {
+                crate::extension_discovery::resolve_github_asset_url(path, "https://raw.githubusercontent.com", repo, "HEAD")
+            } else if path.starts_with("https://") {
+                path.clone()
+            } else {
+                continue;
+            };
+            if !url.is_empty() && !images.contains(&url) {
+                images.push(url);
+            }
+        }
         json!({
             "id": self.id,
             "version": self.version,
             "description": self.description,
-            "icon": self.icon_url(),
+            "author": self.author,
+            "repo": repo,
+            "channel": channel,
+            "preview": images.first().map_or("", String::as_str),
+            "screenshots": images.get(1..).unwrap_or_default(),
+            "icon": icon,
             "engine": self.engine,
             "routes": self.routes,
             "renderer": self.renderer.len(),
@@ -2390,7 +2469,7 @@ impl ExtensionPackage {
             "config": self.config,
             "instances": self.instances,
             "locales": self.locales,
-            "assets": self.assets,
+            "assets": self.assets.iter().map(|(path, asset)| (path, &asset.url)).collect::<BTreeMap<_, _>>(),
         })
     }
 }
@@ -2466,65 +2545,89 @@ pub(crate) fn extension_asset_mime(path: &str) -> Option<&'static str> {
     })
 }
 
-/// 读包内 `assets/` 下的资源，转成 data URL 交给页面（`ctx.asset(path)`）。超限的跳过并记下原因。
-fn load_extension_assets(root: &std::path::Path) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
+/// 除 assets/ 外只读清单指定的包内图片，不递归扫描源码和文档目录。
+fn load_extension_assets<'a>(root: &std::path::Path, images: impl Iterator<Item = &'a String>) -> (BTreeMap<String, Arc<AssetCacheEntry>>, Vec<String>) {
     use base64::Engine;
+    use std::hash::{DefaultHasher, Hash, Hasher};
     let mut assets = std::collections::BTreeMap::new();
     let mut skipped = Vec::new();
     let mut total = 0usize;
-    let mut stack = vec![root.join("assets")];
-    while let Some(directory) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
+    let mut stack = images.filter_map(|item| {
+        let relative = item.trim_start_matches("./");
+        if relative.starts_with("assets/") || relative.contains([':', '\\'])
+            || !extension_asset_mime(relative)?.starts_with("image/") {
+            return None;
+        }
+        let path = resolve_package_path(root, relative).ok()?;
+        (path.is_file() && path == root.join(relative)).then_some(path)
+    }).collect::<Vec<_>>();
+    stack.push(root.join("assets"));
+    while let Some(path) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let mut entries = entries.flatten().collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let Some(relative) = path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/")) else {
-                continue;
-            };
-            let Some(mime) = extension_asset_mime(&relative) else {
-                continue;
-            };
-            let size = metadata.len() as usize;
-            if size > EXTENSION_ASSET_MAX_BYTES || total + size > EXTENSION_ASSET_MAX_TOTAL_BYTES {
-                skipped.push(relative);
-                continue;
-            }
-            // 每次扫描都会走到这里：按（路径, 大小, 修改时间）缓存编码结果，文件没变就不重读。
-            let modified = metadata.modified().ok();
-            let cached = ASSET_CACHE.lock().unwrap().get(&path).filter(|entry| entry.0 == metadata.len() && entry.1 == modified).map(|entry| entry.2.clone());
-            let data_url = match cached {
-                Some(data_url) => data_url,
-                None => {
-                    let Ok(bytes) = fs::read(&path) else {
-                        continue;
-                    };
-                    let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-                    ASSET_CACHE.lock().unwrap().insert(path.clone(), (metadata.len(), modified, data_url.clone()));
-                    data_url
-                }
-            };
-            total += size;
-            assets.insert(relative, data_url);
+        if metadata.file_type().is_symlink() {
+            continue;
         }
+        if metadata.is_dir() {
+            if let Ok(entries) = fs::read_dir(path) {
+                let mut paths = entries.flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+                paths.sort();
+                stack.extend(paths.into_iter().rev());
+            }
+            continue;
+        }
+        let Some(relative) = path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/")) else {
+            continue;
+        };
+        if assets.contains_key(&relative) {
+            continue;
+        }
+        let Some(mime) = extension_asset_mime(&relative) else {
+            continue;
+        };
+        let size = metadata.len() as usize;
+        if size > EXTENSION_ASSET_MAX_BYTES || total + size > EXTENSION_ASSET_MAX_TOTAL_BYTES {
+            skipped.push(relative);
+            continue;
+        }
+        // 每次扫描都会走到这里：按（路径, 大小, 修改时间）缓存编码结果，文件没变就不重读。
+        let modified = metadata.modified().ok();
+        let cached = ASSET_CACHE.lock().unwrap().get(&path)
+            .filter(|entry| entry.size == size && entry.modified == modified).cloned();
+        let asset = match cached {
+            Some(asset) => asset,
+            None => {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                // 管理器和侧栏可能由不同进程扫描，同一份文件要产生相同的引用。
+                let mut revision = DefaultHasher::new();
+                (&relative, size, modified).hash(&mut revision);
+                let asset = Arc::new(AssetCacheEntry {
+                    size,
+                    modified,
+                    revision: format!("{:016x}", revision.finish()),
+                    url: format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
+                });
+                ASSET_CACHE.lock().unwrap().insert(path, Arc::clone(&asset));
+                asset
+            }
+        };
+        total += size;
+        assets.insert(relative, asset);
     }
     (assets, skipped)
 }
 
-type AssetCacheEntry = (u64, Option<std::time::SystemTime>, String);
-static ASSET_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, AssetCacheEntry>>> = std::sync::LazyLock::new(Default::default);
+#[derive(Debug)]
+struct AssetCacheEntry {
+    size: usize,
+    modified: Option<std::time::SystemTime>,
+    revision: String,
+    url: String,
+}
+static ASSET_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, Arc<AssetCacheEntry>>>> = std::sync::LazyLock::new(Default::default);
 /// 读回拓展包时的上限：只读文本、跳过大文件，避免把整个目录塞进对话。
 const EXTENSION_READ_MAX_TOTAL_BYTES: usize = 512 * 1024;
 
@@ -2614,6 +2717,9 @@ fn load_extension_package(directory: &std::path::Path) -> ExtensionPackage {
         name: None,
         version: String::new(),
         description: String::new(),
+        author: String::new(),
+        repo: None,
+        previews: Vec::new(),
         icon: None,
         engine: EXTENSION_API_VERSION,
         routes: Vec::new(),
@@ -2802,6 +2908,13 @@ fn parse_extension_manifest(
     package.name = string_field(&raw, "name");
     package.version = string_field(&raw, "version").unwrap_or_default();
     package.description = string_field(&raw, "description").unwrap_or_default();
+    package.author = string_field(&raw, "author").unwrap_or_default();
+    package.repo = raw.get("repository").and_then(Value::as_str)
+        .and_then(crate::extension_discovery::manifest_repository).map(str::to_owned);
+    package.previews = raw.get("preview").into_iter()
+        .chain(raw.get("screenshots").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
+        .take(7).map(str::to_owned).collect();
     package.icon = string_field(&raw, "icon").map(|icon| icon.trim().to_string()).filter(|icon| !icon.is_empty());
     package.id = string_field(&raw, "id").unwrap_or_default();
     if package.id.is_empty()
@@ -2937,7 +3050,7 @@ fn parse_extension_manifest(
     }
     package.locales = load_extension_locales(&root)?;
     package.providers = parse_extension_providers(raw.get("providers"), &package.config_schema)?;
-    (package.assets, package.skipped_assets) = load_extension_assets(&root);
+    (package.assets, package.skipped_assets) = load_extension_assets(&root, package.previews.iter().chain(&package.icon));
     // 版本校验放在最后：清单本身的格式错误更具体，优先报。
     if let Some(range) = engine_range {
         let current = crate::extension_semver::codexpp_version();

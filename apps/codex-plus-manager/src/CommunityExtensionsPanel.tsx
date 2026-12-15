@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, Download, ExternalLink, Globe, Loader2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Star, Wand2 } from "lucide-react";
+import { Copy, Download, ExternalLink, Globe, Loader2, Plus, RefreshCw, ShieldAlert, ShieldCheck, Star, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CxBadge, CxBanner, CxCard, CxEmpty } from "./cx-layout";
 import { MenuItem } from "./ManagementPages";
 import { Switch } from "./gateway-ui";
 import { t, tf } from "./i18n";
-import { ExtensionCard, ExtensionDetailDialog, type ExtensionDetailInfo } from "./ExtensionCard";
+import { ExtensionCard, ExtensionDetailDialog, useAvailableDetail, type ExtensionDetailInfo, type InstalledCards } from "./ExtensionCard";
+import { extensionImages } from "./extension-ecosystem-model";
 import { CurationReviewDialog, useCurationStatus } from "./ExtensionCuration";
 import {
   ExtensionPreviewModal,
   ExtensionRemixDialog,
   WEB_PLAZA_BASE_URL,
   extensionDeepLinkUrl,
-  extensionWebPlazaUrl,
   resolveSafetyProfile,
   safetyTone,
   type RemixResult,
@@ -190,10 +190,6 @@ export function riskBadges(permissions: Permissions): string[] {
   return badges;
 }
 
-function versionText(installed: NonNullable<Installed>): string {
-  return installed.fromDefaultBranch ? tf("{0}（{1}）", [installed.version, installed.sha.slice(0, 7)]) : installed.tag || installed.version;
-}
-
 function minutesAgo(seconds: number): number {
   return Math.max(0, Math.floor((Date.now() / 1000 - seconds) / 60));
 }
@@ -206,12 +202,13 @@ export type CommunityMergedBundle = {
   installedRows: ReactNode[];
   availableRows: ReactNode[];
   hiddenRow: ReactNode;
-  loading: boolean;
-  enabled: boolean;
   emptyText: string;
-  totalCount: number | null;
-  previewById: Record<string, string>;
 };
+
+// 切页只保留数据，不缓存挂着旧组件回调的 React 节点。普通重进共用在途请求。
+let cachedListing: Listing | null = null;
+let pendingListing: Promise<Listing> | null = null;
+let listingRevision = 0;
 
 /** 搜索、排序由拓展页的工具条统一控制，与精选合在「市场」一处浏览；支持按仓库去重与统一网格合并。 */
 export function CommunityExtensionsPanel({
@@ -224,12 +221,13 @@ export function CommunityExtensionsPanel({
   quickFilter,
   onQuickFilterChange,
   embedded = false,
-  merged = false,
+  merged,
+  installedCards,
   hideEmpty = false,
   refreshNonce = 0,
   onCountChange,
   onMatchCountChange,
-  onMergedChange,
+  onEntries,
 }: {
   search: string;
   sort: CommunitySort;
@@ -243,8 +241,8 @@ export function CommunityExtensionsPanel({
   onQuickFilterChange?: (next: MarketQuickFilter) => void;
   /** 嵌入在「市场」合并视图下展示时，用轻量控制行替代大横幅。 */
   embedded?: boolean;
-  /** 开启后把已安装 / 可安装卡片通过 onMergedChange 交给父级合并进同一个双列网格，本组件只负责弹窗。 */
-  merged?: boolean;
+  merged?: (bundle: CommunityMergedBundle) => ReactNode;
+  installedCards: InstalledCards;
   /** 合并视图下精选区域已有匹配结果时，社区无匹配不重复画空卡片。 */
   hideEmpty?: boolean;
   /** 外部「刷新列表」触发强制重载社区缓存。 */
@@ -253,10 +251,9 @@ export function CommunityExtensionsPanel({
   onCountChange?: (count: number | null) => void;
   /** 回传当前筛选后的社区匹配条数（用于协调合并视图空态）。 */
   onMatchCountChange?: (count: number) => void;
-  /** merged 模式下把社区控制条和去重卡片回传给统一网格。 */
-  onMergedChange?: (bundle: CommunityMergedBundle) => void;
+  onEntries?: (entries: Entry[]) => void;
 }) {
-  const [listing, setListing] = useState<Listing | null>(null);
+  const [listing, setListing] = useState<Listing | null>(cachedListing);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -274,27 +271,41 @@ export function CommunityExtensionsPanel({
   const [showHiddenLowQuality, setShowHiddenLowQuality] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<{ name: string; images: string[] } | null>(null);
   const [remixTarget, setRemixTarget] = useState<{ name: string; repo: string } | null>(null);
-  const [detailEntry, setDetailEntry] = useState<Entry | null>(null);
   const onOpenUrlRef = useRef(onOpenUrl);
   onOpenUrlRef.current = onOpenUrl;
-  const onMergedChangeRef = useRef(onMergedChange);
-  onMergedChangeRef.current = onMergedChange;
+  const lastRefresh = useRef(refreshNonce);
 
-  const load = useCallback(async (force: boolean) => {
-    setLoading(true);
+  const load = useCallback(async (force: boolean, enabled?: boolean) => {
+    const revision = ++listingRevision;
+    if (force || !cachedListing || enabled !== undefined) setLoading(true);
     setError("");
+    if (!pendingListing || force || enabled !== undefined) {
+      pendingListing = enabled === undefined ? request<Listing>("list", { force }) : request<Listing>("setEnabled", { enabled });
+    }
     try {
-      setListing(await request<Listing>("list", { force }));
+      const next = await pendingListing;
+      if (revision !== listingRevision) return;
+      if (JSON.stringify(next) !== JSON.stringify(cachedListing)) {
+        cachedListing = next;
+        setListing(next);
+      }
     } catch (failure) {
-      setError(errorText(failure));
+      if (revision === listingRevision) setError(errorText(failure));
     } finally {
-      setLoading(false);
+      if (revision === listingRevision) {
+        pendingListing = null;
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void load(refreshNonce > 0);
+    void load(lastRefresh.current !== refreshNonce);
+    lastRefresh.current = refreshNonce;
   }, [load, refreshNonce]);
+  useEffect(() => {
+    if (listing) onEntries?.(listing.enabled ? listing.entries : []);
+  }, [listing, onEntries]);
 
   const excludedRepoSet = useMemo(
     () => new Set((excludeRepos ?? []).map((repo) => repo.toLowerCase())),
@@ -306,9 +317,9 @@ export function CommunityExtensionsPanel({
     if (!listing.enabled) return 0;
     return listing.entries.filter((entry) => {
       if (excludedRepoSet.has(entry.repo.toLowerCase())) return false;
-      return !entry.lowQuality || Boolean(entry.installed);
+      return !entry.lowQuality || Boolean(installedCards.find(entry));
     }).length;
-  }, [listing, excludedRepoSet]);
+  }, [listing, excludedRepoSet, installedCards.find]);
 
   useEffect(() => {
     onCountChange?.(dedupedTotalCount);
@@ -322,7 +333,7 @@ export function CommunityExtensionsPanel({
       const matched = !query || [entry.name, entry.id, entry.repo, entry.description, entry.author, ...entry.keywords].join(" ").toLocaleLowerCase().includes(query);
       if (!matched) return false;
       // 非搜索状态下默认隐藏明显测试/占位仓库，保持社区列表整洁。
-      if (!query && !showHiddenLowQuality && entry.lowQuality && !entry.installed) {
+      if (!query && !showHiddenLowQuality && entry.lowQuality && !installedCards.find(entry)) {
         hiddenCount += 1;
         return false;
       }
@@ -330,7 +341,7 @@ export function CommunityExtensionsPanel({
         return false;
       }
       if (safetyFilter === "withPreview") {
-        return Boolean(entry.preview || entry.screenshots?.length);
+        return extensionImages(installedCards.find(entry)?.package, entry).length > 0;
       }
       if (safetyFilter === "appearance" || safetyFilter === "readonly") {
         const profile = resolveSafetyProfile(entry.permissions, entry.safetyProfile);
@@ -347,22 +358,11 @@ export function CommunityExtensionsPanel({
       entries: sorted.sort((a, b) => Number(b.compatible) - Number(a.compatible)),
       hiddenLowQualityCount: hiddenCount,
     };
-  }, [listing, excludedRepoSet, search, sort, safetyFilter, showHiddenLowQuality]);
+  }, [listing, excludedRepoSet, search, sort, safetyFilter, showHiddenLowQuality, installedCards.find]);
 
   useEffect(() => {
     onMatchCountChange?.(listing?.enabled === false ? 0 : entries.length);
   }, [entries.length, listing?.enabled, onMatchCountChange]);
-
-  const previewById = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const entry of listing?.entries ?? []) {
-      const img = entry.preview || entry.screenshots?.[0] || "";
-      if (!img) continue;
-      if (entry.id) map[entry.id] = img;
-      if (entry.repo) map[entry.repo.toLowerCase()] = img;
-    }
-    return map;
-  }, [listing]);
 
   const cancel = () => {
     if (prepared) void request("discard", { token: prepared.token }).catch(() => undefined);
@@ -381,7 +381,6 @@ export function CommunityExtensionsPanel({
       else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
       setNotice(`${target.name} ${target.tag ?? target.sha.slice(0, 7)}：${parts.join("")}`);
       await onInstalled();
-      await load(false);
     } catch (failure) {
       setError(tf("安装 {0} 失败：{1}", [target.repo, errorText(failure)]));
     } finally {
@@ -393,15 +392,7 @@ export function CommunityExtensionsPanel({
   const openExternal = useCallback((url: string) => {
     onOpenUrlRef.current(url);
   }, []);
-  const setEnabled = useCallback(async (nextEnabled: boolean) => {
-    setError("");
-    try {
-      setListing(await request<Listing>("setEnabled", { enabled: nextEnabled }));
-      if (nextEnabled) void load(false);
-    } catch (failure) {
-      setError(errorText(failure));
-    }
-  }, [load]);
+  const setEnabled = useCallback((nextEnabled: boolean) => load(false, nextEnabled), [load]);
 
   const prepareRepo = useCallback(async (repo: string) => {
     setPreparing(repo);
@@ -437,54 +428,61 @@ export function CommunityExtensionsPanel({
       entry.pushedAt ? tf("更新于 {0}", [entry.pushedAt.slice(0, 10)]) : "",
       !entry.compatible ? engineWarning(entry.engine) : "",
     ].filter(Boolean).join(" · ");
-    const local = entry.installed?.channel === "local";
+    const local = installedCards.find(entry);
     const safety = resolveSafetyProfile(entry.permissions, entry.safetyProfile);
-    const images = [entry.preview, ...(entry.screenshots ?? [])].filter((item, idx, arr): item is string => Boolean(item) && arr.indexOf(item) === idx);
+    const images = extensionImages(entry);
     const riskText = riskBadges(entry.permissions).join(" · ");
     const richFacts = [facts, t(safety.label), riskText].filter(Boolean).join(" · ");
+    const badges = <>
+      {embedded || merged ? <CxBadge title={t("来自 GitHub 社区，未经 Codex++ 审核")}>{t("社区")}</CxBadge> : null}
+      <CxBadge title={t("GitHub 星数")}><Star size={11} />{entry.stars}</CxBadge>
+      {!embedded && !merged ? <CxBadge title={safety.summary} tone={safetyTone(safety.level)}>{t(safety.label)}</CxBadge> : null}
+      {!embedded && !merged ? riskBadges(entry.permissions).map((badge) => <CxBadge key={badge} title={t("安装前会列出它要的全部权限")}>{badge}</CxBadge>) : null}
+      {entry.warnings?.length ? <CxBadge title={entry.warnings.join("\n")} tone="danger">{t("可疑")}</CxBadge> : null}
+      {!entry.compatible ? <CxBadge title={facts} tone="warn">{t("需要更新 Codex++")}</CxBadge> : null}
+    </>;
+    const coverBadge = <CxBadge title={safety.summary} tone={safetyTone(safety.level)}>{t(safety.label)}</CxBadge>;
+    const menu = <>
+      <MenuItem onClick={() => void copyText(extensionDeepLinkUrl(entry.repo), t("一键安装链接"))}>
+        <span className="ext-row-menu-item"><Copy size={14} />{t("复制一键安装链接")}</span>
+      </MenuItem>
+      {!local ? (
+        <MenuItem onClick={() => setRemixTarget({ name: entry.name, repo: entry.repo })}>
+          <span className="ext-row-menu-item"><Wand2 size={14} />{t("用 AI 改造（Remix）")}</span>
+        </MenuItem>
+      ) : null}
+      {curation?.maintainer ? (
+        <MenuItem disabled={reviewing !== ""} onClick={() => setReviewing(entry.repo)}>
+          <span className="ext-row-menu-item"><ShieldCheck size={14} />{t("审核")}</span>
+        </MenuItem>
+      ) : null}
+    </>;
+    if (local) return installedCards.render(local, {
+      listing: entry, badges, coverBadge, menu, busy: preparing === entry.repo,
+      maintenance: (
+        <MenuItem disabled={!entry.compatible || preparing !== ""} onClick={() => void prepare(entry)}>
+          <span className="ext-row-menu-item"><Download size={14} />{t("重新安装")}</span>
+        </MenuItem>
+      ),
+      metadata: [
+        { label: t("许可"), value: entry.license },
+        { label: t("更新时间"), value: entry.pushedAt.slice(0, 10) },
+        { label: t("安全等级"), value: `${t(safety.label)} · ${t(safety.summary)}` },
+      ],
+    });
     return (
       <ExtensionCard
-        badges={
-          <>
-            {embedded || merged ? <CxBadge title={t("来自 GitHub 社区，未经 Codex++ 审核")}>{t("社区")}</CxBadge> : null}
-            <CxBadge title={t("GitHub 星数")}><Star size={11} />{entry.stars}</CxBadge>
-            {!embedded && !merged ? <CxBadge title={safety.summary} tone={safetyTone(safety.level)}>{t(safety.label)}</CxBadge> : null}
-            {!embedded && !merged ? riskBadges(entry.permissions).map((badge) => <CxBadge key={badge} title={t("安装前会列出它要的全部权限")}>{badge}</CxBadge>) : null}
-            {entry.warnings?.length ? <CxBadge title={entry.warnings.join("\n")} tone="danger">{t("可疑")}</CxBadge> : null}
-            {!entry.compatible ? <CxBadge title={facts} tone="warn">{t("需要更新 Codex++")}</CxBadge> : null}
-          </>
-        }
-        coverBadge={<CxBadge title={safety.summary} tone={safetyTone(safety.level)}>{t(safety.label)}</CxBadge>}
+        badges={badges}
+        coverBadge={coverBadge}
         description={entry.description}
         dimmed={!entry.compatible}
-        footMeta={[entry.author || entry.owner, entry.version ? `v${entry.version}` : ""].filter(Boolean).join(" · ")}
+        footMeta={entry.author || entry.owner}
+        footVersion={entry.version}
         icon={entry.icon || entry.ownerAvatar}
         key={`community:${entry.repo}`}
-        link={{ url: entry.url, text: entry.repo }}
+        link={{ url: entry.url, text: t("GitHub 仓库") }}
         subtitle={entry.repo}
-        menu={
-          <>
-            <MenuItem onClick={() => setRemixTarget({ name: entry.name, repo: entry.repo })}>
-              <span className="ext-row-menu-item"><Wand2 size={14} />{t("用 AI 改造（Remix）")}</span>
-            </MenuItem>
-            <MenuItem onClick={() => void copyText(extensionWebPlazaUrl(entry.repo), t("拓展广场分享链接"))}>
-              <span className="ext-row-menu-item"><Copy size={14} />{t("复制拓展广场链接")}</span>
-            </MenuItem>
-            <MenuItem onClick={() => void copyText(extensionDeepLinkUrl(entry.repo), t("一键安装链接"))}>
-              <span className="ext-row-menu-item"><Download size={14} />{t("复制一键安装链接")}</span>
-            </MenuItem>
-            {entry.installed && !local ? (
-              <MenuItem disabled={!entry.compatible || preparing !== ""} onClick={() => void prepare(entry)}>
-                <span className="ext-row-menu-item"><Download size={14} />{t("重新安装")}</span>
-              </MenuItem>
-            ) : null}
-            {curation?.maintainer ? (
-              <MenuItem disabled={reviewing !== ""} onClick={() => setReviewing(entry.repo)}>
-                <span className="ext-row-menu-item"><ShieldCheck size={14} />{t("审核")}</span>
-              </MenuItem>
-            ) : null}
-          </>
-        }
+        menu={menu}
         meta={richFacts}
         name={entry.name}
         onOpenDetail={() => setDetailEntry(entry)}
@@ -492,16 +490,6 @@ export function CommunityExtensionsPanel({
         onPreview={images.length ? () => setPreviewTarget({ name: entry.name, images }) : undefined}
         preview={images[0]}
         primary={
-          entry.installed ? (
-            <span
-              aria-label={t("已安装")}
-              className="ext-market-row-action ext-market-row-installed ext-install-pill"
-              title={local ? tf("本机源码 {0}", [entry.installed.version]) : tf("已安装 {0}", [versionText(entry.installed)])}
-            >
-              <Check aria-hidden="true" />
-              <span>{t("已安装")}</span>
-            </span>
-          ) : (
             <button
               aria-label={tf("安装 {0}", [entry.name])}
               className="cx-icon-button ext-market-row-action ext-install-pill"
@@ -513,20 +501,15 @@ export function CommunityExtensionsPanel({
               {preparing === entry.repo ? <Loader2 className="animate-spin" /> : <Plus />}
               <span>{preparing === entry.repo ? t("准备中") : t("安装")}</span>
             </button>
-          )
-        }
-        status={
-          local
-            ? { text: t("本机"), title: t("你在本机编写并发布的拓展，在「本地拓展」里管理") }
-            : null
         }
         tags={entry.keywords}
       />
     );
-  }, [copyText, curation?.maintainer, embedded, merged, openExternal, prepare, preparing, reviewing]);
+  }, [copyText, curation?.maintainer, embedded, merged, openExternal, prepare, preparing, reviewing, installedCards]);
 
-  const installed = useMemo(() => (enabled ? entries.filter((entry) => entry.installed) : []), [enabled, entries]);
-  const available = useMemo(() => (enabled ? entries.filter((entry) => !entry.installed) : []), [enabled, entries]);
+  const installed = useMemo(() => (enabled ? entries.filter((entry) => installedCards.find(entry)) : []), [enabled, entries, installedCards.find]);
+  const available = useMemo(() => (enabled ? entries.filter((entry) => !installedCards.find(entry)) : []), [enabled, entries, installedCards.find]);
+  const [detailEntry, setDetailEntry] = useAvailableDetail(available, installedCards);
   const installedRows = useMemo(() => installed.map(row), [installed, row]);
   const availableRows = useMemo(() => available.map(row), [available, row]);
   const refreshed = useMemo(() => (
@@ -606,7 +589,7 @@ export function CommunityExtensionsPanel({
         ) : null}
         <span className="ext-community-toggle-wrap" title={t("社区拓展未经 Codex++ 审核，安装前会列出它要的全部权限")}>
           <span className="ext-community-toggle-label">{t("社区")}</span>
-          <Switch label={t("显示社区拓展")} on={enabled} onToggle={() => void setEnabled(!enabled)} />
+          <Switch disabled={loading} label={t("显示社区拓展")} on={enabled} onToggle={() => void setEnabled(!enabled)} />
         </span>
       </div>
     </div>
@@ -632,27 +615,9 @@ export function CommunityExtensionsPanel({
     ? t("没有匹配的拓展。")
     : t("还没有社区拓展。给仓库加上 codexpp-extension 标签即可出现在这里。");
 
-  const mergedBundle = useMemo<CommunityMergedBundle>(() => ({
-    bar: compactBar,
-    notices: noticesNode,
-    installedRows,
-    availableRows,
-    hiddenRow: hiddenRowNode,
-    loading,
-    enabled,
-    emptyText: communityEmptyText,
-    totalCount: dedupedTotalCount,
-    previewById,
-  }), [availableRows, communityEmptyText, compactBar, dedupedTotalCount, enabled, hiddenRowNode, installedRows, loading, noticesNode, previewById]);
-
-  useEffect(() => {
-    if (merged) onMergedChangeRef.current?.(mergedBundle);
-  }, [merged, mergedBundle]);
-
   const detailInfo: ExtensionDetailInfo | null = detailEntry ? (() => {
-    const local = detailEntry.installed?.channel === "local";
     const safety = resolveSafetyProfile(detailEntry.permissions, detailEntry.safetyProfile);
-    const images = [detailEntry.preview, ...(detailEntry.screenshots ?? [])].filter((item, idx, arr): item is string => Boolean(item) && arr.indexOf(item) === idx);
+    const images = extensionImages(detailEntry);
     const perms = riskBadges(detailEntry.permissions);
     return {
       name: detailEntry.name,
@@ -668,14 +633,16 @@ export function CommunityExtensionsPanel({
       ),
       description: detailEntry.description,
       images,
+      readme: { repo: detailEntry.repo },
       metadata: [
+        { label: t("状态"), value: t("未安装") },
+        { label: t("标识"), value: detailEntry.id },
         { label: t("版本"), value: detailEntry.version ? `v${detailEntry.version}` : "" },
         { label: t("仓库"), value: <button className="ext-detail-repo-link" onClick={() => openExternal(detailEntry.url)} type="button">{detailEntry.repo}<ExternalLink size={12} /></button> },
         { label: t("许可"), value: detailEntry.license || "" },
         { label: t("更新时间"), value: detailEntry.pushedAt ? detailEntry.pushedAt.slice(0, 10) : "" },
         { label: t("安全等级"), value: `${t(safety.label)}${safety.summary ? ` — ${safety.summary}` : ""}` },
         { label: t("能力声明"), value: perms.length ? perms.join("、") : t("未声明敏感权限") },
-        { label: t("已安装"), value: local ? tf("本机源码 {0}", [detailEntry.installed!.version]) : detailEntry.installed ? versionText(detailEntry.installed) : "" },
       ],
       tags: detailEntry.keywords,
       actions: (
@@ -689,16 +656,14 @@ export function CommunityExtensionsPanel({
           <button className="cx-secondary" onClick={() => openExternal(detailEntry.url)} type="button">
             <ExternalLink aria-hidden="true" />GitHub
           </button>
-          {!local ? (
             <button
               className="cx-primary"
               disabled={!detailEntry.compatible || preparing !== ""}
               onClick={() => { const target = detailEntry; setDetailEntry(null); void prepare(target); }}
               type="button"
             >
-              <Download aria-hidden="true" />{detailEntry.installed ? t("重新安装") : t("安装")}
+              <Download aria-hidden="true" />{t("安装")}
             </button>
-          ) : null}
         </>
       ),
     };
@@ -709,9 +674,8 @@ export function CommunityExtensionsPanel({
       <ExtensionDetailDialog
         detail={detailInfo}
         onClose={() => setDetailEntry(null)}
-        onPreviewImages={(name, images) => setPreviewTarget({ name, images })}
       />
-      {prepared ? <InstallDialog onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
+      {prepared ? <InstallDialog initialEnabled={installedCards.find(prepared)?.enabled} onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
       {previewTarget ? <ExtensionPreviewModal images={previewTarget.images} name={previewTarget.name} onClose={() => setPreviewTarget(null)} /> : null}
       {remixTarget ? (
         <ExtensionRemixDialog
@@ -739,7 +703,10 @@ export function CommunityExtensionsPanel({
     </>
   );
 
-  if (merged) return dialogs;
+  if (merged) return <>
+    {merged({ bar: compactBar, notices: noticesNode, installedRows, availableRows, hiddenRow: hiddenRowNode, emptyText: communityEmptyText })}
+    {dialogs}
+  </>;
 
   return (
     <>
@@ -752,7 +719,7 @@ export function CommunityExtensionsPanel({
             title={t("社区拓展未经 Codex++ 审核")}
             tone="warn"
           >
-            <Switch label={t("显示社区拓展")} on={enabled} onToggle={() => void setEnabled(!enabled)} />
+            <Switch disabled={loading} label={t("显示社区拓展")} on={enabled} onToggle={() => void setEnabled(!enabled)} />
           </CxBanner>
           {enabled ? (
             <div className="community-ext-filter-bar">
@@ -801,9 +768,9 @@ export function CommunityExtensionsPanel({
   );
 }
 
-export function InstallDialog({ prepared, onCancel, onInstall }: { prepared: Prepared; onCancel: () => void; onInstall: (enable: boolean) => void }) {
-  // 装上就启用：大多数人装了就是要用，不想用的可以在这里取消勾选。
-  const [enable, setEnable] = useState(true);
+export function InstallDialog({ prepared, onCancel, onInstall, initialEnabled = true }: { prepared: Prepared; onCancel: () => void; onInstall: (enable: boolean) => void; initialEnabled?: boolean }) {
+  // 新安装默认启用；同源重装保留现有开关。
+  const [enable, setEnable] = useState(initialEnabled);
   const lines = permissionLines(prepared.permissions, prepared.previousPermissions);
   const safety = resolveSafetyProfile(prepared.permissions, prepared.safetyProfile);
   const addedCount = lines.filter((line) => line.added).length;

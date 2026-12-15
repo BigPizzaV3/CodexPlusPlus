@@ -36,7 +36,7 @@ const result = (scripts: Script[], extra: Partial<Result["user_scripts"]> = {}):
 
 /** 把 App 里的 setSettings（以及指定的几个动作）放进 vm：settings 状态、后端返回值都由测试控制。 */
 function harness(actionNames: string[] = []) {
-  const state: { settings: Result | null } = { settings: null };
+  const state: { settings: Result | null; market: unknown } = { settings: null, market: null };
   const responses = new Map<string, unknown>();
   const requests: string[] = [];
   const context = vm.createContext({
@@ -53,7 +53,9 @@ function harness(actionNames: string[] = []) {
     },
     t: (value: string) => value,
     isSuccessStatus: (status: string) => status === "ok",
-    setScriptMarket: () => {},
+    marketRequest: { current: null },
+    inventorySequence: { current: 0 },
+    setScriptMarket: (update: (previous: unknown) => unknown) => { state.market = update(state.market); },
     syncMarketInstalledState: (current: unknown) => current,
     showResultNotice: () => {},
   });
@@ -120,8 +122,52 @@ test("带运行状态的刷新与热重载整份替换，不被合并挡住", as
   h.responses.set("reload_user_scripts", reloaded);
   assert.equal(await h.actions.reloadUserScripts(true), "ok");
   assert.equal(h.state.settings, reloaded);
-  // 进「万物皆拓展」页时两个请求都回来后再放一次带状态的清单，也是整份替换。
-  assert.match(text, /if \(inventory\) \{\n\s*setSettingsWithRuntime\(inventory\);/);
-  // 整份替换只用在这三处：别的命令的返回值都不带运行状态，走默认的 setSettings。
-  assert.equal(text.match(/setSettingsWithRuntime\((?:result|inventory)\);/g)?.length, 3);
+  assert.equal(text.match(/setSettingsWithRuntime\((?:result|inventory)\);/g)?.length, 2);
+});
+
+test("切回市场保留缓存、合并并发读取，强制刷新不被旧请求和失败结果覆盖", async () => {
+  const h = harness(["refreshScriptMarket"]);
+  const inventory = result([script("user:a", "loaded")]);
+  h.state.settings = inventory;
+  const saved = { status: "ok", market: { scripts: [{ id: "a" }] } };
+  h.state.market = saved;
+  let resolveOld!: (value: typeof saved) => void;
+  h.responses.set("refresh_script_market", new Promise<typeof saved>((resolve) => { resolveOld = resolve; }));
+  const old = h.actions.refreshScriptMarket(true);
+  const duplicate = h.actions.refreshScriptMarket(true);
+  assert.equal(h.state.market, saved);
+  assert.equal(h.requests.length, 1);
+
+  const fresh = { status: "ok", market: { scripts: [{ id: "b" }] } };
+  h.responses.set("refresh_script_market", fresh);
+  await h.actions.refreshScriptMarket(false, true);
+  resolveOld(saved);
+  await Promise.all([old, duplicate]);
+  assert.equal(h.state.market, fresh);
+  assert.equal(h.state.settings, inventory);
+  h.responses.set("refresh_script_market", structuredClone(fresh));
+  await h.actions.refreshScriptMarket(true);
+  assert.equal(h.state.market, fresh, "内容不变不重建");
+  h.responses.set("refresh_script_market", { status: "failed" });
+  await h.actions.refreshScriptMarket(true);
+  assert.equal(h.state.market, fresh);
+});
+
+test("侧栏事件只更新拓展清单，晚到的旧刷新不能覆盖热重载结果", async () => {
+  const h = harness(["refreshUserScriptInventory", "reloadUserScripts"]);
+  const saved = result([script("user:a", "disabled")]);
+  saved.settings.revision = "local";
+  h.state.settings = saved;
+  h.responses.set("refresh_user_script_inventory", result([script("user:a", "loaded")]));
+  await h.actions.refreshUserScriptInventory(true);
+  assert.deepEqual(statuses(h.state.settings), { "user:a": "loaded" });
+  assert.equal(h.state.settings.settings.revision, "local");
+  let finish!: (result: Result) => void;
+  h.responses.set("refresh_user_script_inventory", new Promise<Result>((resolve) => { finish = resolve; }));
+  const old = h.actions.refreshUserScriptInventory(true);
+  h.responses.set("reload_user_scripts", saved);
+  await h.actions.reloadUserScripts();
+  finish(result([script("user:a", "loaded")]));
+  await old;
+  assert.equal(h.state.settings, saved);
 });

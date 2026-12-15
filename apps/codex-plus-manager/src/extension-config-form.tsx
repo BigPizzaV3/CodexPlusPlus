@@ -31,15 +31,16 @@ export function localizedText(text: LocalizedText | undefined): string {
   return Object.values(text)[0] ?? "";
 }
 
-export function ExtensionConfigForm({ fields, values, onSave, onCancel, saveLabel }: {
+export function ExtensionConfigForm({ fields, values, onSave, onCancel, saveLabel, partial }: {
   fields: ExtensionConfigField[];
   /** 保存按钮的文字，默认「保存并热重载」。 */
   saveLabel?: string;
+  partial?: boolean;
   values: Record<string, unknown>;
   onSave: (values: Record<string, unknown>) => Promise<void>;
   onCancel: () => void;
 }) {
-  const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...values }));
+  const [draft, setDraft] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   return (
     <form
@@ -47,7 +48,7 @@ export function ExtensionConfigForm({ fields, values, onSave, onCancel, saveLabe
       onSubmit={(event) => {
         event.preventDefault();
         setSaving(true);
-        void onSave(draft).finally(() => setSaving(false));
+        void onSave(partial ? draft : { ...values, ...draft }).finally(() => setSaving(false));
       }}
     >
       {fields.map((field) => (
@@ -56,7 +57,7 @@ export function ExtensionConfigForm({ fields, values, onSave, onCancel, saveLabe
           idPrefix="extension-config"
           key={field.key}
           onChange={(value) => setDraft((current) => ({ ...current, [field.key]: value }))}
-          value={draft[field.key] ?? field.default}
+          value={draft[field.key] ?? values[field.key] ?? field.default}
         />
       ))}
       <div className="extension-config-actions">
