@@ -323,7 +323,7 @@ export function McpPage({ imageSettingsRequested, onImageRequestHandled, entries
       const entry = codexEntries.find((item) => item.id === id);
       return entry ? onDelete(entry) : true;
     }
-    const result = await invoke<Result & { config?: AgentMcpConfig; backupPath?: string }>("save_agent_mcp", { agent, id, tomlBody: body });
+    const result = await invoke<Result & { config?: AgentMcpConfig; backupPath?: string }>("save_agent_mcp", { agent, id, tomlBody: body, configPath: agentConfigs[agent]?.configPath });
     if (!succeeded(result)) { await notify("MCP", result.message, "failed"); return false; }
     if (result.config) setAgentConfigs((old) => ({ ...old, [agent]: result.config }));
     return true;

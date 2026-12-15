@@ -113,14 +113,13 @@ async fn confirm_mcp(mcp: McpImportPayload, target_agents: Vec<String>) -> Resul
             }
             store.save(&settings)?;
         }
-        if agents_for_worker.iter().any(|agent| agent == "claude") {
-            for item in &mcp.items {
-                agent_mcp::save(McpAgent::Claude, &item.id, Some(&item.toml_body))?;
+        for target in ["claude", "grok"] {
+            if !agents_for_worker.iter().any(|agent| agent == target) {
+                continue;
             }
-        }
-        if agents_for_worker.iter().any(|agent| agent == "grok") {
+            let (agent, path, _) = McpAgent::resolve(target)?;
             for item in &mcp.items {
-                agent_mcp::save(McpAgent::Grok, &item.id, Some(&item.toml_body))?;
+                agent_mcp::save_at(agent, &path, &item.id, Some(&item.toml_body))?;
             }
         }
         Ok(())
