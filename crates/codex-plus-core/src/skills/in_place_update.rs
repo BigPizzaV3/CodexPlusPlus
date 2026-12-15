@@ -54,6 +54,12 @@ pub struct InPlaceUpdate {
     skipped_paths: Vec<PathBuf>,
 }
 
+impl InPlaceUpdate {
+    pub fn local_id(&self) -> &str {
+        &self.installed.id
+    }
+}
+
 fn classify_following_paths(
     paths: &[UpdatePath],
     candidates: Vec<FollowingPath>,

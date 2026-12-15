@@ -801,19 +801,19 @@ struct NativeSkillConfig {
     rules: Vec<NativeSkillRule>,
 }
 
-fn native_skill_paths_match(left: &Path, right: &Path) -> bool {
-    let left = left.canonicalize().unwrap_or_else(|_| left.to_path_buf());
-    let right = right.canonicalize().unwrap_or_else(|_| right.to_path_buf());
-    left == right
+// 配置可指向尚未安装的 Skill。规则读取时只解析一次，缺失路径仍按原路径匹配。
+fn native_skill_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl NativeSkillConfig {
     fn name_for_matching(&self, manifest: &Path, fallback_name: &str) -> anyhow::Result<String> {
-        let last_path = self.rules.iter().rposition(|rule| rule.name.is_none() && rule.path.as_deref()
-            .is_some_and(|path| native_skill_paths_match(path, manifest)));
+        let resolved = std::cell::LazyCell::new(|| native_skill_path(manifest));
+        let last_path = self.rules.iter().rposition(|rule| rule.name.is_none() && rule.path.as_ref()
+            .is_some_and(|path| path == &*resolved));
         if self.rules.iter().enumerate().any(|(index, rule)|
-            rule.name.is_some() && rule.path.as_deref()
-                .is_none_or(|path| native_skill_paths_match(path, manifest))
+            rule.name.is_some() && rule.path.as_ref()
+                .is_none_or(|path| path == &*resolved)
                 && last_path.is_none_or(|last| index > last))
         {
             read_native_skill_name(manifest)
@@ -823,9 +823,10 @@ impl NativeSkillConfig {
     }
 
     fn matching_rule(&self, manifest: &Path, name: &str) -> Option<(usize, &NativeSkillRule)> {
+        let resolved = std::cell::LazyCell::new(|| native_skill_path(manifest));
         self.rules.iter().enumerate().rev().find(|(_, rule)| {
             rule.name.as_deref().is_none_or(|expected| expected == name)
-                && rule.path.as_deref().is_none_or(|path| native_skill_paths_match(path, manifest))
+                && rule.path.as_ref().is_none_or(|path| path == &*resolved)
         })
     }
 
@@ -912,7 +913,8 @@ impl SkillsManager {
                         .map(str::trim).filter(|name| !name.is_empty()).map(str::to_string);
                     let path = entry.get("path").and_then(toml::Value::as_str)
                         .filter(|path| !path.is_empty()).map(PathBuf::from)
-                        .map(|path| if path.is_absolute() { path } else { self.codex_home.join(path) });
+                        .map(|path| if path.is_absolute() { path } else { self.codex_home.join(path) })
+                        .map(|path| native_skill_path(&path));
                     if name.is_none() && path.is_none() {
                         continue;
                     }
@@ -983,8 +985,7 @@ impl SkillsManager {
         for (path, name) in changes {
             let path_text = path.to_str().context("Codex Skill 路径不是有效文本")?;
             let existing = config.matching_rule(path, &name)
-                .filter(|(_, rule)| rule.path.as_deref()
-                    .is_some_and(|existing| native_skill_paths_match(existing, path)))
+                .filter(|(_, rule)| rule.path.is_some())
                 .map(|(_, rule)| rule.index);
             if let Some(tables) = item.as_array_of_tables_mut() {
                 if let Some(index) = existing {
@@ -1655,16 +1656,34 @@ impl SkillsManager {
     }
 
     pub fn try_merge_entries(&self, remote: &[RemoteSkill]) -> anyhow::Result<Vec<SkillEntry>> {
-        let native_config = self.read_native_skill_config()?;
-        let state = {
+        self.collect_entries(remote, false, None)
+    }
+
+    /// 单项操作只核对该 ID 在各 Agent 的安装，不读取其他 Skill 的文件内容。
+    pub fn try_installed_skill(&self, id: &str, remote: &[RemoteSkill]) -> anyhow::Result<Vec<SkillEntry>> {
+        validate_skill_id(id)?;
+        self.collect_entries(remote, false, Some(id))
+    }
+
+    /// 首屏只读取清单和 Agent 启用状态。此结果不用于写操作或副本归属判断。
+    pub fn try_local_overview(&self) -> anyhow::Result<Vec<SkillEntry>> {
+        self.collect_entries(&[], true, None)
+    }
+
+    fn collect_entries(&self, remote: &[RemoteSkill], overview: bool, scoped_id: Option<&str>) -> anyhow::Result<Vec<SkillEntry>> {
+        let (state, native_config) = {
             let _guard = skills_coordination();
-            self.load_state_checked_unlocked()?
+            (self.load_state_checked_unlocked()?, self.read_native_skill_config()?)
         };
         let linked = self.linked_dir();
         let shared_root = self.shared_skills_dir();
         let mut entries: BTreeMap<(String, String), SkillEntry> = BTreeMap::new();
 
         for skill in remote {
+            if scoped_id.is_some_and(|id| !state.installed.get(id).is_some_and(|installed|
+                installed.repo_key == skill.repo_key && installed.repo_path == skill.repo_path)) {
+                continue;
+            }
             if state.instance_records.values().flat_map(|records| records.values()).any(|record| {
                 record.installed.repo_key == skill.repo_key && record.installed.repo_path == skill.repo_path
                     && state.installed.get(&record.installed.id).is_some_and(|primary|
@@ -1672,8 +1691,12 @@ impl SkillsManager {
             }) {
                 continue;
             }
-            let installed = state.installed.values().find(|item|
-                item.repo_key == skill.repo_key && item.repo_path == skill.repo_path);
+            let installed = if let Some(id) = scoped_id {
+                state.installed.get(id)
+            } else {
+                state.installed.values().find(|item|
+                    item.repo_key == skill.repo_key && item.repo_path == skill.repo_path)
+            };
             let id = installed.map(|item| item.id.clone()).unwrap_or_else(|| skill.id.clone());
             entries.insert(
                 (skill.repo_key.clone(), id.clone()),
@@ -1719,6 +1742,7 @@ impl SkillsManager {
 
         // 已安装但远端清单里没有的（仓库删了、或本地手工放的），仍要能看见和卸载。
         for (id, installed) in &state.installed {
+            if scoped_id.is_some_and(|selected| id != selected) { continue; }
             entries.entry((installed.repo_key.clone(), id.clone())).or_insert_with(|| SkillEntry {
                 id: id.clone(),
                 instance_key: id.clone(),
@@ -1754,21 +1778,26 @@ impl SkillsManager {
             });
         }
 
-        for skill in self.list_bundled_skills() {
+        for skill in self.list_bundled_skills(scoped_id) {
             entries.entry((skill.repo_key.clone(), skill.id.clone())).or_insert(skill);
         }
 
         // 用户让 Codex 自己建的 skill（或手工放进 skills 目录的）不会进 state.installed，
         // 也不在远端清单里，此前因此完全不显示（issue #862）。这里扫描 linked_dir 补上。
-        for skill in self.list_local_skills() {
-            if !entries.values().any(|item| item.id == skill.id && item.installed) {
+        let mut installed_ids: BTreeSet<_> = entries.values()
+            .filter(|entry| entry.installed).map(|entry| entry.id.clone()).collect();
+        let mut manifests = BTreeMap::new();
+        for skill in self.list_local_skills(scoped_id) {
+            manifests.insert(linked.join(&skill.id), skill.name.clone());
+            if installed_ids.insert(skill.id.clone()) {
                 entries.entry((skill.repo_key.clone(), skill.id.clone())).or_insert(skill);
             }
         }
 
         if let Some(root) = shared_root {
-            for (id, (name, description)) in scan_shared_skill_dirs(root)? {
-                if !entries.values().any(|item| item.id == id && item.installed) {
+            for (id, (name, description)) in scan_shared_skill_dirs(root, scoped_id)? {
+                manifests.insert(root.join(&id), name.clone());
+                if installed_ids.insert(id.clone()) {
                     entries.insert((String::new(), id.clone()), SkillEntry {
                         id: id.clone(),
                         instance_key: id.clone(),
@@ -1803,9 +1832,13 @@ impl SkillsManager {
         }
 
         // 只放在 Claude / Grok 自己 skills 目录里的 Skill（不是本工具建的软链），也要能看见、能启用到别处。
+        let mut active_agents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (agent, dir) in &self.agent_dirs {
-            for skill in scan_skill_dirs(dir) {
-                if !entries.values().any(|item| item.id == skill.0 && item.installed) {
+            for skill in scan_skill_dirs(dir, scoped_id) {
+                if overview {
+                    active_agents.entry(skill.0.clone()).or_default().push(agent.clone());
+                }
+                if installed_ids.insert(skill.0.clone()) {
                     let (name, description) = skill.1;
                     entries.insert((String::new(), skill.0.clone()), SkillEntry {
                         id: skill.0.clone(),
@@ -1845,11 +1878,13 @@ impl SkillsManager {
             if !entry.installed {
                 continue;
             }
-            entry.managed = self.source_dir.join(&entry.id).is_dir();
-            let source = self.source_dir.join(&entry.id);
-            entry.managed_source_dir = source.join(SKILL_MANIFEST_FILE).is_file().then_some(source);
-            entry.managed_source_status = entry.managed_source_dir.as_ref().map(|_| "stored".into());
-            let managed_association_path = self.unclaimed_managed_source(&entry.id, &state);
+            if !overview {
+                let source = self.source_dir.join(&entry.id);
+                entry.managed = source.is_dir();
+                entry.managed_source_dir = source.join(SKILL_MANIFEST_FILE).is_file().then_some(source);
+                entry.managed_source_status = entry.managed_source_dir.as_ref().map(|_| "stored".into());
+            }
+            let managed_association_path = if overview { None } else { self.unclaimed_managed_source(&entry.id, &state) };
             let mut agents = Vec::new();
             let codex_path = if entry.bundled {
                 linked.join(BUNDLED_SKILLS_DIR).join(&entry.id)
@@ -1864,13 +1899,26 @@ impl SkillsManager {
             }
             for (root_kind, path) in roots {
                 let manifest = path.join(SKILL_MANIFEST_FILE);
-                if !manifest.is_file() { continue; }
-                let (name, _) = read_skill_manifest(&manifest, &entry.id);
-                let (enabled, status_error) = match native_config.name_for_matching(&manifest, &name)
+                let name = if entry.bundled {
+                    &entry.name
+                } else if let Some(name) = manifests.get(&path) {
+                    name
+                } else {
+                    continue;
+                };
+                let (enabled, status_error) = match native_config.name_for_matching(&manifest, name)
                     .and_then(|name| native_config.enabled(&manifest, &name)) {
                     Ok(enabled) => (enabled, None),
                     Err(error) => (false, Some(format!("{error:#}"))),
                 };
+                if overview {
+                    entry.locations.push(SkillLocation {
+                        manifest_path: manifest.to_string_lossy().into_owned(),
+                        root_kind: root_kind.to_string(), enabled, status_error,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let resolved = path.canonicalize().ok();
                 let managed = root_kind == "shared" && state.unified_baselines.contains_key(&entry.id) && is_managed_copy(&path)
                     || root_kind == "codex" && (is_managed_copy(&path)
@@ -1903,6 +1951,13 @@ impl SkillsManager {
             entry.enabled = entry.locations.iter().any(|location| location.enabled);
             if entry.enabled {
                 agents.push("codex".to_string());
+            }
+            if overview {
+                if !entry.bundled {
+                    agents.extend(active_agents.remove(&entry.id).unwrap_or_default());
+                }
+                entry.agents = agents;
+                continue;
             }
             if !entry.bundled {
                 for (agent, dir) in &self.agent_dirs {
@@ -1985,8 +2040,11 @@ impl SkillsManager {
             }
             entry.agents = agents;
         }
+        if overview {
+            return Ok(entries);
+        }
         let mut visible = Vec::new();
-        for mut entry in entries {
+        'entries: for mut entry in entries {
             if let Some(target) = state.instance_targets.get(&entry.id)
                 .filter(|_| entry.installed && !entry.bundled)
             {
@@ -2028,14 +2086,28 @@ impl SkillsManager {
             let mut comparison_error = None;
             for location in &entry.locations {
                 let path = Path::new(&location.manifest_path).parent().context("Skill 路径没有父目录")?;
-                let resolved = path.canonicalize()?;
-                match skill_directory_digest(&resolved) {
-                    Ok(Some(digest)) => {
-                        hashes.insert(digest);
-                        path_hashes.insert(resolved.clone(), digest);
+                let resolved = match path.canonicalize() {
+                    Ok(path) => path,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && scoped_id.is_none() => {
+                        // 另一个开关或更新可能刚移走目录。只重读这个 ID，不重扫整个库。
+                        visible.extend(self.try_installed_skill(&entry.id, remote)?.into_iter().filter(|s| !s.bundled));
+                        continue 'entries;
                     }
-                    Ok(None) => comparison_error = Some(format!("Skill 目录已不存在：{}", resolved.display())),
-                    Err(error) => comparison_error = Some(format!("{error:#}")),
+                    Err(error) => {
+                        comparison_error = Some(format!("无法解析 Skill 目录 {}：{error}", path.display()));
+                        groups.entry(path.to_path_buf()).or_default().push(location.clone());
+                        continue;
+                    }
+                };
+                if !path_hashes.contains_key(&resolved) {
+                    match skill_directory_digest(&resolved) {
+                        Ok(Some(digest)) => {
+                            hashes.insert(digest);
+                            path_hashes.insert(resolved.clone(), digest);
+                        }
+                        Ok(None) => comparison_error = Some(format!("Skill 目录已不存在：{}", resolved.display())),
+                        Err(error) => comparison_error = Some(format!("{error:#}")),
+                    }
                 }
                 if !location.managed || location.selectable {
                     originals.insert(resolved.clone());
@@ -2057,12 +2129,11 @@ impl SkillsManager {
             let source = self.source_dir.join(&entry.id);
             let mut source_hash = None;
             if source.join(SKILL_MANIFEST_FILE).is_file() {
-                match skill_directory_digest(&source) {
+                let referenced = source.canonicalize().ok().and_then(|path| path_hashes.get(&path).copied());
+                match referenced.map_or_else(|| skill_directory_digest(&source), |digest| Ok(Some(digest))) {
                     Ok(Some(digest)) => {
                         source_hash = Some(digest);
-                        entry.managed_source_status = Some(if source.canonicalize()
-                            .is_ok_and(|path| path_hashes.contains_key(&path))
-                        {
+                        entry.managed_source_status = Some(if referenced.is_some() {
                             "referenced"
                         } else if comparison_error.is_some() {
                             "unknown"
@@ -2324,7 +2395,7 @@ impl SkillsManager {
     ///
     /// 软链（本工具安装的）与 `.system` 已在别的分支处理过，这里只兜底「本地自建」，
     /// 因此不做安装/卸载，只读展示。
-    fn list_local_skills(&self) -> Vec<SkillEntry> {
+    fn list_local_skills(&self, scoped_id: Option<&str>) -> Vec<SkillEntry> {
         let root = self.linked_dir();
         let Ok(dir) = std::fs::read_dir(&root) else {
             return Vec::new();
@@ -2338,7 +2409,7 @@ impl SkillsManager {
             let Some(id) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if id == BUNDLED_SKILLS_DIR || id.starts_with('.') {
+            if id.starts_with('.') || scoped_id.is_some_and(|selected| selected != id) {
                 continue;
             }
             let manifest = path.join(SKILL_MANIFEST_FILE);
@@ -2664,7 +2735,7 @@ impl SkillsManager {
     }
 
     /// codex 随包附带的 `.system` skill，只列出来让用户知道有这些，不参与安装。
-    fn list_bundled_skills(&self) -> Vec<SkillEntry> {
+    fn list_bundled_skills(&self, scoped_id: Option<&str>) -> Vec<SkillEntry> {
         let root = self.linked_dir().join(BUNDLED_SKILLS_DIR);
         let Ok(dir) = std::fs::read_dir(&root) else {
             return Vec::new();
@@ -2678,6 +2749,7 @@ impl SkillsManager {
             let Some(id) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
+            if scoped_id.is_some_and(|selected| selected != id) { continue; }
             let manifest = path.join(SKILL_MANIFEST_FILE);
             if !manifest.is_file() {
                 continue;
@@ -3310,7 +3382,7 @@ impl SkillsManager {
     pub fn preview_skill_duplicates(&self) -> anyhow::Result<SkillDuplicatePreview> {
         let shared_root = self.shared_skills_dir();
         let shared_skills = match shared_root {
-            Some(root) => scan_shared_skill_dirs(root)?,
+            Some(root) => scan_shared_skill_dirs(root, None)?,
             None => Vec::new(),
         };
         let native_config = self.read_native_skill_config()?;
@@ -3734,6 +3806,10 @@ impl SkillsManager {
     }
 
     pub fn try_list_backups(&self) -> anyhow::Result<Vec<SkillBackup>> {
+        self.try_list_backups_for(None)
+    }
+
+    pub fn try_list_backups_for(&self, scoped_id: Option<&str>) -> anyhow::Result<Vec<SkillBackup>> {
         let state = self.load_state_checked_unlocked()?;
         #[cfg(test)]
         BACKUP_LIST_SNAPSHOT_HOOK.with(|hook| {
@@ -3745,6 +3821,7 @@ impl SkillsManager {
         let mut missing_ids = BTreeSet::new();
         for backup_id in state.backup_origins.keys().filter(|id| id.starts_with("@external/")) {
             let (path, name) = Self::resolve_external_backup(backup_id, &state)?;
+            if scoped_id.is_some_and(|id| split_backup_id(&name).0 != id) { continue; }
             let missing = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.is_dir() && !metadata_is_link(&metadata) => false,
                 Ok(_) => anyhow::bail!("Skill 备份不是实体目录：{}", path.display()),
@@ -3756,7 +3833,9 @@ impl SkillsManager {
             }
             external.push((backup_id, path, name, missing));
         }
-        for backup_id in state.update_backup_groups.values().flat_map(|group| &group.backup_ids)
+        for backup_id in state.update_backup_groups.values()
+            .filter(|group| scoped_id.is_none_or(|id| group.installed.id == id))
+            .flat_map(|group| &group.backup_ids)
             .filter(|id| !id.starts_with("@external/"))
         {
             let (path, _) = self.resolve_backup(backup_id)?;
@@ -3803,12 +3882,13 @@ impl SkillsManager {
             for entry in dir {
                 let entry = entry.with_context(|| format!("无法读取 Skill 备份目录：{}", root.display()))?;
                 let path = entry.path();
-                let metadata = std::fs::symlink_metadata(&path)
-                    .with_context(|| format!("无法读取 Skill 备份：{}", path.display()))?;
-                if !metadata.is_dir() || metadata_is_link(&metadata) { continue; }
                 let Some(id) = path.file_name().and_then(|name| name.to_str()) else { continue };
                 if id.starts_with('.') { continue; }
                 let (skill_id, backed_up_at) = split_backup_id(id);
+                if scoped_id.is_some_and(|selected| skill_id != selected) { continue; }
+                let metadata = std::fs::symlink_metadata(&path)
+                    .with_context(|| format!("无法读取 Skill 备份：{}", path.display()))?;
+                if !metadata.is_dir() || metadata_is_link(&metadata) { continue; }
                 let (name, version) = backup_metadata(&path, &skill_id);
                 let backup_id = format!("{prefix}{id}");
                 let origin = state.backup_origins.get(&backup_id);
@@ -4451,15 +4531,14 @@ pub fn parse_skills_from_tree(repo: &SkillRepo, tree: &Value) -> Vec<RemoteSkill
         let Some(path) = item.get("path").and_then(Value::as_str) else {
             continue;
         };
-        let sha = item
-            .get("sha")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        for (directory, files) in &mut subtrees {
-            let directory_prefix = if directory.is_empty() { String::new() } else { format!("{directory}/") };
-            if let Some(relative) = path.strip_prefix(&directory_prefix) {
-                files.push((relative.to_string(), sha.clone()));
+        let sha = item.get("sha").and_then(Value::as_str).unwrap_or_default();
+        // 文件只可能属于根与它的祖先目录；嵌套清单仍需同时计入外层 Skill。
+        if let Some(files) = subtrees.get_mut("") {
+            files.push((path.to_string(), sha.to_string()));
+        }
+        for (end, _) in path.match_indices('/') {
+            if end != 0 && let Some(files) = subtrees.get_mut(&path[..end]) {
+                files.push((path[end + 1..].to_string(), sha.to_string()));
             }
         }
     }
@@ -6024,7 +6103,7 @@ fn remove_symlink(link: &Path, _file_type: &std::fs::FileType) -> std::io::Resul
 }
 
 /// 扫描一个 skills 目录中包含 `SKILL.md` 的目录和有效链接，跳过隐藏目录。
-fn scan_skill_dirs(root: &Path) -> Vec<(String, (String, String))> {
+fn scan_skill_dirs(root: &Path, scoped_id: Option<&str>) -> Vec<(String, (String, String))> {
     let Ok(dir) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -6032,7 +6111,7 @@ fn scan_skill_dirs(root: &Path) -> Vec<(String, (String, String))> {
     for entry in dir.flatten() {
         let path = entry.path();
         let Some(id) = path.file_name().and_then(|name| name.to_str()).map(str::to_string) else { continue };
-        if id.starts_with('.') {
+        if id.starts_with('.') || scoped_id.is_some_and(|selected| selected != id) {
             continue;
         }
         let manifest = path.join(SKILL_MANIFEST_FILE);
@@ -6045,7 +6124,7 @@ fn scan_skill_dirs(root: &Path) -> Vec<(String, (String, String))> {
     skills
 }
 
-fn scan_shared_skill_dirs(root: &Path) -> anyhow::Result<Vec<(String, (String, String))>> {
+fn scan_shared_skill_dirs(root: &Path, scoped_id: Option<&str>) -> anyhow::Result<Vec<(String, (String, String))>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -6055,7 +6134,7 @@ fn scan_shared_skill_dirs(root: &Path) -> anyhow::Result<Vec<(String, (String, S
     for entry in entries {
         let entry = entry?;
         let Some(id) = entry.file_name().to_str().map(str::to_string) else { continue };
-        if id.starts_with('.') { continue; }
+        if id.starts_with('.') || scoped_id.is_some_and(|selected| selected != id) { continue; }
         let manifest = entry.path().join(SKILL_MANIFEST_FILE);
         if manifest.is_file() {
             skills.push((id.clone(), read_skill_manifest(&manifest, &id)));
@@ -7427,6 +7506,48 @@ mod tests {
     fn write_skill(dir: &Path, content: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    #[test]
+    fn agent_directory_moved_during_inventory_only_refreshes_its_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = multi_agent_manager(&temp);
+        let copy = temp.path().join("claude-skills/alpha");
+        let moved = temp.path().join("disabled");
+        write_skill(&manager.linked_dir().join("alpha"), "original");
+        write_skill(&copy, "original");
+        write_skill(&manager.linked_dir().join("beta"), "other");
+        DIGEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            std::fs::rename(copy, moved).unwrap();
+        })));
+        let entries = manager.try_local_inventory().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entry(&entries, "alpha").agents, ["codex"]);
+        assert!(entry(&entries, "alpha").conflict.is_none());
+        assert_eq!(entry(&entries, "beta").agents, ["codex"]);
+    }
+
+    #[test]
+    fn scoped_inventory_excludes_uninstalled_entries_and_skips_other_skill_digests() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = multi_agent_manager(&temp);
+        write_skill(&manager.linked_dir().join("alpha"), "original");
+        write_skill(&temp.path().join("claude-skills/alpha"), "changed");
+        write_skill(&temp.path().join("grok-skills/beta"), "only");
+        let remote = RemoteSkill {
+            id: "beta".into(), name: "remote".into(), repo_path: "beta".into(),
+            description: String::new(), repo_key: "acme/kit@main".into(), content_hash: "new".into(),
+        };
+        DIGEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|| {})));
+        let beta = manager.try_installed_skill("beta", &[remote]).unwrap();
+        assert!(DIGEST_HOOK.with(|hook| hook.borrow_mut().take().is_some()));
+        assert_eq!(beta.len(), 1);
+        assert!(beta[0].installed && beta[0].repo_key.is_empty());
+        assert_eq!(beta[0].agents, ["grok"]);
+        let alpha = manager.try_installed_skill("alpha", &[]).unwrap();
+        assert_eq!(alpha.len(), 2);
+        assert!(alpha.iter().all(|item| item.id == "alpha" && item.conflict_kind.as_deref() == Some("different-copies")));
+        assert!(manager.try_installed_skill("../alpha", &[]).is_err());
     }
 
     #[test]
@@ -11271,6 +11392,30 @@ mod tests {
         );
 
         assert_ne!(before[0].content_hash, after[0].content_hash);
+    }
+
+    #[test]
+    fn nested_blob_only_changes_ancestor_skill_hashes() {
+        let repo = parse_repo_key("acme/kit@main").unwrap();
+        let hashes = |repo: &SkillRepo, sha: &str| {
+            let tree = json!({"tree": [
+                {"type":"blob", "path":"SKILL.md", "sha":"root"},
+                {"type":"blob", "path":"alpha/SKILL.md", "sha":"a"},
+                {"type":"blob", "path":"alpha/nested/SKILL.md", "sha":"b"},
+                {"type":"blob", "path":"alpha/nested/file.txt", "sha":sha},
+                {"type":"blob", "path":"alpha/next/SKILL.md", "sha":"c"},
+                {"type":"blob", "path":"alpha/nest/SKILL.md", "sha":"d"}
+            ]});
+            parse_skills_from_tree(repo, &tree).into_iter()
+                .map(|skill| (skill.repo_path, skill.content_hash)).collect::<BTreeMap<_, _>>()
+        };
+        let before = hashes(&repo, "old");
+        let after = hashes(&repo, "new");
+        for path in [".", "alpha", "alpha/nested"] { assert_ne!(before[path], after[path]); }
+        for path in ["alpha/next", "alpha/nest"] { assert_eq!(before[path], after[path]); }
+        let scoped = hashes(&SkillRepo { subdir: "alpha/nested".into(), ..repo }, "new");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped["alpha/nested"], after["alpha/nested"]);
     }
 
     #[test]
