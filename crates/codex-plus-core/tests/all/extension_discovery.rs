@@ -563,6 +563,45 @@ async fn live_install_from_real_github() {
 
 
 #[tokio::test]
+async fn reinstall_rechecks_same_version_files_after_confirmation_preview() {
+    let root = tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/codeload/alice/notes/zip/{SHA_V1}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(package_zip("notes", &manifest("notes", "1.0.0"))))
+        .mount(&server).await;
+    let store = CommunityStore::new(root.path());
+    let manager = manager(root.path());
+    let endpoints = endpoints(&server);
+    let pinned = PinnedPackage {
+        repo: "alice/notes".into(), id: "notes".into(), tag: None, sha: SHA_V1.into(), channel: "curated".into(),
+    };
+    let prepare = || store.prepare_pinned(&endpoints, &manager, &pinned);
+    let first = prepare().await.unwrap();
+    store.install(&manager, first["token"].as_str().unwrap(), false, false).unwrap();
+    let second = prepare().await.unwrap();
+    assert!(second["conflict"].is_null());
+    let file = manager.user_dir().join("notes/main.js");
+    let original = std::fs::read(&file).unwrap();
+    let edited = vec![b' '; original.len()];
+    std::fs::write(&file, &edited).unwrap();
+    assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+    let records = || codex_plus_core::extension_discovery::installed_records(&store, &manager);
+    assert_eq!(records()["notes"].channel, "local");
+    assert_eq!(store.load_state().installs["notes"].channel, "curated");
+    assert!(store.install(&manager, second["token"].as_str().unwrap(), true, false).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+    std::fs::write(&file, original).unwrap();
+    assert!(prepare().await.unwrap()["conflict"].is_null());
+    assert_eq!(records()["notes"].channel, "curated");
+    let state_path = root.path().join("extension_community.json");
+    let mut state = store.load_state();
+    state.installs.get_mut("notes").unwrap().package_digest = None;
+    std::fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(prepare().await.unwrap()["conflict"]["source"], "local");
+}
+
+#[tokio::test]
 async fn curated_packages_install_pinned_and_lock_out_community_replacements() {
     let root = tempdir().unwrap();
     let server = MockServer::start().await;

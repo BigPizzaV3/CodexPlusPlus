@@ -81,10 +81,13 @@ pub fn package_files(dir: &Path, errors: &mut Vec<String>) -> Vec<(String, u64)>
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
+        let mut entries = match std::fs::read_dir(&current).and_then(|items| items.collect::<Result<Vec<_>, _>>()) {
+            Ok(entries) => entries,
+            Err(error) => {
+                errors.push(format!("无法遍历拓展目录：{error}"));
+                continue;
+            }
         };
-        let mut entries = entries.flatten().collect::<Vec<_>>();
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let path = entry.path();
@@ -92,16 +95,22 @@ pub fn package_files(dir: &Path, errors: &mut Vec<String>) -> Vec<(String, u64)>
             if name == ".git" || name == ".DS_Store" {
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    errors.push(format!("无法检查拓展文件 {name}：{error}"));
+                    continue;
+                }
             };
             let relative = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
             if meta.file_type().is_symlink() {
                 errors.push(format!("{relative} 是软链，发布前请换成真实文件"));
             } else if meta.is_dir() {
                 stack.push(path);
-            } else {
+            } else if meta.is_file() {
                 files.push((relative, meta.len()));
+            } else {
+                errors.push(format!("{relative} 不是普通文件"));
             }
         }
     }
