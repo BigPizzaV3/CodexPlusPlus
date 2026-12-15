@@ -124,6 +124,13 @@ pub fn query_execution_detail(codex_home: &Path, query: &Value) -> Value {
     }
 }
 
+/// 拒绝读取不代表撤销授权，不丢弃迁移期间的网关日志保护。
+pub fn clear_query_cache(codex_home: &Path) {
+    if let Ok(home) = fs::canonicalize(codex_home) {
+        structured::clear_query_cache(&home);
+    }
+}
+
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
 pub fn clear_history(codex_home: &Path) {
     if let Ok(home) = fs::canonicalize(codex_home) {

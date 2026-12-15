@@ -332,6 +332,10 @@ pub trait BridgeDataService: Send + Sync {
     }
     /// 关闭查询时释放本进程的只读缓存，默认实现兼容其他数据服务。
     async fn clear_usage_history(&self) {}
+    /// 只有用户明确关闭记录时才释放等待授权的日志保护。
+    async fn disable_usage_history(&self) {
+        self.clear_usage_history().await;
+    }
     async fn whale_session(&self, _session: SessionRef) -> anyhow::Result<Value> {
         Ok(json!({"status": "unavailable", "message": "当前后端暂不支持会话用量摘要"}))
     }
@@ -502,7 +506,11 @@ pub async fn handle_bridge_request(
             if let Ok(settings) = &result
                 && !settings.usage_history_enabled
             {
-                ctx.data.clear_usage_history().await;
+                if payload.get("usageHistoryEnabled") == Some(&Value::Bool(false)) {
+                    ctx.data.disable_usage_history().await;
+                } else {
+                    ctx.data.clear_usage_history().await;
+                }
             }
             // Codex 设置页改了设置：通知管理器重新读取，两边开关保持一致。
             if result.is_ok() {

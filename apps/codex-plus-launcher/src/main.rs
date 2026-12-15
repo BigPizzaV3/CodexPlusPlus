@@ -1847,6 +1847,13 @@ impl BridgeDataService for LauncherDataService {
     }
 
     async fn clear_usage_history(&self) {
+        let _ = tokio::task::spawn_blocking(|| {
+            let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+            codex_plus_data::usage_history::clear_query_cache(&home);
+        }).await;
+    }
+
+    async fn disable_usage_history(&self) {
         let _ = tokio::task::spawn_blocking(clear_usage_history).await;
     }
 

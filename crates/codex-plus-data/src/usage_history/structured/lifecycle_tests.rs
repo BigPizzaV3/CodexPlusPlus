@@ -151,6 +151,86 @@ fn idle_expiry_releases_index_and_clear_joins_inflight_worker() {
 }
 
 #[test]
+fn legacy_consent_holds_gateway_receipts_until_grant_or_disable() {
+    use codex_plus_core::request_log::{RequestLogEntry, append_request_log_at, set_request_log_path_for_tests};
+    use std::io::Write;
+    let _serial = SERIAL.lock().unwrap();
+    let _request_log = codex_plus_core::request_log::request_log_test_guard();
+    let (root, home, settings, options) = fixture();
+    let log = root.path().join("requests.jsonl");
+    let at = Local::now().timestamp_millis();
+    let entry: RequestLogEntry = serde_json::from_value(json!({
+        "id":"first","threadId":"00000000-0000-4000-8000-000000000001",
+        "timestampMs":at,"startedAtMs":at-100,"durationMs":100,"method":"POST",
+        "path":"/v1/responses","statusCode":200,"success":true,"state":"success","stream":true,
+        "model":"provider/model","upstreamModel":"model","relayId":"provider",
+        "relayName":"Provider","wireApi":"responses","attempts":1,"autoRetries":0,
+        "finalResponseEvidence":"final-response-v1","finalResponseId":"resp-first",
+        "usage":{"inputTokens":100,"outputTokens":10,"cachedTokens":20,"cachedTokensKnown":true}
+    })).unwrap();
+    let mut last = entry.clone();
+    last.id = "last".into();
+    last.final_response_id = Some("resp-last".into());
+    let store = codex_plus_core::settings::SettingsStore::new(settings.clone());
+    let sync = || {
+        set_request_log_path_for_tests(Some(log.clone()));
+        let result = sync_provider_capture(&home, &settings);
+        set_request_log_path_for_tests(None);
+        result.unwrap();
+    };
+    for grant in [false, true] {
+        fs::write(&settings, r#"{"usageHistoryEnabled":true}"#).unwrap();
+        sync();
+        fs::write(&log, "").unwrap();
+        append_request_log_at(&log, &entry).unwrap();
+        // 对应拒绝查询后启动器走的清理路径，不能提前释放保护。
+        crate::usage_history::clear_query_cache(&home);
+        writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap(),
+            r#"{{"padding":"{}"}}"#, "x".repeat(2 * 1024 * 1024)).unwrap();
+        append_request_log_at(&log, &last).unwrap();
+        assert!(fs::read_to_string(&log).unwrap().contains("resp-first"));
+        assert_eq!(query_with_settings(&home, &options, &json!({}), settings.clone())["enabled"], false);
+        assert!(!root.path().join("usage-history").exists());
+        for full_save in [false, true] {
+            if full_save {
+                let mut form = store.load().unwrap();
+                form.codex_app_usage_status_line = true;
+                store.save(&form).unwrap();
+            } else {
+                store.update(json!({"codexAppUsageStatusLine":false})).unwrap();
+            }
+            sync();
+            let mut next = entry.clone();
+            next.id = format!("unrelated-{full_save}");
+            next.final_response_id = Some(format!("resp-{}", next.id));
+            append_request_log_at(&log, &next).unwrap();
+            assert!(fs::read_to_string(&log).unwrap().contains("resp-first"));
+            assert!(!store.load().unwrap().usage_history_enabled);
+            assert!(!root.path().join("usage-history").exists());
+        }
+        store.update(json!({"usageHistoryEnabled":grant})).unwrap();
+        sync();
+        if grant {
+            clear(&home);
+            let db = rusqlite::Connection::open_with_flags(
+                provider_cache::storage_dir(&home, &settings).join("usage-provider-cache.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ).unwrap();
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM completed_proxy_request_extra
+                 WHERE json_extract(data,'$.final_response_id') IN ('resp-first','resp-last')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 2);
+        } else {
+            append_request_log_at(&log, &last).unwrap();
+            assert!(!root.path().join("usage-history").exists());
+        }
+        assert!(!fs::read_to_string(&log).unwrap().contains("resp-first"));
+    }
+}
+
+#[test]
 fn enabled_recording_captures_without_a_history_query_and_stops_when_disabled() {
     use fs2::FileExt;
     use std::io::Write;

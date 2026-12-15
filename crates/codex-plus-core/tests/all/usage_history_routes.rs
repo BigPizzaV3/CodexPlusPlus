@@ -79,6 +79,7 @@ struct MockData {
     detail_queries: Mutex<Vec<Value>>,
     archive_queries: Mutex<Vec<Value>>,
     clears: AtomicUsize,
+    disables: AtomicUsize,
 }
 
 #[async_trait]
@@ -101,6 +102,9 @@ impl BridgeDataService for MockData {
     }
     async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
         Ok(json!({"status":"ok","directory":"usage-history/example","bytes":50,"indexBytes":20}))
+    }
+    async fn disable_usage_history(&self) {
+        self.disables.fetch_add(1, Ordering::SeqCst);
     }
     async fn clear_usage_history(&self) {
         self.clears.fetch_add(1, Ordering::SeqCst);
@@ -291,8 +295,21 @@ async fn saving_disabled_setting_clears_without_waiting_for_another_query() {
     let _state = crate::common::IsolatedTestState::new();
     let (ctx, data) = context(Some(true));
     handle_bridge_request(ctx, "/settings/set", json!({"usageHistoryEnabled":false})).await;
-    assert_eq!(data.clears.load(Ordering::SeqCst), 1);
+    assert_eq!(data.disables.load(Ordering::SeqCst), 1);
     assert!(data.queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unavailable_queries_and_unrelated_saves_do_not_disable_pending_capture() {
+    let _state = crate::common::IsolatedTestState::new();
+    let (ctx, data) = context(Some(false));
+    for route in ["/usage/history", "/usage/executions", "/usage/execution-detail"] {
+        let result = handle_bridge_request(ctx.clone(), route, json!({})).await;
+        assert_eq!(result["status"], "unavailable");
+    }
+    handle_bridge_request(ctx, "/settings/set", json!({"codexAppUsageStatusLine":true})).await;
+    assert_eq!(data.clears.load(Ordering::SeqCst), 4);
+    assert_eq!(data.disables.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
