@@ -265,7 +265,8 @@ test("Codex 「拓展」详情页挂拓展的设置面板：重画时搬回同�
   const detail = injectFragment("40-backend-settings.js");
   // 设置面板挂在详情的「设置」页签里（41-extension-detail.js）。
   assert.match(injectFragment("41-extension-detail.js"), /if \(panel && local\.enabled\) \{\s*return `<div class="codex-plus-extensions-detail-settings-host" data-codex-plus-settings-panel=/);
-  assert.match(detail, /detail\.innerHTML = renderCodexPlusExtensionsDetail\(\);[\s\S]{0,120}mountCodexPlusSettingsPanel\(detail\);/);
+  assert.match(detail, /detail\.innerHTML = renderCodexPlusExtensionsDetail\(\);\s*mountCodexPlusExtensionDetail\(detail\);/);
+  assert.match(detail, /function mountCodexPlusExtensionDetail\(root\) \{\s*mountCodexPlusSettingsPanel\(root\);/);
   assert.match(detail, /slot\.replaceWith\(mounted\.node\);/);
   assert.match(detail, /postJson\("\/user-scripts\/set-config", \{ key, values:/);
   assert.match(detail, /window\.__codexPlusUserScripts\?\.updateConfig\?\.\(key, config\)/);
@@ -276,9 +277,10 @@ test("Codex 「拓展」详情页挂拓展的设置面板：重画时搬回同�
 
 test("管理器里没有桌宠专属代码：「设置」按钮放在行上，有设置页的拓展打开它自己的设置页", () => {
   assert.doesNotMatch(app, /AgentPet|agentPet"|AGENT_PET/);
+  assert.match(app, /script\.source === "bundled" \|\| script\.package\?\.channel === "official" \? t\("官方"\)/);
   assert.match(app, /aria-label=\{tf\("\{0\} 设置", \[displayName\]\)\}/);
-  // 设置在行下面展开（包一层 cx-row-expand 放进同一张卡片）。
-  assert.match(app, /\{configOpen && settingsPage \? \(\s*(?:<div className="cx-row-expand">)?<ExtensionManagerPanel\s*kind="settings"/);
-  assert.match(app, /\{configOpen && !settingsPage && configSchema\.length \? \(\s*(?:<div className="cx-row-expand">)?<ExtensionConfigForm/);
+  assert.match(app, /settings: settingsPage \? \(\s*<ExtensionManagerPanel\s*kind="settings"/);
+  assert.match(app, /: configSchema\.length \? \(\s*<ExtensionConfigForm/);
+  assert.match(app, /onClick=\{\(\) => setDetailTab\("settings"\)\}/);
   assert.doesNotMatch(app, /t\("Codex 用量挂件"\)|WhaleBalanceSettingsFields/);
 });

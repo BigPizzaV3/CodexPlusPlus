@@ -699,14 +699,17 @@ pub async fn handle_bridge_request(
             if key.is_empty() {
                 Ok(json!({ "status": "failed", "message": "拓展 key 不能为空" }))
             } else {
-                // merge：拓展自己的设置面板保存（只覆盖给出的项）；通用表单逐项保存时传的是整份，照旧整份替换。
+                // merge：拓展自己的设置面板和通用表单逐项保存时只覆盖给出的项。
                 let saved = if payload.get("merge").and_then(Value::as_bool).unwrap_or(false) {
                     ctx.runtime.merge_extension_config(key, values).await
                 } else {
                     ctx.runtime.set_extension_config(key, values).await
                 };
                 match saved {
-                    Ok(value) => Ok(value),
+                    Ok(value) => {
+                        crate::user_scripts::notify_user_scripts_changed(false);
+                        Ok(value)
+                    }
                     Err(error) => Ok(json!({ "status": "failed", "message": format!("{error:#}") })),
                 }
             }
@@ -723,13 +726,24 @@ pub async fn handle_bridge_request(
                 }
             }
         }
-        "/user-scripts/load" => ctx.runtime.load_user_scripts().await,
-        "/user-scripts/reload" => match ctx.runtime.reload_user_scripts().await {
-            Err(error) if error.is::<crate::user_scripts::ReloadOutcomeUnknown>() => {
-                Ok(json!({ "status": "unknown", "message": error.to_string() }))
+        "/user-scripts/load" => {
+            let result = ctx.runtime.load_user_scripts().await;
+            if result.as_ref().is_ok_and(|inventory| inventory["initial_ran"] == true) {
+                crate::user_scripts::notify_user_scripts_changed(false);
             }
-            result => result,
-        },
+            result
+        }
+        "/user-scripts/reload" => {
+            // 启停、安装与卸载都在重载前落盘；即使重载失败，管理器也要重新读取实际状态。
+            let result = ctx.runtime.reload_user_scripts().await;
+            crate::user_scripts::notify_user_scripts_changed(false);
+            match result {
+                Err(error) if error.is::<crate::user_scripts::ReloadOutcomeUnknown>() => {
+                    Ok(json!({ "status": "unknown", "message": error.to_string() }))
+                }
+                result => result,
+            }
+        }
         "/cdp/targets" => ctx.runtime.cdp_targets().await,
         "/cdp/evaluate" => ctx.runtime.cdp_evaluate(payload.clone()).await,
         // 系统鼠标位置：拓展写「桌宠跟随鼠标」这类功能用（页面里拿不到窗口外的鼠标）。只读。

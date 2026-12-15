@@ -101,6 +101,11 @@ for (const fileName of fragmentFiles) {
 }
 
 const mergedPlain = {};
+// 发布步骤和报错来自后端响应，不会作为字面量出现在侧栏脚本中。
+const publishSource = await readFile(path.join(root, "crates/codex-plus-core/src/extension_publish.rs"), "utf8");
+for (const key of Object.keys(managerPack.EN_BACKEND)) {
+  if (publishSource.includes(`"${key}"`)) referenced.add(key);
+}
 const managerPlainSources = [
   managerPack.EN_PLAIN || {},
   managerPack.EN_BACKEND || {},

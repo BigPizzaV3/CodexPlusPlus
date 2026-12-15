@@ -1895,8 +1895,9 @@ fn launch_codex_multi_instance_blocking(request: CodexMultiLaunchRequest) -> Com
             );
         }
     };
-    let shared_config_home = codex_plus_core::user_dirs::BaseDirs::new()
-        .map(|dirs| dirs.home_dir().join(".config"))
+    let shared_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| codex_plus_core::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
     let ((requests, worker_output), (worker_input, replies)) =
         match std::io::pipe().and_then(|requests| Ok((requests, std::io::pipe()?))) {
@@ -2031,8 +2032,8 @@ fn list_codex_multi_instances_blocking() -> CommandResult<CodexMultiInstancesPay
     let mut instances = Vec::new();
     if let Ok(settings) = SettingsStore::default().load()
         && let Ok(Some(latest)) = StatusStore::default().load_latest()
+        && let Some(debug_port) = latest.debug_port
     {
-        let debug_port = latest.debug_port.unwrap_or(default_debug_port());
         // 主实例同样以端口为准：`find_codex_processes_for_debug_port` 在 Windows 上
         // 不区分端口，用它会让主实例行在任何 Codex 进程存在时都显示运行中。
         let running = codex_plus_core::cdp::endpoint_available(debug_port);
@@ -2928,6 +2929,7 @@ pub fn run_codex_multi_worker(options_path: &Path) -> anyhow::Result<()> {
     codex_plus_core::settings::set_external_settings_change_listener(
         codex_plus_launcher::sync_usage_history_capture,
     );
+    crate::register_extension_market_routes();
     let receipt = match crate::remote_control_worker::register_routes()
         .and_then(|()| codex_plus_launcher::start_with_receipt(launch_options))
     {
@@ -8374,23 +8376,60 @@ pub fn plugin_market_install_status(source: String, id: String) -> Value {
     }
 }
 
+// 主实例在前，多开沿用现有进程身份校验。没有本管理器的启动记录时不猜测默认端口。
+pub(crate) async fn user_script_debug_ports() -> anyhow::Result<Vec<u16>> {
+    let listed = list_codex_multi_instances().await;
+    anyhow::ensure!(listed.status == "ok", "{}", listed.message);
+    Ok(listed.payload.instances.into_iter()
+        .filter(|instance| instance.running)
+        .map(|instance| instance.debug_port)
+        .collect())
+}
+
+// 刷新和热重载都按脚本 key 合并。整页刷新只返回磁盘清单，不能覆盖其他页面已确认的状态。
+fn merge_script_report(current: &mut Value, incoming: Value) {
+    let priority = |script: &Value| match script["status"].as_str() {
+        Some("failed") => 4,
+        Some("unknown") => 3,
+        Some("loaded") => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+    if priority(&incoming) > priority(current) {
+        *current = incoming;
+    } else if current["status"] == "failed" && incoming["status"] == "failed" {
+        let previous = current["error"].as_str().unwrap_or_default();
+        let error = incoming["error"].as_str().unwrap_or_default();
+        if !error.is_empty() && !previous.split("\n\n").any(|part| part == error) {
+            current["error"] = json!(if previous.is_empty() {
+                error.to_owned()
+            } else {
+                format!("{previous}\n\n{error}")
+            });
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn refresh_user_script_inventory() -> CommandResult<SettingsPayload> {
-    let debug_port = StatusStore::default()
-        .load_latest()
-        .ok()
-        .flatten()
-        .and_then(|status| status.debug_port)
-        .unwrap_or_else(default_debug_port);
+    let ports = match user_script_debug_ports().await {
+        Ok(ports) => ports,
+        Err(error) => return failed(&error.to_string(), fallback_settings_payload()),
+    };
     let manager = default_user_script_manager();
     // 装了新拓展、手改了清单之后界面都会重读一次清单：顺带把 Claude 页面的注入计划换成新的。
     let _ = tauri::async_runtime::spawn_blocking(codex_plus_core::claude_localization::refresh_page_injection).await;
-    let (user_scripts, message) = match codex_plus_core::user_scripts::live_runtime_status(
-        debug_port,
-    )
-    .await
-    {
-        Ok(runtime_status) => (
+    let mut runtime = None;
+    for port in ports {
+        if let Ok(Value::Object(status)) = codex_plus_core::user_scripts::live_runtime_status(port).await {
+            let scripts = runtime.get_or_insert_with(|| json!({}));
+            for (key, report) in status {
+                merge_script_report(&mut scripts[&key], report);
+            }
+        }
+    }
+    let (user_scripts, message) = match runtime {
+        Some(runtime_status) => (
             manager
                 .inventory_with_runtime_status(Some(&runtime_status))
                 .unwrap_or_else(
@@ -8398,77 +8437,116 @@ pub async fn refresh_user_script_inventory() -> CommandResult<SettingsPayload> {
                 ),
             "已同步 Codex 用户脚本运行状态。",
         ),
-        Err(_) => (
+        None => (
             manager.inventory().unwrap_or_else(
                 |error| json!({ "enabled": true, "scripts": [], "error": error.to_string() }),
             ),
             "Codex 未运行或暂不可连接，已显示本地脚本状态。",
         ),
     };
-    ok(
-        message,
-        SettingsPayload {
-            revision: SettingsStore::default().revision().unwrap_or_default(),
-            settings: SettingsStore::default().load().unwrap_or_default(),
-            settings_path: codex_plus_core::paths::default_settings_path()
-                .to_string_lossy()
-                .to_string(),
-            user_scripts,
-        },
-    )
+    ok(message, settings_with_user_scripts(user_scripts))
+}
+
+// 连接异常不能提前终止后续实例的重载，也不能丢失已返回的脚本错误或整页刷新请求。
+fn summarize_user_script_reload(
+    results: Vec<(u16, anyhow::Result<Value>)>,
+    fallback: impl FnOnce() -> Value,
+) -> CommandResult<Value> {
+    if results.is_empty() {
+        return failed("用户脚本热重载失败：Codex 未运行或暂不可连接", fallback());
+    }
+    let multiple = results.len() > 1;
+    let mut inventory = None;
+    let mut scripts = Vec::new();
+    let mut indices = BTreeMap::new();
+    let mut messages = Vec::new();
+    let mut page_reload = false;
+    let mut timed_out = false;
+    let mut hard_error = false;
+    for (port, result) in results {
+        match result {
+            Ok(mut value) => {
+                page_reload |= value["reload_mode"] == "page";
+                if let Value::Array(rows) = value["scripts"].take() {
+                    for row in rows {
+                        let key = row["key"].as_str().unwrap_or_default();
+                        let index = *indices.entry(key.to_owned()).or_insert_with(|| {
+                            scripts.push(Value::Null);
+                            scripts.len() - 1
+                        });
+                        merge_script_report(&mut scripts[index], row);
+                    }
+                }
+                inventory.get_or_insert(value);
+            }
+            Err(error) => {
+                let detail = if error.is::<codex_plus_core::user_scripts::ReloadOutcomeUnknown>() {
+                    timed_out = true;
+                    error.to_string()
+                } else {
+                    hard_error = true;
+                    format!("用户脚本热重载失败：{error}")
+                };
+                messages.push(if multiple { format!("Codex ({port})：{detail}") } else { detail });
+            }
+        }
+    }
+    let script_failed = scripts.iter().any(|script| script["status"] == "failed");
+    let mut payload = if let Some(mut value) = inventory {
+        if timed_out || hard_error {
+            for script in &mut scripts {
+                if script["status"] != "failed" && script["status"] != "disabled" {
+                    script["status"] = json!("unknown");
+                }
+            }
+        }
+        value["scripts"] = Value::Array(scripts);
+        value
+    } else {
+        let mut value = fallback();
+        if timed_out {
+            codex_plus_core::user_scripts::mark_inventory_runtime_unknown(&mut value);
+        }
+        value
+    };
+    if script_failed {
+        messages.push("部分脚本执行失败，请查看本地脚本状态。".to_owned());
+    }
+    if page_reload {
+        payload["reload_mode"] = json!("page");
+        messages.push("已请求刷新 Codex 页面以安全重载旧脚本。".to_owned());
+    }
+    if messages.is_empty() {
+        return ok("用户脚本已热重载。", payload);
+    }
+    let status = if hard_error || script_failed {
+        "failed"
+    } else if timed_out {
+        "warning"
+    } else {
+        "ok"
+    };
+    CommandResult { status: status.to_owned(), message: messages.join("\n"), payload }
 }
 
 #[tauri::command]
 pub async fn reload_user_scripts() -> CommandResult<SettingsPayload> {
-    let debug_port = StatusStore::default()
-        .load_latest()
-        .ok()
-        .flatten()
-        .and_then(|status| status.debug_port)
-        .unwrap_or_else(default_debug_port);
     let manager = default_user_script_manager();
     // 手动改过拓展文件后热重载：顺带让 Codex 钩子条目与拓展声明一致。
     codex_plus_core::extension_hooks::sync_default(&manager);
-    match codex_plus_core::user_scripts::reload_live_scripts(debug_port, &manager).await {
-        Ok(user_scripts) => {
-            let page_reload = user_scripts["reload_mode"] == "page";
-            let script_failed = user_scripts["scripts"]
-                .as_array()
-                .is_some_and(|scripts| scripts.iter().any(|script| script["status"] == "failed"));
-            let payload = SettingsPayload {
-                revision: SettingsStore::default().revision().unwrap_or_default(),
-                settings: SettingsStore::default().load().unwrap_or_default(),
-                settings_path: codex_plus_core::paths::default_settings_path()
-                    .to_string_lossy()
-                    .to_string(),
-                user_scripts,
-            };
-            if script_failed {
-                failed("部分脚本执行失败，请查看本地脚本状态。", payload)
-            } else {
-                ok(
-                    if page_reload {
-                        "已请求刷新 Codex 页面以安全重载旧脚本。"
-                    } else {
-                        "用户脚本已热重载。"
-                    },
-                    payload,
-                )
-            }
-        }
-        Err(error) if error.is::<codex_plus_core::user_scripts::ReloadOutcomeUnknown>() => {
-            let mut payload = fallback_settings_payload();
-            codex_plus_core::user_scripts::mark_inventory_runtime_unknown(&mut payload.user_scripts);
-            CommandResult {
-                status: "warning".to_string(),
-                message: error.to_string(),
-                payload,
-            }
-        }
-        Err(error) => failed(
-            &format!("用户脚本热重载失败：{error}"),
-            fallback_settings_payload(),
-        ),
+    let ports = match user_script_debug_ports().await {
+        Ok(ports) => ports,
+        Err(error) => return failed(&format!("用户脚本热重载失败：{error}"), fallback_settings_payload()),
+    };
+    let mut results = Vec::new();
+    for port in ports {
+        results.push((port, codex_plus_core::user_scripts::reload_live_scripts(port, &manager).await));
+    }
+    let result = summarize_user_script_reload(results, user_script_inventory);
+    CommandResult {
+        status: result.status,
+        message: result.message,
+        payload: settings_with_user_scripts(result.payload),
     }
 }
 
@@ -8692,16 +8770,19 @@ pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>,
 /// 保存配置后先试着在 Codex 页面里原地生效（拓展用 ctx.onConfigUpdate 接住时不必热重载）。返回 "applied" 或 "reload"。
 #[tauri::command]
 pub async fn update_extension_config_live(key: String) -> Result<String, String> {
-    let debug_port = StatusStore::default()
-        .load_latest()
-        .ok()
-        .flatten()
-        .and_then(|status| status.debug_port)
-        .unwrap_or_else(default_debug_port);
+    let ports = user_script_debug_ports().await.map_err(|error| error.to_string())?;
     let manager = default_user_script_manager();
-    Ok(codex_plus_core::user_scripts::update_live_config(debug_port, &manager, key.trim())
-        .await
-        .unwrap_or_else(|_| "reload".to_string()))
+    if ports.is_empty() {
+        return Ok("reload".to_string());
+    }
+    for port in ports {
+        let result = codex_plus_core::user_scripts::update_live_config(port, &manager, key.trim())
+            .await.map_err(|error| error.to_string())?;
+        if result != "applied" {
+            return Ok("reload".to_string());
+        }
+    }
+    Ok("applied".to_string())
 }
 
 #[tauri::command]
@@ -13001,13 +13082,17 @@ fn settings_payload_value() -> Result<SettingsPayload, (anyhow::Error, SettingsP
 }
 
 fn fallback_settings_payload() -> SettingsPayload {
+    settings_with_user_scripts(user_script_inventory())
+}
+
+fn settings_with_user_scripts(user_scripts: Value) -> SettingsPayload {
     SettingsPayload {
         revision: SettingsStore::default().revision().unwrap_or_default(),
         settings: SettingsStore::default().load().unwrap_or_default(),
         settings_path: codex_plus_core::paths::default_settings_path()
             .to_string_lossy()
             .to_string(),
-        user_scripts: user_script_inventory(),
+        user_scripts,
     }
 }
 
@@ -13585,6 +13670,102 @@ mod tests {
     }
 
     use super::*;
+
+    fn reload_in_both_orders(
+        results: impl Fn() -> Vec<(u16, anyhow::Result<Value>)>,
+        check: impl Fn(CommandResult<Value>),
+    ) {
+        for reverse in [false, true] {
+            let mut instances = results();
+            if reverse {
+                instances.reverse();
+            }
+            check(summarize_user_script_reload(instances, || {
+                json!({"scripts": [{"key": "a", "status": "not_loaded"}]})
+            }));
+        }
+    }
+
+    #[test]
+    fn user_script_reload_keeps_failures_by_key_in_either_instance_order() {
+        let loaded = json!({"reload_mode": "scripts", "scripts": [
+            {"key": "a", "status": "loaded"}, {"key": "b", "status": "loaded"}
+        ]});
+        let failed = json!({"reload_mode": "scripts", "scripts": [
+            {"key": "b", "status": "failed", "error": "boom"}, {"key": "a", "status": "loaded"}
+        ]});
+        reload_in_both_orders(
+            || vec![(9222, Ok(loaded.clone())), (9223, Ok(failed.clone()))],
+            |result| {
+                assert_eq!(result.status, "failed");
+                assert!(result.message.contains("部分脚本执行失败"));
+                let rows = result.payload["scripts"].as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().any(|row| row["key"] == "a" && row["status"] == "loaded"));
+                assert!(rows.iter().any(|row| row["key"] == "b" && row["status"] == "failed" && row["error"] == "boom"));
+            },
+        );
+    }
+
+    #[test]
+    fn user_script_reload_reports_page_refresh_in_either_instance_order() {
+        let loaded = json!({"reload_mode": "scripts", "scripts": [{"key": "a", "status": "loaded"}]});
+        let page = json!({"reload_mode": "page", "scripts": [{"key": "a", "status": "not_loaded"}]});
+        reload_in_both_orders(
+            || vec![(9222, Ok(loaded.clone())), (9223, Ok(page.clone()))],
+            |result| {
+                assert_eq!(result.status, "ok");
+                assert!(result.message.contains("已请求刷新"));
+                assert_eq!(result.payload["reload_mode"], "page");
+                assert_eq!(result.payload["scripts"][0]["status"], "loaded");
+            },
+        );
+    }
+
+    #[test]
+    fn user_script_reload_preserves_errors_and_page_requests_despite_timeouts() {
+        use codex_plus_core::user_scripts::ReloadOutcomeUnknown;
+        let page = json!({"reload_mode": "page", "scripts": [{"key": "a", "status": "not_loaded"}]});
+        reload_in_both_orders(
+            || vec![(9222, Ok(page.clone())), (9223, Err(ReloadOutcomeUnknown.into()))],
+            |result| {
+                assert_eq!(result.status, "warning");
+                assert!(result.message.contains("超时") && result.message.contains("已请求刷新"));
+                assert_eq!(result.payload["scripts"][0]["status"], "unknown");
+            },
+        );
+        reload_in_both_orders(
+            || vec![
+                (9222, Err(ReloadOutcomeUnknown.into())),
+                (9223, Err(anyhow::anyhow!("offline"))),
+                (9224, Ok(page.clone())),
+                (9225, Ok(json!({"reload_mode": "scripts", "scripts": [
+                    {"key": "a", "status": "failed", "error": "boom"}
+                ]}))),
+            ],
+            |result| {
+                assert_eq!(result.status, "failed");
+                for detail in ["超时", "offline", "已请求刷新", "部分脚本执行失败"] {
+                    assert!(result.message.contains(detail), "{}", result.message);
+                }
+                assert_eq!(result.payload["reload_mode"], "page");
+                assert_eq!(result.payload["scripts"][0]["status"], "failed");
+                assert_eq!(result.payload["scripts"][0]["error"], "boom");
+            },
+        );
+    }
+
+    #[test]
+    fn user_script_reload_preserves_timeout_fallback_and_no_instance_failure() {
+        let fallback = || json!({"scripts": [{"key": "a", "status": "not_loaded"}]});
+        let timeout = codex_plus_core::user_scripts::ReloadOutcomeUnknown;
+        let result = summarize_user_script_reload(vec![(9222, Err(timeout.into()))], fallback);
+        assert_eq!(result.status, "warning");
+        assert_eq!(result.payload["scripts"][0]["status"], "unknown");
+        let result = summarize_user_script_reload(Vec::new(), fallback);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.payload, fallback());
+    }
 
     #[test]
     fn multi_instance_commands_reject_main_with_the_real_controls() {

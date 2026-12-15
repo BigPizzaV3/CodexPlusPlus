@@ -1,3 +1,42 @@
+import type { UserScriptInventory } from "./app-types";
+
+export type LocalExtension = NonNullable<UserScriptInventory["scripts"]>[number];
+export type ExtensionListing = {
+  id?: string | null;
+  repo: string;
+  author?: string;
+  icon?: string;
+  preview?: string;
+  screenshots?: string[];
+  version?: string | null;
+  description: string;
+};
+
+// 仓库名不区分大小写；同 id 不同仓库不能共享开关、配置或删除操作。
+export function installedExtensions(scripts: LocalExtension[]) {
+  const byRepository = new Map<string, LocalExtension[]>();
+  const byMarketId = new Map<string, LocalExtension>();
+  for (const script of scripts) {
+    if (script.source !== "user") continue;
+    if (script.market_id) byMarketId.set(script.market_id, script);
+    const repo = script.package?.repo?.toLowerCase();
+    if (repo && script.key === `user:${script.package!.id}`) byRepository.set(repo, [...(byRepository.get(repo) ?? []), script]);
+  }
+  return {
+    byMarketId,
+    forPackage({ id, repo }: Pick<ExtensionListing, "id" | "repo">) {
+      const matches = byRepository.get(repo.toLowerCase());
+      if (!matches) return;
+      return id ? matches.find((script) => script.package!.id === id) : matches.length === 1 ? matches[0] : undefined;
+    },
+  };
+}
+
+export function extensionImages(...sources: Array<{ preview?: string; screenshots?: string[] } | null | undefined>) {
+  return [...new Set(sources.flatMap((source) => source ? [source.preview, ...(source.screenshots ?? [])] : [])
+    .filter((image): image is string => !!image && /^(codexpp-preview:|https:\/\/|data:image\/(?:png|jpe?g|webp|gif|svg\+xml|avif);base64,)/i.test(image)))];
+}
+
 export type SafetyLevel = "appearance" | "readonly" | "standard" | "elevated";
 
 export type SafetyProfile = {
@@ -44,37 +83,7 @@ export type SafetyPermissionsLike = {
   renderer?: string[];
 };
 
-export const WEB_PLAZA_BASE_URL = "https://codexpp.cc/extensions.html";
-
-/** 构造可分享到社区/群聊的 Web 拓展广场链接。 */
-export function extensionWebPlazaUrl(repo: string): string {
-  return `${WEB_PLAZA_BASE_URL}?repo=${encodeURIComponent(repo.trim())}`;
-}
-
-/** 构造点击直接唤起 Codex++ 弹出权限确认框的一键安装深度链接。 */
-export function extensionDeepLinkUrl(repo: string, options?: { id?: string; channel?: string; source?: string }): string {
-  const params = new URLSearchParams();
-  if (repo.trim()) params.set("repo", repo.trim());
-  if (options?.id) params.set("id", options.id);
-  if (options?.channel) params.set("channel", options.channel);
-  params.set("source", options?.source ?? "share");
-  return `codexplusplus://v1/extension/install?${params.toString()}`;
-}
-
-/** 构造发帖安利拓展用的 Markdown 卡片文案。 */
-export function buildExtensionShareMarkdown(params: { name: string; repo: string; description?: string; version?: string }): string {
-  const plazaUrl = extensionWebPlazaUrl(params.repo);
-  const installUrl = extensionDeepLinkUrl(params.repo, { source: "markdown" });
-  const title = params.version ? `${params.name} v${params.version}` : params.name;
-  const desc = params.description?.trim() ? `\n> ${params.description.trim()}\n` : "\n";
-  return [
-    `### ${title}`,
-    desc.trimEnd(),
-    `- 拓展广场预览与介绍：${plazaUrl}`,
-    `- Codex++ 一键安装：\`${installUrl}\``,
-    `- 源码仓库：https://github.com/${params.repo}`,
-  ].filter(Boolean).join("\n");
-}
+export { WEB_PLAZA_BASE_URL, extensionWebPlazaUrl, extensionDeepLinkUrl, buildExtensionShareMarkdown } from "./extension-publish.js";
 
 /** 结合后端返回的 safetyProfile 或权限清单计算前端安全体检分级（兼容旧缓存）。 */
 export function resolveSafetyProfile(permissions?: SafetyPermissionsLike | null, serverProfile?: SafetyProfile | null): SafetyProfile {

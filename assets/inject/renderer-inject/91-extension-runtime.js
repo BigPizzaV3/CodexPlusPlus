@@ -85,6 +85,7 @@
     }
     const script = window.__codexPlusUserScripts?.scripts?.[scriptKey];
     if (script?.manifest) script.manifest = { ...script.manifest, config: nextConfig };
+    window.__codexPlusUserScripts.inventoryChanged?.(scriptKey, nextConfig);
     return "applied";
   }
   if (typeof window !== "undefined") {

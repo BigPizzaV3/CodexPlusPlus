@@ -392,6 +392,7 @@ fn installed_market_versions(
 
 fn parse_market_package(raw: &Value) -> Option<MarketPackage> {
     let id = required_string(raw, "id")?;
+    crate::user_scripts::validate_extension_id(&id).ok()?;
     let repo = required_string(raw, "repo")?;
     let sha = required_string(raw, "sha")?;
     let valid_repo = repo.split('/').count() == 2 && repo.split('/').all(|part| !part.is_empty());
@@ -482,9 +483,8 @@ pub fn market_packages_payload(manager: &UserScriptManager, manifest: &ScriptMar
         .packages
         .iter()
         .map(|package| {
-            let record = installed.get(&package.id).filter(|record| record.repo.eq_ignore_ascii_case(&package.repo));
-            // 没有安装记录时，本机可能就是它的源码（自己发布的）。
-            let local_source = record.is_none().then(|| crate::extension_discovery::local_source_version(manager, &package.id, &package.repo)).flatten();
+            let current = crate::extension_discovery::matching_install(manager, &package.id, &package.repo, installed.get(&package.id));
+            let record = current.as_ref().and_then(|(_, record)| *record);
             serde_json::json!({
                 "kind": "package",
                 "id": package.id,
@@ -503,9 +503,9 @@ pub fn market_packages_payload(manager: &UserScriptManager, manifest: &ScriptMar
                 "sha": package.sha,
                 "official": package.is_official(),
                 "channel": package.channel(),
-                "installed": record.is_some() || local_source.is_some(),
-                "localSource": local_source.is_some(),
-                "installedVersion": record.map(|record| record.version.clone()).or(local_source).unwrap_or_default(),
+                "installed": current.is_some(),
+                "localSource": current.is_some() && record.is_none(),
+                "installedVersion": current.map(|(version, _)| version).unwrap_or_default(),
                 "installedSha": record.map(|record| record.sha.clone()).unwrap_or_default(),
                 "updateAvailable": record.is_some_and(|record| !record.sha.eq_ignore_ascii_case(&package.sha)),
             })
