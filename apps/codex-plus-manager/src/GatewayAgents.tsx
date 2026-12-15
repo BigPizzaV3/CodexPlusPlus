@@ -16,6 +16,8 @@ import {
   bindingFromDraft,
   disabledGroup,
   strictTargetAvailable,
+  memoryTargetFromPicker,
+  type MemoryTarget,
   draftFromBinding,
   modelDisplay,
   ownPickerSection,
@@ -764,7 +766,8 @@ function AgentDetail({
               exclude={draft.poolExclude}
               inactiveBlocksRequest
               label=""
-              onPick={(model) => onSave({ ...draft, memoryExtractModel: model })}
+              memoryTarget={draft.memoryExtractTarget}
+              onPick={(model, target) => onSave({ ...draft, memoryExtractModel: model, memoryExtractTarget: target })}
               payload={payload}
               pinProvider
               value={draft.memoryExtractModel}
@@ -782,7 +785,8 @@ function AgentDetail({
               exclude={draft.poolExclude}
               inactiveBlocksRequest
               label=""
-              onPick={(model) => onSave({ ...draft, memoryConsolidationModel: model })}
+              memoryTarget={draft.memoryConsolidationTarget}
+              onPick={(model, target) => onSave({ ...draft, memoryConsolidationModel: model, memoryConsolidationTarget: target })}
               payload={payload}
               pinProvider
               value={draft.memoryConsolidationModel}
@@ -1584,12 +1588,14 @@ function TierPicker({
   emptyLabel,
   inactiveBlocksRequest = false,
   pinProvider = false,
+  memoryTarget,
 }: {
   label: string;
   value: string;
   payload: GatewayPayload | null;
   exclude: string[];
-  onPick: (model: string) => void;
+  onPick: (model: string, target?: MemoryTarget) => void;
+  memoryTarget?: MemoryTarget;
   onManageProviders?: () => void;
   /** 没选时显示的文字；默认「同默认模型」。 */
   emptyLabel?: string;
@@ -1600,9 +1606,10 @@ function TierPicker({
   const empty = emptyLabel ?? t("同默认模型");
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const display = value ? modelDisplay(payload, value, exclude) : null;
-  const inactive = disabledGroup(payload, value);
-  const unavailable = Boolean(pinProvider && value && !inactive && !strictTargetAvailable(payload, value, exclude));
+  const selection = memoryTarget?.kind === "provider" ? memoryTarget : undefined;
+  const display = value ? modelDisplay(payload, value, exclude, selection) : null;
+  const inactive = disabledGroup(payload, value, selection);
+  const unavailable = Boolean(pinProvider && value && !inactive && !strictTargetAvailable(payload, value, exclude, memoryTarget));
   const buttonText = display
     ? pinProvider && !display.group && !display.auto && display.sub
       ? `${display.title} · ${display.sub}`
@@ -1636,10 +1643,11 @@ function TierPicker({
           onManageProviders={onManageProviders ? () => { setOpen(false); onManageProviders(); } : undefined}
           onPick={(item) => {
             setOpen(false);
-            onPick(pinProvider ? (item.providerModel ?? item.model) : item.model);
+            if (pinProvider) onPick(item.providerModel ?? item.model, memoryTargetFromPicker(item, memoryTarget));
+            else onPick(item.model);
           }}
           payload={payload}
-          pinProvider={pinProvider}
+          selectedModelSelection={selection}
           selectedModel={value}
         />
       </Floating>

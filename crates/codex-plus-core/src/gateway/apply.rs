@@ -25,8 +25,8 @@ use crate::gateway::key_pool;
 use crate::gateway::restore::{self as stash, ChangedKey, FileStash, KeyPath};
 use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
-    AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
-    GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, ProviderPrice,
+    AgentBinding, AutoGroupSettings, DefaultModelSelection, GROUP_MODEL_PREFIX, GatewayGroup,
+    GatewayProvider, GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, MemoryTarget, ProviderPrice,
     ProviderPriceArchive, new_client_token,
 };
 use crate::settings::{
@@ -315,12 +315,12 @@ fn agent_gateway_model_list(
                         window.filter(|_| slug.eq_ignore_ascii_case(&lookup_model))
                     })
             });
-            match route::model_entry_window(gateway, binding, &lookup_model)
+            match route::model_entry_window(gateway, binding, model)
                 .or(declared_window)
                 .or(binding.context_window)
                 .or_else(|| {
                     (*agent == ToolId::Codex)
-                        .then(|| route::official_native_window(gateway, binding, &lookup_model))
+                        .then(|| route::official_native_window(gateway, binding, model))
                         .flatten()
                 })
             {
@@ -554,11 +554,7 @@ fn codex_model_auto_compact(
         if model.is_empty() || map.contains_key(&model) {
             continue;
         }
-        let lookup_model = route::codex_memory_target_model(binding, &model)
-            .filter(|target| !target.is_empty())
-            .map(|target| crate::model_suffix::parse_model_suffix(target).0)
-            .unwrap_or_else(|| model.clone());
-        let Some(percent) = route::model_entry_auto_compact(gateway, binding, &lookup_model) else {
+        let Some(percent) = route::model_entry_auto_compact(gateway, binding, &model) else {
             continue;
         };
         let token = format!("{}%", (percent * 100.0).round() / 100.0);
@@ -2401,6 +2397,51 @@ pub fn enable_binding_deferred(
     enable_binding_inner(ctx, agent, binding)
 }
 
+/// 只在保存时兼容旧选择器传入的字符串。已落盘的目标不按变化后的供应商池重新解释。
+fn memory_target_for_save(
+    gateway: &GatewaySettings,
+    model: &str,
+    target: Option<MemoryTarget>,
+    previous: Option<(&str, Option<&MemoryTarget>)>,
+) -> Option<MemoryTarget> {
+    let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+    if slug.is_empty() {
+        return None;
+    }
+    let retained = previous.filter(|(old, _)| crate::model_suffix::parse_model_suffix(old.trim()).0 == slug);
+    if let Some(mut target) = target {
+        if let MemoryTarget::Provider { selection, reselect } = &mut target {
+            if !*reselect && let Some((_, Some(old @ MemoryTarget::Provider { selection, .. }))) = retained
+                && selection.provider_removed
+            {
+                return Some(old.clone());
+            }
+            *reselect = false;
+            selection.upstream_model = selection.upstream_model_name();
+        }
+        return Some(target);
+    }
+    if let Some((_, retained)) = retained {
+        return retained.cloned();
+    }
+    if slug.starts_with(GROUP_MODEL_PREFIX) {
+        return Some(MemoryTarget::Group);
+    }
+    let Some((id, upstream)) = slug.split_once('/') else {
+        return Some(MemoryTarget::Auto);
+    };
+    let provider = gateway.provider(id)?;
+    Some(MemoryTarget::Provider {
+        selection: DefaultModelSelection {
+            provider_id: id.to_owned(),
+            upstream_model: upstream.to_owned(),
+            provider_source: provider.source.clone(),
+            provider_removed: false,
+        },
+        reselect: false,
+    })
+}
+
 fn enable_binding_inner(
     ctx: &ApplyContext,
     agent: &ToolId,
@@ -2413,6 +2454,18 @@ fn enable_binding_inner(
         validate_codex_model(&ctx.settings.load()?, &gateway.for_agent(agent), &binding)?;
     }
     let previous = gateway.binding(agent).cloned();
+    binding.memory_extract_target = memory_target_for_save(
+        &gateway,
+        &binding.memory_extract_model,
+        binding.memory_extract_target.take(),
+        previous.as_ref().map(|old| (old.memory_extract_model.as_str(), old.memory_extract_target.as_ref())),
+    );
+    binding.memory_consolidation_target = memory_target_for_save(
+        &gateway,
+        &binding.memory_consolidation_model,
+        binding.memory_consolidation_target.take(),
+        previous.as_ref().map(|old| (old.memory_consolidation_model.as_str(), old.memory_consolidation_target.as_ref())),
+    );
     binding.token = previous
         .as_ref()
         .map(|previous| previous.token.clone())
@@ -5154,6 +5207,14 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
             route::member_outlives_provider(remaining, id, &slug)
         };
         for binding in gateway.bindings.values_mut() {
+            // 保留托管 slug，继续明确报错，不能清空后回落到 Codex 默认模型。
+            for target in [&mut binding.memory_extract_target, &mut binding.memory_consolidation_target] {
+                if let Some(MemoryTarget::Provider { selection, .. }) = target
+                    && selection.provider_id == id
+                {
+                    selection.provider_removed = true;
+                }
+            }
             binding.pool_exclude.retain(|excluded| excluded != id);
             binding.extra_models.retain(|model| outlives(model));
             binding.model_selections.retain(|selection| !selection.provider_id.eq_ignore_ascii_case(id));

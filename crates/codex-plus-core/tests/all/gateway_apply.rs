@@ -6538,3 +6538,108 @@ fn codex_gateway_memory_models_manage_config_catalog_and_strict_routing() {
     assert!(after_clear["memories"].get("consolidation_model").is_none());
     assert_eq!(after_clear["memories"]["use_memories"].as_bool(), Some(true));
 }
+
+#[test]
+fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids() {
+    use codex_plus_core::aggregate_catalog::{
+        CODEX_MEMORY_CONSOLIDATION_MODEL as CONSOLIDATE, CODEX_MEMORY_EXTRACT_MODEL as EXTRACT,
+    };
+    use codex_plus_core::gateway::route::{model_entry_window, resolve_plan};
+
+    let fixture = fixture(57398);
+    let ctx = &fixture.ctx;
+    let add = |name: &str, host: &str, model: &str, models: &str| {
+        create_provider(
+            &ctx.gateway,
+            &ProviderInput {
+                name: name.into(),
+                base_url: format!("https://{host}.test/v1"),
+                protocol: RelayProtocol::Responses,
+                model: model.into(),
+                model_list: models.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap()
+        .1
+    };
+    add("Primary", "primary", "main", "main");
+    let models = "model-a[128k]\nvendor/model-b[256k]";
+    let id = add("Private", "first", "model-a", models);
+    let pin = |upstream: &str| json!({
+        "kind": "provider", "providerId": id, "upstreamModel": upstream, "providerSource": ""
+    });
+    let binding: AgentBinding = serde_json::from_value(json!({
+        "model": "primary/main",
+        "unknownModel": "mapToDefault",
+        "memoryExtractModel": "private/model-a",
+        "memoryExtractTarget": pin("model-a"),
+        "memoryConsolidationModel": "private/vendor/model-b",
+        "memoryConsolidationTarget": pin("vendor/model-b"),
+    }))
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding).unwrap();
+    let stages = [(EXTRACT, "model-a", 128_000), (CONSOLIDATE, "vendor/model-b", 256_000)];
+    let load = || GatewayStore::at(ctx.gateway.path.clone()).load().unwrap();
+    let assert_original = || {
+        let gateway = load();
+        let saved = gateway.binding(&ToolId::Codex).unwrap();
+        for (slug, upstream, window) in stages {
+            let plan = resolve_plan(&gateway, &ToolId::Codex, slug, None).unwrap();
+            assert_eq!(plan.candidates.len(), 1);
+            let only = &plan.candidates[0];
+            assert_eq!(only.relay.id, id);
+            assert!(only.relay.base_url.contains("first.test"));
+            assert_eq!(only.upstream_model, upstream);
+            assert_eq!(model_entry_window(&gateway, saved, slug), Some(window));
+        }
+    };
+    assert_original();
+    let other = add(
+        "Other", "other", "private/model-a",
+        "private/model-a[64k]\nprivate/vendor/model-b[64k]",
+    );
+    assert_original();
+    let mut changed = load();
+    changed.providers.iter_mut().find(|p| p.relay.id == id).unwrap().source = "different".into();
+    for (slug, _, _) in stages {
+        assert!(resolve_plan(&changed, &ToolId::Codex, slug, None).is_err());
+    }
+    set_provider_enabled(&ctx.gateway, &id, false).unwrap();
+    for (slug, _, _) in stages {
+        assert!(resolve_plan(&load(), &ToolId::Codex, slug, None).is_err());
+    }
+    set_provider_enabled(&ctx.gateway, &id, true).unwrap();
+    assert_original();
+    delete_provider(&ctx.gateway, &other).unwrap();
+    let stale = load().binding(&ToolId::Codex).unwrap().clone();
+    delete_provider(&ctx.gateway, &id).unwrap();
+    let assert_unavailable = || {
+        let gateway = load();
+        let saved = gateway.binding(&ToolId::Codex).unwrap();
+        for (slug, _, _) in stages {
+            assert!(resolve_plan(&gateway, &ToolId::Codex, slug, None).is_err());
+            assert_eq!(model_entry_window(&gateway, saved, slug), None);
+        }
+    };
+    assert_unavailable();
+    assert_eq!(add("Private", "replacement", "model-a", models), id);
+    assert_unavailable();
+    // 旧窗口回写其他设置不能等同于用户重新点选供应商。
+    enable_binding(ctx, &ToolId::Codex, stale).unwrap();
+    assert_unavailable();
+    let mut saved = serde_json::to_value(load().binding(&ToolId::Codex).unwrap()).unwrap();
+    for field in ["memoryExtractTarget", "memoryConsolidationTarget"] {
+        assert_eq!(saved[field]["providerRemoved"], true);
+    }
+    saved["memoryExtractTarget"] = pin("model-a");
+    saved["memoryExtractTarget"]["reselect"] = json!(true);
+    enable_binding(ctx, &ToolId::Codex, serde_json::from_value(saved).unwrap()).unwrap();
+    let gateway = load();
+    let plan = resolve_plan(&gateway, &ToolId::Codex, EXTRACT, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert!(plan.candidates[0].relay.base_url.contains("replacement.test"));
+    assert!(resolve_plan(&gateway, &ToolId::Codex, CONSOLIDATE, None).is_err());
+}

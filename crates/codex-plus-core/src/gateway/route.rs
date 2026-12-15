@@ -16,7 +16,7 @@ use anyhow::{Context, bail};
 use crate::gateway::key_pool::{self, KeyLimits, KeyRef};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
-    GatewaySettings, GroupMember, GroupMode, GroupSticky, UnknownModelPolicy,
+    GatewaySettings, GroupMember, GroupMode, GroupSticky, MemoryTarget, UnknownModelPolicy,
 };
 use crate::settings::RelayProfile;
 use crate::tools::ToolId;
@@ -784,6 +784,9 @@ pub fn model_entry_members(
     binding: &AgentBinding,
     model: &str,
 ) -> Vec<(RelayProfile, String)> {
+    if crate::aggregate_catalog::is_aggregate_memory_model(model) {
+        return codex_memory_target_members(gateway, binding, model);
+    }
     match selected_provider(gateway, binding, model) {
         Ok(Some((relay, upstream))) => vec![(relay.clone(), upstream)],
         Ok(None) => expand_model(gateway, binding, model, 0, &mut Vec::new(), false),
@@ -1974,7 +1977,6 @@ pub fn codex_memory_target_model<'a>(binding: &'a AgentBinding, slug: &str) -> O
 fn expand_strict_memory_target(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
-    agent: &ToolId,
     stage: GatewayMemoryStage,
     requested_slug: &str,
     advance: bool,
@@ -1988,62 +1990,55 @@ fn expand_strict_memory_target(
             "Codex 未配置记忆{stage_label}模型，无法路由 {requested_slug}；请在本地服务「Codex → 高级」重新选择或清除残留的 [memories] 托管项"
         );
     }
-    if is_disabled_group_model(gateway, target) {
-        bail!(
-            "记忆{stage_label}模型指向的模型组 {target} 已停用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
-        );
-    }
-    if let Some(group) = group_for(gateway, target) {
-        let relays: Vec<(RelayProfile, String)> =
-            expand_model(gateway, binding, target, 1, &mut Vec::new(), advance)
-                .into_iter()
-                .filter(|(relay, upstream)| serves(relay, upstream))
-                .collect();
-        if relays.is_empty() {
-            bail!(
-                "记忆{stage_label}模型指向的模型组「{}」（{target}）当前没有可用供应商，没有改发给其他供应商；请检查模型组成员或在本地服务「Codex → 高级」重新选择",
-                group.name
-            );
-        }
-        return Ok((target.to_string(), Some(group), relays));
-    }
-    if target.starts_with(GROUP_MODEL_PREFIX) {
-        bail!(
-            "记忆{stage_label}模型指向的模型组 {target} 不存在或不可用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
-        );
-    }
-    if let Some((relay, upstream)) = qualified_provider(gateway, binding, target) {
-        if !serves(relay, &upstream) {
-            bail!(
-                "记忆{stage_label}模型 {target} 指定的供应商「{}」当前未提供模型 {upstream}，没有改发给其他供应商；请更新该供应商的模型列表或在本地服务「Codex → 高级」重新选择",
-                relay.name
-            );
-        }
-        return Ok((target.to_string(), None, vec![(relay.clone(), upstream)]));
-    }
-    let pool = binding_pool_relays(gateway, binding);
-    let serving: Vec<(RelayProfile, String)> = pool
-        .iter()
-        .filter(|relay| serves(relay, target))
-        .map(|relay| ((*relay).clone(), target.to_string()))
-        .collect();
-    if !serving.is_empty() {
-        return Ok((target.to_string(), None, serving));
-    }
-    if let Some(provider) = unpooled_provider_prefix(gateway, binding, target) {
-        let reason = if !provider.enabled {
-            "已关闭".to_string()
-        } else {
-            format!("不在 {} 的共享供应商里", agent.as_str())
-        };
-        bail!(
-            "记忆{stage_label}模型 {target} 指定的供应商「{}」{reason}，没有改发给其他供应商；请在本地服务打开该供应商或把它加回共享供应商，或在「Codex → 高级」重新选择",
-            provider.relay.name
-        );
-    }
-    bail!(
-        "记忆{stage_label}模型 {target} 指定的供应商或模型当前不可用（已删除、已关闭或未提供），没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
+    let selection = match stage {
+        GatewayMemoryStage::Extract => binding.memory_extract_target.as_ref(),
+        GatewayMemoryStage::Consolidation => binding.memory_consolidation_target.as_ref(),
+    };
+    let unavailable = || anyhow::anyhow!(
+        "记忆{stage_label}模型 {target} 的原目标不可用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
     );
+    // 固定选择绝不交给 qualified_provider 或 group_for 推断。其他供应商可能恰好声明了整个限定名。
+    let group = match selection {
+        Some(MemoryTarget::Provider { selection, .. }) => {
+            let upstream = selection.upstream_model_name();
+            let provider = gateway.provider(&selection.provider_id).filter(|provider| {
+                !selection.provider_removed
+                    && selection.model_name() == target
+                    && provider.source == selection.provider_source
+                    && provider.enabled
+                    && !binding.pool_exclude.contains(&provider.relay.id)
+                    && serves(&provider.relay, &upstream)
+            }).ok_or_else(unavailable)?;
+            return Ok((target.to_owned(), None, vec![(provider.relay.clone(), upstream)]));
+        }
+        Some(MemoryTarget::Group) => Some(
+            group_by_model(gateway, target)
+                .filter(|group| !group.disabled)
+                .cloned()
+                .ok_or_else(unavailable)?,
+        ),
+        Some(MemoryTarget::Auto) => active_auto_group(gateway, target),
+        None => return Err(unavailable()),
+    };
+    let relays: Vec<_> = if let Some(group) = &group {
+        expand_group(gateway, binding, group, 1, &mut Vec::new(), advance)
+            .into_iter()
+            .filter(|(relay, upstream)| {
+                serves(relay, upstream)
+                    && (!matches!(selection, Some(MemoryTarget::Auto)) || upstream.eq_ignore_ascii_case(target))
+            })
+            .collect()
+    } else {
+        binding_pool_relays(gateway, binding)
+            .into_iter()
+            .filter(|relay| serves(relay, target))
+            .map(|relay| (relay.clone(), target.to_owned()))
+            .collect()
+    };
+    if relays.is_empty() {
+        return Err(unavailable());
+    }
+    Ok((target.to_owned(), group, relays))
 }
 
 /// 目录用：全局聚合记忆托管模型实际会发给哪些（供应商, 上游模型），不推进轮换位置。
@@ -2055,7 +2050,7 @@ pub fn codex_memory_target_members(
     let Some(stage) = GatewayMemoryStage::from_model(slug) else {
         return Vec::new();
     };
-    expand_strict_memory_target(gateway, binding, &ToolId::Codex, stage, slug.trim(), false)
+    expand_strict_memory_target(gateway, binding, stage, slug.trim(), false)
         .map(|(_, _, relays)| relays)
         .unwrap_or_default()
 }
@@ -2423,7 +2418,6 @@ fn resolve_plan_with(
             let (target, group, relays) = expand_strict_memory_target(
                 gateway,
                 binding,
-                agent,
                 stage,
                 requested_model.trim(),
                 advance,

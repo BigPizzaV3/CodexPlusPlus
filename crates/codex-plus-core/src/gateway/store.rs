@@ -790,6 +790,21 @@ impl DefaultModelSelection {
     }
 }
 
+/// 两个记忆阶段各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MemoryTarget {
+    Provider {
+        #[serde(flatten)]
+        selection: DefaultModelSelection,
+        /// 仅由选择器显式重选时传入，旧页面回写草稿不能解除删除标记。
+        #[serde(default, skip_serializing)]
+        reselect: bool,
+    },
+    Group,
+    Auto,
+}
+
 /// 一个 Agent 的网关绑定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -842,10 +857,14 @@ pub struct AgentBinding {
     /// 空串表示未指定，维持 Codex 现有默认行为。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub memory_extract_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_extract_target: Option<MemoryTarget>,
     /// 记忆整合模型（#3718，目前只有 Codex 用）：启用后在 config.toml 的 `[memories]` 写入
     /// 托管 slug `cpx-memory/consolidation`，语义同 `memory_extract_model`。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub memory_consolidation_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_consolidation_target: Option<MemoryTarget>,
     /// 写给 Agent 的上下文窗口（Claude Code 的 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -884,7 +903,9 @@ impl Default for AgentBinding {
             compaction_model: String::new(),
             compaction_reasoning_effort: String::new(),
             memory_extract_model: String::new(),
+            memory_extract_target: None,
             memory_consolidation_model: String::new(),
+            memory_consolidation_target: None,
             context_window: None,
             claude_enable_effort: false,
             pool_exclude: Vec::new(),
