@@ -1300,7 +1300,7 @@ pub struct ScriptMarketPayload {
     pub user_scripts: Value,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsPayload {
     pub skills: Vec<codex_plus_core::skills::SkillEntry>,
@@ -8714,7 +8714,7 @@ pub async fn extension_manager_data(key: String, name: String, params: Option<Va
                         _ => public::gateway_quota(&gateway, gateway::quota::get),
                     })
                 }
-                "installedSkills" => Ok(public::installed_skills(&default_skills_manager().try_local_inventory()?)),
+                "installedSkills" => Ok(public::installed_skills(&default_skills_manager()?.try_local_inventory()?)),
                 "installedPlugins" => codex_plus_core::plugin_market::installed_summary(&codex_plus_core::codex_home::default_codex_home_dir()),
                 "agentCollaboration" => {
                     let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
@@ -8850,7 +8850,7 @@ pub fn delete_user_script(key: String) -> CommandResult<SettingsPayload> {
 /// 单个仓库失败（限流、网络、仓库删了）不影响其它仓库，错误单独收集回前端。
 #[tauri::command]
 pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, String> {
-    let manager = default_skills_manager();
+    let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let repos = manager.list_repos();
     let mut repo_errors = Vec::new();
 
@@ -8914,20 +8914,20 @@ pub async fn refresh_skill_catalog() -> Result<CommandResult<SkillsPayload>, Str
 #[tauri::command]
 pub async fn list_installed_skills() -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let manager = default_skills_manager();
+        let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
         let payload = current_skills_payload(&manager);
-        if payload.inventory_ok {
+        Ok(if payload.inventory_ok {
             ok("已加载本地 Skills。", payload)
         } else {
-            failed("读取本地 Skills 失败。", payload)
-        }
-    }).await.map_err(|error| format!("读取本地 Skills 失败：{error}"))
+            failed(&format!("读取本地 Skills 失败：{}", payload.repo_errors.join("；")), payload)
+        })
+    }).await.map_err(|error| format!("读取本地 Skills 失败：{error}"))?
 }
 
 #[tauri::command]
 pub async fn list_skill_file_times(id: String, root_kind: String, backup_id: Option<String>) -> Result<Vec<codex_plus_core::skills::SkillFileTime>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        default_skills_manager().skill_file_times(&id, &root_kind, backup_id.as_deref())
+        default_skills_manager().and_then(|manager| manager.skill_file_times(&id, &root_kind, backup_id.as_deref()))
             .map_err(|error| format!("读取 Skill 文件时间失败：{error:#}"))
     }).await.map_err(|error| format!("读取 Skill 文件时间失败：{error}"))?
 }
@@ -8955,8 +8955,8 @@ pub async fn find_skill_repository_matches(
     id: Option<String>,
     local_path: Option<String>,
 ) -> CommandResult<codex_plus_core::skills::SkillRepositoryMatchPreview> {
-    let manager = default_skills_manager();
     let result = async {
+        let manager = default_skills_manager()?;
         let skills = resolve_skill_repo_for_operation(&manager, &repo_key).await?;
         let repo = manager.list_repos().into_iter().find(|repo| repo.key() == repo_key)
             .ok_or_else(|| anyhow::anyhow!("仓库已不存在"))?;
@@ -8992,7 +8992,7 @@ pub struct SkillRepositoryApplyPayload {
 pub async fn apply_skill_repository_matches(
     selections: Vec<codex_plus_core::skills::SkillRepositoryMatchSelection>,
 ) -> Result<CommandResult<SkillRepositoryApplyPayload>, String> {
-    let manager = default_skills_manager();
+    let manager = default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let keys: std::collections::BTreeSet<_> = selections.iter()
         .map(|selection| selection.repo_key.clone()).collect();
     let mut remote = Vec::new();
@@ -9042,11 +9042,10 @@ pub struct SkillSourceEvidencePayload {
 #[tauri::command]
 pub async fn discover_skill_source_evidence(id: String, local_path: Option<String>) -> Result<CommandResult<SkillSourceEvidencePayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
-        let evidence = match local_path.as_deref() {
+        let evidence = default_skills_manager().and_then(|manager| match local_path.as_deref() {
             Some(path) => manager.discover_skill_source_evidence_for_instance(id.trim(), std::path::Path::new(path)),
             None => manager.discover_skill_source_evidence(id.trim()),
-        };
+        });
         match evidence {
             Ok(evidence) => ok("已检查本地来源线索。", SkillSourceEvidencePayload { evidence }),
             Err(error) => failed(
@@ -9060,7 +9059,7 @@ pub async fn discover_skill_source_evidence(id: String, local_path: Option<Strin
 #[tauri::command]
 pub async fn preview_skill_duplicates() -> Result<CommandResult<codex_plus_core::skills::SkillDuplicatePreview>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        match default_skills_manager().preview_skill_duplicates() {
+        match default_skills_manager().and_then(|manager| manager.preview_skill_duplicates()) {
             Ok(preview) => ok("重复副本已检查。", preview),
             Err(error) => failed(
                 &format!("检查重复副本失败：{error:#}"),
@@ -9076,7 +9075,10 @@ pub async fn preview_skill_duplicates() -> Result<CommandResult<codex_plus_core:
 #[tauri::command]
 pub async fn archive_skill_duplicate(preview_id: String, id: String, kind: Option<String>) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         let result = match kind.as_deref() {
             None | Some("shared") => manager.archive_skill_duplicate(&preview_id, &id),
             Some("source") => manager.archive_skill_managed_source(&preview_id, &id),
@@ -9095,8 +9097,8 @@ pub async fn preview_skill_in_place_update(
     repo_key: String,
     local_path: Option<String>,
 ) -> CommandResult<codex_plus_core::skills::SkillInPlaceUpdatePreview> {
-    let manager = default_skills_manager();
     let result = async {
+        let manager = default_skills_manager()?;
         let inventory = manager.try_local_inventory()?;
         let repo_path = if let Some(path) = local_path.as_deref() {
             let path = std::path::Path::new(path);
@@ -9140,7 +9142,10 @@ pub fn discard_skill_in_place_update_preview(preview_id: String) {
 
 #[tauri::command]
 pub async fn execute_skill_in_place_update(preview_id: String) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let result = async {
         let expected = manager.in_place_update_preview_remote(&preview_id)?;
         let observed = resolve_skill_repo_for_operation(&manager, &expected.repo_key).await?
@@ -9162,7 +9167,10 @@ pub async fn execute_skill_in_place_update(preview_id: String) -> CommandResult<
 /// `%USERPROFILE%/.cc-switch/skills/<id>/SKILL.md`，不在其 SQLite 数据库中。
 #[tauri::command]
 pub fn import_ccs_skills() -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let root = codex_plus_core::ccs_import::default_ccs_skills_dir();
     let Ok(dir) = std::fs::read_dir(&root) else {
         return failed(
@@ -9212,13 +9220,16 @@ pub async fn import_local_skills(path: String) -> CommandResult<SkillsPayload> {
         .unwrap_or_else(|error| {
             failed(
                 &format!("本地导入 Skill 失败：{error}"),
-                current_skills_payload(&default_skills_manager()),
+                SkillsPayload::default(),
             )
         })
 }
 
 fn import_local_skills_blocking(path: &str) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let dir = std::path::PathBuf::from(path.trim());
     let candidates = match codex_plus_core::skills::local_skill_import_candidates(&dir) {
         Ok(candidates) => candidates,
@@ -9264,7 +9275,7 @@ pub async fn export_skill_bundle(
 ) -> CommandResult<codex_plus_core::skills::SkillBundleExport> {
     tauri::async_runtime::spawn_blocking(move || {
         let destination = std::path::PathBuf::from(path.trim());
-        match default_skills_manager().export_skill_bundle(&skills, &groups, &destination) {
+        match default_skills_manager().and_then(|manager| manager.export_skill_bundle(&skills, &groups, &destination)) {
             Ok(outcome) if outcome.errors.is_empty() => ok(
                 &format!("已导出 {} 个 Skill：{}", outcome.exported.len(), destination.display()),
                 outcome,
@@ -9285,7 +9296,7 @@ pub async fn export_skill_bundle(
     .unwrap_or_else(|error| failed(&format!("导出 Skill 迁移包失败：{error}"), Default::default()))
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillBundleImportPayload {
     #[serde(flatten)]
@@ -9297,7 +9308,10 @@ pub struct SkillBundleImportPayload {
 #[tauri::command]
 pub async fn import_skill_bundle(path: String) -> CommandResult<SkillBundleImportPayload> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillBundleImportPayload::default()),
+        };
         let result = manager.import_skill_bundle(std::path::Path::new(path.trim()));
         let skills = current_skills_payload(&manager);
         match result {
@@ -9324,10 +9338,7 @@ pub async fn import_skill_bundle(path: String) -> CommandResult<SkillBundleImpor
     .unwrap_or_else(|error| {
         failed(
             &format!("导入 Skill 迁移包失败：{error}"),
-            SkillBundleImportPayload {
-                skills: current_skills_payload(&default_skills_manager()),
-                bundle: Default::default(),
-            },
+            SkillBundleImportPayload::default(),
         )
     })
 }
@@ -9353,7 +9364,10 @@ async fn install_or_update_skill(
     failure_prefix: &str,
     install_only: bool,
 ) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     if codex_plus_core::skills::parse_repo_key(repo_key).is_none() {
         return failed(
             &format!("{failure_prefix}：仓库标识无法解析（{repo_key}）。"),
@@ -9423,7 +9437,10 @@ async fn install_or_update_skill(
 #[tauri::command]
 pub async fn set_skill_enabled(id: String, enabled: bool) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         match manager.set_enabled(id.trim(), enabled) {
             Ok(()) => ok(
                 if enabled {
@@ -9443,7 +9460,10 @@ pub async fn set_skill_enabled(id: String, enabled: bool) -> Result<CommandResul
 
 #[tauri::command]
 pub fn uninstall_skill(id: String) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     match manager.uninstall(id.trim()) {
         Ok(_) => ok(
             "Skill 已卸载，源目录已备份，可随时恢复。",
@@ -9458,7 +9478,7 @@ pub fn uninstall_skill(id: String) -> CommandResult<SkillsPayload> {
 
 #[tauri::command]
 pub async fn list_skill_versions(id: String) -> Result<Vec<codex_plus_core::skills::LocalSkillVersion>, String> {
-    tauri::async_runtime::spawn_blocking(move || default_skills_manager().local_versions(&id).map_err(|e| format!("{e:#}")))
+    tauri::async_runtime::spawn_blocking(move || default_skills_manager().and_then(|manager| manager.local_versions(&id)).map_err(|e| format!("{e:#}")))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -9476,7 +9496,10 @@ pub enum SkillVersionAction {
 #[tauri::command]
 pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         let result = match action {
             SkillVersionAction::Archive { id, root, revision } => manager.archive_local_version(&id, &root, &revision),
             SkillVersionAction::Enable { id, root, revision, agent } => manager.enable_local_version(&id, &root, &revision, &agent),
@@ -9493,7 +9516,10 @@ pub async fn manage_skill_version(action: SkillVersionAction) -> Result<CommandR
 #[tauri::command]
 pub async fn restore_skill_backup(backup_id: String) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         match manager.restore_backup(backup_id.trim()) {
             Ok(_) => ok("Skill 已从备份恢复。", current_skills_payload(&manager)),
             Err(error) => failed(
@@ -9507,7 +9533,10 @@ pub async fn restore_skill_backup(backup_id: String) -> Result<CommandResult<Ski
 #[tauri::command]
 pub async fn delete_skill_backup(backup_id: String, missing_only: Option<bool>) -> Result<CommandResult<SkillsPayload>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+        };
         let missing_only = missing_only.unwrap_or(false);
         let result = if missing_only {
             manager.delete_missing_backup(backup_id.trim())
@@ -9532,7 +9561,10 @@ pub async fn upsert_skill_repo(
     repo: codex_plus_core::skills::SkillRepo,
     previous_key: Option<String>,
 ) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let repo_key = repo.key();
     let (repo_guard, snapshot) = {
         let _coordination = skills_repo_coordination();
@@ -9620,7 +9652,10 @@ pub struct SkillRepositoryPayload {
 pub async fn inspect_skill_repo(
     repo: codex_plus_core::skills::SkillRepo,
 ) -> CommandResult<SkillRepositoryPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillRepositoryPayload { repo, skills: Vec::new(), skill_count: 0 }),
+    };
     let (guard, snapshot) = {
         let _coordination = skills_repo_coordination();
         (manager.capture_repo_guard(&repo.key()).ok(), repo_skill_cache_snapshot(&repo.key()))
@@ -9677,7 +9712,10 @@ pub async fn inspect_skill_repo(
 
 #[tauri::command]
 pub fn delete_skill_repo(key: String) -> CommandResult<SkillsPayload> {
-    let manager = default_skills_manager();
+    let manager = match default_skills_manager() {
+        Ok(manager) => manager,
+        Err(error) => return failed(&format!("{error:#}"), SkillsPayload::default()),
+    };
     let _coordination = skills_repo_coordination();
     match manager.delete_repo(key.trim()) {
         Ok(_) => {
@@ -9797,32 +9835,11 @@ fn current_skills_payload(manager: &codex_plus_core::skills::SkillsManager) -> S
     skills_payload(manager, &all_cached_repo_skills(), Vec::new())
 }
 
-pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager {
-    let mut agent_dirs = vec![
-        (
-            "claude".to_string(),
-            codex_plus_core::tools::default_claude_home_dir().join("skills"),
-        ),
-        (
-            "grok".to_string(),
-            codex_plus_core::grok_config::default_grok_home_dir().join("skills"),
-        ),
-    ];
-    // 扩展支持更多已安装 Agent 的 Skills 目录（#2983）：DeepSeek Harness / OpenCode / Cursor / Windsurf。
-    if let Some(base) = codex_plus_core::user_dirs::BaseDirs::new() {
-        let home = base.home_dir();
-        let candidates = [
-            ("dsh", home.join(".dsh"), home.join(".dsh").join("skills")),
-            ("opencode", home.join(".config").join("opencode"), home.join(".config").join("opencode").join("skills")),
-            ("cursor", home.join(".cursor"), home.join(".cursor").join("skills")),
-            ("windsurf", home.join(".codeium").join("windsurf"), home.join(".codeium").join("windsurf").join("skills")),
-        ];
-        for (id, root, skills_dir) in candidates {
-            if root.is_dir() {
-                agent_dirs.push((id.to_string(), skills_dir));
-            }
-        }
-    }
+pub(crate) fn default_skills_manager() -> anyhow::Result<codex_plus_core::skills::SkillsManager> {
+    let agent_dirs = codex_plus_core::management_agents::list()?.into_iter()
+        .filter(|agent| agent.id != "codex" && agent.skills_error.is_none())
+        .filter_map(|agent| agent.skills.map(|dir| (agent.id.to_string(), dir)))
+        .collect();
     let manager = codex_plus_core::skills::SkillsManager::new(
         codex_plus_core::paths::default_skills_source_dir(),
         codex_plus_core::paths::default_skill_backups_dir(),
@@ -9831,16 +9848,13 @@ pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager
     )
     // 多个 Agent 均按 `<dir>/<id>/SKILL.md` 读 Skill，同一份源软链过去。
     .with_agent_dirs(agent_dirs);
-    let shared = std::env::var_os("CODEX_PLUS_SHARED_SKILLS_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| codex_plus_core::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".agents").join("skills")));
-    match shared {
+    Ok(match codex_plus_core::management_agents::shared_skills_dir() {
         Some(path) => manager.with_shared_skills_dir(path),
         None => manager,
-    }
+    })
 }
 
-/// 把 Skill 启用到 / 停用于某个 Agent（codex / claude / grok）。
+/// 把 Skill 启用到 / 停用于已登记 Skills 目录的 Agent。
 #[tauri::command]
 pub async fn set_skill_enabled_for(
     agent: String,
@@ -9849,16 +9863,11 @@ pub async fn set_skill_enabled_for(
     include_inventory: Option<bool>,
 ) -> Result<CommandResult<Option<SkillsPayload>>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let manager = default_skills_manager();
-        let name = match agent.as_str() {
-            "claude" => "Claude Code",
-            "grok" => "Grok",
-            "dsh" => "DeepSeek Harness",
-            "opencode" => "OpenCode",
-            "cursor" => "Cursor",
-            "windsurf" => "Windsurf",
-            _ => "Codex",
+        let manager = match default_skills_manager() {
+            Ok(manager) => manager,
+            Err(error) => return failed(&format!("{error:#}"), None),
         };
+        let name = codex_plus_core::gateway::agents::spec(&agent).map(|spec| spec.name).unwrap_or(&agent);
         let result = manager.set_enabled_for(agent.trim(), id.trim(), enabled);
         let payload = include_inventory.unwrap_or(true).then(|| current_skills_payload(&manager));
         match result {

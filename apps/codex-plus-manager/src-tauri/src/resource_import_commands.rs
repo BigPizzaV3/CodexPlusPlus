@@ -157,7 +157,7 @@ async fn confirm_skill(skill: SkillImportPayload) -> Result<Value, String> {
         skills::normalize_repo(repo).map_err(|error| format!("Skill 仓库参数无效：{error:#}"))?;
     let repo_key = normalized_repo.key();
 
-    let manager = crate::commands::default_skills_manager();
+    let manager = crate::commands::default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let upsert_manager = manager.clone();
     let repo_to_save = normalized_repo.clone();
     tauri::async_runtime::spawn_blocking(move || upsert_manager.upsert_repo(repo_to_save))
