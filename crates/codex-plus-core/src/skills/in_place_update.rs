@@ -522,6 +522,7 @@ impl SkillsManager {
             self.check_in_place_state(&update, &coordination)?;
         }
         let id = &update.installed.id;
+        self.ensure_separate_update(id, update.paths.iter().map(|p| p.path.as_path()))?;
         let mut staged: Vec<(PathBuf, SkillPathIdentity)> = Vec::new();
         let cleanup = |error: anyhow::Error, paths: &[(PathBuf, SkillPathIdentity)]| {
             paths.iter().fold(error, |error, (path, identity)| {
