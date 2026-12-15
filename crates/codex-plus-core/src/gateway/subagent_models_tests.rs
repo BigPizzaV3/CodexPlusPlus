@@ -430,6 +430,48 @@ fn persisted_native_spawn_metadata_overrides_a_preselected_supplier() {
 }
 
 #[test]
+fn role_routing_uses_codex_groups_for_save_cli_and_native_spawn() {
+    let fixture = Fixture::new();
+    let mut gateway = role_gateway();
+    let mut shared = gateway.groups[0].clone();
+    shared.id = "shared".into();
+    let mut review = gateway.groups[2].clone();
+    review.id = "codex-review".into();
+    gateway.groups = vec![shared];
+    gateway.agent_groups.insert("codex".into(), vec![review]);
+    let routing = MultiAgentRouting {
+        enabled: true,
+        route_codex_cli_tasks: true,
+        coordinator_group: "codex-review".into(),
+        worker_group: "codex-review".into(),
+        reviewer_group: "codex-review".into(),
+    };
+    routing.validate_for_codex(&gateway).unwrap();
+    gateway.multi_agent_routing = routing;
+    assert_eq!(gateway.groups[0].id, "shared");
+    assert_eq!(gateway.codex_cli_role_model("codex-review").unwrap(), "group/codex-review");
+    assert!(gateway.codex_cli_role_model("shared").is_err());
+    fixture.add_native_spawn_role("child", "parent", "codex_plus_reviewer");
+    let apply_child = |gateway: &GatewaySettings| {
+        fixture.apply_explicit(gateway, "child", "turn", Some(("parent", "turn")), "group/shared")
+    };
+    assert_eq!(apply_child(&gateway).unwrap()["model"], "group/codex-review");
+
+    gateway.multi_agent_routing.route_codex_cli_tasks = false;
+    assert!(gateway.codex_cli_role_model("codex-review").is_err());
+    gateway.multi_agent_routing.reviewer_group = "shared".into();
+    assert!(gateway.multi_agent_routing.validate_for_codex(&gateway).is_err());
+    assert!(apply_child(&gateway).is_err());
+    gateway.multi_agent_routing.enabled = false;
+    gateway.multi_agent_routing.route_codex_cli_tasks = true;
+    assert!(gateway.multi_agent_routing.validate_for_codex(&gateway).is_err());
+    gateway.agent_groups.get_mut("codex").unwrap().clear();
+    assert!(gateway.codex_cli_role_model("shared").is_err());
+    gateway.agent_groups.remove("codex");
+    assert_eq!(gateway.codex_cli_role_model("shared").unwrap(), "group/shared");
+}
+
+#[test]
 fn native_spawn_role_routes_to_its_gateway_group() {
     let fixture = Fixture::new();
     let gateway = role_gateway();
@@ -498,6 +540,33 @@ fn role_config_sync_preserves_user_agents_and_removes_only_managed_entries() {
     );
     assert!(!worker_file.exists(), "停用只移除本功能创建的角色文件");
     assert!(!state.join(ROLE_MANIFEST_FILE).exists());
+}
+
+#[test]
+fn role_config_sync_never_adopts_an_identical_preexisting_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = temp.path().join("state");
+    let agents = home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let name = "codex_plus_worker.toml";
+    let original = role_config_text(AgentRole::Worker, "worker-group");
+    std::fs::write(agents.join(name), &original).unwrap();
+    let mut routing = role_gateway().multi_agent_routing;
+    for _ in 0..2 {
+        sync_agent_role_configs(&home, &state, &routing).unwrap();
+        let manifest: ManagedRoleConfigs =
+            serde_json::from_slice(&std::fs::read(state.join(ROLE_MANIFEST_FILE)).unwrap()).unwrap();
+        assert!(!manifest.files.contains_key(name));
+        assert_eq!(manifest.files.len(), 2);
+    }
+    routing.worker_group = "changed".into();
+    assert!(sync_agent_role_configs(&home, &state, &routing).is_err());
+    routing.enabled = false;
+    sync_agent_role_configs(&home, &state, &routing).unwrap();
+    assert_eq!(std::fs::read_to_string(agents.join(name)).unwrap(), original);
+    assert!(!agents.join("codex_plus_reviewer.toml").exists());
+    assert!(!agents.join("codex_plus_coordinator.toml").exists());
 }
 
 #[test]

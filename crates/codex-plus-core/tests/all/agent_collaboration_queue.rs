@@ -326,15 +326,12 @@ async fn mcp_delegations_to_a_busy_agent_queue_and_run_one_after_another() {
         let result: Value =
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(result["task"]["status"], "queued");
-        if index > 0 {
-            let progress = result["task"]["progress"].as_str().unwrap();
-            assert!(
-                progress.contains(&format!("前面还有 {index} 个")),
-                "{progress}"
-            );
-        }
-        ids.push(result["taskId"].as_str().unwrap().to_owned());
+        assert_eq!(result["task"]["status"], "awaiting_approval");
+        let id = result["taskId"].as_str().unwrap().to_owned();
+        assert!(!store.claim(&id).unwrap());
+        assert_eq!(store.approve(&id).unwrap().status, "queued");
+        executor::spawn_task(store.clone(), id.clone());
+        ids.push(id);
     }
 
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -665,7 +662,7 @@ fn processes_polling_at_once_never_start_more_tasks_than_the_concurrency_limit()
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_delegations_run_concurrently_up_to_the_limit_and_queue_the_rest() {
-    use codex_plus_core::agent_collaboration::mcp;
+    use codex_plus_core::agent_collaboration::{executor, mcp};
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();

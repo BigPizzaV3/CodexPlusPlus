@@ -598,6 +598,9 @@ mod tests {
                 prompt: "retention test".into(),
                 cwd: temp.path().to_str().unwrap().into(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
         assert!(collaboration_tasks_active(&store).unwrap());

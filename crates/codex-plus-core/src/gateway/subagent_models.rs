@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -113,10 +113,17 @@ pub fn sync_agent_role_configs(
         validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
         std::fs::create_dir_all(state_dir)?;
         std::fs::create_dir_all(&role_dir)?;
-        validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
+        let unowned = validate_managed_role_directory(&role_dir, &desired, &manifest.files)?;
+        // 内容相同可以直接使用，但不能据此取得文件的修改权或删除权。
+        desired.retain(|name, _| !unowned.contains(name));
         for (name, contents) in &desired {
             let path = role_dir.join(name);
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
+            if !manifest.files.contains_key(name) {
+                // 检查后若有其他进程先创建了文件，拒绝覆盖或接管。
+                File::create_new(&path)
+                    .and_then(|mut file| file.write_all(contents.as_bytes()))
+                    .with_context(|| format!("创建 Codex 角色配置失败：{}", path.display()))?;
+            } else if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
                 crate::settings::atomic_write(&path, contents.as_bytes())
                     .with_context(|| format!("写入 Codex 角色配置失败：{}", path.display()))?;
             }
@@ -148,13 +155,14 @@ fn validate_managed_role_directory(
     role_dir: &Path,
     desired: &BTreeMap<String, String>,
     previously_managed: &BTreeMap<String, String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashSet<String>> {
+    let mut unowned = HashSet::new();
     match std::fs::symlink_metadata(role_dir) {
         Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
             bail!("Codex agents 目录不能是符号链接或普通文件")
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(unowned),
         Err(error) => return Err(error).context("无法检查 Codex agents 目录"),
     }
 
@@ -172,11 +180,13 @@ fn validate_managed_role_directory(
             .with_context(|| format!("无法读取 Codex agent 文件：{}", path.display()))?;
         let was_managed = previously_managed.get(name).is_some_and(|old| old == &actual);
         let is_desired = desired.get(name).is_some_and(|new| new == &actual);
-        if !was_managed && !is_desired {
+        if !was_managed && is_desired {
+            unowned.insert(name.clone());
+        } else if !was_managed {
             bail!("Codex agent 文件已存在或被用户修改，不会覆盖：{}", path.display());
         }
     }
-    Ok(())
+    Ok(unowned)
 }
 
 fn barrier_path(path: &Path) -> PathBuf {
@@ -467,11 +477,53 @@ fn persisted_native_spawn(
     Ok(None)
 }
 
-fn role_model(
-    gateway: &GatewaySettings,
-    binding: &super::store::AgentBinding,
-    role: AgentRole,
-) -> anyhow::Result<Option<String>> {
+impl MultiAgentRouting {
+    /// 两个开关独立，均关闭时允许先保存未配置完整的角色。
+    pub fn validate_for_codex(&self, gateway: &GatewaySettings) -> anyhow::Result<()> {
+        if self.enabled || self.route_codex_cli_tasks {
+            let scoped = gateway.for_agent(&ToolId::Codex);
+            for (role, group_id) in [
+                ("协调者", &self.coordinator_group),
+                ("执行者", &self.worker_group),
+                ("审查者", &self.reviewer_group),
+            ] {
+                scoped
+                    .codex_role_model(group_id.trim())
+                    .with_context(|| format!("{role}模型组不可用"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GatewaySettings {
+    // 查组和展开嵌套成员必须使用同一个 Codex 视角，不把只读视角存回共享配置。
+    fn codex_role_model(&self, group_id: &str) -> anyhow::Result<String> {
+        let scoped = self.for_agent(&ToolId::Codex);
+        let binding = scoped
+            .active_binding(&ToolId::Codex)
+            .context("Codex 尚未接入 Codex++ Gateway")?;
+        let group = scoped
+            .group(group_id)
+            .filter(|group| !group.disabled)
+            .context("模型组不存在或已停用")?;
+        let model = group.model_id();
+        if group.members.is_empty() || route::model_entry_members(&scoped, binding, &model).is_empty() {
+            bail!("模型组当前没有 Codex 可用成员");
+        }
+        Ok(model)
+    }
+
+    pub(crate) fn codex_cli_role_model(&self, group_id: &str) -> anyhow::Result<String> {
+        // 任务可能在审批或排队期间被撤销路由权限，启动前再次检查。
+        if !self.multi_agent_routing.route_codex_cli_tasks {
+            bail!("Codex CLI 角色模型路由未启用");
+        }
+        self.codex_role_model(group_id)
+    }
+}
+
+fn role_model(gateway: &GatewaySettings, role: AgentRole) -> anyhow::Result<Option<String>> {
     if !gateway.multi_agent_routing.enabled {
         return Ok(None);
     }
@@ -479,18 +531,10 @@ fn role_model(
     if group_id.is_empty() {
         return Ok(None);
     }
-    let group = gateway
-        .group(group_id)
-        .filter(|group| !group.disabled)
-        .with_context(|| format!("角色 {} 配置的模型组已删除或停用", role.as_str()))?;
-    if group.members.is_empty() {
-        bail!("角色 {} 配置的模型组没有可路由成员", role.as_str());
-    }
-    let model = group.model_id();
-    if route::model_entry_members(gateway, binding, &model).is_empty() {
-        bail!("角色 {} 配置的模型组当前不可用于 Codex", role.as_str());
-    }
-    Ok(Some(model))
+    gateway
+        .codex_role_model(group_id)
+        .map(Some)
+        .with_context(|| format!("角色 {} 配置的模型组不可用", role.as_str()))
 }
 
 fn recorded_model(
@@ -837,7 +881,7 @@ fn decide_at(
     let role_model_override = if identity.child && !explicit {
         identity
             .role
-            .map(|role| role_model(gateway, binding, role))
+            .map(|role| role_model(gateway, role))
             .transpose()?
             .flatten()
     } else {

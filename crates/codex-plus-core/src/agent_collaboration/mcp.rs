@@ -326,10 +326,11 @@ fn delegation_request(store: &Store, name: &str, arguments: Value) -> anyhow::Re
 }
 
 fn dispatch_task(store: &Store, request: TaskRequest) -> anyhow::Result<Value> {
-    let task = store.submit(request)?;
-    if task.status == "queued" {
-        executor::spawn_task(store.clone(), task.id.clone());
-    }
+    // 所有 MCP 入口只能提交待审任务，启动权留在管理器的批准操作。
+    let task = store.submit(TaskRequest {
+        requires_approval: true,
+        ..request
+    })?;
     let mut result = json!({"taskId": task.id, "task": task, "pending": true,
         "next": "任务已接收；awaiting_approval 表示等待用户在 Codex++ 管理器批准，queued 表示已批准并等待启动。不要重复派发，随后使用 wait_task/get_task 查询同一 taskId，将终态和答案带回当前对话。"});
     // 不强制分目录：同一 cwd 有其他可能同时运行的任务时只给一句提示（#2800）。
@@ -529,6 +530,28 @@ mod tests {
 
     fn delegate_arguments(directory: &tempfile::TempDir) -> Value {
         json!({"prompt": "检查给定实现并返回结论", "cwd": directory.path().to_str().unwrap()})
+    }
+
+    #[test]
+    fn mcp_cannot_bypass_approval_or_start_a_rejected_task() {
+        let (directory, store) = configured_store();
+        for tool in ["delegate_to_codex", "delegate_task", "send_task"] {
+            let mut args = delegate_arguments(&directory);
+            if tool != "delegate_to_codex" {
+                args["agentId"] = json!("codex");
+            }
+            args["requiresApproval"] = json!(false);
+            assert!(call_tool(&store, tool, args.clone()).is_err());
+            args.as_object_mut().unwrap().remove("requiresApproval");
+            let result = call_tool(&store, tool, args).unwrap();
+            let id = result["taskId"].as_str().unwrap();
+            assert_eq!(result["task"]["status"], "awaiting_approval");
+            assert!(call_tool(&store, "approve_task", json!({"taskId": id})).is_err());
+            assert!(!store.claim(id).unwrap());
+            store.reject(id).unwrap();
+            assert!(store.approve(id).is_err());
+            assert!(!store.claim(id).unwrap());
+        }
     }
 
     #[test]

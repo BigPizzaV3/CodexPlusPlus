@@ -496,23 +496,9 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
             let gateway = GatewayStore::default()
                 .load()
                 .context("无法读取 Codex++ Gateway 配置，未启动 Codex CLI")?;
-            let group = gateway
-                .group(group_id)
-                .filter(|group| !group.disabled)
-                .context("任务快照中的 Gateway 模型组已删除或停用，未启动 Codex CLI")?;
-            let binding = gateway
-                .active_binding(&crate::tools::ToolId::Codex)
-                .context("Codex 已断开 Codex++ Gateway，未启动 CLI")?;
-            if crate::gateway::route::model_entry_members(
-                &gateway,
-                binding,
-                &group.model_id(),
-            )
-            .is_empty()
-            {
-                bail!("任务快照中的 Gateway 模型组当前不可路由，未启动 Codex CLI");
-            }
-            group.model_id()
+            gateway
+                .codex_cli_role_model(group_id)
+                .context("任务快照中的 Gateway 模型组不可用，未启动 Codex CLI")?
         } else {
             agent.model.clone()
         }
@@ -2483,6 +2469,9 @@ mod tests {
                 prompt: "Reply only OK.".to_owned(),
                 cwd: temp.path().to_string_lossy().to_string(),
                 continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: false,
             })
             .unwrap();
 

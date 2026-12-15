@@ -1497,31 +1497,7 @@ pub fn save_gateway_multi_agent_routing(
         |previous| {
             store
                 .update(|gateway| {
-                    if routing.enabled || routing.route_codex_cli_tasks {
-                        let binding = gateway
-                            .active_binding(&ToolId::Codex)
-                            .context("请先接入 Codex++ Gateway，再启用角色模型路由")?;
-                        for (role, group_id) in [
-                            ("协调者", routing.coordinator_group.trim()),
-                            ("执行者", routing.worker_group.trim()),
-                            ("审查者", routing.reviewer_group.trim()),
-                        ] {
-                            let group = gateway
-                                .group(group_id)
-                                .filter(|group| !group.disabled)
-                                .with_context(|| format!("{role}模型组不存在或已停用"))?;
-                            if group.members.is_empty()
-                                || codex_plus_core::gateway::route::model_entry_members(
-                                    gateway,
-                                    binding,
-                                    &group.model_id(),
-                                )
-                                .is_empty()
-                            {
-                                anyhow::bail!("{role}模型组当前没有 Codex 可用成员");
-                            }
-                        }
-                    }
+                    routing.validate_for_codex(gateway)?;
                     gateway.multi_agent_routing = routing.clone();
                     Ok(())
                 })
