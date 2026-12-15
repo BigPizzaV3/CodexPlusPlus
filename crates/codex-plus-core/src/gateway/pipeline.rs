@@ -861,22 +861,6 @@ async fn attempt_pipeline(
     cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
-    if candidate.relay.protocol == RelayProtocol::Responses
-        && request.anthropic.is_none()
-        && !crate::responses_websocket::active()
-        && request.upstream_path.ends_with("/responses")
-        && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut)
-    {
-        let start = std::time::Instant::now();
-        let (count, saved) = Box::pin(crate::image_compress::compress_tool_history(input)).await;
-        if count > 0 {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "gateway.history_images",
-                serde_json::json!({"count": count, "savedBytes": saved,
-                    "elapsedMs": start.elapsed().as_millis(), "requestId": request.live_request_id}),
-            );
-        }
-    }
     if candidate.relay.protocol == RelayProtocol::Responses {
         anthropic_inbound::strip_unreplayable_reasoning(&mut body);
     }

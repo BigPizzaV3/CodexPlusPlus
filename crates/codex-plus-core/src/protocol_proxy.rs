@@ -5213,7 +5213,7 @@ async fn open_responses_proxy_request_once(
             );
         }
         let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
-            match upstream_request_parts(
+            match Box::pin(upstream_request_parts(
                 &relay,
                 logical_body,
                 request_path,
@@ -5222,7 +5222,7 @@ async fn open_responses_proxy_request_once(
                 official_base.as_deref(),
                 session_headers,
                 web_search_execution,
-            )
+            ))
             .await
             {
                 Ok(parts) => parts,
@@ -6034,7 +6034,7 @@ async fn open_responses_proxy_request_once(
                     "statusCode": status_code,
                 }),
             );
-            let fallback = upstream_request_parts(
+            let fallback = Box::pin(upstream_request_parts(
                 &relay,
                 request_json.clone(),
                 request_path,
@@ -6043,7 +6043,7 @@ async fn open_responses_proxy_request_once(
                 official_base.as_deref(),
                 session_headers,
                 false,
-            )
+            ))
             .await;
             let (fallback_endpoint, fallback_body, fallback_wire, _) = match fallback {
                 Ok(parts) => parts,
@@ -8275,7 +8275,23 @@ async fn upstream_request_parts(
             ImageHandling::SendAsIs => {
                 // 供应商开了大图压缩时，超过阈值的 base64 图片缩放转 JPEG，
                 // 避免撑爆上游请求体上限（413）。失败/不支持时原样放行。
-                if relay.compresses_large_images() {
+                if relay.image_compress == crate::settings::ImageCompression::History
+                    && relay.compresses_large_images()
+                    && !compact
+                    && !crate::responses_websocket::active()
+                    && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut)
+                {
+                    let start = Instant::now();
+                    let (count, saved) = Box::pin(crate::image_compress::compress_tool_history(input)).await;
+                    if count > 0 {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "gateway.history_images",
+                            json!({"count": count, "savedBytes": saved, "elapsedMs": start.elapsed().as_millis()}),
+                        );
+                    }
+                } else if relay.image_compress == crate::settings::ImageCompression::Standard(true)
+                    && relay.compresses_large_images()
+                {
                     let mut replaced = 0;
                     for key in &["messages", "input"] {
                         if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
@@ -9428,7 +9444,7 @@ async fn send_responses_upstream_request(
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
     let want_zstd = relay.compresses_zstd_request_body()
-        || (official_credential.is_some() && official_responses_endpoint(endpoint));
+        && (official_credential.is_none() || official_responses_endpoint(endpoint));
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,

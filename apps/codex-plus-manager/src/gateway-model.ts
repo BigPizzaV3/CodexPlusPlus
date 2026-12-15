@@ -4,6 +4,7 @@
  * 模型名三种写法：裸模型名（池里提供它的供应商依次尝试）、`<供应商 id>/<模型>`、`group/<组 id>`。
  */
 import { PRESETS, type ProviderPreset } from "./presets.ts";
+import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
 import { normalizeSubscriptionPolicy, type SubscriptionPolicy, type SubscriptionPolicyInput } from "./subscription-policy.ts";
 import { providerHeaderInputs, providerHeaderRows, providerHeadersValidationMessage, type ProviderHeaderRow, type ProviderHeaderView } from "./relay-headers.ts";
@@ -134,7 +135,7 @@ export type GatewayPoolEntry = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。旧版后端没有。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。旧版后端没有。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   /** 上游 Zstd 请求体压缩（#3578）：发往上游前以 Zstd 无损压缩 JSON 请求体。旧版后端没有。 */
   zstdRequestCompression?: boolean;
   /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。旧版后端没有。 */
@@ -1690,7 +1691,7 @@ export type ProviderDraft = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   /** 上游 Zstd 请求体压缩（#3578）。 */
   zstdRequestCompression?: boolean;
   /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。 */
@@ -1736,7 +1737,7 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-    imageCompress: entry.imageCompress === true,
+    imageCompress: entry.imageCompress ?? false,
     zstdRequestCompression: entry.zstdRequestCompression === true,
     disableToolSearch: entry.disableToolSearch === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
@@ -1761,7 +1762,7 @@ export function providerInput(draft: ProviderDraft) {
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-    imageCompress: draft.imageCompress === true,
+    imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
     zstdRequestCompression: draft.zstdRequestCompression === true,
     disableToolSearch: draft.disableToolSearch === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",

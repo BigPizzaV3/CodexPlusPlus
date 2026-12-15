@@ -2533,7 +2533,7 @@ pub(crate) async fn handle_helper_connection_on(
                 passthrough,
                 crate::extension_gateway::EXTENSIONS_ALREADY_APPLIED.scope(
                     applied,
-                    crate::gateway::server::handle(
+                    Box::pin(crate::gateway::server::handle(
                         &mut stream,
                         method,
                         raw_path,
@@ -2541,7 +2541,7 @@ pub(crate) async fn handle_helper_connection_on(
                         &request.body,
                         request.read_ahead.clone(),
                         remote_addr_text,
-                    ),
+                    )),
                 ),
             )
             .await;

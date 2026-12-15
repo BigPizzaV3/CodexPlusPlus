@@ -19,7 +19,7 @@ export type RelayModelRouteProfile = {
   stripImageGenerationTool?: boolean;
   stripResponsesImageDetail?: boolean;
   stripResponsesOutputEncryptedContent?: boolean;
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   zstdRequestCompression?: boolean;
   pureApiImageGeneration?: boolean;
   modelMetadata?: string;
@@ -148,7 +148,7 @@ export function stripResponsesOutputEncryptedContentEnabled(
 export function imageCompressEnabled(
   profile: Pick<RelayModelRouteProfile, "relayMode" | "officialMixApiKey" | "imageCompress">,
 ): boolean {
-  return profile.imageCompress === true
+  return Boolean(profile.imageCompress)
     && profile.relayMode !== "aggregate"
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
 }

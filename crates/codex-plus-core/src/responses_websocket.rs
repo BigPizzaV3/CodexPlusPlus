@@ -648,7 +648,7 @@ async fn open_request(
         return Err(OpenFailure { lane, status: 400, message, http: false, code: CONTINUATION_LOST_CODE });
     }
     let context = RequestContext { registry, previous };
-    REQUEST.scope(context, crate::extension_gateway::with_codex_response_plan(async {
+    REQUEST.scope(context, crate::extension_gateway::with_codex_response_plan(Box::pin(async {
         let mut log = crate::launcher::ProxyRequestLog::begin("GET", &path, Some(&body), headers.thread.clone().or(headers.session.clone()));
         log.entry.stream = true;
         let session = crate::protocol_proxy::ProxySessionHeaders { session_id: headers.session.as_deref(), thread_id: headers.thread.as_deref(),
@@ -720,7 +720,7 @@ async fn open_request(
             started: std::time::Instant::now(), response_id: None };
         response.filter = crate::extension_gateway::ResponseFilter::start(&path, Some(&body)).await;
         Ok(Opened { lane, response })
-    })).await
+    }))).await
 }
 
 /// 网关准备链会内联协议代理与 Web Search 编排，整条 future 在 debug 构建下

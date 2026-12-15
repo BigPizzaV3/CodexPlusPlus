@@ -1209,7 +1209,7 @@ function RelayProfileEditor({
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
     profile.stripResponsesOutputEncryptedContent === true,
-    profile.imageCompress === true,
+    Boolean(profile.imageCompress),
     profile.zstdRequestCompression === true,
     profile.disableToolSearch === true,
     profile.pureApiImageGeneration === true,

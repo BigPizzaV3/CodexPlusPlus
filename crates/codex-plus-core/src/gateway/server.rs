@@ -199,7 +199,9 @@ pub(crate) async fn handle(
     }
     match (&agent, method, tail.as_str()) {
         (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "GET", "/responses") => {
-            crate::responses_websocket::handle(stream, headers, read_ahead, path, ProxyOpener::Gateway(agent)).await
+            Box::pin(crate::responses_websocket::handle(
+                stream, headers, read_ahead, path, ProxyOpener::Gateway(agent),
+            )).await
         }
         (ToolId::Unknown(_), "POST", "/chat/completions") => {
             handle_claude_messages(

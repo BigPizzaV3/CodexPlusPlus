@@ -551,6 +551,9 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], imageCompress: true }).imageCompress, true);
   assert.equal(providerInput({ ...editing, imageCompress: true }).imageCompress, true);
   assert.equal(providerInput({ ...editing, imageCompress: false }).imageCompress, false);
+  const smart = providerDraftFromEntry({ ...payload().pool[0], protocol: "responses", imageCompress: "history" });
+  assert.equal(providerInput(smart).imageCompress, "history");
+  assert.equal(providerInput({ ...smart, protocol: "chatCompletions" }).imageCompress, false);
   // #3578：上游 Zstd 请求体压缩开关从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], zstdRequestCompression: true }).zstdRequestCompression, true);
   assert.equal(providerInput({ ...editing, zstdRequestCompression: true }).zstdRequestCompression, true);

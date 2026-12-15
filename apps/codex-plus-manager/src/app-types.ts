@@ -308,7 +308,7 @@ export type RelayProfile = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`，默认关闭。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG，默认关闭。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   zstdRequestCompression?: boolean;
   compactionModel?: string;
   /** #2868：不向上游发送 tool_search，默认关闭。 */

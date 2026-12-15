@@ -4,7 +4,15 @@
  * 后端对 Responses 与 Chat Completions 都生效（压缩发生在协议转换之后，Chat 形态的
  * `image_url.url` 同样会处理），两种协议都显示。Anthropic Messages / Gemini 的上游图片形态
  * （`source.data` / `inlineData`）暂不压缩，不显示。 */
+export type ImageCompression = boolean | "history";
 export type CompatToggleKey = "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "imageCompress" | "zstdRequestCompression" | "disableToolSearch";
+export type CompatValues = Partial<Record<Exclude<CompatToggleKey, "imageCompress">, boolean>> & {
+  imageCompress?: ImageCompression;
+};
+
+export function imageCompressionForProtocol(mode: ImageCompression | undefined, protocol?: string): ImageCompression {
+  return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+}
 
 /** 开关适用的上游协议（RelayProtocol 的子集）。 */
 export type CompatToggleProtocol = "responses" | "chatCompletions" | "anthropicMessages" | "gemini";

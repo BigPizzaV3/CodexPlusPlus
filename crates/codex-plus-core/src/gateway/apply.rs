@@ -4206,7 +4206,7 @@ pub struct ProviderInput {
     pub strip_responses_output_encrypted_content: Option<bool>,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不传表示不改（编辑时保留原来的）。
     #[serde(default)]
-    pub image_compress: Option<bool>,
+    pub image_compress: Option<crate::settings::ImageCompression>,
     /// 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前用 Zstd Level 3 压缩；不传表示不改。
     #[serde(default)]
     pub zstd_request_compression: Option<bool>,
@@ -4289,7 +4289,7 @@ fn build_relay(
     relay.strip_responses_output_encrypted_content = input
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
-    relay.image_compress = input.image_compress.unwrap_or(false);
+    relay.image_compress = input.image_compress.unwrap_or_default();
     relay.zstd_request_compression = input.zstd_request_compression.unwrap_or(false);
     relay.compaction_model = input
         .compaction_model

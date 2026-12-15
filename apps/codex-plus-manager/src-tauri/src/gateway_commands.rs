@@ -79,7 +79,7 @@ pub struct GatewayPoolEntry {
     /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
     pub strip_responses_output_encrypted_content: bool,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
-    pub image_compress: bool,
+    pub image_compress: codex_plus_core::settings::ImageCompression,
     /// 上游 Zstd 请求体压缩（#3578）。
     pub zstd_request_compression: bool,
     /// 供应商专属压缩模型（#3575）。
