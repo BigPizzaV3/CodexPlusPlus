@@ -6544,6 +6544,7 @@ fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids()
     use codex_plus_core::aggregate_catalog::{
         CODEX_MEMORY_CONSOLIDATION_MODEL as CONSOLIDATE, CODEX_MEMORY_EXTRACT_MODEL as EXTRACT,
     };
+    use codex_plus_core::gateway::compaction_model::{Decision, decide};
     use codex_plus_core::gateway::route::{model_entry_window, resolve_plan};
 
     let fixture = fixture(57398);
@@ -6574,6 +6575,7 @@ fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids()
     let binding: AgentBinding = serde_json::from_value(json!({
         "model": "primary/main",
         "unknownModel": "mapToDefault",
+        "compactionModel": "primary/main",
         "memoryExtractModel": "private/model-a",
         "memoryExtractTarget": pin("model-a"),
         "memoryConsolidationModel": "private/vendor/model-b",
@@ -6594,16 +6596,24 @@ fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids()
             assert!(only.relay.base_url.contains("first.test"));
             assert_eq!(only.upstream_model, upstream);
             assert_eq!(model_entry_window(&gateway, saved, slug), Some(window));
+            let request = json!({"model": slug, "input": [{"type": "compaction_trigger"}]});
+            assert!(matches!(
+                decide(&gateway, &ToolId::Codex, &request, "/responses", &plan, None),
+                Decision::NotApplicable
+            ));
         }
     };
     assert_original();
     let other = add(
-        "Other", "other", "private/model-a",
+        "Other",
+        "other",
+        "private/model-a",
         "private/model-a[64k]\nprivate/vendor/model-b[64k]",
     );
     assert_original();
     let mut changed = load();
-    changed.providers.iter_mut().find(|p| p.relay.id == id).unwrap().source = "different".into();
+    let original = changed.providers.iter_mut().find(|p| p.relay.id == id).unwrap();
+    original.source = "different".into();
     for (slug, _, _) in stages {
         assert!(resolve_plan(&changed, &ToolId::Codex, slug, None).is_err());
     }
