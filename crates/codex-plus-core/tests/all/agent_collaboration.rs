@@ -69,6 +69,8 @@ fn legacy_configuration_gets_a_default_without_enabling_workers_or_changing_mode
     ]}))
     .unwrap();
     assert_eq!(config.default_agent_id, "deepseek");
+    assert!(config.role_agents.is_empty());
+    assert!(serde_json::to_value(&config).unwrap().get("roleAgents").is_none());
     assert!(
         config
             .agents
@@ -131,6 +133,38 @@ fn task_roles_follow_work_type_and_can_be_selected_explicitly() {
     explicit_request.role = Some(AgentRole::Coordinator);
     let explicit = store.submit(explicit_request).unwrap();
     assert_eq!(explicit.role, Some(AgentRole::Coordinator));
+}
+
+#[test]
+fn role_preview_requires_an_enabled_matching_target_and_approval() {
+    use codex_plus_core::gateway::store::AgentRole;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(&temp);
+    enable(&store, &["claude", "deepseek"]);
+    let mut config = store.config().unwrap();
+    for (role, id) in [("worker", "codex"), ("worker", "unknown"), ("other", "claude")] {
+        let mut invalid = config.clone();
+        invalid.role_agents.insert(role.into(), id.into());
+        assert!(store.save_config(invalid).is_err());
+    }
+    config.role_agents.insert("worker".into(), "claude".into());
+    store.save_config(config.clone()).unwrap();
+    let mut preview = request(&temp, "claude");
+    assert!(store.submit_by_role(preview.clone()).is_err());
+    preview.role = Some(AgentRole::Worker);
+    let task = store.submit_by_role(preview.clone()).unwrap();
+    assert!(task.requires_approval && task.role_mapped);
+    assert_eq!(task.status, "awaiting_approval");
+    assert!(!store.claim(&task.id).unwrap());
+
+    config.role_agents.insert("worker".into(), "deepseek".into());
+    store.save_config(config).unwrap();
+    assert!(store.submit_by_role(preview.clone()).is_err());
+    assert_eq!(store.task(&task.id).unwrap(), task);
+    let manual = store.submit(preview).unwrap();
+    assert_eq!(manual.agent_id, "claude");
+    assert!(!manual.role_mapped);
 }
 
 #[test]

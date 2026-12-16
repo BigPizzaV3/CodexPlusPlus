@@ -110,6 +110,9 @@ pub struct CollaborationConfig {
     pub enabled: bool,
     #[serde(default = "default_agent_id")]
     pub default_agent_id: String,
+    /// 仅为显式提供的角色选择外部 CLI。空映射不写入旧版配置。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_agents: BTreeMap<String, String>,
     pub agents: Vec<AgentConfig>,
     /// 单个子 Agent 任务的运行上限（分钟）。旧配置没有此字段时取默认 10 分钟（#2618）。
     /// 取默认值时不写出：v1.10.0 的结构带 `deny_unknown_fields`，回退旧版本时
@@ -139,6 +142,7 @@ impl Default for CollaborationConfig {
         Self {
             enabled: false,
             default_agent_id: default_agent_id(),
+            role_agents: BTreeMap::new(),
             agents: [
                 ("codex", "Codex"),
                 ("deepseek", "DeepSeek Harness"),
@@ -203,6 +207,9 @@ pub struct TaskRecord {
     pub progress: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+    /// 与 role、agent_id 一起记录创建任务时实际命中的映射，后续改配置不改派。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub role_mapped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
     #[serde(default)]
@@ -244,6 +251,13 @@ pub fn now_ms() -> u64 {
 
 pub fn is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "interrupted")
+}
+
+// 选择方式由入口决定，MCP 调用者不能传入或伪造。
+enum AgentSelection {
+    Explicit,
+    Delegate,
+    RolePreview,
 }
 
 impl Store {
@@ -489,17 +503,24 @@ impl Store {
     }
 
     pub fn submit(&self, request: TaskRequest) -> anyhow::Result<TaskRecord> {
+        self.submit_inner(request, AgentSelection::Explicit)
+    }
+
+    /// 管理器按角色提交时携带预览的目标，配置变化时请用户重新确认。
+    pub fn submit_by_role(&self, request: TaskRequest) -> anyhow::Result<TaskRecord> {
+        self.submit_inner(request, AgentSelection::RolePreview)
+    }
+
+    fn submit_inner(
+        &self,
+        mut request: TaskRequest,
+        selection: AgentSelection,
+    ) -> anyhow::Result<TaskRecord> {
         if request.prompt.trim().is_empty()
             || request.prompt.len() > MAX_PROMPT_BYTES
             || request.prompt.contains('\0')
         {
             bail!("任务内容不能为空，且不能超过 64 KiB 或包含空字符");
-        }
-        if !matches!(
-            request.agent_id.as_str(),
-            "codex" | "deepseek" | "claude" | "antigravity"
-        ) {
-            bail!("不支持的 agent；仅支持 codex、deepseek、claude、antigravity");
         }
         let path = Path::new(&request.cwd);
         if !path.is_absolute() || !path.is_dir() {
@@ -513,18 +534,44 @@ impl Store {
         let role = request
             .role
             .unwrap_or_else(|| infer_role(&request.prompt));
-        let requires_approval = request.requires_approval;
         self.with_state(|state| {
             if !state.config.enabled {
                 bail!("请先在 Codex++ 中开启 agent 协作");
+            }
+            // 推断角色仍可用于模型组，但不能据此更换执行器。选择与入队共用配置快照。
+            let routes = &state.config.role_agents;
+            let mapped = request.role.and_then(|role| routes.get(role.as_str()));
+            let role_mapped = match selection {
+                AgentSelection::Explicit => false,
+                AgentSelection::Delegate => {
+                    if request.role.is_none() && !routes.is_empty() {
+                        bail!("已配置角色执行器，请明确指定 role 或 agentId");
+                    }
+                    request.agent_id.clone_from(mapped.unwrap_or(&state.config.default_agent_id));
+                    mapped.is_some()
+                }
+                AgentSelection::RolePreview => {
+                    if mapped != Some(&request.agent_id) {
+                        bail!("角色执行器未设置或已变化，请刷新后重新确认");
+                    }
+                    true
+                }
+            };
+            let requires_approval = role_mapped || request.requires_approval;
+            if !matches!(
+                request.agent_id.as_str(),
+                "codex" | "deepseek" | "claude" | "antigravity"
+            ) {
+                bail!("不支持的 agent；仅支持 codex、deepseek、claude、antigravity");
             }
             let agent = state
                 .config
                 .agents
                 .iter()
                 .find(|agent| agent.id == request.agent_id && agent.enabled)
-                .context("此 agent 尚未启用")?;
-            executor::resolve_executable(agent).context("未找到此 agent 的 CLI 可执行文件")?;
+                .with_context(|| format!("此 agent 尚未启用（{}）", request.agent_id))?;
+            executor::resolve_executable(agent)
+                .with_context(|| format!("未找到此 agent 的 CLI 可执行文件（{}）", agent.id))?;
             let model_group =
                 resolve_task_model_group(agent, role, request.model_group.as_deref())?;
             if state.tasks.len() >= MAX_TASKS {
@@ -600,6 +647,7 @@ impl Store {
                     queue_progress(ahead)
                 },
                 role: Some(role),
+                role_mapped,
                 model_group,
                 requires_approval,
             };
@@ -1090,6 +1138,15 @@ fn normalize_config(config: CollaborationConfig) -> anyhow::Result<Collaboration
         }
         *target = agent;
     }
+    for (role, id) in &config.role_agents {
+        if !matches!(role.as_str(), "coordinator" | "worker" | "reviewer") {
+            bail!("执行器角色仅支持 coordinator、worker、reviewer");
+        }
+        if !normalized.agents.iter().any(|agent| agent.enabled && agent.id == *id) {
+            bail!("{role} 只能选择已启用的执行器，请先调整角色映射");
+        }
+    }
+    normalized.role_agents = config.role_agents;
     Ok(normalized)
 }
 

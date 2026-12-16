@@ -13,7 +13,7 @@ Codex++ 最左侧的「Agent 协作」入口提供「子 Agent 设置」。日�
    - 「让 Claude Code 审核刚才的改动。」
    - 「把这项调查交给默认子 Agent，完成后汇总给我。」
 
-明确点名 DeepSeek、Claude Code、另一个 Codex 或 Google Antigravity（Antigravity/反重力）时，委派到对应 Agent；未点名时才使用默认 Agent。目标不可用时不会擅自换成其他 Agent。
+明确点名 DeepSeek、Claude Code、另一个 Codex 或 Google Antigravity（Antigravity/反重力）时，委派到对应 Agent；未点名时优先使用指定角色的执行器，未配置的角色沿用默认 Agent。目标不可用时不会擅自换成其他 Agent。
 
 Codex 获得异步任务 ID 后可以继续独立工作，再通过等待或查询工具取得终态和答案，在原对话中向用户汇报。仅提交成功不能当作执行成功。
 
@@ -23,6 +23,16 @@ Codex 获得异步任务 ID 后可以继续独立工作，再通过等待或查�
 
 列表查询走 Codex 的后台队列，可能超过管理器的短等待窗口。等待超时会显示「列表仍在后台刷新」，不会当作请求失败，也不会取消或重启正在进行的查询；稍后重新打开 `/mcp` 查看即可，无需重新接入。
 
+## 按角色选择执行器
+
+在「按角色选择执行器」中，可以分别为协调者（`coordinator`）、执行者（`worker`）和审查者（`reviewer`）选择已启用的 CLI。例如，让 DeepSeek Harness 负责实现，Claude Code 负责审查，协调者保持「未设置」。默认三项都未设置，原有委派行为不变。停用已绑定的 CLI 前，管理器会询问是否同时清除相关映射。
+
+- `delegate_task` 省略 `agentId` 并传入 `role` 时，按该角色选执行器。只要配置了任一映射，就必须提供 `role` 或 `agentId`。服务不会根据提示词猜测执行器。`list_agents` 可查看 `roleAgents` 和 `defaultAgentId`。
+- 显式 `agentId`、固定委派工具、`send_task` 和调试表单手动指定的 Agent 优先。续聊仍须匹配原 Agent 和工作目录。目标未启用、CLI 不可用或执行失败都会报错，不改派。
+- 调试表单可在「执行 Agent」中选「按角色配置」并核对目标。此模式下角色未配置或预览目标已改变时，需重新选择。所有 MCP 委派和按角色提交的调试任务都进入 `awaiting_approval`。批准前请检查任务内容、执行器和目录，CLI 可能修改文件，审查者角色也不保证只读。
+- 命中映射的任务保留 `roleMapped: true`、`role` 和 `agentId`，可在任务记录、`get_task` 或 `wait_task` 中核对。修改映射只影响新任务。已有待批准任务如需换人，请拒绝后再明确指定目标。
+- 角色映射只选择外部 CLI，不改动 Codex 原生子 Agent。仅启用 Gateway 角色模型路由的 Codex CLI 可使用 `modelGroup`，其他执行器沿用各自的模型设置。
+
 ## 子 Agent 配置
 
 - 支持 Codex、DeepSeek Harness、Claude Code 和 Google Antigravity；任务实际在对应 CLI 内执行。
@@ -31,7 +41,7 @@ Codex 获得异步任务 ID 后可以继续独立工作，再通过等待或查�
 - Codex、Claude Code 可选填模型；留空沿用原生 CLI 默认模型。DeepSeek 可填写 `provider/model` 模型路由，例如 `deepseek-account/deepseek-flash`；账户登录使用 `deepseek-account`，API 密钥使用 `deepseek-official`。模型名称需在对应供应商中可用，留空沿用 DSH headless 的默认路由。
 - 可执行文件路径留空时自动发现，填写时必须是绝对路径。检测到文件不代表已登录或模型可用。
 - DeepSeek 可选择「复用 DSH 已保存的登录与密钥」，默认关闭。开启后由 dsh 自行读取原生认证，Codex++ 只保存此开关，不读取或保存登录与密钥；此开关不会自动选择 DeepSeek 桌面当前使用的模型。
-- 每个 Agent 可在「同时执行任务数」中设置并发上限（1–4，默认 1）。同一 Agent 运行中的任务数小于上限、且前面没有更早的排队任务时，新任务直接启动；达到上限后，新任务不会被拒绝，而是进入该 Agent 的队列：委派工具立即返回 `taskId`，状态为 `queued`，`progress` 说明前面还有几个任务要先结束；任一运行中的任务结束（完成、失败、取消或中断）后按提交顺序自动启动下一个。并发和排队是叠加关系：上限为 1 时与只排队、逐个执行的行为完全一致。
+- 每个 Agent 可在「同时执行任务数」中设置并发上限（1–4，默认 1）。同一 Agent 运行中的任务数小于上限、且前面没有更早的排队任务时，新任务直接启动；达到上限后，新任务不会被拒绝，而是进入该 Agent 的队列：MCP 委派先返回 `taskId`，批准后状态转为 `queued`，`progress` 说明前面还有几个任务要先结束；任一运行中的任务结束（完成、失败、取消或中断）后按提交顺序自动启动下一个。并发和排队是叠加关系：上限为 1 时与只排队、逐个执行的行为完全一致。
 - 并发上限对同一 Agent 的所有任务统一生效，不区分来自哪个会话或进程：同一个 Codex 会话连续派发多个互不依赖的任务、多个会话或客户端同时派发，都共用这个上限和同一个队列。是否轮到在同一个数据库写事务里判断并认领，多个进程同时判断也不会超过上限。
 - 并发执行的每个任务都有独立的 CLI 进程、原生会话和 `taskId`，`wait_task`、`get_task`、`cancel_task` 只作用于传入的那个任务。CLI 直接在各自的工作目录中修改文件，协作服务不做隔离：可能同时运行的任务应使用不同的工作目录（例如各自的 git worktree）。同一工作目录还有其他任务可能同时运行时不会拒绝，只在委派返回的 `cwdWarning` 和任务启动时的 `progress` 中提示一句。
 - 每个 Agent 最多排队 8 个任务（不含正在执行的），超出时明确报错，不写入任务。排队等待的时间不计入单个任务的运行上限。取消排队中的任务会立即把它移出队列，后面的任务顺位前移；取消运行中的任务时，该任务在 CLI 停止前仍占用一个并发名额。
@@ -89,7 +99,7 @@ cargo test -p codex-plus-core --lib antigravity_live_adapter_round_trip_and_cont
 | `delegate_to_claude_code` | 用户点名 Claude Code 时委派 |
 | `delegate_to_codex` | 委派给另一个 Codex CLI |
 | `delegate_to_antigravity` | 委派给 Google Antigravity 官方 `agy` CLI |
-| `delegate_task` | 可省略 `agentId`，使用默认子 Agent |
+| `delegate_task` | 点名优先，未点名时按 `role` 选择执行器或沿用默认子 Agent |
 | `send_task` | 异步派发，返回 `taskId` |
 | `wait_task` | 每次最多等待 30 秒，返回终态或仍在执行的状态 |
 | `get_task` | 按 `taskId` 查询进度、最终答案和原生会话 ID |
@@ -106,7 +116,7 @@ cargo test -p codex-plus-core --lib antigravity_live_adapter_round_trip_and_cont
 }
 ```
 
-任务提交成功仅表示已入队；同一 Agent 运行中的任务未达并发上限时立即启动 CLI，达到上限时先排队，轮到后才启动。需要并发的多个任务请分别传入不同的 `cwd`。调用方继续独立工作，随后使用 `get_task` 查询同一个 `taskId`；只有 `completed` 表示成功。追加任务时传入 `continueTaskId`，其值为已完成的协作任务 ID，不能填任意桌面聊天 ID。
+MCP 任务提交成功仅表示待批准。用户批准后，同一 Agent 运行中的任务未达并发上限时立即启动 CLI，达到上限时先排队，轮到后才启动。需要并发的多个任务请分别传入不同的 `cwd`。调用方继续独立工作，随后使用 `get_task` 查询同一个 `taskId`；只有 `completed` 表示成功。追加任务时传入 `continueTaskId`，其值为已完成的协作任务 ID，不能填任意桌面聊天 ID。
 
 ## 存储和边界
 
