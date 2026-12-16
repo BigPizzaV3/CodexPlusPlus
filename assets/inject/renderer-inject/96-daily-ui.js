@@ -329,7 +329,346 @@
     return cancel;
   }
 
+  // 只采用客户端正在订阅的账号与主额度查询，不读取供应商池、图片额度或账号凭据。
+  function dailyUiCurrentAccount(cache) {
+    const ids = new Set();
+    for (const q of cache?.findAll?.({ queryKey: ["accounts"] }) || []) {
+      const [scope, kind, id] = q.queryKey || [];
+      if (scope === "accounts" && (kind === "optimized" || kind === "settings") && q.isActive?.()
+          && typeof id === "string" && id && id !== "acc-local") ids.add(id);
+    }
+    return ids.size === 1 ? [...ids][0] : "";
+  }
+
+  function dailyUiQuotaReading(query, account, now) {
+    const state = query?.state;
+    if (!account || state?.status !== "success" || !query.isActive?.() || query.queryKey?.length !== 1
+        || query.queryKey[0] !== "rate-limit-status" || !Number.isFinite(state.dataUpdatedAt)
+        || state.dataUpdatedAt > now || now - state.dataUpdatedAt > 600000) return [];
+    const data = state.data?.data ?? state.data;
+    if (data?.account_id !== account) return [];
+    const windows = new Map();
+    for (const key of ["primary_window", "secondary_window"]) {
+      const w = data.rate_limit?.[key];
+      const seconds = w?.limit_window_seconds;
+      if (![18000, 604800].includes(seconds) || !Number.isFinite(w.used_percent) || w.used_percent < 0 || w.used_percent > 100) continue;
+      const reset = Number.isSafeInteger(w.reset_at) ? w.reset_at * 1000
+        : Number.isSafeInteger(w.reset_after_seconds) ? state.dataUpdatedAt + w.reset_after_seconds * 1000 : null;
+      if (reset !== null && (!Number.isSafeInteger(reset) || reset <= now)) continue;
+      windows.set(seconds, { seconds, left: Math.round((100 - w.used_percent) * 10) / 10, reset });
+    }
+    return [...windows.values()].sort((a,b) => a.seconds - b.seconds);
+  }
+
+  function dailyUiQuotaPanel(ctx) {
+    let cache, release, clock, cooldown = 0, lastAccount = "", disposed = false;
+    const clear = () => document.querySelector?.("[data-codex-plus-quota]")?.remove();
+    const stop = () => {
+      release?.(); release = cache = undefined;
+      if (clock) clearInterval(clock);
+      clock = undefined; clear();
+    };
+    const query = () => cache?.find?.({ queryKey: ["rate-limit-status"], exact: true });
+    const refresh = () => {
+      const q = query();
+      if (disposed || document.hidden || !dailyUiCurrentAccount(cache) || !q?.isActive?.() || q.state.fetchStatus === "fetching"
+          || typeof q.fetch !== "function" || cooldown > Date.now()) return;
+      cooldown = Date.now() + 15000;
+      try { void Promise.resolve(q.fetch()).catch(() => {}); } catch {}
+    };
+    const draw = () => {
+      if (disposed) return;
+      const account = dailyUiCurrentAccount(cache);
+      const nav = document.querySelector?.('nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], aside.app-shell-left-panel nav:not([data-app-navigation-rail])');
+      const footer = nav?.nextElementSibling;
+      if (!account || !footer || !nav.parentElement?.classList.contains("sidebar-navigation") || nav.getBoundingClientRect().width < 190) return clear();
+      if (account !== lastAccount) { lastAccount = account; cooldown = 0; clear(); }
+      const now = Date.now(), items = dailyUiQuotaReading(query(), account, now);
+      const en = typeof codexPlusUiIsEnglish === "function" && codexPlusUiIsEnglish();
+      const rows = items.map(w => {
+        const duration = w.seconds === 18000 ? (en ? "5h" : "5 小时") : (en ? "Week" : "每周");
+        const minutes = w.reset == null ? null : Math.ceil((w.reset - now) / 60000);
+        const remaining = minutes == null ? "" : minutes >= 1440 ? `${Math.floor(minutes/1440)}d ${Math.floor(minutes%1440/60)}h`
+          : minutes >= 60 ? `${Math.floor(minutes/60)}h ${minutes%60}m` : `${minutes}m`;
+        return { ...w, duration, remaining };
+      });
+      const key = JSON.stringify([rows, en]);
+      let panel = nav.parentElement.querySelector("[data-codex-plus-quota]");
+      if (panel?.__quotaKey === key) return;
+      if (!panel) {
+        panel = dailyUiElement("button", "codex-plus-quota");
+        panel.type = "button";
+        panel.dataset.codexPlusQuota = "true";
+        panel.addEventListener("click", refresh);
+        footer.before(panel);
+      }
+      panel.__quotaKey = key;
+      const label = en ? "ChatGPT remaining · Click to refresh" : "ChatGPT 剩余额度 · 点击刷新";
+      panel.title = [label, ...rows.map(row => `${row.duration} ${row.left}%${row.reset ? ` · ${en ? "Resets" : "重置"} ${new Date(row.reset).toLocaleString()}` : ""}`)].join("\n");
+      panel.setAttribute("aria-label", panel.title);
+      panel.replaceChildren();
+      if (!rows.length) panel.textContent = en ? "Quota unavailable · Refresh" : "额度暂不可用 · 刷新";
+      for (const { duration, remaining, left } of rows) {
+        const meter = dailyUiElement("span", "codex-plus-quota-track");
+        const fill = dailyUiElement("span");
+        fill.style.width = `${left}%`;
+        meter.appendChild(fill);
+        panel.append(dailyUiElement("span", "", duration), meter, dailyUiElement("span", "", `${left}%`), dailyUiElement("span", "", remaining));
+      }
+    };
+    const sync = () => {
+      if (disposed || !ctx.storage.get("quotaPanel", false)) { if (cache) stop(); return; }
+      const next = findCodexQueryClient()?.getQueryCache?.();
+      if (next !== cache) {
+        stop(); cache = next;
+        release = cache?.subscribe?.(({ query }) => {
+          if (["rate-limit-status", "accounts"].includes(query?.queryKey?.[0])) draw();
+        });
+        if (next) clock = setInterval(() => {
+          if (document.hidden) return;
+          draw();
+          if (Date.now() - (query()?.state?.dataUpdatedAt || 0) >= 300000) refresh();
+        }, 60000);
+      }
+      draw();
+    };
+    ctx.on?.("codex/turn/completed", () => { if (cache) refresh(); });
+    return { sync, dispose() { disposed = true; stop(); } };
+  }
+
+  // 项目索引独立于原生项目注册表。仅读取本机项目及会话元信息，不创建、移动或信任目录。
+  function dailyUiIndexProjects(projects, threads) {
+    const result = new Map(), roots = new Map(), seen = new Set();
+    const normalize = raw => {
+      if (typeof raw !== "string" || !/^(?:\/|[A-Za-z]:[\\/])/.test(raw) || /[\x00-\x1f]/.test(raw)) return "";
+      const path = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!path || path.startsWith("//") || path.split("/").some(p => p === ".." || p === ".")) return "";
+      return /^[A-Za-z]:\//.test(path) ? path.toLowerCase() : path;
+    };
+    for (const p of projects) {
+      const id = p?.projectId || p?.id;
+      if (typeof id !== "string" || !id || p.archived || (p.hostId && p.hostId !== "local")) continue;
+      const paths = (Array.isArray(p.rootPaths) ? p.rootPaths : [p.cwd]).map(normalize).filter(Boolean);
+      if (!paths.length) continue;
+      const key = "p:" + id;
+      for (const path of paths) roots.set(path, roots.has(path) && roots.get(path) !== key ? null : key);
+      result.set(key, { key, label: String(p.name || p.label || paths[0].split("/").at(-1)), path: paths[0], threads: [] });
+    }
+    for (const t of threads) {
+      const thread = normalizedCodexThreadUuid(t?.id);
+      if (!thread || seen.has(thread) || t.ephemeral || t.parentThreadId || t.attachedToThreadId || t.archived
+          || (t.hostId && t.hostId !== "local") || typeof t.source === "object") continue;
+      const path = normalize(t.cwd);
+      if (!path) continue;
+      const known = result.has("p:" + t.projectId) ? "p:" + t.projectId : roots.get(path);
+      // 原生无项目会话可能各有一个自动生成的工作目录，不将它们变成几百个空项目。
+      if (!known && (known === null || (t.source === "vscode" && t.originator === "Codex Desktop"))) continue;
+      const key = known || "d:" + path;
+      if (!result.has(key)) result.set(key, { key, label: path.split("/").at(-1), path, threads: [] });
+      const title = String(t.name || t.preview || "").trim().split(/\r?\n/)[0].slice(0, 100);
+      result.get(key).threads.push({ thread, title: title || thread.slice(0, 8) });
+      seen.add(thread);
+    }
+    return [...result.values()];
+  }
+
+  function dailyUiMoveEntry(ids, id, target) {
+    const next = ids.filter(value => value !== id);
+    const index = next.indexOf(target);
+    next.splice(index < 0 ? next.length : index, 0, id);
+    return next;
+  }
+
+  function dailyUiProjectIndex(ctx) {
+    let open = false, generation = 0, loaded = false, busy = false, partial = false;
+    let items = [], owner = "", storageKey = "", query = "", dragged, error = "";
+    const expanded = new Set();
+    const empty = () => ({ groups: [], assignments: {}, order: [], folded: [], marked: [] });
+    let prefs = empty();
+    const account = () => dailyUiCurrentAccount(findCodexQueryClient()?.getQueryCache?.());
+    const digest = async text => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))))
+      .map(byte => byte.toString(16).padStart(2, "0")).join("");
+    const panel = () => document.querySelector?.("[data-codex-plus-project-index]");
+    const button = (text, title, action) => {
+      const el = dailyUiElement("button", "", text);
+      el.type = "button"; el.title = title; el.setAttribute("aria-label", title);
+      el.addEventListener("click", e => { e.stopPropagation(); action(); });
+      return el;
+    };
+    const save = next => {
+      if (owner !== account()) return reset();
+      try { if (storageKey) ctx.storage.set(storageKey, next); prefs = next; render(); }
+      catch { showToast("保存设置失败，请重试", { type: "error" }); }
+    };
+    const toggle = (key, id) => save({ ...prefs, [key]: prefs[key].includes(id) ? prefs[key].filter(v => v !== id) : [...prefs[key], id] });
+    const movable = (el, key, group) => {
+      el.draggable = Boolean(key);
+      el.addEventListener("dragstart", e => {
+        e.stopPropagation(); dragged = { key, group }; e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", "Codex++");
+      });
+      el.addEventListener("dragend", () => { dragged = null; });
+      el.addEventListener("dragover", e => { if (dragged) { e.preventDefault(); e.stopPropagation(); } });
+      el.addEventListener("drop", e => {
+        if (!dragged) return;
+        e.preventDefault(); e.stopPropagation();
+        const from = dragged; dragged = null;
+        if (from.key === key) return;
+        if (from.key.startsWith("g:")) {
+          if (group === from.key) return;
+          const ids = dailyUiMoveEntry(prefs.groups.map(g => g.id), from.key, group);
+          save({ ...prefs, groups: ids.map(id => prefs.groups.find(g => g.id === id)) });
+        } else {
+          const order = [...new Set([...prefs.order, ...items.map(item => item.id)])];
+          save({ ...prefs, assignments: { ...prefs.assignments, [from.key]: group }, order: dailyUiMoveEntry(order, from.key, key) });
+        }
+      });
+    };
+    const show = (box, node, id, name, group) => {
+      const marked = prefs.marked.includes(id);
+      node.className = "cpp-index-row";
+      node.dataset.marked = String(marked);
+      if (id) {
+        const star = button(marked ? "★" : "☆", `${marked ? "取消标记" : "标记"} ${name}`, () => toggle("marked", id));
+        star.setAttribute("aria-pressed", String(marked)); node.append(star);
+      }
+      movable(node, id, group); box.append(node);
+    };
+    const redraw = box => {
+      box.replaceChildren();
+      if (busy || error) { box.append(dailyUiElement("div", "cpp-index-hint", error || "读取中…")); return; }
+      const search = query.trim().toLowerCase();
+      const rank = id => { const i = prefs.order.indexOf(id); return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+      const sorted = [...items].sort((a,b) => rank(a.id) - rank(b.id));
+      const groups = [...prefs.groups, { id: "", label: "未分组" }];
+      for (const group of groups) {
+        const members = sorted.filter(item => (prefs.assignments[item.id] || "") === group.id
+          && (!search || `${group.label} ${item.label} ${item.path}`.toLowerCase().includes(search)));
+        if (search && !members.length) continue;
+        const collapsed = !search && prefs.folded.includes(group.id);
+        const row = dailyUiElement("div");
+        const header = button(`${collapsed ? "›" : "⌄"} ${group.label} (${members.length})`, group.label, () => toggle("folded", group.id));
+        header.setAttribute("aria-expanded", String(!collapsed)); row.append(header);
+        if (group.id && !items.some(item => prefs.assignments[item.id] === group.id)) {
+          row.append(button("×", "移除空分组", () => save({ ...prefs, groups: prefs.groups.filter(g => g !== group),
+            assignments: Object.fromEntries(Object.entries(prefs.assignments).filter(([,v]) => v !== group.id)) })));
+        }
+        show(box, row, group.id, group.label, group.id);
+        if (collapsed) continue;
+        for (const item of members) {
+          const project = dailyUiElement("div");
+          const title = button(`${expanded.has(item.id) ? "⌄" : "›"} ${item.label} (${item.threads.length})`, item.path, () => {
+            if (expanded.has(item.id)) expanded.delete(item.id); else expanded.add(item.id);
+            redraw(box);
+          });
+          title.setAttribute("aria-expanded", String(expanded.has(item.id))); project.append(title);
+          if (prefs.groups.length) project.append(button("⋯", `移动 ${item.label}`, () => {
+            if (project.nextElementSibling?.classList.contains("cpp-index-choices")) { project.nextElementSibling.remove(); return; }
+            const choices = dailyUiElement("div", "cpp-index-choices");
+            for (const g of groups) choices.append(button(g.label, g.label, () => save({ ...prefs, assignments: { ...prefs.assignments, [item.id]: g.id } })));
+            project.after(choices);
+          }));
+          show(box, project, item.id, item.label, group.id);
+          if (!expanded.has(item.id)) continue;
+          for (const t of item.threads) box.append(button(t.title, t.title, () => {
+            if (account() !== owner) return reset();
+            const native = sessionRows().find(n => { const ref = sessionRefFromRow(n); return ref?.session_id === t.thread && ref.host_id === "local"; });
+            if (native) native.click(); else dailyUiNavigateToMark({ thread: t.thread, host: "local" });
+          }));
+          if (!item.threads.length) box.append(dailyUiElement("div", "cpp-index-hint", "暂无本地会话"));
+        }
+      }
+      if (!box.childElementCount) box.append(dailyUiElement("div", "cpp-index-hint", "没有匹配的项目"));
+      if (partial) box.append(dailyUiElement("div", "cpp-index-hint", "仅显示最近 1,000 个会话"));
+    };
+    function render() {
+      const root = panel(); if (!root) return;
+      root.replaceChildren();
+      const header = dailyUiElement("div", "cpp-index-row");
+      const trigger = button(open ? "⌄ 项目分组" : "› 项目分组", "项目分组", () => {
+        open = !open;
+        if (open && !loaded && !busy) void load(); else render();
+      });
+      trigger.setAttribute("aria-expanded", String(open)); header.append(trigger); root.append(header);
+      if (!open) return;
+      const refresh = button("↻", "刷新本地项目", load); refresh.disabled = busy; header.append(refresh);
+      const input = dailyUiElement("input", "cpp-index-search"); input.placeholder = "搜索项目或分组"; input.value = query;
+      input.setAttribute("aria-label", input.placeholder);
+      const box = dailyUiElement("div", "cpp-index-items");
+      input.addEventListener("input", () => { query = input.value; redraw(box); });
+      const add = button("+", "新建分组", () => {
+        const form = dailyUiElement("form", "cpp-index-row");
+        const name = dailyUiElement("input", "cpp-index-search");
+        name.placeholder = "输入新分组名"; name.maxLength = 40; name.setAttribute("aria-label", name.placeholder);
+        const create = () => {
+          const label = name.value.trim();
+          if (!label || label === "未分组" || prefs.groups.some(g => g.label === label)) { name.focus(); name.select(); return; }
+          query = ""; save({ ...prefs, groups: [...prefs.groups, { id: "g:" + crypto.randomUUID(), label }] });
+        };
+        form.addEventListener("submit", e => { e.preventDefault(); create(); });
+        form.append(name, button("✓", "保存分组", create), button("×", "取消", render));
+        input.replaceWith(form); name.focus(); add.disabled = true;
+      });
+      add.disabled = !loaded || busy; header.append(add);
+      if (!busy && !error) root.append(input);
+      root.append(box); redraw(box);
+    }
+    async function load() {
+      if (busy || !open) return;
+      const stamp = ++generation;
+      owner = account(); busy = true; error = ""; render();
+      const current = () => stamp === generation && account() === owner;
+      try {
+        const response = await codexPlusRemoteSession("projects", {});
+        if (!Array.isArray(response?.value)) throw Error();
+        const threads = [], cursors = new Set();
+        let cursor = null;
+        do {
+          if (!current()) return;
+          const page = (await codexPlusRemoteSession("list", { cursor }))?.value;
+          if (!Array.isArray(page?.data)) throw Error();
+          threads.push(...page.data); cursor = page.nextCursor;
+          if (cursor && cursors.has(cursor)) throw Error();
+          cursors.add(cursor);
+        } while (cursor && cursors.size < 20 && threads.length < 1000);
+        const projects = dailyUiIndexProjects(response.value, threads);
+        const next = await Promise.all(projects.map(async item => ({ ...item, id: await digest(item.key) })));
+        const key = owner ? `projects:${await digest(owner)}` : "";
+        if (!current()) return;
+        const saved = key ? ctx.storage.get(key, null) : null;
+        if (key) prefs = saved && ["groups", "folded", "order", "marked"].every(field => Array.isArray(saved[field])) && saved.assignments ? saved : empty();
+        storageKey = key; items = next; partial = !!cursor; loaded = true;
+      } catch { if (current()) error = "本地项目暂不可用，请刷新"; }
+      finally { if (stamp === generation) { busy = false; if (current()) render(); else reset(); } }
+    }
+    function reset() {
+      generation++; open = loaded = busy = false; dragged = null; items = []; owner = query = storageKey = error = "";
+      expanded.clear(); prefs = empty(); panel()?.remove();
+    }
+    function sync() {
+      if (!ctx.storage.get("projectIndex", false)) { if (busy || open || loaded || panel()) reset(); return; }
+      if ((busy || loaded) && owner !== account()) reset();
+      const section = document.querySelector('[data-app-action-sidebar-section-heading="Projects"], [data-app-action-sidebar-section-heading="项目"], [data-app-action-sidebar-section-heading="專案"]');
+      if (!section || !section.offsetWidth || panel()?.parentElement === section.parentElement) return;
+      panel()?.remove();
+      const node = dailyUiElement("div", "codex-plus-project-index");
+      node.dataset.codexPlusProjectIndex = "true";
+      section.before(node); render();
+    }
+    ctx.listen(window, "keydown", e => {
+      if (!e.target?.closest?.("[data-codex-plus-project-index] input")) return;
+      e.stopPropagation();
+      if (e.isComposing) return;
+      if (e.key === "Enter" && e.target.form) { e.preventDefault(); e.target.form.requestSubmit(); }
+      if (e.key === "Escape") { if (!e.target.form) open = false; render(); }
+    }, { capture: true });
+    ctx.on?.("codex/thread/started", () => { if (open && !busy) void load(); else loaded = false; });
+    return { sync, dispose: reset };
+  }
+
   function codexPlusDailyUiExtension(ctx) {
+    const projects = dailyUiProjectIndex(ctx);
+    const quota = dailyUiQuotaPanel(ctx);
     let hidden = ctx.storage.get("hiddenSidebar", {});
     const sidebarStyle = dailyUiElement("style");
     function syncSidebar() {
@@ -415,6 +754,10 @@
       root.appendChild(generalCard);
       dailyUiRow(generalCard, "新任务默认 Plan 模式", "在空白的新任务中开启计划模式，可在输入框里随时切换。",
         dailyUiSwitch("新任务默认 Plan 模式", ctx.storage.get("defaultPlan", false) === true, (enabled) => { ctx.storage.set("defaultPlan", enabled); plan(); }));
+      dailyUiRow(generalCard, "侧栏显示 ChatGPT 剩余额度", "按当前登录显示 5 小时和每周余量，点击可刷新。",
+        dailyUiSwitch("侧栏显示 ChatGPT 剩余额度", ctx.storage.get("quotaPanel", false) === true, enabled => { ctx.storage.set("quotaPanel", enabled); quota.sync(); }));
+      dailyUiRow(generalCard, "本地项目分组", "按工作目录归类本机外部会话。拖动分组或项目可排序，不改动原目录。",
+        dailyUiSwitch("本地项目分组", ctx.storage.get("projectIndex", false) === true, enabled => { ctx.storage.set("projectIndex", enabled); projects.sync(); }));
       void dailyUiProjectControl(generalCard);
 
       const navSection = dailyUiElement("section", "codex-plus-daily-section");
@@ -447,10 +790,10 @@
       root.appendChild(bookmarkSection);
       bookmarks(saved);
     } });
-    ctx.onScan(plan, { phase: "light" });
-    ctx.listen(window, "storage", () => { syncSidebar(); syncActions(); plan(); });
+    ctx.onScan(() => { plan(); quota.sync(); projects.sync(); }, { phase: "light" });
+    ctx.listen(window, "storage", () => { syncSidebar(); syncActions(); plan(); quota.sync(); projects.sync(); });
     ctx.listen(window, "wheel", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "touchstart", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "keydown", () => pendingJump?.(), { capture: true });
-    ctx.effect(() => { syncSidebar(); syncActions(); plan(); return () => { sidebarStyle.remove(); pendingJump?.(); clearAllPendingPlans(); }; });
+    ctx.effect(() => { syncSidebar(); syncActions(); plan(); quota.sync(); projects.sync(); return () => { quota.dispose(); projects.dispose(); sidebarStyle.remove(); pendingJump?.(); clearAllPendingPlans(); }; });
   }

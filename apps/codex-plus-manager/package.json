@@ -8,7 +8,7 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test \"src/*.test.ts\" ../../scripts/tests/weixin-desktop-sync.test.cjs \"../../assets/inject/model-picker-*.test.cjs\" ../../assets/inject/feature-lab.test.cjs ../../assets/inject/retired-features.test.cjs",
+    "test": "node --test \"src/*.test.ts\" ../../scripts/tests/weixin-desktop-sync.test.cjs \"../../assets/inject/model-picker-*.test.cjs\" ../../assets/inject/feature-lab.test.cjs ../../assets/inject/retired-features.test.cjs ../../assets/inject/daily-quota.test.cjs ../../assets/inject/local-project-index.test.cjs ../../assets/extensions/native-image-route/tests/policy.test.mjs",
     "vite:dev": "vite --host 127.0.0.1 --port 1420",
     "vite:build": "vite build"
   },
