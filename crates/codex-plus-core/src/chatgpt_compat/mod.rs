@@ -367,6 +367,12 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"segments":{}}"#.to_string()
     } else if path.contains("/ps/plugins/canonical-app/") {
         r#"{"plugin":null}"#.to_string()
+    } else if path.contains("/automations") {
+        // 定时任务页（ScheduledTasksRoute）除了已录制的 GET /backend-api/automations 外，
+        // 还会调 automations 系其它接口；落到默认 `{}` 缺字段时，页面数据层会把云端
+        // items 组装成 [undefined]，组装行读 `.id` 直接渲染崩溃（#3769）。
+        // 统一给录制同款的空列表形状。
+        r#"{"items":[],"cursor":null}"#.to_string()
     } else if method == "GET" && (path.ends_with("/items") || path.ends_with("/list")) {
         r#"{"items":[]}"#.to_string()
     } else {
@@ -1085,6 +1091,28 @@ mod tests {
         let auth = &claims["https://api.openai.com/auth"];
         assert_eq!(auth["chatgpt_account_id"], ACCOUNT_ID);
         assert_eq!(auth["chatgpt_plan_type"], PLAN);
+    }
+
+    #[test]
+    fn automations_variants_return_empty_items_and_cursor() {
+        for path in [
+            "/backend-api/automations?scope=all",
+            "/backend-api/automations/tasks",
+            "/backend-api/automations/abc-123/runs",
+        ] {
+            let (source, reply) = reply_for("GET", path);
+            assert_eq!(source, ReplySource::Synthetic, "{path}");
+            assert_eq!(reply.status, 200, "{path}");
+            let body: Value = serde_json::from_str(&reply.body).unwrap();
+            assert!(
+                body["items"].is_array(),
+                "{path} 必须带 items 数组，缺字段会让定时任务页把 items 塌陷成 [undefined]（#3769）"
+            );
+            assert!(
+                body["cursor"].is_null(),
+                "{path} 必须带 cursor 字段（#3769）"
+            );
+        }
     }
 
     #[test]
