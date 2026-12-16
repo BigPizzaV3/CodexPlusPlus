@@ -253,14 +253,38 @@
     return hasOfficialLogin && hasApiKey;
   }
 
+  // 供应商配置切换关闭（relayProfilesEnabled=false）时，Codex++ 不接管供应商，
+  // 活跃 profile 恒为 null；外部工具管理的第三方 API 不会体现在 profile 上。
+  // 此时按 Codex 实际生效的模型目录判断请求路径：目录 status=ok 且 model_provider
+  // 指向非官方供应商（外部 config.toml 的 model_provider，见 model_catalog.rs 的
+  // read_codex_model_catalog_from_home），说明模型请求不走官方订阅，官方额度
+  // 提示/发送锁与真实路径脱节（#3754）——官方额度耗尽会锁住发往外部 API 的新消息。
+  // 这种会话按"官登混入 Key"同等待遇：隐藏官方额度告警并解锁发送；外部 API 自己
+  // 的限流/鉴权错误照常显示。Codex++ 托管的供应商（profile id / codex_plus_managed /
+  // codex-plus-gateway）不算外部，仍由 profile 逻辑决定。
+  function officialUsageExternalProviderSession() {
+    if (codexRemoteSessionActiveProfile()) return false;
+    const catalog = typeof codexModelCatalog === "undefined" ? null : codexModelCatalog;
+    if (!catalog || String(catalog.status || "") !== "ok") return false;
+    const provider = String(catalog.model_provider || catalog.modelProvider || "").trim();
+    if (!provider || provider === "openai" || provider === "codex_plus_managed"
+        || provider === "codex-plus-gateway") return false;
+    const relays = Array.isArray(codexPlusBackendSettings.relayProfiles)
+      ? codexPlusBackendSettings.relayProfiles : [];
+    return !relays.some((item) => String(item?.id || "") === provider);
+  }
+
   function officialUsagePolicy() {
     // 新一代设置尚未返回时沿用最后一次真实配置，避免重新注入短暂恢复额度锁。
     if (!codexPlusBackendSettingsLoaded && officialUsageRuntime.lastPolicy) return officialUsageRuntime.lastPolicy;
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway;
-    const mixed = aggregateMixed || gateway || (official && profile?.officialMixApiKey === true);
+    const externalProvider = officialUsageExternalProviderSession();
+    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway
+      || externalProvider;
+    const mixed = aggregateMixed || gateway || (official && profile?.officialMixApiKey === true)
+      || externalProvider;
     const policy = {
       official,
       hideAlerts: mixed,
