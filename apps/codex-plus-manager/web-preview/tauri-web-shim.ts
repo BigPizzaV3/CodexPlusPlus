@@ -598,8 +598,15 @@ const demoAds = [
 
 // MCP 演示数据：Claude Code 与 Grok 各自已有的服务器（Codex 一列来自设置里的公共配置）。
 // Skills 页演示数据：内置、已安装（启用到不同 Agent）、仓库里未安装的各几条。
-const demoSkill = (id: string, repoKey: string, description: string, extra: Record<string, unknown> = {}) =>
-  ({ id, name: id, description, repoKey, installed: false, enabled: false, bundled: false, updateAvailable: false, agents: [], managed: true, ...extra });
+const demoSkill = (id: string, repoKey: string, description: string, extra: Record<string, unknown> = {}) => {
+  const agents: string[] = Array.isArray(extra.agents) ? extra.agents : [];
+  const locations = extra.installed && !extra.bundled ? agents.map(rootKind => {
+    const originalPath = `~/.${rootKind}/skills/${id}`;
+    return { rootKind, originalPath, manifestPath: `${originalPath}/SKILL.md`, selectable: true, managed: false, enabled: extra.enabled === true };
+  }) : [];
+  return { id, name: id, description, repoKey, installed: false, enabled: false, bundled: false, updateAvailable: false,
+    managed: true, ...extra, agents, locations };
+};
 const demoSkills = {
   status: "ok", message: "",
   skills: [
@@ -615,6 +622,19 @@ const demoSkills = {
   skillsDir: "~/.codex-plus/skills", codexSkillsDir: "~/.codex/skills",
   agentSkillsDirs: { codex: "~/.codex/skills", claude: "~/.claude/skills", grok: "~/.grok/skills" },
 };
+
+// 预览与桌面命令共用列表形状，版本、文件及详情中的安装位置必须对应。
+const demoModifiedAt = Date.now();
+function demoSkillVersions(id: unknown) {
+  const skill = demoSkills.skills.find(item => item.id === id);
+  if (!skill) return [];
+  return skill.locations.map(({ rootKind, originalPath }, index) => ({
+    root: rootKind, path: originalPath, modifiedAtMs: demoModifiedAt - (index + 1) * 86_400_000,
+    revision: `demo-${skill.id}-${rootKind}`, comparisonError: null, linked: false, managed: false,
+    version: index === 0 ? "1.2.0" : "1.1.0", managementMode: "independent", contentId: `demo-${skill.id}-${index}`,
+    baseline: index === 0, canSeparate: false, defaultUnified: false, repoKey: skill.repoKey, repoPath: `skills/${skill.id}`,
+  }));
+}
 
 // 插件市场演示数据：几条长短不一的说明，看卡片排版。
 const demoMarketPlugin = (id: string, description: string, extra: Record<string, unknown> = {}) =>
@@ -815,6 +835,11 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "agent_pet_whale_image": return "" as T;
     case "agent_pet_image": return agentPetPreviewImage(String(args.image ?? ""), String(args.customImageUrl ?? "")) as T;
     case "lookup_model_prices": return ok({ source: "models.dev", fetchedAtMs: Date.now(), prices: ((args.models as string[]) ?? []).map((model) => ({ model, price: { providerId: "anthropic", providerName: "Anthropic", modelId: model, currency: "USD", input: 3, cachedInput: 0.3, output: 15, context: 200000 } })) }) as T;
+    case "list_skill_versions": return demoSkillVersions(args.id) as T;
+    case "list_skill_file_times": {
+      const copy = demoSkillVersions(args.id).find(item => item.root === args.rootKind);
+      return (copy && !args.backupId ? [{ path: "SKILL.md", modifiedAtMs: copy.modifiedAtMs, isLink: false }] : []) as T;
+    }
     case "list_installed_skills": return demoSkills as T;
     case "refresh_skill_catalog": return { ...demoSkills, catalog: demoSkills.skills.filter(skill => !skill.installed) } as T;
     case "refresh_plugin_market": return demoPluginMarket as T;
@@ -1029,11 +1054,13 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     } as T;
     // 社区拓展演示数据：一个带钩子与后台的、一个只有页面脚本且已安装的、一个需要新版 Codex++ 的。
     case "extension_publish_request": {
-      const report = { id: args.payload?.id, name: L("字数统计", "Word count"), version: "1.0.0", description: L("统计输入框字数", "Count characters"), errors: [], warnings: [], secrets: [], files: 4, bytes: 5120, hasReadme: false, hasLicense: false, hasPreview: true, hasScreenshots: false, publishedRepo: null, suggestedRepoName: `codexpp-${args.payload?.id}`, gh: { ready: true, account: "demo-user" } };
-      if (args.action === "publish") return { ok: true, repo: `demo-user/${args.payload?.repoName}`, url: "https://github.com/", version: args.payload?.version, steps: ["发布前检查", "确认 GitHub 账号", "确认 git 身份", "创建仓库", "初始化工作副本", "整理文件", "提交", "打标签", "推送", "创建 release", "添加 topic"].map((step) => ({ step, ok: true, output: "" })) } as T;
+      const payload = args.payload as { id?: string; repoName?: string; version?: string } | undefined;
+      const report = { id: payload?.id, name: L("字数统计", "Word count"), version: "1.0.0", description: L("统计输入框字数", "Count characters"), errors: [], warnings: [], secrets: [], files: 4, bytes: 5120, hasReadme: false, hasLicense: false, hasPreview: true, hasScreenshots: false, publishedRepo: null, suggestedRepoName: `codexpp-${payload?.id}`, gh: { ready: true, account: "demo-user" } };
+      if (args.action === "publish") return { ok: true, repo: `demo-user/${payload?.repoName}`, url: "https://github.com/", version: payload?.version, steps: ["发布前检查", "确认 GitHub 账号", "确认 git 身份", "创建仓库", "初始化工作副本", "整理文件", "提交", "打标签", "推送", "创建 release", "添加 topic"].map((step) => ({ step, ok: true, output: "" })) } as T;
       return report as T;
     }
     case "extension_community_request": {
+      const payload = args.payload as { repo?: string } | undefined;
       const perms = (extra: Record<string, unknown> = {}) => ({ backend: null, hooks: [], gatewayRequest: 0, gatewayResponse: 0, tools: [], routes: [], renderer: ["main.js"], ...extra });
       const entry = (repo: string, extra: Record<string, unknown>) => ({
         repo, url: `https://github.com/${repo}`, owner: repo.split("/")[0], ownerAvatar: "", description: "", stars: 0, license: "MIT",
@@ -1042,7 +1069,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       });
       if (args.action === "prepare" || args.action === "preparePackage") return {
         channel: args.action === "preparePackage" ? "curated" : "community",
-        token: "demo", repo: args.payload?.repo ?? "alice/codexpp-word-guard", id: "word-guard", name: L("命令守卫", "Command guard"), version: "1.2.0", tag: "v1.2.0",
+        token: "demo", repo: payload?.repo ?? "alice/codexpp-word-guard", id: "word-guard", name: L("命令守卫", "Command guard"), version: "1.2.0", tag: "v1.2.0",
         sha: "4f2a9c1e0b7d3a5f6e8c9d0a1b2c3d4e5f6a7b8c", fromDefaultBranch: false, fromAsset: true,
         permissions: perms({ backend: "backend/main.mjs", hooks: [{ event: "PreToolUse", matcher: "^Bash$" }], gatewayRequest: 1, tools: ["guard_status"], routes: ["/settings/get"] }),
         conflict: null,
