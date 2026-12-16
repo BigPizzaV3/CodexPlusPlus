@@ -854,6 +854,17 @@ pub(crate) fn estimated_tokens_from_chars(chars: usize) -> u64 {
     ((chars as u64) + 3) / 4
 }
 
+// 部分兼容站在 HTTP 200 的 SSE 中只返回顶层 error，既没有 event 名也没有 type。
+// 仅接受明确的错误对象，不能把工具结果或普通响应中的 error: null 当成错误。
+fn untyped_stream_error(data: &Value) -> bool {
+    data.get("type").is_none_or(Value::is_null)
+        && data.get("error").and_then(Value::as_object).is_some_and(|error| {
+            ["code", "type", "message"].iter().any(|key| {
+                error.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+}
+
 /// 部分上游在最后一个 data 行后直接正常结束 HTTP。只给完整 JSON 中明确的
 /// Responses 终态补分隔符，不能仅凭 event 行、[DONE]、残缺 JSON 或 EOF 判成功。
 fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
@@ -861,7 +872,7 @@ fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
         return None;
     }
     let json = sse_block_json(std::str::from_utf8(tail).ok()?)?;
-    match json.get("type")?.as_str()? {
+    match json.get("type").and_then(Value::as_str).unwrap_or_default() {
         "response.completed" => {
             if json.pointer("/response/status").is_some_and(|s| s != "completed")
                 || json.pointer("/response/error").is_some_and(|e| !e.is_null())
@@ -871,6 +882,7 @@ fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
             }
         }
         "response.failed" | "response.incomplete" | "error" => {}
+        _ if untyped_stream_error(&json) => {}
         _ => return None,
     }
     Some(if tail.ends_with(b"\r\n") {
@@ -901,6 +913,7 @@ async fn read_responses_stream_for_buffering(
                 first_output_at_ms,
             };
         }
+        let resume = buffered.len().saturating_sub(2);
         match tokio::time::timeout(remaining, upstream.chunk()).await {
             Ok(Ok(Some(chunk))) => buffered.extend_from_slice(&chunk),
             Ok(end) => {
@@ -933,7 +946,7 @@ async fn read_responses_stream_for_buffering(
                 first_output_at_ms,
             };
         }
-        while let Some(boundary) = next_sse_boundary(&buffered, scanned) {
+        while let Some(boundary) = next_sse_boundary(&buffered, scanned.max(resume)) {
             let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
             scanned = boundary;
             let Some(event) = sse_block_type(&block) else {
@@ -1457,8 +1470,9 @@ async fn peek_responses_stream_start(
                 return forward_replay_safe(buffered, first_output_at_ms);
             }
         };
+        let resume = buffered.len().saturating_sub(2);
         buffered.extend_from_slice(&chunk);
-        while let Some(boundary) = next_sse_boundary(&buffered, scanned) {
+        while let Some(boundary) = next_sse_boundary(&buffered, scanned.max(resume)) {
             let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
             scanned = boundary;
             let Some(event) = sse_block_type(&block) else {
@@ -3390,13 +3404,14 @@ impl CompactionSseConverter {
             self.fail("压缩响应包含无效 UTF-8".to_string(), Some("compaction_invalid_stream".to_string()));
             return;
         }
-        append_utf8_safe(&mut self.sse_buffer, &mut self.sse_utf8_remainder, bytes);
-        while let Some(block) = take_sse_block(&mut self.sse_buffer) {
-            if block.trim().is_empty() {
-                continue;
-            }
-            self.handle_upstream_sse_block(&block);
-        }
+        let mut buffer = std::mem::take(&mut self.sse_buffer);
+        let previous = buffer.len();
+        append_utf8_safe(&mut buffer, &mut self.sse_utf8_remainder, bytes);
+        consume_sse_blocks(&mut buffer, previous, |block| {
+            self.handle_upstream_sse_block(block);
+            true
+        });
+        self.sse_buffer = buffer;
     }
 
     fn handle_upstream_sse_block(&mut self, block: &str) {
@@ -3965,15 +3980,22 @@ fn sse_block_type(block: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct EventType {
         #[serde(rename = "type")]
-        name: String,
+        name: Option<String>,
+        error: Option<serde::de::IgnoredAny>,
     }
     // 只反序列化顶层类型，不为完成事件中回显的长消息、图片等再次构建整棵 JSON。
     let data = data_parts.join("\n");
-    serde_json::from_str::<EventType>(data.trim())
-        .ok()
-        .map(|event| event.name)
-        .filter(|name| !name.is_empty())
-        .or_else(|| event_name.filter(|name| !name.is_empty()))
+    if let Ok(event) = serde_json::from_str::<EventType>(data.trim()) {
+        if let Some(name) = event.name.filter(|name| !name.is_empty()) {
+            return Some(name);
+        }
+        if event.error.is_some() && matches!(event_name.as_deref(), None | Some("" | "message" | "error"))
+            && serde_json::from_str(&data).is_ok_and(|value| untyped_stream_error(&value))
+        {
+            return Some("error".into());
+        }
+    }
+    event_name.filter(|name| !name.is_empty())
 }
 
 fn upstream_has_terminal_failure(body: &[u8], content_type: &str) -> bool {
@@ -4389,19 +4411,18 @@ impl ChatSseToResponsesConverter {
         if self.failed {
             return Vec::new();
         }
-        append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let previous = buffer.len();
+        append_utf8_safe(&mut buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
-        // [DONE] 后即使同一网络块还有数据也不再改写计量或发送第二个终态。
-        // 保留异常尾部供 final_response_usage 拒绝登记回执。
-        while !self.saw_done && let Some(block) = take_sse_block(&mut self.buffer) {
-            if block.trim().is_empty() {
-                continue;
-            }
-            self.handle_block(&block, &mut output, false);
-            if self.failed {
-                break;
-            }
+        // [DONE] 后不再产生新事件，保留异常尾部供 final_response_usage 拒绝登记回执。
+        if !self.saw_done {
+            consume_sse_blocks(&mut buffer, previous, |block| {
+                self.handle_block(block, &mut output, false);
+                !self.failed && !self.saw_done
+            });
         }
+        self.buffer = buffer;
         output.into_bytes()
     }
 
@@ -4605,7 +4626,9 @@ impl ChatSseToResponsesConverter {
         };
         if event_name.as_deref() == Some("error") || chunk.get("error").is_some_and(|e| !e.is_null()) {
             let (message, error_type) = extract_chat_sse_error(&chunk);
-            self.state.failed_into(output, message, error_type);
+            let error = chunk.get("error").unwrap_or(&chunk);
+            let code = error.get("code").and_then(Value::as_str).filter(|s| !s.is_empty());
+            self.state.failed_with_code(output, message, error_type, code);
             self.failed = true;
             return;
         }
@@ -11368,6 +11391,10 @@ impl ChatSseState {
     }
 
     fn failed_into(&mut self, output: &mut String, message: String, error_type: Option<String>) {
+        self.failed_with_code(output, message, error_type, None);
+    }
+
+    fn failed_with_code(&mut self, output: &mut String, message: String, error_type: Option<String>, code: Option<&str>) {
         if !self.completed {
             self.complete_streamed_tool_calls_into(output, "failed");
         }
@@ -11379,6 +11406,9 @@ impl ChatSseState {
                 error["code"] = json!(error_type);
             }
             error["type"] = json!(error_type);
+        }
+        if let Some(code) = code {
+            error["code"] = json!(code);
         }
         let mut response = self.base_response("failed", self.completed_output_items());
         response["error"] = error;
@@ -11481,11 +11511,17 @@ impl ChatSseState {
     }
 }
 
-fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let end = next_sse_boundary(buffer.as_bytes(), 0)?;
-    let block = buffer[..end].trim_end_matches(['\r', '\n']).to_string();
-    buffer.drain(..end);
-    Some(block)
+/// 旧缓冲区已经检查过，只回看可能跨块的 LF / CRLF 分隔符（最长 \n\r\n）。
+/// 用字节偏移查找，切字符串只在换行后进行。整批处理后一次移走前缀，避免每帧搬运余下正文。
+fn consume_sse_blocks(buffer: &mut String, previous: usize, mut visit: impl FnMut(&str) -> bool) {
+    let mut start = 0;
+    let resume = previous.saturating_sub(2);
+    while let Some(end) = next_sse_boundary(buffer.as_bytes(), start.max(resume)) {
+        let block = buffer[start..end].trim_end_matches(['\r', '\n']);
+        start = end;
+        if !block.trim().is_empty() && !visit(block) { break; }
+    }
+    if start > 0 { buffer.drain(..start); }
 }
 
 fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, bytes: &[u8]) {
@@ -14647,13 +14683,14 @@ fn sse_block_json(block: &str) -> Option<Value> {
 
 fn rewrite_invalid_native_web_search_sse(body: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(body).ok()?;
-    let mut remaining = text.to_string();
     let mut blocks = Vec::new();
-    while let Some(block) = take_sse_block(&mut remaining) {
-        blocks.push(block);
+    let mut start = 0;
+    while let Some(end) = next_sse_boundary(text.as_bytes(), start) {
+        blocks.push(text[start..end].trim_end_matches(['\r', '\n']));
+        start = end;
     }
-    if !remaining.trim().is_empty() {
-        blocks.push(remaining);
+    if !text[start..].trim().is_empty() {
+        blocks.push(&text[start..]);
     }
 
     let mut invalid = false;
@@ -14689,12 +14726,12 @@ fn rewrite_invalid_native_web_search_sse(body: &[u8]) -> Option<Vec<u8>> {
 
     let mut output = String::new();
     for block in blocks {
-        let is_done = extract_sse_data(&block).is_some_and(|data| data.trim() == "[DONE]");
-        let is_completed = sse_block_type(&block).as_deref() == Some("response.completed");
+        let is_done = extract_sse_data(block).is_some_and(|data| data.trim() == "[DONE]");
+        let is_completed = sse_block_type(block).as_deref() == Some("response.completed");
         if is_done || is_completed {
             continue;
         }
-        output.push_str(&block);
+        output.push_str(block);
         output.push_str("\n\n");
     }
 
@@ -18808,6 +18845,31 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
+    fn incremental_sse_scan_preserves_unicode_split_boundaries_and_unconsumed_tail() {
+        let prefix = "data: 中文\r\n\r\ndata: 🦀\n\ndata: [DONE]\n\n";
+        let stream = format!("{prefix}data: late\n\n");
+        for width in 1..=stream.len() {
+            let mut buffer = String::new();
+            let mut utf8 = Vec::new();
+            let mut seen = Vec::new();
+            let mut done = false;
+            for part in stream.as_bytes().chunks(width) {
+                let old = buffer.len();
+                append_utf8_safe(&mut buffer, &mut utf8, part);
+                if !done {
+                    consume_sse_blocks(&mut buffer, old, |block| {
+                        seen.push(block.to_owned());
+                        done = block == "data: [DONE]";
+                        !done
+                    });
+                }
+            }
+            assert_eq!(seen, ["data: 中文", "data: 🦀", "data: [DONE]"]);
+            assert_eq!(buffer, "data: late\n\n");
+        }
+    }
+
+    #[test]
     fn sse_boundary_supports_lf_and_crlf() {
         let lf = b"event: x\ndata: {}\n\ndata: tail";
         assert_eq!(next_sse_boundary(lf, 0), Some(19));
@@ -18914,6 +18976,45 @@ mod proxy_auto_retry_tests {
         assert!(t.has_failed());
         assert!(t.take_failure_detail().unwrap().contains("stream_incomplete"));
         assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn standalone_upstream_errors_are_terminal_for_peek_and_delivery() {
+        for code in ["insufficient_quota", "context_length_exceeded", "invalid_api_key", "rate_limit_exceeded"] {
+            for prefix in ["", "event: message\r\n", "event: error\r\n"] {
+                let body = format!("{prefix}data: {{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"{code}\",\"message\":\"fixture\"}}}}");
+                assert_eq!(sse_block_type(&body).as_deref(), Some("error"));
+                for suffix in ["", "\r\n\r\n"] {
+                    let mut t = ResponsesSseTransformer::default();
+                    let mut bytes = t.push_bytes(format!("{body}{suffix}").as_bytes());
+                    bytes.extend(t.flush_eof());
+                    assert!(t.has_failed());
+                    let output = sse_block_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+                    assert_eq!(output["type"], "response.failed");
+                    assert_eq!(output["response"]["error"]["code"], code);
+                    assert_eq!(output["response"]["error"]["message"], "fixture");
+                    assert!(t.final_response_usage().is_none());
+                    assert!(!t.finish().unwrap().contains("fixture"));
+                }
+            }
+        }
+        for body in ["data: {\"error\":null}\n\n", "data: {\"item\":{\"error\":{\"code\":\"insufficient_quota\"}}}\n\n", "data: {\"type\":\"response.output_item.done\",\"error\":{\"code\":\"item_error\"}}\n\n"] {
+            let mut t = ResponsesSseTransformer::default();
+            assert_eq!(t.push_bytes(body.as_bytes()), body.as_bytes());
+            assert!(!t.has_failed());
+        }
+    }
+
+    #[test]
+    fn chat_stream_keeps_specific_error_code_alongside_generic_type() {
+        let mut t = ChatSseToResponsesConverter::default();
+        let bytes = t.push_bytes(b"data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"context full\"}}\n\ndata: [DONE]\n\n");
+        let output = String::from_utf8(bytes).unwrap();
+        let failure = output.split("\n\n").filter_map(sse_block_json).find(|v| v["type"] == "response.failed").unwrap();
+        assert_eq!(failure["response"]["error"]["type"], "invalid_request_error");
+        assert_eq!(failure["response"]["error"]["code"], "context_length_exceeded");
+        assert!(!output.contains("response.completed"));
+        assert!(t.has_failed());
     }
 
     #[test]
@@ -19479,6 +19580,10 @@ impl ResponsesSseTransformer {
         }
     }
 
+    pub(crate) fn has_completed(&self) -> bool {
+        self.completed && !self.failed
+    }
+
     /// 是否已进入失败终态。转发层应在每个 chunk 后检查，以便在上游保持连接时
     /// 也能立即结束当前流，而不是等到 EOF。
     pub(crate) fn has_failed(&self) -> bool {
@@ -19566,7 +19671,10 @@ impl ResponsesSseTransformer {
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .or(sse_event_name);
-        let event_type = event_type_owned.as_deref().unwrap_or("");
+        let event_type = match event_type_owned.as_deref() {
+            None | Some("" | "message") if untyped_stream_error(&data_json) => "error",
+            other => other.unwrap_or_default(),
+        };
         if self.strip_backend_events && is_backend_private_event(event_type) {
             return Vec::new();
         }
@@ -19629,6 +19737,18 @@ impl ResponsesSseTransformer {
             {
                 return normalized.into_bytes();
             }
+            if event_type == "error" && code.is_some() && untyped_stream_error(data_json) {
+                // CLI 不识别没有 type 的错误；明确交付失败原因，避免当成网络断流而重放。
+                let source = &data_json["error"];
+                let mut error = json!({ "message": message.as_deref().unwrap_or("上游请求失败") });
+                if let Some(code) = code { error["code"] = json!(code); }
+                if let Some(kind) = source["type"].as_str() { error["type"] = json!(kind); }
+                let event = json!({"type": "response.failed", "response": {
+                    "id": data_json.pointer("/response/id").and_then(Value::as_str).unwrap_or_default(),
+                    "status": "failed", "error": error,
+                }});
+                return format!("event: response.failed\ndata: {event}\n\n").into_bytes();
+            }
             // 裸 `error` 事件 Codex 不认作终态：会把这一轮当成「stream closed
             // before response.completed」的网络断流自动重试。不可重试的策略拒绝
             // （cyber_policy 等）必须改写成 response.failed 让 Codex 明确终止。
@@ -19655,7 +19775,7 @@ impl ResponsesSseTransformer {
         replace_sse_data_line(event_str, &new_data).into_bytes()
     }
 }
-/// 超大事件优先用显式 event 行。只有 data 时，不能把 item、工具结果或
+/// 超大事件优先用具体的 event 名。通用 message 信封和只有 data 时，不能把 item、工具结果或
 /// 图片元数据中的嵌套 type 当作流终态，否则可能截断后续事件。
 fn sse_event_type_from_prefix(prefix: &[u8]) -> String {
     let limit = prefix.len().min(NATIVE_SSE_DIAGNOSTIC_PREFIX_LIMIT);
@@ -19664,7 +19784,7 @@ fn sse_event_type_from_prefix(prefix: &[u8]) -> String {
         .lines()
         .find_map(|line| strip_sse_field(line, "event"))
         .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && *name != "message")
     {
         return name.to_string();
     }
@@ -20530,6 +20650,22 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
         assert!(tail.contains("*** Begin Patch\\n+hello"), "超大事件之后的 apply_patch 事件仍被改写：{tail}");
         assert!(tail.ends_with("data:{\"type\":\"response.completed\"}\n\n"));
         assert!(t.finish().is_none());
+    }
+
+    #[test]
+    fn large_sse_message_envelope_does_not_mask_explicit_terminal_type() {
+        for terminal in ["response.completed", "response.failed"] {
+            let mut event = format!("event: message\r\ndata: {{\"type\":\"{terminal}\",\"image\":\"").into_bytes();
+            event.extend(std::iter::repeat_n(b'A', RESPONSES_SSE_MAX_EVENT_BYTES));
+            event.extend_from_slice(b"\"}\r\n\r\n");
+            let mut t = ResponsesSseTransformer::default();
+            let mut forwarded = Vec::new();
+            for chunk in event.chunks(8191) { forwarded.extend(t.push_bytes(chunk)); }
+            assert_eq!(forwarded.len(), event.len());
+            assert!(forwarded == event);
+            assert_eq!(t.has_failed(), terminal == "response.failed");
+            assert_eq!(t.finish().is_none(), terminal == "response.completed");
+        }
     }
 
     #[test]

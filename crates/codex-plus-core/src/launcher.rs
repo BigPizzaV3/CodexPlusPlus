@@ -6053,6 +6053,9 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     Ok((failure, log.entry.usage.take(), detail, first_output_at_ms))
 }
 
+// 只约束已经交付明确终态之后的传输收尾，不影响模型思考或生成期间的空闲时限。
+const STREAM_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 // 无独立消息边界的 HTTP/1 流由 [DONE] 结束；分块、定长或 HTTP/2 还有独立的
 // 传输完成信号。短暂核验尾部，只决定是否登记回执，不追发失败或重试已交付的内容。
 fn needs_chat_body_end(response: &reqwest::Response) -> bool {
@@ -6064,7 +6067,7 @@ fn needs_chat_body_end(response: &reqwest::Response) -> bool {
 async fn chat_body_end_verified<T: AsRef<[u8]>>(
     chunks: &mut (impl futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin),
 ) -> bool {
-    tokio::time::timeout(std::time::Duration::from_millis(250), async {
+    tokio::time::timeout(STREAM_TERMINAL_GRACE, async {
         while let Some(chunk) = chunks.next().await {
             if !chunk.is_ok_and(|bytes| bytes.as_ref().iter().all(u8::is_ascii_whitespace)) {
                 return false;
@@ -6120,7 +6123,25 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             }
             stream.send(&out).await?;
         }
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
+        // 预读前缀也可能已经包含完成帧。部分中转在 response.completed 后仍发心跳或不关流，
+        // 不应一直占住会话。短暂接收尾部的失败和 HTTP 结束信号，心跳不能重置这个截止点。
+        let mut terminal_deadline = None;
+        loop {
+            let read = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id);
+            let next = if transformer.has_completed() {
+                let deadline = *terminal_deadline.get_or_insert_with(|| tokio::time::Instant::now() + STREAM_TERMINAL_GRACE);
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok((None, None, first_output_at_ms));
+                }
+                let Ok(chunk) = tokio::time::timeout_at(deadline, read).await else {
+                    // 已传出完成事件，不追加失败、不重发。缺少传输结束证据，保留用量但不登记回执。
+                    return Ok((None, None, first_output_at_ms));
+                };
+                chunk
+            } else {
+                read.await
+            };
+            let Some(next) = next else { break };
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(

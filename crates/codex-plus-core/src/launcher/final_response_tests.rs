@@ -373,3 +373,62 @@ async fn interrupted_http_stream_retains_observed_usage_without_delivery_evidenc
     }).await;
     crate::request_log::set_request_log_path_for_tests(None);
 }
+
+#[tokio::test]
+async fn responses_completed_bounds_the_http_tail_without_faking_a_receipt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::time::Duration;
+    const COMPLETE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_done\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\r\n\r\n";
+    const LATE_FAILURE: &str = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"bad_input\"}}}\n\n";
+    #[derive(Default)]
+    struct Sink(Vec<u8>);
+    impl SseSink for Sink {
+        async fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+    for case in ["held", "prefetched", "heartbeats", "late_failure", "normal", "broken"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") { request.push(socket.read_u8().await.unwrap()); }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+            if case != "prefetched" {
+                socket.write_all(format!("{:X}\r\n{COMPLETE}\r\n", COMPLETE.len()).as_bytes()).await.unwrap();
+            }
+            if case == "late_failure" {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                socket.write_all(format!("{:X}\r\n{LATE_FAILURE}\r\n", LATE_FAILURE.len()).as_bytes()).await.unwrap();
+            }
+            match case {
+                "normal" | "late_failure" => socket.write_all(b"0\r\n\r\n").await.unwrap(),
+                "broken" => socket.shutdown().await.unwrap(),
+                "heartbeats" => loop {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if socket.write_all(b"4\r\n: \n\n\r\n").await.is_err() { break; }
+                },
+                _ => std::future::pending::<()>().await,
+            }
+        });
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://{address}")).send().await.unwrap();
+        let mut sink = Sink::default();
+        let mut terminal = None;
+        let mut log = log_fixture();
+        let prefix = if case == "prefetched" { COMPLETE.as_bytes() } else { &[] };
+        let outcome = tokio::time::timeout(Duration::from_secs(2),
+            forward_protocol_proxy_stream_for_client_with_live_request(
+                &mut sink, prefix, response, crate::protocol_proxy::UpstreamWireApi::Responses,
+                None, None, false, None, &mut terminal, &mut log,
+            )).await;
+        server.abort();
+        let (failure, _, _) = outcome.unwrap_or_else(|_| panic!("{case}: 上游已完成，仍在等待 HTTP 结束")).unwrap();
+        assert_eq!(failure.is_some(), matches!(case, "late_failure" | "broken"), "{case}: {failure:?}");
+        assert_eq!(terminal.is_some(), case == "normal", "{case}");
+        assert_eq!(log.entry.usage.as_ref().unwrap().input_tokens, 12, "{case}");
+        assert_eq!(String::from_utf8(sink.0).unwrap().matches("response.completed").count(), 1, "{case}");
+    }
+}
