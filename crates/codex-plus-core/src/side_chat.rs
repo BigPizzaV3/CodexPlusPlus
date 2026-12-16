@@ -1,8 +1,10 @@
 //! 将本地临时旁支保存成普通会话。原生 resume 负责登记索引和权限，本模块不直接改数据库。
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, bail};
+use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -260,35 +262,30 @@ pub fn save(home: &Path, payload: &Value) -> anyhow::Result<Value> {
             ) {
                 bail!("旁支仍有运行中的工具");
             }
-            let display = display_item(item, &cwd)?;
-            let response = match item["type"].as_str().unwrap_or("") {
+            let (display, mut response) = match text(item, "type")? {
                 "userMessage" => {
-                    let content = text_inputs(item)?;
-                    // 同时保留旧版读取入口所需的用户事件。
-                    push(
-                        &mut rows,
-                        timestamp,
-                        "event_msg",
-                        json!({"type":"user_message", "message":content, "images":[], "local_images":[], "text_elements":[]}),
-                    );
-                    message("user", &content)
+                    let (display, event, response) = user_message(item)?;
+                    push(&mut rows, timestamp, "event_msg", event);
+                    (display, response)
                 }
                 "agentMessage" => {
                     let mut response = message("assistant", text(item, "text")?);
                     if let Some(phase) = item.get("phase").filter(|p| !p.is_null()) {
                         response["phase"] = phase.clone();
                     }
-                    response
+                    (display_item(item, &cwd)?, response)
                 }
-                _ => message(
-                    "user",
-                    &format!(
-                        "<saved_side_chat_record>\nHistorical record; already happened. Do not execute it again.\n{}\n</saved_side_chat_record>",
-                        serde_json::to_string(item)?
+                _ => (
+                    display_item(item, &cwd)?,
+                    message(
+                        "user",
+                        &format!(
+                            "<saved_side_chat_record>\nHistorical record; already happened. Do not execute it again.\n{}\n</saved_side_chat_record>",
+                            serde_json::to_string(item)?
+                        ),
                     ),
                 ),
             };
-            let mut response = response;
             response["internal_chat_message_metadata_passthrough"] = json!({"turn_id":id});
             push(&mut rows, timestamp, "response_item", response);
             push(
@@ -425,17 +422,82 @@ fn finish_parent_snapshot(rows: &mut Vec<Value>, timestamp: &str) {
     }
 }
 
-fn text_inputs(item: &Value) -> anyhow::Result<String> {
+fn user_message(item: &Value) -> anyhow::Result<(Value, Value, Value)> {
     let inputs = item["content"].as_array().context("用户消息缺少内容")?;
-    let mut result = Vec::new();
+    let mut display = Vec::new();
+    let mut content = Vec::new();
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
     for input in inputs {
-        match input["type"].as_str() {
-            Some("text") => result.push(text(input, "text")?.to_owned()),
-            Some("skill" | "mention") => result.push(serde_json::to_string(input)?),
-            _ => bail!("当前版本尚不支持保存带图片或此类附件的旁支，原旁支未改动"),
+        let kind = text(input, "type")?;
+        let url = match kind {
+            "text" | "skill" | "mention" => {
+                let value = if kind == "text" {
+                    text(input, "text")?.to_owned()
+                } else {
+                    serde_json::to_string(input)?
+                };
+                content.push(json!({"type":"input_text","text":value}));
+                texts.push(value);
+                display.push(input.clone());
+                continue;
+            }
+            "image" => {
+                let url = text(input, "url").context("旁支图片缺少地址")?;
+                if url.starts_with("data:image/") {
+                    let (_, encoded) = url.split_once(";base64,").context("旁支图片数据不完整")?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .context("旁支图片数据无效")?;
+                    crate::image_mcp::sniff_image(&bytes).context("无法识别旁支图片格式")?;
+                } else if !reqwest::Url::parse(url)
+                    .is_ok_and(|url| matches!(url.scheme(), "https" | "http"))
+                {
+                    bail!("旁支图片地址无效，原旁支未改动");
+                }
+                url.to_owned()
+            }
+            "localImage" | "local_image" => {
+                // 粘贴的图片往往位于临时目录。按文件头确认格式，副本不再依赖原路径。
+                let raw = text(input, "path").context("旁支图片缺少路径")?;
+                let path = Path::new(raw);
+                if !path.is_absolute() || raw.starts_with(r"\\") || raw.starts_with("//") {
+                    bail!("旁支图片需要本地绝对路径");
+                }
+                let file =
+                    std::fs::File::open(path).context("无法读取旁支本地图片，原旁支未改动")?;
+                if !file.metadata()?.is_file() {
+                    bail!("旁支图片不是普通文件");
+                }
+                const LIMIT: u64 = 20 * 1024 * 1024;
+                let mut bytes = Vec::new();
+                file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > LIMIT {
+                    bail!("旁支本地图片超过 20 MiB，原旁支未改动");
+                }
+                let (mime, _) =
+                    crate::image_mcp::sniff_image(&bytes).context("无法识别旁支图片格式")?;
+                format!(
+                    "data:{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            }
+            _ => bail!("暂不支持保存此类旁支附件：{kind}，原旁支未改动"),
+        };
+        let mut image = json!({"type":"input_image","image_url":url});
+        if let Some(detail) = input.get("detail") {
+            image["detail"] = detail.clone();
         }
+        content.push(image);
+        // 分页历史使用 image_url，App Server 读回时再转成前端的 url。
+        display.push(json!({"type":"image","image_url":url}));
+        images.push(url);
     }
-    Ok(result.join("\n"))
+    Ok((
+        json!({"type":"UserMessage","id":text(item,"id")?,"client_id":item["clientId"],"content":display}),
+        json!({"type":"user_message","message":texts.join("\n"),"images":images,"local_images":[],"text_elements":[]}),
+        json!({"type":"message","role":"user","content":content}),
+    ))
 }
 
 fn duration(ms: &Value) -> Value {
@@ -448,10 +510,6 @@ fn duration(ms: &Value) -> Value {
 fn display_item(item: &Value, cwd: &str) -> anyhow::Result<Value> {
     let id = text(item, "id")?;
     Ok(match text(item, "type")? {
-        "userMessage" => {
-            text_inputs(item)?;
-            json!({"type":"UserMessage", "id":id,"client_id":item["clientId"],"content":item["content"]})
-        }
         "agentMessage" => {
             json!({"type":"AgentMessage", "id":id,"content":[{"type":"Text","text":text(item,"text")?}],"phase":item["phase"]})
         }

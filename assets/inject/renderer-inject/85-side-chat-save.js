@@ -84,10 +84,17 @@
       throw Error("旁支历史尚未完整加载，暂不能保存");
     }
     const cached = canonical
-      ? canonical.islands.flatMap(island => island.entries.map(entry => canonical.entitiesByKey[entry.value]).filter(Boolean))
+      ? canonical.islands.flatMap(island => island.entries.map(entry => canonical.entitiesByKey[entry.value]))
       : [];
-    return [...new Map([...cached, ...(conversation.turns || [])]
-      .filter(turn => turn.turnId).map(turn => [turn.turnId, turn])).values()];
+    const turns = [...cached, ...(conversation.turns || [])];
+    if (turns.some(turn => !turn || (!turn.turnId && (turn.items?.length || sideChatRunning(turn))))) {
+      throw Error("旁支历史尚未完整加载，暂不能保存");
+    }
+    return [...new Map(turns.filter(turn => turn.turnId).map(turn => [turn.turnId, turn])).values()];
+  }
+
+  function sideChatRunning(record) {
+    return record.status === "inProgress" || record.status === "in_progress";
   }
 
   function sideChatSaveReady(conversation) {
@@ -96,11 +103,11 @@
     }
     const turns = sideChatTurns(conversation);
     if (!turns.length) throw Error("旁支还没有可保存的对话");
-    if (conversation.requests?.length || turns.some(turn => turn.status === "inProgress"
-      || turn.items.some(item => item.status === "inProgress"))) {
-      throw Error("请等待旁支本轮回复和工具执行结束后再保存");
-    }
-    return turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items }));
+    return {
+      active: conversation.threadRuntimeStatus?.type === "active" || !!conversation.requests?.length
+        || turns.some(turn => sideChatRunning(turn) || turn.items.some(sideChatRunning)),
+      turns: turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items })),
+    };
   }
 
   // Codex 26.1201 起（rspack）会话管理器挪到 RPC 另一侧：没有 getForHostId 注册表，渲染进程里拿不到本地 manager。
@@ -296,9 +303,25 @@
     }
     for (const turn of turns) {
       const actual = thread.turns?.find(value => value.id === turn.turnId);
-      if (!actual || actual.status !== turn.status
-        || turn.items.some(item => !actual.items.some(value => value.id === item.id))) {
+      if (!actual || actual.status !== turn.status) {
         throw Error("新会话历史不完整，原旁支已保留");
+      }
+      for (const item of turn.items) {
+        const saved = actual.items.find(value => value.id === item.id);
+        if (!saved || sideChatRunning(saved) || (item.type === "agentMessage" && saved.text !== item.text)) {
+          throw Error("新会话历史不完整，原旁支已保留");
+        }
+        if (item.type !== "userMessage") continue;
+        for (const [index, input] of item.content.entries()) {
+          const part = saved.content?.[index];
+          if (input.type === "text" && part?.text !== input.text) {
+            throw Error("新会话历史不完整，原旁支已保留");
+          }
+          if (!["image", "localImage", "local_image"].includes(input.type)) continue;
+          if (part?.type !== "image" || !part.url || (input.type === "image" && part.url !== input.url)) {
+            throw Error("新会话图片不完整，原旁支已保留");
+          }
+        }
       }
     }
   }
@@ -387,6 +410,12 @@
   async function saveSideChat(id) {
     let entry = sideChatSaveState.entries.get(id);
     if (!entry) { entry = {}; sideChatSaveState.entries.set(id, entry); }
+    if (entry.waiting) {
+      entry.waiting = false;
+      showToast("已取消自动保存，原旁支未改动");
+      refreshSideChatSaveButtons();
+      return;
+    }
     if (entry.busy) return;
     entry.busy = true;
     refreshSideChatSaveButtons();
@@ -394,9 +423,31 @@
       if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
       const manager = await sideChatManager();
       // 旧版 manager 同步返回；26.1201 的 RPC 适配器返回 Promise，统一 await。
-      const conversation = await manager.getConversation(id);
-      const turns = JSON.parse(JSON.stringify(sideChatSaveReady(conversation)));
-      const fingerprint = JSON.stringify(turns);
+      let conversation = await manager.getConversation(id);
+      let snapshot = sideChatSaveReady(conversation);
+      const deferred = snapshot.active;
+      if (deferred) {
+        const turnIds = snapshot.turns.map(turn => turn.turnId);
+        entry.waiting = true;
+        showToast("本轮结束后将自动保存，请保留旁支标签");
+        refreshSideChatSaveButtons();
+        // 原生 RPC 不一定转发完成事件。只在用户预约后等候，不采集或写入半轮消息。
+        while (snapshot.active) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          if (!entry.waiting || sideChatSaveState.entries.get(id) !== entry) return;
+          if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
+          conversation = await manager.getConversation(id);
+          if (!entry.waiting || sideChatSaveState.entries.get(id) !== entry) return;
+          snapshot = sideChatSaveReady(conversation);
+        }
+        if (turnIds.some((turnId, index) => snapshot.turns[index]?.turnId !== turnId)) {
+          throw Error("旁支历史尚未完整加载，暂不能保存");
+        }
+        entry.waiting = false;
+        refreshSideChatSaveButtons();
+      }
+      const fingerprint = JSON.stringify(snapshot.turns);
+      const turns = JSON.parse(fingerprint);
       const source = await sideChatSavedSource(conversation, entry);
       const assignment = await manager.getThreadProjectAssignment(source.source_id);
       if (entry.fingerprint !== fingerprint) {
@@ -427,13 +478,17 @@
       if (savedName) await manager.setThreadTitle(target.session_id, savedName);
       if (manager.rpc) await manager.refreshRecentConversations();
       else await refreshRecentConversationsForHost();
-      const opened = await openSavedSideChat(target.session_id);
-      // 保存期间若用户又发了一条消息，只保留当前副本，不关闭有新增内容的原旁支。
-      let unchanged = false;
-      try { unchanged = JSON.stringify(sideChatSaveReady(await manager.getConversation(id))) === fingerprint; } catch {}
+      // 自动保存不抢焦点；保存期间新来的消息或审批也不能随标签一起关闭。
+      const unchanged = async () => {
+        const current = await manager.getConversation(id);
+        if (!current) return false;
+        const latest = sideChatSaveReady(current);
+        return !latest.active && JSON.stringify(latest.turns) === fingerprint;
+      };
+      const opened = !deferred && await unchanged() && await openSavedSideChat(target.session_id);
       // 26.1201 起旁支标签属于主会话页面，打开新会话后标签已不在 DOM 里，这里找不到也就不关：
       // 原旁支留在主会话里，由用户自己关（原生关闭会先弹「将被删除」确认）。
-      if (opened && unchanged) {
+      if (opened && await unchanged()) {
         const tab = sideChatTabs().find(tab => tab.getAttribute("data-tab-id") === `sidechat:${id}`);
         const close = [...tab?.querySelectorAll('button[aria-label]') || []]
           .find(button => /^(关闭|Close)/i.test(button.getAttribute("aria-label")));
@@ -443,6 +498,7 @@
     } catch (error) {
       showToast(error.message || "保存失败，原旁支已保留");
     } finally {
+      entry.waiting = false;
       entry.busy = false;
       refreshSideChatSaveButtons();
     }
@@ -451,6 +507,7 @@
   function refreshSideChatSaveButtons() {
     const tabs = sideChatTabs();
     if (!sideChatSaveEnabled()) {
+      for (const entry of sideChatSaveState.entries.values()) entry.waiting = false;
       document.querySelectorAll(sideChatSaveSelector).forEach(button => button.remove());
       return;
     }
@@ -490,10 +547,16 @@
           });
           tab.insertBefore(button, tab.lastElementChild);
         }
-        const busy = sideChatSaveState.entries.get(id)?.busy === true;
+        const entry = sideChatSaveState.entries.get(id);
+        const waiting = entry?.waiting === true;
+        const busy = entry?.busy === true && !waiting;
         let reason = busy ? "正在保存…" : "保存为普通会话";
-        try { sideChatSaveReady(conversation); button.disabled = busy; } catch (error) { button.disabled = true; reason = error.message; }
-        const label = busy ? "保存中" : "保存";
+        try {
+          if (waiting) reason = "取消本轮结束后的自动保存";
+          else if (!busy && sideChatSaveReady(conversation).active) reason = "本轮结束后自动保存为普通会话";
+          button.disabled = busy;
+        } catch (error) { button.disabled = true; reason = error.message; }
+        const label = waiting ? "取消保存" : busy ? "保存中" : "保存";
         if (button.textContent !== label) {
           button.textContent = label;
           if (busy) {

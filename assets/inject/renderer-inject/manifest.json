@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3162
+      "lines": 3167
     },
     {
       "name": "01-registry.js",
@@ -173,7 +173,7 @@
     {
       "name": "85-side-chat-save.js",
       "description": "本地旁支保存：主历史读取引用、原生缓存采集与普通会话恢复",
-      "lines": 522
+      "lines": 585
     },
     {
       "name": "85-weixin-desktop-sync.js",
