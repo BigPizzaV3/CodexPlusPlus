@@ -18,6 +18,12 @@ import {
 } from "./popover-layer";
 import { useEscapeLayer } from "./use-escape-layer";
 
+const MAX_SYNC_MEASURE_STEPS = 4;
+
+function layoutSignature(layout: PopoverLayout): string {
+  return `${layout.left},${layout.top},${layout.width},${layout.maxHeight},${layout.placement}`;
+}
+
 /**
  * 下拉弹层统一挂到 body 下的 fixed 层：
  * - 菜单不再被父级 overflow 裁掉（模型列表行、详情滚动区都会裁）；
@@ -53,9 +59,13 @@ export function usePopoverLayer({
   changeRef.current = onOpenChange;
   const [layout, setLayout] = useState<PopoverLayout | null>(null);
   const layoutRef = useRef<PopoverLayout | null>(null);
+  // 追踪同一条同步 useLayoutEffect 测量链，防止滚动条出现/消失引起换行乒乓或亚像素抖动触发 React #185（#3716）。
+  const pendingMeasureRenderRef = useRef(false);
+  const syncSeenRef = useRef<Set<string>>(new Set());
+  const syncStepsRef = useRef(0);
   const close = useCallback(() => changeRef.current(false), []);
 
-  const measure = useCallback(() => {
+  const measure = useCallback((fromSyncChain = false) => {
     const trigger = rootRef.current?.getBoundingClientRect();
     const menu = menuRef.current;
     if (!trigger || !menu) return;
@@ -83,6 +93,29 @@ export function usePopoverLayer({
     ) {
       return;
     }
+    const nextKey = layoutSignature(next);
+    if (!fromSyncChain) {
+      syncStepsRef.current = 0;
+      syncSeenRef.current.clear();
+      if (previous) syncSeenRef.current.add(layoutSignature(previous));
+    } else {
+      if (syncStepsRef.current >= MAX_SYNC_MEASURE_STEPS) {
+        return;
+      }
+      if (syncSeenRef.current.has(nextKey)) {
+        // 已回到本轮出现过的布局：若当前停在较矮、会把滚动条挤出来的态，则最后一次落到较大高度后封顶停止。
+        if (previous && next.maxHeight > previous.maxHeight) {
+          syncStepsRef.current = MAX_SYNC_MEASURE_STEPS;
+          pendingMeasureRenderRef.current = true;
+          layoutRef.current = next;
+          setLayout(next);
+        }
+        return;
+      }
+    }
+    syncSeenRef.current.add(nextKey);
+    syncStepsRef.current += 1;
+    pendingMeasureRenderRef.current = true;
     layoutRef.current = next;
     setLayout(next);
   }, [align, gap, maxHeight, menuWidth, minWidth]);
@@ -91,13 +124,18 @@ export function usePopoverLayer({
   // 所以打开瞬间不会闪一下旧坐标。
   useLayoutEffect(() => {
     if (!open) {
+      pendingMeasureRenderRef.current = false;
+      syncStepsRef.current = 0;
+      syncSeenRef.current.clear();
       if (layoutRef.current) {
         layoutRef.current = null;
         setLayout(null);
       }
       return;
     }
-    measure();
+    const fromSyncChain = pendingMeasureRenderRef.current;
+    pendingMeasureRenderRef.current = false;
+    measure(fromSyncChain);
   });
 
   useEscapeLayer(open, () => {
