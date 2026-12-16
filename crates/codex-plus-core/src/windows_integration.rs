@@ -1412,7 +1412,11 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
-    const OWNER_PID_LISTENER: i32 = 3;
+    tcp_owner_table(family, 3)
+}
+
+#[cfg(windows)]
+fn tcp_owner_table(family: u32, class: i32) -> anyhow::Result<Vec<u8>> {
     const INSUFFICIENT_BUFFER: u32 = 122;
     let mut size = 0_u32;
     // Vec<u32> 保持 SDK table 的 DWORD 对齐；大小变化时有限重试。
@@ -1427,7 +1431,7 @@ fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
             words.as_mut_ptr().cast()
         };
         let result =
-            unsafe { GetExtendedTcpTable(pointer, &mut size, 0, family, OWNER_PID_LISTENER, 0) };
+            unsafe { GetExtendedTcpTable(pointer, &mut size, 0, family, class, 0) };
         match result {
             0 => {
                 let bytes = words
@@ -1448,6 +1452,39 @@ fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
         }
     }
     anyhow::bail!("Windows TCP listener table kept changing during query")
+}
+
+/// Match both ends of this connection, not just a process name or the client port.
+#[cfg(windows)]
+pub(crate) fn native_image_peer(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> bool {
+    if !peer.ip().is_loopback() || peer.ip() != local.ip() {
+        return false;
+    }
+    let v6 = peer.is_ipv6();
+    let Ok(table) = tcp_owner_table(if v6 { 23 } else { 2 }, 4) else { return false };
+    let Some(rows) = table.get(4..) else { return false };
+    let word = |bytes: &[u8]| u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+    let len = if v6 { 56 } else { 24 };
+    let count = word(&table) as usize;
+    if count > rows.len() / len { return false; }
+    rows.chunks_exact(len).take(count).any(|row| {
+        let (src, dst, state, pid) = if v6 {
+            if row[..16] != std::net::Ipv6Addr::LOCALHOST.octets() || row[24..40] != row[..16] { return false; }
+            (20, 44, 48, 52)
+        } else {
+            if row[4..8] != [127, 0, 0, 1] || row[12..16] != row[4..8] { return false; }
+            (8, 16, 0, 20)
+        };
+        if word(&row[state..]) != 5 || u16::from_be(word(&row[src..]) as u16) != peer.port()
+            || u16::from_be(word(&row[dst..]) as u16) != local.port() { return false; }
+        let Some(path) = query_process_image_path(word(&row[pid..])) else { return false };
+        let Some(root) = std::env::var_os("ProgramFiles") else { return false };
+        let base = PathBuf::from(root).join("WindowsApps");
+        let Ok(relative) = path.strip_prefix(base) else { return false };
+        let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy().to_ascii_lowercase()).collect();
+        parts.len() == 3 && parts[0].starts_with("openai.codex_") && parts[0].ends_with("__2p2nqsd0c76g0")
+            && parts[1] == "app" && parts[2] == "chatgpt.exe"
+    })
 }
 
 #[cfg(windows)]

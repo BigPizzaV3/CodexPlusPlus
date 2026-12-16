@@ -12,6 +12,8 @@
 //! `*.openai.com` / `chatgpt.com` 会附带登录 token），不能改。
 
 pub mod account_settings;
+#[cfg(windows)]
+mod native_images;
 pub mod plugins;
 mod recordings;
 
@@ -765,6 +767,92 @@ async fn handle_connection(
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
     let path_only = path.split('?').next().unwrap_or(&path);
+    #[cfg(windows)]
+    {
+        if method == "POST" && path_only == "/backend-api/f/conversation" {
+            let candidate = native_images::candidate(&method, path_only, &body);
+            let mut headers_allowed = None;
+            let mut extension_enabled = None;
+            let mut native_image_peer = None;
+            let mut claimed = false;
+
+            if candidate {
+                let allowed =
+                    native_images::allowed_headers_for(&method, path_only, &request);
+                headers_allowed = Some(allowed);
+                if allowed {
+                    let enabled = native_images::enabled();
+                    extension_enabled = Some(enabled);
+                    if enabled {
+                        let peer = crate::windows_integration::native_image_peer(
+                            stream.get_ref().0.peer_addr()?,
+                            stream.get_ref().0.local_addr()?,
+                        );
+                        native_image_peer = Some(peer);
+                        if peer {
+                            claimed = native_images::handle(
+                                &mut stream,
+                                &method,
+                                &path,
+                                &body,
+                                req.body_too_large,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+
+            let gate = if !candidate {
+                "intent"
+            } else if headers_allowed != Some(true) {
+                "headers"
+            } else if extension_enabled != Some(true) {
+                "extension"
+            } else if native_image_peer != Some(true) {
+                "app_peer"
+            } else if claimed {
+                "claimed"
+            } else {
+                "handler_declined"
+            };
+            #[cfg(debug_assertions)]
+            {
+                // Debug logs expose only intent and gate booleans, never prompt or asset data.
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "native_images.dispatch",
+                    json!({
+                        "method": method.as_str(),
+                        "path": path_only,
+                        "body_bytes": body.len(),
+                        "body_too_large": req.body_too_large,
+                        "signals": native_images::diagnostic_flags(&body),
+                        "candidate": candidate,
+                        "headers_allowed": headers_allowed,
+                        "extension_enabled": extension_enabled,
+                        "native_image_peer": native_image_peer,
+                        "claimed": claimed,
+                        "gate": gate,
+                    }),
+                );
+            }
+            if claimed {
+                stream.shutdown().await?;
+                return Ok(());
+            }
+        } else if native_images::candidate(&method, path_only, &body)
+            && native_images::allowed_headers_for(&method, path_only, &request)
+            && native_images::enabled()
+            && crate::windows_integration::native_image_peer(
+                stream.get_ref().0.peer_addr()?,
+                stream.get_ref().0.local_addr()?,
+            )
+            && native_images::handle(&mut stream, &method, &path, &body, req.body_too_large).await?
+        {
+            stream.shutdown().await?;
+            return Ok(());
+        }
+    }
     // 原生语音听写（`POST /backend-api/transcribe`）：复用 Codex++ 语音转写后端
     // （同时支持云端 OpenAI 兼容 ASR 与本地 SenseVoice 多格式解码）。音频与文本不落日志。
     if method.eq_ignore_ascii_case("POST") && path_only.ends_with("/transcribe") {
@@ -906,6 +994,8 @@ fn body_limit_for_headers(headers: &str) -> usize {
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.ends_with("/transcribe") {
         TRANSCRIBE_BODY_LIMIT
+    } else if path_only.starts_with("/backend-api/native-images/upload/") {
+        20 * 1024 * 1024
     } else {
         BODY_LIMIT
     }
