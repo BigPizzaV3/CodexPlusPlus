@@ -20,6 +20,7 @@ import {
   type MemoryTarget,
   draftFromBinding,
   modelDisplay,
+  orderGatewayAgents,
   ownPickerSection,
   parseContextWindow,
   visibleOwnModels,
@@ -47,7 +48,8 @@ import {
   payloadForAgent,
 } from "./gateway-model";
 import { AppSelect } from "./AppSelect";
-import { GatewayNavContext, publishGatewayPayload, takeGatewayJump, useGatewayViewState } from "./gateway-store";
+import { GatewayNavContext, publishGatewayPayload, saveGatewayAgentOrder, takeGatewayJump, useGatewayViewState } from "./gateway-store";
+import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
 import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
@@ -108,7 +110,7 @@ export function AgentsView({
   // 从总览点某个 Agent 跳过来：展开那一行并滚到它（没接入的先展开「未接入」）。
   const [jumped] = useState(() => (embedded ? null : takeGatewayJump("agent")));
   const [expanded, setExpanded] = useGatewayViewState<string | null>(embedded ? null : "agents.expanded", null, jumped ?? undefined);
-  const connected = agents.filter((agent) => agent.enabled);
+  const connected = orderGatewayAgents(agents.filter((agent) => agent.enabled));
   // 没接入的通用 Agent（Codex / Claude / Grok 之外）收进「更多 Agent（实验）」：不再新增，已接入的照常在「已接入」里。
   const others = agents.filter((agent) => !agent.enabled && CORE_AGENTS.has(agent.agent));
   const experimental = agents.filter((agent) => !agent.enabled && !CORE_AGENTS.has(agent.agent));
@@ -126,7 +128,7 @@ export function AgentsView({
     if (jumped) document.querySelector(`[data-agent-row="${CSS.escape(jumped)}"]`)?.scrollIntoView({ block: "center" });
   }, [jumped]);
   const othersShown = othersOpen ?? connected.length === 0;
-  const row = (agent: GatewayAgentView) => (
+  const row = (agent: GatewayAgentView, sortable?: SortableRowProps) => (
     <AgentRow
       agent={agent}
       busy={busy}
@@ -139,10 +141,19 @@ export function AgentsView({
       onToggleExpand={() => setExpanded(expanded === agent.agent ? null : agent.agent)}
       payload={payload}
       run={run}
+      sortable={sortable}
     />
   );
+  const reorder = (ids: string[]) => {
+    try {
+      saveGatewayAgentOrder(ids);
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+      void notify(t("保存失败"), String(error), "failed");
+    }
+  };
   // 参照 Cursor 的 Customize：「已接入」「未接入」两节，每个 Agent 一行；选模型 + 打开开关就算接入，详情在行下展开。
-  const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map(row)}</CxCard>;
+  const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map((agent) => row(agent))}</CxCard>;
   return (
     <div className="gw-agents cx-page">
       {!payload ? <CxCard><CxLoading rows={4} /></CxCard> : null}
@@ -154,7 +165,15 @@ export function AgentsView({
           />
         </CxCard>
       ) : null}
-      {connected.length ? <CxSection count={connected.length} title={t("已接入")}>{list(connected)}</CxSection> : null}
+      {connected.length ? (
+        <CxSection count={connected.length} title={t("已接入")}>
+          {connected.length > 1 ? (
+            <CxCard className="gw-agent-card">
+              <SortableRows getId={(agent) => agent.agent} items={connected} onReorder={reorder} renderRow={row} />
+            </CxCard>
+          ) : list(connected)}
+        </CxSection>
+      ) : null}
       {/* 未接入的默认折叠，点标题展开；一个都没接入时直接展开，新用户不用再点一下。 */}
       {others.length ? (
         <CxSection
@@ -242,11 +261,13 @@ function AgentRow({
   run,
   notify,
   codexRun,
+  sortable,
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
   busy: string | null;
   codexRun?: CodexRunControls;
+  sortable?: SortableRowProps;
   expanded: boolean;
   onToggleExpand: () => void;
   onManage: (agent?: string) => void;
@@ -372,16 +393,18 @@ function AgentRow({
     : "";
 
   return (
-    <div className="gw-agent" data-agent-row={agent.agent} data-expanded={expanded}>
+    <div className="gw-agent" data-agent-row={agent.agent} data-expanded={expanded} ref={sortable?.rowRef} style={sortable?.style}>
       {/* 已接入时整行点击展开详情，模型下拉和开关各管各的。 */}
       <div
         className="gw-agent-row cx-row"
         data-clickable={connected}
+        data-dragging={sortable?.dragging || undefined}
         onClick={(event) => {
-          if (!connected || !event.currentTarget.contains(event.target as HTMLElement) || (event.target as HTMLElement).closest("button, a, input")) return;
+          if (!connected || !event.currentTarget.contains(event.target as HTMLElement) || (event.target as HTMLElement).closest("button, a, input, .cx-row-grip")) return;
           onToggleExpand();
         }}
       >
+        {sortable?.handle}
         <div className="cx-row-main">
           <span className="cx-row-icon gw-agent-icon-box">
             <CxStatusIcon tone={!connected ? undefined : diagnostic.tone === "error" ? "danger" : "ok"}>

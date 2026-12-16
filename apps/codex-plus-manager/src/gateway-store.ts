@@ -5,7 +5,7 @@
  */
 import { createContext, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { rememberAgentNames, type GatewayPayload, type GatewayResult } from "./gateway-model";
+import { rememberAgentNames, rememberGatewayAgentOrder, type GatewayPayload, type GatewayResult } from "./gateway-model";
 import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 
 export type GatewayState = { payload: GatewayPayload | null; error: string | null };
@@ -32,6 +32,41 @@ function hasPayload(result: GatewayResult): result is GatewayResult & GatewayPay
 function emit(next: GatewayState) {
   state = next;
   for (const listener of listeners) listener();
+}
+
+const agentOrderKey = "codex-plus-manager-gateway-agent-order-v1";
+
+function loadAgentOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(agentOrderKey);
+    if (raw === null) return [];
+    const ids: unknown = JSON.parse(raw);
+    if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) return ids;
+    throw new SyntaxError("Invalid gateway agent order");
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof DOMException)) throw error;
+    console.warn("Failed to read gateway agent order", error);
+    return [];
+  }
+}
+
+function applyAgentOrder(ids: string[]) {
+  rememberGatewayAgentOrder(ids);
+  // 触发依赖 payload 的列表重算，不改变轮询去重、保存代数和启动目标。
+  if (state.payload) emit({ ...state, payload: { ...state.payload } });
+}
+
+if (typeof window !== "undefined") {
+  applyAgentOrder(loadAgentOrder());
+  window.addEventListener("storage", (event) => {
+    if (event.key === agentOrderKey || event.key === null) applyAgentOrder(loadAgentOrder());
+  });
+}
+
+export function saveGatewayAgentOrder(ids: string[]) {
+  const order = [...new Set([...ids, ...loadAgentOrder()])];
+  window.localStorage.setItem(agentOrderKey, JSON.stringify(order));
+  applyAgentOrder(order);
 }
 
 function acceptPayload(payload: GatewayPayload) {
