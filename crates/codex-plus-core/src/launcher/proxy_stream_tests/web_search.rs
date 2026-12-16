@@ -128,6 +128,18 @@ async fn http_stream_retains_usage_and_terminal_receipt_with_and_without_search(
 }
 
 #[tokio::test]
+async fn search_accepts_unframed_done_after_stop_and_usage_at_clean_eof() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        let answer = ANSWER.trim_end().replace('\n', "\r\n");
+        let (response, mut socket) = open_sse(&answer).await;
+        socket.shutdown().await.unwrap();
+        let (body, log) = delivered(live_fixture(response, "http://127.0.0.1:1")).await;
+        assert_eq!(body.matches("event: response.completed").count(), 1);
+        assert_eq!(log.entry.usage.as_ref().unwrap().input_tokens, 12);
+    }).await;
+}
+
+#[tokio::test]
 async fn done_without_chunked_trailer_preserves_usage_but_not_receipt() {
     crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
         for search in [false, true] {

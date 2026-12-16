@@ -644,10 +644,18 @@ async fn forward_web_search_chat_stream(
             if check_body_end && !super::chat_body_end_verified(&mut chunks).await {
                 stream.delivery_verified = false;
             }
-            break;
+            return Ok(None);
         }
     }
-    Ok(None)
+    // EOF 前的 [DONE] 可能缺最后的空行，仍由各轮分别检查 [DONE] 和 finish_reason。
+    let last = converter.flush_eof();
+    if let Some(usage) = converter.request_usage() {
+        stream.log.entry.usage = Some(usage);
+    }
+    if !last.is_empty() {
+        stream.send(&last).await?;
+    }
+    Ok(converter.has_failed().then(|| "上游返回错误事件".to_string()))
 }
 
 #[cfg(test)]

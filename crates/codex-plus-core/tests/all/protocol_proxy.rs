@@ -874,6 +874,31 @@ fn compaction_converter_accepts_complete_chat_message_without_delta() {
 }
 
 #[test]
+fn compaction_unframed_tail_still_requires_a_real_success_event() {
+    for (chat, tail, success) in [
+        (true, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n", true),
+        (true, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}", false),
+        (true, "data: [DONE]", false),
+        (true, "data: {\"choices\":[{\"finish_reason\":\"stop\"", false),
+        (false, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}", true),
+        (false, "event: response.completed\r\ndata: {", false),
+        (false, "data: [DONE]", false),
+    ] {
+        let mut converter = CompactionSseConverter::new("fixture");
+        if chat {
+            converter = converter.with_chat_upstream();
+        }
+        converter.push_summary_text("summary");
+        for bytes in tail.as_bytes().chunks(3) {
+            converter.push_upstream_bytes(bytes);
+        }
+        let events = compaction_sse_events(&converter.finish());
+        assert_eq!(events.last().unwrap()["type"], if success { "response.completed" } else { "response.failed" });
+        assert_eq!(events.iter().any(|e| e["type"] == "response.output_item.done"), success);
+    }
+}
+
+#[test]
 fn compaction_converter_never_completes_a_failed_partial_summary() {
     for upstream_error in [
         json!({"type":"response.failed","response":{"error":{"code":"upstream_failed","message":"Upstream failed"}}}),
@@ -5020,6 +5045,61 @@ data: [DONE]
     assert!(converted.contains("\"item_id\":\"ctc_call_custom_split\""));
     assert!(!converted.contains("fc_call_custom_split"));
     assert!(converted.contains("\"input\":\"pwd\""));
+}
+
+#[test]
+fn chat_unframed_last_chunk_is_consumed_once_without_inventing_a_terminal() {
+    let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"stop\"}]}";
+    for suffix in ["", "\n", "\r\n", "\r\n\r\ndata: [DONE]"] {
+        let mut converter = ChatSseToResponsesConverter::default();
+        let mut bytes = Vec::new();
+        for byte in format!("{stop}{suffix}").as_bytes().chunks(1) {
+            bytes.extend(converter.push_bytes(byte));
+        }
+        bytes.extend(converter.finish());
+        assert!(converter.finish().is_empty());
+        let output = String::from_utf8(bytes).unwrap();
+        assert_eq!(output.matches("event: response.output_text.delta").count(), 1);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"delta\":\"你好\""));
+    }
+    for input in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\r\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}\r\n\r\ndata: [DONE]",
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"",
+    ] {
+        let output = chat_sse_to_responses_sse(input);
+        assert_eq!(output.matches("event: response.failed").count(), 1);
+        assert!(output.contains("\"code\":\"stream_incomplete\""));
+        assert!(!output.contains("event: response.completed"));
+    }
+}
+
+#[test]
+fn chat_done_ends_the_stream_even_if_more_events_share_the_chunk() {
+    let output = chat_sse_to_responses_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"error\":null}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"late error\"}}\n\n"
+    ));
+    assert_eq!(output.matches("event: response.completed").count(), 1);
+    assert_eq!(output.matches("event: response.output_text.delta").count(), 1);
+    assert!(!output.contains("event: response.failed"));
+}
+
+#[test]
+fn chat_resource_failure_followed_by_done_is_not_a_success() {
+    let output = chat_sse_to_responses_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"insufficient_system_resource\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    ));
+    assert_eq!(output.matches("event: response.failed").count(), 1);
+    assert!(output.contains("\"code\":\"insufficient_system_resource\""));
+    assert!(!output.contains("event: response.completed"));
 }
 
 #[test]
@@ -9428,6 +9508,52 @@ async fn buffered_mode_recognizes_json_completion_with_generic_event_name() {
     )
     .await
     .unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pre_read_transport_failure_cannot_become_clean_eof_or_replay() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let prefix = "data: {\"type\":\"response.created\"}\n\n";
+    let body = format!("{prefix}data: {{\"type\":\"response.completed\"}}");
+    // 完整 HTTP 数据块后直接断开，缺少 HTTP 分块结束标记和 SSE 空行。
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+        body.len()
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener, vec![reply]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.stream_prefix, prefix.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn buffered_mode_does_not_retry_a_complete_terminal_json_at_eof() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = success_stream().replace('\n', "\r\n");
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(body.strip_suffix("\r\n").unwrap())],
+    ));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    ).await.unwrap();
     assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
     assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
     assert_eq!(server.await.unwrap().len(), 1);

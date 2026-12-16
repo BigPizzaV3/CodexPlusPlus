@@ -6158,7 +6158,10 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 }
             }
         }
-        let pending = transformer.flush_pending();
+        let pending = transformer.flush_eof();
+        if let Some(usage) = transformer.take_usage() {
+            request_log.entry.usage = Some(usage);
+        }
         let detail = transformer.take_failure_detail();
         let terminal = transformer.final_response_usage();
         let failure = transformer.finish();
@@ -6343,6 +6346,18 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 ));
             }
         }
+    }
+    // 正常 EOF 可能紧跟在最后一个 data 行后，先接收真实终态、用量或错误。
+    let last = converter.flush_eof();
+    request_log.entry.usage = converter.request_usage();
+    if converter.has_failed() {
+        let reason = "上游返回了流式错误事件";
+        request_log.record_stream(Some(reason), None, None);
+        stream.send(&last).await?;
+        return Ok((Some(reason.to_string()), None, first_output_at_ms));
+    }
+    if !last.is_empty() {
+        stream.send(&last).await?;
     }
     // EOF 不是 Chat 协议的完成事件；已发出的文本和工具增量不能自动重放。
     if !converter.has_terminal_event() {
@@ -11477,7 +11492,50 @@ mod proxy_stream_tests {
             assert!(!output.contains("event: response.completed"));
             if wire == UpstreamWireApi::ChatCompletions {
                 assert!(output.contains("event: response.failed"));
+                assert!(output.contains("\"code\":\"stream_error\""));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unframed_terminal_requires_clean_http_eof() {
+        for (wire, body) in [
+            (UpstreamWireApi::ChatCompletions, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n"),
+            (UpstreamWireApi::Responses, "event: message\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\r\n"),
+        ] {
+            let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+                &[], body, false, wire, Duration::ZERO,
+            ).await;
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(output.matches("\"type\":\"response.completed\"").count(), 1);
+            if wire == UpstreamWireApi::Responses {
+                assert_eq!(output, format!("{body}\r\n"));
+                assert_eq!(usage.unwrap().input_tokens, 12);
+            }
+            let (failure, output) = forward_fixture(body, true, wire).await;
+            assert!(failure.is_some());
+            assert!(!output.contains("response.completed"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stop_preserves_unframed_usage_or_error_at_eof() {
+        let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}";
+        let (failure, output, _, logged) = forward_fixture_with_prefix_and_delay(
+            &[], &format!("{stop}{usage}"), false, UpstreamWireApi::ChatCompletions, Duration::ZERO,
+        ).await;
+        assert!(failure.is_none());
+        assert_eq!(logged.unwrap().input_tokens, 12);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"input_tokens\":12"));
+        for tail in ["data: {\"error\":{\"message\":\"failed\"}}", "data: {\"usage\":"] {
+            let (failure, output) = forward_fixture(
+                &format!("{stop}{tail}"), false, UpstreamWireApi::ChatCompletions,
+            ).await;
+            assert!(failure.is_some());
+            assert_eq!(output.matches("event: response.failed").count(), 1);
+            assert!(!output.contains("event: response.completed"));
         }
     }
 

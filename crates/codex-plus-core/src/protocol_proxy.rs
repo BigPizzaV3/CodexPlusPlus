@@ -854,6 +854,34 @@ pub(crate) fn estimated_tokens_from_chars(chars: usize) -> u64 {
     ((chars as u64) + 3) / 4
 }
 
+/// 部分上游在最后一个 data 行后直接正常结束 HTTP。只给完整 JSON 中明确的
+/// Responses 终态补分隔符，不能仅凭 event 行、[DONE]、残缺 JSON 或 EOF 判成功。
+fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
+    if tail.is_empty() || tail.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
+        return None;
+    }
+    let json = sse_block_json(std::str::from_utf8(tail).ok()?)?;
+    match json.get("type")?.as_str()? {
+        "response.completed" => {
+            if json.pointer("/response/status").is_some_and(|s| s != "completed")
+                || json.pointer("/response/error").is_some_and(|e| !e.is_null())
+                || json.get("error").is_some_and(|e| !e.is_null())
+            {
+                return None;
+            }
+        }
+        "response.failed" | "response.incomplete" | "error" => {}
+        _ => return None,
+    }
+    Some(if tail.ends_with(b"\r\n") {
+        b"\r\n"
+    } else if tail.ends_with(b"\n") {
+        b"\n"
+    } else {
+        b"\n\n"
+    })
+}
+
 /// 整段读取 Responses SSE：用于 buffered 模式在转发前识别过载并整段重试。
 async fn read_responses_stream_for_buffering(
     upstream: &mut reqwest::Response,
@@ -873,19 +901,23 @@ async fn read_responses_stream_for_buffering(
                 first_output_at_ms,
             };
         }
-        let chunk = match tokio::time::timeout(remaining, upstream.chunk()).await {
-            Ok(Ok(Some(chunk))) => chunk,
-            // 没见到终态就 EOF / 读流出错：上游半途断流。整段缓冲时还没向客户端写出任何字节，
-            // 记成可重试的终态失败，交给「请求避震」重发（#3563）；不能当成正常结束。
-            Ok(Ok(None)) | Ok(Err(_)) => {
-                return BufferedResponsesStream::Complete {
-                    body: buffered,
-                    first_output_at_ms,
-                    terminal_failure: Some((
-                        Some(STREAM_INCOMPLETE_CODE.to_string()),
-                        Some("upstream stream ended before response.completed".to_string()),
-                    )),
-                };
+        match tokio::time::timeout(remaining, upstream.chunk()).await {
+            Ok(Ok(Some(chunk))) => buffered.extend_from_slice(&chunk),
+            Ok(end) => {
+                // 只在正常 EOF 补分隔符，让真实终态走下方同一套判定，避免重发已完成的请求。
+                if end.is_ok() && let Some(separator) = responses_eof_separator(&buffered[scanned..]) {
+                    buffered.extend_from_slice(separator);
+                } else {
+                    // 未见终态或传输失败，保留既有整段缓冲的断流处理（#3563）。
+                    return BufferedResponsesStream::Complete {
+                        body: buffered,
+                        first_output_at_ms,
+                        terminal_failure: Some((
+                            Some(STREAM_INCOMPLETE_CODE.to_string()),
+                            Some("upstream stream ended before response.completed".to_string()),
+                        )),
+                    };
+                }
             }
             // 等满了整段缓冲时限：上游还在输出，已读部分作为前缀接着流式转发，不截断。
             Err(_) => {
@@ -895,7 +927,6 @@ async fn read_responses_stream_for_buffering(
                 };
             }
         };
-        buffered.extend_from_slice(&chunk);
         if buffered.len() > BUFFERED_STREAM_MAX_BYTES {
             return BufferedResponsesStream::Overflow {
                 prefix: buffered,
@@ -1328,12 +1359,20 @@ const STREAM_INCOMPLETE_CODE: &str = "stream_incomplete";
 
 /// 流内只重试断流、容量与过载错误。额度耗尽、登录失效即使带 overloaded 也不重试。
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
+    if code.is_some_and(|c| c.trim().eq_ignore_ascii_case(STREAM_INCOMPLETE_CODE)) {
+        return !failure_is_quota_or_auth(code, message);
+    }
+    stream_failure_is_overload(code, message)
+}
+
+// 断流可参与既有的预读重试判定，但不能把断流错误转译成 server_overloaded。
+fn stream_failure_is_overload(code: Option<&str>, message: Option<&str>) -> bool {
     if failure_is_quota_or_auth(code, message) {
         return false;
     }
     let code = code.unwrap_or("").trim().to_ascii_lowercase();
     if code == STREAM_INCOMPLETE_CODE {
-        return true;
+        return false;
     }
     // 官方至少见过两种拼法：server_overloaded 与 server_is_overloaded；
     // 其它上游也会用 capacity / overloaded 系列 code。
@@ -1408,7 +1447,13 @@ async fn peek_responses_stream_start(
                     first_output_at_ms,
                 };
             }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            Ok(Err(_)) => {
+                // 此处已消费读错误，后续 bytes_stream 可能只见 EOF。只交付完整帧，
+                // 避免转发层把传输中断的残帧当成正常 EOF 的末帧，也不重发。
+                buffered.truncate(scanned);
+                return forward_replay_safe(buffered, first_output_at_ms);
+            }
+            Ok(Ok(None)) | Err(_) => {
                 return forward_replay_safe(buffered, first_output_at_ms);
             }
         };
@@ -3486,6 +3531,21 @@ impl CompactionSseConverter {
     }
 
     pub fn finish_with_outcome(mut self) -> CompactionSseOutcome {
+        // 传输失败、UTF-8 残片不得生成 checkpoint。正常 EOF 的末帧仍须通过
+        // 原协议的成功判定，单独的 [DONE] 或 usage 不能使摘要生效。
+        if self.failed.is_none()
+            && self.sse_utf8_remainder.is_empty()
+            && !self.sse_buffer.is_empty()
+            && (if self.responses_wire {
+                responses_eof_separator(self.sse_buffer.as_bytes()).is_some()
+                    || extract_sse_data(&self.sse_buffer).is_some_and(|data| data.trim() == "[DONE]")
+            } else {
+                self.sse_buffer.lines().any(|line| line.starts_with("data:"))
+            })
+        {
+            let block = std::mem::take(&mut self.sse_buffer);
+            self.handle_upstream_sse_block(&block);
+        }
         if let Some(final_summary) = self.final_summary.take() {
             self.summary = final_summary;
         }
@@ -4319,7 +4379,10 @@ impl ChatSseToResponsesConverter {
     }
 
     pub(crate) fn final_response_usage(&self) -> Option<crate::request_log::FinalResponseUsage> {
-        if self.failed { None } else { self.state.final_response_usage.clone() }
+        if self.failed || !self.buffer.trim().is_empty() || !self.utf8_remainder.is_empty() {
+            return None;
+        }
+        self.state.final_response_usage.clone()
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -4328,11 +4391,13 @@ impl ChatSseToResponsesConverter {
         }
         append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
-        while let Some(block) = take_sse_block(&mut self.buffer) {
+        // [DONE] 后即使同一网络块还有数据也不再改写计量或发送第二个终态。
+        // 保留异常尾部供 final_response_usage 拒绝登记回执。
+        while !self.saw_done && let Some(block) = take_sse_block(&mut self.buffer) {
             if block.trim().is_empty() {
                 continue;
             }
-            self.handle_block(&block, &mut output);
+            self.handle_block(&block, &mut output, false);
             if self.failed {
                 break;
             }
@@ -4340,18 +4405,41 @@ impl ChatSseToResponsesConverter {
         output.into_bytes()
     }
 
-    pub fn finish(&mut self) -> Vec<u8> {
-        if !self.utf8_remainder.is_empty() {
-            self.buffer
-                .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
-            self.utf8_remainder.clear();
+    /// 只在 HTTP 正常结束后消费缺空行的最后一帧。先处理尾帧，再由调用方判定
+    /// finish_reason / [DONE]，不能把 usage 或 EOF 本身当作完成信号。
+    pub(crate) fn flush_eof(&mut self) -> Vec<u8> {
+        if self.failed || self.saw_done || self.state.completed {
+            return Vec::new();
         }
-
+        let block = std::mem::take(&mut self.buffer);
         let mut output = String::new();
-        if !self.failed {
-            self.state.finalize_into(&mut output);
+        if !self.utf8_remainder.is_empty() {
+            self.fail_incomplete_into(&mut output);
+        } else if !block.trim().is_empty() {
+            self.handle_block(&block, &mut output, true);
         }
         output.into_bytes()
+    }
+
+    fn fail_incomplete_into(&mut self, output: &mut String) {
+        self.failed = true;
+        self.state.failed_into(
+            output,
+            crate::launcher::STREAM_CUT_MESSAGE.to_string(),
+            Some(STREAM_INCOMPLETE_CODE.to_string()),
+        );
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut output = self.flush_eof();
+        let mut tail = String::new();
+        if !self.defer_completion && !self.has_terminal_event() {
+            self.fail_incomplete_into(&mut tail);
+        } else if !self.failed {
+            self.state.finalize_into(&mut tail);
+        }
+        output.extend_from_slice(tail.as_bytes());
+        output
     }
 
     /// 从已流式转换的第一轮 Chat SSE 中提取消息，用于构造二段请求。
@@ -4475,7 +4563,7 @@ impl ChatSseToResponsesConverter {
         output.into_bytes()
     }
 
-    fn handle_block(&mut self, block: &str, output: &mut String) {
+    fn handle_block(&mut self, block: &str, output: &mut String, at_eof: bool) {
         let mut event_name: Option<String> = None;
         let mut data_parts = Vec::new();
         for line in block.lines() {
@@ -4496,20 +4584,41 @@ impl ChatSseToResponsesConverter {
             if self.defer_completion {
                 return;
             }
+            // 兼容省略 finish_reason 的正文流，但单独的 usage + [DONE] 没有回答。
+            if self.state.finish_reason.is_none()
+                && self.state.text.text.is_empty()
+                && self.state.inline_think.buffer.is_empty()
+                && self.state.tools.is_empty()
+            {
+                self.fail_incomplete_into(output);
+                return;
+            }
             self.state.finalize_into(output);
             return;
         }
 
         let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+            if at_eof {
+                self.fail_incomplete_into(output);
+            }
             return;
         };
-        if event_name.as_deref() == Some("error") || chunk.get("error").is_some() {
+        if event_name.as_deref() == Some("error") || chunk.get("error").is_some_and(|e| !e.is_null()) {
             let (message, error_type) = extract_chat_sse_error(&chunk);
             self.state.failed_into(output, message, error_type);
             self.failed = true;
             return;
         }
         self.state.handle_chat_chunk_into(&chunk, output);
+        // DeepSeek 会以 finish_reason 表示推理资源不足，后续仍可能有 [DONE]。
+        if self.state.finish_reason.as_deref() == Some("insufficient_system_resource") {
+            self.state.failed_into(
+                output,
+                "上游推理资源不足，响应未完成".to_string(),
+                self.state.finish_reason.clone(),
+            );
+            self.failed = true;
+        }
     }
 }
 
@@ -10491,7 +10600,9 @@ impl ChatSseState {
             }
         }
 
-        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str)
+            && !finish_reason.trim().is_empty()
+        {
             self.finish_reason = Some(finish_reason.to_string());
         }
     }
@@ -11263,6 +11374,10 @@ impl ChatSseState {
         self.completed = true;
         let mut error = json!({ "message": message });
         if let Some(error_type) = error_type.filter(|value| !value.is_empty()) {
+            // Responses 客户端按 code 读取断流原因，保留旧的 type 供兼容客户端使用。
+            if matches!(error_type.as_str(), STREAM_INCOMPLETE_CODE | "stream_error" | "insufficient_system_resource") {
+                error["code"] = json!(error_type);
+            }
             error["type"] = json!(error_type);
         }
         let mut response = self.base_response("failed", self.completed_output_items());
@@ -18791,6 +18906,38 @@ mod proxy_auto_retry_tests {
         assert!(t.finish().is_some(), "策略拒绝是终态失败");
     }
 
+    #[test]
+    fn stream_incomplete_keeps_its_original_error_instead_of_overload() {
+        let body = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"stream_incomplete\",\"message\":\"early EOF\"}}}\n\n";
+        let mut t = ResponsesSseTransformer::default();
+        assert_eq!(t.push_bytes(body), body.as_slice());
+        assert!(t.has_failed());
+        assert!(t.take_failure_detail().unwrap().contains("stream_incomplete"));
+        assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn native_eof_requires_explicit_valid_terminal_json() {
+        for tail in [
+            "event: response.completed\ndata: {",
+            "event: response.completed\ndata: {}",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}",
+            "data: [DONE]",
+        ] {
+            let mut t = ResponsesSseTransformer::default();
+            assert!(t.push_bytes(tail.as_bytes()).is_empty());
+            assert!(t.flush_eof().is_empty());
+            assert!(t.finish().is_some());
+        }
+        let mut t = ResponsesSseTransformer::default();
+        let failure = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"quota\"}}}";
+        assert!(t.push_bytes(failure).is_empty());
+        assert_eq!(t.flush_eof(), [failure.as_slice(), b"\n\n"].concat());
+        assert!(t.has_failed());
+        assert!(t.finish().is_some());
+    }
+
     /// 非 policy 的裸 `error` 事件保持原样转发，不改变既有行为。
     #[test]
     fn non_policy_error_event_is_forwarded_verbatim() {
@@ -19245,6 +19392,16 @@ impl ResponsesSseTransformer {
         self
     }
 
+    /// 仅正常 EOF 调用。传输错误仍只释放之前完整的暂存消息。
+    pub(crate) fn flush_eof(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.completed && let Some(separator) = responses_eof_separator(&self.buf) {
+            out = self.push_bytes(separator);
+        }
+        out.extend(self.flush_pending());
+        out
+    }
+
     /// 上游结束时取出仍在暂存的消息事件（原样，不补阶段）。
     /// 正常流会在 `response.completed` 时放行，这里只兜底断流的情况。
     pub(crate) fn flush_pending(&mut self) -> Vec<u8> {
@@ -19467,7 +19624,7 @@ impl ResponsesSseTransformer {
             if !detail.is_empty() && self.failure_detail.is_none() {
                 self.failure_detail = Some(detail);
             }
-            if stream_failure_is_retryable(code.as_deref(), message.as_deref())
+            if stream_failure_is_overload(code.as_deref(), message.as_deref())
                 && let Some(normalized) = normalized_overload_failure_event(data_json)
             {
                 return normalized.into_bytes();
