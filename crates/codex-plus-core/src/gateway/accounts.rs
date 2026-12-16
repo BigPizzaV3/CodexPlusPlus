@@ -610,6 +610,37 @@ pub struct CopilotToken {
     pub sku: String,
 }
 
+// Copilot 的短期 token 可能只报告普通个人套餐。用户额度接口的教育档位更具体，
+// 复用已有响应，不增加请求，也不从可用模型数或剩余额度推测套餐（#3698）。
+fn student_sku(value: &Value) -> Option<&str> {
+    ["access_type_sku", "sku", "copilot_plan"].iter()
+        .filter_map(|key| value.get(*key)?.as_str().map(str::trim))
+        .find(|sku| copilot_plan_label(sku, "") == "Copilot Student")
+}
+
+fn copilot_login_hash(auth: &Value) -> Option<[u8; 32]> {
+    let token = auth["github_token"].as_str().filter(|s| !s.is_empty())?;
+    Some(Sha256::digest(token.as_bytes()).into())
+}
+
+fn remember_copilot_plan(relay: &RelayProfile, auth: &Value, response: &Value) {
+    let Some(login) = copilot_login_hash(auth) else { return };
+    let student = student_sku(response).is_some();
+    if student || response["access_type_sku"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        super::quota::set_student_status(relay.credential_ref(), login, student);
+    }
+}
+
+fn effective_copilot_sku<'a>(relay: &RelayProfile, auth: &'a Value) -> &'a str {
+    let sku = auth["sku"].as_str().unwrap_or_default();
+    if !matches!(copilot_plan_label(sku, "").as_str(), "Copilot Business" | "Copilot Enterprise")
+        && copilot_login_hash(auth).is_some_and(|id| super::quota::confirmed_student(&relay.credential_ref(), id))
+    {
+        return "student";
+    }
+    sku
+}
+
 pub fn parse_copilot_token(value: &Value) -> anyhow::Result<CopilotToken> {
     let token = value
         .get("token")
@@ -629,24 +660,15 @@ pub fn parse_copilot_token(value: &Value) -> anyhow::Result<CopilotToken> {
         token,
         expires_at_ms: value.get("expires_at").and_then(Value::as_u64).unwrap_or(0) * 1000,
         api_base,
-        sku: value
-            .get("sku")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        sku: student_sku(value).or_else(|| value["sku"].as_str()).unwrap_or_default().trim().to_string(),
     })
 }
 
 /// Copilot 账号信息（含本月高级请求额度）：`api.github.com/copilot_internal/user`。
 pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
-    let github_token = account_kind(relay)
-        .and_then(|(_, value)| {
-            value
-                .get("github_token")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .filter(|token| !token.is_empty())
+    let (_, auth) = account_kind(relay).filter(|(kind, _)| kind == "copilot")
+        .context("Copilot 登录信息不完整，请重新登录")?;
+    let github_token = auth["github_token"].as_str().filter(|value| !value.is_empty())
         .context("Copilot 登录信息不完整，请重新登录")?;
     let mut request = http_client(relay_proxy(relay).as_deref())?
         .get(COPILOT_USER_URL)
@@ -662,7 +684,9 @@ pub async fn copilot_user(relay: &RelayProfile) -> anyhow::Result<Value> {
     if !response.status().is_success() {
         bail!("查询 Copilot 额度失败：HTTP {}", response.status().as_u16());
     }
-    Ok(response.json().await?)
+    let value = response.json::<Value>().await?;
+    remember_copilot_plan(relay, &auth, &value);
+    Ok(value)
 }
 
 /// `proxy`：所属供应商的代理设置，登录时传 None。
@@ -897,7 +921,7 @@ pub fn copilot_empty_models_error(
 pub fn copilot_token_sku(relay: &RelayProfile) -> String {
     account_kind(relay)
         .filter(|(kind, _)| kind == "copilot")
-        .and_then(|(_, value)| value.get("sku").and_then(Value::as_str).map(str::to_string))
+        .map(|(_, value)| effective_copilot_sku(relay, &value).to_string())
         .unwrap_or_default()
 }
 
@@ -2178,7 +2202,7 @@ pub fn account_plan(relay: &RelayProfile) -> String {
     };
     match kind.as_str() {
         "chatgpt-api" => with_plan("ChatGPT", &text("plan")),
-        "copilot" => copilot_plan_label(&text("sku"), &text("api_base")),
+        "copilot" => copilot_plan_label(effective_copilot_sku(relay, &value), &text("api_base")),
         "grok" => "SuperGrok".to_string(),
         _ => String::new(),
     }
@@ -2200,18 +2224,18 @@ fn with_plan(product: &str, plan: &str) -> String {
 
 /// Copilot 的 `sku` → 套餐名。旧账号没存 `sku` 时按 API 地址（individual / business / enterprise）推断。
 pub fn copilot_plan_label(sku: &str, api_base: &str) -> String {
-    let sku = sku.to_ascii_lowercase();
+    let sku = sku.trim().to_ascii_lowercase();
     let label = if sku.contains("enterprise") {
         "Copilot Enterprise"
     } else if sku.contains("business") {
         "Copilot Business"
-    } else if sku.contains("plus") {
-        "Copilot Pro+"
     } else if sku.contains("student") || sku.contains("educational") {
         "Copilot Student"
+    } else if sku.contains("plus") {
+        "Copilot Pro+"
     } else if sku.contains("free") {
         "Copilot Free"
-    } else if !sku.is_empty() {
+    } else if sku.ends_with("subscriber_quota") || sku.split(['_', '-']).any(|part| part == "pro") {
         "Copilot Pro"
     } else if api_base.contains(".enterprise.") {
         "Copilot Enterprise"
@@ -2313,6 +2337,8 @@ fn copilot_from_auth(relay: &RelayProfile, value: &Value) -> Option<RelayProfile
         .filter(|base| !base.is_empty())
         .unwrap_or(COPILOT_DEFAULT_API);
     let mut updated = relay.clone();
+    // 另一个并发请求可能已刷新套餐，读取的新凭据和套餐必须来自同一个快照。
+    updated.auth_contents = value.to_string();
     updated.api_key = token.to_string();
     updated.base_url = format!("{api_base}#");
     Some(updated)
@@ -2329,7 +2355,9 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     let store = crate::gateway::store::GatewayStore::default();
     if let Some(latest) = store.load().ok().and_then(|gateway| {
         gateway.credential(&relay.credential_ref())
-    }) && let Some((_, latest_value)) = account_kind(&latest)
+    }) && let Some((kind, latest_value)) = account_kind(&latest)
+        && kind == "copilot"
+        && copilot_login_hash(value).is_some_and(|login| copilot_login_hash(&latest_value) == Some(login))
         && let Some(ready) = copilot_from_auth(relay, &latest_value)
     {
         return Ok(ready);
@@ -2354,6 +2382,8 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
     updated.api_key = token.token.clone();
     updated.base_url = format!("{}#", token.api_base);
     persist_account_auth(&store, relay, "copilot", |stored| {
+        // 换票期间用户可能已切换此槽位的登录，不能用旧账号的结果覆盖它。
+        if stored.auth_contents != relay.auth_contents { return; }
         stored.auth_contents = updated.auth_contents.clone();
         stored.api_key = updated.api_key.clone();
         stored.base_url = updated.base_url.clone();
@@ -2519,6 +2549,32 @@ mod tests {
         assert_eq!(auth["tokens"]["refresh_token"], "new-rt");
         assert_eq!(auth["tokens"]["account_id"], "acc-1");
         assert_eq!(auth[GATEWAY_OWNED_MARKER], true, "标记保留");
+    }
+
+    #[test]
+    fn copilot_student_evidence_is_scoped_to_the_signed_in_account() {
+        let mut token = parse_copilot_token(&json!({
+            "token": "fixture", "sku": "subscriber", "access_type_sku": "free_educational_quota"
+        })).unwrap();
+        assert_eq!(copilot_plan_label(&token.sku, ""), "Copilot Student");
+        assert_eq!(copilot_plan_label("student_plus_quota", ""), "Copilot Student");
+        assert_eq!(copilot_plan_label("unknown_new_sku", ""), "Copilot");
+        token.sku = "monthly_subscriber_quota".into();
+        let mut relay = copilot_relay("fixture", "test-login-a", &token, &[]);
+        relay.id = "copilot-student-quota-fixture".into();
+        let old = relay.auth_contents.clone();
+        let auth: Value = serde_json::from_str(&old).unwrap();
+        let quota = json!({"access_type_sku":"free_educational_quota", "copilot_plan":"individual"});
+        remember_copilot_plan(&relay, &auth, &quota);
+        assert_eq!(account_plan(&relay), "Copilot Student");
+        assert_eq!(copilot_token_sku(&relay), "student");
+        assert_eq!(relay.auth_contents, old);
+        let mut switched = copilot_relay("other", "test-login-b", &token, &[]);
+        switched.id = relay.id.clone();
+        assert_eq!(account_plan(&switched), "Copilot Pro");
+        remember_copilot_plan(&relay, &auth, &json!({"access_type_sku":"monthly_subscriber_quota"}));
+        assert_eq!(account_plan(&relay), "Copilot Pro");
+        crate::gateway::quota::forget(&relay.id);
     }
 
     #[test]

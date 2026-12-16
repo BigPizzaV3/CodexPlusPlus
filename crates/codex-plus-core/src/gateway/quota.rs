@@ -57,6 +57,8 @@ pub struct ProviderQuota {
 struct QuotaCache {
     readings: HashMap<String, ProviderQuota>,
     accounts: HashMap<String, String>,
+    // 同一供应商可能换账号。只存本轮登录的摘要和观察时间，不保留令牌或用户信息。
+    copilot_students: HashMap<String, ([u8; 32], Instant)>,
 }
 
 fn cache() -> &'static Mutex<QuotaCache> {
@@ -69,6 +71,22 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+pub(super) fn set_student_status(reference: String, login: [u8; 32], student: bool) {
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if student {
+        cache.copilot_students.insert(reference, (login, Instant::now()));
+    } else if cache.copilot_students.get(&reference).is_some_and(|(key, _)| key == &login) {
+        cache.copilot_students.remove(&reference);
+    }
+}
+
+pub(super) fn confirmed_student(reference: &str, login: [u8; 32]) -> bool {
+    let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.copilot_students.get(reference).is_some_and(|(key, observed)| {
+        key == &login && observed.elapsed() < Duration::from_secs(900)
+    })
 }
 
 pub fn record(relay_id: &str, quota: ProviderQuota) {
@@ -185,6 +203,7 @@ pub fn best_remaining(relay: &RelayProfile) -> Option<f64> {
 pub fn forget(relay_id: &str) {
     let prefix = format!("{relay_id}{}", crate::settings::ACCOUNT_REF_SEPARATOR);
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.copilot_students.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
     cache.accounts.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
     cache.readings.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
 }
@@ -192,6 +211,7 @@ pub fn forget(relay_id: &str) {
 /// 只忘掉一个凭据（供应商本身或其中一个账号）的额度。
 pub fn forget_credential(credential: &str) {
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.copilot_students.remove(credential);
     cache.accounts.remove(credential);
     cache.readings.remove(credential);
 }
