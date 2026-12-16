@@ -4,6 +4,7 @@
  * 模型名三种写法：裸模型名（池里提供它的供应商依次尝试）、`<供应商 id>/<模型>`、`group/<组 id>`。
  */
 import { PRESETS, type ProviderPreset } from "./presets.ts";
+import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
 import { normalizeSubscriptionPolicy, type SubscriptionPolicy, type SubscriptionPolicyInput } from "./subscription-policy.ts";
 import { providerHeaderInputs, providerHeaderRows, providerHeadersValidationMessage, type ProviderHeaderRow, type ProviderHeaderView } from "./relay-headers.ts";
@@ -144,7 +145,7 @@ export type GatewayPoolEntry = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。旧版后端没有。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。旧版后端没有。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   /** 上游 Zstd 请求体压缩（#3578）：发往上游前以 Zstd 无损压缩 JSON 请求体。旧版后端没有。 */
   zstdRequestCompression?: boolean;
   /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。旧版后端没有。 */
@@ -266,6 +267,8 @@ export type ProviderPrice = {
 export type GroupMember = { model: string; weight: number };
 export type GatewayGroupEntry = {
   id: string;
+  /** 源组显式选中的接收端，不含源 Agent 自己。 */
+  sharedWith?: string[];
   name: string;
   disabled?: boolean;
   mode: GroupMode;
@@ -289,10 +292,28 @@ export type AgentGroupsView = {
   connected: boolean;
   /** 单独配置过；否则沿用共用的那份（第一次改时复制过来）。 */
   customized: boolean;
+  /** 接收到的组 id → 源 Agent。旧后端没有此字段。 */
+  sharedFrom?: Record<string, string>;
   groups: GatewayGroupEntry[];
   /** 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因。成员保留，只是不参与调用。 */
   unavailable: Record<string, string>;
 };
+
+export function groupShareConflict(
+  views: AgentGroupsView[], owner: string, id: string, name: string, targets: string[],
+): { agent: string; group: GatewayGroupEntry } | undefined {
+  for (const view of views) {
+    if (view.agent !== owner && !targets.includes(view.agent)) continue;
+    for (const group of view.groups) {
+      // 已经共享过去的这份允许原地改名。旧版复制出的同 ID 组仍算冲突。
+      if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+      if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+      if ((id && group.id.toLowerCase() === id.toLowerCase()) || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+        return { agent: view.name, group };
+      }
+    }
+  }
+}
 
 export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
   return (mode === "inOrder" || mode === "rotate") && members.length > 1;
@@ -1716,7 +1737,7 @@ export type ProviderDraft = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   /** 上游 Zstd 请求体压缩（#3578）。 */
   zstdRequestCompression?: boolean;
   /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。 */
@@ -1762,7 +1783,7 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-    imageCompress: entry.imageCompress === true,
+    imageCompress: entry.imageCompress ?? false,
     zstdRequestCompression: entry.zstdRequestCompression === true,
     disableToolSearch: entry.disableToolSearch === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
@@ -1787,7 +1808,7 @@ export function providerInput(draft: ProviderDraft) {
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-    imageCompress: draft.imageCompress === true,
+    imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
     zstdRequestCompression: draft.zstdRequestCompression === true,
     disableToolSearch: draft.disableToolSearch === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",

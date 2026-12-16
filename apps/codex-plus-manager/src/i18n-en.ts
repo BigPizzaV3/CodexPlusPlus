@@ -5,6 +5,20 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "按角色选择执行器": "Choose an agent by role",
+  "执行器不可用": "Agent unavailable",
+  "未点名的委派按指定角色选择已启用的 CLI，未设置的角色沿用默认子 Agent。点名和手动选择优先，按角色选择的任务需批准后才会启动。": "If no agent is named, the specified role selects an enabled CLI. Unassigned roles use the default subagent. Named and manual choices take priority. Tasks routed by role require approval before they start.",
+  "停用执行器": "Disable agent",
+  "请先保存角色执行器设置。": "Save your role assignments first.",
+  "该角色未配置执行器，请先配置或手动选择。": "This role has no assigned agent. Assign one or select an agent manually.",
+  "所选执行器未启用，请重新选择。": "The selected agent is disabled. Choose another agent.",
+  "请在任务记录中核对执行器和工作目录，批准后才会启动 CLI。": "Check the agent and working directory in the task details. The CLI will start only after approval.",
+  "提交审批": "Submit for approval",
+  "任务已提交，等待批准。": "Task submitted for approval.",
+  "角色映射": "Role assignment",
+  "角色执行器未设置或已变化，请刷新后重新确认": "The role assignment is missing or has changed. Refresh and confirm the agent again.",
+  "共享给其他 Agent": "Share with other agents",
+  "不选则仅当前 Agent 使用。源组的修改会同步给所选 Agent，各自跳过未接入或已关闭的供应商。": "Leave all unselected to keep this group private. Changes sync to the selected agents. Each agent skips providers that are disabled or unavailable to it.",
   "未识别到": "None identified",
   "报文已截断，无法确认工具列表": "Body truncated; tool list unavailable",
   "已停用，请在生图工具行启用": "Disabled. Enable it in the Image tools row.",
@@ -1826,6 +1840,10 @@ export const EN_PLAIN: Record<string, string> = {
   "移除请求里的托管生图工具（image_generation）": "Remove the hosted image tool (image_generation) from requests",
   "不发送 output.encrypted_content（上游不支持时开启）": "Do not send output.encrypted_content (enable when the upstream does not support it)",
   "大图压缩": "Compress large images",
+  "标准压缩": "Standard",
+  "智能历史压缩": "Smart history",
+  "标准压缩会将至少 256 KiB 的内联图片转为 JPEG，最长边 1600px。": "Standard compresses inline images of at least 256 KiB to JPEG with a maximum edge of 1600px.",
+  "工具图片累计达到 4 MiB 后，仅压缩较早的工具截图（至少 96 KiB，最长边 960px）。保留用户原图和最近两批工具图片，仅适用于 HTTP Responses。": "At 4 MiB of tool images, compress older screenshots of at least 96 KiB to a maximum edge of 960px. Keep user images and the latest two tool batches intact. HTTP Responses only.",
   "上游 Zstd 请求体压缩": "Upstream Zstd request body compression",
   "转发 HTTP JSON 请求体到上游前以 Zstd（Level 3）无损压缩并附带 Content-Encoding: zstd，可减少长上下文上传流量与耗时；仅对支持 Zstd 的上游（如 Sub2API）开启。遇上游返回 415 不支持时自动回退未压缩重发，不影响 SSE 流式响应与 WebSocket。": "Losslessly compress upstream HTTP JSON request bodies with Zstd (Level 3) and Content-Encoding: zstd to reduce upload traffic and latency for long contexts. Enable only for upstreams supporting Zstd (such as Sub2API). Automatically falls back to uncompressed JSON on HTTP 415; does not affect SSE streaming or WebSocket.",
   "专属压缩模型": "Provider compaction model",
@@ -5352,6 +5370,15 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "{0}执行器": "Agent for {0}",
+  "停用 {0} 会同时清除指向它的角色映射。继续吗？": "Disabling {0} will also remove its role assignments. Continue?",
+  "按角色配置 · {0}": "By role · {0}",
+  "来自 {0}": "From {0}",
+  "共享给 {0}": "Shared with {0}",
+  "到 {0} 编辑": "Edit in {0}",
+  "{0} 已有同名或同 ID 的组「{1}」(group/{2})。请改名、另建组或取消该选择。": "{0} already has a group with this name or ID, “{1}” (group/{2}). Rename it, create a new group, or deselect this agent.",
+  "删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。": "Delete the shared group “{0}”? {1} will also lose access, and models that reference it may become unavailable.",
+  "{0} 首次修改时会复制旧版共用组。其他 Agent 共享来的组仍跟随源组更新。": "{0} will copy legacy groups on its first edit. Groups shared by other agents will keep receiving updates from their source.",
   "工具声明 {0} 项 · 终端工具：{1}": "Tool declarations: {0} · Terminal tools: {1}",
   "[{0} 项]": "[{0} items]",
   "{{0} 键}": "{{0} keys}",

@@ -57,6 +57,9 @@ import {
   quotaEntries,
   quotaSupported,
   groupsForAgent,
+  groupShareConflict,
+  payloadForGroupEditor,
+  type AgentGroupsView,
   type GatewayAgentView,
   type GatewayPayload,
 } from "./gateway-model.ts";
@@ -135,6 +138,38 @@ test("按 Agent 读取模型组：Codex 独立组优先，共享组作为未单�
 
   assert.deepEqual(groupsForAgent(data, "codex").map((group) => group.id), ["codex-review"]);
   assert.deepEqual(groupsForAgent(data, "claude").map((group) => group.id), ["daily"]);
+});
+
+test("跨 Agent 共享只使用目标视图，不带入源端的供应商权限或专属组", () => {
+  const data = payload();
+  const shared = { ...data.groups[0], id: "team", name: "Team", sharedWith: ["claude"] };
+  const own = { ...data.groups[0], id: "mine", name: "Mine" };
+  data.gateway.bindings.claude = { ...blankBinding(), poolExclude: ["deepseek"] };
+  data.agentGroups = [
+    { agent: "codex", name: "Codex", connected: true, customized: true, groups: [shared, own], sharedFrom: {}, unavailable: {} },
+    { agent: "claude", name: "Claude", connected: true, customized: false, groups: [...data.groups, shared], sharedFrom: { team: "codex" }, unavailable: { "deepseek/deepseek-v4-flash": "未接入该 Agent" } },
+  ];
+  const editor = payloadForGroupEditor(data, "claude")!;
+  assert.deepEqual(editor.groups.map((group) => group.id), ["daily", "team"]);
+  assert.deepEqual(editor.pool.map((entry) => entry.id), ["glm", "bare"]);
+  assert.deepEqual(groupsForAgent(data, "grok").map((group) => group.id), ["daily"]);
+  assert.equal(shared.members.length, 2);
+});
+
+test("共享模型组校验区分已共享的自身、同名专属组和旧版同 ID 副本", () => {
+  const daily = payload().groups[0];
+  const views: AgentGroupsView[] = [
+    { agent: "codex", name: "Codex", connected: true, customized: true, groups: [daily], sharedFrom: {}, unavailable: {} },
+    { agent: "claude", name: "Claude", connected: true, customized: false, groups: [daily], sharedFrom: {}, unavailable: {} },
+  ];
+  assert.equal(groupShareConflict(views, "codex", "daily", "New name", ["claude"])?.agent, "Claude");
+  assert.equal(groupShareConflict(views, "codex", "", " DAILY ", ["claude"])?.agent, "Codex");
+  assert.equal(groupShareConflict(views, "codex", "daily", "Daily", []), undefined);
+  views[1].sharedFrom = { daily: "codex" };
+  views[1].groups = [{ ...daily, sharedWith: ["claude"] }, { ...daily, id: "solo", name: "Solo" }];
+  assert.equal(groupShareConflict(views, "codex", "daily", "Daily", ["claude"]), undefined);
+  assert.equal(groupShareConflict(views, "codex", "daily", " solo ", ["claude"])?.agent, "Claude");
+  assert.equal(groupShareConflict(views, "claude", "solo", "DAILY", [])?.agent, "Claude");
 });
 
 test("校验：池里要有能用的供应商，模型要能路由，窗口格式正确", () => {
@@ -551,6 +586,9 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], imageCompress: true }).imageCompress, true);
   assert.equal(providerInput({ ...editing, imageCompress: true }).imageCompress, true);
   assert.equal(providerInput({ ...editing, imageCompress: false }).imageCompress, false);
+  const smart = providerDraftFromEntry({ ...payload().pool[0], protocol: "responses", imageCompress: "history" });
+  assert.equal(providerInput(smart).imageCompress, "history");
+  assert.equal(providerInput({ ...smart, protocol: "chatCompletions" }).imageCompress, false);
   // #3578：上游 Zstd 请求体压缩开关从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], zstdRequestCompression: true }).zstdRequestCompression, true);
   assert.equal(providerInput({ ...editing, zstdRequestCompression: true }).zstdRequestCompression, true);

@@ -232,6 +232,41 @@ function groupEditor() {
   return { ui, settings, editor };
 }
 
+test("模型组编辑器默认专属，勾选客户端后提示同名冲突，只提交已选客户端", async () => {
+  const data = payload();
+  const saved: string[][] = [];
+  data.agentGroups = [
+    { agent: "codex", name: "Codex", connected: true, customized: false, sharedFrom: {}, groups: [], unavailable: {} },
+    { agent: "claude", name: "Claude", connected: true, customized: true, sharedFrom: {}, groups: [
+      { id: "daily", name: "Daily", mode: "inOrder", members: [{ model: "gpt-5.5", weight: 1 }] },
+    ], unavailable: {} },
+    { agent: "grok", name: "Grok", connected: false, customized: false, sharedFrom: {}, groups: [], unavailable: {} },
+  ];
+  const ui = gatewayUI(async (command, args) => {
+    assert.equal(command, "save_gateway_group");
+    assert.equal(args.agent, "codex");
+    saved.push(args.group.sharedWith);
+    return { status: "ok", message: "", ...data };
+  });
+  ui.publishGatewayPayload(data);
+  const page = ui.mount(ui.GatewayPage, { tab: "routing", notify: () => {} })();
+  const settings = ui.mount(ui.mount(find(page, p => p.view === "settings"))());
+  action(settings(), "新建组").onClick();
+  const editor = ui.mount(find(settings(), p => p.onSave));
+  find(editor(), p => p.autoFocus).props.onChange({ currentTarget: { value: "Daily" } });
+  find(editor(), p => p.onAdd && p.members).props.onAdd(["gpt-5.5"]);
+  assert.equal(action(editor(), "Claude")["aria-pressed"], false);
+  action(editor(), "Claude").onClick();
+  assert.match(text(editor()), /Claude 已有同名或同 ID/);
+  assert.equal(find(editor(), p => p.type === "submit").props.disabled, true);
+  action(editor(), "Grok").onClick();
+  action(editor(), "Claude").onClick();
+  assert.equal(find(editor(), p => p.type === "submit").props.disabled, false);
+  find(editor(), p => p.onSubmit).props.onSubmit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(saved, [["grok"]]);
+});
+
 test("权重输入编辑时保留原文，失焦时回退到有效值并规范为正整数", () => {
   const { editor } = groupEditor();
   action(editor(), "按权重").onClick();

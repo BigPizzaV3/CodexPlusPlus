@@ -27,7 +27,7 @@ use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, DefaultModelSelection, GROUP_MODEL_PREFIX, GatewayGroup,
     GatewayProvider, GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky, MemoryTarget, ProviderPrice,
-    ProviderPriceArchive, new_client_token,
+    ProviderPriceArchive, group_owner, new_client_token,
 };
 use crate::settings::{
     BackendSettings, RelayApiKey, RelayMode, RelayProfile, RelayProtocol, SettingsStore,
@@ -4227,7 +4227,7 @@ pub struct ProviderInput {
     pub strip_responses_output_encrypted_content: Option<bool>,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不传表示不改（编辑时保留原来的）。
     #[serde(default)]
-    pub image_compress: Option<bool>,
+    pub image_compress: Option<crate::settings::ImageCompression>,
     /// 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前用 Zstd Level 3 压缩；不传表示不改。
     #[serde(default)]
     pub zstd_request_compression: Option<bool>,
@@ -4310,7 +4310,7 @@ fn build_relay(
     relay.strip_responses_output_encrypted_content = input
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
-    relay.image_compress = input.image_compress.unwrap_or(false);
+    relay.image_compress = input.image_compress.unwrap_or_default();
     relay.zstd_request_compression = input.zstd_request_compression.unwrap_or(false);
     relay.compaction_model = input
         .compaction_model
@@ -5336,6 +5336,9 @@ pub fn reorder_providers(store: &GatewayStore, ids: &[String]) -> anyhow::Result
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupInput {
+    /// 省略时保留共享范围；显式空列表取消共享。
+    #[serde(default)]
+    pub shared_with: Option<Vec<String>>,
     #[serde(default)]
     pub id: String,
     pub name: String,
@@ -5522,6 +5525,71 @@ pub fn set_group_enabled_for(
     Ok(gateway)
 }
 
+/// 只允许选择实际支持的客户端，内部绑定归到界面上的同一个 Agent。
+fn group_share_targets(owner: Option<&str>, targets: &[String]) -> anyhow::Result<Vec<String>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let supported = |id: &str| matches!(id, "codex" | "claude" | "grok") || agents::spec(id).is_some();
+    let Some(owner) = owner.filter(|id| supported(id)) else {
+        bail!("请先选择模型组所属的 Agent");
+    };
+    let mut result = Vec::new();
+    for target in targets {
+        let target = group_owner(target.trim());
+        if target == owner {
+            continue;
+        }
+        if !supported(target) {
+            bail!("不支持共享到该 Agent：{target}");
+        }
+        if !result.iter().any(|id| id == target) {
+            result.push(target.to_string());
+        }
+    }
+    Ok(result)
+}
+
+/// 在同一个 store.update 里检查源端和所有接收端。只排除正在编辑的那一份，
+/// 从旧版共用组复制来的同 ID 组仍是不同的组，不能静默覆盖。
+fn validate_group_sharing(
+    gateway: &GatewaySettings,
+    owner: Option<&str>,
+    group: &GatewayGroup,
+) -> anyhow::Result<()> {
+    let check = |target: &str, other: &GatewayGroup| -> anyhow::Result<()> {
+        if group.conflicts_with(other) {
+            bail!("{target} 已有同名或同 ID 的模型组「{}」(group/{})，请先解决冲突", other.name, other.id);
+        }
+        Ok(())
+    };
+    if let Some(owner) = owner {
+        for (_, incoming) in gateway.incoming_groups(owner) {
+            check(owner, incoming)?;
+        }
+        for target in &group.shared_with {
+            for other in gateway.agent_groups.get(target).unwrap_or(&gateway.groups) {
+                check(target, other)?;
+            }
+            for (source, other) in gateway.incoming_groups(target) {
+                if source != owner || other.id != group.id {
+                    check(target, other)?;
+                }
+            }
+        }
+    } else {
+        // 旧入口仍可修改 groups，只影响没有自定义配置的接收端。
+        for other in gateway.agent_groups.values().flatten() {
+            for target in &other.shared_with {
+                if !gateway.has_own_groups(target) {
+                    check(target, other)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn save_group_in(
     gateway: &mut GatewaySettings,
     agent: Option<&str>,
@@ -5553,10 +5621,16 @@ fn save_group_in(
     if members.is_empty() {
         bail!("模型组至少要有一个成员");
     }
-    let groups = gateway.groups_mut_for(agent);
+    let owner = agent.map(str::trim).filter(|id| !id.is_empty()).map(group_owner);
+    let groups = owner.and_then(|id| gateway.agent_groups.get(id)).unwrap_or(&gateway.groups);
     let existing = groups.iter().find(|known| known.id == id);
+    let shared_with = match &input.shared_with {
+        Some(targets) => group_share_targets(owner, targets)?,
+        None => existing.map(|group| group.shared_with.clone()).unwrap_or_default(),
+    };
     let mut group = GatewayGroup {
         id: id.clone(),
+        shared_with,
         name: name.to_string(),
         disabled: input
             .disabled
@@ -5577,6 +5651,14 @@ fn save_group_in(
     if group.image_input_model.eq_ignore_ascii_case(&own) {
         bail!("图像输入模型不能是这个组自己");
     }
+    validate_group_sharing(gateway, owner, &group)?;
+    if let Some(other) = groups.iter().find(|other| {
+        other.id != id && (!other.shared_with.is_empty() || !group.shared_with.is_empty())
+            && group.conflicts_with(other)
+    }) {
+        bail!("已有同名或同 ID 的模型组「{}」(group/{})，请先解决冲突", other.name, other.id);
+    }
+    let groups = gateway.groups_mut_for(owner);
     match groups.iter_mut().find(|known| known.id == id) {
         Some(existing) => {
             // 更新版本写的未知字段跟着原来的组走。
@@ -6448,7 +6530,8 @@ mod tests {
         let gateway = store.load().unwrap();
         // 搬的是 Codex 的聚合供应商：建成 Codex 自己的模型组（#2972）。
         let id = outcome.group.as_deref().unwrap();
-        let group = gateway.groups_for("codex").iter().find(|group| group.id == id).unwrap();
+        let groups = gateway.groups_for("codex");
+        let group = groups.iter().find(|group| group.id == id).unwrap();
         assert_eq!(group.members.len(), 2, "出错的成员之外照常建组");
         assert!(gateway.shared_groups().is_empty(), "不进共用的那份");
         assert_eq!(gateway.providers.len(), 2);

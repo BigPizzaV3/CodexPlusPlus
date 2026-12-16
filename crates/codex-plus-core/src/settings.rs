@@ -51,6 +51,21 @@ fn is_zero_u64(value: &u64) -> bool {
 /// Claude Desktop 完整功能模式的设置：类型定义在 claude-local（与 ClaudeMom 共用），这里只是重新导出。
 pub use claude_local::ClaudeLocalSettings;
 
+/// 沿用 imageCompress 的布尔格式，只有智能历史压缩写入字符串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ImageCompression {
+    #[serde(rename = "history")]
+    History,
+    #[serde(untagged)]
+    Standard(bool),
+}
+
+impl Default for ImageCompression {
+    fn default() -> Self {
+        Self::Standard(false)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayProfile {
@@ -144,10 +159,9 @@ pub struct RelayProfile {
     pub vlm_model: String,
     #[serde(rename = "vlmBaseUrl", default)]
     pub vlm_base_url: String,
-    /// 大图压缩开关：开启后，超过阈值（256KB）的 base64 图片会缩放并转 JPEG 再发往上游，
-    /// 避免撑爆上游请求体上限（413）。默认关闭，行为与旧版一致。
+    /// 图片压缩策略，默认关闭。
     #[serde(rename = "imageCompress", default)]
-    pub image_compress: bool,
+    pub image_compress: ImageCompression,
     /// 上游 Zstd 请求体压缩开关（#3578）：开启后，发往上游的 HTTP JSON 请求体先用 Zstd（Level 3）无损压缩
     /// 并附带 `Content-Encoding: zstd`。默认关闭，为 false 时不写出以保持既有导出兼容。
     #[serde(
@@ -505,7 +519,7 @@ impl Default for RelayProfile {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
-            image_compress: false,
+            image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
             user_agent: String::new(),
@@ -718,20 +732,24 @@ impl RelayProfile {
             && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
     }
 
-    /// 是否在转发前压缩过大的 base64 图片；只对经本地代理转发的第三方上游生效
-    /// （官方登录、聚合模式不在此处理）。压缩在图片处理为 send-as-is 时进行。
+    /// 已在网关内的官方请求可按成员压缩，纯官方直连不能因此改走本机代理。
+    pub fn compression_requires_proxy(&self) -> bool {
+        (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+            && (self.compresses_large_images() || self.compresses_zstd_request_body())
+    }
+
+    /// 按实际转发的成员配置判断，聚合入口不重复处理。
     pub fn compresses_large_images(&self) -> bool {
-        self.image_compress
-            && self.relay_mode != RelayMode::Aggregate
-            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+        self.relay_mode != RelayMode::Aggregate && match self.image_compress {
+            ImageCompression::Standard(enabled) => enabled,
+            ImageCompression::History => self.protocol == RelayProtocol::Responses,
+        }
     }
 
     /// 是否在转发给上游前以 Zstd（Level 3）无损压缩 HTTP JSON 请求体（#3578）；
-    /// 默认关闭，仅对经本地代理/网关发往第三方上游的 HTTP 请求生效。
+    /// 默认关闭，官方登录和第三方上游按各自开关处理。
     pub fn compresses_zstd_request_body(&self) -> bool {
-        self.zstd_request_compression
-            && self.relay_mode != RelayMode::Aggregate
-            && (self.relay_mode != RelayMode::Official || self.official_mix_api_key)
+        self.zstd_request_compression && self.relay_mode != RelayMode::Aggregate
     }
 
     pub fn has_model_routes(&self) -> bool {
@@ -2254,7 +2272,7 @@ impl BackendSettings {
                 vlm_api_key: String::new(),
                 vlm_model: String::new(),
                 vlm_base_url: String::new(),
-                image_compress: false,
+                image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
                 user_agent: String::new(),
@@ -2338,7 +2356,7 @@ impl BackendSettings {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
-            image_compress: false,
+            image_compress: Default::default(),
             zstd_request_compression: false,
             compaction_model: String::new(),
             user_agent: String::new(),
@@ -2432,8 +2450,7 @@ impl BackendSettings {
             || self.active_relay_profile().enables_pure_api_image_generation()
             || self.active_relay_profile().strips_responses_image_detail()
             || self.active_relay_profile().strips_responses_output_encrypted_content()
-            || self.active_relay_profile().compresses_large_images()
-            || self.active_relay_profile().compresses_zstd_request_body()
+            || self.active_relay_profile().compression_requires_proxy()
     }
 
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
@@ -7792,6 +7809,33 @@ experimental_bearer_token = "sk-existing""#
             assert_eq!(profile.web_search_history_compat_enabled(), expected);
         }
     }
+    #[test]
+    fn compression_modes_roundtrip_and_honor_provider_switches() {
+        use super::ImageCompression;
+        for mode in [serde_json::json!(false), serde_json::json!(true), serde_json::json!("history")] {
+            let mut relay = super::RelayProfile::default();
+            relay.protocol = super::RelayProtocol::Responses;
+            relay.image_compress = serde_json::from_value(mode.clone()).unwrap();
+            assert_eq!(serde_json::to_value(relay.image_compress).unwrap(), mode);
+            for transport in [super::RelayMode::Official, super::RelayMode::PureApi] {
+                relay.relay_mode = transport;
+                assert_eq!(relay.compresses_large_images(), mode != false);
+                relay.zstd_request_compression = false;
+                assert!(!relay.compresses_zstd_request_body());
+                relay.zstd_request_compression = true;
+                assert!(relay.compresses_zstd_request_body());
+                relay.official_mix_api_key = false;
+                assert_eq!(relay.compression_requires_proxy(), transport != super::RelayMode::Official);
+                relay.official_mix_api_key = true;
+                assert!(relay.compression_requires_proxy());
+            }
+            relay.relay_mode = super::RelayMode::Aggregate;
+            assert!(!relay.compresses_large_images());
+            assert!(!relay.compresses_zstd_request_body());
+        }
+        assert_eq!(super::RelayProfile::default().image_compress, ImageCompression::Standard(false));
+    }
+
     #[test]
     fn pure_api_image_generation_is_default_off_and_only_for_pure_api() {
         let legacy = serde_json::to_value(RelayProfile::default()).unwrap();

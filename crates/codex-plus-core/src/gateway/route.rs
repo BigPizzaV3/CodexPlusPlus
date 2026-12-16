@@ -190,6 +190,7 @@ fn build_auto_group(
     Some(GatewayGroup {
         id: format!("{AUTO_GROUP_PREFIX}{key}"),
         name: model.to_string(),
+        shared_with: Vec::new(),
         disabled: false,
         mode: settings.mode,
         sticky: settings.sticky,
@@ -331,6 +332,7 @@ pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
         groups.push(GatewayGroup {
             id: format!("{AUTO_GROUP_PREFIX}{key}"),
             name: model,
+            shared_with: Vec::new(),
             disabled: false,
             mode: settings.mode,
             sticky: settings.sticky,

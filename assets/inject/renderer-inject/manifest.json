@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3133
+      "lines": 3150
     },
     {
       "name": "01-registry.js",
@@ -23,7 +23,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4304
+      "lines": 4334
     },
     {
       "name": "20-menu.js",
@@ -83,7 +83,7 @@
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 3883
+      "lines": 3901
     },
     {
       "name": "43-provider-page.js",
@@ -263,7 +263,7 @@
     {
       "name": "96-daily-ui.js",
       "description": "新任务偏好、侧栏显示项目与消息书签",
-      "lines": 456
+      "lines": 799
     },
     {
       "name": "96-dream-skin-page.js",

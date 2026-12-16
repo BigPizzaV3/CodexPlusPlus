@@ -144,7 +144,7 @@ export function ProviderFormDialog({
     Number(draft.stripImageGenerationTool === true)
     + Number(draft.stripResponsesImageDetail === true)
     + Number(draft.stripResponsesOutputEncryptedContent === true)
-    + Number(draft.imageCompress === true)
+    + Number(Boolean(draft.imageCompress))
     + Number(draft.zstdRequestCompression === true)
     + Number(draft.disableToolSearch === true)
     + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2")

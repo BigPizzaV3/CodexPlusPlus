@@ -192,7 +192,7 @@ fn edits_for_one_agent_do_not_touch_others() {
     set_group_enabled_for(&store, Some("claude"), "own-shared", false).unwrap();
 
     let gateway = store.load().unwrap();
-    assert_eq!(member_ids(gateway.groups_for("claude"), &id), ["own-b/own-m", "own-a/own-m"]);
+    assert_eq!(member_ids(&gateway.groups_for("claude"), &id), ["own-b/own-m", "own-a/own-m"]);
     assert!(gateway.groups_for("claude").iter().any(|group| group.id == "own-shared" && group.disabled));
     assert!(gateway.groups_for("codex").iter().any(|group| group.id == "own-shared" && !group.disabled));
     assert!(gateway.groups_for("codex").iter().all(|group| group.id != id));
@@ -286,8 +286,8 @@ fn unavailable_members_stay_but_never_route_and_removed_providers_are_dropped() 
     // 删 na-a：共用的那份和 Codex 自己的都去掉它的成员。
     let (_temp, store) = store_with(&restored);
     let removed = apply::delete_provider(&store, "na-a").unwrap();
-    assert_eq!(member_ids(removed.groups_for("claude"), "na-group"), ["na-b/na-m", "na-c/na-solo"]);
-    assert_eq!(member_ids(removed.groups_for("codex"), "na-group"), ["na-b/na-m", "na-c/na-solo"]);
+    assert_eq!(member_ids(&removed.groups_for("claude"), "na-group"), ["na-b/na-m", "na-c/na-solo"]);
+    assert_eq!(member_ids(&removed.groups_for("codex"), "na-group"), ["na-b/na-m", "na-c/na-solo"]);
     let value = disk(&store);
     assert_eq!(value["groups"][0]["members"].as_array().unwrap().len(), 2);
     assert_eq!(value["agentGroups"]["codex"][0]["members"].as_array().unwrap().len(), 2);
@@ -313,4 +313,114 @@ fn scoped_settings_cannot_be_saved() {
     // Claude Desktop 完整功能模式的内部绑定和 Claude Desktop 共用一份。
     gateway.agent_groups.insert("claude-desktop".into(), vec![group("sc-desktop", &["z"])]);
     assert_eq!(gateway.groups_for("claude-desktop-local")[0].id, "sc-desktop");
+}
+
+
+#[test]
+fn selected_agents_follow_one_source_without_copying_received_groups() {
+    let mut gateway = GatewaySettings::default();
+    gateway.groups = vec![group("legacy", &["old"])];
+    gateway.agent_groups.insert("claude".into(), vec![group("private", &["x"])]);
+    let (_temp, store) = store_with(&gateway);
+    let mut input = GroupInput {
+        name: "Team".into(),
+        members: vec![member("first"), member("second")],
+        shared_with: Some(vec!["claude".into(), "claude-desktop-local".into(), "claude".into()]),
+        ..GroupInput::default()
+    };
+    let (gateway, id) = save_group_for(&store, Some("codex"), &input).unwrap();
+    assert_eq!(disk(&store)["agentGroups"]["codex"][1]["sharedWith"], json!(["claude", "claude-desktop"]));
+    assert_eq!(gateway.groups_for("claude")[0].id, "private");
+    assert_eq!(gateway.groups_for("claude")[1].id, id);
+    assert_eq!(gateway.groups_for("grok").len(), 1);
+    assert_eq!(gateway.groups_for("claude-desktop-local")[1].id, id);
+    assert!(!gateway.has_own_groups("claude-desktop"));
+    let scoped = gateway.for_agent(&ToolId::Claude);
+    assert_eq!(scoped.for_agent(&ToolId::Grok).groups, gateway.groups);
+    assert_eq!(scoped.for_agent(&ToolId::Codex).groups.len(), 2);
+    set_group_enabled_for(&store, Some("claude-desktop"), "legacy", false).unwrap();
+    assert_eq!(disk(&store)["agentGroups"]["claude-desktop"].as_array().unwrap().len(), 1);
+    assert!(set_group_enabled_for(&store, Some("claude"), &id, false).is_err());
+    assert!(delete_group_for(&store, Some("claude"), &id).is_err());
+    input.id = id.clone();
+    input.name = "Team renamed".into();
+    input.shared_with = None;
+    assert!(save_group_for(&store, Some("claude"), &input).is_err());
+    save_group_for(&store, Some("codex"), &input).unwrap();
+    reorder_group_members_for(&store, Some("codex"), &id, &["second".into(), "first".into()]).unwrap();
+    let updated = set_group_enabled_for(&store, Some("codex"), &id, false).unwrap();
+    for agent in ["codex", "claude", "claude-desktop"] {
+        let groups = updated.groups_for(agent);
+        assert_eq!(groups[1].name, "Team renamed");
+        assert!(groups[1].disabled);
+        assert_eq!(member_ids(&groups, &id), ["second", "first"]);
+    }
+    input.shared_with = Some(vec![]);
+    let (private, _) = save_group_for(&store, Some("codex"), &input).unwrap();
+    assert_eq!(private.groups_for("claude").len(), 1);
+    assert_eq!(private.groups_for("codex").len(), 2);
+    assert!(disk(&store)["agentGroups"]["codex"][1].get("sharedWith").is_none());
+    input.shared_with = Some(vec!["claude".into()]);
+    save_group_for(&store, Some("codex"), &input).unwrap();
+    let deleted = delete_group_for(&store, Some("codex"), &id).unwrap();
+    assert_eq!(deleted.groups_for("claude").as_ref(), &[group("private", &["x"])]);
+    assert_eq!(deleted.groups, gateway.groups);
+}
+
+#[test]
+fn sharing_conflicts_are_atomic_in_both_directions() {
+    let mut gateway = GatewaySettings::default();
+    gateway.groups = vec![group("legacy", &["x"])];
+    gateway.agent_groups.insert("claude".into(), vec![group("daily", &["x"])]);
+    let (_temp, store) = store_with(&gateway);
+    let before = disk(&store);
+    let mut input = GroupInput {
+        name: " DAILY ".into(),
+        members: vec![member("other")],
+        shared_with: Some(vec!["grok".into(), "claude".into()]),
+        ..GroupInput::default()
+    };
+    assert!(save_group_for(&store, Some("codex"), &input).is_err());
+    input.id = "legacy".into();
+    input.name = "renamed".into();
+    assert!(save_group_for(&store, Some("codex"), &input).is_err());
+    assert_eq!(before, disk(&store));
+    input.id.clear();
+    save_group_for(&store, Some("codex"), &input).unwrap();
+    let saved = disk(&store);
+    input.shared_with = Some(vec!["claude".into()]);
+    assert!(save_group_for(&store, Some("claude-desktop"), &input).is_err());
+    input.shared_with = None;
+    assert!(save_group_for(&store, Some("claude"), &input).is_err());
+    assert_eq!(saved, disk(&store));
+}
+
+#[test]
+fn shared_groups_route_only_through_the_receiving_agents_pool() {
+    let mut gateway = GatewaySettings::default();
+    gateway.providers = vec![provider("share-a", &["a"]), provider("share-b", &["b"]), provider("share-c", &["c"])];
+    gateway.providers[2].enabled = false;
+    gateway.bindings.insert("codex".into(), binding("group/team-pool"));
+    let mut claude = binding("group/team-pool");
+    claude.pool_exclude = vec!["share-a".into()];
+    gateway.bindings.insert("claude".into(), claude);
+    let (_temp, store) = store_with(&gateway);
+    let (shared, _) = save_group_for(&store, Some("codex"), &GroupInput {
+        name: "team-pool".into(),
+        members: vec![member("share-a/a"), member("share-a/*"), member("share-c/c"), member("share-b/b")],
+        shared_with: Some(vec!["claude".into()]),
+        image_input_model: Some("share-a/a".into()),
+        ..GroupInput::default()
+    }).unwrap();
+    assert_eq!(shared.bindings, gateway.bindings);
+    let plan = route::resolve_plan(&shared, &ToolId::Claude, "group/team-pool", None).unwrap();
+    assert_eq!(plan.group_id.as_deref(), Some("team-pool"));
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].relay.id, "share-b");
+    let image = json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}]});
+    assert!(route::resolve_plan_for_request(&shared, &ToolId::Claude, "group/team-pool", None, &image).is_err());
+    let plan = route::resolve_plan_for_request(&shared, &ToolId::Codex, "group/team-pool", None, &image).unwrap();
+    assert_eq!(plan.candidates[0].relay.id, "share-a");
+    assert_eq!(shared.groups_for("claude")[0].members.len(), 4);
+    assert!(!shared.has_own_groups("claude"));
 }

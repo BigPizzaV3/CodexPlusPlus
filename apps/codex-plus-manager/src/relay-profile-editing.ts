@@ -4,6 +4,7 @@
  * 不能依赖 React 或 Tauri（注入页由 scripts/assemble-provider-editing.mjs 打包，i18n 换成中文直出）。
  */
 
+import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
 import type {
   AggregateMode,
   AggregateRelayProfile,
@@ -1558,7 +1559,7 @@ export function normalizeRelayProfile(profile: RelayProfile, defaultContextSelec
     stripImageGenerationTool: profile.stripImageGenerationTool === true,
     stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
-    imageCompress: profile.imageCompress === true,
+    imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
     zstdRequestCompression: profile.zstdRequestCompression === true,
     compactionModel: profile.compactionModel?.trim() || "",
     disableToolSearch: profile.disableToolSearch === true,

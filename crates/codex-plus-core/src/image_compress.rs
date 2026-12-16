@@ -21,7 +21,11 @@ pub const IMAGE_COMPRESS_MAX_DIMENSION: u32 = 1600;
 /// JPEG 质量（1-100）。
 pub const IMAGE_COMPRESS_JPEG_QUALITY: u8 = 60;
 /// 压缩缓存容量（张）。每项存的是压缩后的 data URL（几百 KB 级）。
-const CACHE_CAPACITY: usize = 64;
+const CACHE_CAPACITY: usize = 256;
+// 历史截图单独使用较小的预览图，避免与供应商的大图压缩共用同一缓存项。
+const HISTORY_MAX_DIMENSION: u32 = 960;
+const HISTORY_MIN_BYTES: usize = 96 * 1024;
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// 单张图的压缩超时；超时原样放行，且属于瞬态情况、不写负缓存。
 const IMAGE_COMPRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -34,6 +38,7 @@ static CACHE: LazyLock<Mutex<CompressCache>> =
 struct CompressCache {
     map: HashMap<String, Option<String>>,
     order: VecDeque<String>,
+    bytes: usize,
 }
 
 impl CompressCache {
@@ -42,12 +47,17 @@ impl CompressCache {
     }
 
     fn insert(&mut self, key: String, value: Option<String>) {
-        if self.map.insert(key.clone(), value).is_none() {
-            self.order.push_back(key);
+        if self.map.contains_key(&key) {
+            return;
         }
-        while self.order.len() > CACHE_CAPACITY {
+        self.bytes += value.as_ref().map_or(0, String::len);
+        self.map.insert(key.clone(), value);
+        self.order.push_back(key);
+        while self.order.len() > CACHE_CAPACITY || self.bytes > CACHE_BYTES {
             if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
+                if let Some(Some(old)) = self.map.remove(&oldest) {
+                    self.bytes -= old.len();
+                }
             }
         }
     }
@@ -74,50 +84,98 @@ pub async fn compress_image_data_urls(messages: &mut [Value]) -> usize {
         let mut path = vec![PathSeg::Index(index)];
         collect_targets(message, &mut path, &mut targets);
     }
-    if targets.is_empty() {
-        return 0;
-    }
+    compress_targets(messages, targets, IMAGE_COMPRESS_MAX_DIMENSION).await.0
+}
 
-    let mut writes: Vec<(Vec<PathSeg>, String)> = Vec::new();
-    for (path, url) in targets {
-        let key = cache_key(&url);
-        let cached = cache_lock().get(&key);
-        let compressed = match cached {
-            Some(value) => value,
-            None => {
-                let source = url.clone();
-                match tokio::time::timeout(
-                    IMAGE_COMPRESS_TIMEOUT,
-                    tokio::task::spawn_blocking(move || compress_data_url(&source)),
-                )
-                .await
-                {
-                    Ok(joined) => {
-                        let value = joined.ok().flatten();
-                        cache_lock().insert(key, value.clone());
-                        value
-                    }
-                    // 超时是瞬态情况（机器忙）：原样放行，不写负缓存，下次请求重试。
-                    Err(_) => None,
-                }
-            }
+/// 只处理 Responses 工具输出。最近两批可能仍在进行视觉核对，整批保留原图。
+pub(crate) async fn compress_tool_history(input: &mut [Value]) -> (usize, usize) {
+    let mut bytes = 0;
+    let mut batches = 0;
+    let mut targets = Vec::new();
+    for (index, item) in input.iter().enumerate().rev() {
+        if !matches!(item.get("type").and_then(Value::as_str),
+            Some("function_call_output" | "custom_tool_call_output")) {
+            continue;
+        }
+        let Some(parts) = item.get("output").and_then(Value::as_array) else {
+            continue;
         };
-        // 只在结果确实更小时才替换；个别图（高熵纹理）转 JPEG 后可能不降反升。
-        if let Some(compressed) = compressed
-            && compressed.len() < url.len()
-        {
+        let mut has_image = false;
+        for (part_index, part) in parts.iter().enumerate() {
+            if part.get("type").and_then(Value::as_str) != Some("input_image") {
+                continue;
+            }
+            let Some(url) = part.get("image_url").and_then(Value::as_str) else {
+                continue;
+            };
+            has_image = true;
+            bytes += url.len();
+            if batches >= 2 && url.len() >= HISTORY_MIN_BYTES && supported_image_url(url) {
+                targets.push((index, part_index, url));
+            }
+        }
+        batches += usize::from(has_image);
+    }
+    if bytes < 4 * 1024 * 1024 {
+        return (0, 0);
+    }
+    let targets = targets.into_iter().map(|(index, part_index, url)| {
+        let path = vec![
+            PathSeg::Index(index), PathSeg::Key("output".into()),
+            PathSeg::Index(part_index), PathSeg::Key("image_url".into()),
+        ];
+        (path, url.to_owned())
+    }).collect();
+    compress_targets(input, targets, HISTORY_MAX_DIMENSION).await
+}
+
+async fn compress_targets(
+    messages: &mut [Value],
+    targets: Vec<(Vec<PathSeg>, String)>,
+    max_dimension: u32,
+) -> (usize, usize) {
+    let mut writes: Vec<(Vec<PathSeg>, String)> = Vec::new();
+    // 先取出本轮所有命中项再写入，避免历史长度超过容量时逐张驱逐下一张图。
+    let mut misses = Vec::new();
+    for (path, url) in targets {
+        let key = format!("{max_dimension}:{}", cache_key(&url));
+        match cache_lock().get(&key) {
+            Some(Some(compressed)) => writes.push((path, compressed)),
+            Some(None) => {}
+            None => misses.push((path, key, url)),
+        }
+    }
+    for (path, key, url) in misses {
+        let cached = cache_lock().get(&key);
+        let value = if let Some(hit) = cached {
+            hit
+        } else {
+            let Ok(Ok(value)) = tokio::time::timeout(
+                IMAGE_COMPRESS_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    compress_to_size(&url, max_dimension).filter(|out| out.len() < url.len())
+                }),
+            ).await else {
+                continue;
+            };
+            cache_lock().insert(key, value.clone());
+            value
+        };
+        if let Some(compressed) = value {
             writes.push((path, compressed));
         }
     }
 
     let mut replaced = 0;
+    let mut saved = 0;
     for (path, compressed) in writes {
         if let Some(Value::String(text)) = value_at_path_mut(messages, &path) {
+            saved += text.len() - compressed.len();
             *text = compressed;
             replaced += 1;
         }
     }
-    replaced
+    (replaced, saved)
 }
 
 /// 递归收集 image_url 子树里的 base64 图片 data URL（路径 + 原串）。
@@ -178,9 +236,10 @@ fn collect_image_url_targets(
 
 /// 是否为可能可压缩的 base64 图片 data URL（超过阈值、支持的格式）。
 fn is_compressible(url: &str) -> bool {
-    if url.len() < IMAGE_COMPRESS_MIN_BYTES {
-        return false;
-    }
+    url.len() >= IMAGE_COMPRESS_MIN_BYTES && supported_image_url(url)
+}
+
+fn supported_image_url(url: &str) -> bool {
     let Some((meta, _)) = url.split_once(";base64,") else {
         return false;
     };
@@ -212,6 +271,10 @@ fn cache_key(url: &str) -> String {
 
 /// 压缩单张 data URL（在阻塞线程池里执行）；失败返回 None（原样放行）。
 pub(crate) fn compress_data_url(url: &str) -> Option<String> {
+    compress_to_size(url, IMAGE_COMPRESS_MAX_DIMENSION)
+}
+
+fn compress_to_size(url: &str, max_dimension: u32) -> Option<String> {
     let (meta, payload) = url.split_once(";base64,")?;
     let format = meta.strip_prefix("data:image/")?;
     if !matches!(format, "png" | "jpeg" | "jpg") {
@@ -229,11 +292,15 @@ pub(crate) fn compress_data_url(url: &str) -> Option<String> {
     if width == 0 || height == 0 {
         return None;
     }
-    if width.max(height) > IMAGE_COMPRESS_MAX_DIMENSION {
+    if width.max(height) > max_dimension {
         image = image.resize(
-            IMAGE_COMPRESS_MAX_DIMENSION,
-            IMAGE_COMPRESS_MAX_DIMENSION,
-            image::imageops::FilterType::Lanczos3,
+            max_dimension,
+            max_dimension,
+            if max_dimension == HISTORY_MAX_DIMENSION {
+                image::imageops::FilterType::Triangle
+            } else {
+                image::imageops::FilterType::Lanczos3
+            },
         );
     }
     // JPEG 不支持透明：带 alpha 的图先合成到白底，避免透明区域变黑。
@@ -337,6 +404,34 @@ mod tests {
         ]);
         let arr = messages.as_array_mut().unwrap();
         assert_eq!(compress_image_data_urls(arr).await, 0);
+    }
+
+    #[tokio::test]
+    async fn tool_history_preserves_user_and_two_recent_batches() {
+        let url = format!("data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(make_gradient_png(2000, 1500)));
+        let part = json!({"type":"input_image", "image_url":url});
+        let tool = json!({"type":"custom_tool_call_output","output":[part]});
+        let mut items = vec![tool.clone(), tool.clone(), tool.clone()];
+        assert_eq!(compress_tool_history(&mut items[..1]).await, (0, 0));
+        items.insert(0, json!({"type":"function_call_output","output":vec![part.clone(); 16]}));
+        items.push(json!({"role":"user","content":[part]}));
+        let original = items.clone();
+        let (count, saved) = compress_tool_history(&mut items).await;
+        assert_eq!(count, 17);
+        assert_eq!(items[2..], original[2..]);
+        assert_eq!(items[0]["output"][0], items[1]["output"][0]);
+        let dimensions = |image: &Value| {
+            let encoded = image["image_url"].as_str().unwrap().split_once(',').unwrap().1;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+            image::load_from_memory(&bytes).unwrap().width()
+        };
+        assert_eq!(dimensions(&items[1]["output"][0]), HISTORY_MAX_DIMENSION);
+        let mut regular = vec![tool];
+        assert_eq!(compress_image_data_urls(&mut regular).await, 1);
+        assert_eq!(dimensions(&regular[0]["output"][0]), IMAGE_COMPRESS_MAX_DIMENSION);
+        assert_eq!(original.iter().map(|v| v.to_string().len()).sum::<usize>(),
+            saved + items.iter().map(|v| v.to_string().len()).sum::<usize>());
     }
 
     #[tokio::test]

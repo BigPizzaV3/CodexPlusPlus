@@ -656,7 +656,7 @@ fn relay_profile_from_request(
         vlm_api_key: String::new(),
         vlm_model: String::new(),
         vlm_base_url: String::new(),
-        image_compress: false,
+        image_compress: Default::default(),
         zstd_request_compression: false,
         compaction_model: String::new(),
         user_agent: String::new(),

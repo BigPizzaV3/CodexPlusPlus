@@ -2071,13 +2071,15 @@ fn responses_request_converts_to_chat_completions() {
 fn responses_chat_conversion_preserves_terminal_tool_definitions() {
     for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
         let parameters = json!({"type":"object", "properties":{"cmd":{"type":"string"}}, "required":["cmd"]});
-        let converted = responses_to_chat_completions(json!({
-            "model": model, "input": "tool schema test",
+        let request = json!({
+            "model": model, "input": "tool schema test", "tool_choice":"auto",
             "tools": [
                 {"type":"function", "name":"exec_command", "parameters":parameters},
                 {"type":"function", "name":"shell_command", "parameters":parameters}
             ]
-        })).unwrap();
+        });
+        let converted = responses_to_chat_completions(request.clone()).unwrap();
+        assert!(converted.get("tool_choice").is_none());
         let tools = converted["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 2);
         for (tool, expected) in tools.iter().zip(["exec_command", "shell_command"]) {
@@ -2085,6 +2087,39 @@ fn responses_chat_conversion_preserves_terminal_tool_definitions() {
             assert_eq!(tool["function"]["name"], expected);
             assert_eq!(tool["function"]["parameters"]["required"], json!(["cmd"]));
         }
+        let reply = chat_completion_to_response_with_request(
+            json!({
+                "id":"chatcmpl_fixture", "model":model,
+                "choices":[{"finish_reason":"tool_calls", "message":{
+                    "role":"assistant", "tool_calls":[{
+                        "type":"function", "id":"call_terminal",
+                        "function":{"name":"exec_command", "arguments":"{\"cmd\":\"fixture\"}"}
+                    }]
+                }}]
+            }),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(reply["output"][0]["type"], "function_call");
+        assert_eq!(reply["output"][0]["name"], "exec_command");
+        assert_eq!(reply["output"][0]["call_id"], "call_terminal");
+    }
+}
+
+#[test]
+fn terminal_tool_choice_keeps_flat_and_nested_function_names() {
+    for choice in [
+        json!({"type":"function", "name":"exec_command"}),
+        json!({"type":"function", "function":{"name":"exec_command"}}),
+    ] {
+        let converted = responses_to_chat_completions(json!({
+            "model":"fixture", "input":"fixture",
+            "tools":[{"type":"function", "name":"exec_command", "parameters":{"type":"object"}}],
+            "tool_choice":choice
+        }))
+        .unwrap();
+        assert_eq!(converted["tool_choice"]["function"]["name"], "exec_command");
+        assert_eq!(converted["tools"][0]["function"]["name"], "exec_command");
     }
 }
 
@@ -7975,6 +8010,38 @@ fn tool_output_images_do_not_break_tool_call_pairing() {
 }
 
 #[test]
+fn tool_replay_preserves_images_before_and_between_results_across_turns() {
+    let converted = responses_to_chat_completions(json!({
+        "model":"fixture",
+        "input":[
+            {"type":"function_call","call_id":"a","name":"view_image","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},
+            {"role":"user","content":[{"type":"input_image","image_url":"https://example.org/before"}]},
+            {"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":TEST_PNG_DATA_URL}]},
+            {"role":"user","content":"between"},
+            {"type":"function_call_output","call_id":"b","output":"first"},
+            {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+            {"role":"user","content":"second notice"},
+            {"type":"function_call_output","call_id":"a","output":"second"}
+        ]
+    }))
+    .unwrap();
+    let messages = converted["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 9);
+    assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[1]["tool_call_id"], "a");
+    assert_eq!(messages[2]["tool_call_id"], "b");
+    assert_eq!(messages[3]["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
+    assert_eq!(messages[4]["content"][0]["image_url"]["url"], "https://example.org/before");
+    assert_eq!(messages[5]["content"], "between");
+    assert_eq!(messages[6]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[7]["tool_call_id"], "a");
+    assert_eq!(messages[7]["content"], "second");
+    assert_eq!(messages[8]["content"], "second notice");
+    assert_no_base64_in_text(&converted);
+}
+
+#[test]
 fn orphan_tool_output_image_stays_inline_in_user_message() {
     // 没有配对 function_call 的 output 会降级成 user 消息；它本就是 user 角色，
     // 图片可以直接内联，不必再搬一次。
@@ -8001,6 +8068,34 @@ fn orphan_tool_output_image_stays_inline_in_user_message() {
     assert_eq!(message["content"][1]["type"], "image_url");
     assert_eq!(message["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
     assert_no_base64_in_text(&converted);
+}
+
+#[test]
+fn replay_deduplicates_custom_and_legacy_images_only_within_each_call() {
+    let image = json!([{"type":"input_image", "image_url":TEST_PNG_DATA_URL}]);
+    for (call, result) in [
+        (
+            json!({"type":"custom_tool_call", "call_id":"same", "name":"view_image", "input":"a"}),
+            json!({"type":"custom_tool_call_output", "call_id":"same", "output":image}),
+        ),
+        (
+            json!({"type":"tool_call", "tool_use":{"id":"same", "name":"view_image", "input":{}}}),
+            json!({"type":"tool_result", "content":{"tool_use_id":"same", "content":image}}),
+        ),
+    ] {
+        let converted = responses_to_chat_completions(json!({
+            "model":"fixture", "input":[call, result, result, call, result, result]
+        }))
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        for turn in messages.chunks_exact(3) {
+            assert_eq!(turn[0]["tool_calls"][0]["id"], "same");
+            assert_eq!(turn[1]["tool_call_id"], "same");
+            assert_eq!(turn[2]["content"].as_array().unwrap().len(), 2);
+            assert_eq!(turn[2]["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
+        }
+    }
 }
 
 #[test]

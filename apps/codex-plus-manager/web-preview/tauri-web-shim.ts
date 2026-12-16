@@ -364,14 +364,14 @@ const gateway = ok({
   // 模型组按 Agent 各自一份（#2972）：Codex 沿用共用的那份；Claude Code 单独配置过，
   // 其中 sub2api 站点没接入 Claude Code，那个成员留着但标成不可用。
   agentGroups: [
-    { agent: "codex", name: "Codex", connected: true, customized: false, unavailable: {}, groups: [
+    { agent: "codex", name: "Codex", connected: true, sharedFrom: {}, customized: false, unavailable: {}, groups: [
       { id: "coding", name: L("主力编程", "Main coding"), mode: "inOrder", sticky: "cache", members: [{ model: "chatgpt-pro/gpt-5.5", weight: 1 }, { model: "sub2api-pool/gpt-5.5", weight: 1 }, { model: "deepseek/deepseek-v4-pro", weight: 1 }] },
       { id: "budget", name: L("便宜轮换", "Budget rotation"), mode: "rotate", sticky: "session", members: [{ model: "deepseek/deepseek-v4-flash", weight: 2 }, { model: "zhipu/glm-5", weight: 1 }, { model: "kimi/kimi-k2-turbo", weight: 1 }] },
     ] },
-    { agent: "claude", name: "Claude Code", connected: true, customized: true, unavailable: { "sub2api-pool/deepseek-v4-pro": "未接入该 Agent" }, groups: [
+    { agent: "claude", name: "Claude Code", connected: true, sharedFrom: {}, customized: true, unavailable: { "sub2api-pool/deepseek-v4-pro": "未接入该 Agent" }, groups: [
       { id: "claude-main", name: L("Claude 主力", "Claude main"), mode: "inOrder", sticky: "cache", members: [{ model: "deepseek/deepseek-v4-pro", weight: 1 }, { model: "sub2api-pool/deepseek-v4-pro", weight: 1 }, { model: "newapi-pool/claude-sonnet-5-5", weight: 1 }] },
     ] },
-    { agent: "grok", name: "Grok", connected: false, customized: true, unavailable: {}, groups: [
+    { agent: "grok", name: "Grok", connected: false, sharedFrom: {}, customized: true, unavailable: {}, groups: [
       { id: "budget", name: L("便宜轮换", "Budget rotation"), mode: "rotate", sticky: "session", members: [{ model: "deepseek/deepseek-v4-flash", weight: 2 }, { model: "zhipu/glm-5", weight: 1 }, { model: "kimi/kimi-k2-turbo", weight: 1 }] },
     ] },
   ],

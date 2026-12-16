@@ -79,7 +79,7 @@ pub struct GatewayPoolEntry {
     /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
     pub strip_responses_output_encrypted_content: bool,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
-    pub image_compress: bool,
+    pub image_compress: codex_plus_core::settings::ImageCompression,
     /// 上游 Zstd 请求体压缩（#3578）。
     pub zstd_request_compression: bool,
     /// 供应商专属压缩模型（#3575）。
@@ -163,6 +163,8 @@ pub struct AgentGroupsView {
     /// 单独配置过路由组；否则沿用共用的那份（第一次改时复制过来）。
     pub customized: bool,
     pub groups: Vec<GatewayGroup>,
+    /// 接收到的组 id → 源 Agent，专属组和旧版共用组没有此项。
+    pub shared_from: std::collections::BTreeMap<String, String>,
     /// 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因（「未接入该 Agent」「供应商已关闭」等）。
     /// 成员留在组里，只是不参与调用；供应商恢复后自动可用。
     pub unavailable: std::collections::BTreeMap<String, String>,
@@ -445,13 +447,28 @@ fn agent_group_views(
     runtime: &GatewaySettings,
     visible_agents: &[ToolId],
 ) -> Vec<AgentGroupsView> {
-    let mut views: Vec<AgentGroupsView> = visible_agents
+    // 即便通用客户端暂时卸载，也要能在路由页找到源组、取消对它的共享。
+    let mut agents = visible_agents.to_vec();
+    for (owner, groups) in &gateway.agent_groups {
+        for group in groups.iter().filter(|group| !group.shared_with.is_empty()) {
+            for id in std::iter::once(owner).chain(&group.shared_with) {
+                if let Ok(agent) = parse_agent(id) && !agents.contains(&agent) {
+                    agents.push(agent);
+                }
+            }
+        }
+    }
+    let mut views: Vec<AgentGroupsView> = agents
         .iter()
         .filter(|agent| codex_plus_core::gateway::store::group_owner(agent.as_str()) == agent.as_str())
         .map(|agent| {
             let scoped = runtime.for_agent(agent);
             let binding = scoped.binding(agent).cloned().unwrap_or_default();
-            let groups = gateway.groups_for(agent.as_str()).to_vec();
+            let groups = gateway.groups_for(agent.as_str()).into_owned();
+            let shared_from = gateway.incoming_groups(agent.as_str())
+                .filter(|(_, group)| groups.contains(group))
+                .map(|(source, group)| (group.id.clone(), source.to_string()))
+                .collect();
             let mut unavailable = std::collections::BTreeMap::new();
             for group in &groups {
                 let models = group
@@ -473,6 +490,7 @@ fn agent_group_views(
                 connected: gateway.binding(agent).is_some_and(|binding| binding.enabled),
                 customized: gateway.has_own_groups(agent.as_str()),
                 groups,
+                shared_from,
                 unavailable,
             }
         })
@@ -3311,6 +3329,32 @@ fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn shared_group_view_reports_the_source_and_recipient_specific_exclusions() {
+        use codex_plus_core::gateway::store::GatewaySettings;
+        use codex_plus_core::tools::ToolId;
+        use serde_json::json;
+
+        let gateway: GatewaySettings = serde_json::from_value(json!({
+            "providers": [{ "relay": { "id": "a", "name": "A", "modelList": "m" } }],
+            "bindings": { "claude": { "poolExclude": ["a"] } },
+            "agentGroups": { "codex": [{
+                "id": "team", "name": "Team", "sharedWith": ["claude"],
+                "members": [{ "model": "a/m" }], "imageInputModel": "a/*"
+            }] }
+        })).unwrap();
+        let views = super::agent_group_views(&gateway, &gateway, &[ToolId::Claude, ToolId::Grok]);
+        let claude = views.iter().find(|view| view.agent == "claude").unwrap();
+        assert!(!claude.customized);
+        assert_eq!(claude.shared_from["team"], "codex");
+        assert_eq!(claude.unavailable["a/m"], "未接入该 Agent");
+        assert_eq!(claude.unavailable["a/*"], "未接入该 Agent");
+        assert!(views.iter().find(|view| view.agent == "grok").unwrap().groups.is_empty());
+        let source = views.iter().find(|view| view.agent == "codex").unwrap();
+        assert!(source.shared_from.is_empty());
+        assert!(source.unavailable.is_empty());
+    }
 
     #[test]
     fn default_model_view_uses_the_extension_routing_snapshot() {

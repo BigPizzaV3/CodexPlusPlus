@@ -663,6 +663,9 @@ fn default_weight() -> u32 {
 #[serde(rename_all = "camelCase")]
 pub struct GatewayGroup {
     pub id: String,
+    /// 仅在 agentGroups 的源组上保存。目标 Agent 按自己的绑定展开，不复制组或供应商（#3711）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
     pub name: String,
     /// 停用后保留配置，但不再出现在模型列表或参与路由。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -690,6 +693,11 @@ pub struct GatewayGroup {
 }
 
 impl GatewayGroup {
+    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&other.id)
+            || self.name.trim().to_lowercase() == other.name.trim().to_lowercase()
+    }
+
     pub fn model_id(&self) -> String {
         format!("{GROUP_MODEL_PREFIX}{}", self.id)
     }
@@ -1266,18 +1274,33 @@ impl GatewaySettings {
         }
     }
 
-    /// 某个 Agent 的路由组：单独配置过就是它自己的，否则沿用共用的那份（#2972）。
-    pub fn groups_for(&self, agent: &str) -> &[GatewayGroup] {
+    /// 只从源 Agent 的独立配置读取显式共享的组，不能把接收到的组再次转发。
+    pub fn incoming_groups<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = (&'a str, &'a GatewayGroup)> {
+        let agent = group_owner(agent);
+        self.agent_groups.iter().flat_map(move |(owner, groups)| {
+            groups.iter()
+                .filter(move |group| owner != agent && group.shared_with.iter().any(|id| id == agent))
+                .map(move |group| (owner.as_str(), group))
+        })
+    }
+
+    /// 某个 Agent 的有效路由组：自己的（或旧版共用的）加上明确共享给它的组。
+    pub fn groups_for(&self, agent: &str) -> std::borrow::Cow<'_, [GatewayGroup]> {
         let agent = group_owner(agent);
         if let Some(scope) = &self.group_scope
             && scope.agent == agent
         {
-            return &self.groups;
+            return std::borrow::Cow::Borrowed(&self.groups);
         }
-        self.agent_groups
-            .get(agent)
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| self.shared_groups())
+        let own = self.agent_groups.get(agent).map(Vec::as_slice).unwrap_or_else(|| self.shared_groups());
+        let mut groups = std::borrow::Cow::Borrowed(own);
+        for (_, group) in self.incoming_groups(agent) {
+            // 正常保存时拒绝冲突。外部修改或旧版本写回有冲突时也不覆盖专属组。
+            if !groups.iter().any(|other| other.conflicts_with(group)) {
+                groups.to_mut().push(group.clone());
+            }
+        }
+        groups
     }
 
     /// 这个 Agent 有没有单独配置过路由组（没有时沿用共用的那份）。
@@ -1285,15 +1308,18 @@ impl GatewaySettings {
         self.agent_groups.contains_key(group_owner(agent))
     }
 
+    fn needs_group_scope(&self, name: &str) -> bool {
+        match &self.group_scope {
+            Some(scope) => scope.agent != name,
+            None => self.agent_groups.contains_key(name) || self.incoming_groups(name).next().is_some(),
+        }
+    }
+
     /// 换成某个 Agent 的视角：`groups` 换成它的路由组（[`Self::groups_for`]），路由、模型列表、
     /// 模型目录都按这一份算。只读：不能存回 gateway.json。没单独配置过、也没换过视角时原样借用，不复制。
     pub fn for_agent(&self, agent: &ToolId) -> std::borrow::Cow<'_, GatewaySettings> {
         let name = group_owner(agent.as_str());
-        let unchanged = match &self.group_scope {
-            Some(scope) => scope.agent == name,
-            None => !self.agent_groups.contains_key(name),
-        };
-        if unchanged {
+        if !self.needs_group_scope(name) {
             std::borrow::Cow::Borrowed(self)
         } else {
             std::borrow::Cow::Owned(self.clone().into_agent_scope(agent))
@@ -1303,20 +1329,15 @@ impl GatewaySettings {
     /// 同 [`Self::for_agent`]，拿走所有权、不复制（每个请求现读的设置用它）。
     pub fn into_agent_scope(mut self, agent: &ToolId) -> GatewaySettings {
         let name = group_owner(agent.as_str());
-        match &self.group_scope {
-            Some(scope) if scope.agent == name => return self,
-            None if !self.agent_groups.contains_key(name) => return self,
-            _ => {}
+        if !self.needs_group_scope(name) {
+            return self;
         }
+        let groups = self.groups_for(name).into_owned();
         let shared = match self.group_scope.take() {
             Some(scope) => scope.shared,
             None => std::mem::take(&mut self.groups),
         };
-        self.groups = self
-            .agent_groups
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| shared.clone());
+        self.groups = groups;
         self.group_scope = Some(GroupScope {
             agent: name.to_string(),
             shared,

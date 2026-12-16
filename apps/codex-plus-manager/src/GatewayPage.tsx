@@ -26,6 +26,7 @@ import {
   formatElapsed,
   groupMemberDropOrder,
   groupMemberKeys,
+  groupShareConflict,
   groupModeDescription,
   groupModeLabel,
   GROUP_MODEL_PREFIX,
@@ -54,6 +55,7 @@ import {
   MIN_GATEWAY_PORT,
   parseGatewayPort,
   shortProviderName,
+  payloadForAgent,
   payloadForGroupEditor,
   type AgentGroupsView,
 } from "./gateway-model";
@@ -267,6 +269,7 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
   const agent = current?.agent;
   const unavailable = current?.unavailable ?? NO_UNAVAILABLE;
   const ownGroups = current?.groups ?? payload?.groups ?? [];
+  const agentName = (id: string) => agentViews.find((view) => view.agent === id)?.name ?? id;
   const autoOn = payload?.gateway.autoModels !== false;
   const needle = query.trim().toLowerCase();
   const hit = (group: GatewayGroupEntry) =>
@@ -287,10 +290,10 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
   }, []);
   // 成员的供应商、显示名、状态、耗时每份数据只算一次（打字搜索、展开折叠不重算），卡片按它判断要不要重渲染。
   const views = useMemo(
-    () => memberViews(payload, [...ownGroups, ...(payload?.autoGroups ?? [])]),
+    () => memberViews(agent ? payloadForAgent(payload, agent) : payload, [...ownGroups, ...(payload?.autoGroups ?? [])]),
     // minute 只用来触发重算。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [payload, ownGroups, minute],
+    [payload, agent, ownGroups, minute],
   );
 
   const saveMine = (id: string, patch: GroupSettingsPatch) => {
@@ -306,7 +309,10 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
     }, t("保存自动组"), true);
   };
   const remove = async (group: GatewayGroupEntry) => {
-    const ok = await appConfirm(tf("删除组「{0}」？引用它的其它组会去掉这个成员。", [group.name]), { title: t("删除组"), confirmText: t("删除"), danger: true });
+    const message = group.sharedWith?.length
+      ? tf("删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。", [group.name, group.sharedWith.map(agentName).join(", ")])
+      : tf("删除组「{0}」？引用它的其它组会去掉这个成员。", [group.name]);
+    const ok = await appConfirm(message, { title: t("删除组"), confirmText: t("删除"), danger: true });
     if (ok) await run(`group:${group.id}`, "delete_gateway_group", { id: group.id, agent }, t("删除组"));
   };
 
@@ -315,9 +321,9 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       {agentViews.length ? (
         <RoutingAgentSwitch current={current} onChange={setAgentPick} views={agentViews} />
       ) : null}
-      {current && !current.customized && ownGroups.length ? (
+      {current && !current.customized && payload?.groups.length ? (
         <p className="gw-muted gw-routing-shared-hint">
-          {tf("{0} 还在用各 Agent 共用的那份模型组；第一次修改时会复制一份给它，之后与其它 Agent 互不影响。", [current.name])}
+          {tf("{0} 首次修改时会复制旧版共用组。其他 Agent 共享来的组仍跟随源组更新。", [current.name])}
         </p>
       ) : null}
       {/* 一行紧凑工具条：有组或正在搜索时显示搜索框；自动建组开关归位到「自动组」标题行右侧。 */}
@@ -355,20 +361,29 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
           )}
         </div>
       ) : null}
-      {mine.map((group) => (
-        <GroupCard
-          busy={busy}
-          group={group}
-          key={group.id}
-          onChange={(patch) => saveMine(group.id, patch)}
-          onDelete={() => void remove(group)}
-          onEdit={() => setEditing(group)}
-          onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models, agent }, t("调整顺序"), true)}
-          onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled), agent }, t("保存组"), true)}
-          unavailable={unavailable}
-          views={views}
-        />
-      ))}
+      {mine.map((group) => {
+        const source = current?.sharedFrom?.[group.id];
+        const received = typeof source === "string";
+        return (
+          <GroupCard
+            busy={busy}
+            group={group}
+            key={`${agent}:${source}:${group.id}`}
+            source={received ? agentName(source) : undefined}
+            sharedWith={group.sharedWith?.map(agentName).join(", ")}
+            onChange={(patch) => saveMine(group.id, patch)}
+            onDelete={() => void remove(group)}
+            onEdit={() => {
+              if (received) setAgentPick(source);
+              setEditing(group);
+            }}
+            onReorder={(models) => run(`group:${group.id}`, "reorder_gateway_group_members", { id: group.id, models, agent }, t("调整顺序"), true)}
+            onToggleEnabled={() => void run(`group:${group.id}`, "set_gateway_group_enabled", { id: group.id, enabled: Boolean(group.disabled), agent }, t("保存组"), true)}
+            unavailable={unavailable}
+            views={views}
+          />
+        );
+      })}
 
       {payload ? (
         <SectionLabel
@@ -423,7 +438,8 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
 
       {editing ? (
         <GroupEditor
-          agentName={current?.name}
+          owner={current}
+          agentViews={agentViews}
           busy={busy}
           group={editing === "new" ? null : editing}
           onCancel={() => setEditing(null)}
@@ -518,6 +534,7 @@ function viewOf(views: Map<string, MemberView>, model: string): MemberView {
 
 /** 卡片只在组本身、它用到的成员状态或 busy 变了时重渲染（回调每次都是新的，但只依赖组和 run，不比较）。 */
 function sameGroupCard(previous: GroupCardProps, next: GroupCardProps): boolean {
+  if (previous.source !== next.source || previous.sharedWith !== next.sharedWith) return false;
   if (previous.busy !== next.busy || previous.auto !== next.auto || Boolean(previous.onReset) !== Boolean(next.onReset)) return false;
   if (previous.unavailable !== next.unavailable && JSON.stringify(previous.unavailable ?? {}) !== JSON.stringify(next.unavailable ?? {})) return false;
   if (previous.group !== next.group && JSON.stringify(previous.group) !== JSON.stringify(next.group)) return false;
@@ -528,6 +545,8 @@ function sameGroupCard(previous: GroupCardProps, next: GroupCardProps): boolean 
 
 type GroupCardProps = {
   group: GatewayGroupEntry;
+  source?: string;
+  sharedWith?: string;
   views: Map<string, MemberView>;
   /** 成员 → 对当前 Agent 用不了的原因（#2972）；自动组没有。 */
   unavailable?: Record<string, string>;
@@ -547,6 +566,8 @@ const routeMemberCollision: CollisionDetection = (args) =>
 /** 一张组卡片：标题（名字、Agent 里怎么选它）、路由方式、会话固定、成员列表（状态、额度、耗时）、隐藏成员。 */
 const GroupCard = memo(function GroupCard({
   group,
+  source,
+  sharedWith,
   views,
   unavailable = NO_UNAVAILABLE,
   busy,
@@ -561,8 +582,9 @@ const GroupCard = memo(function GroupCard({
   const [sorting, setSorting] = useState(false);
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const manual = group.mode === "manual";
+  const imageBlocked = group.imageInputModel && unavailable[group.imageInputModel.trim()];
   const picked = manual ? (group.members.find((member) => member.model.toLowerCase() === (group.pick ?? "").toLowerCase()) ?? group.members[0])?.model : "";
-  const sortable = canReorderGroupMembers(group);
+  const sortable = !source && canReorderGroupMembers(group);
   const orderLocked = busy !== null || pendingOrder !== null;
   const disabled = orderLocked || sorting;
   const sensors = useSensors(
@@ -587,7 +609,7 @@ const GroupCard = memo(function GroupCard({
     <ol className="gw-route-members" data-manual={manual} data-sortable={sortable}>
       {members.map((member, index) => (
         <RouteMember
-          disabled={orderLocked}
+          disabled={orderLocked || Boolean(source)}
           id={memberKeys[index]}
           index={index}
           key={memberKeys[index]}
@@ -610,43 +632,55 @@ const GroupCard = memo(function GroupCard({
         <span className="gw-route-group-icon">{auto ? <Shuffle className="h-4 w-4" /> : <Waypoints className="h-4 w-4" />}</span>
         <div className="gw-route-group-title">
           <strong>{auto ? prettyModelName(group.name) : group.name}</strong>
-          <code className="gw-chip" title={auto ? t("Agent 里选这个名字就走这个组") : t("模型组")}>{auto ? group.name : `${GROUP_MODEL_PREFIX}${group.name}`}</code>
+          <code className="gw-chip" title={auto ? t("Agent 里选这个名字就走这个组") : t("模型组")}>{auto ? group.name : `${GROUP_MODEL_PREFIX}${group.id}`}</code>
+          {source ? <span className="gw-pill gw-pill-outline">{tf("来自 {0}", [source])}</span> : sharedWith ? (
+            <span className="gw-pill gw-pill-outline gw-shared-with" title={sharedWith}>{tf("共享给 {0}", [sharedWith])}</span>
+          ) : null}
           {auto ? <span className="gw-pill gw-pill-outline">{t("自动")}</span> : null}
           {!auto && group.imageInputModel ? (
-            <span className="gw-pill gw-pill-outline" title={tf("请求里带图片时改发给 {0}", [viewOf(views, group.imageInputModel).view.title])}>{t("图像输入")}</span>
+            <span className="gw-pill gw-pill-outline" data-tone={imageBlocked ? "warning" : undefined} title={tf("请求里带图片时改发给 {0}", [viewOf(views, group.imageInputModel).view.title])}>
+              {t("图像输入")}{imageBlocked ? ` · ${t(imageBlocked)}` : ""}
+            </span>
           ) : null}
         </div>
-        <div className="gw-route-group-controls">
-          <AppSelect
-            disabled={disabled}
-            label={t("路由方式")}
-            onChange={(mode) => onChange({ mode })}
-            options={MODE_OPTIONS.map((mode) => ({ value: mode, label: t(groupModeLabel(mode)), hint: t(groupModeDescription(mode)) }))}
-            size="sm"
-            value={group.mode}
-          />
-          <AppSelect
-            disabled={disabled || manual}
-            label={t("会话固定")}
-            onChange={(sticky) => onChange({ sticky })}
-            options={STICKY_OPTIONS.map((sticky) => ({ value: sticky, label: t(groupStickyLabel(sticky)), hint: t(groupStickyDescription(sticky)) }))}
-            size="sm"
-            title={manual ? t("手动模式只用选中的那个成员，不需要会话固定") : undefined}
-            value={group.sticky ?? "cache"}
-          />
-          {/* 次要操作收进三点菜单。 */}
-          <Menu label={t("组操作")}>
-            <MenuItem checked={group.hideMembers === true} disabled={disabled} onClick={() => onChange({ hideMembers: !group.hideMembers })}>
-              <span title={t("打开后，组里的模型不再单独出现在 Agent 的模型列表里，只能通过这个组来选；直接写名字仍然能用。")}>{t("隐藏成员")}</span>
-            </MenuItem>
-            {onEdit ? <MenuItem disabled={disabled} onClick={onEdit}>{t("编辑")}</MenuItem> : null}
-            {onReset ? <MenuItem disabled={disabled} onClick={onReset}><span title={t("回到依次、缓存期内固定、不隐藏成员")}>{t("恢复默认")}</span></MenuItem> : null}
-            {onDelete ? <MenuItem danger disabled={disabled} onClick={onDelete}>{t("删除")}</MenuItem> : null}
-          </Menu>
-        </div>
-        <span className="gw-route-group-switch" title={t("启用模型组")}>
-          <Switch label={tf("启用模型组 {0}", [group.name])} pending={disabled} on={auto ? !(group as AutoGroupEntry).hidden : !group.disabled} onToggle={onToggleEnabled} />
-        </span>
+        {source ? (
+          <div className="gw-route-group-controls">
+            <span className="gw-muted">{group.disabled ? t("模型组已停用") : t(groupModeLabel(group.mode))}</span>
+            <button className="cx-secondary" disabled={disabled} onClick={onEdit} type="button">{tf("到 {0} 编辑", [source])}</button>
+          </div>
+        ) : <>
+          <div className="gw-route-group-controls">
+            <AppSelect
+              disabled={disabled}
+              label={t("路由方式")}
+              onChange={(mode) => onChange({ mode })}
+              options={MODE_OPTIONS.map((mode) => ({ value: mode, label: t(groupModeLabel(mode)), hint: t(groupModeDescription(mode)) }))}
+              size="sm"
+              value={group.mode}
+            />
+            <AppSelect
+              disabled={disabled || manual}
+              label={t("会话固定")}
+              onChange={(sticky) => onChange({ sticky })}
+              options={STICKY_OPTIONS.map((sticky) => ({ value: sticky, label: t(groupStickyLabel(sticky)), hint: t(groupStickyDescription(sticky)) }))}
+              size="sm"
+              title={manual ? t("手动模式只用选中的那个成员，不需要会话固定") : undefined}
+              value={group.sticky ?? "cache"}
+            />
+            {/* 次要操作收进三点菜单。 */}
+            <Menu label={t("组操作")}>
+              <MenuItem checked={group.hideMembers === true} disabled={disabled} onClick={() => onChange({ hideMembers: !group.hideMembers })}>
+                <span title={t("打开后，组里的模型不再单独出现在 Agent 的模型列表里，只能通过这个组来选；直接写名字仍然能用。")}>{t("隐藏成员")}</span>
+              </MenuItem>
+              {onEdit ? <MenuItem disabled={disabled} onClick={onEdit}>{t("编辑")}</MenuItem> : null}
+              {onReset ? <MenuItem disabled={disabled} onClick={onReset}><span title={t("回到依次、缓存期内固定、不隐藏成员")}>{t("恢复默认")}</span></MenuItem> : null}
+              {onDelete ? <MenuItem danger disabled={disabled} onClick={onDelete}>{t("删除")}</MenuItem> : null}
+            </Menu>
+          </div>
+          <span className="gw-route-group-switch" title={t("启用模型组")}>
+            <Switch label={tf("启用模型组 {0}", [group.name])} pending={disabled} on={auto ? !(group as AutoGroupEntry).hidden : !group.disabled} onToggle={onToggleEnabled} />
+          </span>
+        </>}
       </header>
       {sortable ? (
         <DndContext collisionDetection={routeMemberCollision} onDragCancel={() => setSorting(false)} onDragEnd={finishDrag} onDragStart={() => setSorting(true)} sensors={sensors}>
@@ -920,20 +954,25 @@ function GroupEditor({
   onSave,
   onCancel,
   onManageProviders,
-  agentName: editingFor,
+  owner,
+  agentViews,
   unavailable = NO_UNAVAILABLE,
 }: {
   /** 编辑哪个 Agent 的路由组（#2972）：池里只剩它已接入、已打开的供应商。 */
   payload: GatewayPayload | null;
-  agentName?: string;
+  owner: AgentGroupsView | null;
+  agentViews: AgentGroupsView[];
   /** 已有成员 → 对这个 Agent 用不了的原因：保留但标出来，不能改权重。 */
   unavailable?: Record<string, string>;
   group: GatewayGroupEntry | null;
   busy: string | null;
-  onSave: (input: { id: string; name: string; mode: GroupMode; sticky: GroupSticky; members: GroupMember[]; imageInputModel: string }) => void;
+  onSave: (input: { id: string; name: string; mode: GroupMode; sticky: GroupSticky; members: GroupMember[]; imageInputModel: string; sharedWith?: string[] }) => void;
   onCancel: () => void;
   onManageProviders?: () => void;
 }) {
+  const editingFor = owner?.name;
+  const recipients = owner?.sharedFrom ? agentViews.filter((view) => view.agent !== owner.agent) : [];
+  const [sharedWith, setSharedWith] = useState<string[]>(group?.sharedWith ?? []);
   const [name, setName] = useState(group?.name ?? "");
   const [mode, setMode] = useState<GroupMode>(group?.mode ?? "inOrder");
   const [sticky, setSticky] = useState<GroupSticky>(group?.sticky ?? "cache");
@@ -948,8 +987,8 @@ function GroupEditor({
   const [pickingImage, setPickingImage] = useState(false);
   const imageRef = useRef<HTMLDivElement>(null);
   // 改过就算未保存：Esc、点遮罩、关闭、取消都先确认再丢弃。「添加成员」浮层、模式下拉开着时 Esc 先关它们（Esc 栈）。
-  const [initial] = useState(() => JSON.stringify([group?.name ?? "", group?.mode ?? "inOrder", group?.sticky ?? "cache", group?.members ?? [], group?.imageInputModel ?? ""]));
-  const dirty = pattern.trim() !== "" || JSON.stringify([name, mode, sticky, members, imageInputModel]) !== initial;
+  const [initial] = useState(() => JSON.stringify([group?.name ?? "", group?.mode ?? "inOrder", group?.sticky ?? "cache", group?.members ?? [], group?.imageInputModel ?? "", group?.sharedWith ?? []]));
+  const dirty = pattern.trim() !== "" || JSON.stringify([name, mode, sticky, members, imageInputModel, sharedWith]) !== initial;
   const titleId = useId();
   const { requestClose, backdropProps, dialogProps } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
   // 权重输入框正在编辑的原始文字（允许暂时为空），失焦时再规范成 ≥ 1 的整数。
@@ -960,7 +999,10 @@ function GroupEditor({
     next.splice(Math.max(0, Math.min(next.length, index + delta)), 0, item);
     setMembers(next);
   };
-  const error = !name.trim() ? t("请填写模型组名称") : members.length === 0 ? t("模型组至少要有一个成员") : "";
+  const conflict = owner && groupShareConflict(agentViews, owner.agent, group?.id ?? "", name, sharedWith);
+  const error = !name.trim() ? t("请填写模型组名称")
+    : conflict ? tf("{0} 已有同名或同 ID 的组「{1}」(group/{2})。请改名、另建组或取消该选择。", [conflict.agent, conflict.group.name, conflict.group.id])
+    : members.length === 0 ? t("模型组至少要有一个成员") : "";
   // 新建弹窗刚打开、用户还没动过表单时不直接亮红字，动过或编辑现有组时才显示校验错误。
   const visibleError = Boolean(group) || dirty ? error : "";
   const modes: Array<{ value: GroupMode; label: string }> = [
@@ -992,7 +1034,7 @@ function GroupEditor({
         className="gw-modal gw-group-modal"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!error) onSave({ id: group?.id ?? "", name: name.trim(), mode, sticky, members, imageInputModel });
+          if (!error) onSave({ id: group?.id ?? "", name: name.trim(), mode, sticky, members, imageInputModel, sharedWith: owner?.sharedFrom ? sharedWith : undefined });
         }}
       >
         <header>
@@ -1005,9 +1047,33 @@ function GroupEditor({
         </header>
         <div className="gw-modal-body">
           <label className="gw-field">
-            <span>{t("名称")} <small>{name.trim() ? `${GROUP_MODEL_PREFIX}${name.trim()}` : ""}</small></span>
+            <span>{t("名称")} <small>{group ? `${GROUP_MODEL_PREFIX}${group.id}` : ""}</small></span>
             <Input autoFocus data-autofocus onChange={(event) => setName(event.currentTarget.value)} placeholder={t("例如 日常编码")} value={name} />
           </label>
+          {recipients.length ? (
+            <div className="gw-field">
+              <span>{t("共享给其他 Agent")}</span>
+              <div aria-label={t("共享给其他 Agent")} className="gw-tabs gw-share-targets" role="group">
+                {recipients.map(({ agent, name, connected }) => {
+                  const selected = sharedWith.includes(agent);
+                  return (
+                    <button
+                      aria-pressed={selected}
+                      data-active={selected}
+                      key={agent}
+                      onClick={() => setSharedWith(selected ? sharedWith.filter((id) => id !== agent) : [...sharedWith, agent])}
+                      title={connected ? undefined : t("还没接入本地服务")}
+                      type="button"
+                    >
+                      <AgentGlyph agent={agent} />{name}
+                      {selected ? <Check aria-hidden="true" className="h-3.5 w-3.5" /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+              <small className="gw-muted">{t("不选则仅当前 Agent 使用。源组的修改会同步给所选 Agent，各自跳过未接入或已关闭的供应商。")}</small>
+            </div>
+          ) : null}
           <div className="gw-field">
             <span>{t("模式")}</span>
             <div aria-label={t("模式")} className="gw-tabs gw-mode-tabs" role="radiogroup">

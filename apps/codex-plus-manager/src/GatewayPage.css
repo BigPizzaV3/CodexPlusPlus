@@ -1320,6 +1320,19 @@
   width: max-content;
 }
 
+.gw-share-targets {
+  flex-wrap: wrap;
+  width: fit-content;
+}
+
+.shell .gw-route-group-title .gw-shared-with {
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .gw-member-list {
   display: grid;
   gap: 6px;

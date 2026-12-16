@@ -682,6 +682,7 @@ fn dsh_cordis_patch_disambiguates_same_named_group_and_bare_model_on_disk() {
             hide_members: false,
             pick: String::new(),
             image_input_model: None,
+            shared_with: None,
         },
     )
     .unwrap();

@@ -1162,9 +1162,7 @@ async fn attempt_native(
     let client = crate::http_client::protocol_proxy_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
     let build_native_request = |use_zstd: bool| {
-        let mut builder = client
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let mut builder = client.post(&endpoint);
         builder = crate::relay_headers::apply_for_protocol(builder, relay);
         let custom_beta = relay
             .custom_headers

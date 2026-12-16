@@ -31,7 +31,7 @@ export function localProxyReasons(profile: RelayProfile, legacyProxy = false): s
   if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
   if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
   if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
-  if (profile.imageCompress === true) reasons.push("大图压缩");
+  if (profile.imageCompress === true || (profile.imageCompress === "history" && profile.protocol === "responses")) reasons.push("大图压缩");
   if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
   // 后台任务模型改写（auto_review）与严格 Responses 推理兼容都要过本地代理。
   if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
