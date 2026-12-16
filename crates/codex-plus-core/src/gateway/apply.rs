@@ -483,7 +483,7 @@ pub fn codex_gateway_profile_on(
 ) -> anyhow::Result<RelayProfile> {
     let signed_in = crate::wsl_network::codex_gateway_uses_official_identity(signed_in, wsl_host);
     let host = crate::wsl_network::codex_gateway_host(wsl_host);
-    let catalog = codex_gateway_model_catalog(gateway, binding);
+    let catalog = codex_gateway_model_catalog_for_identity(gateway, binding, signed_in);
     let base_url = format!("{}/v1", gateway_base_url_on(&host, port, &ToolId::Codex));
     let mut profile = crate::provider_import::pool_relay_profile(
         "Codex++ 本地服务",
@@ -530,8 +530,17 @@ pub fn codex_gateway_model_catalog(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
 ) -> CodexGatewayModelCatalog {
+    codex_gateway_model_catalog_for_identity(gateway, binding, false)
+}
+
+fn codex_gateway_model_catalog_for_identity(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    signed_in: bool,
+) -> CodexGatewayModelCatalog {
     let model_list = agent_gateway_model_list(gateway, binding, &ToolId::Codex);
-    let model_metadata = codex_model_metadata(gateway, binding, &model_list);
+    let use_review_route = !signed_in && !binding.auto_review_model.trim().is_empty();
+    let model_metadata = codex_model_metadata(gateway, binding, &model_list, use_review_route);
     let model_auto_compact = codex_model_auto_compact(gateway, binding, &model_list);
     CodexGatewayModelCatalog {
         model_list,
@@ -659,6 +668,7 @@ fn codex_model_metadata(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     model_list: &str,
+    use_review_route: bool,
 ) -> String {
     let relays = route::binding_pool_relays(gateway, binding);
     let mut member_catalogs: Vec<Option<Vec<Value>>> = vec![None; relays.len()];
@@ -667,6 +677,20 @@ fn codex_model_metadata(
         std::collections::HashSet::new();
     let mut metadata = Map::new();
     for (model, _) in crate::tools::grok::parse_grok_model_list(model_list) {
+        // 纯 API 下 Codex 可能在发请求前就回退到主模型。只给可作主模型的条目补审批别名，
+        // 具体目标仍由网关路由决定；成员显式指定的审批模型优先（#3753）。
+        let model_fields = |entry: &Value| {
+            let mut fields = catalog_ui_fields(entry);
+            if use_review_route && crate::aggregate_catalog::catalog_visibility(&model) == "list" {
+                let key = "auto_review_model_override";
+                let reviewer = entry[key]
+                    .as_str()
+                    .filter(|slug| !slug.trim().is_empty())
+                    .unwrap_or(crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL);
+                fields.insert(key.into(), json!(reviewer));
+            }
+            fields
+        };
         if crate::aggregate_catalog::is_aggregate_memory_model(&model) {
             // 全局聚合记忆托管模型（#3718）：沿用目标模型的能力元数据，标记为隐藏，不进 Codex 选择器。
             let members = route::codex_memory_target_members(gateway, binding, &model);
@@ -725,7 +749,7 @@ fn codex_model_metadata(
                 if let Some(entry) =
                     member_catalog_entry(gateway, &mut member_catalogs, &relays, index, &upstream)
                 {
-                    member_fields.push(catalog_ui_fields(&entry));
+                    member_fields.push(model_fields(&entry));
                 }
             }
             let mut fields = match member_fields.first() {
@@ -741,7 +765,7 @@ fn codex_model_metadata(
                         &crate::model_suffix::build_model_catalog_json(&entry, None),
                     )
                     .unwrap_or(Value::Null);
-                    catalog_ui_fields(&template["models"][0])
+                    model_fields(&template["models"][0])
                 }
             };
             let has_tiers = |fields: &Map<String, Value>| {
@@ -815,10 +839,7 @@ fn codex_model_metadata(
                         })
                 })
                 .collect();
-            let mut fields = member_entries
-                .first()
-                .map(|entry| catalog_ui_fields(&entry))
-                .unwrap_or_default();
+            let mut fields = model_fields(member_entries.first().unwrap_or(&Value::Null));
             fields.insert("codex_plus_group_id".into(), Value::Null);
             if member_entries
                 .iter()
@@ -878,7 +899,7 @@ fn codex_model_metadata(
         else {
             continue;
         };
-        let mut fields = catalog_ui_fields(&entry);
+        let mut fields = model_fields(&entry);
         let auto_members = if shared_bare {
             route::codex_model_members(gateway, binding, &model)
         } else {
@@ -6008,6 +6029,61 @@ mod tests {
         );
         assert_eq!(fields["additional_speed_tiers"][0], "fast");
         assert!(!fields.contains_key("base_instructions"));
+    }
+
+    #[test]
+    fn pure_api_gateway_advertises_the_configured_review_route() {
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "api".into(),
+                    relay_mode: RelayMode::PureApi,
+                    protocol: RelayProtocol::Responses,
+                    model: "gpt-6.3-astra".into(),
+                    model_list: "gpt-6.3-astra\ncustom\nreviewer\ncodex-auto-review".into(),
+                    model_metadata: json!({
+                        "custom": {"auto_review_model_override": "reviewer"}
+                    }).to_string(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let mut binding = AgentBinding {
+            model: "gpt-6.3-astra".into(),
+            token: "fixture".into(),
+            auto_review_model: "codex-auto-review".into(),
+            ..AgentBinding::default()
+        };
+        let catalog = |binding: &AgentBinding, signed_in| {
+            let profile = codex_gateway_profile(&gateway, binding, 57390, signed_in).unwrap();
+            let payload = crate::aggregate_catalog::build_member_catalog(&profile).unwrap();
+            payload["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| (entry["slug"].as_str().unwrap().to_owned(), entry.clone()))
+                .collect::<Map<String, Value>>()
+        };
+        let models = catalog(&binding, false);
+        let key = "auto_review_model_override";
+        assert!(!models.contains_key("gpt-5.6-luna"));
+        assert_eq!(models["gpt-6.3-astra"][key], "codex-auto-review");
+        assert_eq!(models["custom"][key], "reviewer");
+        assert!(models["codex-auto-review"][key].is_null());
+
+        binding.auto_review_model = "reviewer".into();
+        let models = catalog(&binding, false);
+        let alias = models["gpt-6.3-astra"][key].as_str().unwrap();
+        assert_eq!(alias, "codex-auto-review");
+        assert_eq!(
+            route::effective_model(&gateway, &binding, &binding.model, alias),
+            "reviewer"
+        );
+        assert!(catalog(&binding, true)["gpt-6.3-astra"][key].is_null());
+        binding.auto_review_model = "  ".into();
+        assert!(catalog(&binding, false)["gpt-6.3-astra"][key].is_null());
     }
 
     #[test]
