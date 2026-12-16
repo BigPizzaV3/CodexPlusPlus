@@ -492,6 +492,7 @@ mod tests {
                 service_tier: None,
             }),
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             route: None,
             cache_hit_ratio: None,

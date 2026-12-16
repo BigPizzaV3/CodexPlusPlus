@@ -5531,7 +5531,20 @@ async fn open_responses_proxy_request_once(
                 header_timeout,
             ).await
         };
-        let mut upstream = match send.await {
+        // 网关在候选循环中监听取消。直连搜索首轮尚未进入流转发，取消时直接退出，
+        // 避免把用户取消计为供应商故障或切到下一候选。
+        let sent = if web_search_execution && is_stream && !gateway_forced {
+            tokio::select! {
+                biased;
+                _ = crate::request_log::wait_cancelled(live_request_id) => {
+                    anyhow::bail!("请求已在请求日志中手动取消");
+                }
+                result = Box::pin(send) => result,
+            }
+        } else {
+            send.await
+        };
+        let mut upstream = match sent {
             Ok(upstream) => upstream,
             Err(error) => {
                 if exec_adapted && let Some(key) = key.as_ref() {
@@ -15947,6 +15960,44 @@ pub(crate) mod response_compatibility_tests {
             json!(["query"])
         );
         assert_eq!(converted["tool_choice"]["function"]["name"], "web_search");
+    }
+
+    #[tokio::test]
+    async fn web_search_direct_stream_cancels_before_first_response_headers() {
+        use crate::request_log::{cancel_live_request, request_log_test_guard};
+        use tokio::io::AsyncReadExt;
+
+        let _guard = request_log_test_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = non_stream_web_search_settings(1);
+        settings.enhancements_enabled = true;
+        settings.relay_profiles = vec![crate::settings::RelayProfile {
+            id: settings.active_relay_id.clone(),
+            relay_mode: crate::settings::RelayMode::PureApi,
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            api_key: "fixture".into(),
+            ..Default::default()
+        }];
+        let request = json!({
+            "model":"fixture-model", "input":"hi", "stream":true, "tools":[{"type":"web_search"}]
+        });
+        let log = crate::launcher::ProxyRequestLog::begin("POST", "/responses", Some(&request), None);
+        let body = request.to_string();
+        let open = Box::pin(open_responses_proxy_request_with_settings_and_user_agent(
+            &body, settings, None, "/responses", None, ProxySessionHeaders::default(), Some(&log.entry.id), None,
+        ));
+        let cancel = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 1]).await.unwrap();
+            assert!(cancel_live_request(&log.entry.id));
+            socket
+        };
+        let (result, _socket) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(open, cancel)
+        }).await.expect("首轮尚未返回响应头时应能取消");
+        let error = result.err().expect("取消后不应返回上游响应");
+        assert!(error.to_string().contains("手动取消"), "{error:#}");
     }
 
     #[test]

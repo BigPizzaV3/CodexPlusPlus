@@ -122,6 +122,7 @@ pub(crate) struct PreparedWebsocket {
     fingerprint: String,
     relay: String,
     body: Value,
+    can_interrupt: bool,
     socket: Option<UpstreamSocket>,
     // 同指纹首次握手串行，其他指纹及 Key 排队互不阻塞；注册连接之后释放。
     registration: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -189,6 +190,15 @@ fn connection_id(
     format!("{:x}", hash.finalize())
 }
 
+// WS 升级成功只说明支持 response.create。仅对官方登录的 ChatGPT Lite 请求透传中断；
+// 第三方即使收到客户端的 Lite 标记也可能把控制帧当成整条连接的错误（#3787）。
+fn supports_interrupt(url: &reqwest::Url, account: Option<&str>, body: &Value) -> bool {
+    account.is_some_and(|scope| !scope.trim().is_empty())
+        && url.scheme() == "https"
+        && url.host_str() == Some("chatgpt.com")
+        && body["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"] == "true"
+}
+
 /// reqwest 的升级沿用现有供应商代理、系统 CA 与自定义认证，不另建一套 TLS 栈。
 pub(crate) async fn prepare(
     relay_id: &str,
@@ -204,6 +214,7 @@ pub(crate) async fn prepare(
     let (client, request) = builder.build_split();
     let mut request = request?;
     let fingerprint = connection_id(relay_id, &request, official_account_scope);
+    let can_interrupt = supports_interrupt(request.url(), official_account_scope, &body);
     let registry = REQUEST.with(|ctx| ctx.registry.clone());
     let lock = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -315,6 +326,7 @@ pub(crate) async fn prepare(
         fingerprint,
         relay: relay_id.into(),
         body,
+        can_interrupt,
         socket,
         registration: Some(registration),
         headers: response_headers,
@@ -527,6 +539,8 @@ enum UpstreamEvent {
 struct Connection {
     sender: tokio::sync::mpsc::Sender<Message>,
     task: tokio::task::JoinHandle<()>,
+    // 确认可晚于 response.completed，按原连接和响应 ID 关联，不能借用下一轮的 lane。
+    pending_interrupts: HashMap<String, String>,
 }
 
 impl Drop for Connection {
@@ -559,7 +573,62 @@ fn start_connection(
         }
         let _ = events.send(UpstreamEvent::Closed(id)).await;
     });
-    Connection { sender, task }
+    Connection {
+        sender,
+        task,
+        pending_interrupts: HashMap::new(),
+    }
+}
+
+// Codex 的 Drain 和 Cancel 都发送同一帧。中断是尽力而为的控制请求，不能结束响应、
+// 释放 lane 或改走 HTTP 重发。无法安全转发时继续等上游真实终态，不合成确认。
+fn forward_interrupt(
+    active: &mut HashMap<String, ActiveResponse>,
+    connections: &mut HashMap<String, Connection>,
+    lane: &str,
+    response_id: String,
+) {
+    let mut matches = active
+        .iter_mut()
+        .filter(|(_, response)| response.response_id.as_deref() == Some(response_id.as_str()));
+    let Some((target, response)) = matches.next() else {
+        return;
+    };
+    if matches.next().is_some()
+        || (!lane.is_empty() && lane != target)
+        || !response.ready.can_interrupt
+    {
+        return;
+    }
+    let Some(connection) = connections.get_mut(&response.ready.connection) else {
+        return;
+    };
+    if connection.pending_interrupts.contains_key(&response_id) {
+        return;
+    }
+    let mut event = json!({
+        "type":"response.interrupt", "response_id":response_id, "mode":"discard_partial_items"
+    });
+    if !target.is_empty() {
+        event["stream_id"] = json!(target);
+    }
+    if connection.sender.try_send(Message::Text(event.to_string().into())).is_ok() {
+        response.ready.can_interrupt = false;
+        connection.pending_interrupts.insert(response_id, target.clone());
+    }
+}
+
+fn interrupt_ack(connection: &mut Connection, mut event: Value) -> Option<Message> {
+    let id = event["response_id"].as_str()?;
+    let lane = connection.pending_interrupts.get(id)?;
+    if event.get("stream_id").is_some_and(|value| value != lane) {
+        return None;
+    }
+    let lane = connection.pending_interrupts.remove(id)?;
+    if !lane.is_empty() {
+        event["stream_id"] = json!(lane);
+    }
+    Some(Message::Text(event.to_string().into()))
 }
 
 fn error_event(lane: &str, status: u16, message: &str) -> Message {
@@ -577,12 +646,16 @@ fn error_event_with_code(lane: &str, status: u16, code: &str, message: &str) -> 
     Message::Text(value.to_string().into())
 }
 
-fn parse_create(text: &str) -> anyhow::Result<(String, Value)> {
-    let mut body: Value = serde_json::from_str(text)?;
-    if body["type"] != "response.create" {
-        bail!("此入口接受 response.create 事件");
-    }
-    let lane = match body.get("stream_id") {
+#[derive(Debug)]
+enum ClientEvent {
+    Create(String, Value),
+    Interrupt(String, String),
+}
+
+fn parse_client_event(text: &str) -> Result<ClientEvent, Message> {
+    let mut body: serde_json::Map<String, Value> = serde_json::from_str(text)
+        .map_err(|_| error_event("", 400, "Responses WS 请求必须是 JSON 对象"))?;
+    let lane = match body.remove("stream_id") {
         None => String::new(),
         Some(Value::String(id))
             if !id.is_empty()
@@ -591,19 +664,29 @@ fn parse_create(text: &str) -> anyhow::Result<(String, Value)> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) =>
         {
-            id.clone()
+            id
         }
-        _ => bail!("stream_id 格式无效"),
+        _ => return Err(error_event("", 400, "stream_id 格式无效")),
     };
-    let object = body
-        .as_object_mut()
-        .context("response.create 必须是 JSON 对象")?;
-    object.remove("type");
-    object.remove("stream_id");
-    object.remove("background");
-    // 现有准备链按流式请求配置路由；发给 WS 上游前再去掉 HTTP 字段。
-    object.insert("stream".into(), json!(true));
-    Ok((lane, body))
+    match body.remove("type").as_ref().and_then(Value::as_str) {
+        Some("response.interrupt") => {
+            let id = match body.remove("response_id") {
+                Some(Value::String(id)) if !id.trim().is_empty() => id,
+                _ => return Err(error_event(&lane, 400, "response.interrupt 的 response_id 无效")),
+            };
+            if body.get("mode").and_then(Value::as_str) != Some("discard_partial_items") {
+                return Err(error_event(&lane, 400, "response.interrupt 的 mode 无效"));
+            }
+            Ok(ClientEvent::Interrupt(lane, id))
+        }
+        Some("response.create") => {
+            body.remove("background");
+            // 现有准备链按流式请求配置路由；发给 WS 上游前再去掉 HTTP 字段。
+            body.insert("stream".into(), json!(true));
+            Ok(ClientEvent::Create(lane, Value::Object(body)))
+        }
+        _ => Err(error_event(&lane, 400, "未知的 Responses WS 事件类型")),
+    }
 }
 
 async fn open_request(
@@ -972,11 +1055,14 @@ pub(crate) async fn handle(
         }
         tokio::select! {
             message = ws.next() => match message {
-                Some(Ok(Message::Text(text))) => match parse_create(&text) {
-                    Ok((lane, _)) if draining => {
+                Some(Ok(Message::Text(text))) => match parse_client_event(&text) {
+                    Ok(ClientEvent::Interrupt(lane, response_id)) => {
+                        forward_interrupt(&mut active, &mut connections, &lane, response_id);
+                    }
+                    Ok(ClientEvent::Create(lane, _)) if draining => {
                         send_message(&mut ws, error_event(&lane, 503, HTTP_FALLBACK_MESSAGE)).await?;
                     }
-                    Ok((lane, body)) => {
+                    Ok(ClientEvent::Create(lane, body)) => {
                         if (!lane.is_empty() && !lanes.contains(&lane) && lanes.len() >= 32)
                             || queue.len() >= 64 || queued_bytes.saturating_add(text.len()) > 32 * 1024 * 1024
                         {
@@ -987,7 +1073,7 @@ pub(crate) async fn handle(
                             queue.push_back((lane, body, text.len()));
                         }
                     }
-                    Err(_) => send_message(&mut ws, error_event("", 400, "此入口支持 response.create；事件或 stream_id 无效")).await?,
+                    Err(error) => send_message(&mut ws, error).await?,
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                 Some(Ok(Message::Close(_))) | None => return Ok(()),
@@ -1059,6 +1145,13 @@ pub(crate) async fn handle(
                     let event: Value = serde_json::from_str(&text).context("WS 上游返回无效 JSON")?;
                     let lane = event.get("stream_id").and_then(Value::as_str).unwrap_or("").to_string();
                     let kind = event["type"].as_str().unwrap_or("");
+                    // 中断回执独立于响应流，不能按当前默认 lane 进入中间件或计量。
+                    if matches!(kind, "response.interrupt.accepted" | "response.interrupt.failed") {
+                        if let Some(ack) = connections.get_mut(&id).and_then(|c| interrupt_ack(c, event)) {
+                            send_message(&mut ws, ack).await?;
+                        }
+                        continue;
+                    }
                     // 不带 lane 的连接级错误影响该连接上的全部活动响应。
                     if kind == "error" && event.get("stream_id").is_none()
                         && !active.get("").is_some_and(|response| response.ready.connection == id)
@@ -1082,6 +1175,8 @@ pub(crate) async fn handle(
                         continue;
                     };
                     if response.response_id.is_none() && let Some(response_id) = event.pointer("/response/id").and_then(Value::as_str) {
+                        // Codex 只对 response.created 给出的 ID 发中断，不能用其他事件猜测目标。
+                        response.ready.can_interrupt &= kind == "response.created";
                         response.response_id = Some(response_id.into());
                         registry.lock().unwrap_or_else(|p| p.into_inner()).responses.insert(response_id.into(), Affinity {
                             connection: id.clone(), relay: response.ready.relay.clone(),

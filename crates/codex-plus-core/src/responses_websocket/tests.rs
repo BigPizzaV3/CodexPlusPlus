@@ -257,6 +257,156 @@ async fn helper_ws_preserves_warmup_tools_and_rewrites_review_model() {
     finish(upstream).await;
 }
 
+fn interrupt(id: &str) -> Value {
+    json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+}
+
+#[test]
+fn ws_interrupt_validates_controls_separately_from_create() {
+    let mut named = interrupt("resp");
+    named["stream_id"] = json!("a");
+    assert!(matches!(parse_client_event(&named.to_string()),
+        Ok(ClientEvent::Interrupt(lane, id)) if lane == "a" && id == "resp"));
+    for (event, field) in [
+        (json!({"type":"response.cancel","stream_id":"a"}), "事件类型"),
+        (json!({"type":"response.create","stream_id":""}), "stream_id"),
+        (json!({"type":"response.interrupt","stream_id":1}), "stream_id"),
+        (interrupt(" "), "response_id"),
+        (json!({"type":"response.interrupt","response_id":"r","mode":"bad"}), "mode"),
+    ] {
+        let error = parse_client_event(&event.to_string()).unwrap_err();
+        let value: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
+        assert_eq!(value["status"], 400);
+        assert!(value["error"]["message"].as_str().unwrap().contains(field));
+        if event["stream_id"] == "a" {
+            assert_eq!(value["stream_id"], "a");
+        }
+    }
+}
+
+#[test]
+fn ws_interrupt_requires_official_lite_upstream() {
+    let url = reqwest::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+    let relay = reqwest::Url::parse("https://chatgpt.com.example.org/v1/responses").unwrap();
+    let lite = json!({"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
+    assert!(supports_interrupt(&url, Some("account"), &lite));
+    assert!(!supports_interrupt(&relay, Some("account"), &lite));
+    assert!(!supports_interrupt(&url, None, &lite));
+    assert!(!supports_interrupt(&url, Some("account"), &create("")));
+}
+
+#[tokio::test]
+async fn ws_interrupt_routes_once_by_active_id_and_correlates_late_ack() {
+    if isolated("ws_interrupt_routes_once_by_active_id_and_correlates_late_ack").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let mut active = HashMap::new();
+    let mut connections = HashMap::new();
+    let mut receivers = HashMap::new();
+    for lane in ["", "a"] {
+        let (opened, _peer) = tokio::join!(
+            prepare_request(
+                lane.into(), create(lane), ClientHeaders::read(""), "/v1/responses".into(),
+                crate::launcher::ProxyOpener::Legacy, Arc::new(Mutex::new(Registry::default())),
+            ),
+            async { tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap() },
+        );
+        let mut response = opened.map_err(|error| error.message).unwrap().response;
+        // 仅在模拟连接上开启能力，用写队列检查实际发往哪条连接的帧。
+        response.ready.can_interrupt = true;
+        response.response_id = Some("resp".into());
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        receivers.insert(lane, receiver);
+        connections.insert(response.ready.connection.clone(), Connection {
+            sender, task: tokio::spawn(async {}), pending_interrupts: HashMap::new(),
+        });
+        active.insert(lane.to_owned(), response);
+    }
+    forward_interrupt(&mut active, &mut connections, "", "resp".into()); // ID 有歧义
+    active.get_mut("").unwrap().response_id = Some("default".into());
+    forward_interrupt(&mut active, &mut connections, "a", "default".into()); // lane 冲突
+    forward_interrupt(&mut active, &mut connections, "", "stale".into());
+    assert!(receivers.values_mut().all(|rx| rx.try_recv().is_err()));
+    forward_interrupt(&mut active, &mut connections, "", "resp".into());
+    forward_interrupt(&mut active, &mut connections, "a", "resp".into());
+    let sent = receivers.get_mut("a").unwrap().try_recv().unwrap();
+    let mut expected = interrupt("resp");
+    expected["stream_id"] = json!("a");
+    assert_eq!(serde_json::from_str::<Value>(sent.to_text().unwrap()).unwrap(), expected);
+    assert!(receivers.values_mut().all(|rx| rx.try_recv().is_err()));
+    assert_eq!(active.len(), 2);
+    let ack = json!({"type":"response.interrupt.accepted","response_id":"resp"});
+    let other = connections.get_mut(&active[""].ready.connection).unwrap();
+    assert!(interrupt_ack(other, ack.clone()).is_none());
+    let target = connections.get_mut(&active.remove("a").unwrap().ready.connection).unwrap();
+    let mut wrong = ack.clone();
+    wrong["stream_id"] = json!("b");
+    assert!(interrupt_ack(target, wrong).is_none());
+    let received = interrupt_ack(target, ack.clone()).unwrap();
+    let value: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
+    assert_eq!(value["stream_id"], "a");
+    assert_eq!(value["type"], "response.interrupt.accepted");
+    assert!(interrupt_ack(target, ack).is_none());
+
+    forward_interrupt(&mut active, &mut connections, "", "default".into());
+    let sent = receivers.get_mut("").unwrap().try_recv().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(sent.to_text().unwrap()).unwrap(), interrupt("default"));
+    let failed = json!({"type":"response.interrupt.failed","response_id":"default"});
+    let other = connections.get_mut(&active[""].ready.connection).unwrap();
+    let received = interrupt_ack(other, failed.clone()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(received.to_text().unwrap()).unwrap(), failed);
+    assert!(active.contains_key(""));
+}
+
+#[tokio::test]
+async fn helper_ws_interrupt_drains_unknown_upstream_and_preserves_continuation() {
+    if isolated("helper_ws_interrupt_drains_unknown_upstream_and_preserves_continuation").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let (url, task) = helper(1).await;
+    let mut ws = client(&format!("{url}/v1/responses"), &[]).await;
+    let mut request = create("");
+    request["client_metadata"] = json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+    send(&mut ws, request).await;
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut upstream = tokio_tungstenite::accept_async(socket).await.unwrap();
+    assert_eq!(next(&mut upstream).await["type"], "response.create");
+    send(&mut upstream, json!({"type":"response.created","response":{"id":"main"}})).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "main");
+    send(&mut upstream, json!({"type":"response.output_item.done","output_index":0,
+        "item":{"type":"reasoning","id":"rs_1","summary":[]}})).await;
+    assert_eq!(next(&mut ws).await["type"], "response.output_item.done");
+    send(&mut ws, interrupt("main")).await;
+    // 并发 lane 的 create 是同一条下游连接的读屏障，中断不能变成上游请求或本地错误。
+    send(&mut ws, create("other")).await;
+    let other = next(&mut upstream).await;
+    assert_eq!(other["type"], "response.create");
+    assert_eq!(other["stream_id"], "other");
+    send(&mut upstream, completed("other", "other")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "other");
+    send(&mut upstream, completed("main", "")).await;
+    let terminal = next(&mut ws).await;
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["usage"]["total_tokens"], 4);
+    send(&mut ws, interrupt("main")).await;
+    let mut continuation = create("");
+    continuation["previous_response_id"] = json!("main");
+    send(&mut ws, continuation).await;
+    let followup = next(&mut upstream).await;
+    assert_eq!(followup["type"], "response.create");
+    assert_eq!(followup["previous_response_id"], "main");
+    send(&mut upstream, completed("followup", "")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "followup");
+    assert!(!http_fallback_active());
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+}
+
 #[tokio::test]
 async fn helper_ws_named_lanes_share_connection_run_in_parallel_and_keep_fifo() {
     if isolated("helper_ws_named_lanes_share_connection_run_in_parallel_and_keep_fifo").await {
@@ -418,6 +568,7 @@ async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() 
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let event = next(&mut ws).await;
         assert_eq!(event["stream_id"], "a");
+        send(&mut ws, json!({"type":"response.created","stream_id":"a","response":{"id":"a1"}})).await;
         release_rx.await.unwrap();
         send(&mut ws, completed("a1", "a")).await;
         let _ = ws.next().await;
@@ -442,7 +593,7 @@ async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() 
     let mut first = create("a");
     first["model"] = json!("ws-test/ws-model");
     send(&mut ws, first).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "a1");
     let mut other = create("b");
     other["model"] = json!("ws-http-only/ws-model");
     send(&mut ws, other).await;
@@ -450,7 +601,8 @@ async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() 
     let error = next(&mut ws).await;
     assert_eq!(error["stream_id"], "b", "{error}");
     assert_eq!(error["type"], "error");
-    // 排空期间新的请求直接拒绝，不再发往上游。
+    // 排空期间只拒绝新请求，进行中响应的控制帧不能收到 503 或导致提前关闭。
+    send(&mut ws, interrupt("a1")).await;
     send(&mut ws, create("c")).await;
     let rejected = next(&mut ws).await;
     assert_eq!(rejected["stream_id"], "c", "{rejected}");

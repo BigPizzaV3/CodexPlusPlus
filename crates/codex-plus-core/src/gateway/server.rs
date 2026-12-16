@@ -500,7 +500,7 @@ async fn handle_images(
                 &answer,
             )
             && let Some(minimal_request) =
-                crate::gateway::images::strip_optional_json_fields(&request, content_type)
+                crate::gateway::images::strip_optional_fields_for_target(&request, content_type, Some(&relay))
             && let Ok(mut retry_upstream) = crate::protocol_proxy::open_gateway_image_request(
                 &relay,
                 edits,
@@ -635,6 +635,9 @@ pub(crate) async fn open_responses_for_agent(
     {
         let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
         if route::retired_codex_model(&gateway, binding, &slug) || route::is_disabled_group_model(&gateway, &slug) {
+            if let Some(id) = live_request_id {
+                crate::request_log::mark_local_rejection(id);
+            }
             return Err(RetiredCodexModel(slug).into());
         }
     }
@@ -693,7 +696,12 @@ pub(crate) async fn open_responses_for_agent(
         effective_target_model.as_deref().unwrap_or(model),
         conversation.as_deref(),
         &request,
-    )?;
+    ).inspect_err(|_| {
+        // 托管记忆请求不走意图分类，此处失败时还没有向上游发过请求。
+        if is_memory_request && let Some(id) = live_request_id {
+            crate::request_log::mark_local_rejection(id);
+        }
+    })?;
     if effective_target_model.is_some() {
         // 动态规则改派时不覆盖原模型组的会话粘滞记录。
         plan.sticky_ttl = None;
@@ -1352,6 +1360,7 @@ async fn handle_claude_messages(
             let status = if is_client_rejection(&error) {
                 400
             } else if error.downcast_ref::<pipeline::LocalRateLimited>().is_some() {
+                request_log.entry.locally_rejected = true;
                 // 本地限速排队超时：不是上游坏了，按限流回给客户端。
                 429
             } else {

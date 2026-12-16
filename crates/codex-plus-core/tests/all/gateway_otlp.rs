@@ -23,6 +23,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn sample_entry(id: &str, thread_id: Option<&str>) -> RequestLogEntry {
     RequestLogEntry {
         purpose: None,
+        locally_rejected: false,
         id: id.to_string(),
         timestamp_ms: 1_735_000_001_250,
         started_at_ms: 1_735_000_000_000,

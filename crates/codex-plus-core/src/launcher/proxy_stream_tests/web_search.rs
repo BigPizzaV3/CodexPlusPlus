@@ -74,15 +74,16 @@ async fn open_sse(body: &str) -> (reqwest::Response, tokio::net::TcpStream) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/stream", listener.local_addr().unwrap());
     let send = reqwest::Client::builder().no_proxy().build().unwrap().get(url).send();
-    let serve = async {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        read_http_request(&mut socket).await.unwrap();
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
-        socket.write_all(body.as_bytes()).await.unwrap();
-        socket
-    };
-    let (response, socket) = tokio::join!(send, serve);
+    let (response, socket) = tokio::join!(send, serve_open_sse(&listener, body));
     (response.unwrap(), socket)
+}
+
+async fn serve_open_sse(listener: &tokio::net::TcpListener, body: &str) -> tokio::net::TcpStream {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    read_http_request(&mut socket).await.unwrap();
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+    socket.write_all(body.as_bytes()).await.unwrap();
+    socket
 }
 
 async fn delivered(mut upstream: UpstreamProxyResponse) -> (String, ProxyRequestLog) {
@@ -110,17 +111,49 @@ const ANSWER: &str = concat!(
 async fn http_stream_retains_usage_and_terminal_receipt_with_and_without_search() {
     crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
         for search in [false, true] {
-            let (response, socket) = open_sse(ANSWER).await;
-            drop(socket);
+            let (response, _socket) = open_sse(ANSWER).await;
             let mut upstream = live_fixture(response, "http://127.0.0.1:1");
             if !search { upstream.web_search_context = None; }
-            let (body, log) = delivered(upstream).await;
+            let (body, log) = tokio::time::timeout(std::time::Duration::from_secs(3), delivered(upstream))
+                .await.expect("收到 [DONE] 后不应等待上游 EOF");
+            assert_eq!(body.matches("event: response.completed").count(), 1);
             let usage = log.entry.usage.as_ref().unwrap();
             assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
             assert!(usage.cached_tokens_known);
             assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
             assert_eq!(log.entry.final_response_evidence.as_deref(), Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1));
             assert_eq!(log.entry.final_response_id.as_deref(), completed_response_from_sse(&body)["response"]["id"].as_str());
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn done_without_chunked_trailer_preserves_usage_but_not_receipt() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        for search in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/stream", listener.local_addr().unwrap());
+            let send = reqwest::Client::builder().no_proxy().build().unwrap().get(url).send();
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_http_request(&mut socket).await.unwrap();
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                socket.write_all(format!("{headers}{:x}\r\n{ANSWER}\r\n", ANSWER.len()).as_bytes()).await.unwrap();
+                // 故意不发结束块，也不关闭连接。
+                socket
+            };
+            let (response, _held) = tokio::join!(send, serve);
+            let mut upstream = live_fixture(response.unwrap(), "http://127.0.0.1:1");
+            if !search {
+                upstream.web_search_context = None;
+            }
+            let (body, log) = tokio::time::timeout(std::time::Duration::from_secs(3), delivered(upstream))
+                .await.expect("缺 HTTP 尾块时也应有界收尾");
+            assert_eq!(body.matches("event: response.completed").count(), 1);
+            assert!(!body.contains("response.failed"));
+            assert_eq!(log.entry.usage.as_ref().unwrap().input_tokens, 12);
+            assert!(log.entry.final_response_id.is_none());
+            assert!(log.entry.final_response_evidence.is_none());
         }
     }).await;
 }
@@ -132,6 +165,41 @@ async fn mock_search() -> wiremock::MockServer {
         "results":[{"title":"result","url":"https://example.org","content":"result"}]
     }))).expect(1).mount(&server).await;
     server
+}
+
+async fn search_with_usage(
+    search: &wiremock::MockServer,
+    followup: &tokio::net::TcpListener,
+) -> (UpstreamProxyResponse, tokio::net::TcpStream) {
+    let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust").replace(
+        "data: [DONE]",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]",
+    );
+    let (response, socket) = open_sse(&call).await;
+    let mut upstream = live_fixture(response, &format!("http://{}", followup.local_addr().unwrap()));
+    upstream.web_search_context.as_mut().unwrap().search_endpoint = Some(format!("{}/search", search.uri()));
+    (upstream, socket)
+}
+
+#[tokio::test]
+async fn web_search_retains_followup_usage_and_receipt_without_waiting_for_eof() {
+    crate::extension_gateway::with_codex_response_plan_for_tests(Some(vec![]), async {
+        let search = mock_search().await;
+        let followup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (upstream, _first) = search_with_usage(&search, &followup).await;
+        // 两轮的连接都保持打开，确认 [DONE] 足以启动下一轮并完成最终交付。
+        let ((body, log), _second) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(delivered(upstream), serve_open_sse(&followup, ANSWER))
+        }).await.expect("搜索两轮都不应等待上游 EOF");
+        assert!(body.contains("web_search_call"));
+        assert!(body.contains("\"delta\":\"answer\""));
+        assert_eq!(body.matches("event: response.completed").count(), 1);
+        let usage = log.entry.usage.as_ref().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+        assert_eq!(log.entry.stream_outcome.as_deref(), Some("ok"));
+        assert_eq!(log.entry.final_response_evidence.as_deref(), Some(crate::request_log::FINAL_RESPONSE_EVIDENCE_V1));
+        assert_eq!(log.entry.final_response_id.as_deref(), completed_response_from_sse(&body)["response"]["id"].as_str());
+    }).await;
 }
 
 #[tokio::test]
@@ -211,6 +279,34 @@ async fn web_search_headers_only_times_out_without_issuing_receipt() {
 }
 
 #[tokio::test]
+async fn web_search_followup_headers_only_times_out_and_preserves_first_usage() {
+    use crate::launcher::{UpstreamWait, web_search_stream::forward_web_search_protocol_proxy_stream};
+    use std::time::Duration;
+    let search = mock_search().await;
+    let followup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut upstream, _first) = search_with_usage(&search, &followup).await;
+    let context = upstream.web_search_context.take().unwrap();
+    let mut log = ProxyRequestLog::begin_with("POST", "/responses", None, None, true);
+    log.record_upstream(&upstream);
+    let mut sink = Output::default();
+    let mut terminal = None;
+    let wait = UpstreamWait { live_request_id: None, idle: Duration::from_millis(500) };
+    let forward = forward_web_search_protocol_proxy_stream(
+        &mut sink, &mut upstream, context, ProxySessionHeaders::default(), wait, &mut terminal, &mut log,
+    );
+    let (result, _second) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(forward, serve_open_sse(&followup, ""))
+    }).await.expect("二段仅返回响应头时应触发空闲超时");
+    assert!(result.unwrap().0.unwrap().contains("空闲超时"));
+    assert!(!log.entry.success && terminal.is_none());
+    let usage = log.entry.usage.as_ref().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (10, 2));
+    let body = String::from_utf8(sink.0).unwrap();
+    assert_eq!(body.matches("event: response.failed").count(), 1);
+    assert!(!body.contains("event: response.completed"));
+}
+
+#[tokio::test]
 async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads() {
     use crate::request_log::{cancel_live_request, request_log_test_guard, running_requests};
     use std::time::Duration;
@@ -219,8 +315,7 @@ async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads(
     for stage in ["headers", "provider", "followup"] {
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let call = sse_chat_search_call("chatcmpl-first", "call_first", "rust");
-        let (response, mut socket) = open_sse(if stage == "headers" { "" } else { &call }).await;
-        if stage != "headers" { socket.shutdown().await.unwrap(); }
+        let (response, _first) = open_sse(if stage == "headers" { "" } else { &call }).await;
         let mut upstream = live_fixture(response, &format!("http://{}", stalled.local_addr().unwrap()));
         if stage == "followup" {
             upstream.web_search_context.as_mut().unwrap().search_endpoint = Some(format!("{}/search", search.uri()));
@@ -236,14 +331,11 @@ async fn web_search_cancels_by_live_id_during_first_provider_and_followup_reads(
         );
         let cancel = async {
             let _pending = if stage == "headers" {
-                tokio::task::yield_now().await;
                 None
             } else {
-                let (mut conn, _) = stalled.accept().await.unwrap();
-                read_http_request(&mut conn).await.unwrap();
-                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
-                Some(conn)
+                Some(serve_open_sse(&stalled, "").await)
             };
+            tokio::task::yield_now().await;
             let row = running_requests().into_iter().find(|row| row.id == id).unwrap();
             assert_eq!(row.first_token_ms.is_some(), stage != "headers", "{stage}");
             assert!(cancel_live_request(&id));

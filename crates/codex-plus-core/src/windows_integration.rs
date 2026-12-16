@@ -779,10 +779,12 @@ impl VerifiedStopProcess {
             .ok_or_else(|| anyhow::anyhow!("无法读取多开进程映像"))
     }
 
+    pub fn command_line(&self) -> anyhow::Result<String> {
+        process_command_line_from_handle(self.native()).context("无法读取进程命令行")
+    }
+
     pub fn arguments(&self) -> anyhow::Result<Vec<String>> {
-        process_command_line_from_handle(self.native())
-            .and_then(|line| command_line_arguments(&line))
-            .ok_or_else(|| anyhow::anyhow!("无法读取多开进程参数"))
+        command_line_arguments(&self.command_line()?).context("无法读取多开进程参数")
     }
 
     pub fn stop_environment(&self) -> anyhow::Result<StopProcessEnvironment> {
@@ -986,6 +988,13 @@ struct RemoteUnicodeString {
 #[cfg(windows)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        information_class: u32,
+        information: *mut core::ffi::c_void,
+        information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+
     fn NtQueryInformationProcess(
         process_handle: HANDLE,
         information_class: u32,
@@ -1183,10 +1192,67 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// ProcessIdToSessionId 对其他 RDP 用户可能拒绝访问。独立读取系统进程快照，
+/// 仅供排除已确认的其他会话；不打开目标进程，也不授予任何停止权限。
+#[cfg(windows)]
+pub(crate) fn process_session_snapshot() -> anyhow::Result<std::collections::HashMap<u32, u32>> {
+    // winternl.h 的 SYSTEM_PROCESS_INFORMATION 前缀。只读取整数，不解引用映像名。
+    #[repr(C)]
+    struct ProcessHeader {
+        next: u32,
+        _threads: u32,
+        _reserved: [u8; 48],
+        _image: RemoteUnicodeString,
+        _priority: i32,
+        pid: usize,
+        _parent: usize,
+        _handles: u32,
+        session: u32,
+    }
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004_u32 as i32;
+    let mut size = 1024_usize * 1024;
+    loop {
+        anyhow::ensure!(size <= 64 * 1024 * 1024, "Windows 会话快照超过安全上限");
+        let mut buffer = vec![0_u64; size.div_ceil(8)];
+        let mut returned = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+                &mut returned,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            size = (size * 2).max(returned as usize);
+            continue;
+        }
+        let mut remaining = returned as usize;
+        anyhow::ensure!(status == 0 && remaining <= size, "无法读取 Windows 会话快照");
+        let mut entries = std::collections::HashMap::new();
+        let mut cursor = buffer.as_ptr().cast::<u8>();
+        loop {
+            let header_size = std::mem::size_of::<ProcessHeader>();
+            anyhow::ensure!(remaining >= header_size, "Windows 会话快照不完整");
+            // 每个偏移都在本次返回的有效字节内，进程记录长度可变。
+            let entry = unsafe { cursor.cast::<ProcessHeader>().read_unaligned() };
+            anyhow::ensure!(
+                entries.insert(u32::try_from(entry.pid)?, entry.session).is_none(),
+                "Windows 会话快照包含重复 PID"
+            );
+            let step = entry.next as usize;
+            if step == 0 {
+                return Ok(entries);
+            }
+            anyhow::ensure!((header_size..remaining).contains(&step), "Windows 会话快照偏移无效");
+            cursor = cursor.wrapping_add(step);
+            remaining -= step;
+        }
+    }
+}
+
 /// 读取进程所属的 Windows 会话；已经退出的 PID 返回 `None`。
-///
-/// 该查询不需要打开进程句柄，停止主实例前先用它排除其他交互式会话，
-/// 避免无关用户的 `ChatGPT.exe` 因句柄权限或坏 argv 阻断当前实例。
 #[cfg(windows)]
 pub(crate) fn process_session_id(process_id: u32) -> anyhow::Result<Option<u32>> {
     anyhow::ensure!(process_id != 0, "拒绝查询无效进程 PID");
@@ -1976,6 +2042,13 @@ mod tests {
         assert!(app_score > ime_score);
         assert_eq!(ime_score, tool_score);
         assert_eq!(auxiliary_app_score, ProcessWindowScore::Fallback);
+    }
+
+    #[test]
+    fn system_snapshot_matches_current_process_session() {
+        let pid = std::process::id();
+        let sessions = process_session_snapshot().unwrap();
+        assert_eq!(sessions[&pid], process_session_id(pid).unwrap().unwrap());
     }
 
     /// 只能在 Windows 上跑：读自身进程命令行（走 PEB）应能看到测试二进制。

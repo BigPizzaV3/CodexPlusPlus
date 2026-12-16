@@ -38,8 +38,6 @@ import {
   type PickerSection,
   maskAccountName,
   relativeTime,
-  type ImageOption,
-  imageModelLabel,
   isFavoriteModel,
   toggleFavoriteModel,
   type GatewayResult,
@@ -717,8 +715,11 @@ function AgentDetail({
           {t("高级")}
         </summary>
         {agent.ownModels ? <OwnModelsRow agent={agent} busy={busy} payload={payload} run={run} /> : null}
-        {/* 目前只有 Codex 自己会发生图请求；别的 Agent 有了生图工具再显示。 */}
-        {agent.agent === "codex" ? <ImageModelRow agent={agent.agent} busy={busy} payload={payload} run={run} /> : null}
+        {agent.agent === "codex" && openImageSettings ? (
+          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
+            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
+          </SetLine>
+        ) : null}
         {/* Codex 给会话起名时另开临时线程（首次用内置轻量模型，重新起名用会话当前模型），默认照原模型路由，可单独指定。 */}
         {agent.agent === "codex" ? (
           <SetLine hint={t("给会话起名用；不指定时跟 Codex 自己选的一样")} title={t("起名模型")} tooltip={t("Codex 给会话起名、重新起名的请求发给这个模型；不指定时照 Codex 自己选的模型路由")}>
@@ -781,7 +782,7 @@ function AgentDetail({
         {/* Codex 记忆提取与整合（#3718）：分别托管 config.toml 的 [memories].extract_model / consolidation_model 并严格路由，不静默回退。 */}
         {agent.agent === "codex" ? (
           <SetLine
-            hint={t("记忆提取用；不指定时保持 Codex 默认")}
+            hint={draft.memoryExtractModel?.trim() ? t("使用指定的供应商与模型，不自动换到其他供应商") : t("使用 Codex 原生设置或默认模型，不一定跟随主对话供应商")}
             title={t("记忆提取模型")}
             tooltip={t("指定后自动管理 config.toml 中 [memories] 的 extract_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
           >
@@ -800,7 +801,7 @@ function AgentDetail({
         ) : null}
         {agent.agent === "codex" ? (
           <SetLine
-            hint={t("记忆整合用；不指定时保持 Codex 默认")}
+            hint={draft.memoryConsolidationModel?.trim() ? t("使用指定的供应商与模型，不自动换到其他供应商") : t("使用 Codex 原生设置或默认模型，不一定跟随主对话供应商")}
             title={t("记忆整合模型")}
             tooltip={t("指定后自动管理 config.toml 中 [memories] 的 consolidation_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
           >
@@ -815,11 +816,6 @@ function AgentDetail({
               pinProvider
               value={draft.memoryConsolidationModel}
             />
-          </SetLine>
-        ) : null}
-        {agent.agent === "codex" && openImageSettings ? (
-          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
-            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
           </SetLine>
         ) : null}
         <SetLine hint={t("池里没有的模型名怎么处理")} title={t("未知模型名")}>
@@ -1351,62 +1347,6 @@ function withOwnSection(sections: PickerSection[], own: PickerSection | null): P
   if (!own) return sections;
   const custom = sections.findIndex((section) => section.key === "custom");
   return custom < 0 ? [...sections, own] : [...sections.slice(0, custom), own, ...sections.slice(custom)];
-}
-
-/** 一项生图选项的显示名：「ChatGPT Pro · GPT Image」。 */
-function imageOptionLabel(option: ImageOption): string {
-  return `${maskAccountName(shortProviderName(option.providerName))} · ${imageModelLabel(option.model, option.vendorPicks)}`;
-}
-
-/** Agent 详情里的「生图模型」：这个 Agent 的生图请求经网关发给谁。 */
-function ImageModelRow({ agent, payload, busy, run }: { agent: string; payload: GatewayPayload | null; busy: string | null; run: Run }) {
-  const value = payload?.gateway.imageModels?.[agent] ?? "";
-  const inlineUrls = !(payload?.gateway.imageKeepUrls ?? []).includes(agent);
-  const options = payload?.imageOptions ?? [];
-  const auto = payload?.imageAuto ?? null;
-  const known = value === "" || value === "off" || options.some((option) => option.id === value);
-  const items = [
-    { value: "", label: auto ? tf("自动 · {0}", [imageOptionLabel(auto)]) : t("自动"), hint: t("ChatGPT 账号优先，其次按池里的顺序每家试一次，优先用请求里写的模型") },
-    ...options.map((option) => ({
-      value: option.id,
-      label: imageOptionLabel(option),
-      hint: option.vendorPicks ? t("ChatGPT 后端自己选生图模型") : t("只发给这一家，失败不换"),
-    })),
-    ...(known ? [] : [{ value, label: tf("{0}（已不可用）", [value]), hint: t("所在的供应商已删除或关闭") }]),
-    { value: "off", label: t("关闭"), hint: t("生图请求直接报错") },
-  ];
-  return (
-    <>
-      <SetLine
-        hint={value === "" && !auto ? t("池里还没有能生图的模型：登录 ChatGPT 账号，或给供应商加上生图模型") : t("Codex 的生图请求发给谁")}
-        title={t("生图模型")}
-      >
-        <AppSelect
-          className="gw-image-select"
-          disabled={busy !== null}
-          label={t("生图模型")}
-          menuWidth={320}
-          onChange={(next) => void run(`image:${agent}`, "save_gateway_image_model", { agent, model: next }, t("保存生图模型"), true)}
-          options={items}
-          value={value}
-        />
-      </SetLine>
-      {value !== "off" ? (
-        <SetLine
-          hint={t("上游只给图片链接时，下载下来再交给 Codex")}
-          title={t("图片链接转成图片数据")}
-          tooltip={t("上游只返回图片链接时，本地服务把图下载下来转成图片数据再交给 Agent（Codex 只认图片数据）。关掉后原样转发链接。")}
-        >
-          <Switch
-            pending={busy !== null}
-            label={t("图片链接转成图片数据")}
-            on={inlineUrls}
-            onToggle={() => void run(`image-inline:${agent}`, "save_gateway_image_inline", { agent, enabled: !inlineUrls }, t("保存生图选项"), true)}
-          />
-        </SetLine>
-      ) : null}
-    </>
-  );
 }
 
 /** Agent 详情里的「自带模型」：模型下拉里列不列 Agent 自己的模型（直连，不经 Codex++）。 */

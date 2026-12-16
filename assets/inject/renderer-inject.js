@@ -4943,7 +4943,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="checking"] { background: var(--codex-plus-warning, #d97706); }
       #${codexPlusSidebarNavId} button:hover { background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected)); }
       #${codexPlusSidebarNavId} button[data-active="true"] { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
-      html[data-codex-plus-page-open] [data-sidebar-primary-navigation] .sidebar-item[aria-current="page"]:not([data-codex-plus-sidebar-entry], :hover, [aria-expanded="true"])
+      html[data-codex-plus-page-open] [data-sidebar-primary-navigation] .sidebar-item[aria-current="page"]:not([data-codex-plus-sidebar-nav] *, :hover, [aria-expanded="true"])
         { background-color: transparent !important; }
       /* 插件页「公开」页签的本机分类标题：点了看这一类的全部（选择器与 62-plugin-market-adapter 的 codexPlusPluginCategoryTitle 一致）。 */
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*)) { cursor: pointer; }

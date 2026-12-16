@@ -3102,6 +3102,7 @@ impl ProxyRequestLog {
             entry: crate::request_log::RequestLogEntry {
                 route: None,
                 purpose: request.and_then(crate::request_log::request_purpose),
+                locally_rejected: false,
                 context_summary: None,
                 id: crate::request_log::RequestLogEntry::new_id(started_at_ms),
                 timestamp_ms: started_at_ms,
@@ -3450,6 +3451,7 @@ async fn handle_protocol_proxy_connection_inner(
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
                     "400 Bad Request"
                 } else if local_limited.is_some() {
+                    request_log.entry.locally_rejected = true;
                     // 网关本地限速排队超时：按限流回给客户端，不当成上游故障。
                     "429 Too Many Requests"
                 } else {
@@ -5787,7 +5789,10 @@ pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity:
     !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
         && client_identity.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("originator")
-                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
+                && matches!(
+                    value.as_str(),
+                    "Codex Desktop" | "codex_work_desktop" | "codex_cli_rs" | "codex_exec"
+                )
         })
         && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
             settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
@@ -6048,6 +6053,27 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     Ok((failure, log.entry.usage.take(), detail, first_output_at_ms))
 }
 
+// 无独立消息边界的 HTTP/1 流由 [DONE] 结束；分块、定长或 HTTP/2 还有独立的
+// 传输完成信号。短暂核验尾部，只决定是否登记回执，不追发失败或重试已交付的内容。
+fn needs_chat_body_end(response: &reqwest::Response) -> bool {
+    response.headers().contains_key(reqwest::header::TRANSFER_ENCODING)
+        || response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
+        || !matches!(response.version(), reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11)
+}
+
+async fn chat_body_end_verified<T: AsRef<[u8]>>(
+    chunks: &mut (impl futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin),
+) -> bool {
+    tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        while let Some(chunk) = chunks.next().await {
+            if !chunk.is_ok_and(|bytes| bytes.as_ref().iter().all(u8::is_ascii_whitespace)) {
+                return false;
+            }
+        }
+        true
+    }).await.unwrap_or(false)
+}
+
 // 先登记已观察到的计量与失败；下游断开不能抹去上游的真实结果。
 async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     stream: &mut S,
@@ -6067,6 +6093,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
 )> {
     *final_response_usage = None;
     let idle_timeout = upstream_stream_idle_timeout();
+    let check_body_end = needs_chat_body_end(&response);
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
@@ -6293,6 +6320,13 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         None,
                         first_output_at_ms,
                     ));
+                }
+                if converter.saw_done() {
+                    if check_body_end && !chat_body_end_verified(&mut chunks).await {
+                        record_chat_converter_usage(thread_id, &converter);
+                        return Ok((None, None, first_output_at_ms));
+                    }
+                    break;
                 }
             }
             Err(reason) => {

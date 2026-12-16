@@ -2068,6 +2068,27 @@ fn responses_request_converts_to_chat_completions() {
 }
 
 #[test]
+fn responses_chat_conversion_preserves_terminal_tool_definitions() {
+    for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+        let parameters = json!({"type":"object", "properties":{"cmd":{"type":"string"}}, "required":["cmd"]});
+        let converted = responses_to_chat_completions(json!({
+            "model": model, "input": "tool schema test",
+            "tools": [
+                {"type":"function", "name":"exec_command", "parameters":parameters},
+                {"type":"function", "name":"shell_command", "parameters":parameters}
+            ]
+        })).unwrap();
+        let tools = converted["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        for (tool, expected) in tools.iter().zip(["exec_command", "shell_command"]) {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["function"]["name"], expected);
+            assert_eq!(tool["function"]["parameters"]["required"], json!(["cmd"]));
+        }
+    }
+}
+
+#[test]
 fn responses_request_matches_ccs_reasoning_and_tool_choice_edges() {
     let non_reasoning = responses_to_chat_completions(json!({
         "model": "gpt-4o",

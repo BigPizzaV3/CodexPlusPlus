@@ -12,18 +12,19 @@ type DispatchEntry = Pick<RequestLogEntry, "state" | "attempts" | "locallyReject
 
 export function requestDispatch(entry: DispatchEntry) {
   if (entry.state === "running") return "进行中";
+  const steps = entry.route?.steps ?? [];
+  const attempted = steps.some(step => step.outcome !== "skipped");
   if (entry.statusCode === 429) {
     // 冷却日志保留候选供应商和模型，仅表示原计划，不能拿它当已发送的证据。
-    const steps = entry.route?.steps ?? [];
-    if (entry.route?.result === "cooling" && !entry.attempts && !steps.length && entry.upstreamStartedAtMs == null) return "本地冷却，未发送";
+    if (entry.route?.result === "cooling" && !entry.attempts && !steps.length && !entry.route.truncated && entry.upstreamStartedAtMs == null) return "本地冷却，未发送";
     if (entry.locallyRejected) {
-      if (entry.attempts || steps.length || entry.upstreamStartedAtMs != null) return "尝试上游后本地限速";
+      if (entry.attempts || attempted || entry.upstreamStartedAtMs != null) return "尝试上游后本地限速";
       return entry.route && !entry.route.truncated ? "本地限速，未发送" : "本地限速";
     }
     if (steps.at(-1)?.status === 429 || entry.upstreamStartedAtMs != null && entry.attempts > 0) return "上游返回 429";
   }
-  if (entry.upstreamStartedAtMs != null || (entry.attempts > 0 && (entry.relayId || entry.relayName))) return "已尝试上游";
-  if (entry.locallyRejected && entry.attempts === 0 && !entry.upstreamModel && !entry.relayId && !entry.relayName) return "本地拒绝，未发送";
+  if (attempted || entry.upstreamStartedAtMs != null || (entry.attempts > 0 && (entry.relayId || entry.relayName))) return "已尝试上游";
+  if (entry.locallyRejected && !entry.route?.truncated && entry.attempts === 0 && !entry.upstreamModel && !entry.relayId && !entry.relayName) return "本地拒绝，未发送";
   return "未知";
 }
 

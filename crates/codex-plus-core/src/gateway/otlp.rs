@@ -828,6 +828,7 @@ pub async fn export_entry(
 fn synthetic_test_entry(now_ms: u64) -> RequestLogEntry {
     RequestLogEntry {
         purpose: None,
+        locally_rejected: false,
         id: format!("otlp-test-{now_ms}"),
         timestamp_ms: now_ms,
         started_at_ms: now_ms.saturating_sub(12),

@@ -83,7 +83,7 @@ pub fn stop_windows_main_codex_processes_excluding_and_wait(
     launch_extra_args: Option<&[String]>,
     isolated_user_data_roots: &[PathBuf],
 ) -> Result<usize> {
-    use crate::windows_integration::{VerifiedStopProcess, bounded_process_snapshot};
+    use crate::windows_integration::VerifiedStopProcess;
 
     let expected_name = expected_executable
         .file_name()
@@ -127,21 +127,7 @@ pub fn stop_windows_main_codex_processes_excluding_and_wait(
     } else {
         None
     };
-    let candidates = || -> Result<Vec<u32>> {
-        let mut candidates = Vec::new();
-        for process in bounded_process_snapshot(65_536)? {
-            if !process.exe_file.eq_ignore_ascii_case(expected_name) {
-                continue;
-            }
-            if matches!(
-                crate::windows_integration::process_session_id(process.process_id)?,
-                Some(session_id) if session_id == context.owner.session_id
-            ) {
-                candidates.push(process.process_id);
-            }
-        }
-        Ok(candidates)
-    };
+    let candidates = || session_candidates(expected_name, context.owner.session_id);
     let stopped = capture_and_stop(
         candidates()?,
         VerifiedStopProcess::capture,
@@ -170,6 +156,107 @@ pub fn stop_windows_main_codex_processes_excluding_and_wait(
         )?;
     }
     Ok(stopped)
+}
+
+/// 自动接管只允许向同一代、默认数据目录、没有调试参数的主窗口请求正常退出。
+#[cfg(windows)]
+pub(crate) fn request_takeover_close(
+    executable: &Path,
+    instance: &crate::auto_takeover::InstanceKey,
+) -> Result<bool> {
+    use crate::windows_integration::VerifiedStopProcess;
+    anyhow::ensure!(
+        executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::app_paths::is_windows_desktop_app_executable_name),
+        "缺少可信的 Codex 桌面应用入口"
+    );
+    let manager = VerifiedStopProcess::capture(std::process::id(), false)?
+        .context("无法确认管理器身份")?;
+    let context = stop_context(
+        executable,
+        Some(&[]),
+        manager.stop_owner()?,
+        manager.stop_environment()?,
+        None,
+    )?;
+    let Some(process) = VerifiedStopProcess::capture(instance.pid, false)? else {
+        return Ok(false);
+    };
+    if process.stop_owner()? != context.owner {
+        return Ok(false);
+    }
+    close_bare_instance(&process, &context, instance)
+}
+
+fn close_bare_instance(
+    process: &impl HeldMainProcess,
+    context: &StopContext,
+    instance: &crate::auto_takeover::InstanceKey,
+) -> Result<bool> {
+    let Some(facts) = candidate_facts(process, context)? else {
+        return Ok(false);
+    };
+    if process.id() != instance.pid
+        || facts.birth.to_string() != instance.lstart
+        || !target_matches(&facts, context)?
+        || parsed_arguments(&facts.arguments, &normalized_path(&facts.image)?)?
+            .debug_port
+            .is_some()
+    {
+        return Ok(false);
+    }
+    process.request_close()
+}
+
+#[cfg(windows)]
+pub(crate) fn session_candidates(expected_name: &str, session: u32) -> Result<Vec<u32>> {
+    use crate::windows_integration::{
+        bounded_process_snapshot, process_session_id, process_session_snapshot,
+    };
+    // 每次枚举独立取证，停止后复扫不能沿用之前的 PID 表。
+    let snapshot = std::cell::OnceCell::new();
+    let mut candidates = Vec::new();
+    for process in bounded_process_snapshot(65_536)? {
+        if !process.exe_file.eq_ignore_ascii_case(expected_name) {
+            continue;
+        }
+        let pid = process.process_id;
+        if in_current_session(session, process_session_id(pid), || {
+            let sessions = snapshot
+                .get_or_init(|| process_session_snapshot().ok())
+                .as_ref()?;
+            if sessions.get(&std::process::id()) != Some(&session) {
+                return None;
+            }
+            sessions.get(&pid).copied()
+        })
+        .with_context(|| format!("无法核验 Codex 候选 PID {pid} 的 Windows 会话"))?
+        {
+            candidates.push(pid);
+        }
+    }
+    Ok(candidates)
+}
+
+// #3783：拒绝访问本身不能证明归属或退出。仅在独立快照明确证实跨会话时排除。
+fn in_current_session(
+    current: u32,
+    queried: Result<Option<u32>>,
+    snapshot_session: impl FnOnce() -> Option<u32>,
+) -> Result<bool> {
+    match queried {
+        Ok(session) => Ok(session == Some(current)),
+        Err(error) => {
+            let code = error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
+            if code == Some(5) && snapshot_session().is_some_and(|session| session != current) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 /// 停止后复核调试端口：短暂的暂态监听者（例如同实例正在退出的残留进程）允许有限等待其退出；
@@ -1013,6 +1100,56 @@ mod tests {
             Duration::ZERO,
             || panic!("零超时测试不应等待"),
         )
+    }
+
+    #[test]
+    fn access_denied_excludes_only_independently_verified_foreign_sessions() {
+        let denied = || Err(std::io::Error::from_raw_os_error(5)).context("读取会话失败");
+        assert!(!in_current_session(4, denied(), || Some(2)).unwrap());
+        assert!(in_current_session(4, denied(), || Some(4)).is_err());
+        assert!(in_current_session(4, denied(), || None).is_err());
+        let other_error = Err(std::io::Error::from_raw_os_error(6).into());
+        assert!(in_current_session(4, other_error, || panic!("不应查询快照")).is_err());
+        for session in [Some(4), Some(3), None] {
+            assert_eq!(
+                in_current_session(4, Ok(session), || panic!("不应查询快照")).unwrap(),
+                session == Some(4)
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_only_requests_close_for_the_original_bare_main_window() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let expected = context(None);
+        let instance = crate::auto_takeover::InstanceKey::new(10, "100");
+        let mut replaced = facts(&[]);
+        replaced.birth += 1;
+        let mut foreign = facts(&[]);
+        foreign.owner.session_id += 1;
+        let mut other_user = facts(&[]);
+        other_user.owner.user_sid.push(4);
+        let mut other_login = facts(&[]);
+        other_login.owner.authentication_id.0 += 1;
+        for candidate in [
+            replaced,
+            foreign,
+            other_user,
+            other_login,
+            facts(&["--remote-debugging-port=9229"]),
+            facts(&[r"--user-data-dir=C:\isolated"]),
+            facts(&["--type=renderer"]),
+        ] {
+            let process = fake(10, vec![candidate], &events);
+            assert!(!close_bare_instance(&process, &expected, &instance).unwrap());
+            assert_eq!(process.0.close_requests.get(), 0);
+        }
+        let mut main = fake(10, vec![facts(&[])], &events);
+        Rc::get_mut(&mut main.0).unwrap().window_present = true;
+        assert!(close_bare_instance(&main, &expected, &instance).unwrap());
+        assert_eq!(main.0.close_requests.get(), 1);
+        assert!(main.alive().unwrap());
+        assert!(events.borrow().is_empty());
     }
 
     #[test]

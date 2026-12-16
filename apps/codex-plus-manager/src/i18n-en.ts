@@ -5,6 +5,23 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "未识别到": "None identified",
+  "报文已截断，无法确认工具列表": "Body truncated; tool list unavailable",
+  "已停用，请在生图工具行启用": "Disabled. Enable it in the Image tools row.",
+  "发送状态": "Dispatch status",
+  "请求用途": "Request purpose",
+  "本地拒绝，未发送": "Rejected locally, not sent",
+  "已尝试上游": "Upstream attempted",
+  "上游返回 429": "Upstream returned 429",
+  "本地限速": "Local rate limit",
+  "本地限速，未发送": "Local rate limit, not sent",
+  "尝试上游后本地限速": "Rate limited locally after an upstream attempt",
+  "本地冷却，未发送": "Local cooldown, not sent",
+  "自动起名": "Auto-title",
+  "记忆整合": "Memory consolidation",
+  "记忆提取": "Memory extraction",
+  "使用 Codex 原生设置或默认模型，不一定跟随主对话供应商": "Uses Codex settings or the default model, which may use a different provider from the main chat",
+  "使用指定的供应商与模型，不自动换到其他供应商": "Use the selected provider and model without switching to another provider",
   "Codex 使用原生生图，其他 Agent 通过 MCP 调用": "Codex uses native image generation. Other agents use MCP.",
   "Codex 原生生图": "Native Codex image generation",
   "MCP 生图工具": "MCP image tools",
@@ -5184,6 +5201,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "工具声明 {0} 项 · 终端工具：{1}": "Tool declarations: {0} · Terminal tools: {1}",
   "[{0} 项]": "[{0} items]",
   "{{0} 键}": "{{0} keys}",
   "… 已折叠 {0} 行未变更内容 …": "… {0} unchanged lines hidden …",

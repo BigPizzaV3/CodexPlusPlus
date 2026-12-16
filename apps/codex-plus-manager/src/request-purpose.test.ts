@@ -26,6 +26,9 @@ test("429 以路由证据判别本地冷却、排队超时和上游限流，不�
   const entry = { statusCode: 429, attempts: 0, relayId: "a", relayName: "candidate", upstreamModel: "m" };
   const route = { result: "cooling" as const, steps: [], planned: [], requestedModel: "m", model: "m", finishedAtMs: 1, elapsedMs: 1 };
   assert.equal(requestDispatch({ ...entry, route }), "本地冷却，未发送");
+  assert.equal(requestDispatch({ ...entry, route: { ...route, truncated: true } }), "未知");
+  const step = { relayId: "a", relayName: "a", model: "m", keyId: "", elapsedMs: 40, outcome: "transport" as const };
+  assert.equal(requestDispatch({ ...entry, statusCode: 502, route: { ...route, steps: [step] } }), "已尝试上游");
   assert.equal(requestDispatch({ ...entry, locallyRejected: true, route: { ...route, result: "failed" } }), "本地限速，未发送");
   assert.equal(requestDispatch({ ...entry, locallyRejected: true, attempts: 1 }), "尝试上游后本地限速");
   assert.equal(requestDispatch({ ...entry, attempts: 1, upstreamStartedAtMs: 10 }), "上游返回 429");

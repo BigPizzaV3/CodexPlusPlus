@@ -18,6 +18,7 @@ import { DEEPSEEK_SERVER_ID, deepseekBodies, deepseekCapabilities, isDeepseekRow
 import { IMAGE_RATIO_PRESETS, IMAGE_SERVER_ID, IMAGE_SIZE_PRESETS, imageBodies, imageMcpAgents, isImageRow, type ImageExtraParam, type ImageMcpAgent, type ImageMcpStatus } from "./image-mcp-model";
 import { skillAgentLabel } from "./skill-agent-batch";
 import { Switch } from "./gateway-ui";
+import { maskAccountName } from "./gateway-model";
 import { onTabListKeyDown } from "./tablist-keys";
 import "./ManagementPages.css";
 
@@ -608,12 +609,18 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
     }
   };
   const modelOptions = [
-    { value: "", label: status.autoChoice ? tf("自动（{0}）", [status.autoChoice]) : t("自动") },
+    { value: "", label: status.autoChoice ? tf("自动（{0}）", [maskAccountName(status.autoChoice)]) : t("自动") },
     ...(status.imageOptions ?? []).map((opt) => ({
       value: opt.id,
-      label: opt.vendorPicks ? tf("{0}（订阅默认）", [opt.providerName]) : `${opt.providerName} / ${opt.model}`,
+      label: opt.vendorPicks ? tf("{0}（订阅默认）", [maskAccountName(opt.providerName)]) : `${maskAccountName(opt.providerName)} / ${opt.model}`,
     })),
   ];
+  const imageModelOptions = (value: string) => {
+    if (modelOptions.some(option => option.value === value)) return modelOptions;
+    // 旧设置或已移除的供应商不能显示成「自动」，保存目录时也不应改掉原选择。
+    const label = value === "off" ? t("已关闭") : tf("{0}（已不可用）", [maskAccountName(value)]);
+    return [...modelOptions, { value, label, disabled: true }];
+  };
   const sizeOptions = IMAGE_SIZE_PRESETS.map((val) => ({ value: val, label: val || t("自动（第三方默认 1024x1024）") }));
   const ratioOptions = IMAGE_RATIO_PRESETS.map((val) => ({ value: val, label: val || t("不指定（由模型决定）") }));
   const sizeSelectValue = (IMAGE_SIZE_PRESETS as readonly string[]).includes(defaultSize.trim()) ? defaultSize.trim() : "__custom__";
@@ -658,15 +665,15 @@ function ImageToolsDrawer({ status, bodies, onClose, onSaved, notify }: { status
           <div className="mg-deepseek-capability" key={agent}>
             <div>
               <strong>{agentLabel(agent)}</strong>
-              <small>{agentModels[agent] === "off" ? t("已停用，请在生图工具行启用") : agent === "codex" ? t("用于 Codex 原生生图请求") : t("用于 MCP generate_image 工具")}</small>
+              <small>{agentModels[agent] === "off" || (agent === "codex" && status.codexEnabled === false) ? t("已停用，请在生图工具行启用") : agent === "codex" ? t("用于 Codex 原生生图请求") : t("用于 MCP generate_image 工具")}</small>
             </div>
             <AppSelect
               disabled={agentModels[agent] === "off"}
               ariaLabel={tf("{0} 生图模型", [agentLabel(agent)])}
               onChange={(value) => setAgentModels((old) => ({ ...old, [agent]: value }))}
-              options={modelOptions}
+              options={imageModelOptions(agentModels[agent])}
               size="sm"
-              value={modelOptions.some((opt) => opt.value === agentModels[agent]) ? agentModels[agent] : ""}
+              value={agentModels[agent]}
             />
           </div>
         ))}

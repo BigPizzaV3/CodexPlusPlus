@@ -3963,14 +3963,17 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
     // 先记录停止阶段，让界面在等待期间显示进度（issue #2403）。
     // 该状态带的是当前时间戳，早于后面返回给前端的 launch_started_at_ms，
     // 因此等待完成度判定时会被视作 stale，不会误报成最终结果。
-    let _ = StatusStore::default().save_latest(&requested_launch_status_with_phase(
+    let store = StatusStore::default();
+    let previous_status = store.load_latest().ok().flatten();
+    let stopping = requested_launch_status_with_phase(
         &request,
         "stopping",
         "正在停止 Codex 并清理后台服务…",
         current_timestamp_ms(),
         "restart_stopping",
         10,
-    ));
+    );
+    let _ = store.save_latest(&stopping);
     let native_browser_shutdown = match stop_codex_plus_for_restart(
         || stop_main_codex_process(&request).map(|_| ()),
         codex_plus_launcher::stop,
@@ -3979,14 +3982,12 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Ok(shutdown) => shutdown,
         Err(error) => {
             let message = restart_stop_failure_message(&error);
-            if matches!(error, RestartStopError::Runtime(_)) {
-                let _ = save_requested_launch_status(
-                    &request,
-                    "failed",
-                    &message,
-                    current_timestamp_ms(),
-                );
-            }
+            recover_stopping_status(
+                &store,
+                &stopping,
+                previous_status.filter(|_| matches!(error, RestartStopError::Codex(_))),
+                &message,
+            );
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.restart_stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
@@ -4008,8 +4009,10 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         );
     }
     if let Err(error) = prepare_fixed_helper_port_for_restart(settings.as_ref()) {
+        let message = format!("重启 Codex 失败：{error:#}");
+        recover_stopping_status(&store, &stopping, None, &message);
         return failed(
-            &format!("重启 Codex 失败：{error:#}"),
+            &message,
             json!({"debugPort": request.debug_port, "helperPort": request.helper_port}),
         );
     }
@@ -4030,8 +4033,10 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         "Codex++ launcher is starting",
         launch_started_at_ms,
     ) {
+        let message = format!("记录重启状态失败，未执行重启：{error}");
+        recover_stopping_status(&store, &stopping, None, &message);
         return failed(
-            &format!("记录重启状态失败，未执行重启：{error}"),
+            &message,
             json!({
                 "debugPort": request.debug_port,
                 "helperPort": request.helper_port,
@@ -4225,15 +4230,17 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Err(message) => return failed(&message, json!({})),
     };
     // 停止失败时要放回原状态，否则界面一直停在「正在停止」（#3160）。
-    let previous_status = StatusStore::default().load_latest().ok().flatten();
-    let _ = StatusStore::default().save_latest(&requested_launch_status_with_phase(
+    let store = StatusStore::default();
+    let previous_status = store.load_latest().ok().flatten();
+    let stopping = requested_launch_status_with_phase(
         &request,
         "stopping",
         "正在停止 Codex 并清理后台服务…",
         current_timestamp_ms(),
         "user_stopping",
         10,
-    ));
+    );
+    let _ = store.save_latest(&stopping);
     let mut stopped_count = None;
     match stop_codex_plus_for_restart(
         || {
@@ -4267,12 +4274,37 @@ fn stop_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
                 "manager.stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
             );
-            if let Some(previous) = previous_status.filter(|status| status.status != "stopping") {
-                let _ = StatusStore::default().save_latest(&previous);
-            }
+            recover_stopping_status(
+                &store,
+                &stopping,
+                previous_status.filter(|_| matches!(error, RestartStopError::Codex(_))),
+                &message,
+            );
             failed(&message, json!({}))
         }
     }
+}
+
+// 仅回滚本次停止的中间态，保留 launcher 已写入的新状态。主进程已停止后不能恢复旧的 running。
+fn recover_stopping_status(
+    store: &StatusStore,
+    stopping: &LaunchStatus,
+    previous: Option<LaunchStatus>,
+    message: &str,
+) {
+    if store.load_latest().ok().flatten().as_ref() != Some(stopping) {
+        return;
+    }
+    let recovered = previous
+        .filter(|status| !matches!(status.status.as_str(), "starting" | "stopping"))
+        .unwrap_or_else(|| LaunchStatus {
+            status: "failed".to_string(),
+            message: message.to_string(),
+            phase: None,
+            progress: None,
+            ..stopping.clone()
+        });
+    let _ = store.save_latest(&recovered);
 }
 
 fn stop_failure_message(error: &RestartStopError) -> String {
@@ -14098,6 +14130,37 @@ mod tests {
     }
 
     /// 进度百分比必须收敛到 0~100，越界值不能写进状态文件。
+    #[test]
+    fn stop_failure_restores_previous_status_or_clears_stopping_without_overwriting_newer_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StatusStore::new(temp.path().join("latest-status.json"));
+        let request = launch_request(false);
+        let running = requested_launch_status(&request, "running", "ready", 1);
+        for phase in ["restart_stopping", "user_stopping"] {
+            let stopping = requested_launch_status_with_phase(
+                &request, "stopping", "stopping", 2, phase, 10,
+            );
+            store.save_latest(&stopping).unwrap();
+            recover_stopping_status(&store, &stopping, Some(running.clone()), "stop failed");
+            assert_eq!(store.load_latest().unwrap().unwrap(), running);
+            for previous in [None, Some(stopping.clone())] {
+                store.save_latest(&stopping).unwrap();
+                recover_stopping_status(&store, &stopping, previous, "stop failed");
+                let saved = store.load_latest().unwrap().unwrap();
+                assert_eq!(saved.status, "failed");
+                assert_eq!(saved.message, "stop failed");
+                assert_eq!((saved.phase, saved.progress), (None, None));
+            }
+            let newer = LaunchStatus {
+                started_at_ms: 3,
+                ..stopping.clone()
+            };
+            store.save_latest(&newer).unwrap();
+            recover_stopping_status(&store, &stopping, Some(running.clone()), "stop failed");
+            assert_eq!(store.load_latest().unwrap().unwrap(), newer);
+        }
+    }
+
     #[test]
     fn stopping_status_clamps_progress() {
         let request = launch_request(false);

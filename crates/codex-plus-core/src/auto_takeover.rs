@@ -16,8 +16,8 @@
 //!    activate 不重注入。这种状态必须显式暴露，不能显示成「已接管」。
 //! 4. **多开**：`osascript quit` 按应用名发事件，会把用户正在用的多开实例一起退出，
 //!    必须先跳过。
-//! 5. **平台**：macOS、Linux、Windows 支持，其它平台一律 `Skip`。Windows 上旧实例退出后
-//!    要收掉它留下的 crashpad（#2573 的白色小窗），见 `reap_leftover_children`。
+//! 5. **平台**：macOS、Linux、Windows 支持，其它平台一律 `Skip`。Windows 自动接管只向
+//!    核验过的主窗口请求正常退出，不按 PID 强停进程树或清理子进程。
 
 use std::path::Path;
 use std::time::Duration;
@@ -53,6 +53,21 @@ impl InstanceKey {
             pid,
             lstart: lstart.into(),
         }
+    }
+
+    /// 旧版 Windows 的秒级创建时间只用于延续「本次不接管」，绝不用于授权退出。
+    pub fn matches_pause(&self, paused: &Self) -> bool {
+        #[cfg(windows)]
+        use crate::windows_integration::process_started_at_secs_from_birth_id;
+        #[cfg(windows)]
+        if self.pid == paused.pid
+            && let Ok(birth) = self.lstart.parse::<u64>()
+            && let Some(seconds) = process_started_at_secs_from_birth_id(birth)
+            && seconds.to_string() == paused.lstart
+        {
+            return true;
+        }
+        self == paused
     }
 
     /// 落盘用的稳定串（跳过标记按这个比对）。
@@ -136,9 +151,7 @@ impl Default for ActivePolicy {
 /// `current_pid` 是正在评估的那个主进程（`AppProbe::Running` 里的 pid）：
 /// 必须把它排除，否则任何一次裸启动都会被判成「有多开实例」而永远跳过接管。
 ///
-/// 为什么必须跳过：`osascript quit`（macOS）与 `taskkill /T`（Windows）都是按
-/// **进程/应用**动作的，会把用户正在用的第二实例一起收掉。多开实例各自带着自己的
-/// 调试端口，所以「端口不同」就是最可靠的判据。
+/// 不能干扰多开窗口，或接管其他工具拉起的调试实例。
 pub fn has_other_desktop_instance(
     app_dir: &Path,
     exclude_port: u16,
@@ -167,21 +180,11 @@ pub fn has_other_desktop_instance(
     }
     #[cfg(windows)]
     {
-        let expected = crate::app_paths::build_codex_executable(app_dir);
-        let processes = crate::windows_integration::enumerate_processes();
-        // 主实例 = 同名同路径且**不是** Electron 子进程。调试端口相同的那个是
-        // 「我们正在管的实例」，也不算多开。
-        let debug_port_pids = crate::watcher::find_codex_processes_for_debug_port(exclude_port);
-        return processes.iter().any(|process| {
-            windows_executable_matches(process, &expected)
-                && windows_is_electron_child(process) != Some(true)
-                && counts_as_other_instance(
-                    process.process_id,
-                    crate::windows_integration::process_command_line(process.process_id)
-                        .is_some_and(|line| line.contains("--remote-debugging-port")),
-                    &debug_port_pids,
-                    current_pid,
-                )
+        let Ok(instances) = windows_instances(app_dir) else {
+            return true;
+        };
+        return instances.iter().any(|(key, port)| {
+            Some(key.pid) != current_pid || port.is_some_and(|port| port != exclude_port)
         });
     }
     #[cfg(target_os = "linux")]
@@ -377,31 +380,6 @@ fn windows_executable_path_matches(path: &Path, expected: &Path) -> bool {
         .is_some_and(|(left, right)| left == right)
 }
 
-#[cfg(windows)]
-/// 进程是否「与官方 App 主进程同名同路径（或同 Windows Store Package Family）」。Windows 上
-/// renderer / gpu / utility / crashpad 全都叫 `ChatGPT.exe` 且在同一目录，只能靠命令行区分。
-fn windows_executable_matches(
-    process: &crate::windows_integration::WindowsProcessInfo,
-    expected: &Path,
-) -> bool {
-    let Some(path) = process.executable_path.as_deref() else {
-        return false;
-    };
-    windows_executable_path_matches(path, expected)
-}
-
-/// 是否是 Electron 的**子进程**（renderer / gpu-process / utility / crashpad-handler …）。
-///
-/// 判据必须是「命令行里有 `--type=`」，不能只看父进程：本机 Windows 11 实测
-/// crashpad 会再 fork 一个 crashpad，父进程同样叫 `ChatGPT.exe`，
-/// 于是「父进程同名就当成子进程」会漏掉它，把子进程误判成主进程。
-#[cfg(windows)]
-fn windows_is_electron_child(process: &crate::windows_integration::WindowsProcessInfo) -> Option<bool> {
-    crate::windows_integration::process_command_line(process.process_id).map(
-        |command_line| windows_command_line_is_electron_child(&process.exe_file, &command_line),
-    )
-}
-
 #[cfg(any(windows, test))]
 fn windows_command_line_is_electron_child(executable_name: &str, command_line: &str) -> bool {
     if !crate::app_paths::is_supported_app_executable_name(executable_name) {
@@ -428,42 +406,82 @@ fn windows_command_line_is_electron_child(executable_name: &str, command_line: &
 }
 
 #[cfg(windows)]
-fn probe_windows_desktop_app(app_dir: &Path) -> AppProbe {
+fn windows_instances(app_dir: &Path) -> anyhow::Result<Vec<(InstanceKey, Option<u16>)>> {
+    use crate::windows_integration::VerifiedStopProcess;
+    use anyhow::Context;
+
     let expected = crate::app_paths::build_codex_executable(app_dir);
-    let self_pid = std::process::id();
-    for process in crate::windows_integration::enumerate_processes() {
-        if process.process_id == self_pid {
+    let name = expected
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| crate::app_paths::is_windows_desktop_app_executable_name(name))
+        .context("无法确认 Codex 入口")?;
+    let owner = VerifiedStopProcess::capture(std::process::id(), false)?
+        .context("无法确认管理器身份")?
+        .stop_owner()?;
+    let mut instances = Vec::new();
+    for pid in crate::watcher::session_candidates(name, owner.session_id)? {
+        if pid == std::process::id() {
             continue;
         }
-        if !windows_executable_matches(&process, &expected) {
+        let Some(process) = VerifiedStopProcess::capture(pid, false)? else {
             continue;
-        }
-        match windows_is_electron_child(&process) {
-            Some(true) => continue,
-            // 无法排除 renderer/crashpad 时，不对不明归属进程发起接管。
-            None => return AppProbe::Unknown,
-            Some(false) => {}
-        }
-        // 实例代际：用进程启动时刻（秒）。Windows 上也用于「本次不接管」的比对。
-        let incarnation = match crate::watcher::inspect_process_instance(process.process_id) {
-            crate::watcher::ProcessInstanceState::Running {
-                started_at_secs, ..
-            } => started_at_secs.unwrap_or_default(),
-            _ => 0,
         };
-        return AppProbe::Running(InstanceKey::new(
-            process.process_id,
-            incarnation.to_string(),
-        ));
+        if !process.is_alive()?
+            || process.stop_owner()? != owner
+            || !windows_executable_path_matches(&process.image()?, &expected)
+        {
+            continue;
+        }
+        let line = process.command_line()?;
+        if windows_command_line_is_electron_child(name, &line) || !process.is_alive()? {
+            continue;
+        }
+        let port = crate::watcher::debug_port_from_command_line(&line);
+        anyhow::ensure!(
+            port.is_some() || !line.contains("--remote-debugging-port"),
+            "无法确认 Codex 调试端口"
+        );
+        // 不能用秒级时间或 0 代替创建身份，换代时必须取消旧请求。
+        anyhow::ensure!(process.birth_id != 0, "无法确认 Codex 创建身份");
+        instances.push((InstanceKey::new(pid, process.birth_id.to_string()), port));
     }
-    AppProbe::NotRunning
+    Ok(instances)
 }
 
-/// 要求官方 App 退出，返回是否真的退出了。
-///
-/// macOS 走 AppleEvent `quit`（能触发完整的退出流程：未保存内容询问、before-quit），
-/// Windows 走 `taskkill`（先不带 `/F`，让窗口收到关闭请求；超时再强制结束）。
-/// 两边的「不强制」窗口都由调用方给的预算控制。
+#[cfg(windows)]
+fn probe_windows_desktop_app(app_dir: &Path) -> AppProbe {
+    match windows_instances(app_dir) {
+        Ok(instances) => instances
+            .into_iter()
+            .next()
+            .map_or(AppProbe::NotRunning, |(instance, _)| {
+                AppProbe::Running(instance)
+            }),
+        Err(_) => AppProbe::Unknown,
+    }
+}
+
+/// Windows 的回环端口由所有登录会话共享。附着只认已核验的主实例，重启时连
+/// 暂时不响应 CDP 的监听者也要保护（MSIX 主进程可能没有调试命令行参数）。
+#[cfg(windows)]
+pub fn windows_takeover_port_matches(
+    app_dir: &Path,
+    port: u16,
+    attaching: Option<&InstanceKey>,
+) -> bool {
+    use crate::windows_integration::{capture_debug_listener, loopback_listener_process_ids};
+    let Some(instance) = attaching else {
+        return loopback_listener_process_ids(port).is_ok_and(|ids| ids.is_empty());
+    };
+    let expected = crate::app_paths::build_codex_executable(app_dir);
+    matches!(capture_debug_listener(port, &expected), Ok(Some(listener))
+        if listener.process_id == instance.pid
+            && listener.birth_id.to_string() == instance.lstart
+            && listener.is_alive().unwrap_or(false))
+}
+
+/// 返回退出请求是否送达。实际退出需要调用方另行确认。
 #[allow(unused_variables)]
 pub fn request_desktop_exit(app_dir: &Path, instance: &InstanceKey, graceful: bool) -> bool {
     #[cfg(target_os = "macos")]
@@ -472,7 +490,8 @@ pub fn request_desktop_exit(app_dir: &Path, instance: &InstanceKey, graceful: bo
     }
     #[cfg(windows)]
     {
-        return request_windows_exit(instance, graceful);
+        let executable = crate::app_paths::build_codex_executable(app_dir);
+        return graceful && crate::watcher::request_takeover_close(&executable, instance).unwrap_or(false);
     }
     #[cfg(target_os = "linux")]
     {
@@ -571,83 +590,6 @@ fn request_macos_exit(app_dir: &Path, _instance: &InstanceKey, _graceful: bool) 
             false
         }
     }
-}
-
-#[cfg(windows)]
-fn request_windows_exit(instance: &InstanceKey, graceful: bool) -> bool {
-    // 优雅路径只发 `WM_CLOSE`：Windows 11 实测 `taskkill /T`（不带 /F）对 GUI 应用
-    // 完全不生效——11 个 ChatGPT 进程一个都没退，静默失败比报错更糟。
-    // 强制路径才用 `taskkill /F /T`（TerminateProcess 语义，会丢未落盘状态）。
-    let accepted = crate::windows_integration::close_process_tree(instance.pid, !graceful);
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        if accepted {
-            "takeover.exit_request"
-        } else {
-            "takeover.exit_request_failed"
-        },
-        serde_json::json!({
-            "pid": instance.pid,
-            "force": !graceful,
-            "accepted": accepted,
-        }),
-    );
-    accepted
-}
-
-/// 旧实例退出后，收掉它留下的 Electron 子进程（只 Windows 有事做）。
-///
-/// #2573 实测：`WM_CLOSE` 让主进程退了，crashpad 却留了下来（父进程链
-/// crashpad → crashpad → 旧主进程），它的 `crashpad_SessionEndWatcher` 窗口随后
-/// 变成一个可见的白色小窗。只动「同目录同名、带 `--type=`、父进程链追得到旧主进程」的，
-/// 新实例此时还没拉起，不会误伤。
-#[allow(unused_variables)]
-pub fn reap_leftover_children(app_dir: &Path, instance: &InstanceKey) {
-    #[cfg(windows)]
-    {
-        let expected = crate::app_paths::build_codex_executable(app_dir);
-        let processes = crate::windows_integration::enumerate_processes();
-        let parents = processes
-            .iter()
-            .map(|process| (process.process_id, process.parent_process_id))
-            .collect::<Vec<_>>();
-        let descendants = descendants_of(instance.pid, &parents);
-        let leftovers = processes
-            .iter()
-            .filter(|process| {
-                descendants.contains(&process.process_id)
-                    && windows_executable_matches(process, &expected)
-                    && windows_is_electron_child(process) == Some(true)
-            })
-            .map(|process| process.process_id)
-            .collect::<Vec<_>>();
-        if leftovers.is_empty() {
-            return;
-        }
-        for pid in &leftovers {
-            let _ = crate::windows_integration::close_process_tree(*pid, true);
-        }
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "takeover.reaped_leftover_children",
-            serde_json::json!({ "pid": instance.pid, "children": leftovers }),
-        );
-    }
-}
-
-/// `root` 的所有后代（按 (pid, 父 pid) 表逐层找）。父进程退了以后，Windows 上
-/// 子进程记下的父 pid 不会变，所以旧主进程退出后仍能顺着链找到它的遗留子进程。
-#[cfg(any(windows, test))]
-fn descendants_of(root: u32, parents: &[(u32, u32)]) -> Vec<u32> {
-    let mut found = Vec::new();
-    let mut frontier = vec![root];
-    while let Some(parent) = frontier.pop() {
-        for &(pid, ppid) in parents {
-            if ppid == parent && pid != root && !found.contains(&pid) {
-                found.push(pid);
-                frontier.push(pid);
-            }
-        }
-    }
-    found
 }
 
 #[derive(Debug, Clone, Default)]
@@ -841,6 +783,10 @@ pub fn decide(inputs: &TakeoverInputs) -> TakeoverDecision {
     if inputs.cdp_ready && inputs.session.is_running() {
         return TakeoverDecision::Wait("already_attached");
     }
+    // #3788：内存里仍有 launcher 会话时，CDP 失联不能作为重启依据。
+    if !inputs.cdp_ready && inputs.session.owned {
+        return TakeoverDecision::Wait("session_owned");
+    }
     // 唤醒后的 CDP 恢复宽限：睡眠/唤醒后端口常短暂不可连，等它自己恢复。
     if matches!(inputs.ms_since_wake, Some(elapsed) if elapsed < WAKE_GRACE_MS) {
         return TakeoverDecision::Wait("wake_grace");
@@ -904,18 +850,6 @@ mod tests {
         assert!(!counts_as_other_instance(20, true, &[20], Some(10)));
         // 另一个进程：算。
         assert!(counts_as_other_instance(20, false, &[], Some(10)));
-    }
-
-    /// #2573 的父进程链：crashpad(3) → crashpad(2) → 旧主进程(1)；4 是无关进程。
-    #[test]
-    fn descendants_follow_the_whole_parent_chain() {
-        let parents = [(2, 1), (3, 2), (4, 9), (5, 3)];
-        let mut found = descendants_of(1, &parents);
-        found.sort();
-        assert_eq!(found, vec![2, 3, 5]);
-        assert!(descendants_of(7, &parents).is_empty());
-        // 成环（pid 复用的极端情况）也要能停下。
-        assert_eq!(descendants_of(1, &[(2, 1), (1, 2)]), vec![2]);
     }
 
     fn running_instance() -> AppProbe {
@@ -1004,6 +938,31 @@ mod tests {
             started_at_ms: Some(1),
         };
         assert_eq!(decide(&inputs), TakeoverDecision::Wait("already_attached"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn old_seconds_key_preserves_pause_but_never_matches_exact_creation_time() {
+        let current = InstanceKey::new(10, "116444736123456789");
+        let old = InstanceKey::new(10, "12");
+        assert!(current.matches_pause(&old));
+        assert_ne!(current, old);
+        assert!(!current.matches_pause(&InstanceKey::new(11, "12")));
+        assert!(!current.matches_pause(&InstanceKey::new(10, "13")));
+    }
+
+    #[test]
+    fn repeated_cdp_misses_never_restart_an_owned_session() {
+        let mut inputs = base_inputs();
+        inputs.session.owned = true;
+        inputs.session.ready = true;
+        for status in [Some("running"), None] {
+            inputs.session.status = status.map(str::to_owned);
+            assert_eq!(
+                confirm_cdp_miss(decide(&inputs), 100),
+                TakeoverDecision::Wait("session_owned")
+            );
+        }
     }
 
     /// 端口在、会话却降级：不能显示「已接管」，也不能重启 App。

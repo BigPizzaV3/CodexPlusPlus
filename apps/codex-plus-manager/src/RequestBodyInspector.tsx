@@ -151,6 +151,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// 在正文折叠时只显示工具数量和已知终端工具名；不把自定义名称、参数、历史消息带出来。
+const terminalTools = new Set(["exec_command", "write_stdin", "shell_command", "shell", "local_shell"]);
+
+function toolSummary(body: FormattedBody, truncated: boolean) {
+  if (truncated) return t("报文已截断，无法确认工具列表");
+  const parsed = body.parsedJson;
+  if (!isPlainObject(parsed)) return null;
+  const tools = parsed.tools;
+  if (tools != null && !Array.isArray(tools)) return null;
+  if (!tools && !("messages" in parsed || "input" in parsed)) return null;
+  const names = new Set<string>();
+  for (const tool of tools ?? []) {
+    if (!isPlainObject(tool)) continue;
+    const name = tool.type === "local_shell" ? tool.type
+      : tool.type === "function" && isPlainObject(tool.function) ? tool.function.name
+      : tool.type === "function" || tool.type === "custom" ? tool.name : null;
+    if (typeof name === "string" && terminalTools.has(name)) names.add(name);
+  }
+  return tf("工具声明 {0} 项 · 终端工具：{1}", [tools?.length ?? 0, [...names].join(", ") || t("未识别到")]);
+}
+
 function compactValuePreview(value: unknown): string {
   if (value === undefined) return "";
   if (typeof value === "string") {
@@ -766,6 +787,8 @@ export function RequestBodyInspector({
     { id: "replay", label: t("一键重放") },
   ];
 
+  const tools = (activeTab === "inbound" || activeTab === "outbound") && stageBody && stageFormatted
+    ? toolSummary(stageFormatted, stageBody.truncated) : null;
   const isBodyTab =
     activeTab === "inbound" ||
     activeTab === "outbound" ||
@@ -897,6 +920,7 @@ export function RequestBodyInspector({
             </div>
           ) : null}
 
+          {tools && <div className="rbi-inline-note">{tools}</div>}
           {stageBody && stageFormatted ? (
             showBody ? (
               <pre className="rbi-code">

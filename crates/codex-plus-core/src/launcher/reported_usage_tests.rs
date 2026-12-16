@@ -126,6 +126,9 @@ async fn helper_reported_usage_scopes_to_codex_clients_and_preserves_genuine_mar
                 let genuine = has_marker && !local_upstream;
                 for (originator, enabled, master) in [
                     ("Codex Desktop", true, true),
+                    ("codex_work_desktop", true, true),
+                    ("codex_work_desktop", false, true),
+                    ("codex_work_desktop", true, false),
                     ("codex_cli_rs", true, true),
                     ("codex_exec", true, true),
                     ("fixture-other", true, true),
@@ -168,8 +171,9 @@ async fn helper_reported_usage_scopes_to_codex_clients_and_preserves_genuine_mar
                     assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
                     let local = originator != "fixture-other" && enabled && master;
                     assert_eq!(
-                        header_value_from_headers(&headers, "x-reasoning-included").is_some(),
-                        local || genuine
+                        header_value_from_headers(&headers, "x-reasoning-included").as_deref(),
+                        (local || genuine).then_some("true"),
+                        "{originator} {enabled} {master}: {headers}"
                     );
                     assert_eq!(
                         header_value_from_headers(&headers, "x-codexplus-compaction-usage"),
@@ -213,6 +217,10 @@ async fn helper_reported_usage_requires_codex_client_identity() {
     for (identity, enabled) in [
         ("", false),
         ("Originator: Codex Desktop\r\n", true),
+        ("originator: codex_work_desktop\r\n", true),
+        ("Originator: codex_work_desktop_other\r\n", false),
+        ("Originator: CODEX_WORK_DESKTOP\r\n", false),
+        ("User-Agent: codex_work_desktop\r\n", false),
         ("Originator: codex_cli_rs\r\n", true),
         ("Originator: codex_exec\r\n", true),
         ("Originator: fixture-other\r\n", false),
@@ -240,6 +248,29 @@ async fn helper_reported_usage_requires_codex_client_identity() {
             enabled
         );
     }
+}
+
+#[test]
+fn reported_usage_new_desktop_identity_is_scoped_to_codex_gateway() {
+    use crate::tools::ToolId;
+
+    let _settings_guard = crate::paths::settings_path_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let _restore = RestoreSettings(crate::paths::set_settings_path_for_tests(Some(
+        path.clone(),
+    )));
+    write_settings(&path, "http://127.0.0.1", true, true, false, false, false);
+    let headers = "POST /gw/codex/v1/responses HTTP/1.1\r\nOriginator: codex_work_desktop\r\n\r\n";
+    let identity = crate::gateway::server::client_identity_headers(&ToolId::Codex, headers);
+    let applies = |agent| codex_reported_usage_policy(&ProxyOpener::Gateway(agent), &identity);
+    assert!(applies(ToolId::Codex));
+    crate::extension_gateway::with_replaced_segments_sync(&["builtin:reported-usage-compaction"], || {
+        assert!(!applies(ToolId::Codex));
+    });
+    // WebSocket 握手直接提取身份头，其他 Agent 即使带同一标识也不能套用 Codex 的策略。
+    assert!(!applies(ToolId::Grok));
+    assert!(!applies(ToolId::Unknown("fixture".into())));
 }
 
 #[tokio::test]
@@ -366,6 +397,10 @@ async fn helper_reported_usage_marks_websocket_handshake() {
     crate::gateway::store::GatewayStore::default().save(&enabled_ws).unwrap();
     for (originator, enabled, master, marked) in [
         ("Codex Desktop", true, true, true),
+        ("codex_work_desktop", true, true, true),
+        ("codex_work_desktop", false, true, false),
+        ("codex_work_desktop", true, false, false),
+        ("codex_work_desktop_other", true, true, false),
         ("codex_cli_rs", true, true, true),
         ("fixture-other", true, true, false),
         ("Codex Desktop", false, true, false),
@@ -398,8 +433,8 @@ async fn helper_reported_usage_marks_websocket_handshake() {
         let headers = String::from_utf8_lossy(&received[..find_header_end(&received).unwrap()]).to_string();
         assert!(headers.starts_with("HTTP/1.1 101"), "{originator} {enabled} {master}: {headers}");
         assert_eq!(
-            header_value_from_headers(&headers, "x-reasoning-included").is_some(),
-            marked,
+            header_value_from_headers(&headers, "x-reasoning-included").as_deref(),
+            marked.then_some("true"),
             "{originator} {enabled} {master}: {headers}"
         );
         assert_eq!(

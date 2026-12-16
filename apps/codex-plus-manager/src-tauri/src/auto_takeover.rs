@@ -46,8 +46,6 @@ const STARTUP_QUIET: Duration = Duration::from_secs(20);
 /// macOS 侧实测：能退成功的样本耗时 752–3422ms，而原先 5 秒的预算有 7/25 次失败
 /// （全部卡在 5175–5293ms），所以这里给到 15 秒。
 const EXIT_GRACE: Duration = Duration::from_secs(15);
-/// 退不掉时再给强制结束的窗口。
-const EXIT_FORCE_GRACE: Duration = Duration::from_secs(5);
 /// 退出轮询间隔（macOS 实测 100ms 足够）。
 const EXIT_POLL: Duration = Duration::from_millis(100);
 
@@ -250,13 +248,13 @@ pub fn take_over_now() -> Result<(), String> {
         AppProbe::Unknown => return Err("无法确认官方 App 状态，已保守跳过。".to_string()),
         AppProbe::Running(_) => {}
     }
-    if inputs.cdp_ready && inputs.session.is_running() {
-        return Err("官方 App 已经被接管了。".to_string());
+    if inputs.session.owned {
+        return Err("已有 Codex 会话，请等待连接恢复或手动重启。".to_string());
     }
     if !inputs.restart_budget_left_for_manual() {
         return Err("一小时内接管次数已达上限，已停止自动重试。".to_string());
     }
-    spawn_takeover(inputs.actual_port);
+    spawn_takeover(&inputs, true);
     Ok(())
 }
 
@@ -394,7 +392,7 @@ fn tick() -> Duration {
     publish(&inputs, decision);
 
     if decision.is_takeover() {
-        spawn_takeover(inputs.actual_port);
+        spawn_takeover(&inputs, false);
     }
     inputs.probe_interval()
 }
@@ -479,7 +477,6 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         Some(app_dir) => probe_desktop_app(app_dir),
         None => AppProbe::Unknown,
     };
-    let cdp_ready = codex_plus_core::cdp::endpoint_available(actual_port);
     let current_pid = match &app {
         AppProbe::Running(key) => Some(key.pid),
         _ => None,
@@ -495,7 +492,9 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
     // 「本次不接管」只管那一个实例：它退了或换了代，跳过标记就作废，
     // 否则状态行一直显示「本次已跳过」，重开管理器后读回的旧标记也会一直挂着。
     let paused_instance = match (&state.5, &app) {
-        (Some(paused), AppProbe::Running(current)) if paused != current => None,
+        (Some(paused), AppProbe::Running(current)) => {
+            current.matches_pause(paused).then(|| current.clone())
+        }
         (Some(_), AppProbe::NotRunning) => None,
         (paused, _) => paused.clone(),
     };
@@ -521,6 +520,7 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         debug_port: session_snapshot.debug_port,
         started_at_ms: session_snapshot.started_at_ms,
     };
+    let cdp_ready = codex_plus_core::cdp::endpoint_available(actual_port);
     // 「疑似有人在用」要把会话目录整个走一遍，只在真可能接管时才算（每 2 秒一次）。
     let user_active = matches!(app, AppProbe::Running(_))
         && !(cdp_ready && session.is_running())
@@ -549,12 +549,9 @@ fn collect_inputs() -> Result<TakeoverInputs, String> {
         user_active,
         active_policy: active_policy(),
         paused_instance,
-        restart_history_ms: state.4.clone(),
+        restart_history_ms: state.4,
         now_ms: now_ms(),
     };
-    // 历史必须写回：`collect_inputs` 之后 `spawn_takeover` 会往里追加本次重启，
-    // 只读不写回的话防风暴闸门永远是 0 次。
-    with_inner(|state| state.restart_history_ms = inputs.restart_history_ms.clone());
     Ok(inputs)
 }
 
@@ -657,19 +654,83 @@ fn user_seems_active() -> bool {
 
 // ---------------------------------------------------------------- 执行动作
 
-/// 退出前再确认一次当前实例（拿到 (pid, 启动时刻) 代际键）。
-fn probe_app_before_exit() -> AppProbe {
-    match resolve_app_dir(StatusStore::default().load_latest().ok().flatten().as_ref()) {
-        Some(app_dir) => codex_plus_core::auto_takeover::probe_desktop_app(&app_dir),
-        None => AppProbe::Unknown,
+fn check_connection(restarting: bool, owned: bool, cdp_ready: bool) -> Result<(), &'static str> {
+    match (restarting, owned, cdp_ready) {
+        (_, true, _) => Err("session_owned"),
+        (true, _, true) => Err("cdp_recovered"),
+        (false, _, false) => Err("cdp_lost"),
+        _ => Ok(()),
     }
 }
 
-/// 请官方 App 退出并确认它真的退了。
-///
-/// 失败不是致命的：launcher 的 macOS 分支自己带「已有实例就重启」的逻辑，
-/// 这里只是把「先退出」提前并做代际校验，避免 `open -W -a` 对运行中的 App 不传参。
-fn quiesce_desktop_app(app_dir: &Path, instance: &InstanceKey) {
+fn check_live_connection(port: u16, restarting: bool, manual: bool) -> Result<(), &'static str> {
+    if crate::app_is_exiting() || (!manual && STOP.load(Ordering::Acquire)) {
+        return Err("disabled");
+    }
+    check_connection(
+        restarting,
+        codex_plus_launcher::session_snapshot().owned,
+        codex_plus_core::cdp::endpoint_available(port),
+    )
+}
+
+// 拿到启动锁后按原决策复核。不能把一次附着临时升级成重启，或把换代后的窗口当成原目标。
+fn recheck_takeover(
+    inputs: &TakeoverInputs,
+    expected: &AppProbe,
+    port: u16,
+    restarting: bool,
+    manual: bool,
+) -> Result<(), &'static str> {
+    if !manual && !inputs.enabled {
+        return Err("disabled");
+    }
+    check_connection(restarting, inputs.session.owned, inputs.cdp_ready)?;
+    if inputs.actual_port != port {
+        return Err("port_changed");
+    }
+    if &inputs.app != expected || matches!(inputs.app, AppProbe::Unknown) {
+        return Err("instance_changed");
+    }
+    if inputs.multi_instance_running {
+        return Err("multi_instance");
+    }
+    if !manual && inputs.paused_instance.is_some() {
+        return Err("paused_for_instance");
+    }
+    if !manual && inputs.user_active && inputs.active_policy == ActivePolicy::Defer {
+        return Err("user_active");
+    }
+    Ok(())
+}
+
+fn wait_for_instance_exit(
+    instance: &InstanceKey,
+    budget: Duration,
+    mut poll: impl FnMut() -> Result<AppProbe, &'static str>,
+) -> Result<(), &'static str> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match poll()? {
+            AppProbe::NotRunning => return Ok(()),
+            AppProbe::Running(current) if &current == instance => {}
+            AppProbe::Running(_) => return Err("instance_changed"),
+            AppProbe::Unknown => return Err("probe_unknown"),
+        }
+        if Instant::now() >= deadline {
+            return Err("still_running");
+        }
+        std::thread::sleep(EXIT_POLL);
+    }
+}
+
+/// 自动接管只请求正常退出。超时、探测失败或恢复连接都不能继续到 launcher。
+fn quiesce_desktop_app(
+    app_dir: &Path,
+    instance: &InstanceKey,
+    port: u16,
+    manual: bool,
+) -> Result<(), &'static str> {
     log_event(
         "takeover.quitting",
         json!({
@@ -678,91 +739,30 @@ fn quiesce_desktop_app(app_dir: &Path, instance: &InstanceKey) {
             "graceMs": EXIT_GRACE.as_millis() as u64,
         }),
     );
-    let _ = codex_plus_core::auto_takeover::request_desktop_exit(app_dir, instance, true);
-    let mut outcome = "exited";
-    let mut forced = false;
-    if !wait_for_instance_exit(app_dir, instance, EXIT_GRACE) {
-        // 优雅关闭无效（自动化授权被拒 / 未响应 AppleEvent / 进程卡住）。
-        // 强制结束是否可接受是产品决策，这里与 macOS 侧既有语义保持一致地做一次，
-        // 并把代价写进诊断日志。
-        forced = true;
-        let _ = codex_plus_core::auto_takeover::request_desktop_exit(app_dir, instance, false);
-        if !wait_for_instance_exit(app_dir, instance, EXIT_FORCE_GRACE) {
-            outcome = "still_running";
-        }
+    if !codex_plus_core::auto_takeover::request_desktop_exit(app_dir, instance, true) {
+        return Err("exit_request_failed");
     }
-    if outcome == "exited" {
-        codex_plus_core::auto_takeover::reap_leftover_children(app_dir, instance);
-    }
+    let result = wait_for_instance_exit(instance, EXIT_GRACE, || {
+        check_live_connection(port, true, manual)?;
+        Ok(probe_desktop_app(app_dir))
+    });
     log_event(
         "takeover.exit_result",
-        json!({ "pid": instance.pid, "outcome": outcome, "forced": forced }),
+        json!({
+            "pid": instance.pid,
+            "outcome": result.err().unwrap_or("exited"),
+            "forced": false,
+        }),
     );
+    result
 }
 
-/// 等实例真正退出。**代际必須匹配**：用户在空档里又手动启动了一次的话，
-/// pid / 启动时刻都会变，那就直接放弃本次接管，绝不对他的新实例动手。
-fn wait_for_instance_exit(app_dir: &Path, instance: &InstanceKey, budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
-    loop {
-        match codex_plus_core::auto_takeover::probe_desktop_app(app_dir) {
-            AppProbe::NotRunning => return true,
-            AppProbe::Running(current) => {
-                if current.pid != instance.pid || current.lstart != instance.lstart {
-                    log_event(
-                        "takeover.instance_changed",
-                        json!({
-                            "expectedPid": instance.pid,
-                            "currentPid": current.pid,
-                        }),
-                    );
-                    return true;
-                }
-            }
-            AppProbe::Unknown => {}
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(EXIT_POLL);
-    }
-}
-
-/// 发起一次接管。宽限期**在这里**打点（早于 `start()`），否则启动失败时下一轮
-/// 探针会立刻二次接管。
-fn spawn_takeover(actual_port: u16) {
-    let started_at = Instant::now();
-    // 这次到底是「重启官方 App」还是「附着到已带端口的实例」？
-    // 后者不动用户窗口，不能算进重启额度，也不能记成重启（否则日志与预算都会失真）。
-    let restarting = !codex_plus_core::cdp::endpoint_available(actual_port);
-    with_inner(|state| {
-        // 上一次重启一直没被确认就又要接管：那次算失败，退避档位上调。
-        if std::mem::take(&mut state.restart_unconfirmed) {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        }
-        state.cdp_miss_streak = 0;
-        state.our_launch_at = Some(started_at);
-        state.last_attempt = Some(started_at);
-        state.state = "taking_over";
-        state.last_reason = Some("takeover".to_string());
-    });
-    let now = now_ms();
-    with_inner(|state| {
-        if restarting {
-            push_restart(&mut state.restart_history_ms, now);
-            state.restarts_total = state.restarts_total.saturating_add(1);
-        }
-        state.last_takeover_at_ms = Some(now);
-    });
-    log_event(
-        if restarting {
-            "takeover.restart_requested"
-        } else {
-            "takeover.attach_requested"
-        },
-        json!({ "debugPort": actual_port, "restarting": restarting }),
-    );
-
+fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
+    let AppProbe::Running(instance) = inputs.app.clone() else {
+        return;
+    };
+    let actual_port = inputs.actual_port;
+    let restarting = !inputs.cdp_ready;
     // 实际启动放到独立线程：`launcher::start` 会阻塞到注入完成（冷启动可达百秒），
     // 探针线程不能卡在那里；串行锁交给启动线程持有，避免与用户点「启动」抢跑。
     std::thread::spawn(move || {
@@ -777,20 +777,71 @@ fn spawn_takeover(actual_port: u16) {
             }
         };
         let latest = StatusStore::default().load_latest().ok().flatten();
-        let app_dir = resolve_app_dir(latest.as_ref());
-        // 需要重启时先请官方 App 退出：macOS 走 AppleEvent quit，Windows 走 taskkill。
-        // 只在真的没有调试端口时才做——已有端口的实例交给 launcher 复用，不动用户窗口。
-        if restarting
-            && let (Some(app_dir), AppProbe::Running(instance)) =
-                (app_dir.as_deref(), probe_app_before_exit())
-        {
-            quiesce_desktop_app(app_dir, &instance);
+        let Some(app_dir) = resolve_app_dir(latest.as_ref()) else {
+            log_event("takeover.skipped", json!({ "reason": "probe_unknown" }));
+            return;
+        };
+        let check = |expected: &AppProbe| -> Result<(), &'static str> {
+            let fresh = collect_inputs().map_err(|_| "probe_unknown")?;
+            recheck_takeover(&fresh, expected, actual_port, restarting, manual)?;
+            // 活动检测可能遍历大量文件，在动作前最后确认端口与内存会话。
+            check_live_connection(actual_port, restarting, manual)?;
+            #[cfg(windows)]
+            if !codex_plus_core::auto_takeover::windows_takeover_port_matches(
+                &app_dir,
+                actual_port,
+                (!restarting).then_some(&instance),
+            ) {
+                return Err("listener_changed");
+            }
+            Ok(())
+        };
+        let prepare = || -> Result<(), &'static str> {
+            check(&AppProbe::Running(instance.clone()))?;
+            let now = now_ms();
+            let started = Instant::now();
+            with_inner(|state| {
+                if std::mem::take(&mut state.restart_unconfirmed) {
+                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                }
+                state.cdp_miss_streak = 0;
+                state.our_launch_at = Some(started);
+                state.last_attempt = Some(started);
+                state.state = "taking_over";
+                state.last_reason = Some("takeover".to_string());
+                if restarting {
+                    push_restart(&mut state.restart_history_ms, now);
+                    state.restarts_total = state.restarts_total.saturating_add(1);
+                }
+                state.last_takeover_at_ms = Some(now);
+            });
+            log_event(
+                if restarting {
+                    "takeover.restart_requested"
+                } else {
+                    "takeover.attach_requested"
+                },
+                json!({ "debugPort": actual_port, "restarting": restarting }),
+            );
+            if restarting {
+                quiesce_desktop_app(&app_dir, &instance, actual_port, manual)?;
+                check(&AppProbe::NotRunning)?;
+            }
+            Ok(())
+        };
+        if let Err(reason) = prepare() {
+            with_inner(|state| {
+                state.cdp_miss_streak = 0;
+                if state.state == "taking_over" {
+                    state.state = "probing";
+                }
+                state.last_reason = Some(reason.to_string());
+            });
+            log_event("takeover.skipped", json!({ "reason": reason, "pid": instance.pid }));
+            return;
         }
         let request = crate::commands::LaunchRequest {
-            app_path: app_dir
-                .as_ref()
-                .map(|path| path.to_string_lossy().to_string())
-                .unwrap_or_default(),
+            app_path: app_dir.to_string_lossy().to_string(),
             debug_port: codex_plus_core::ports::select_packaged_codex_debug_port(actual_port),
             helper_port: codex_plus_core::ports::select_platform_loopback_port(57321),
             sync_active_relay: true,
@@ -890,6 +941,60 @@ fn backoff_anchor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeover_rechecks_original_instance_connection_and_activity_under_launch_guard() {
+        let expected = AppProbe::Running(InstanceKey::new(42, "100"));
+        let mut inputs = TakeoverInputs {
+            enabled: true,
+            app: expected.clone(),
+            actual_port: 9231,
+            takeover_in_progress: true,
+            ..Default::default()
+        };
+        let check = |fresh: &TakeoverInputs| recheck_takeover(fresh, &expected, 9231, true, false);
+        assert_eq!(check(&inputs), Ok(()));
+        inputs.cdp_ready = true;
+        assert_eq!(check(&inputs), Err("cdp_recovered"));
+        inputs.cdp_ready = false;
+        assert_eq!(
+            recheck_takeover(&inputs, &expected, 9231, false, false),
+            Err("cdp_lost")
+        );
+        inputs.session.owned = true;
+        assert_eq!(check(&inputs), Err("session_owned"));
+        inputs.session.owned = false;
+        inputs.user_active = true;
+        assert_eq!(check(&inputs), Err("user_active"));
+        inputs.user_active = false;
+        inputs.multi_instance_running = true;
+        assert_eq!(check(&inputs), Err("multi_instance"));
+        inputs.multi_instance_running = false;
+        inputs.actual_port = 9229;
+        assert_eq!(check(&inputs), Err("port_changed"));
+        inputs.actual_port = 9231;
+        inputs.app = AppProbe::Running(InstanceKey::new(42, "101"));
+        assert_eq!(check(&inputs), Err("instance_changed"));
+    }
+
+    #[test]
+    fn exit_wait_only_succeeds_on_confirmed_exit_without_recovery() {
+        let instance = InstanceKey::new(42, "100");
+        let wait = |probe: AppProbe, owned, ready| {
+            wait_for_instance_exit(&instance, Duration::ZERO, || {
+                check_connection(true, owned, ready)?;
+                Ok(probe.clone())
+            })
+        };
+        let running = AppProbe::Running(instance.clone());
+        assert_eq!(wait(running.clone(), false, true), Err("cdp_recovered"));
+        assert_eq!(wait(running.clone(), true, false), Err("session_owned"));
+        assert_eq!(wait(running, false, false), Err("still_running"));
+        assert_eq!(wait(AppProbe::Unknown, false, false), Err("probe_unknown"));
+        let replacement = AppProbe::Running(InstanceKey::new(42, "101"));
+        assert_eq!(wait(replacement, false, false), Err("instance_changed"));
+        assert_eq!(wait(AppProbe::NotRunning, false, false), Ok(()));
+    }
 
     #[test]
     fn backoff_anchor_uses_later_failure_finish_time() {

@@ -75,6 +75,25 @@ async function inspector(patch: Record<string, unknown> = {}) {
   return { ui, calls, props, render, click, finish, unmount: () => cleanup?.() };
 }
 
+test("折叠正文时分别核实入站与出站终端工具，不泄露自定义名称或从对话内容猜测", async () => {
+  const { render, click } = await inspector({
+    inboundRequest: body(JSON.stringify({ input: "write_stdin", tools: [
+      { type: "function", name: "exec_command" }, { type: "namespace", name: "private-name" },
+    ] })),
+    outboundRequest: body(JSON.stringify({ messages: [], tools: [
+      { type: "function", function: { name: "shell_command", description: "private-definition" } },
+    ] })),
+  });
+  assert.match(text(render()), /工具声明 2 项 · 终端工具：exec_command/);
+  assert.doesNotMatch(text(render()), /write_stdin|private-name|shell_command/);
+  click("出站请求");
+  assert.match(text(render()), /工具声明 1 项 · 终端工具：shell_command/);
+  assert.doesNotMatch(text(render()), /private-definition|exec_command/);
+  const incomplete = await inspector({ inboundRequest: { ...body('{"tools":[]}'), truncated: true } });
+  assert.match(text(incomplete.render()), /无法确认工具列表/);
+  assert.doesNotMatch(text(incomplete.render()), /未识别到/);
+});
+
 test("网关确认区分原上游与当前路由，修改正文后重新确认，双击只发一次模拟命令", async () => {
   const { ui, calls, render, click, finish } = await inspector();
   assert.doesNotMatch(text(render()), /history-fixture/);

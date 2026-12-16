@@ -923,6 +923,7 @@ mod tests {
         RequestLogEntry {
             route: None,
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,

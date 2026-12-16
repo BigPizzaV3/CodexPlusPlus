@@ -328,6 +328,9 @@ pub struct RequestLogEntry {
     pub usage: Option<RequestUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<RequestPurpose>,
+    /// 只记录明确的本地拒绝，不根据错误文本、模型名或 HTTP 状态码猜测。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locally_rejected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_summary: Option<RequestContextSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +483,14 @@ pub fn start_request(entry: &RequestLogEntry) {
         .or_insert_with(|| tokio::sync::watch::channel(false).0);
 }
 
+pub(crate) fn mark_local_rejection(id: &str) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.locally_rejected = true;
+    }
+}
+
 pub(crate) fn record_running_route(id: &str, route: crate::gateway::activity::RouteRecord) {
     if let Ok(mut live) = live_requests().lock()
         && let Some(entry) = live.get_mut(id)
@@ -513,6 +524,7 @@ pub fn finish_request(entry: &RequestLogEntry) {
         let mut logged = entry.clone();
         logged.context_summary = logged.context_summary.or(recorded.context_summary);
         logged.route = logged.route.or(recorded.route);
+        logged.locally_rejected |= recorded.locally_rejected;
         logged.first_token_ms = logged.first_token_ms.or(recorded.first_token_ms);
         if logged.relay_id.is_empty() {
             logged.relay_id = recorded.relay_id;
@@ -555,6 +567,7 @@ pub fn update_running(entry: &RequestLogEntry) {
             updated.phase = current.phase.clone();
         }
         updated.route = current.route.take().or(updated.route);
+        updated.locally_rejected |= current.locally_rejected;
         updated.context_summary = current.context_summary.take().or(updated.context_summary);
         *current = updated;
     }
@@ -1266,9 +1279,31 @@ mod tests {
         let mut row = entry("purpose");
         let legacy = serde_json::to_value(&row).unwrap();
         assert!(legacy.get("purpose").is_none());
-        assert!(serde_json::from_value::<RequestLogEntry>(legacy).unwrap().purpose.is_none());
+        assert!(legacy.get("locallyRejected").is_none());
+        let old = serde_json::from_value::<RequestLogEntry>(legacy).unwrap();
+        assert!(old.purpose.is_none() && !old.locally_rejected);
         row.purpose = Some(MemoryExtract);
         assert_eq!(serde_json::to_value(row).unwrap()["purpose"], "memoryExtract");
+    }
+
+    #[test]
+    fn only_rejected_request_keeps_local_evidence_through_refresh_and_finish() {
+        let _guard = request_log_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        set_request_log_path_for_tests(Some(path.clone()));
+        let first = entry("rejected-memory");
+        let second = entry("other-request");
+        start_request(&first);
+        start_request(&second);
+        super::mark_local_rejection(&first.id);
+        update_running(&first);
+        finish_request(&first);
+        finish_request(&second);
+        set_request_log_path_for_tests(None);
+        let rows = super::read_request_logs_at(&path, 10).unwrap();
+        assert!(rows.iter().any(|row| row.id == first.id && row.locally_rejected));
+        assert!(rows.iter().any(|row| row.id == second.id && !row.locally_rejected));
     }
 
     #[test]
@@ -1291,6 +1326,7 @@ mod tests {
         RequestLogEntry {
             route: None,
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
@@ -2458,6 +2494,7 @@ mod tests {
             agent: None,
             route: None,
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             final_response_evidence: None,
             final_response_id: None,

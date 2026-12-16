@@ -266,6 +266,18 @@ When a new version is found, Codex++ downloads the installer in the background a
 
 ## FAQ
 
+**How can I use ChatGPT sign-in with a third-party API?**
+
+In **Codex → Connection & providers**, choose **Direct**, then add or select an API provider and click **Use**. Below the list, choose your ChatGPT account under **Codex sign-in identity**, click **Apply**, and restart when prompted. Use **Add provider** to sign in if needed. The selector is hidden when the official account itself is the active direct provider. Switch to the API provider first. Never paste a ChatGPT sign-in token into a third-party API key field.
+
+**Where is DeepSeek Harness on Ubuntu?**
+
+Look under **Local service → Service & Agents → More agents (experimental)** or **Connected**. The manager needs to find the `dsh` executable or your initialized DSH configuration. Check `command -v dsh`. If you use `DSH_HOME`, ensure it is available to the desktop process, not only your interactive shell. Restart the manager after changing the environment.
+
+**How do I check whether protocol conversion forwarded terminal tools?**
+
+Temporarily enable **Body capture** under **Usage → Requests**. Reproduce with a non-sensitive test chat. Expand the request and compare tool counts and terminal tool names on the **Inbound request** and **Outbound request** tabs. A declaration such as `exec_command` or `shell_command` does not mean the model invoked it. A truncated capture cannot establish that a tool is missing. Disable capture afterward. Existing bodies stay in memory until logs are cleared or the process exits. Do not share raw bodies, tokens, or conversation text.
+
 ### Is it safe to install other people's extensions?
 
 Featured and official extensions are reviewed by Codex++ and install the exact reviewed commit. Community extensions are not reviewed and authors can add any code in a new version: before install you see every capability they declare (background processes, hooks, gateway middleware, model tools, routes, page scripts), and installs start disabled. Only install extensions from authors you trust.

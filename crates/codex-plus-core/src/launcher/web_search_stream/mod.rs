@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use serde_json::Value;
 use super::{ProxyRequestLog, SseSink, UpstreamWait, observe_protocol_proxy_output, record_chat_converter_usage};
 
@@ -26,6 +26,7 @@ struct SearchStream<'a, S> {
     wait: UpstreamWait<'a>,
     log: &'a mut ProxyRequestLog,
     first_output_at_ms: Option<u64>,
+    delivery_verified: bool,
 }
 
 impl<S: SseSink> SearchStream<'_, S> {
@@ -59,6 +60,7 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
         sink,
         wait,
         log,
+        delivery_verified: true,
         first_output_at_ms: upstream.request_trace.as_ref().and_then(|trace| trace.first_output_at_ms),
     };
     let mut converter = crate::protocol_proxy::ChatSseToResponsesConverter::with_web_search_orchestration(
@@ -87,7 +89,7 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
     };
     if let Some(reason) = failure.as_deref() {
         stream.log.record_stream(Some(reason), None, None);
-    } else {
+    } else if stream.delivery_verified {
         *terminal = converter.final_response_usage();
     }
     Ok((failure, None, stream.first_output_at_ms))
@@ -100,7 +102,7 @@ async fn forward_web_search_after_headers(
     session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
     first_response: reqwest::Response,
 ) -> anyhow::Result<Option<String>> {
-    let first_stream = forward_web_search_chat_stream(stream, converter, first_response.bytes_stream());
+    let first_stream = forward_web_search_chat_stream(stream, converter, first_response);
     let first_failure = Box::pin(first_stream).await?;
     if let Some(reason) = first_failure {
         let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -454,7 +456,7 @@ async fn forward_web_search_after_headers(
             let followup_stream = forward_web_search_chat_stream(
                 stream,
                 converter,
-                response.bytes_stream(),
+                response,
             );
             if let Some(reason) = Box::pin(followup_stream).await? {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -619,15 +621,13 @@ async fn forward_web_search_after_headers(
     Ok(None)
 }
 
-async fn forward_web_search_chat_stream<S, T>(
+async fn forward_web_search_chat_stream(
     stream: &mut SearchStream<'_, impl SseSink>,
     converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
-    mut chunks: S,
-) -> anyhow::Result<Option<String>>
-where
-    S: Stream<Item = Result<T, reqwest::Error>> + Unpin,
-    T: AsRef<[u8]>,
-{
+    response: reqwest::Response,
+) -> anyhow::Result<Option<String>> {
+    let check_body_end = super::needs_chat_body_end(&response);
+    let mut chunks = response.bytes_stream();
     while let Some(chunk) = stream.wait(chunks.next()).await? {
         let bytes = chunk.map_err(|error| error.without_url())?;
         observe_protocol_proxy_output(bytes.as_ref(), &mut stream.first_output_at_ms, stream.wait.live_request_id);
@@ -638,6 +638,13 @@ where
         stream.send(&output).await?;
         if converter.has_failed() {
             return Ok(Some("上游返回错误事件".to_string()));
+        }
+        // 每轮以 [DONE] 为界。finish_reason 后还可能有用量，收到 [DONE] 后无需等 TCP 断开。
+        if converter.saw_done() {
+            if check_body_end && !super::chat_body_end_verified(&mut chunks).await {
+                stream.delivery_verified = false;
+            }
+            break;
         }
     }
     Ok(None)
