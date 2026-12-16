@@ -23,7 +23,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4275
+      "lines": 4301
     },
     {
       "name": "20-menu.js",
@@ -63,7 +63,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 4253
+      "lines": 4371
     },
     {
       "name": "41-extension-detail.js",
@@ -298,7 +298,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 207
+      "lines": 209
     },
     {
       "name": "98-avatar-overlay-layout.js",
