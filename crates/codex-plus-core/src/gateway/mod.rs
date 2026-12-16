@@ -48,6 +48,8 @@ pub mod dynamic_route;
 pub mod gemini_inbound;
 pub mod gemini_outbound;
 pub mod images;
+#[cfg(any(windows, test))]
+pub(crate) mod native_images;
 pub mod key_pool;
 pub mod meta_sync;
 pub mod model_sync;

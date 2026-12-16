@@ -1057,7 +1057,7 @@ fn has_codex_plus_plus_marker(path: &Path) -> bool {
     false
 }
 
-fn is_codex_store_package_dir(path: &Path) -> bool {
+pub(crate) fn is_codex_store_package_dir(path: &Path) -> bool {
     package_spec_from_path(path).is_some()
 }
 

@@ -404,7 +404,7 @@ fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
 
 /// 属于 Codex / ChatGPT 桌面端主页面（`app://-/index.html`，允许带 query/hash），
 /// 且不是悬浮头像或快聊预热副窗；不依赖窗口标题包含 "Codex"（26.1201+ 标题为 "ChatGPT"，#3559）。
-fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
+pub(crate) fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
     is_codex_app_page_target(target)
         && !is_avatar_overlay_page_target(target)
         && !is_quick_chat_page_target(target)

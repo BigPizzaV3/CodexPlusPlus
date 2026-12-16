@@ -1478,7 +1478,11 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
-    const OWNER_PID_LISTENER: i32 = 3;
+    tcp_owner_table(family, 3)
+}
+
+#[cfg(windows)]
+fn tcp_owner_table(family: u32, class: i32) -> anyhow::Result<Vec<u8>> {
     const INSUFFICIENT_BUFFER: u32 = 122;
     let mut size = 0_u32;
     // Vec<u32> 保持 SDK table 的 DWORD 对齐；大小变化时有限重试。
@@ -1493,7 +1497,7 @@ fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
             words.as_mut_ptr().cast()
         };
         let result =
-            unsafe { GetExtendedTcpTable(pointer, &mut size, 0, family, OWNER_PID_LISTENER, 0) };
+            unsafe { GetExtendedTcpTable(pointer, &mut size, 0, family, class, 0) };
         match result {
             0 => {
                 let bytes = words
@@ -1514,6 +1518,70 @@ fn tcp_listener_table(family: u32) -> anyhow::Result<Vec<u8>> {
         }
     }
     anyhow::bail!("Windows TCP listener table kept changing during query")
+}
+
+/// Match both ends of this connection, not just a process name or the client port.
+#[cfg(windows)]
+fn image_connection_pid(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<u32> {
+    if !peer.ip().is_loopback() || peer.ip() != local.ip() {
+        return None;
+    }
+    let v6 = peer.is_ipv6();
+    let table = tcp_owner_table(if v6 { 23 } else { 2 }, 4).ok()?;
+    image_peer_from_table(&table, v6, peer.port(), local.port())
+}
+
+#[cfg(any(windows, test))]
+fn image_peer_from_table(table: &[u8], v6: bool, source: u16, destination: u16) -> Option<u32> {
+    let rows = table.get(4..)?;
+    let word = |bytes: &[u8]| u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+    let len = if v6 { 56 } else { 24 };
+    let count = word(table) as usize;
+    if count > rows.len() / len { return None; }
+    let mut matches = rows.chunks_exact(len).take(count).filter_map(|row| {
+        let (src, dst, state, pid) = if v6 {
+            if row[..16] != std::net::Ipv6Addr::LOCALHOST.octets() || row[24..40] != row[..16] { return None; }
+            (20, 44, 48, 52)
+        } else {
+            if row[4..8] != [127, 0, 0, 1] || row[12..16] != row[4..8] { return None; }
+            (8, 16, 0, 20)
+        };
+        if word(&row[state..]) != 5 || u16::from_be(word(&row[src..]) as u16) != source
+            || u16::from_be(word(&row[dst..]) as u16) != destination { return None; }
+        Some(word(&row[pid..]))
+    });
+    let id = matches.next()?;
+    (id > 0 && matches.next().is_none()).then_some(id)
+}
+
+/// 本机图片请求必须来自当前已接管窗口的主进程或它的网络服务子进程。
+/// 端口相同、进程名相同均不足以确认登录用户或窗口归属。
+#[cfg(windows)]
+pub(crate) fn native_image_peer(
+    peer: std::net::SocketAddr, local: std::net::SocketAddr, port: u16, exe: &std::path::Path,
+) -> Option<(u32, u64)> {
+    if !crate::app_paths::is_windows_desktop_app_executable_name(exe.file_name()?.to_str()?) {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("WindowsApps");
+    if !crate::app_paths::is_codex_store_package_dir(dir) || !dir.starts_with(&root) { return None; }
+    let pid = image_connection_pid(peer, local)?;
+    let listener = capture_debug_listener(port, exe).ok()??;
+    let root = VerifiedStopProcess::capture(listener.process_id, false).ok()??;
+    let caller = VerifiedStopProcess::capture(pid, false).ok()??;
+    let owner = VerifiedStopProcess::capture(std::process::id(), false).ok()??.stop_owner().ok()?;
+    if root.birth_id == 0 || root.birth_id != listener.birth_id || caller.birth_id < root.birth_id
+        || root.stop_owner().ok()? != owner || caller.stop_owner().ok()? != owner
+        || caller.image().ok()? != root.image().ok()? { return None; }
+    if pid != listener.process_id {
+        let processes = bounded_process_snapshot(32768).ok()?;
+        let child = processes.iter().find(|p| p.process_id == pid)?;
+        if child.parent_process_id != listener.process_id || !caller.arguments().ok()?.iter()
+            .any(|arg| arg == "--utility-sub-type=network.mojom.NetworkService") { return None; }
+    }
+    if !listener.is_alive().ok()? || !caller.is_alive().ok()? || image_connection_pid(peer, local)? != pid { return None; }
+    Some((listener.process_id, listener.birth_id))
 }
 
 #[cfg(windows)]
@@ -1680,6 +1748,29 @@ mod listener_owner_tests {
             bytes.extend(row);
         }
         bytes
+    }
+
+    #[test]
+    fn native_image_peer_requires_one_established_loopback_pair() {
+        for v6 in [true, false] {
+            let mut bytes = table(v6, &[(42, 49160, true, 5)]);
+            let row = &mut bytes[4..];
+            let port = if v6 {
+                row[39] = 1;
+                44
+            } else {
+                row[12..16].copy_from_slice(&[127, 0, 0, 1]);
+                16
+            };
+            row[port..port+4].copy_from_slice(&(8000_u16.to_be() as u32).to_ne_bytes());
+            assert_eq!(super::image_peer_from_table(&bytes, v6, 49160, 8000), Some(42));
+            assert!(super::image_peer_from_table(&bytes, v6, 49160, 8001).is_none());
+            assert!(super::image_peer_from_table(&bytes, v6, 49161, 8000).is_none());
+            bytes[..4].copy_from_slice(&2_u32.to_ne_bytes());
+            assert!(super::image_peer_from_table(&bytes, v6, 49160, 8000).is_none());
+            bytes.extend_from_within(4..);
+            assert!(super::image_peer_from_table(&bytes, v6, 49160, 8000).is_none());
+        }
     }
 
     #[test]
