@@ -547,6 +547,31 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   display: flex;
   flex-direction: column;
   gap: 14px;
+  container-type: inline-size;
+}
+
+:root .shell .cx-skill-groups .cx-agent-toggles {
+  max-width: min(42cqi, 480px);
+  padding-block: 2px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+:root .shell .cx-skill-agent-scroll {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  align-self: flex-end;
+  flex: none;
+  margin: 0 50px -8px 0;
+  overflow-x: auto;
+  background: hsl(var(--background));
+  scrollbar-color: hsl(var(--muted-foreground)) hsl(var(--muted));
+}
+
+:root .shell .cx-skill-agent-scroll > div {
+  height: 1px;
 }
 
 :root .shell .cx-skill-groups .mg-skill-group {
@@ -586,6 +611,7 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 
 :root .shell .cx-skill-group-toggle {
   display: inline-flex;
+  flex-wrap: wrap;
   min-width: 0;
   flex: 1 1 auto;
   align-items: baseline;
@@ -621,6 +647,28 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   gap: 8px;
 }
 
+:root .shell .cx-skill-group-aside .cx-skill-update-group:not(:disabled) {
+  color: hsl(var(--status-success));
+  background: hsl(var(--status-success) / 0.09);
+}
+
+:root .shell .cx-skill-group-aside .cx-skill-update-group:not(:disabled):hover {
+  background: hsl(var(--status-success) / 0.18);
+}
+
+:root .shell .cx-skill-review {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+
+:root .shell .cx-skill-review .cx-secondary {
+  white-space: normal;
+  height: auto;
+  min-height: 28px;
+}
+
 /* 批量开关：全开实心、部分开半实心（虚线描边），全关描边。 */
 :root .shell .cx-skill-batch[aria-pressed="mixed"] {
   border-style: dashed;
@@ -632,6 +680,11 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
 :root .shell .cx-skill-menu-spacer {
   width: 28px;
   flex: none;
+}
+
+:root .shell .cx-skill-row .cx-row-title {
+  flex-wrap: wrap;
+  row-gap: 3px;
 }
 
 :root .shell .cx-skill-row .cx-skill-source {
@@ -671,6 +724,20 @@ body:has(.ext-detail-dialog) .app-select-menu-portal { z-index: 2001; }
   height: 30px;
   padding: 0 10px;
   font-size: 12.5px;
+  white-space: nowrap;
+}
+
+:root .shell .mg-skills-page .cx-filters {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  :root .shell .mg-skills-page .cx-filters-trailing .cx-skill-match {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  :root .shell .mg-skills-page .cx-skill-match span { display: none; }
 }
 
 /* ── 会话 ────────────────────────────────────────────────────── */

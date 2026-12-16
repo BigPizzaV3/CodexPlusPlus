@@ -198,3 +198,55 @@ test("restarting local evidence ignores an old response and starts the new queue
   assert.equal(scan.getSnapshot().status, "complete");
   assert.deepEqual(scan.getSnapshot().evidence.map((item) => item.localId), ["new"]);
 });
+
+test("a targeted repository preempts a slow scan, ignores its stale result and scopes the exact subtree", async () => {
+  const started: string[] = [];
+  const reused: unknown[] = [];
+  const pending: Array<(value: unknown) => void> = [];
+  const scan = new SkillSourceScan(async (command, args) => {
+    if (command === "discover_skill_source_evidence") return { status: "ok", evidence: [] };
+    started.push(String(args.repoKey));
+    reused.push(args.justSaved);
+    return new Promise(resolve => pending.push(resolve));
+  }, "alpha", "C:/codex/skills/alpha");
+  scan.ensure([repo("slow"), repo("unrelated")], ["alpha"]);
+  const path = ".agents/skills/alpha";
+  const options = [path, `${path}/nested`, ".cursor-plugin/skills/alpha"].map(repoPath =>
+    ({ ...result("alpha").matches[0], repoPath, repoKey: "owner/kit@main" }));
+  scan.focus(repo("kit"), path, true, true);
+  assert.deepEqual(started, ["owner/slow@main", "owner/kit@main"]);
+  pending[0](result("old"));
+  pending[1]({ ...result("alpha"), matches: options });
+  await tick();
+  assert.deepEqual(scan.getSnapshot().candidates.map(option => option.repoPath), [path]);
+  scan.focus(repo("kit"), path, true);
+  assert.deepEqual(reused, [undefined, true, undefined]);
+  pending[2]({ ...result("alpha"), matches: options.slice(1) });
+  await tick();
+  assert.deepEqual(scan.getSnapshot().candidates, []);
+  scan.focus(repo("kit"), ".agents/skills");
+  pending[3]({ ...result("alpha"), matches: options });
+  await tick();
+  assert.deepEqual(scan.getSnapshot().candidates.map(option => option.repoPath), [path, `${path}/nested`]);
+  assert.equal(scan.getSnapshot().status, "complete");
+});
+
+test("querying all saved repositories supersedes a slow manual lookup for the same installation", async () => {
+  const started: string[] = [];
+  let finishManual!: (value: unknown) => void;
+  const scan = new SkillSourceScan(async (command, args) => {
+    if (command === "discover_skill_source_evidence") return { status: "ok", evidence: [] };
+    const key = String(args.repoKey);
+    started.push(key);
+    if (key === "owner/manual@main") return new Promise(resolve => { finishManual = resolve; });
+    return { ...result("alpha"), previewId: key };
+  }, "alpha", "C:/codex/skills/alpha");
+  scan.focus(repo("manual"), "skills/alpha");
+  scan.restart([repo("one"), repo("two")], ["alpha"]);
+  await tick();
+  assert.deepEqual(started, ["owner/manual@main", "owner/one@main", "owner/two@main"]);
+  assert.equal(scan.getSnapshot().status, "complete");
+  finishManual(result("stale"));
+  await tick();
+  assert.deepEqual(scan.getSnapshot().candidates.map(candidate => candidate.previewId), started.slice(1));
+});

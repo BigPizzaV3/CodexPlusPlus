@@ -191,6 +191,15 @@ fn parses_mcp_config_b64_and_rejects_invalid_url_schemes() {
 }
 
 #[test]
+fn mcp_explicit_unknown_agents_never_default_to_codex() {
+    assert!(build_mcp_import_url("one", "type='sse'\nurl='https://example.org/events'", &["claude".into()]).is_err());
+    for ids in [vec!["cursor".to_string()], vec!["grok".to_string(), "cursor".to_string()]] {
+        assert!(build_mcp_import_url("one", r#"command = "test""#, &ids).is_err());
+    }
+    assert!(parse_resource_import_url("codexplusplus://v1/import/mcp?id=one&command=test&agents=cursor").is_err());
+}
+
+#[test]
 fn mcp_build_url_roundtrips_for_stdio_and_http() {
     let stdio_toml = r#"command = "npx"
 args = ["-y", "@upstash/context7-mcp"]

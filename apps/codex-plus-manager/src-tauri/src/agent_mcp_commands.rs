@@ -1,8 +1,9 @@
-//! 「全局管理 · MCP」里 Claude Code 与 Grok 两列的读写命令。Codex 一列仍走公共配置（context entries）。
+//! 共享的 Agent 路径清单及 MCP 命令。Codex 一列仍走公共配置。
 
 use serde::Serialize;
 
 use codex_plus_core::agent_mcp::{self, AgentMcpConfig, McpAgent};
+use codex_plus_core::management_agents::{self, AgentPaths, ManagementAgent};
 
 use crate::commands::{CommandResult, failed, ok};
 
@@ -15,21 +16,46 @@ pub struct AgentMcpPayload {
     pub backup_path: Option<String>,
 }
 
-fn agent_name(agent: McpAgent) -> &'static str {
-    match agent {
-        McpAgent::Claude => "Claude Code",
-        McpAgent::Grok => "Grok",
-    }
+fn detected_agents(agents: Vec<ManagementAgent>) -> Vec<ManagementAgent> {
+    management_agents::with_detection(
+        agents,
+        &crate::gateway_commands::cached_installed_generic_agents(),
+    )
+}
+
+#[tauri::command]
+pub async fn list_management_agents() -> Result<Vec<ManagementAgent>, String> {
+    tauri::async_runtime::spawn_blocking(|| management_agents::list().map(detected_agents))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn save_management_agent_paths(
+    paths: Vec<AgentPaths>,
+) -> Result<Vec<ManagementAgent>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        management_agents::save(paths).map(detected_agents)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|error| format!("{error:#}"))
 }
 
 /// 读一个 Agent 的用户级 MCP 服务器，统一成 Codex 规范的 TOML 表体。
 #[tauri::command]
-pub fn load_agent_mcp(agent: String) -> CommandResult<AgentMcpPayload> {
-    let result = McpAgent::parse(&agent)
-        .and_then(|agent| agent_mcp::load(agent).map(|config| (agent, config)));
-    match result {
-        Ok((agent, config)) => ok(
-            &format!("已读取 {} 的 MCP 配置。", agent_name(agent)),
+pub async fn load_agent_mcp(agent: String) -> Result<CommandResult<AgentMcpPayload>, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        McpAgent::resolve(&agent).and_then(|(agent, path, name)| {
+            agent_mcp::load_at(agent, &path).map(|config| (name, config))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(match result {
+        Ok((name, config)) => ok(
+            &format!("已读取 {name} 的 MCP 配置。"),
             AgentMcpPayload {
                 config: Some(config),
                 backup_path: None,
@@ -39,29 +65,38 @@ pub fn load_agent_mcp(agent: String) -> CommandResult<AgentMcpPayload> {
             &format!("读取 MCP 配置失败：{error:#}"),
             AgentMcpPayload::default(),
         ),
-    }
+    })
 }
 
 /// 写入（`toml_body` 有值）或移除（为空）一条 MCP 服务器；写前自动备份。
 #[tauri::command]
-pub fn save_agent_mcp(
+pub async fn save_agent_mcp(
     agent: String,
     id: String,
     toml_body: Option<String>,
-) -> CommandResult<AgentMcpPayload> {
-    let result = (|| {
-        let agent = McpAgent::parse(&agent)?;
-        let backup = agent_mcp::save(agent, &id, toml_body.as_deref())?;
-        let config = agent_mcp::load(agent)?;
-        Ok::<_, anyhow::Error>((agent, backup, config))
-    })();
-    match result {
-        Ok((agent, backup, config)) => {
-            let name = agent_name(agent);
-            let message = if toml_body.is_some() {
-                format!("已把 {id} 写入 {name}。")
+    config_path: String,
+) -> Result<CommandResult<AgentMcpPayload>, String> {
+    let writing = toml_body.is_some();
+    let server = id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _paths = management_agents::lock_paths()?;
+        let (agent, path, name) = McpAgent::resolve(&agent)?;
+        anyhow::ensure!(
+            path == std::path::Path::new(&config_path),
+            "配置位置已更改，请刷新后重试。"
+        );
+        let backup = agent_mcp::save_at(agent, &path, &id, toml_body.as_deref())?;
+        let config = agent_mcp::load_at(agent, &path)?;
+        Ok::<_, anyhow::Error>((name, backup, config))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(match result {
+        Ok((name, backup, config)) => {
+            let message = if writing {
+                format!("已把 {server} 写入 {name}。")
             } else {
-                format!("已从 {name} 移除 {id}。")
+                format!("已从 {name} 移除 {server}。")
             };
             ok(
                 &message,
@@ -75,5 +110,5 @@ pub fn save_agent_mcp(
             &format!("保存 MCP 配置失败：{error:#}"),
             AgentMcpPayload::default(),
         ),
-    }
+    })
 }

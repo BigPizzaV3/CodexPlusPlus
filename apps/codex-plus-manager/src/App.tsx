@@ -16,7 +16,7 @@ import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensio
 import { GatewayNavContext, getGatewayState, publishGatewayPayload, subscribeGatewayState } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
-import { draftFromBinding, bindingFromDraft, maskAccountName, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
+import { connectedAgents, draftFromBinding, bindingFromDraft, maskAccountName, validateDraft, type GatewayPayload, type GatewayResult } from "./gateway-model";
 import type { NativeAuthResult } from "./native-auth-model";
 import { ChatGptHistory } from "./ChatGptHistory";
 import { SessionAgentTabs, type SessionTab } from "./SessionAgentTabs";
@@ -39,6 +39,7 @@ import { BACKEND_SETTINGS_CHANGED_EVENT } from "./settings-events";
 import type { ExtensionHost } from "./extension-host-model";
 import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
 import { McpPage } from "./ManagementPages";
+import { useSkillInstallers } from "./SkillInstaller";
 import { ProjectSessionPage } from "./ProjectSessionPage";
 import { sameLocalSessionFilter, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type SessionSourceRule } from "./management-model";
 import { managerNavigationDestination, type ManagerNavigationIntent } from "./enhancement-navigation";
@@ -167,6 +168,7 @@ import {
   visibleActiveTool,
 } from "./routes";
 import { filterVisibleSessionAgents, filterVisibleSidebarTools, normalizeHiddenSidebarAgents, resolveVisibleSessionTab } from "./sidebar-agents";
+import { registerManagementAgents, type ManagementAgent } from "./agent-columns";
 import { HomeScreen } from "./HomeScreen";
 import {
   ResourceImportDialog,
@@ -3898,7 +3900,47 @@ export function App() {
   }, [activeTool, hiddenSidebarAgents, route]);
 
   const gatewaySnapshot = useSyncExternalStore(subscribeGatewayState, getGatewayState, getGatewayState);
-  // Grok 已从侧栏固定隐藏：MCP、Skills 与会话页仅在 Grok 已接入本地服务时展示它（#3516）。
+  const connectedSkillAgents = useMemo(() => connectedAgents(gatewaySnapshot.payload), [gatewaySnapshot.payload]);
+  const [managementAgents, setManagementAgents] = useState<ManagementAgent[]>([]);
+  const [bindingsRevision, setBindingsRevision] = useState(0);
+  const bindingsChanged = async (agents: ManagementAgent[]) => {
+    const page = await import("./SkillsPage");
+    page.invalidateSkillBindings();
+    setBindingsRevision(current => current + 1);
+    updateManagementAgents(agents);
+  };
+  const updateManagementAgents = (agents: ManagementAgent[]) => {
+    registerManagementAgents(agents);
+    setManagementAgents(agents);
+  };
+  const managingAgents = route === "context" || route === "skills";
+  const { installers, drawer: installerDrawer } = useSkillInstallers(actions.showMessage, () => {
+    void actions.refreshLiveContextEntries();
+    void actions.refreshRelayFiles();
+  });
+  useEffect(() => {
+    if (managingAgents) installers.discover();
+    else installers.close();
+  }, [managingAgents, mcpPageEntries]);
+  useEffect(() => {
+    if (!managingAgents) return;
+    let active = true;
+    void invoke<ManagementAgent[]>("list_management_agents").then(agents => {
+      if (active) updateManagementAgents(agents);
+    }, error => {
+      if (active) {
+        updateManagementAgents([]);
+        void actions.showMessage(t("读取 Agent 列表失败"), stringifyError(error), "failed");
+      }
+    });
+    return () => { active = false; };
+  }, [managingAgents]);
+  useEffect(() => {
+    if (route !== "context") return;
+    void import("./SkillsPage").then(page => page.preloadSkillOverview())
+      .catch(error => console.warn("预读本地 Skills 失败", error));
+  }, [route]);
+  // Grok 的会话页签仍跟随本地服务；MCP 和 Skills 使用各自的列设置。
   const grokVisible = Boolean(gatewaySnapshot.payload?.agents?.some((item) => item.agent === "grok" && item.enabled));
 
   // 会话页当前选中的 Agent 页签被用户隐藏时，回退到第一个可见的 Agent 页签。
@@ -4280,8 +4322,10 @@ export function App() {
               imageSettingsRequested={imageSettingsRequested}
               onImageRequestHandled={() => setImageSettingsRequested(false)}
               entries={mcpPageEntries}
-              hiddenAgents={hiddenSidebarAgents}
-              showGrok={grokVisible}
+              installers={installers}
+              managementAgents={managementAgents}
+              onManagementAgentsChange={bindingsChanged}
+              connected={connectedSkillAgents}
               onSave={(kind, id, body) => actions.applyContextEntry(settingsForm, kind, id, body)}
               onDelete={(entry) => actions.applyContextEntry(settingsForm, entry.kind, entry.id, null)}
               onRefresh={async () => { await Promise.all([actions.refreshLiveContextEntries(), actions.refreshRelayFiles()]); }}
@@ -4294,7 +4338,7 @@ export function App() {
               notify={actions.showMessage}
             />
           ) : null}
-          {route === "skills" ? <SkillsPage hiddenAgents={hiddenSidebarAgents} notify={actions.showMessage} showGrok={grokVisible} /> : null}
+          {route === "skills" ? <SkillsPage key={bindingsRevision} managementAgents={managementAgents} onManagementAgentsChange={bindingsChanged} notify={actions.showMessage} connected={connectedSkillAgents} installers={installers} /> : null}
           {route === "prompts" ? <PromptsPage notify={(message) => void actions.showMessage(t("提示词"), message, "ok")} /> : null}
           {route === "weixin" ? (
             <WeixinConnectScreen
@@ -4481,6 +4525,7 @@ export function App() {
           </PageErrorBoundary>
         </section>
       </main>
+      {managingAgents && installerDrawer}
       {updatePrompt && !wizardOpen && !tourOpen ? (
         <UpdateDialog
           update={updatePrompt}

@@ -264,8 +264,8 @@ const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok]
 
 const INSTALLED_GENERIC_AGENTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 缓存通用 Agent 的本机安装探测结果，避免每轮 `load_gateway` 轮询反复扫描整条 PATH（#3623）。
-fn cached_installed_generic_agents() -> Vec<&'static str> {
+/// 接入页和工具管理共用一次安装探测，避免反复扫描整条 PATH（#3623）。
+pub(crate) fn cached_installed_generic_agents() -> Vec<&'static str> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<Option<(std::time::Instant, Vec<&'static str>)>>,
     > = std::sync::OnceLock::new();
@@ -281,6 +281,11 @@ fn cached_installed_generic_agents() -> Vec<&'static str> {
         .iter()
         .filter(|spec| codex_plus_core::gateway::agents::installed(spec, &env))
         .map(|spec| spec.id)
+        .chain(
+            ["codex", "claude", "grok", "cursor", "windsurf"]
+                .into_iter()
+                .filter(|id| env.has_binary(id)),
+        )
         .collect();
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((std::time::Instant::now(), ids.clone()));

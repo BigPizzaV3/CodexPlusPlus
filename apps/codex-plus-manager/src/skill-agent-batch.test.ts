@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeSkillAgentResult, resolveSkillAgentColumns, skillAgentLabel, skillBatchHasPending, skillBatchState, skillBatchTargets, SkillBatchRegistry } from "./skill-agent-batch.ts";
+import { mergeSkillAgentResult, skillAgentLabel, skillBatchHasPending, skillBatchState, skillBatchTargets, SkillBatchRegistry } from "./skill-agent-batch.ts";
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const deferred = () => {
@@ -15,14 +15,24 @@ async function waitForUpdates(registry: SkillBatchRegistry, count = 0) {
 
 test("pending uninstall reserves its ID across observers until released", () => {
   const registry = new SkillBatchRegistry();
-  assert.equal(registry.reserveUninstall("alpha"), true);
-  assert.equal(registry.reserveUninstall("alpha"), false);
+  assert.equal(registry.reserveLocal("alpha", "uninstall_skill"), true);
+  assert.equal(registry.reserveLocal("alpha", "local"), false);
   assert.equal(registry.enqueueUpdate("alpha", "update_skill", async () => {}), false);
   assert.equal(registry.getUpdates()[0].command, "uninstall_skill");
-  registry.releaseUninstall("alpha");
+  registry.releaseLocal("alpha");
   assert.equal(registry.getUpdates().length, 0);
-  assert.equal(registry.reserveUninstall("alpha"), true);
-  registry.releaseUninstall("alpha");
+  assert.equal(registry.reserveLocal("alpha", "local"), true);
+  registry.releaseLocal("alpha");
+});
+
+test("resolving a group review keeps reminders for independent locations", () => {
+  const registry = new SkillBatchRegistry();
+  const target = { id: "alpha", repoKey: "demo/repo@main" };
+  for (const localPath of [undefined, "codex/alpha", "claude/alpha"]) {
+    registry.setReview({ ...target, localPath }, { ...target, localPath, reason: "review" });
+  }
+  registry.setReview({ ...target, localPath: "codex/alpha" });
+  assert.deepEqual(registry.getReviews().map(item => item.localPath), ["claude/alpha"]);
 });
 
 test("one queue wave aggregates bounded failure details and exact totals", async () => {
@@ -74,7 +84,7 @@ test("a slow update does not block another update or agent work", async () => {
   const blocked = deferred();
   assert.equal(registry.enqueueUpdate("slow", "update_skill", async () => { calls.push("slow"); await blocked.promise; }, "a/repo@main"), true);
   assert.equal(registry.enqueueUpdate("slow", "install_skill", async () => {}, "other/repo@main"), false);
-  assert.equal(registry.reserveUninstall("slow"), false);
+  assert.equal(registry.reserveLocal("slow", "uninstall_skill"), false);
   assert.equal(registry.enqueueUpdate("same", "update_skill", async () => { calls.push("same"); }, "a/repo@main"), true);
   assert.equal(registry.enqueueUpdate("other", "install_skill", async () => { calls.push("other"); }, "b/repo@main"), true);
   const agent = registry.run(async () => { calls.push("agent"); });
@@ -88,8 +98,8 @@ test("a slow update does not block another update or agent work", async () => {
     await agent;
     await waitForUpdates(registry);
   }
-  assert.equal(registry.reserveUninstall("slow"), true);
-  registry.releaseUninstall("slow");
+  assert.equal(registry.reserveLocal("slow", "uninstall_skill"), true);
+  registry.releaseLocal("slow");
 });
 
 test("a slow agent operation does not block downloads", async () => {
@@ -146,7 +156,7 @@ test("updates respect total and per-repository limits across branches and subdir
     assert.equal(registry.getUpdates().find((item) => item.id === "a3")?.state, "queued");
     assert.equal(registry.getUpdates().find((item) => item.id === "c1")?.state, "queued");
     assert.equal(registry.enqueueUpdate("a3", "install_skill", async () => {}, "third/repo@main"), false);
-    assert.equal(registry.reserveUninstall("a3"), false);
+    assert.equal(registry.reserveLocal("a3", "uninstall_skill"), false);
     gates.get("b1")!.release();
     await tick();
     assert.deepEqual([...started], ["a1", "a2", "b1", "b2", "b3"]);
@@ -238,7 +248,7 @@ test("a synchronous failure releases its slot and does not stop queued updates",
 test("an unrelated uninstall reservation does not occupy a download slot or delay its summary", async () => {
   const registry = new SkillBatchRegistry();
   const reports: Array<{ completed: number; failed: number; details: string[] }> = [];
-  assert.equal(registry.reserveUninstall("removing"), true);
+  assert.equal(registry.reserveLocal("removing", "uninstall_skill"), true);
   assert.equal(registry.enqueueUpdate("removing", "update_skill", async () => {}, "a/repo@main"), false);
   assert.equal(registry.enqueueUpdate("download", "update_skill", async () => {
     registry.recordUpdateOutcome("download", { success: true, message: "ok" }, (summary) => reports.push(summary));
@@ -246,7 +256,7 @@ test("an unrelated uninstall reservation does not occupy a download slot or dela
   await waitForUpdates(registry, 1);
   assert.deepEqual(registry.getUpdates().map(({ id, command }) => [id, command]), [["removing", "uninstall_skill"]]);
   assert.deepEqual(reports, [{ completed: 1, failed: 0, details: [] }]);
-  registry.releaseUninstall("removing");
+  registry.releaseLocal("removing");
   assert.equal(registry.getUpdates().length, 0);
 });
 
@@ -346,26 +356,7 @@ test("mutation queue serializes concurrent requests and continues after rejectio
   assert.deepEqual(events, ["first start", "first end", "second"]);
 });
 
-test("resolveSkillAgentColumns appends installed extra agents in stable order without leaking hidden core agents", () => {
-  assert.deepEqual(
-    resolveSkillAgentColumns(["codex", "claude"], {
-      claude: "~/.claude/skills",
-      grok: "~/.grok/skills",
-      windsurf: "~/.codeium/windsurf/skills",
-      dsh: "~/.dsh/skills",
-      opencode: "~/.config/opencode/skills",
-      cursor: "~/.cursor/skills",
-    }),
-    ["codex", "claude", "dsh", "opencode", "cursor", "windsurf"],
-  );
-  assert.deepEqual(
-    resolveSkillAgentColumns(["codex"], { claude: "~/.claude/skills", grok: "~/.grok/skills", dsh: "~/.dsh/skills" }),
-    ["codex", "dsh"],
-  );
-  assert.deepEqual(
-    resolveSkillAgentColumns(["codex", "claude", "grok"], { claude: "~/.claude/skills", grok: "~/.grok/skills", dsh: "~/.dsh/skills" }),
-    ["codex", "claude", "grok", "dsh"],
-  );
+test("skill agent labels preserve existing names and allow new local clients", () => {
   assert.equal(skillAgentLabel("dsh"), "DeepSeek Harness");
   assert.equal(skillAgentLabel("opencode"), "OpenCode");
   assert.equal(skillAgentLabel("cursor"), "Cursor");

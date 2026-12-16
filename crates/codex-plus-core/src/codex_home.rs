@@ -111,7 +111,7 @@ fn is_filesystem_root(path: &Path) -> bool {
 ///
 /// 所以先 canonicalize **最深的已存在祖先**，再把剩下还不存在的部分按词法拼回去。
 /// 这样无论路径存在与否，结果都稳定在同一形态；`..` 也在词法阶段消掉。
-fn normalize_for_comparison(path: &Path) -> PathBuf {
+pub(crate) fn normalize_for_comparison(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {

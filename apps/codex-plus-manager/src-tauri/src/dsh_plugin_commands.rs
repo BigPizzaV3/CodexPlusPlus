@@ -183,7 +183,7 @@ fn flag(payload: &Value, key: &str) -> anyhow::Result<bool> {
 
 /// 把报告里的 skill 目录导入 Codex++ Skills（同名的旧目录会进 Skills 备份），并启用到 Codex。
 fn import_skills(plugins: &DshPlugins, id: &str, report: &Value) -> anyhow::Result<Vec<String>> {
-    let manager = crate::commands::default_skills_manager();
+    let manager = crate::commands::default_skills_manager()?;
     let mut imported = Vec::new();
     let mut errors = Vec::new();
     for directory in dsh_plugins::report_skill_dirs(report) {

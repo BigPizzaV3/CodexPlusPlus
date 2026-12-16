@@ -292,6 +292,10 @@ pub fn build_mcp_import_url(
     agents: &[String],
 ) -> anyhow::Result<String> {
     let id = validate_mcp_id(id)?;
+    // v1 链接用 URL 表示 HTTP，没有无损表达 SSE 的字段。
+    if crate::agent_mcp::is_sse(toml_body)? {
+        bail!("一键导入链接暂不支持 SSE，请改用复制配置");
+    }
     let form = parse_mcp_toml_body(toml_body)?;
     let mut server = Map::new();
 
@@ -383,6 +387,9 @@ pub fn build_mcp_import_url(
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&json_bytes);
     let mut url = format!("{MCP_IMPORT_URL_V1}?configB64={encoded}");
 
+    if agents.iter().any(|id| !VALID_MCP_AGENTS.contains(&id.trim().to_ascii_lowercase().as_str())) {
+        bail!("一键导入暂不支持选中的 MCP Agent");
+    }
     let filtered_agents = filter_agents(agents.iter().map(String::as_str), VALID_MCP_AGENTS);
     if !filtered_agents.is_empty() {
         url.push_str("&agents=");
@@ -460,7 +467,7 @@ pub fn build_prompt_import_url(
 }
 
 fn parse_mcp_import(values: &BTreeMap<String, String>) -> anyhow::Result<McpImportPayload> {
-    let target_agents = parse_mcp_agents(values.get("agents").map(String::as_str));
+    let target_agents = parse_mcp_agents(values.get("agents").map(String::as_str))?;
 
     let raw_config_b64 = values
         .get("configB64")
@@ -967,15 +974,13 @@ fn decode_base64_payload(raw: &str, max_bytes: usize, label: &str) -> anyhow::Re
     Ok(decoded)
 }
 
-fn parse_mcp_agents(raw: Option<&str>) -> Vec<String> {
-    let filtered = raw
-        .map(|value| filter_agents(value.split(','), VALID_MCP_AGENTS))
-        .unwrap_or_default();
+fn parse_mcp_agents(raw: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let Some(value) = raw else { return Ok(default_mcp_target_agents()) };
+    let filtered = filter_agents(value.split(','), VALID_MCP_AGENTS);
     if filtered.is_empty() {
-        default_mcp_target_agents()
-    } else {
-        filtered
+        bail!("链接中没有受支持的 MCP Agent，请重新选择目标");
     }
+    Ok(filtered)
 }
 
 fn filter_agents<'a>(iter: impl IntoIterator<Item = &'a str>, allowed: &[&str]) -> Vec<String> {

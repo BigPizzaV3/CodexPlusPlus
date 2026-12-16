@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { discardSkillSourceScan, getSkillSourceScan, skillSourceRepoKey as keyOfRepo } from "./skill-source-scan.ts";
+import { resolveSkillSource } from "./skill-repository.ts";
 
 type Element = { type: any; props: Record<string, any>; children: any[] };
 
@@ -105,12 +106,15 @@ test("batch discovery exposes local evidence and submits only preview-bound choi
   assert.equal(closed, true);
 });
 
-test("single-skill matching binds each installation to the selected repository path", async () => {
-  for (const { localPath, currentRepoKey, currentRepoPath, single } of [
+test("single-skill matching queries the requested repositories and binds only the selected installation", async () => {
+  for (const { localPath, currentRepoKey, currentRepoPath, single, searchAll, empty } of [
     { localPath: "C:/agents/alpha", currentRepoKey: undefined, currentRepoPath: undefined, single: false },
     { localPath: undefined, currentRepoKey: undefined, currentRepoPath: undefined, single: false },
     { localPath: "C:/claude/alpha", currentRepoKey: "owner/repo@main", currentRepoPath: ".codex/skills/alpha", single: false },
     { localPath: "C:/grok/alpha", currentRepoKey: undefined, currentRepoPath: undefined, single: true },
+    { localPath: "C:/codex/alpha", currentRepoKey: "owner/first@dev", currentRepoPath: "old/alpha", single: false, searchAll: true },
+    { localPath: "C:/shared/alpha", currentRepoKey: undefined, currentRepoPath: undefined, single: true, searchAll: true },
+    { localPath: "C:/empty/alpha", currentRepoKey: undefined, currentRepoPath: undefined, single: true, searchAll: true, empty: true },
   ]) {
   const slots: any[] = [];
   const effects: Array<() => void> = [];
@@ -139,6 +143,8 @@ test("single-skill matching binds each installation to the selected repository p
     invoke: async (command: string, args: any) => {
       calls.push({ command, args });
       if (command === "discover_skill_source_evidence") return { status: "ok", message: "", evidence: [] };
+      if (args.repoKey === "owner/first@dev") return { status: "ok", message: "", previewId: "old-preview", warnings: [],
+        matches: [{ localId: "alpha", localName: "alpha", repoKey: args.repoKey, repoPath: "old/alpha", remoteName: "alpha", exact: false }] };
       return { status: "ok", message: "", previewId: "instance-preview", warnings: [],
         manualCandidates: [{ localId: "alpha", localName: "alpha", repoKey: "owner/aaa@main",
           repoPath: "skills/unrelated", remoteName: "unrelated", exact: false, localPaths: ["C:/agents/other"] }],
@@ -149,7 +155,7 @@ test("single-skill matching binds each installation to the selected repository p
             repoPath: ".codex/skills/alpha", remoteName: "alpha", exact: false, localPaths: ["C:/agents/other"] }] };
     },
     AppSelect: "AppSelect", SkillRepoUrlInput: "SkillRepoUrlInput", ManagementDrawer: "ManagementDrawer", Pause: "Pause", Play: "Play", Plus: "Plus", RefreshCw: "RefreshCw", Search: "Search",
-    discardSkillSourceScan, getSkillSourceScan, keyOfRepo,
+    discardSkillSourceScan, getSkillSourceScan, keyOfRepo, resolveSkillSource,
   };
   vm.createContext(context);
   vm.runInContext(code, context);
@@ -161,9 +167,10 @@ test("single-skill matching binds each installation to the selected repository p
     if (node.props?.footer) collect(node.props.footer);
   };
   const props = {
-    id: "alpha", localPath, agentLabel: "Agent", currentRepoKey, currentRepoPath,
-    repos: [{ owner: "owner", name: "repo", branch: "main", subdir: "", enabled: true }],
-    localSkillIds: [], onClose: () => {}, onAddRepo: async () => null,
+    id: "alpha", localPath, agentLabel: "Agent", currentRepoKey, currentRepoPath, searchAll,
+    repos: empty ? [] : [...searchAll ? [{ owner: "owner", name: "first", branch: "dev", subdir: "", enabled: true }] : [],
+      { owner: "owner", name: "repo", branch: "main", subdir: "", enabled: true }],
+    localSkillIds: ["unrelated"], onClose: () => {}, onAddRepo: async (repo: any) => repo,
     onApply: async (items: any[]) => { selections.push(...items); return { status: "ok", message: "" }; },
   };
   const render = () => {
@@ -172,39 +179,55 @@ test("single-skill matching binds each installation to the selected repository p
     effects.splice(0).forEach((run) => run());
   };
   render(); await tick(); await tick(); render();
-  for (const command of ["discover_skill_source_evidence", "find_skill_repository_matches"]) {
-    const request = calls.find((call) => call.command === command);
-    assert.equal(request?.args.id, props.id);
-    assert.equal(request?.args.localPath, props.localPath || null);
+  assert.deepEqual(calls.map(request => request.command), ["discover_skill_source_evidence", ...props.repos.map(() => "find_skill_repository_matches")]);
+  assert.deepEqual(calls.slice(1).map(request => request.args.repoKey), props.repos.map(keyOfRepo));
+  for (const request of calls) {
+    assert.equal(request.args.id, props.id);
+    assert.equal(request.args.localPath, props.localPath || null);
   }
-  const checkbox = elements.find((node) => node.type === "input" && node.props.type === "checkbox");
-  assert.ok(checkbox);
-  checkbox.props.onChange({ currentTarget: { checked: true } }); render();
-  const select = elements.find((node) => node.type === "AppSelect");
-  assert.ok(select);
-  assert.deepEqual(Array.from(select.props.options, (option: any) => option.label), [
-    ...single ? [] : ["owner/repo@main / .agents/skills/alpha"],
-    "owner/repo@main / .codex/skills/alpha",
-    "owner/aaa@main / skills/unrelated",
+  assert.equal(selections.length, 0);
+  if (empty) {
+    assert.ok(elements.some(node => node.children.includes("尚未添加仓库，可输入 GitHub 地址进行匹配。")));
+    elements.find(node => node.type === "SkillRepoUrlInput")!.props.onChange("https://github.com/owner/repo");
+    render();
+    elements.find(node => node.type === "SkillRepoUrlInput")!.props.onSubmit();
+    await tick(); render();
+    assert.equal(calls.at(-1)?.args.repoKey, "owner/repo@main");
+    assert.equal(calls.at(-1)?.args.localPath, localPath);
+  }
+  const radios = elements.filter(node => node.type === "input" && node.props.type === "radio");
+  assert.deepEqual(radios.map(node => JSON.parse(node.props.value)), [
+    ...single ? [] : [["owner/repo@main", ".agents/skills/alpha"]],
+    ...searchAll && !empty ? [["owner/first@dev", "old/alpha"]] : [],
+    ["owner/repo@main", ".codex/skills/alpha"],
   ]);
+  assert.ok(radios.every(node => !node.props.checked));
+  assert.ok(elements.some(node => node.type === "code" && node.children.includes(".codex/skills/alpha")));
+  assert.ok(elements.some(node => node.type === "button" && node.children.includes("关联所选 0 项") && node.props.disabled));
+  const select = elements.find((node) => node.type === "AppSelect" && node.props.ariaLabel.startsWith("选择仓库来源"));
+  if (searchAll && !empty) {
+    assert.equal(elements[0].props.title, "查询匹配仓库");
+    assert.equal(select, undefined, "全仓库匹配不能把无关 Skill 当作候选");
+    assert.ok(elements.some(node => node.children.includes(`已检查 2 个仓库，找到 ${radios.length} 个匹配来源`)));
+    assert.ok(elements.some(node => node.type === "SkillRepoUrlInput" && !node.props.disabled));
+  } else {
+    assert.ok(select);
+    assert.deepEqual(Array.from(select.props.options, (option: any) => option.label), ["owner/aaa@main / skills/unrelated"]);
+    assert.equal(select.props.value, "");
+  }
   const wanted = JSON.stringify(["owner/repo@main", ".codex/skills/alpha"]);
-  assert.equal(select.props.value, single || currentRepoKey ? wanted : "");
+  if (currentRepoKey) assert.ok(elements.some(node => node.type === "dd" && node.children.includes(currentRepoPath)));
   if (localPath) {
     assert.ok(elements.some((node) => node.type === "dd" && node.children.includes(`Agent · ${localPath}`)));
-    assert.ok(elements.some((node) => node.type === "small" && node.children.includes(localPath)));
     assert.ok(!elements.some((node) => node.type === "small" && node.children.includes("C:/agents/other")));
   } else {
     assert.ok(elements.some((node) => node.type === "small" && node.children.includes("C:/agents/other")));
   }
-  let confirm = elements.find((node) => node.type === "button" && node.children.includes("关联所选 1 项"));
+  radios.find(node => node.props.value === wanted)!.props.onChange();
+  render();
+  assert.equal(elements.filter(node => node.type === "input" && node.props.checked).length, 1);
+  const confirm = elements.find((node) => node.type === "button" && node.children.includes("关联所选 1 项"));
   assert.ok(confirm);
-  if (!single && !currentRepoKey) {
-    assert.equal(confirm.props.disabled, true);
-    select.props.onChange(wanted);
-    render();
-    confirm = elements.find((node) => node.type === "button" && node.children.includes("关联所选 1 项"));
-    assert.ok(confirm);
-  }
   assert.equal(confirm.props.disabled, false);
   await confirm.props.onClick(); await tick();
   assert.equal(selections[0].localPath, props.localPath);
@@ -253,7 +276,7 @@ test("background scanning can be paused for a manual association and restarted a
       return new Promise((resolve) => pending.push(resolve));
     },
     AppSelect: "AppSelect", SkillRepoUrlInput: "SkillRepoUrlInput", ManagementDrawer: "ManagementDrawer", Pause: "Pause", Play: "Play", Plus: "Plus", RefreshCw: "RefreshCw", Search: "Search",
-    discardSkillSourceScan, getSkillSourceScan, keyOfRepo,
+    discardSkillSourceScan, getSkillSourceScan, keyOfRepo, resolveSkillSource,
   };
   vm.createContext(context);
   vm.runInContext(code, context);
@@ -296,18 +319,17 @@ test("background scanning can be paused for a manual association and restarted a
     }],
   });
   const selectManualCandidate = () => {
-    const checkbox = elements.find((node) => node.type === "input" && node.props.type === "checkbox");
-    assert.ok(checkbox);
-    assert.equal(checkbox.props.disabled, false);
-    checkbox.props.onChange({ currentTarget: { checked: true } });
-    render();
-    const select = elements.find((node) => node.type === "AppSelect");
+    const select = elements.find((node) => node.type === "AppSelect" && node.props.ariaLabel.startsWith("选择仓库来源"));
     assert.ok(select);
+    assert.equal(select.props.disabled, false);
     assert.equal(select.props.options[0].hint, "手动选择，内容不同");
     select.props.onChange(JSON.stringify(["owner/one@main", "skills/chosen"]));
     render();
   };
 
+  render();
+  assert.deepEqual(started, []);
+  button("扫描全部仓库").props.onClick();
   render();
   assert.deepEqual(started, ["owner/one@main"]);
   button("关闭").props.onClick();
@@ -359,4 +381,52 @@ test("background scanning can be paused for a manual association and restarted a
   unmount();
   pending[3](candidate("finished-after-close"));
   await tick();
+
+  props.id = "reverse-engineer-anything";
+  props.localPath = `C:/test/.codex/skills/${props.id}`;
+  props.repos.push({ owner: "morluto", name: "rea", branch: "main", subdir: "", enabled: true });
+  render(); await tick(); render();
+  const matchInput = () => elements.find(node => node.type === "SkillRepoUrlInput")!;
+  matchInput().props.onChange("https://github.com/morluto/rea");
+  render();
+  matchInput().props.onSubmit();
+  const path = `.agents/skills/${props.id}`;
+  const cursorPath = `.cursor-plugin/skills/${props.id}`;
+  const response = {
+    status: "ok", message: "", previewId: "rea-preview", warnings: [], manualCandidates: [],
+    matches: [cursorPath, path].map(repoPath => ({
+      localId: props.id, localName: props.id, repoKey: "morluto/rea@main", repoPath, remoteName: props.id, exact: false,
+    })),
+  };
+  pending[4](response);
+  await tick(); render();
+  assert.deepEqual(started.slice(4), ["morluto/rea@main"]);
+  const radios = () => elements.filter(node => node.type === "input" && node.props.type === "radio");
+  assert.deepEqual(radios().map(node => JSON.parse(node.props.value)), [["morluto/rea@main", path]]);
+  assert.equal(radios()[0].props.checked, false);
+  assert.ok(elements.some(node => node.type === "AppSelect" && node.props.options[0].label.includes(cursorPath)));
+  radios()[0].props.onChange();
+  matchInput().props.onChange(`https://github.com/morluto/rea/blob/main/${cursorPath}/SKILL.md`);
+  render();
+  assert.equal(radios().length, 0);
+  assert.equal(button("关联所选 0 项").props.disabled, true);
+  matchInput().props.onSubmit();
+  pending[5]({ ...response, previewId: "cursor-path" });
+  await tick(); render();
+  assert.deepEqual(radios().map(node => JSON.parse(node.props.value)), [["morluto/rea@main", cursorPath]]);
+  assert.ok(elements.some(node => node.type === "small" && node.children.includes("其他平台，请核对安装位置")));
+  matchInput().props.onChange(`https://github.com/morluto/rea/blob/main/${path}/SKILL.md`);
+  render();
+  matchInput().props.onSubmit();
+  pending[6]({ ...response, previewId: "exact-path" });
+  await tick(); render();
+  assert.ok(!elements.some(node => node.type === "AppSelect" && node.props.options[0].label.includes(cursorPath)));
+  radios()[0].props.onChange();
+  render();
+  button("关联所选 1 项").props.onClick();
+  await tick();
+  assert.deepEqual(selections.at(-1), [{
+    localId: props.id, localPath: props.localPath, repoKey: "morluto/rea@main", repoPath: path, previewId: "exact-path",
+  }]);
+  unmount();
 });

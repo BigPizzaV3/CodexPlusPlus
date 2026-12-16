@@ -19,7 +19,7 @@ pub mod connect;
 pub mod editor;
 pub mod env;
 pub mod files;
-mod jsonc_edit;
+pub(crate) mod jsonc_edit;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

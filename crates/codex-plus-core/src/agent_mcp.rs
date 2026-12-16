@@ -1,6 +1,6 @@
-//! Claude Code 与 Grok 的 MCP 服务器读写，供「全局管理 · MCP」同时管理多个 Agent。
+//! MCP 服务器读写，供「全局管理 · MCP」同时管理多个 Agent。
 //!
-//! Codex 的 MCP 仍走 Codex++ 的公共配置（context entries），这里只管另外两家。
+//! Codex 的 MCP 仍走 Codex++ 的公共配置（context entries）。
 //! 对前端统一用 Codex 规范的 `[mcp_servers.<id>]` 表体（TOML 文本）交换，表单与解析逻辑
 //! 全部复用 [`crate::mcp_config`]；格式差异在这里换算：
 //!
@@ -16,41 +16,44 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
-use crate::computer_use::{claude_code_config_path, parse_json_object, read_text, write_with_backup};
+use crate::computer_use::{parse_json_object, read_text, write_with_backup};
+use crate::gateway::agents::{files::parse_jsonc, jsonc_edit};
 use crate::mcp_config::{McpKeyValue, McpServerForm, McpTransport, build_mcp_toml_body, parse_mcp_toml_body};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpAgent {
     Claude,
     Grok,
+    Json { id: &'static str, custom: bool, local_only: bool },
 }
 
 impl McpAgent {
-    pub fn parse(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "claude" => Ok(Self::Claude),
-            "grok" => Ok(Self::Grok),
-            other => bail!("不支持的 Agent：{other}"),
+    pub fn resolve(value: &str) -> anyhow::Result<(Self, PathBuf, &'static str)> {
+        let agent = crate::management_agents::list()?.into_iter()
+            .find(|agent| agent.id == value && agent.id != "codex")
+            .with_context(|| format!("不支持的 Agent：{value}"))?;
+        if let Some(error) = agent.mcp_error {
+            bail!("{error}");
         }
+        let path = agent.mcp.context("尚未绑定 MCP 配置")?;
+        let kind = match agent.id {
+            "claude" => Self::Claude,
+            "grok" => Self::Grok,
+            id => Self::Json { id, custom: agent.custom_mcp, local_only: agent.local_only },
+        };
+        Ok((kind, path, agent.name))
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Grok => "grok",
-        }
-    }
-
-    /// 用户级 MCP 配置文件的默认位置。
-    pub fn config_path(self) -> PathBuf {
-        match self {
-            Self::Claude => claude_code_config_path(),
-            Self::Grok => crate::grok_config::default_grok_home_dir().join("config.toml"),
+            Self::Json { id, .. } => id,
         }
     }
 }
@@ -73,16 +76,14 @@ pub struct AgentMcpConfig {
     pub entries: Vec<AgentMcpEntry>,
 }
 
-pub fn load(agent: McpAgent) -> anyhow::Result<AgentMcpConfig> {
-    load_at(agent, &agent.config_path())
-}
-
 pub fn load_at(agent: McpAgent, path: &Path) -> anyhow::Result<AgentMcpConfig> {
     let text = read_text(path)?;
     let entries = match (&text, agent) {
+        (None, McpAgent::Json { custom: true, .. }) => bail!("绑定的 MCP 配置不存在"),
         (None, _) => Vec::new(),
         (Some(text), McpAgent::Claude) => read_claude(text, path)?,
         (Some(text), McpAgent::Grok) => read_grok(text, path)?,
+        (Some(text), McpAgent::Json { .. }) => read_json(agent, text, path)?,
     };
     Ok(AgentMcpConfig {
         agent: agent.id().to_string(),
@@ -92,18 +93,28 @@ pub fn load_at(agent: McpAgent, path: &Path) -> anyhow::Result<AgentMcpConfig> {
     })
 }
 
-/// 写入或移除一条。`toml_body` 为 `None` 表示移除；返回备份文件位置（没有改动或新建文件时为空）。
-pub fn save(agent: McpAgent, id: &str, toml_body: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
-    save_at(agent, &agent.config_path(), id, toml_body)
+// 用表单已有的 extra_toml 保留 SSE，编辑、启停及跨 Agent 复制都经过同一表体。
+const SSE_TYPE: &str = "type = \"sse\"\n";
+
+pub fn is_sse(body: &str) -> anyhow::Result<bool> {
+    let doc: DocumentMut = body.parse().context("MCP 配置不是合法的 TOML")?;
+    Ok(doc.get("type").and_then(Item::as_str) == Some("sse"))
 }
 
+/// 写入或移除一条。`toml_body` 为 `None` 表示移除；返回备份文件位置（没有改动或新建文件时为空）。
 pub fn save_at(agent: McpAgent, path: &Path, id: &str, toml_body: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
     validate_id(id)?;
     let form = toml_body.map(parse_mcp_toml_body).transpose()?;
+    if let Some(form) = &form && is_sse(&form.extra_toml)? {
+        ensure!(form.transport == McpTransport::Http && !form.url.trim().is_empty(), "SSE 服务缺少 URL");
+        ensure!(matches!(agent.id(), "claude" | "gemini-cli" | "qwen-code" | "vscode" | "vscode-insiders" | "vscodium"),
+            "无法确认此 Agent 支持 SSE，未写入");
+    }
     let before = read_text(path)?;
     let rendered = match agent {
         McpAgent::Claude => render_claude(before.as_deref(), path, id, form.as_ref())?,
         McpAgent::Grok => render_grok(before.as_deref(), path, id, form.as_ref())?,
+        McpAgent::Json { .. } => render_json(agent, before.as_deref(), path, id, form.as_ref())?,
     };
     let Some(rendered) = rendered else {
         return Ok(None);
@@ -112,6 +123,139 @@ pub fn save_at(agent: McpAgent, path: &Path, id: &str, toml_body: Option<&str>) 
         std::fs::create_dir_all(parent).with_context(|| format!("创建 {} 失败", parent.display()))?;
     }
     write_with_backup(path, before.as_deref(), &rendered)
+}
+
+// JSON 客户端复用 Claude 的字段转换，原生字段、容器与传输协议在此处映射。
+fn json_root(agent: McpAgent, before: Option<&str>, path: &Path) -> anyhow::Result<Value> {
+    if matches!(agent, McpAgent::Json { custom: true, .. }) {
+        let root = parse_json_object(before.context("绑定的 MCP 配置不存在")?, path)?;
+        ensure!(root.get("mcpServers").is_some_and(Value::is_object), "绑定的配置中没有 mcpServers 对象");
+        Ok(Value::Object(root))
+    } else {
+        parse_jsonc(before.unwrap_or("{}")).with_context(|| format!("无法解析 {}", path.display()))
+    }
+}
+
+fn json_servers(agent: McpAgent, value: &mut Value) -> anyhow::Result<(&mut Map<String, Value>, bool)> {
+    // v1 的 mcp 直接是服务器表；v2 增加 servers 层。已有文件不主动迁移。
+    let opencode_v2 = agent.id() == "opencode" && match value.get("mcp") {
+        Some(mcp) => mcp.get("servers").is_some_and(|servers| !servers.get("type").is_some_and(Value::is_string)),
+        None => value.get("provider").is_none(),
+    };
+    let keys: &[&str] = match agent.id() {
+        "opencode" if opencode_v2 => &["mcp", "servers"],
+        "opencode" => &["mcp"],
+        "vscode" | "vscode-insiders" | "vscodium" => &["servers"],
+        "zcode" => &["mcp", "servers"],
+        "zed" => &["context_servers"],
+        _ => &["mcpServers"],
+    };
+    let mut object = value.as_object_mut().context("MCP 配置根节点不是对象")?;
+    for key in keys {
+        object = object.entry(*key).or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut().with_context(|| format!("{key} 不是对象，未修改"))?;
+    }
+    Ok((object, opencode_v2))
+}
+
+fn read_json(agent: McpAgent, text: &str, path: &Path) -> anyhow::Result<Vec<AgentMcpEntry>> {
+    let mut root = json_root(agent, Some(text), path)?;
+    let mut entries = Vec::new();
+    let (servers, opencode_v2) = json_servers(agent, &mut root)?;
+    for (id, value) in servers {
+        let entry = value.as_object_mut().with_context(|| format!("MCP 服务器 {id} 不是对象"))?;
+        if agent.id() == "opencode" && let Some(command) = entry.remove("command") {
+            let args = command.as_array().with_context(|| format!("{id} 的 command 不是数组"))?;
+            let (first, rest) = args.split_first().context("OpenCode command 不能为空")?;
+            entry.insert("command".into(), first.clone());
+            entry.insert("args".into(), Value::Array(rest.to_vec()));
+            if !opencode_v2 && let Some(env) = entry.remove("environment") {
+                entry.insert("env".into(), env);
+            }
+        }
+        if matches!(agent.id(), "gemini-cli" | "qwen-code") && entry.contains_key("url") {
+            ensure!(!entry.contains_key("httpUrl"), "{id} 同时包含 SSE 和 HTTP 地址，未转换");
+            entry.insert("type".into(), Value::String("sse".into()));
+        }
+        let url_key = match agent.id() {
+            "gemini-cli" | "qwen-code" => Some("httpUrl"),
+            "windsurf" => Some("serverUrl"),
+            _ => None,
+        };
+        if let Some(url) = url_key.and_then(|key| entry.remove(key)) {
+            entry.insert("url".into(), url);
+        }
+        if let Some(args) = entry.get("args") {
+            ensure!(args.as_array().is_some_and(|args| args.iter().all(Value::is_string)), "{id} 的 args 必须是字符串数组");
+        }
+        let mut form = claude_to_form(entry);
+        ensure!(!form.command.is_empty() || !form.url.is_empty(), "{id} 缺少可识别的命令或 URL");
+        form.enabled = entry.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+            && !entry.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+        entries.push(AgentMcpEntry { id: id.clone(), toml_body: build_mcp_toml_body(&form)?, enabled: form.enabled });
+    }
+    Ok(entries)
+}
+
+fn render_json(agent: McpAgent, before: Option<&str>, path: &Path, id: &str, form: Option<&McpServerForm>) -> anyhow::Result<Option<String>> {
+    let mut root = json_root(agent, before, path)?;
+    let (servers, opencode_v2) = json_servers(agent, &mut root)?;
+    if let Some(form) = form {
+        ensure!(!form.command.trim().is_empty() || !form.url.trim().is_empty(), "请填写启动命令或 URL");
+        let local = form.transport == McpTransport::Stdio;
+        ensure!(local || !matches!(agent, McpAgent::Json { local_only: true, .. }), "此 Agent 仅支持本地命令");
+        let entry = servers.entry(id).or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut().with_context(|| format!("{id} 不是对象，未修改"))?;
+        if matches!(agent.id(), "gemini-cli" | "qwen-code") {
+            ensure!(!(entry.contains_key("url") && entry.contains_key("httpUrl")),
+                "{id} 同时包含 SSE 和 HTTP 地址，未修改");
+        }
+        let sse = is_sse(&form.extra_toml)? || entry.contains_key("url") && !entry.contains_key("httpUrl");
+        let typed = entry.contains_key("type");
+        apply_claude_form(entry, form)?;
+        if entry.contains_key("disabled") {
+            entry.insert("disabled".into(), Value::Bool(!form.enabled));
+        }
+        if entry.contains_key("enabled") || agent.id() == "opencode" {
+            entry.insert("enabled".into(), Value::Bool(form.enabled));
+        }
+        match agent.id() {
+            "opencode" => {
+                entry.insert("type".into(), Value::String(if local { "local" } else { "remote" }.into()));
+                entry.remove("environment");
+                entry.remove("args");
+                if local {
+                    entry.insert("command".into(), Value::Array(std::iter::once(&form.command)
+                        .chain(&form.args).cloned().map(Value::String).collect()));
+                    if !opencode_v2 && let Some(env) = entry.remove("env") {
+                        entry.insert("environment".into(), env);
+                    }
+                }
+            }
+            "copilot-cli" => {
+                if local { entry.insert("type".into(), Value::String("local".into())); }
+                entry.entry("tools").or_insert_with(|| serde_json::json!(["*"]));
+            }
+            "vscode" | "vscode-insiders" | "vscodium" | "droid" => {}
+            "zed" => { entry.remove("type"); }
+            "gemini-cli" | "qwen-code" | "windsurf" => {
+                entry.remove("type");
+                let windsurf = agent.id() == "windsurf";
+                let key = if windsurf { "serverUrl" } else { "httpUrl" };
+                entry.remove(key);
+                if !local && (windsurf || !sse) {
+                    entry.remove("url");
+                    entry.insert(key.into(), Value::String(form.url.clone()));
+                }
+            }
+            _ if !typed => { entry.remove("type"); }
+            _ => {}
+        }
+    } else if servers.remove(id).is_none() {
+        return Ok(None);
+    }
+    let rendered = jsonc_edit::render(before, &root)?;
+    Ok((before != Some(&rendered)).then_some(rendered))
 }
 
 fn validate_id(id: &str) -> anyhow::Result<()> {
@@ -164,6 +308,7 @@ fn claude_to_form(object: &Map<String, Value>) -> McpServerForm {
     let http = !url.is_empty() || kind == "http" || kind == "sse";
     McpServerForm {
         transport: if http { McpTransport::Http } else { McpTransport::Stdio },
+        extra_toml: if kind == "sse" { SSE_TYPE.into() } else { String::new() },
         command: text("command"),
         args: object
             .get("args")
@@ -193,8 +338,11 @@ fn render_claude(before: Option<&str>, path: &Path, id: &str, form: Option<&McpS
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .with_context(|| format!("{} 的 mcpServers 不是对象，未修改", path.display()))?;
-            let mut entry = servers.get(id).and_then(Value::as_object).cloned().unwrap_or_default();
-            apply_claude_form(&mut entry, form);
+            let mut entry = match servers.get(id) {
+                Some(value) => value.as_object().with_context(|| format!("{id} 不是对象，未修改"))?.clone(),
+                None => Map::new(),
+            };
+            apply_claude_form(&mut entry, form)?;
             let next = Value::Object(entry);
             if servers.get(id) == Some(&next) {
                 false
@@ -208,7 +356,7 @@ fn render_claude(before: Option<&str>, path: &Path, id: &str, form: Option<&McpS
 }
 
 /// 在已有条目上改写本工具管理的键；其余键（例如 oauth 之类）原样保留。
-fn apply_claude_form(entry: &mut Map<String, Value>, form: &McpServerForm) {
+fn apply_claude_form(entry: &mut Map<String, Value>, form: &McpServerForm) -> anyhow::Result<()> {
     for key in ["command", "args", "env", "url", "headers"] {
         entry.remove(key);
     }
@@ -224,10 +372,8 @@ fn apply_claude_form(entry: &mut Map<String, Value>, form: &McpServerForm) {
             }
         }
         McpTransport::Http => {
-            // 原来就是 sse 的保持不变，其余一律写 http。
-            if entry.get("type").and_then(Value::as_str) != Some("sse") {
-                entry.insert("type".into(), Value::String("http".into()));
-            }
+            let sse = is_sse(&form.extra_toml)? || entry.get("type").and_then(Value::as_str) == Some("sse");
+            entry.insert("type".into(), Value::String(if sse { "sse" } else { "http" }.into()));
             entry.insert("url".into(), Value::String(form.url.clone()));
             let headers = headers_with_bearer(form);
             if !headers.is_empty() {
@@ -235,6 +381,7 @@ fn apply_claude_form(entry: &mut Map<String, Value>, form: &McpServerForm) {
             }
         }
     }
+    Ok(())
 }
 
 fn pairs_to_json(pairs: &[McpKeyValue]) -> Value {
@@ -340,6 +487,114 @@ mod tests {
 
     const STDIO: &str = "command = \"npx\"\nargs = [\"-y\", \"@modelcontextprotocol/server-github\"]\nenv = { GITHUB_TOKEN = \"t\" }\n";
     const HTTP: &str = "url = \"https://mcp.example.com/mcp\"\nbearer_token = \"abc\"\nhttp_headers = { X-Team = \"core\" }\n";
+
+    #[test]
+    fn native_json_servers_use_client_specific_containers_and_transports() {
+        let temp = tempfile::tempdir().unwrap();
+        for (id, pointer, http_field) in [
+            ("opencode", "/mcp/servers/tools", "url"),
+            ("gemini-cli", "/mcpServers/tools", "httpUrl"),
+            ("qwen-code", "/mcpServers/tools", "httpUrl"),
+            ("vscode", "/servers/tools", "url"),
+            ("zed", "/context_servers/tools", "url"),
+            ("droid", "/mcpServers/tools", "url"),
+            ("kimi-code", "/mcpServers/tools", "url"),
+            ("windsurf", "/mcpServers/tools", "serverUrl"),
+            ("copilot-cli", "/mcpServers/tools", "url"),
+            ("cursor", "/mcpServers/tools", "url"),
+        ] {
+            let agent = McpAgent::Json { id, custom: false, local_only: false };
+            let file = temp.path().join(format!("{id}.json"));
+            std::fs::write(&file, "{\n // keep\n \"other\": 5,\n}\n").unwrap();
+            assert!(save_at(agent, &file, "tools", Some(STDIO)).unwrap().is_some());
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains("// keep"));
+            let value = parse_jsonc(&text).unwrap();
+            let entry = value.pointer(pointer).unwrap();
+            assert_eq!(value["other"], 5);
+            if id == "opencode" {
+                assert_eq!(entry["command"][0], "npx");
+                assert_eq!(entry["env"]["GITHUB_TOKEN"], "t");
+            } else {
+                assert_eq!(entry["command"], "npx");
+            }
+            let config = load_at(agent, &file).unwrap();
+            let form = parse_mcp_toml_body(&config.entries[0].toml_body).unwrap();
+            assert_eq!(form.args[0], "-y");
+            assert_eq!(form.env[0].value, "t");
+            save_at(agent, &file, "tools", Some(HTTP)).unwrap();
+            let value = parse_jsonc(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            let entry = value.pointer(pointer).unwrap();
+            assert_eq!(entry[http_field], "https://mcp.example.com/mcp");
+            assert_eq!(entry["headers"]["Authorization"], "Bearer abc");
+            assert!(entry.get("command").is_none());
+            assert!(load_at(agent, &file).unwrap().entries[0].toml_body.contains("https://mcp.example.com"));
+            save_at(agent, &file, "tools", None).unwrap();
+            assert!(load_at(agent, &file).unwrap().entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn cross_agent_sse_survives_the_form_and_rejects_unknown_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let json = |id: &'static str| McpAgent::Json { id, custom: false, local_only: false };
+        let source = temp.path().join("gemini.json");
+        std::fs::write(&source, r#"{"mcpServers":{"tools":{"url":"https://example.org/events"}}}"#).unwrap();
+        let loaded = load_at(json("gemini-cli"), &source).unwrap();
+        let form = parse_mcp_toml_body(&loaded.entries[0].toml_body).unwrap();
+        let body = build_mcp_toml_body(&form).unwrap();
+        assert!(is_sse(&body).unwrap());
+        let target = temp.path().join("qwen.json");
+        save_at(json("qwen-code"), &target, "tools", Some(&body)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(saved["mcpServers"]["tools"]["url"], "https://example.org/events");
+        assert!(saved["mcpServers"]["tools"].get("httpUrl").is_none());
+        let claude = temp.path().join("claude.json");
+        save_at(McpAgent::Claude, &claude, "tools", Some(&body)).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&claude).unwrap()).unwrap();
+        assert_eq!(saved["mcpServers"]["tools"]["type"], "sse");
+        let unknown = temp.path().join("other.json");
+        assert!(save_at(json("cursor"), &unknown, "tools", Some(&body)).is_err());
+        assert!(!unknown.exists());
+        let ambiguous = r#"{"mcpServers":{"tools":{"url":"sse","httpUrl":"http"}}}"#;
+        std::fs::write(&source, ambiguous).unwrap();
+        assert!(load_at(json("gemini-cli"), &source).is_err());
+        assert!(save_at(json("gemini-cli"), &source, "tools", Some(&body)).is_err());
+        assert_eq!(std::fs::read_to_string(source).unwrap(), ambiguous);
+    }
+
+    #[test]
+    fn existing_opencode_v1_settings_keep_their_original_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("opencode.jsonc");
+        let agent = McpAgent::Json { id: "opencode", custom: false, local_only: false };
+        std::fs::write(&file, r#"{"mcp":{"servers":{"type":"local","command":["test"]}}}"#).unwrap();
+        save_at(agent, &file, "tools", Some(STDIO)).unwrap();
+        let value = parse_jsonc(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value["mcp"]["tools"]["environment"]["GITHUB_TOKEN"], "t");
+        assert_eq!(value["mcp"]["servers"]["command"][0], "test");
+        assert_eq!(load_at(agent, &file).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn invalid_bound_files_and_unsupported_remote_transports_are_never_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config.json");
+        let custom = McpAgent::Json { id: "pencil", custom: true, local_only: false };
+        assert!(save_at(custom, &file, "tools", Some(STDIO)).is_err());
+        for before in [r#"{"other":1}"#, r#"{"mcpServers":{"tools":7}}"#] {
+            std::fs::write(&file, before).unwrap();
+            assert!(save_at(custom, &file, "tools", Some(STDIO)).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        }
+        let zcode = McpAgent::Json { id: "zcode", custom: false, local_only: true };
+        std::fs::write(&file, r#"{"mcp":{"servers":{"tools":{"command":"old","custom":42}}}}"#).unwrap();
+        assert!(save_at(zcode, &file, "tools", Some(HTTP)).is_err());
+        save_at(zcode, &file, "tools", Some(STDIO)).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value["mcp"]["servers"]["tools"]["custom"], 42);
+        assert_eq!(value["mcp"]["servers"]["tools"]["command"], "npx");
+    }
 
     #[test]
     fn claude_write_read_round_trip_keeps_other_keys() {

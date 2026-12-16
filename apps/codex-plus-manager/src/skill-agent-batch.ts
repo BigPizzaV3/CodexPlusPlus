@@ -1,7 +1,11 @@
+import { managementAgentName } from "./agent-columns.ts";
+
 export type SkillAgentState = { installed: boolean; bundled: boolean; enabled: boolean; agents?: string[]; conflict?: string | null;
   locations?: Array<{ statusError?: string | null }> };
 export type SkillBatchOperation = { groupKey: string; agent: string; enabled: boolean; skillIds: string[] };
 export type PendingSkillBatchOperation = SkillBatchOperation & { settledSkillIds: string[]; successfulSkillIds?: string[]; owner: symbol };
+export type SkillUpdateTarget = { id: string; repoKey: string; localPath?: string };
+type SkillReview = SkillUpdateTarget & { reason: string; selectLocation?: boolean };
 
 const MAX_SKILL_UPDATES = 4;
 const MAX_SKILL_UPDATES_PER_REPO = 2;
@@ -30,7 +34,24 @@ export class SkillBatchRegistry {
       this.updateSummary.details.push(bounded);
     }
   }
-  private updates: { id: string; repoKey: string; command: "install_skill" | "update_skill" | "uninstall_skill"; state: "queued" | "running" }[] = [];
+  // 只保存待确认的位置，不保留仓库压缩包；打开时重新核对本地文件和远端。
+  private reviews: SkillReview[] = [];
+  private reviewListeners = new Set<() => void>();
+  subscribeReviews = (listener: () => void) => { this.reviewListeners.add(listener); return () => { this.reviewListeners.delete(listener); }; };
+  getReviews = () => this.reviews;
+  setReview(target: SkillUpdateTarget, review?: SkillReview) {
+    const next = this.reviews.filter(item => {
+      if (item.id !== target.id || item.repoKey !== target.repoKey) return true;
+      // 处理指定位置后，同时撤下本组的“请选择安装位置”，保留其他位置各自的提醒。
+      if (!review && !item.localPath) return false;
+      return item.localPath !== target.localPath;
+    });
+    if (!review && next.length === this.reviews.length) return;
+    if (review) next.push(review);
+    this.reviews = next;
+    for (const listener of this.reviewListeners) listener();
+  }
+  private updates: { id: string; repoKey: string; command: "install_skill" | "update_skill" | "uninstall_skill" | "local"; state: "queued" | "running" }[] = [];
   private pendingUpdates: { id: string; repo: string; work: () => Promise<void> }[] = [];
   private runningUpdates = 0;
   private runningByRepo = new Map<string, number>();
@@ -38,14 +59,17 @@ export class SkillBatchRegistry {
   subscribeUpdates = (listener: () => void) => { this.updateListeners.add(listener); return () => { this.updateListeners.delete(listener); }; };
   getUpdates = () => this.updates;
   private publishUpdates(updates: typeof this.updates) { this.updates = updates; for (const listener of this.updateListeners) listener(); }
-  reserveUninstall(id: string): boolean {
-    if (this.updates.some((item) => item.id === id)) return false;
-    this.publishUpdates([...this.updates, { id, repoKey: "", command: "uninstall_skill", state: "queued" }]);
+  isWriting(id: string) {
+    return this.updates.some(item => item.id === id) || this.operations.some(item => item.skillIds.includes(id));
+  }
+  reserveLocal(id: string, command: "uninstall_skill" | "local"): boolean {
+    if (this.isWriting(id)) return false;
+    this.publishUpdates([...this.updates, { id, repoKey: "", command, state: "queued" }]);
     return true;
   }
-  releaseUninstall(id: string) { this.publishUpdates(this.updates.filter((item) => item.id !== id || item.command !== "uninstall_skill")); }
+  releaseLocal(id: string) { this.publishUpdates(this.updates.filter((item) => item.id !== id)); }
   enqueueUpdate(id: string, command: "install_skill" | "update_skill", work: () => Promise<void>, repoKey = ""): boolean {
-    if (this.updates.some((item) => item.id === id)) return false;
+    if (this.isWriting(id)) return false;
     // 同一仓库的不同分支和子目录共享限额；空来源也共享一个限额。
     const repo = repoKey.trim().split("@", 1)[0].toLowerCase();
     this.pendingUpdates.push({ id, repo, work });
@@ -61,14 +85,14 @@ export class SkillBatchRegistry {
       this.runningUpdates++;
       this.runningByRepo.set(task.repo, (this.runningByRepo.get(task.repo) ?? 0) + 1);
       this.publishUpdates(this.updates.map((item) => item.id === task.id ? { ...item, state: "running" } : item));
-      void Promise.resolve().then(task.work).catch(() => {}).finally(() => {
+      void Promise.resolve().then(task.work).catch(error => console.error("Skill 更新任务异常", task.id, error)).finally(() => {
         this.runningUpdates--;
         const remaining = this.runningByRepo.get(task.repo)! - 1;
         if (remaining) this.runningByRepo.set(task.repo, remaining);
         else this.runningByRepo.delete(task.repo);
         try {
           this.publishUpdates(this.updates.filter((item) => item.id !== task.id));
-          if (!this.updates.some((item) => item.command !== "uninstall_skill") && this.reportUpdateSummary) {
+          if (!this.updates.some((item) => item.command === "install_skill" || item.command === "update_skill") && this.reportUpdateSummary) {
             const report = this.reportUpdateSummary;
             const summary = this.updateSummary;
             this.reportUpdateSummary = undefined;
@@ -78,7 +102,7 @@ export class SkillBatchRegistry {
         } finally {
           this.drainUpdates();
         }
-      }).catch(() => {});
+      }).catch(error => console.error("Skill 更新任务收尾失败", task.id, error));
     }
   }
   private operations: PendingSkillBatchOperation[] = [];
@@ -109,6 +133,8 @@ export class SkillBatchRegistry {
   remove(operation: PendingSkillBatchOperation) { this.publish(this.operations.filter((item) => item !== operation)); }
 }
 
+export const skillBatchRegistry = new SkillBatchRegistry();
+
 export function skillAgents(skill: SkillAgentState): string[] {
   return skill.agents ?? (skill.enabled ? ["codex"] : []);
 }
@@ -123,37 +149,9 @@ const SKILL_AGENT_LABELS: Record<string, string> = {
   windsurf: "Windsurf",
 };
 
-const EXTRA_SKILL_AGENT_ORDER = ["dsh", "opencode", "cursor", "windsurf"] as const;
-
 /** Skills / MCP 胶囊上展示的 Agent 名称（兼容扩展 Agent，如 DeepSeek Harness、OpenCode 等）。 */
 export function skillAgentLabel(agent: string): string {
-  return SKILL_AGENT_LABELS[agent] ?? agent;
-}
-
-/**
- * 合并 Skills 页可见的 Agent 列：
- * - 先保留按通用隐藏设置与 Grok 接入状态过滤后的核心列（`coreColumns`，保持 #3516 行为）；
- * - 再追加后端 `agentSkillsDirs` 探测到的非核心扩展 Agent（如 `dsh` / `opencode` / `cursor` / `windsurf`），
- *   排除属于 `coreAgents` 但已被过滤掉的项，避免未接入本地服务的 Grok 或用户隐藏的核心 Agent 泄漏回行内。
- */
-export function resolveSkillAgentColumns(
-  coreColumns: readonly string[],
-  agentSkillsDirs?: Record<string, string> | null,
-  coreAgents: readonly string[] = ["codex", "claude", "grok"],
-): string[] {
-  const coreSet = new Set(coreAgents);
-  const seen = new Set(coreColumns);
-  const extra = Object.keys(agentSkillsDirs ?? {})
-    .filter((agent) => !seen.has(agent) && !coreSet.has(agent))
-    .sort((left, right) => {
-      const leftRank = EXTRA_SKILL_AGENT_ORDER.indexOf(left as (typeof EXTRA_SKILL_AGENT_ORDER)[number]);
-      const rightRank = EXTRA_SKILL_AGENT_ORDER.indexOf(right as (typeof EXTRA_SKILL_AGENT_ORDER)[number]);
-      if (leftRank >= 0 && rightRank >= 0) return leftRank - rightRank;
-      if (leftRank >= 0) return -1;
-      if (rightRank >= 0) return 1;
-      return left.localeCompare(right);
-    });
-  return [...coreColumns, ...extra];
+  return SKILL_AGENT_LABELS[agent] ?? managementAgentName(agent);
 }
 
 export function skillCodexStatusError(skill: SkillAgentState): string | undefined {

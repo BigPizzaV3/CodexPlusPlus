@@ -537,7 +537,7 @@ fn patch(text: &str, old: &Value, desired: &Value) -> anyhow::Result<String> {
 }
 
 /// `None` 表示新文件；已有文件只改有差异的值，输出后重新校验语义。
-pub(super) fn render(original: Option<&str>, desired: &Value) -> anyhow::Result<String> {
+pub(crate) fn render(original: Option<&str>, desired: &Value) -> anyhow::Result<String> {
     let Some(original) = original else {
         return Ok(format!("{}\n", serde_json::to_string_pretty(desired)?));
     };

@@ -7,7 +7,8 @@ type DisplayableSkill = GroupableSkill & {
   enabled: boolean;
   agents?: string[];
   repoPath?: string;
-  locations?: Array<{ rootKind: string }>;
+  updateAvailable?: boolean;
+  locations?: Array<{ rootKind: string; updateAvailable?: boolean }>;
   safeDisableAgents?: string[];
 };
 type SkillGroupStorage = Record<string, unknown> & {
@@ -51,7 +52,8 @@ export function aggregateSkillGroupItems<T extends DisplayableSkill>(skills: T[]
     if (overlaps || sources.size > 1) continue;
     const agents = [...new Set(instances.flatMap((item) => item.agents ?? (item.enabled ? ["codex"] : [])))];
     merged.set(id, {
-      ...instances[0], repoKey: "", repoPath: "", originalDir: null, updateOwner: "", updateAvailable: false,
+      ...instances[0], repoKey: "", repoPath: "", originalDir: null, updateOwner: "",
+      updateAvailable: instances.some(item => item.updateAvailable || item.locations?.some(location => location.updateAvailable)),
       agents, enabled: agents.includes("codex"), locations: instances.flatMap((item) => item.locations || []),
       safeDisableAgents: [...new Set(instances.flatMap((item) => item.safeDisableAgents || []))],
       displayInstances: instances,

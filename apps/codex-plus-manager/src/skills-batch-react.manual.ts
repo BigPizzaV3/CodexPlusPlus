@@ -21,7 +21,8 @@ async function buildPage() {
       import { createRoot } from 'react-dom/client';
       import { SkillsPage } from './SkillsPage';
       let root;
-      window.mountPage = () => { root = createRoot(document.getElementById('root')); root.render(<SkillsPage notify={async (...args) => { window.notice = args; }} />); };
+      const managementAgents = ["codex", "claude", "grok"].map(id => ({ id, name: id, skills: "/home/" + id + "/skills" }));
+      window.mountPage = () => { root = createRoot(document.getElementById('root')); root.render(<SkillsPage managementAgents={managementAgents} onManagementAgentsChange={() => {}} notify={async (...args) => { window.notice = args; }} />); };
       window.unmountPage = () => root.unmount();
     ` },
     bundle: true, write: false, outdir: "out", format: "iife", platform: "browser",
@@ -49,8 +50,9 @@ async function fixture(browser: any, initialSkills?: any[]) {
     w.fixture = { calls: [] as any[], pending: [] as any[], skills: items ?? ["alpha", "beta"].map((id) => ({ id, name: id, description: "", repoKey: "a/repo@main", installed: true, enabled: false, bundled: false, updateAvailable: false, agents: [], managed: true })) };
     w.fixtureInvoke = async (command: string, args: any = {}) => {
       w.fixture.calls.push({ command, args });
-      const snapshot = () => ({ status: "ok", message: "ok", skills: structuredClone(w.fixture.skills), repos: [], repositorySkills: [], repoCounts: {}, repoErrors: [], skillsDir: "", codexSkillsDir: "" });
-      if (command === "list_installed_skills" || command === "refresh_skill_catalog") return snapshot();
+      const snapshot = () => ({ status: "ok", message: "ok", inventoryOk: true, agentSkillsDirs: { claude: "/home/claude/skills", grok: "/home/grok/skills" }, skills: structuredClone(w.fixture.skills), repos: [], repositorySkills: [], repoCounts: {}, repoErrors: [], skillsDir: "", codexSkillsDir: "" });
+      if (command === "list_installed_skills") return snapshot();
+      if (command === "refresh_skill_catalog") return { ...snapshot(), catalog: [] };
       if (command === "import_ccs_skills") {
         w.fixture.skills.push({ id: "gamma", name: "gamma", description: "", repoKey: "cc-switch", installed: true, enabled: false, bundled: false, updateAvailable: false, agents: [], managed: true });
         return snapshot();

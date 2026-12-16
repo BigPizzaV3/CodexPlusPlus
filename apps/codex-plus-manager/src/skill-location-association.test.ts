@@ -1,50 +1,42 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import vm from "node:vm";
-import ts from "typescript";
+import { drawerFixture } from "./skill-drawer-fixture.ts";
 
-type Element = { type: any; props: Record<string, any>; children: any[] };
+test("an unbound version opens matching directly for its exact Windows installation", async () => {
+  const selected: string[] = [];
+  const originalPath = String.raw`\\?\C:\agents\alpha`;
+  const skill = { id: "alpha", installed: true, repoKey: "", locations: [
+    { rootKind: "claude", selectable: true, originalPath, manifestPath: `${originalPath}\\SKILL.md` },
+  ] };
+  const elements = await drawerFixture({ versions: [{ root: "claude", managementMode: "independent", canSeparate: true }] })
+    .detail({ skill, onMatch: (path: string) => selected.push(path) });
+  assert.equal(elements.find(item => item.children.includes("独立管理"))?.props["aria-pressed"], true);
+  elements.find(item => item.type === "button" && item.children.includes("关联 GitHub 仓库"))!.props.onClick();
+  assert.deepEqual(selected, [originalPath]);
+  const sources = await drawerFixture().detail({ skill, tab: "updates" });
+  assert.ok(sources.some(item => item.children.includes(String.raw`C:\agents\alpha`)));
+});
 
-test("each Agent installation associates its own repository path", () => {
-  const source = readFileSync(new URL("./SkillDrawers.tsx", import.meta.url), "utf8");
-  const file = ts.createSourceFile("SkillDrawers.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const nodes = file.statements.filter((node) => ts.isFunctionDeclaration(node)
-    && (node.name?.text === "repoFromKey" || node.name?.text === "SkillDetailDrawer"));
-  const code = ts.transpileModule(nodes.map((node) => node.getText(file)).join("\n"), {
-    compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", jsxFragmentFactory: "fragment", module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
+test("each Agent installation associates its own repository path", async () => {
   const selected: Array<[string, Record<string, string>]> = [];
-  const context: Record<string, any> = {
-    exports: {}, jsx: (type: any, props: any, ...children: any[]) => ({ type, props: props || {}, children }),
-    fragment: "fragment", t: (value: string) => value, tf: (value: string, args: any[]) => value.replace(/\{(\d+)\}/g, (_: string, index: string) => String(args[Number(index)])), repoUrl: () => "", sourceLabel: () => "本地",
-    skillChannelLabel: () => "本地安装", SkillFileTimes: "SkillFileTimes", CloudDownload: "CloudDownload",
-    ManagementDrawer: "ManagementDrawer", Button: "Button", Edit3: "Edit3", ExternalLink: "ExternalLink", ArrowRight: "ArrowRight", Trash2: "Trash2",
-  };
-  vm.createContext(context);
-  vm.runInContext(code, context);
+  const urls: string[] = [];
   const locations = [
     { manifestPath: "C:/agents/alpha/SKILL.md", rootKind: "shared", managed: false, enabled: true,
       selectable: true, originalPath: "C:/agents/alpha", repoKey: "owner/repo@main", repoPath: ".agents/skills/alpha" },
     { manifestPath: "C:/claude/alpha/SKILL.md", rootKind: "claude", managed: false, enabled: true,
       selectable: true, originalPath: "C:/claude/alpha", repoKey: "owner/repo@main", repoPath: ".claude/skills/alpha" },
   ];
-  const element = context.SkillDetailDrawer({
+  const elements = await drawerFixture().detail({
     skill: { id: "alpha", name: "alpha", description: "", repoKey: "", installed: true, bundled: false,
       locations, displayInstances: locations.map((location) => ({ repoKey: location.repoKey, repoPath: location.repoPath, locations: [location] })) },
-    backups: [], busy: false, onClose: () => {}, onOpenUrl: () => {}, onOpenRepo: () => {}, onUpdate: () => {},
+    tab: "updates", onOpenUrl: (url: string) => urls.push(url),
     onMatch: (path: string, details: Record<string, string>) => selected.push([path, details]),
   });
-  const collect = (node: any, result: Element[] = []): Element[] => {
-    if (!node || typeof node !== "object") return result;
-    if (Array.isArray(node)) { node.forEach((child) => collect(child, result)); return result; }
-    result.push(node);
-    node.children?.forEach((child: any) => collect(child, result));
-    return result;
-  };
-  const buttons = collect(element).filter((item) => item.type === "Button" && item.children.includes("重新关联此安装位置"));
+  const buttons = elements.filter(item => item.type === "Button" && item.children.includes("修改 GitHub 仓库关联"));
   assert.equal(buttons.length, 2);
-  buttons.forEach((button) => button.props.onClick());
+  buttons.forEach(button => { assert.equal(button.props.disabled, false); button.props.onClick(); });
+  elements.filter(item => item.type === "button" && locations.some(loc => item.children.includes(loc.repoPath))).forEach(item => item.props.onClick());
+  assert.deepEqual(urls, locations.map(loc => `https://github.com/owner/repo/tree/main/${loc.repoPath}`));
   assert.deepEqual(selected.map(([path, detail]) => [path, detail.currentRepoPath]), [
     ["C:/agents/alpha", ".agents/skills/alpha"],
     ["C:/claude/alpha", ".claude/skills/alpha"],

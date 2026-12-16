@@ -32,6 +32,7 @@ mod resource_import_commands;
 mod runtime_health;
 mod session_retention;
 mod skill_backup_usage;
+mod skill_installer;
 mod tray_panel;
 mod shutdown_watchdog;
 #[cfg(any(windows, test))]
@@ -524,6 +525,8 @@ pub fn run() {
             provider_lookup_commands::fetch_provider_models,
             provider_lookup_commands::lookup_model_prices,
             agent_launch_commands::open_agent_terminal,
+            agent_mcp_commands::list_management_agents,
+            agent_mcp_commands::save_management_agent_paths,
             agent_mcp_commands::load_agent_mcp,
             agent_mcp_commands::save_agent_mcp,
             cloud_sync_commands::cloud_sync_request,
@@ -730,6 +733,10 @@ pub fn run() {
             commands::restore_skill_backup,
             commands::delete_skill_backup,
             skill_backup_usage::skill_backup_usage,
+            skill_installer::list_skill_installers,
+            skill_installer::inspect_skill_installer,
+            skill_installer::check_skill_installer,
+            skill_installer::apply_skill_installer,
             commands::upsert_skill_repo,
             commands::inspect_skill_repo,
             commands::delete_skill_repo,

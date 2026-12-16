@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { drawerFixture } from "./skill-drawer-fixture.ts";
 
 const source = readFileSync(new URL("./SkillBackupUsage.tsx", import.meta.url), "utf8");
 const file = ts.createSourceFile("SkillBackupUsage.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -165,25 +166,32 @@ test("clearing a missing backup sends missing-only intent after confirmation", a
 });
 
 test("a missing backup can be cleared but cannot be restored", () => {
-  const managementSource = readFileSync(new URL("./SkillDrawers.tsx", import.meta.url), "utf8");
-  const managementFile = ts.createSourceFile("SkillDrawers.tsx", managementSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const component = managementFile.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "SkillBackupList");
-  assert.ok(component);
-  const compiled = ts.transpileModule(`${component.getText(managementFile)}\nexports.render = SkillBackupList;`, {
-    compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", jsxFragmentFactory: "fragment", module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const context: Record<string, any> = {
-    exports: {}, fragment: "fragment", jsx: (type: any, props: any, ...children: any[]) => ({ type, props: props || {}, children }),
-    Button: "Button", SkillFileTimes: "SkillFileTimes", Trash2: "Trash2", FolderOpen: "FolderOpen", t: (value: string) => value, tf: (value: string, args: any[]) => value.replace(/\{(\d+)\}/g, (_: string, index: string) => String(args[Number(index)])),
-  };
-  vm.createContext(context);
-  vm.runInContext(compiled, context);
-  const root = context.exports.render({
+  const root = drawerFixture().components.SkillBackupList({
     backups: [{ id: "alpha-1", skillId: "alpha", name: "alpha", backedUpAt: "1", missing: true }],
     busy: false, onRestore: () => {}, onDelete: () => {},
   });
   assert.ok(content(root).includes("备份文件已丢失"));
-  assert.equal(find(root, (item) => item.type === "Button").props.disabled, true);
-  assert.ok(find(root, (item) => item.props["aria-label"] === "清除记录 alpha"));
+  for (const label of ["恢复到…", "恢复到原位置", "备份另存为"]) {
+    assert.equal(find(root, item => item.children.includes(label) || item.props["aria-label"] === label).props.disabled, true);
+  }
+  assert.equal(find(root, item => item.props["aria-label"] === "清除记录 alpha").props.disabled, false);
   assert.equal(find(root, (item) => item.type === "SkillFileTimes"), undefined);
+});
+
+test("manual and pre-change backups show the saved version and restore only to a chosen destination", () => {
+  for (const purpose of ["snapshot", "before-sync", "before-restore"]) {
+    const backup = { id: "alpha-1", skillId: "alpha", name: "alpha", version: "1.3", backedUpAt: "1700000000", purpose };
+    const selected: unknown[] = [];
+    const nodes = drawerFixture().render("SkillBackupList", {
+      backups: [backup], busy: false, onRestoreTo: (item: unknown) => selected.push(item),
+    });
+    assert.ok(nodes.some(node => node.children.includes(backup.version)));
+    assert.ok(nodes.some(node => node.type === "time" && node.children.includes(new Date(1700000000000).toLocaleString())));
+    const buttons = nodes.filter(node => node.type === "Button");
+    assert.equal(buttons.length, 1);
+    assert.ok(buttons[0].children.includes("恢复到…"));
+    assert.equal(buttons[0].props.disabled, false);
+    buttons[0].props.onClick();
+    assert.deepEqual(selected, [backup]);
+  }
 });

@@ -1,15 +1,13 @@
-/** 「全局管理 · MCP」：把 Codex、Claude Code、Grok 三家的 MCP 服务器按名称合成一张矩阵。
- *  三家条目都用 Codex 规范的 TOML 表体交换（Claude / Grok 的格式换算在后端 agent_mcp 里做）。 */
+/** 按服务器名合并各 Agent 的 MCP 条目。配置格式统一在后端转换。 */
 
-export type McpAgentId = "codex" | "claude" | "grok";
-export const MCP_AGENTS: McpAgentId[] = ["codex", "claude", "grok"];
+export type McpAgentId = string;
 
 export type AgentMcpEntry = { id: string; tomlBody: string; enabled: boolean };
 export type AgentMcpConfig = { agent: string; configPath: string; exists: boolean; entries: AgentMcpEntry[] };
 
 export type McpRow = {
   id: string;
-  /** 用于展示与编辑的表体：优先取 Codex 的，其次 Claude、Grok。 */
+  /** 用于展示与编辑的表体：优先取 Codex 的，其次按可见列顺序。 */
   body: string;
   /** 每家的条目；没有的就是 undefined。 */
   byAgent: Partial<Record<McpAgentId, AgentMcpEntry>>;
@@ -21,12 +19,12 @@ export function mcpOn(row: McpRow, agent: McpAgentId): boolean {
   return Boolean(entry && entry.enabled);
 }
 
-/** 已经有这台服务器条目的 Agent（不论是否停用），编辑和删除要同步到它们。 */
-export function mcpPresent(row: McpRow): McpAgentId[] {
-  return MCP_AGENTS.filter((agent) => row.byAgent[agent]);
+/** 编辑和删除按可见列的顺序，只写入已有条目的 Agent（不论是否停用）。 */
+export function mcpPresent(row: McpRow, agents: readonly McpAgentId[] = Object.keys(row.byAgent)): McpAgentId[] {
+  return agents.filter((agent) => row.byAgent[agent]);
 }
 
-export function mergeMcpRows(codex: AgentMcpEntry[], others: Partial<Record<"claude" | "grok", AgentMcpEntry[]>>): McpRow[] {
+export function mergeMcpRows(codex: AgentMcpEntry[], others: Record<string, AgentMcpEntry[]>): McpRow[] {
   const rows = new Map<string, McpRow>();
   const add = (agent: McpAgentId, entries: AgentMcpEntry[]) => {
     for (const entry of entries) {
@@ -36,8 +34,7 @@ export function mergeMcpRows(codex: AgentMcpEntry[], others: Partial<Record<"cla
     }
   };
   add("codex", codex);
-  add("claude", others.claude ?? []);
-  add("grok", others.grok ?? []);
+  for (const [agent, entries] of Object.entries(others)) add(agent, entries);
   // Codex 的条目保持原有顺序排在前面，其余按名称排。
   const codexOrder = new Map(codex.map((entry, index) => [entry.id, index]));
   return [...rows.values()].sort((left, right) => {

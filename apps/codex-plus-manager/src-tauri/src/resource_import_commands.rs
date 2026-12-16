@@ -99,6 +99,15 @@ async fn confirm_mcp(mcp: McpImportPayload, target_agents: Vec<String>) -> Resul
     let imported_count = mcp.items.len();
     let agents_for_worker = target_agents.clone();
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
+        let _paths = codex_plus_core::management_agents::lock_paths()?;
+        let catalog = codex_plus_core::management_agents::list()?;
+        for target in &agents_for_worker {
+            let agent = catalog.iter().find(|agent| agent.id == target.as_str())
+                .ok_or_else(|| anyhow::anyhow!("MCP 目标不存在"))?;
+            if let Some(error) = &agent.mcp_error {
+                anyhow::bail!("{}：{error}", agent.name);
+            }
+        }
         if agents_for_worker.iter().any(|agent| agent == "codex") {
             let store = SettingsStore::default();
             let mut settings = store.load()?;
@@ -113,14 +122,13 @@ async fn confirm_mcp(mcp: McpImportPayload, target_agents: Vec<String>) -> Resul
             }
             store.save(&settings)?;
         }
-        if agents_for_worker.iter().any(|agent| agent == "claude") {
-            for item in &mcp.items {
-                agent_mcp::save(McpAgent::Claude, &item.id, Some(&item.toml_body))?;
+        for target in ["claude", "grok"] {
+            if !agents_for_worker.iter().any(|agent| agent == target) {
+                continue;
             }
-        }
-        if agents_for_worker.iter().any(|agent| agent == "grok") {
+            let (agent, path, _) = McpAgent::resolve(target)?;
             for item in &mcp.items {
-                agent_mcp::save(McpAgent::Grok, &item.id, Some(&item.toml_body))?;
+                agent_mcp::save_at(agent, &path, &item.id, Some(&item.toml_body))?;
             }
         }
         Ok(())
@@ -157,7 +165,7 @@ async fn confirm_skill(skill: SkillImportPayload) -> Result<Value, String> {
         skills::normalize_repo(repo).map_err(|error| format!("Skill 仓库参数无效：{error:#}"))?;
     let repo_key = normalized_repo.key();
 
-    let manager = crate::commands::default_skills_manager();
+    let manager = crate::commands::default_skills_manager().map_err(|error| format!("{error:#}"))?;
     let upsert_manager = manager.clone();
     let repo_to_save = normalized_repo.clone();
     tauri::async_runtime::spawn_blocking(move || upsert_manager.upsert_repo(repo_to_save))

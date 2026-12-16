@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,6 +11,11 @@ pub struct SkillInPlaceUpdatePreview {
     pub target_path: PathBuf,
     pub current_hash: String,
     pub next_hash: String,
+    pub current_version: Option<String>,
+    pub next_version: Option<String>,
+    pub identical: bool,
+    pub local_changes: bool,
+    pub local_only_files: Vec<String>,
     pub conflicts: Vec<String>,
     pub managed_paths: Vec<PathBuf>,
     pub followed_paths: Vec<PathBuf>,
@@ -31,7 +37,7 @@ struct FollowingPath {
     target: PathBuf,
 }
 
-struct InPlaceUpdate {
+pub struct InPlaceUpdate {
     scope: CoordinationScope,
     generation: u64,
     repo_generation: u64,
@@ -40,11 +46,18 @@ struct InPlaceUpdate {
     remote: RemoteSkill,
     paths: Vec<UpdatePath>,
     zip: Vec<u8>,
+    local_changes: bool,
     conflicts: Vec<String>,
     instance_target: Option<SkillInstanceTarget>,
     instance_record: Option<SkillInstanceRecord>,
     followed_paths: Vec<FollowingPath>,
     skipped_paths: Vec<PathBuf>,
+}
+
+impl InPlaceUpdate {
+    pub fn local_id(&self) -> &str {
+        &self.installed.id
+    }
 }
 
 fn classify_following_paths(
@@ -65,8 +78,8 @@ fn classify_following_paths(
     Ok(followed)
 }
 
-fn update_previews() -> MutexGuard<'static, BTreeMap<String, InPlaceUpdate>> {
-    static PREVIEWS: OnceLock<Mutex<BTreeMap<String, InPlaceUpdate>>> = OnceLock::new();
+fn update_previews() -> MutexGuard<'static, VecDeque<(String, InPlaceUpdate)>> {
+    static PREVIEWS: OnceLock<Mutex<VecDeque<(String, InPlaceUpdate)>>> = OnceLock::new();
     PREVIEWS.get_or_init(Mutex::default).lock()
         .expect("Skill 更新预览锁中毒，拒绝继续修改")
 }
@@ -81,11 +94,16 @@ impl SkillsManager {
     fn in_place_update_paths(
         &self,
         id: &str,
-        original: &Path,
+        original: Option<&Path>,
         instance: Option<&SkillInstanceTarget>,
         record: Option<&SkillInstanceRecord>,
     ) -> anyhow::Result<(Vec<UpdatePath>, Vec<String>, Vec<FollowingPath>, Vec<PathBuf>)> {
+        let source_path = self.source_dir.join(id);
+        let managed_source = original.is_none();
+        let original = original.unwrap_or(&source_path);
         let target = original.canonicalize().context("无法解析 Skill 原目录")?;
+        anyhow::ensure!(!metadata_is_link(&std::fs::symlink_metadata(original)?),
+            "原目录为链接，请重新关联实体原件");
         let mut roots = vec![self.linked_dir()];
         roots.extend(self.shared_skills_dir().map(Path::to_path_buf));
         roots.extend(self.agent_dirs.iter().map(|(_, path)| path.clone()));
@@ -138,9 +156,13 @@ impl SkillsManager {
             let followed = classify_following_paths(&paths, following, &mut skipped)?;
             return Ok((paths, conflicts, followed, skipped));
         }
-        let discovered = roots.iter().map(|root| root.join(id))
-            .find(|path| path.canonicalize().is_ok_and(|path| path == target))
-            .context("原目录不属于当前发现范围，请重新关联来源")?;
+        let discovered = if managed_source {
+            source_path.clone()
+        } else {
+            roots.iter().map(|root| root.join(id))
+                .find(|path| path.canonicalize().is_ok_and(|path| path == target))
+                .context("原目录不属于当前发现范围，请重新关联来源")?
+        };
         let target_path = if std::fs::symlink_metadata(&discovered)?.file_type().is_dir() {
             discovered
         } else {
@@ -162,7 +184,7 @@ impl SkillsManager {
         if std::fs::symlink_metadata(paths[0].path.join(".git")).is_ok() {
             conflicts.push("Skill 原目录是 Git 工作树，不能直接替换其仓库信息".into());
         }
-        let mut candidates = vec![(self.source_dir.join(id), true)];
+        let mut candidates = vec![(source_path, true)];
         candidates.extend(roots.into_iter().map(|root| (root.join(id), false)));
         for (path, source) in candidates {
             if !seen_paths.insert(path.clone()) || !path.join(SKILL_MANIFEST_FILE).is_file() {
@@ -187,7 +209,11 @@ impl SkillsManager {
                 continue;
             }
             if !source && !marked {
-                conflicts.push(format!("独立 Skill 目录需要单独确认：{}", path.display()));
+                if managed_source {
+                    skipped.push(path);
+                } else {
+                    conflicts.push(format!("独立 Skill 目录需要单独确认：{}", path.display()));
+                }
                 continue;
             }
             let digest = skill_directory_digest(&path)?
@@ -226,6 +252,54 @@ impl SkillsManager {
         self.preview_skill_in_place_update_inner(id, Some(local_path), remote, zip)
     }
 
+    fn in_place_update_installation<'a>(
+        &self, state: &'a SkillsState, id: &str, local_path: Option<&Path>,
+    ) -> anyhow::Result<(&'a InstalledSkill, Option<&'a SkillInstanceRecord>)> {
+        // 仅明确选中工作源时，允许预览没有外部原件的导入和仓库安装。
+        let managed_source = local_path.is_some_and(|path| path == self.source_dir.join(id));
+        let record = if managed_source {
+            anyhow::ensure!(self.unclaimed_managed_source(id, state).as_deref() == local_path,
+                "工作源已被其他安装位置接管，请从原件检查更新");
+            None
+        } else if let Some(path) = local_path {
+            let path = path.canonicalize().context("所选 Skill 原件不存在")?;
+            let record = state.instance_record(id, &path);
+            if record.is_none() {
+                let legacy = state.installed.get(id).and_then(|item| item.original_dir.as_ref())
+                    .and_then(|original| original.canonicalize().ok()).as_ref() == Some(&path);
+                let target_valid = state.instance_targets.get(id).is_none_or(|target|
+                    target.path.canonicalize().ok().as_ref() == Some(&path)
+                        && skill_path_identity(&target.path).ok() == Some(target.identity));
+                anyhow::ensure!(legacy && target_valid, "所选 Skill 尚未关联来源或原件已被替换");
+            }
+            record
+        } else {
+            state.instance_targets.get(id).and_then(|target|
+                target.path.canonicalize().ok().and_then(|path| state.instance_record(id, &path)))
+        };
+        let installed = record.map(|record| &record.installed)
+            .or_else(|| state.installed.get(id)).context("Skill 尚未关联来源")?;
+        anyhow::ensure!(managed_source || installed.original_dir.is_some(), "无法确定唯一原目录，请先处理独立副本");
+        if let Some(original) = &installed.original_dir {
+            anyhow::ensure!(!metadata_is_link(&std::fs::symlink_metadata(original)?),
+                "原目录为链接，请重新关联实体原件");
+        }
+        anyhow::ensure!(installed.update_owner.is_empty()
+            || installed.update_owner == if managed_source { "manager" } else { "in_place" },
+            "此 Skill 由其他更新方式管理，请使用原有更新入口");
+        Ok((installed, record))
+    }
+
+    /// 只查所选安装的绑定；下载后预览仍需重新核验原件、仓库与所有受控副本。
+    pub fn in_place_update_repo_path(&self, id: &str, local_path: Option<&Path>, repo_key: &str) -> anyhow::Result<String> {
+        validate_skill_id(id)?;
+        let _coordination = skills_coordination();
+        let state = self.load_state_checked_unlocked()?;
+        let (installed, _) = self.in_place_update_installation(&state, id, local_path)?;
+        anyhow::ensure!(installed.repo_key == repo_key, "未找到指定位置已关联的 Skill");
+        Ok(installed.repo_path.clone())
+    }
+
     fn preview_skill_in_place_update_inner(
         &self,
         id: &str,
@@ -235,49 +309,53 @@ impl SkillsManager {
     ) -> anyhow::Result<SkillInPlaceUpdatePreview> {
         validate_skill_id(id)?;
         anyhow::ensure!(zip.len() <= REPO_ZIP_DOWNLOAD_LIMIT_BYTES, "仓库压缩包超过 64 MiB");
-        let (scope, generation, repo_generation, installed, repo, instance_target, instance_record) = {
+        let (scope, generation, repo_generation, installed, repo, instance_target, instance_record, unified) = {
             let coordination = skills_coordination();
             let state = self.load_state_checked_unlocked()?;
-            let instance_record = if let Some(path) = local_path {
-                let path = path.canonicalize().context("所选 Skill 原件不存在")?;
-                let record = state.instance_record(id, &path).cloned();
-                if record.is_none() {
-                    let legacy = state.installed.get(id).and_then(|item| item.original_dir.as_ref())
-                        .and_then(|original| original.canonicalize().ok()).as_ref() == Some(&path);
-                    let target_valid = state.instance_targets.get(id).is_none_or(|target|
-                        target.path.canonicalize().ok().as_ref() == Some(&path)
-                            && skill_path_identity(&target.path).ok() == Some(target.identity));
-                    anyhow::ensure!(legacy && target_valid, "所选 Skill 尚未关联来源或原件已被替换");
-                }
-                record
-            } else {
-                state.instance_targets.get(id).and_then(|target|
-                    target.path.canonicalize().ok().and_then(|path| state.instance_record(id, &path).cloned()))
-            };
-            let installed = instance_record.as_ref().map(|record| record.installed.clone())
-                .or_else(|| state.installed.get(id).cloned()).context("Skill 尚未关联来源")?;
+            self.ensure_unified_versions_current(id, &state)?;
+            let (installed, instance_record) = self.in_place_update_installation(&state, id, local_path)?;
             anyhow::ensure!(installed.repo_key == remote.repo_key
                 && installed.repo_path == remote.repo_path
                 && !remote.content_hash.is_empty(), "仓库路径或版本与来源记录不匹配");
-            anyhow::ensure!(installed.update_owner.is_empty() || installed.update_owner == "in_place",
-                "此 Skill 由其他更新方式管理，请使用原有更新入口");
             let repo = state.repos.iter().find(|repo| repo.key() == installed.repo_key)
                 .cloned().context("Skill 仓库已不存在")?;
             let scope = self.coordination_scope();
             let generation = coordination.mutation_generation(&scope, id);
             let repo_generation = coordination.repo_generation(&scope, &repo.key());
-            let instance_target = instance_record.as_ref().map(|record| record.target.clone())
+            let instance_target = instance_record.map(|record| record.target.clone())
                 .or_else(|| state.instance_targets.get(id).cloned());
-            (scope, generation, repo_generation, installed, repo, instance_target, instance_record)
+            (scope, generation, repo_generation, installed.clone(), repo, instance_target, instance_record.cloned(),
+                state.unified_baselines.contains_key(id))
         };
-        let original = installed.original_dir.as_ref()
-            .context("无法确定唯一原目录，请先处理独立副本")?;
-        let (paths, mut conflicts, followed_paths, skipped_paths) = self.in_place_update_paths(id, original, instance_target.as_ref(), instance_record.as_ref())?;
-        if !installed.content_hash.is_empty()
-            && source_match::local_repository_hash(&paths[0].path)? != installed.content_hash
-        {
+        let (paths, mut conflicts, followed_paths, skipped_paths) = self.in_place_update_paths(
+            id, installed.original_dir.as_deref(), instance_target.as_ref(), instance_record.as_ref(),
+        )?;
+        let (local_hash, mut local_only_files) = source_match::local_repository_snapshot(&paths[0].path)?;
+        // 旧版从 Agent 同步到工作源时保存的是 local:<目录身份>:<目录摘要>。
+        let identical = local_hash == remote.content_hash;
+        let modified = !identical && match installed.content_hash.strip_prefix("local:") {
+            Some(revision) => !revision.ends_with(&format!(":{:x?}", paths[0].digest)),
+            None => !installed.content_hash.is_empty() && local_hash != installed.content_hash,
+        };
+        // 只有单独管理的实体原件可以明确授权覆盖；受控副本分歧仍须先选定统一版本。
+        let local_changes = modified && !unified && installed.original_dir.is_some()
+            && paths.len() == 1 && !paths[0].marked && conflicts.is_empty();
+        if modified && !local_changes {
             conflicts.push("Skill 原件自上次关联或更新后已修改，请先处理本地更改".into());
         }
+        let current_version = skill_declared_version(&paths[0].path);
+        let next_version = {
+            let mut archive = zip::ZipArchive::new(Cursor::new(&zip)).context("仓库压缩包无法解析")?;
+            let manifest = skill_manifest_path(&remote.repo_path);
+            let entry = archive.file_names()
+                .find(|name| name.split_once('/').is_some_and(|(_, relative)| relative == manifest))
+                .context("压缩包中没有所选路径的 SKILL.md，请重新检查来源")?.to_owned();
+            let prefix = entry.strip_suffix(SKILL_MANIFEST_FILE).unwrap();
+            let incoming: BTreeSet<_> = archive.file_names().filter_map(|name| name.strip_prefix(prefix)).collect();
+            local_only_files.retain(|path| !incoming.contains(path.as_str()));
+            read_bounded_skill_manifest(archive.by_name(&entry)?)?
+                .as_deref().and_then(parse_declared_version)
+        };
         let update = InPlaceUpdate {
             scope,
             generation,
@@ -287,6 +365,7 @@ impl SkillsManager {
             remote,
             paths,
             zip,
+            local_changes,
             conflicts,
             instance_target,
             instance_record,
@@ -304,18 +383,26 @@ impl SkillsManager {
             repo_key: update.remote.repo_key.clone(),
             repo_path: update.remote.repo_path.clone(),
             target_path: update.paths[0].path.clone(),
-            current_hash: update.installed.content_hash.clone(),
+            current_hash: if update.installed.content_hash.is_empty() { String::new() } else { local_hash },
             next_hash: update.remote.content_hash.clone(),
+            current_version,
+            next_version,
+            identical,
+            local_changes,
+            local_only_files,
             conflicts: update.conflicts.clone(),
             managed_paths: update.paths.iter().skip(1).map(|path| path.path.clone()).collect(),
             followed_paths: update.followed_paths.iter().map(|path| path.path.clone()).collect(),
             skipped_paths: update.skipped_paths.clone(),
         };
-        let mut previews = update_previews();
-        while previews.len() >= 4 {
-            previews.pop_first();
+        if preview.identical {
+            return Ok(preview);
         }
-        previews.insert(preview_id, update);
+        let mut previews = update_previews();
+        if previews.len() == 4 {
+            previews.pop_front();
+        }
+        previews.push_back((preview_id, update));
         Ok(preview)
     }
 
@@ -326,6 +413,14 @@ impl SkillsManager {
     ) -> anyhow::Result<()> {
         let state = self.load_state_checked_unlocked()?;
         self.ensure_skill_name_not_aliased(&update.installed.id, &state)?;
+        if update.installed.original_dir.is_none() {
+            let id = &update.installed.id;
+            anyhow::ensure!(self.unclaimed_managed_source(id, &state).as_ref() == Some(&update.paths[0].path)
+                && !state.instance_records.get(id).into_iter().flat_map(|records| records.values())
+                    .flat_map(|record| std::iter::once(&record.target).chain(&record.managed_copies))
+                    .any(|target| update.paths.iter().any(|path| path.identity == target.identity)),
+                "受控副本已属于其他原件，请按安装位置处理");
+        }
         anyhow::ensure!(coordination_scope_is_current(&update.scope, &self.coordination_scope())
             && coordination.mutation_generation(&update.scope, &update.installed.id) == update.generation
             && coordination.repo_generation(&update.scope, &update.repo.key()) == update.repo_generation
@@ -351,8 +446,10 @@ impl SkillsManager {
     }
 
     fn check_in_place_contents(&self, update: &InPlaceUpdate) -> anyhow::Result<()> {
-        let original = update.installed.original_dir.as_ref().context("Skill 原目录缺失")?;
-        let (paths, conflicts, followed_paths, skipped_paths) = self.in_place_update_paths(&update.installed.id, original, update.instance_target.as_ref(), update.instance_record.as_ref())?;
+        self.ensure_unified_versions_current(&update.installed.id, &self.load_state_checked_unlocked()?)?;
+        let (paths, conflicts, followed_paths, skipped_paths) = self.in_place_update_paths(
+            &update.installed.id, update.installed.original_dir.as_deref(), update.instance_target.as_ref(), update.instance_record.as_ref(),
+        )?;
         let expected_conflicts: Vec<_> = update.conflicts.iter()
             .filter(|item| !item.starts_with("Skill 原件自上次关联或更新后已修改"))
             .cloned().collect();
@@ -369,14 +466,28 @@ impl SkillsManager {
     /// 获取后端保存的远端身份，供确认时重新检查仓库版本。
     pub fn in_place_update_preview_remote(&self, preview_id: &str) -> anyhow::Result<RemoteSkill> {
         let previews = update_previews();
-        let update = previews.get(preview_id).context("Skill 更新预览已失效，请重新预览")?;
+        let (_, update) = previews.iter().find(|(id, _)| id == preview_id)
+            .context("Skill 更新预览已失效，请重新预览")?;
         anyhow::ensure!(coordination_scope_is_current(&update.scope, &self.coordination_scope()),
             "Skill 管理范围已改变，请重新预览");
         Ok(update.remote.clone())
     }
 
     pub fn discard_in_place_update_preview(preview_id: &str) {
-        update_previews().remove(preview_id);
+        update_previews().retain(|(id, _)| id != preview_id);
+    }
+
+    /// 在复核远端之前独占本次预览，网络失败或任务取消时随调用方释放压缩包。
+    pub fn take_in_place_update_preview(&self, preview_id: &str) -> anyhow::Result<(RemoteSkill, InPlaceUpdate)> {
+        let update = {
+            let mut previews = update_previews();
+            let pos = previews.iter().position(|(id, _)| id == preview_id)
+                .context("Skill 更新预览已失效，请重新预览")?;
+            previews.remove(pos).unwrap().1
+        };
+        anyhow::ensure!(coordination_scope_is_current(&update.scope, &self.coordination_scope()),
+            "Skill 管理范围已改变，请重新预览");
+        Ok((update.remote.clone(), update))
     }
 
     /// 只执行后端保存的预览，仓库 ZIP 和目标路径均不由调用方在确认时提供。
@@ -385,19 +496,39 @@ impl SkillsManager {
         preview_id: &str,
         observed_remote: &RemoteSkill,
     ) -> anyhow::Result<SkillsState> {
-        let update = update_previews().remove(preview_id)
-            .context("Skill 更新预览已失效，请重新预览")?;
+        self.execute_skill_in_place_update_with_consent(preview_id, observed_remote, false)
+    }
+
+    pub fn execute_skill_in_place_update_with_consent(
+        &self,
+        preview_id: &str,
+        observed_remote: &RemoteSkill,
+        allow_local_changes: bool,
+    ) -> anyhow::Result<SkillsState> {
+        let (_, update) = self.take_in_place_update_preview(preview_id)?;
+        self.execute_claimed_skill_update(update, observed_remote, allow_local_changes)
+    }
+
+    pub fn execute_claimed_skill_update(
+        &self,
+        update: InPlaceUpdate,
+        observed_remote: &RemoteSkill,
+        allow_local_changes: bool,
+    ) -> anyhow::Result<SkillsState> {
         anyhow::ensure!(observed_remote.repo_key == update.remote.repo_key
             && observed_remote.repo_path == update.remote.repo_path
             && observed_remote.content_hash == update.remote.content_hash,
             "预览后仓库版本已改变，请重新预览");
         anyhow::ensure!(update.conflicts.is_empty(), "存在 Skill 副本冲突，请先处理");
+        anyhow::ensure!(!update.local_changes || allow_local_changes,
+            "原件包含本地修改，请明确确认备份后替换");
         self.check_in_place_contents(&update)?;
         {
             let coordination = skills_coordination();
             self.check_in_place_state(&update, &coordination)?;
         }
         let id = &update.installed.id;
+        self.ensure_separate_update(id, update.paths.iter().map(|p| p.path.as_path()))?;
         let mut staged: Vec<(PathBuf, SkillPathIdentity)> = Vec::new();
         let cleanup = |error: anyhow::Error, paths: &[(PathBuf, SkillPathIdentity)]| {
             paths.iter().fold(error, |error, (path, identity)| {
@@ -475,19 +606,23 @@ impl SkillsManager {
                     });
                     backup_ids.push(backup_id);
                 }
+                let snapshots = update.paths.iter().map(|path| {
+                    Ok(SkillPublishedSnapshot {
+                        path: path.path.clone(),
+                        identity: skill_path_identity(&path.path)?,
+                        digest: skill_directory_digest(&path.path)?.context("更新后的 Skill 目录不存在")?,
+                    })
+                }).collect::<anyhow::Result<Vec<_>>>()?;
+                if let Some(baseline) = state.unified_baselines.get_mut(id) {
+                    *baseline = format!("{:x?}", snapshots[0].digest);
+                }
                 state.update_backup_groups.insert(uuid::Uuid::new_v4().to_string(),
                     SkillUpdateBackupGroup {
                         installed: update.installed.clone(),
                         backup_ids,
                         partially_deleted: false,
                         instance_path: update.instance_record.as_ref().map(|record| record.target.path.clone()),
-                        published: update.paths.iter().map(|path| {
-                            Ok(SkillPublishedSnapshot {
-                                path: path.path.clone(),
-                                identity: skill_path_identity(&path.path)?,
-                                digest: skill_directory_digest(&path.path)?.context("更新后的 Skill 目录不存在")?,
-                            })
-                        }).collect::<anyhow::Result<_>>()?,
+                        published: snapshots,
                     });
                 let mirror = update.instance_record.as_ref().is_none_or(|record|
                     state.instance_targets.get(id) == Some(&record.target));
@@ -500,8 +635,12 @@ impl SkillsManager {
                 installed.name = remote.name;
                 installed.description = remote.description;
                 installed.content_hash = remote.content_hash;
-                installed.original_dir = Some(update.paths[0].path.clone());
-                installed.update_owner = "in_place".into();
+                if installed.original_dir.is_some() {
+                    installed.original_dir = Some(update.paths[0].path.clone());
+                    installed.update_owner = "in_place".into();
+                } else {
+                    installed.update_owner = "manager".into();
+                }
                 let updated_installed = installed.clone();
                 if let Some(record) = &update.instance_record {
                     let record = state.instance_records.get_mut(id).unwrap().get_mut(&record.target.path).unwrap();
@@ -601,6 +740,81 @@ mod tests {
     }
 
     #[test]
+    fn update_lookup_reads_the_selected_binding_without_scanning_skill_contents() {
+        let (temp, manager, repo, remote, _) = fixture();
+        let original = temp.path().join("shared/alpha");
+        let copy = temp.path().join("agent/alpha");
+        DIGEST_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(|| {})));
+        for path in [None, Some(original.as_path())] {
+            assert_eq!(manager.in_place_update_repo_path("alpha", path, &repo.key()).unwrap(), remote.repo_path);
+        }
+        assert!(manager.in_place_update_repo_path("alpha", Some(&copy), &repo.key()).is_err());
+        assert!(manager.in_place_update_repo_path("alpha", Some(&original), "other/repo@main").is_err());
+        assert!(DIGEST_HOOK.with(|hook| hook.borrow_mut().take().is_some()), "查询来源不应扫描 Skill 内容");
+    }
+
+    #[test]
+    fn explicit_working_source_update_syncs_managed_copies_and_leaves_independent_installs_alone() {
+        for owner in ["", "manager"] {
+            let (temp, manager, _repo, remote, zip) = fixture();
+            let source = manager.source_dir.join("alpha");
+            let independent = temp.path().join("shared/alpha");
+            let agent = temp.path().join("agent/alpha");
+            let mut state = manager.load_state();
+            let installed = state.installed.get_mut("alpha").unwrap();
+            installed.original_dir = None;
+            installed.update_owner = owner.into();
+            manager.save_state_unlocked(&state).unwrap();
+            assert!(manager.in_place_update_repo_path("alpha", None, &remote.repo_key).is_err());
+            assert_eq!(manager.in_place_update_repo_path("alpha", Some(&source), &remote.repo_key).unwrap(), remote.repo_path);
+            assert!(manager.preview_skill_in_place_update("alpha", remote.clone(), zip.clone()).is_err());
+            let preview = manager.preview_skill_in_place_update_for_instance(
+                "alpha", &source, remote.clone(), zip,
+            ).unwrap();
+            assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+            assert_eq!(preview.managed_paths, [agent.clone()]);
+            assert_eq!(preview.skipped_paths, [independent.clone()]);
+            let state = manager.execute_skill_in_place_update(&preview.preview_id, &remote).unwrap();
+            assert!(state.installed["alpha"].original_dir.is_none());
+            assert_eq!(state.installed["alpha"].update_owner, "manager");
+            for path in [&source, &agent] {
+                assert_eq!(std::fs::read_to_string(path.join("details.txt")).unwrap(), "new details");
+            }
+            assert_eq!(std::fs::read_to_string(independent.join("details.txt")).unwrap(), "old details");
+            let group = state.update_backup_groups.values().next().unwrap();
+            let restored = manager.restore_backup(&group.backup_ids[0]).unwrap();
+            assert_eq!(restored.installed["alpha"].update_owner, owner);
+            for path in [&source, &agent] {
+                assert_eq!(std::fs::read_to_string(path.join("details.txt")).unwrap(), "old details");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_agent_sync_baseline_only_blocks_later_edits() {
+        let (_temp, manager, _repo, remote, zip) = fixture();
+        let source = manager.source_dir.join("alpha");
+        let mut state = manager.load_state();
+        let installed = state.installed.get_mut("alpha").unwrap();
+        installed.original_dir = None;
+        let digest = skill_directory_digest(&source).unwrap().unwrap();
+        installed.content_hash = format!("local:{:?}:{digest:x?}", skill_path_identity(&source).unwrap());
+        manager.save_state_unlocked(&state).unwrap();
+        let preview = manager.preview_skill_in_place_update_for_instance(
+            "alpha", &source, remote.clone(), zip.clone(),
+        ).unwrap();
+        assert!(preview.conflicts.is_empty(), "{:?}", preview.conflicts);
+        assert_eq!(preview.current_hash, source_match::local_repository_hash(&source).unwrap());
+        SkillsManager::discard_in_place_update_preview(&preview.preview_id);
+        std::fs::write(source.join("details.txt"), "edited").unwrap();
+        let preview = manager.preview_skill_in_place_update_for_instance(
+            "alpha", &source, remote, zip,
+        ).unwrap();
+        assert!(preview.conflicts.iter().any(|item| item.contains("原件自上次关联或更新后已修改")));
+        SkillsManager::discard_in_place_update_preview(&preview.preview_id);
+    }
+
+    #[test]
     fn discarded_preview_cannot_be_executed() {
         let (_temp, manager, _repo, remote, zip) = fixture();
         let preview = manager.preview_skill_in_place_update("alpha", remote.clone(), zip).unwrap();
@@ -608,6 +822,22 @@ mod tests {
         assert!(manager.in_place_update_preview_remote(&preview.preview_id).is_err());
         assert!(manager.execute_skill_in_place_update(&preview.preview_id, &remote).is_err());
         SkillsManager::discard_in_place_update_preview(&preview.preview_id);
+    }
+
+    #[test]
+    fn claimed_update_is_exclusive_and_survives_competing_previews_and_discard() {
+        let (temp, manager, _, remote, zip) = fixture();
+        let preview = manager.preview_skill_in_place_update("alpha", remote.clone(), zip.clone()).unwrap();
+        let (expected, update) = manager.take_in_place_update_preview(&preview.preview_id).unwrap();
+        assert_eq!(expected.content_hash, remote.content_hash);
+        assert!(manager.take_in_place_update_preview(&preview.preview_id).is_err());
+        SkillsManager::discard_in_place_update_preview(&preview.preview_id);
+        for _ in 0..5 {
+            let other = manager.preview_skill_in_place_update("alpha", remote.clone(), zip.clone()).unwrap();
+            SkillsManager::discard_in_place_update_preview(&other.preview_id);
+        }
+        manager.execute_claimed_skill_update(update, &remote, false).unwrap();
+        assert_eq!(std::fs::read_to_string(temp.path().join("shared/alpha/details.txt")).unwrap(), "new details");
     }
 
     #[test]
@@ -634,6 +864,87 @@ mod tests {
         assert_eq!(std::fs::read_to_string(temp.path().join("shared/alpha/details.txt")).unwrap(), "changed after preview");
     }
 
+    #[test]
+    fn first_update_lists_and_backs_up_files_outside_the_selected_subtree() {
+        let (temp, manager, _repo, remote, zip) = fixture();
+        let manager = manager.with_agent_dirs(Vec::new());
+        std::fs::rename(manager.source_dir.join("alpha"), temp.path().join("inactive")).unwrap();
+        let original = temp.path().join("shared/alpha");
+        std::fs::create_dir(original.join("custom")).unwrap();
+        std::fs::write(original.join("custom/details.txt"), "local file").unwrap();
+        let mut state = manager.load_state();
+        state.installed.get_mut("alpha").unwrap().content_hash.clear();
+        manager.save_state_unlocked(&state).unwrap();
+        let preview = manager.preview_skill_in_place_update_for_instance(
+            "alpha", &original, remote.clone(), zip,
+        ).unwrap();
+        assert_eq!(preview.local_only_files, ["custom/details.txt"]);
+        assert!(preview.current_hash.is_empty());
+        let state = manager.execute_skill_in_place_update(&preview.preview_id, &remote).unwrap();
+        assert!(!original.join("custom/details.txt").exists());
+        let group = state.update_backup_groups.values().next().unwrap();
+        manager.restore_backup(&group.backup_ids[0]).unwrap();
+        assert_eq!(std::fs::read_to_string(original.join("custom/details.txt")).unwrap(), "local file");
+    }
+
+    #[test]
+    fn reassociating_legacy_original_keeps_local_edit_consent() {
+        let (temp, manager, repo, remote, zip) = fixture();
+        let original = temp.path().join("shared/alpha");
+        let file = original.join("details.txt");
+        let mut state = manager.load_state();
+        let installed = state.installed.get_mut("alpha").unwrap();
+        installed.update_owner = "in_place".into();
+        let baseline = installed.content_hash.clone();
+        manager.save_state_unlocked(&state).unwrap();
+        std::fs::write(&file, "local edit").unwrap();
+        let matches = manager.preview_repository_matches_for_instance(
+            &repo, std::slice::from_ref(&remote), "alpha", &original,
+        ).unwrap();
+        assert!(!matches.matches[0].exact);
+        let selection = SkillRepositoryMatchSelection {
+            preview_id: matches.preview_id, local_id: "alpha".into(), local_path: Some(original.clone()),
+            repo_key: repo.key(), repo_path: remote.repo_path.clone(), manual: false,
+        };
+        let result = manager.apply_repository_matches(&[selection], std::slice::from_ref(&remote)).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let state = manager.load_state();
+        let record = state.instance_record("alpha", &original.canonicalize().unwrap()).unwrap();
+        assert_eq!(record.installed.content_hash, baseline);
+        assert_eq!(record.installed.update_owner, "in_place");
+        let preview = manager.preview_skill_in_place_update_for_instance("alpha", &original, remote.clone(), zip).unwrap();
+        assert!(preview.local_changes && preview.conflicts.is_empty());
+        assert!(manager.execute_skill_in_place_update(&preview.preview_id, &remote).unwrap_err().to_string().contains("明确确认"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "local edit");
+    }
+
+    #[test]
+    fn independent_edit_needs_consent_and_a_current_preview_and_is_backed_up() {
+        let (temp, manager, _repo, remote, zip) = fixture();
+        let manager = manager.with_agent_dirs(Vec::new());
+        std::fs::rename(manager.source_dir.join("alpha"), temp.path().join("inactive")).unwrap();
+        let original = temp.path().join("shared/alpha");
+        let file = original.join("details.txt");
+        std::fs::write(&file, "edited").unwrap();
+        let preview = || manager.preview_skill_in_place_update_for_instance(
+            "alpha", &original, remote.clone(), zip.clone(),
+        ).unwrap();
+        let first = preview();
+        assert!(first.local_changes && first.conflicts.is_empty());
+        let error = manager.execute_skill_in_place_update(&first.preview_id, &remote).unwrap_err();
+        assert!(error.to_string().contains("明确确认"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited");
+        let stale = preview();
+        std::fs::write(&file, "another edit").unwrap();
+        assert!(manager.execute_skill_in_place_update_with_consent(&stale.preview_id, &remote, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "another edit");
+        let state = manager.execute_skill_in_place_update_with_consent(&preview().preview_id, &remote, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new details");
+        let group = state.update_backup_groups.values().next().unwrap();
+        manager.restore_backup(&group.backup_ids[0]).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "another edit");
+    }
+
     #[cfg(unix)]
     fn test_directory_link(source: &Path, target: &Path) {
         std::os::unix::fs::symlink(source, target).unwrap();
@@ -647,6 +958,46 @@ mod tests {
             .arg(source.to_string_lossy().replace('/', "\\")).output().unwrap();
         assert!(output.status.success(), "无法创建测试 junction：{}",
             String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn batch_link_binding_pins_the_original_and_rejects_equal_replacements() {
+        for redirect in [true, false] {
+            let (temp, manager, repo, remote, zip) = fixture();
+            let manager = manager.with_agent_dirs(Vec::new());
+            let link = temp.path().join("shared/alpha");
+            let original = temp.path().join("original");
+            let other = temp.path().join("other");
+            std::fs::rename(&link, &original).unwrap();
+            std::fs::rename(manager.source_dir.join("alpha"), &other).unwrap();
+            test_directory_link(&original, &link);
+            // 旧记录只保存发现路径，不能直接跟随链接。重新批量关联后才能更新。
+            assert!(manager.in_place_update_repo_path("alpha", None, &repo.key()).is_err());
+            assert!(manager.preview_skill_in_place_update("alpha", remote.clone(), zip.clone()).is_err());
+            let matches = manager.preview_repository_matches(&repo, std::slice::from_ref(&remote), Some("alpha")).unwrap();
+            let selection = SkillRepositoryMatchSelection {
+                preview_id: matches.preview_id, local_id: "alpha".into(), local_path: None,
+                repo_key: repo.key(), repo_path: remote.repo_path.clone(), manual: false,
+            };
+            let result = manager.apply_repository_matches(&[selection], std::slice::from_ref(&remote)).unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let preview = manager.preview_skill_in_place_update("alpha", remote.clone(), zip.clone()).unwrap();
+            assert_eq!(preview.target_path, original.canonicalize().unwrap());
+            assert!(preview.conflicts.is_empty());
+            if redirect {
+                std::fs::rename(&link, temp.path().join("old-link")).unwrap();
+                test_directory_link(&other, &link);
+            } else {
+                std::fs::rename(&original, temp.path().join("old-original")).unwrap();
+                std::fs::rename(&other, &original).unwrap();
+            }
+            assert!(manager.execute_skill_in_place_update(&preview.preview_id, &remote).is_err());
+            assert!(manager.preview_skill_in_place_update("alpha", remote.clone(), zip.clone()).is_err());
+            assert!(manager.preview_skill_in_place_update_for_instance("alpha", &link, remote, zip).is_err());
+            assert_eq!(std::fs::read_to_string(link.join("details.txt")).unwrap(), "old details");
+            assert!(manager.list_backups().unwrap().is_empty());
+        }
     }
 
     #[cfg(any(unix, windows))]
@@ -770,6 +1121,8 @@ mod tests {
         assert_eq!(second_row.repo_path, ".");
         assert_eq!(first_row.locations[0].repo_key, repo.key());
         assert_eq!(second_row.locations[0].repo_key, other_repo.key());
+        assert!(manager.in_place_update_repo_path("alpha", Some(&second), &repo.key()).is_err());
+        assert_eq!(manager.in_place_update_repo_path("alpha", Some(&second), &other_repo.key()).unwrap(), ".");
 
         let preview = manager.preview_skill_in_place_update_for_instance(
             "alpha", &first, remote.clone(), zip.clone(),
@@ -822,6 +1175,7 @@ mod tests {
             };
             let result = manager.apply_repository_matches(&[selection], &[remote.clone()]).unwrap();
             assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(manager.in_place_update_repo_path("alpha", Some(path), &repo.key()).unwrap(), remote.repo_path);
         }
 
         let inventory = manager.try_merge_entries(&candidates).unwrap();
@@ -1189,7 +1543,8 @@ mod tests {
         }
         let preview = manager.preview_skill_in_place_update("alpha", remote.clone(), zip).unwrap();
         assert!(preview.conflicts.iter().any(|item| item.contains("原件自上次关联或更新后已修改")));
-        assert!(manager.execute_skill_in_place_update(&preview.preview_id, &remote).is_err());
+        assert!(!preview.local_changes);
+        assert!(manager.execute_skill_in_place_update_with_consent(&preview.preview_id, &remote, true).is_err());
         assert_eq!(std::fs::read_to_string(temp.path().join("shared/alpha/nested")
             .join(MANAGED_COPY_MARKER)).unwrap(), "user content");
     }
@@ -1250,8 +1605,12 @@ mod tests {
                 selected.content_hash = "different".into();
                 zip.clone()
             };
-            let preview = manager.preview_skill_in_place_update("alpha", selected.clone(), bytes).unwrap();
-            assert!(manager.execute_skill_in_place_update(&preview.preview_id, &selected).is_err());
+            let result = manager.preview_skill_in_place_update("alpha", selected.clone(), bytes);
+            if invalid_zip {
+                assert!(result.unwrap_err().to_string().contains("压缩包无法解析"));
+            } else {
+                assert!(manager.execute_skill_in_place_update(&result.unwrap().preview_id, &selected).is_err());
+            }
             for parent in [temp.path().join("shared"), manager.source_dir.clone(), temp.path().join("agent")] {
                 let staging = std::fs::read_dir(parent).unwrap().map(|entry| entry.unwrap().path())
                     .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".codex-plus-update-"))
