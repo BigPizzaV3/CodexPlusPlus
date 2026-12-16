@@ -266,6 +266,22 @@ When a new version is found, Codex++ downloads the installer in the background a
 
 ## FAQ
 
+**Where can I see remaining usage and organize local sessions?**
+
+Enable either option under **Interface and everyday actions** in Codex++. The sidebar reads the current ChatGPT account’s 5-hour and weekly limits. Click to refresh. Project groups index up to 1,000 recent local sessions by project ID or working directory. Search, reorder, or star projects without editing folders or native trust settings. Preferences stay on this device and are saved per recognized account. Both features start off.
+
+**How do I share a model group or choose a CLI by role?**
+
+Edit the source model group under **Local service → Routing** and choose the receiving agents. Each agent keeps its private groups and provider permissions. Changes to the source apply to all recipients. Under **Agent collaboration**, choose an enabled CLI for each role. Explicit choices take precedence. Tasks routed by role require approval.
+
+**Can I reduce screenshot traffic?**
+
+For HTTP Responses, optional history compression applies to older tool screenshots above the size thresholds. User images and the two most recent image batches are preserved. Enable Zstd separately on compatible upstreams. These options do not change native official direct connections. The optional Windows [image routing extension](assets/extensions/native-image-route/README.md) starts off. API mode requires confirmation before sending prompts and reference images to a third party.
+
+**How do Claude Desktop attachments work in full mode?**
+
+Chat accepts images, PDFs and text. The local service keeps attachments in memory for up to two hours of inactivity. Restarting it clears the files. Sending a message forwards the content to the selected model, which must support that format. Local Cowork uploads and remote VM file transfer are separate, and the latter remains unverified.
+
 **How can I use ChatGPT sign-in with a third-party API?**
 
 In **Codex → Connection & providers**, choose **Direct**, then add or select an API provider and click **Use**. Below the list, choose your ChatGPT account under **Codex sign-in identity**, click **Apply**, and restart when prompted. Use **Add provider** to sign in if needed. The selector is hidden when the official account itself is the active direct provider. Switch to the API provider first. Never paste a ChatGPT sign-in token into a third-party API key field.
