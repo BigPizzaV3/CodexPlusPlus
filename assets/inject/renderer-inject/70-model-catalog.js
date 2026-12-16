@@ -321,6 +321,8 @@
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
         codexModelCatalogRuntime.retryAt = 0;
         codexModelCatalogRuntime.failure = null;
+        if ((previousCatalog.externalApiProvider || nextCatalog.externalApiProvider)
+            && typeof syncOfficialUsagePolicy === "function") syncOfficialUsagePolicy();
         if (changed) {
           refreshCodexNativeModelQueries();
           codexPlusEmitExtensionEvent("sessionContext/changed");
@@ -354,6 +356,7 @@
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = 0;
         codexModelCatalogRuntime.retryAt = Date.now() + 10000;
         codexModelCatalogRuntime.failure = failure;
+        if (codexModelCatalog.externalApiProvider && typeof syncOfficialUsagePolicy === "function") syncOfficialUsagePolicy();
         scheduleCodexModelCatalogRetry();
         return failure;
       })

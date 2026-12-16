@@ -41,7 +41,12 @@ function fixture({ copyOnPublish = false } = {}) {
   const inject = mixed => {const api=load();api.setBackendSettings(settings(mixed));api.install();return api;};
   const deliver = records => { for(const o of observers)if(o.active)o.callback(records); };
   const card = text => {const e=body.append(new Element("section",text));e.setAttribute("role","status");e.className="rounded-2xl ring-border";return e;};
-  return {inject,load,window,document,body,Element,main,image,client,events,observers,deliver,card,domReady,listenerCount:()=>listeners.length};
+  const loadExternal = catalog => {
+    const context2 = vm.createContext({window, document, Node:{ELEMENT_NODE:1}, MutationObserver:Observer, setTimeout, clearTimeout});
+    vm.runInContext(installWithCatalog(catalog), context2);
+    return window.__codexPlusRateLimitUnlockTest;
+  };
+  return {inject,load,loadExternal,window,document,body,Element,main,image,client,events,observers,deliver,card,domReady,listenerCount:()=>listeners.length};
 }
 
 test("reinjecting replaces quota policy in both directions before publication",()=>{
@@ -70,6 +75,47 @@ test("raw snapshots survive reinjection and follow the latest account response",
   const latest={...usage(),account_id:"new-account",rate_limit:{...usage().rate_limit,primary_window:{used_percent:87}}};
   f.main.setData(latest);f.inject(false);
   assert.equal(f.main.state.data,latest);
+});
+// 外部工具管理 API（供应商配置切换关闭，relayProfilesEnabled=false）：活跃 profile 恒为
+// null，改按模型目录里 Codex 实际生效的 model_provider 判断（#3754）。
+const installWithCatalog = catalog =>
+  `(function(){let codexPlusBackendSettings={};let codexPlusBackendSettingsLoaded=false;`
+  + `const sendCodexPlusDiagnostic=()=>{};let codexModelCatalog=${JSON.stringify(catalog)};`
+  + `${profile}\n${source.slice(begin, end)}})()`;
+test("external provider session with relay profiles off unlocks sending (#3754)",()=>{
+  const f=fixture(),api=f.loadExternal({status:"ok",model_provider:"custom",externalApiProvider:"custom"});api.setBackendSettings({relayProfilesEnabled:false});api.install();
+  f.main.setData(usage());
+  assert.equal(f.main.state.data.rate_limit.allowed,true);
+  assert.equal(f.main.state.data.rate_limit.limit_reached,false);
+  assert.equal(f.main.state.data.rate_limit_warning,null);
+  assert.equal(api.policyKey(),"official-hide");
+});
+test("external provider detection respects the model catalog guard rails",()=>{
+  const cases=[
+    {status:"ok",model_provider:"custom"},
+    {status:"ok",model_provider:"custom",externalApiProvider:"other"},
+    {status:"ok",model_provider:"my-relay",externalApiProvider:"my-relay"},
+    // 目录还没就绪时不解锁。
+    {status:"loading",model_provider:"custom"},
+    {status:"failed",model_provider:"custom"},
+    // 官方供应商不解锁。
+    {status:"ok",model_provider:"openai"},
+    {status:"ok",model_provider:""},
+    // Codex++ 托管的供应商不算外部。
+    {status:"ok",model_provider:"codex_plus_managed"},
+    {status:"ok",model_provider:"codex-plus-gateway"},
+    {status:"ok",model_provider:"my-relay"},
+  ];
+  for(const catalog of cases) {
+    const f=fixture(),api=f.loadExternal(catalog);
+    api.setBackendSettings(catalog.model_provider==="my-relay"
+      ? {relayProfilesEnabled:false, relayProfiles:[{id:"my-relay",relayMode:"pureApi"}]}
+      : {relayProfilesEnabled:false});
+    api.install();
+    f.main.setData(usage());
+    assert.equal(f.main.state.data.rate_limit.allowed,false,JSON.stringify(catalog));
+    assert.equal(api.policyKey(),"off",JSON.stringify(catalog));
+  }
 });
 test("leaving relay mode restores raw data and repeated heartbeats do not republish",()=>{
   for(const patch of [{relayProfilesEnabled:false},{relayProfiles:[{id:"active",relayMode:"pureApi",officialMixApiKey:false}]}]) {
@@ -211,4 +257,12 @@ test("codex-plus-gateway profile unlocks sending in official usage policy",()=>{
   assert.equal(f.main.state.data.rate_limit.allowed,true);
   assert.equal(f.main.state.data.rate_limit.limit_reached,false);
   assert.equal(api.policyKey(),"official-hide");
+});
+
+test("external API evidence is ignored in managed and alternate instances",()=>{
+  for(const settings of [{relayProfilesEnabled:true},{relayProfilesEnabled:false,codexMultiInstance:true},{}]) {
+    const f=fixture(),api=f.loadExternal({status:"ok",model_provider:"custom",externalApiProvider:"custom"});
+    api.setBackendSettings(settings);api.install();f.main.setData(usage());
+    assert.equal(f.main.state.data.rate_limit.allowed,false);
+  }
 });

@@ -159,6 +159,33 @@ fn live_gateway_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Val
 
 /// 给目录里每个模型附上公开价格表的单价（`codex_plus_price`），前端模型选择器按它画价格条。
 /// 只读本地缓存的价格表，不阻塞路由；没有缓存时后台预热，本次不带价格。
+// 只有配置显式选中的独立 API 才能使官方额度提示与发送路径分离。
+// 目录可能是缓存、唯一候选或已停用的旧供应商，不能凭其 ID 推断实际路径。
+fn external_api_provider(text: &str) -> Option<String> {
+    let config = toml::from_str::<toml::Value>(text).ok()?;
+    let profile = match config.get("profile") {
+        Some(name) => Some(config.get("profiles")?.get(name.as_str()?)?.as_table()?),
+        None => None,
+    };
+    let id = profile.and_then(|p| p.get("model_provider"))
+        .or_else(|| config.get("model_provider"))?.as_str()?;
+    if id.trim().is_empty() || matches!(id.to_ascii_lowercase().as_str(),
+        "openai" | "codex_plus_managed" | "codex-plus-gateway") {
+        return None;
+    }
+    let provider = config.get("model_providers")?.get(id)?.as_table()?;
+    if provider.get("requires_openai_auth").is_some_and(|v| v.as_bool() != Some(false)) {
+        return None;
+    }
+    let url = reqwest::Url::parse(provider.get("base_url")?.as_str()?).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    if !matches!(url.scheme(), "http" | "https") || ["openai.com", "chatgpt.com"].iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
 fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettings>, home: &Path) -> Value {
     if catalog["model_provider"] == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
         && let Ok(gateway) = crate::gateway::store::GatewayStore::default().load()
@@ -170,6 +197,14 @@ fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettin
                 .map(|provider| provider.relay.id)
                 .collect::<Vec<_>>()
         );
+    }
+    if let Some(settings) = settings.filter(|s| !s.relay_profiles_enabled)
+        && let Ok(text) = std::fs::read_to_string(home.join("config.toml"))
+        && let Some(provider) = external_api_provider(&text)
+        && !settings.relay_profiles.iter().any(|p| p.id == provider)
+    {
+        // 只向界面返回判断结果，不公开目标地址和认证配置。
+        catalog["externalApiProvider"] = json!(provider);
     }
     catalog["runtimeContext"] = runtime_context_value(home).unwrap_or_else(|error| {
         json!({ "status": "failed", "message": format!("{error:#}") })
@@ -248,6 +283,21 @@ fn runtime_context_value(home: &Path) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod runtime_context_tests {
     use super::*;
+
+    #[test]
+    fn external_api_requires_explicit_active_non_official_endpoint() {
+        let block = "[model_providers.custom]\nbase_url='http://127.0.0.1:9111/v1'\n";
+        let selected = format!("model_provider='custom'\n{block}");
+        assert_eq!(external_api_provider(&selected).as_deref(), Some("custom"));
+        assert_eq!(external_api_provider(&format!("profile='x'\n[profiles.x]\n{selected}")).as_deref(), Some("custom"));
+        for config in [block.to_owned(), format!("profile='missing'\n{selected}"),
+             format!("{selected}requires_openai_auth=true"), selected.replace("custom", "openai"),
+             selected.replace("127.0.0.1", "api.openai.com"), selected.replace("127.0.0.1", "chatgpt.com."),
+             selected.replace("custom", "codex-plus-gateway"), format!("{selected}\n[bad"),
+             format!("profile='x'\n{selected}[profiles.x]\nmodel_provider='openai'")] {
+            assert_eq!(external_api_provider(&config), None);
+        }
+    }
 
     #[test]
     fn gateway_catalog_reads_live_models_instead_of_worker_snapshot() {

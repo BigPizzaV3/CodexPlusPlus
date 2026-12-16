@@ -253,14 +253,27 @@
     return hasOfficialLogin && hasApiKey;
   }
 
+  function officialUsageExternalProviderSession() {
+    if (!codexPlusBackendSettingsLoaded || codexPlusBackendSettings.relayProfilesEnabled !== false
+        || codexPlusBackendSettings.codexMultiInstance === true || typeof codexModelCatalog === "undefined"
+        || codexModelCatalog?.status !== "ok") return false;
+    if (typeof codexModelCatalogRuntime !== "undefined" && codexModelCatalogRuntime?.failure) return false;
+    const provider = codexModelCatalog.externalApiProvider;
+    return typeof provider === "string" && !!provider && provider === codexModelCatalog.model_provider
+      && !["openai", "codex_plus_managed", "codex-plus-gateway"].includes(provider.toLowerCase())
+      && !(Array.isArray(codexPlusBackendSettings.relayProfiles)
+        && codexPlusBackendSettings.relayProfiles.some(p => p?.id === provider));
+  }
+
   function officialUsagePolicy() {
     // 新一代设置尚未返回时沿用最后一次真实配置，避免重新注入短暂恢复额度锁。
     if (!codexPlusBackendSettingsLoaded && officialUsageRuntime.lastPolicy) return officialUsageRuntime.lastPolicy;
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway;
-    const mixed = aggregateMixed || gateway || (official && profile?.officialMixApiKey === true);
+    const external = officialUsageExternalProviderSession();
+    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || external;
+    const mixed = aggregateMixed || gateway || external || (official && profile?.officialMixApiKey === true);
     const policy = {
       official,
       hideAlerts: mixed,

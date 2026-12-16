@@ -42,6 +42,8 @@
       'aside.app-shell-left-panel nav',
       'nav[aria-label="聊天历史记录"]',
       'nav[aria-label="Chat history"]',
+      '.sidebar-navigation[style*="--sidebar-customization-row-count"]',
+      '[role="menuitem"][data-sidebar-destination]',
       'nav[data-app-navigation-rail]',
       // 审批卡片出现时补上拓展的 approval 插槽。
       "[data-codex-approval-surface]",
