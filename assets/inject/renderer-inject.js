@@ -4941,10 +4941,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="failed"] { background: var(--codex-plus-danger, #dc2626); }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="checking"] { background: var(--codex-plus-warning, #d97706); }
-      #${codexPlusSidebarNavId} button[data-active="true"] {
-        background: var(--codex-plus-bg-selected);
-        color: var(--codex-plus-text);
-      }
+      #${codexPlusSidebarNavId} button:hover { background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected)); }
+      #${codexPlusSidebarNavId} button[data-active="true"] { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
+      html[data-codex-plus-page-open] [data-sidebar-primary-navigation] .sidebar-item[aria-current="page"]:not([data-codex-plus-sidebar-entry], :hover, [aria-expanded="true"])
+        { background-color: transparent !important; }
       /* 插件页「公开」页签的本机分类标题：点了看这一类的全部（选择器与 62-plugin-market-adapter 的 codexPlusPluginCategoryTitle 一致）。 */
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*)) { cursor: pointer; }
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*))::after {
@@ -15787,13 +15787,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
 
   function createCodexPlusSidebarButton({ template, label, iconMarkup, withStatus, onActivate }) {
     const button = template ? template.cloneNode(false) : document.createElement("button");
+    // 移除选中时的常驻背景，保留 hover 等条件类。
+    button.className = (button.className || "").split(/\s+/).filter(token => !/^(before:)?bg-secondary-ghost-hover$/.test(token)).join(" ");
     if (!button.className) button.className = "h-token-nav-row w-full flex items-center gap-2 px-3 py-2 text-sm";
     button.type = "button";
-    for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current",
+    for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current", "data-sidebar-cycle-item",
       "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "disabled", "aria-disabled", "aria-expanded",
-      "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) {
-      button.removeAttribute(attribute);
-    }
+      "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) button.removeAttribute(attribute);
     button.setAttribute("aria-label", label);
     button.innerHTML = `<span class="flex min-w-0 items-center gap-nav-row-content text-base flex-1"><span class="codex-plus-sidebar-nav-icon" aria-hidden="true">${iconMarkup}</span><span class="truncate">${escapeHtml(label)}</span></span>`
       + (withStatus ? `<span class="codex-plus-sidebar-nav-status" data-status="${codexPlusBackendStatus.status || "checking"}" aria-hidden="true"></span>` : "");
