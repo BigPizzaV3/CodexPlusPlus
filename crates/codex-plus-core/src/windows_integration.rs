@@ -1859,13 +1859,22 @@ pub fn activate_process_window(process_id: u32) -> bool {
     let Some(hwnd) = process_window(process_id, false) else {
         return false;
     };
+    // 枚举和显示窗口期间 HWND 可能失效或被其他进程复用。
+    let still_owned = || {
+        let mut owner = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        thread != 0 && owner == process_id
+    };
+    if !still_owned() {
+        return false;
+    }
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
-        SetForegroundWindow(hwnd).as_bool()
+        still_owned() && SetForegroundWindow(hwnd).as_bool()
     }
 }
 
@@ -1931,7 +1940,7 @@ fn process_window(process_id: u32, visible_only: bool) -> Option<HWND> {
         process_id,
         hwnd: HWND::default(),
         visible_only,
-        score: ProcessWindowScore::None,
+        rank: (ProcessWindowScore::None, false),
     };
     unsafe {
         let _ = EnumWindows(
@@ -1951,7 +1960,7 @@ struct ActivateWindowState {
     process_id: u32,
     hwnd: HWND,
     visible_only: bool,
-    score: ProcessWindowScore,
+    rank: (ProcessWindowScore, bool),
 }
 
 #[cfg(windows)]
@@ -1981,15 +1990,34 @@ unsafe extern "system" fn find_process_window_proc(hwnd: HWND, lparam: LPARAM) -
         let class_name_length = unsafe { GetClassNameW(hwnd, &mut class_name) }.max(0) as usize;
         let class_name = String::from_utf16_lossy(&class_name[..class_name_length]);
         let score = process_window_score(title_length > 0, extended_style, &class_name);
-        if score > state.score {
+        let rank = if state.visible_only {
+            (score, true)
+        } else {
+            activation_window_rank(score, &class_name, unsafe { IsWindowVisible(hwnd) }.as_bool())
+        };
+        if rank > state.rank {
             state.hwnd = hwnd;
-            state.score = score;
+            state.rank = rank;
         }
-        if score == ProcessWindowScore::TauriWindow {
+        if rank == (ProcessWindowScore::TauriWindow, true) {
             return BOOL(0);
         }
     }
     BOOL(1)
+}
+
+// 仅用于可恢复隐藏窗口的激活路径。同分优先可见窗口，主窗已销毁时不显示 IME 或托盘窗口。
+#[cfg(windows)]
+fn activation_window_rank(
+    score: ProcessWindowScore,
+    class_name: &str,
+    visible: bool,
+) -> (ProcessWindowScore, bool) {
+    if class_name.is_empty() || is_auxiliary_window_class(class_name) {
+        (ProcessWindowScore::None, false)
+    } else {
+        (score, visible)
+    }
 }
 
 #[cfg(windows)]
@@ -2120,6 +2148,21 @@ mod stop_environment_tests {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_prefers_visible_peers_and_skips_orphaned_helper_windows() {
+        let rank = |class: &str, visible| {
+            activation_window_rank(process_window_score(true, 0, class), class, visible)
+        };
+        let none = (ProcessWindowScore::None, false);
+        let hidden = rank("Chrome_WidgetWin_1", false);
+        assert!(hidden > none);
+        assert!(rank("Chrome_WidgetWin_1", true) > hidden);
+        for class in ["", "IME", "MSCTFIME UI", "tray_icon_app", "Tao Thread Event Target"] {
+            assert_eq!(rank(class, false), none);
+            assert_eq!(rank(class, true), none);
+        }
+    }
 
     #[test]
     fn application_window_outranks_titled_ime_and_tool_windows() {

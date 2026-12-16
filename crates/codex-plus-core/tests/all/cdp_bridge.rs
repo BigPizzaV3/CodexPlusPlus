@@ -5482,6 +5482,52 @@ async fn install_bridge_immediately_evaluates_new_document_scripts() {
 }
 
 #[tokio::test]
+async fn install_bridge_rolls_back_when_bridge_or_document_script_throws() {
+    for fail_at in 1..=2 {
+        let (url, done) = spawn_cdp_server(move |mut socket| async move {
+            acknowledge_page_enable(&mut socket).await;
+            let mut registered = 0;
+            loop {
+                let command = recv_json(&mut socket).await;
+                let mut result = json!({});
+                let mut failed = false;
+                match command["method"].as_str().unwrap() {
+                    "Page.addScriptToEvaluateOnNewDocument" => {
+                        registered += 1;
+                        result = json!({"identifier": registered.to_string()});
+                    }
+                    "Runtime.evaluate" if registered == fail_at => {
+                        result = json!({"exceptionDetails": {"text": "private-fixture"}});
+                        failed = true;
+                    }
+                    _ => {}
+                }
+                send_json(&mut socket, json!({"id": command["id"], "result": result})).await;
+                if failed {
+                    break;
+                }
+            }
+            for index in 1..=fail_at {
+                let remove = recv_json(&mut socket).await;
+                assert_eq!(remove["method"], "Page.removeScriptToEvaluateOnNewDocument");
+                assert_eq!(remove["params"]["identifier"], index.to_string());
+            }
+        })
+        .await;
+        let scripts = ["fixture".to_string()];
+        let error = install_test_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &scripts)
+            .await
+            .expect_err("a renderer exception must fail installation");
+        assert!(error.to_string().contains("Runtime.evaluate"));
+        assert!(!format!("{error:#}").contains("private-fixture"));
+        tokio::time::timeout(Duration::from_secs(2), done)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;
