@@ -241,6 +241,14 @@ fn reply_for_with_store(
         .get(&format!("{method} {path_only}"))
         .map(|recording| (path_only, recording))
         .or_else(|| {
+            // 新版定时任务表用 POST 分页，和旧版 GET 共用列表结构。页面直接
+            // flatMap(page => page.items)，返回 {} 会产生 [undefined]（#3769）。
+            // 只复用查询响应，不能将保存、删除或本机存储登记误当成列表。
+            if method == "POST" && path_only == "/backend-api/automations/query" {
+                return recordings()
+                    .get("GET /backend-api/automations")
+                    .map(|recording| ("/backend-api/automations", recording));
+            }
             // Codex / ChatGPT 26.1201 新增 `/backend-api/accounts/check/v4-promotion-eligibility`
             // 等版本路径并读取 `.accounts[accountId]`（#3618）：未单独录制时复用账号检查录制体。
             const ACCOUNTS_CHECK_CANONICAL: &str = "/backend-api/accounts/check/v4-2023-04-27";
@@ -1088,6 +1096,31 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_tasks_query_matches_recorded_list_without_intercepting_writes() {
+        let (source, list) = reply_for("GET", "/backend-api/automations?filter=local&limit=100");
+        assert_eq!(source, ReplySource::Recorded);
+        let expected = json!({"items": [], "cursor": null});
+        assert_eq!(serde_json::from_str::<Value>(&list.body).unwrap(), expected);
+        for path in ["/backend-api/automations/query", "/backend-api/automations/query?scope=all"] {
+            let (_, page) = reply_for("POST", path);
+            assert_eq!(page.status, 200);
+            assert_eq!(serde_json::from_str::<Value>(&page.body).unwrap(), expected, "{path}");
+        }
+        for path in [
+            "/backend-api/automations/save",
+            "/backend-api/automations/remove",
+            "/backend-api/automations/set_status",
+            "/backend-api/automations/local_storage_enrollment",
+            "/backend-api/other/automations/query",
+        ] {
+            let (_, reply) = reply_for("POST", path);
+            assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap(), json!({}), "{path}");
+        }
+        let (_, suggested) = reply_for("GET", "/backend-api/suggested_automations");
+        assert!(serde_json::from_str::<Value>(&suggested.body).unwrap().is_array());
+    }
+
+    #[test]
     fn unknown_get_list_returns_empty_items() {
         let (source, reply) = reply_for("GET", "/backend-api/somewhere/items?x=1");
         assert_eq!(source, ReplySource::Synthetic);
@@ -1216,6 +1249,18 @@ mod tests {
             .await
             .unwrap();
         assert!(token["access_token"].as_str().unwrap().contains('.'));
+        let page: Value = client
+            .post(format!("{base}/backend-api/automations/query"))
+            .json(&json!({"scope": "all", "status": "all", "cursor": null}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page, json!({"items": [], "cursor": null}));
         let missing = client.get(format!("{base}/.well-known/openid-configuration")).send().await.unwrap();
         assert_eq!(missing.status().as_u16(), 404);
         // 1.3MB 的 statsig 录制要完整读回来。
