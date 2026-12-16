@@ -3842,13 +3842,13 @@
 
   function createCodexPlusSidebarButton({ template, label, iconMarkup, withStatus, onActivate }) {
     const button = template ? template.cloneNode(false) : document.createElement("button");
+    // 移除选中时的常驻背景，保留 hover 等条件类。
+    button.className = (button.className || "").split(/\s+/).filter(token => !/^(before:)?bg-secondary-ghost-hover$/.test(token)).join(" ");
     if (!button.className) button.className = "h-token-nav-row w-full flex items-center gap-2 px-3 py-2 text-sm";
     button.type = "button";
-    for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current",
+    for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current", "data-sidebar-cycle-item",
       "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "disabled", "aria-disabled", "aria-expanded",
-      "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) {
-      button.removeAttribute(attribute);
-    }
+      "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) button.removeAttribute(attribute);
     button.setAttribute("aria-label", label);
     button.innerHTML = `<span class="flex min-w-0 items-center gap-nav-row-content text-base flex-1"><span class="codex-plus-sidebar-nav-icon" aria-hidden="true">${iconMarkup}</span><span class="truncate">${escapeHtml(label)}</span></span>`
       + (withStatus ? `<span class="codex-plus-sidebar-nav-status" data-status="${codexPlusBackendStatus.status || "checking"}" aria-hidden="true"></span>` : "");
