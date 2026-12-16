@@ -379,9 +379,17 @@
     const draw = () => {
       if (disposed) return;
       const account = dailyUiCurrentAccount(cache);
+      const position = ctx.storage.get("quotaPosition", "sidebar");
+      const top = position === "toolbar" && innerWidth >= 700 ? codexPlusSidePanelToolbar() : null;
+      const composer = position === "composer" ? [...document.querySelectorAll("[data-codex-composer-root]")]
+        .find(node => node.offsetWidth >= 220 && !node.closest('[data-app-shell-active-page="false"]')) : null;
       const nav = document.querySelector?.('nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], aside.app-shell-left-panel nav:not([data-app-navigation-rail])');
-      const footer = nav?.nextElementSibling;
-      if (!account || !footer || !nav.parentElement?.classList.contains("sidebar-navigation") || nav.getBoundingClientRect().width < 190) return clear();
+      const sidebar = nav?.parentElement?.classList.contains("sidebar-navigation") && nav.getBoundingClientRect().width >= 190 ? nav : null;
+      const host = top?.host || composer || sidebar?.parentElement;
+      if (!account || !host) return clear();
+      const slot = top?.host ? "toolbar" : composer ? "composer" : "sidebar";
+      const compact = slot === "toolbar" || ctx.storage.get("quotaCompact", false) === true;
+      const warn = ctx.storage.get("quotaWarning", true) === true;
       if (account !== lastAccount) { lastAccount = account; cooldown = 0; clear(); }
       const now = Date.now(), items = dailyUiQuotaReading(query(), account, now);
       const en = typeof codexPlusUiIsEnglish === "function" && codexPlusUiIsEnglish();
@@ -392,17 +400,21 @@
           : minutes >= 60 ? `${Math.floor(minutes/60)}h ${minutes%60}m` : `${minutes}m`;
         return { ...w, duration, remaining };
       });
-      const key = JSON.stringify([rows, en]);
-      let panel = nav.parentElement.querySelector("[data-codex-plus-quota]");
+      const key = JSON.stringify([rows, en, slot, compact, warn]);
+      let panel = document.querySelector("[data-codex-plus-quota]");
+      if (panel && panel.parentElement !== host) { panel.remove(); panel = null; }
       if (panel?.__quotaKey === key) return;
       if (!panel) {
         panel = dailyUiElement("button", "codex-plus-quota");
         panel.type = "button";
         panel.dataset.codexPlusQuota = "true";
         panel.addEventListener("click", refresh);
-        footer.before(panel);
+        const before = top?.before || (slot === "sidebar" ? sidebar.nextElementSibling : null);
+        host.insertBefore(panel, before?.parentNode === host ? before : null);
       }
       panel.__quotaKey = key;
+      panel.dataset.slot = slot;
+      panel.dataset.compact = String(compact || !rows.length);
       const label = en ? "ChatGPT remaining · Click to refresh" : "ChatGPT 剩余额度 · 点击刷新";
       panel.title = [label, ...rows.map(row => `${row.duration} ${row.left}%${row.reset ? ` · ${en ? "Resets" : "重置"} ${new Date(row.reset).toLocaleString()}` : ""}`)].join("\n");
       panel.setAttribute("aria-label", panel.title);
@@ -413,7 +425,15 @@
         const fill = dailyUiElement("span");
         fill.style.width = `${left}%`;
         meter.appendChild(fill);
-        panel.append(dailyUiElement("span", "", duration), meter, dailyUiElement("span", "", `${left}%`), dailyUiElement("span", "", remaining));
+        const value = dailyUiElement("span", "", `${left}%`);
+        if (warn && left <= 10) {
+          value.dataset.low = "true";
+          value.textContent = `! ${left}%`;
+        }
+        panel.append(dailyUiElement("span", "", duration));
+        if (!compact) panel.append(meter);
+        panel.append(value);
+        if (!compact) panel.append(dailyUiElement("span", "", remaining));
       }
     };
     const sync = () => {
@@ -427,7 +447,9 @@
         if (next) clock = setInterval(() => {
           if (document.hidden) return;
           draw();
-          if (Date.now() - (query()?.state?.dataUpdatedAt || 0) >= 300000) refresh();
+          const minutes = Number(ctx.storage.get("quotaRefresh", "5"));
+          const interval = [1, 5, 10].includes(minutes) ? minutes : 5;
+          if (Date.now() - (query()?.state?.dataUpdatedAt || 0) >= interval * 60000) refresh();
         }, 60000);
       }
       draw();
@@ -662,6 +684,12 @@
       if (e.key === "Enter" && e.target.form) { e.preventDefault(); e.target.form.requestSubmit(); }
       if (e.key === "Escape") { if (!e.target.form) open = false; render(); }
     }, { capture: true });
+    // 从外部 CLI 返回桌面时不一定会收到 thread/started，按焦点补一次只读刷新。
+    let focusedAt = 0;
+    ctx.listen(window, "focus", () => {
+      if (!open || busy || Date.now() - focusedAt < 15000 || panel()?.contains(document.activeElement)) return;
+      focusedAt = Date.now(); void load();
+    });
     ctx.on?.("codex/thread/started", () => { if (open && !busy) void load(); else loaded = false; });
     return { sync, dispose: reset };
   }
@@ -754,8 +782,27 @@
       root.appendChild(generalCard);
       dailyUiRow(generalCard, "新任务默认 Plan 模式", "在空白的新任务中开启计划模式，可在输入框里随时切换。",
         dailyUiSwitch("新任务默认 Plan 模式", ctx.storage.get("defaultPlan", false) === true, (enabled) => { ctx.storage.set("defaultPlan", enabled); plan(); }));
-      dailyUiRow(generalCard, "侧栏显示 ChatGPT 剩余额度", "按当前登录显示 5 小时和每周余量，点击可刷新。",
-        dailyUiSwitch("侧栏显示 ChatGPT 剩余额度", ctx.storage.get("quotaPanel", false) === true, enabled => { ctx.storage.set("quotaPanel", enabled); quota.sync(); }));
+      const quotaOptions = dailyUiElement("div", "codex-plus-quota-options");
+      const quotaEnabled = ctx.storage.get("quotaPanel", false) === true;
+      dailyUiRow(generalCard, "显示 ChatGPT 剩余额度", "按当前登录显示 5 小时和每周余量，点击可刷新。",
+        dailyUiSwitch("显示 ChatGPT 剩余额度", quotaEnabled, enabled => {
+          ctx.storage.set("quotaPanel", enabled); quotaOptions.hidden = !enabled; quota.sync();
+        }));
+      const selectQuota = (key, label, options, fallback) => codexPlusCreateSelectMenu({
+        value: ctx.storage.get(key, fallback), ariaLabel: label, options,
+        onChange: value => { ctx.storage.set(key, value); quota.sync(); },
+      }).element;
+      quotaOptions.hidden = !quotaEnabled;
+      dailyUiRow(quotaOptions, "额度位置", "顶部工具栏使用精简模式，当前位置不可用时回到侧栏。",
+        selectQuota("quotaPosition", "额度位置", [["sidebar", "侧栏底部"], ["composer", "输入框下方"], ["toolbar", "顶部工具栏"]], "sidebar"));
+      dailyUiRow(quotaOptions, "额度刷新间隔", "会话完成时也会更新。",
+        selectQuota("quotaRefresh", "额度刷新间隔", [["1", "1 分钟"], ["5", "5 分钟"], ["10", "10 分钟"]], "5"));
+      for (const [key, label, initial] of [["quotaCompact", "精简额度显示", false], ["quotaWarning", "余量不超过 10% 时提醒", true]]) {
+        dailyUiRow(quotaOptions, label, "", dailyUiSwitch(label, ctx.storage.get(key, initial) === true, enabled => {
+          ctx.storage.set(key, enabled); quota.sync();
+        }));
+      }
+      generalCard.appendChild(quotaOptions);
       dailyUiRow(generalCard, "本地项目分组", "按工作目录归类本机外部会话。拖动分组或项目可排序，不改动原目录。",
         dailyUiSwitch("本地项目分组", ctx.storage.get("projectIndex", false) === true, enabled => { ctx.storage.set("projectIndex", enabled); projects.sync(); }));
       void dailyUiProjectControl(generalCard);

@@ -40,3 +40,22 @@ test('只使用单一活动账号，退出登录或多个工作区重叠时清�
   assert.equal(current(account('acc-local')), '');
   assert.equal(current(account(null)), '');
 });
+
+
+test('刷新只请求活跃账号的主额度且卸载后停止', () => {
+  const account = { queryKey: ['accounts','optimized','first'], isActive: () => true };
+  const q = query(usage);
+  let fetches = 0, released = false, turn;
+  q.fetch = () => { fetches++; };
+  const cache = { findAll: () => [account], find: ({ queryKey, exact }) => {
+    assert.equal(queryKey[0], 'rate-limit-status'); assert.equal(queryKey.length, 1); assert.ok(exact); return q;
+  }, subscribe: () => () => { released = true; } };
+  const ctx = { storage: { get: (key, fallback) => key === 'quotaPanel' ? true : fallback }, on: (_, action) => { turn = action; } };
+  const doc = { querySelector: () => null, hidden: false };
+  const env = vm.createContext({ document: doc, findCodexQueryClient: () => ({ getQueryCache: () => cache }),
+    setInterval: () => 1, clearInterval() {} });
+  vm.runInContext(source, env);
+  const panel = env.dailyUiQuotaPanel(ctx); panel.sync();
+  turn(); turn(); assert.equal(fetches, 1);
+  panel.dispose(); assert.equal(released, true); turn(); assert.equal(fetches, 1);
+});
