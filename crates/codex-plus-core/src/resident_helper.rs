@@ -47,11 +47,13 @@ fn resident_slot() -> &'static Mutex<Option<ResidentHelper>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// 串行化 ensure：并发调用（多个管理器命令同时触发）时只让一个线程去 bind，
-/// 否则后到的线程会拿到 AddrInUse 并误报失败。
-fn ensure_lock() -> &'static Mutex<()> {
+/// 启停共用一把锁。换端口时从取走旧实例到新实例登记之间槽位为空，
+/// 此时退出必须等绑定（含重试）结束，否则停止返回后仍可能启动新实例。
+fn lock_lifecycle() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 fn lock_slot() -> std::sync::MutexGuard<'static, Option<ResidentHelper>> {
@@ -72,13 +74,12 @@ pub fn resident_helper_port() -> Option<u16> {
 /// 返回错误，由调用方决定是否降级（不在这里静默换端口，因为该端口已经写进
 /// `config.toml` 的 `base_url`）。
 pub fn ensure_resident_helper(port: u16) -> anyhow::Result<()> {
-    let _ensure_guard = ensure_lock()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let _guard = lock_lifecycle();
     if resident_helper_port() == Some(port) {
         return Ok(());
     }
-    if let Some(previous) = { lock_slot().take() } {
+    let previous = lock_slot().take();
+    if let Some(previous) = previous {
         stop_helper(previous, "replace");
     }
     let mut attempt = 0u32;
@@ -103,6 +104,7 @@ pub fn ensure_resident_helper(port: u16) -> anyhow::Result<()> {
 
 /// 停止常驻 helper。Codex++ 退出时调用；Codex 会话结束不应调用。
 pub fn stop_resident_helper() {
+    let _guard = lock_lifecycle();
     let helper = { lock_slot().take() };
     if let Some(helper) = helper {
         stop_helper(helper, "shutdown");
