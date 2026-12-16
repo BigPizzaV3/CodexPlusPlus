@@ -278,6 +278,35 @@ async fn native_auth_compatibility(home: &std::path::Path) {
     assert!(native_auth::same_account(
         &std::fs::read_to_string(home.join("auth.json")).unwrap(), &auth("native-b"),
     ));
+    // 同一家下的附加账号在改写为纯 API 后仍保持选择；不能复用已经删除的登录引用。
+    let secondary = RelayProfile {
+        id: "secondary-login".into(), name: "Account C".into(),
+        relay_mode: RelayMode::Official, auth_contents: auth("native-c"),
+        ..Default::default()
+    };
+    let add = || codex_plus_core::gateway::credentials::add_account(&store, "native-test-b", &secondary).unwrap();
+    add();
+    let slot = store.load().unwrap().provider("native-test-b").unwrap().relay.accounts[0].id.clone();
+    let reference = format!("native-test-b~{slot}");
+    native_auth::set_native_auth_selection(Some(&reference)).unwrap();
+    codex_plus_core::relay_config::apply_pure_api_config_to_home(
+        home, "http://127.0.0.1:9/v1", "synthetic-api-3",
+    ).unwrap();
+    let live = std::fs::read_to_string(home.join("auth.json")).unwrap();
+    assert!(native_auth::same_account(&live, &auth("native-c")));
+    let after = store.load().unwrap();
+    assert_eq!(after.providers.len(), 2, "不要为已保存的附加账号重复建备份");
+    assert!(native_auth::same_account(&after.credential("native-test-b").unwrap().auth_contents, &auth("native-b")));
+    let remove = || codex_plus_core::gateway::credentials::remove_account(&store, "native-test-b", &slot);
+    assert!(remove().is_err());
+    native_auth::set_native_auth_selection(Some("native-test-b")).unwrap();
+    remove().unwrap();
+    add();
+    assert!(store.load().unwrap().credential(&reference).is_none());
+    assert!(native_auth::set_native_auth_selection(Some(&reference)).is_err());
+    assert!(native_auth::same_account(
+        &std::fs::read_to_string(home.join("auth.json")).unwrap(), &auth("native-b"),
+    ));
     native_auth::set_native_auth_selection(None).unwrap();
     let live: Value = serde_json::from_slice(&std::fs::read(home.join("auth.json")).unwrap()).unwrap();
     assert!(live.get("tokens").is_none());
@@ -298,6 +327,82 @@ async fn native_auth_compatibility(home: &std::path::Path) {
     std::fs::remove_file(&store.path).unwrap();
     std::fs::remove_file(home.join("auth.json")).unwrap();
     std::fs::remove_file(home.join("config.toml")).unwrap();
+}
+
+// #3362：现场只知道请求体大小。用 Codex 的 Responses 经本地代理转网关，
+// 假上游读完两份请求才回第一份，确保两份确实同时在途。
+async fn concurrent_large_codex_requests(port: u16, gateway: &GatewaySettings) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let mut gateway = gateway.clone();
+    gateway.providers = providers(vec![relay(
+        "large",
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "sk-large",
+        RelayProtocol::Responses,
+        "glm-5.3",
+    )]);
+    save(&gateway);
+
+    let template = json!({
+        "model": "glm-5.3", "stream": false,
+        "input": [{"type":"message", "role":"user", "content":[{"type":"input_text", "text":""}]}]
+    });
+    let overhead = template.to_string().len();
+    let cases = [(525_411, "a"), (1_046_520, "b")];
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = |(size, marker): (usize, &'static str)| {
+        let mut body = template.clone();
+        body["input"][0]["content"][0]["text"] = Value::String(marker.repeat(size - overhead));
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert_eq!(bytes.len(), size);
+        let request = client
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .bearer_auth("chatgpt-access-token")
+            .header("session-id", format!("large-{size}"))
+            .header("content-type", "application/json")
+            .body(bytes);
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+            let reply: Value = response.json().await.unwrap();
+            assert_eq!(reply["id"], format!("resp_{marker}"));
+        }
+    };
+    let upstream = async {
+        let mut pending = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, body) = read_request(&mut stream).await;
+            assert!(head.starts_with("POST /v1/responses"));
+            let text = body["input"][0]["content"][0]["text"].as_str().unwrap();
+            let (size, marker) = cases
+                .into_iter()
+                .find(|(size, _)| *size == text.len() + overhead)
+                .expect("上游收到的正文长度不符");
+            assert!(text == marker.repeat(size - overhead), "大请求内容不符");
+            pending.push((stream, marker));
+        }
+        assert_ne!(pending[0].1, pending[1].1, "上游收到了重复请求");
+        for (mut stream, marker) in pending {
+            let body = json!({
+                "id": format!("resp_{marker}"), "object": "response", "status": "completed",
+                "model": "glm-5.3", "output": []
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(send(cases[0]), send(cases[1]), upstream);
+    })
+    .await
+    .expect("两份大请求未能同时到达上游并完成响应");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1283,6 +1388,8 @@ async fn gateway_end_to_end() {
         .expect("Codex 经网关的请求要记上游发出时刻");
     assert!(upstream_started >= codex_entries[0].started_at_ms, "{codex_entries:?}");
 
+    Box::pin(concurrent_large_codex_requests(port, &gateway)).await;
+
     // —— 8d2. #2783：Codex 的客户端标识（UA、originator、x-codex-*）经网关原样带给 Responses 上游，
     //         直接访问网关、以 ChatGPT 身份经本地代理转进网关两条路都一样 ——
     let codex_ua = "codex_cli_rs/0.165.0 (Windows 10.0.26100; x86_64) WindowsTerminal";
@@ -1866,7 +1973,31 @@ async fn gateway_end_to_end() {
     assert_eq!(post(port, path, token, &request("unrecognized-model")).await.0, 200);
     assert_eq!(generic_seen.lock().unwrap().last().unwrap().1["model"], "deepseek-v4-pro");
 
-    codex_plus_core::resident_helper::stop_resident_helper();
+    stop_during_helper_replacement(port);
+}
+
+fn stop_during_helper_replacement(old_port: u16) {
+    use codex_plus_core::resident_helper::{
+        ensure_resident_helper, resident_helper_port, stop_resident_helper,
+    };
+    use std::time::{Duration, Instant};
+
+    // 占住新端口，让换端口停在绑定重试阶段。旧实现会看到空槽就返回，
+    // 此时释放端口，尚在重试的 ensure 就能在 stop 返回后重新启动服务。
+    assert_eq!(resident_helper_port(), Some(old_port));
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let replacing = std::thread::spawn(move || ensure_resident_helper(port));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while resident_helper_port() == Some(old_port) {
+        assert!(Instant::now() < deadline, "未进入换端口阶段");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop_resident_helper();
+    drop(occupied);
+    let result = replacing.join().unwrap();
+    assert_eq!(resident_helper_port(), None, "停止返回后 helper 又启动了");
+    assert!(result.is_err(), "换端口时应仍被占用");
 }
 
 /// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。

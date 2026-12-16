@@ -100,7 +100,12 @@ pub fn add_account(
                 !relay.accounts.iter().any(|account| account.id == candidate)
             })
             .unwrap_or_default();
-        let id = format!("account-{number}");
+        // ChatGPT 的附加账号可被直连配置和原生登录引用。删除后再添加不得复用旧引用。
+        let id = if kind == "chatgpt" {
+            format!("account-{}", uuid::Uuid::new_v4().simple())
+        } else {
+            format!("account-{number}")
+        };
         relay.accounts.push(RelayAccount {
             id: id.clone(),
             name: login.name.clone(),
@@ -124,6 +129,27 @@ pub fn add_account(
     Ok(message)
 }
 
+fn ensure_login_not_displaced(
+    relay: &RelayProfile,
+    credential_id: &str,
+    settings: &crate::settings::BackendSettings,
+) -> anyhow::Result<()> {
+    let primary = is_primary_credential(credential_id);
+    let affected = |reference: &str| {
+        if reference == relay.id { return primary; }
+        let Some((provider, slot)) = crate::gateway::store::split_credential_ref(reference) else { return false };
+        provider == relay.id && if primary {
+            relay.accounts.first().is_some_and(|next| next.id == slot)
+        } else { slot == credential_id }
+    };
+    if crate::native_auth::selection_account_ref(settings).is_some_and(affected)
+        || settings.relay_profiles.iter().any(|p| affected(p.official_account_ref.trim()))
+    {
+        bail!("移除此账号会改变正在使用的登录身份，请先切换 Codex 登录身份或解除供应商账号绑定");
+    }
+    Ok(())
+}
+
 /// 从一家里移除一个账号。`credential_id` 是凭据 id（第一个账号是 `primary` / `official`）。
 /// 只剩一个账号时不能移除（要不用了就删掉这家）。移除第一个账号时下一个账号顶上来。
 pub fn remove_account(
@@ -131,6 +157,11 @@ pub fn remove_account(
     provider_id: &str,
     credential_id: &str,
 ) -> anyhow::Result<GatewaySettings> {
+    // 与原生登录选择串行，避免确认到写入之间发生账号替换。测试用的独立 store 不读默认设置。
+    let is_native_store = store.path == GatewayStore::default_path()
+        && store.load()?.provider(provider_id).is_some_and(|p| login_kind(&p.relay).as_deref() == Some("chatgpt"));
+    let _guard = is_native_store.then(crate::official_login::native_auth_selection_write_guard).transpose()?;
+    let settings = is_native_store.then(|| crate::settings::SettingsStore::default().load()).transpose()?;
     let (gateway, forgotten) = store.update(|gateway| {
         let Some(provider) = gateway
             .providers
@@ -142,12 +173,21 @@ pub fn remove_account(
         if provider.relay.accounts.is_empty() {
             bail!("这家只有一个账号；不用了请直接删除这家供应商");
         }
+        if let Some(settings) = &settings {
+            ensure_login_not_displaced(&provider.relay, credential_id, settings)?;
+        }
         let primary = is_primary_credential(credential_id);
         let forgotten = if primary {
             if crate::official_login::is_lent_to_codex(&provider.relay) {
                 bail!("这个账号正借给 Codex 登录，先在 Codex 里换掉它再移除");
             }
             let next = provider.relay.accounts.remove(0);
+            if login_kind(&provider.relay).as_deref() == Some("chatgpt") {
+                let baseline = provider.extra.remove(&crate::native_auth::projection_key(&next.id));
+                let key = crate::native_auth::projection_key("");
+                provider.extra.remove(&key);
+                if let Some(baseline) = baseline { provider.extra.insert(key, baseline); }
+            }
             provider.relay.auth_contents = next.auth_contents;
             // 顶上来的账号换成第一个账号的凭据 id，它的设置跟着走；被移除的第一个账号的设置不留。
             let primary_id = primary_credential_id(&provider.relay);
@@ -177,6 +217,7 @@ pub fn remove_account(
                 bail!("这个账号已经不在了，刷新后再试");
             };
             provider.relay.accounts.remove(position);
+            provider.extra.remove(&crate::native_auth::projection_key(credential_id));
             provider.credentials.settings.remove(credential_id);
             provider.credentials.order.retain(|id| id != credential_id);
             vec![credential_id.to_string()]
@@ -421,4 +462,30 @@ pub fn views(provider: &GatewayProvider) -> Vec<CredentialView> {
 /// 这家实际用的分法（界面显示用）。
 pub fn rotation(provider: &GatewayProvider, gateway: &GatewaySettings) -> CredentialRotation {
     provider.credentials.rotation_or(gateway.key_policy.mode)
+}
+
+#[cfg(test)]
+mod native_login_reference_tests {
+    use super::*;
+    use crate::settings::{BackendSettings, NativeAuthSelection};
+
+    #[test]
+    fn removing_a_login_cannot_silently_retarget_a_saved_selection() {
+        let relay = RelayProfile {
+            id: "pool".into(),
+            accounts: ["second", "third"].into_iter().map(|id| RelayAccount {
+                id: id.into(), name: id.into(), auth_contents: String::new(),
+            }).collect(),
+            ..Default::default()
+        };
+        let mut settings = BackendSettings::default();
+        settings.native_auth_selection = Some(NativeAuthSelection::Account {account_ref: "pool~second".into()});
+        assert!(ensure_login_not_displaced(&relay, "second", &settings).is_err());
+        assert!(ensure_login_not_displaced(&relay, key_pool::OFFICIAL_KEY_ID, &settings).is_err());
+        assert!(ensure_login_not_displaced(&relay, "third", &settings).is_ok());
+        settings.native_auth_selection = None;
+        settings.relay_profiles = vec![RelayProfile { official_account_ref: "pool".into(), ..Default::default() }];
+        assert!(ensure_login_not_displaced(&relay, key_pool::OFFICIAL_KEY_ID, &settings).is_err());
+        assert!(ensure_login_not_displaced(&relay, "second", &settings).is_ok());
+    }
 }

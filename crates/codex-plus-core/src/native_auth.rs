@@ -159,6 +159,21 @@ fn auth_object(contents: &str) -> anyhow::Result<serde_json::Map<String, Value>>
         .context("auth.json 必须是 JSON 对象")
 }
 
+// 每个已登录账号单独记录最后一次写给 Codex 的凭据代次，首账号沿用旧键。
+pub(crate) fn projection_key(slot: &str) -> String {
+    if slot.is_empty() { NATIVE_GENERATION.into() } else { format!("{NATIVE_GENERATION}~{slot}") }
+}
+
+fn projection_slot(gateway: &crate::gateway::store::GatewaySettings, reference: &str) -> Option<(usize, String)> {
+    // 与 GatewaySettings::credential 一致：完整供应商 ID 优先，随后才解析多账号引用。
+    if let Some(i) = gateway.providers.iter().position(|provider| provider.relay.id == reference) {
+        return Some((i, String::new()));
+    }
+    let (id, slot) = crate::gateway::store::split_credential_ref(reference)?;
+    let i = gateway.providers.iter().position(|p| p.relay.id == id && p.relay.account_auth(slot).is_some())?;
+    Some((i, slot.to_owned()))
+}
+
 fn preserve_auth(
     store: &GatewayStore,
     settings: &BackendSettings,
@@ -170,39 +185,37 @@ fn preserve_auth(
     let generation = credential_generation(live)?;
     let (_, account_ref) = store.update(|gateway| {
         let selected = selection_account_ref(settings);
-        let existing = gateway
-            .providers
-            .iter()
-            .position(|provider| {
-                selected == Some(provider.relay.id.as_str())
-                    && same_account(&provider.relay.auth_contents, live)
-            })
-            .or_else(|| {
-                gateway.providers.iter().position(|provider| {
-                    same_credential_generation(&provider.relay.auth_contents, live)
-                })
-            });
-        if let Some(index) = existing {
+        let existing = selected.and_then(|reference| projection_slot(gateway, reference))
+            .filter(|(i, slot)| gateway.providers[*i].relay.account_auth(slot)
+                .is_some_and(|stored| same_account(stored, live)))
+            .or_else(|| gateway.providers.iter().enumerate().find_map(|(i, provider)| {
+                if same_credential_generation(&provider.relay.auth_contents, live) {
+                    return Some((i, String::new()));
+                }
+                provider.relay.accounts.iter().find(|item| !item.id.is_empty()
+                    && same_credential_generation(&item.auth_contents, live))
+                    .map(|item| (i, item.id.clone()))
+            }));
+        if let Some((index, slot)) = existing {
             let provider = &mut gateway.providers[index];
-            let current = credential_generation(&provider.relay.auth_contents)?;
-            let baseline = provider
-                .extra
-                .get(NATIVE_GENERATION)
-                .and_then(Value::as_str);
+            let reference = if slot.is_empty() { provider.relay.id.clone() } else {
+                format!("{}~{slot}", provider.relay.id)
+            };
+            let stored = provider.relay.account_auth(&slot).context("所选 ChatGPT 账号已被删除")?;
+            let current = credential_generation(stored)?;
+            let key = projection_key(&slot);
+            let baseline = provider.extra.get(&key).and_then(Value::as_str);
             // A completed gateway rotation must not be replaced by its old native projection.
             if current != generation && baseline == Some(generation.as_str()) {
-                return Ok(Some(provider.relay.id.clone()));
+                return Ok(Some(reference));
             }
             if current != generation && baseline.is_some_and(|baseline| baseline != current) {
                 anyhow::bail!("原生登录与保存凭据同时更新，已停止切换以保留两边的新凭据");
             }
-            provider.relay.auth_contents =
-                merge_selected_auth(&provider.relay.auth_contents, Some(live))?;
-            provider.extra.insert(
-                NATIVE_GENERATION.to_string(),
-                Value::String(generation.clone()),
-            );
-            return Ok(Some(provider.relay.id.clone()));
+            let merged = merge_selected_auth(stored, Some(live))?;
+            anyhow::ensure!(provider.relay.set_account_auth(&slot, merged), "所选 ChatGPT 账号已被删除");
+            provider.extra.insert(key, Value::String(generation.clone()));
+            return Ok(Some(reference));
         }
         // A preserved native session remains a backup, not a separately rotating gateway login.
         let mut stored_auth = auth_object(live)?;
@@ -444,17 +457,13 @@ pub fn sync_direct_provider_login_declaration(home: &Path) -> anyhow::Result<boo
 fn remember_projection(store: &GatewayStore, account_ref: &str, auth: &str) -> anyhow::Result<()> {
     let generation = credential_generation(auth)?;
     store.update(|gateway| {
-        let provider = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == account_ref)
-            .context("所选 ChatGPT 账号已被删除")?;
-        if !same_credential_generation(&provider.relay.auth_contents, auth) {
+        let (i, slot) = projection_slot(gateway, account_ref).context("所选 ChatGPT 账号已被删除")?;
+        let provider = &mut gateway.providers[i];
+        let current = provider.relay.account_auth(&slot).context("所选 ChatGPT 账号已被删除")?;
+        if !same_credential_generation(current, auth) {
             anyhow::bail!("所选 ChatGPT 凭据已更新，请重试");
         }
-        provider
-            .extra
-            .insert(NATIVE_GENERATION.to_string(), Value::String(generation));
+        provider.extra.insert(projection_key(&slot), Value::String(generation));
         Ok(())
     })?;
     Ok(())
@@ -523,21 +532,8 @@ fn persist_gateway_rotation_with(
     if account_ref.is_empty() || !same_account(expected_auth, updated_auth) {
         return Ok(false);
     }
-    let (_, written) = store.update(|gateway| {
-        let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == account_ref)
-        else {
-            return Ok(false);
-        };
-        if !same_credential_generation(&provider.relay.auth_contents, expected_auth) {
-            return Ok(false);
-        }
-        provider.relay.auth_contents = updated_auth.to_string();
-        Ok(true)
-    })?;
-    Ok(written)
+    // 复用网关对主账号与附加账号相同的原子代次检查。
+    crate::official_login::persist_gateway_login(store, account_ref, expected_auth, updated_auth)
 }
 
 /// Return whether a refreshed login may be projected into the native auth store.
@@ -721,6 +717,44 @@ mod tests {
             &incomplete("alice@example.test"),
             &incomplete("alice@example.test")
         ));
+    }
+
+    #[test]
+    fn secondary_native_account_keeps_its_own_projection_and_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let first = auth("first", 0);
+        let second = auth("second", 0);
+        let mut settings = BackendSettings::default();
+        let primary = preserve_auth(&store, &settings, &first).unwrap().unwrap();
+        let reference = format!("{primary}~account-2");
+        store.update(|gateway| {
+            let provider = &mut gateway.providers[0];
+            provider.source = "login:chatgpt".into();
+            provider.relay.accounts.push(crate::settings::RelayAccount {
+                id: "account-2".into(), name: "Second".into(), auth_contents: second.clone(),
+            });
+            Ok(())
+        }).unwrap();
+        let saved = store.load().unwrap();
+        let baseline = saved.providers[0].extra[NATIVE_GENERATION].clone();
+        assert!(remember_projection(&store, &reference, &first).is_err());
+        remember_projection(&store, &reference, &second).unwrap();
+        settings.native_auth_selection = Some(NativeAuthSelection::Account { account_ref: reference.clone() });
+        assert!(persist_gateway_rotation_with(&store, &reference, &second, &auth("second", 1)).unwrap());
+        assert!(!persist_gateway_rotation_with(&store, &reference, &second, &auth("second", 2)).unwrap());
+        assert_eq!(preserve_auth(&store, &settings, &second).unwrap(), Some(reference.clone()));
+        let saved = store.load().unwrap();
+        assert_eq!(saved.providers.len(), 1);
+        assert!(same_credential_generation(&saved.credential(&reference).unwrap().auth_contents, &auth("second", 1)));
+        assert!(same_credential_generation(&saved.credential(&primary).unwrap().auth_contents, &first));
+        assert_eq!(saved.providers[0].extra[NATIVE_GENERATION], baseline);
+        assert!(remember_projection(&store, &format!("{primary}~removed"), &first).is_err());
+        remember_projection(&store, &reference, &auth("second", 1)).unwrap();
+        assert_eq!(preserve_auth(&store, &settings, &auth("second", 2)).unwrap(), Some(reference.clone()));
+        let saved = store.load().unwrap();
+        assert!(same_credential_generation(&saved.credential(&reference).unwrap().auth_contents, &auth("second", 2)));
+        assert_eq!(saved.providers[0].extra[NATIVE_GENERATION], baseline);
     }
 
     #[test]
