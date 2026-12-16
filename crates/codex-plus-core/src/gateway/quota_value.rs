@@ -69,6 +69,8 @@ pub struct WindowQuotaValue {
 pub struct QuotaValueSummary {
     pub provider_id: String,
     pub windows: Vec<WindowQuotaValue>,
+    /// 含本机成功请求的相邻采样区间，按窗口、起点和终点匹配，不传递请求内容。
+    pub local_intervals: Vec<(Option<u64>, u64, u64)>,
 }
 
 /// 主流订阅模型官方 API 基准价兜底表（每百万 token，美元：input, cached_input, output）。
@@ -239,6 +241,7 @@ pub fn estimate(
     window_keys.dedup();
 
     let mut windows = Vec::new();
+    let mut local_intervals = Vec::new();
     for window_minutes in window_keys {
         let mut points: Vec<&QuotaObservation> = all_points
             .iter()
@@ -336,6 +339,10 @@ pub fn estimate(
                 pending = LocalSpend::default();
                 continue;
             }
+            // 不依赖模型单价。其他设备引起的上升仍显示在实测曲线上，但不应算作本机速率。
+            if index > 0 {
+                local_intervals.push((window_minutes, samples[index - 1].observed_at_ms, samples[index].observed_at_ms));
+            }
             // 供应商常按整数百分比计量。连续使用期间先累计费用，待读数变化后一起结算。
             pending.add(spend);
             if delta > 0.0 {
@@ -417,6 +424,7 @@ pub fn estimate(
     QuotaValueSummary {
         provider_id: provider.relay.id.clone(),
         windows,
+        local_intervals,
     }
 }
 
@@ -566,6 +574,11 @@ mod tests {
         }
         let summary = estimate(&provider, None, &observations, &logs, None);
         let w = &summary.windows[0];
+        assert_eq!(summary.local_intervals, vec![
+            (Some(10_080), 10_000_000, 11_000_000),
+            (Some(10_080), 12_000_000, 13_000_000),
+            (Some(10_080), 13_000_000, 14_000_000),
+        ]);
         assert_eq!(w.request_count, 5);
         assert_eq!(w.delta_percent, 10.0);
         assert_eq!(w.equivalent_full_usd, 50.0);

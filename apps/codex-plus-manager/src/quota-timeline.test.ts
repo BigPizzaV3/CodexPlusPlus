@@ -206,3 +206,20 @@ test("the five-hour band uses real bounds for a fixed or rolling window", () => 
   assert.equal(quotaShortWindowBand(rolling, 300, end), undefined);
   assert.equal(quotaShortWindowBand({ ...cycle, current: undefined }, 300, now), undefined);
 });
+
+
+test("跨设备的额度跳变仍显示，推算只采用后续有本机请求的区间", () => {
+  const now = 180_000_000, minute = 60_000;
+  const points = [5, 10, 70, 75, 80].map((usedPercent, i) => ({
+    windowMinutes: 300, observedAtMs: now - (4 - i) * 15 * minute, usedPercent, resetsAtMs: now + 120 * minute,
+  }));
+  const quota = { updatedAtMs: now, windows: [points[4]] };
+  const interval = (i: number): [number, number, number] => [300, points[i - 1].observedAtMs, points[i].observedAtMs];
+  const local = quotaTrend(points, 300, now, quota, 600, [interval(1), interval(3), interval(4)]);
+  assert.equal(local.segments[0].length, 5);
+  assert.equal(local.forecast?.perHour, 20);
+  assert.equal(local.forecast?.endAt, now + 60 * minute);
+  for (const evidence of [[], [interval(3)], [interval(3), [10080, ...interval(4).slice(1)] as [number, number, number]]]) {
+    assert.equal(quotaTrend(points, 300, now, quota, 600, evidence).reason, "unattributed");
+  }
+});

@@ -87,20 +87,21 @@ type WindowQuotaValue = {
 type QuotaValueSummary = {
   providerId: string;
   windows: WindowQuotaValue[];
+  localIntervals: [number | null, number, number][];
 };
 
-function useQuotaValue(entry: GatewayPoolEntry): WindowQuotaValue[] {
-  const [loaded, setLoaded] = useState<{ id: string; data: WindowQuotaValue[] }>();
+function useQuotaValue(entry: GatewayPoolEntry) {
+  const [loaded, setLoaded] = useState<{ id: string; at?: number; data: QuotaValueSummary }>();
   useEffect(() => {
     let active = true;
     const id = entry.id;
     invoke<QuotaValueSummary>("load_gateway_quota_value", { id }).then(
-      summary => { if (active) setLoaded({ id, data: summary?.windows ?? [] }); },
-      () => { if (active) setLoaded({ id, data: [] }); },
+      summary => { if (active && summary?.providerId === id) setLoaded({ id, at: entry.quota?.updatedAtMs, data: summary }); },
+      () => { if (active) setLoaded(undefined); },
     );
     return () => { active = false; };
   }, [entry.id, entry.quota?.updatedAtMs]);
-  return loaded?.id === entry.id ? loaded.data : [];
+  return loaded?.id === entry.id && loaded.at === entry.quota?.updatedAtMs ? loaded.data : undefined;
 }
 
 function formatUsd(value: number): string {
@@ -112,7 +113,7 @@ function QuotaCard({ entry, now, busy, refresh }: {
 }) {
   const quota = entry.quota;
   const state = useQuotaHistory(entry);
-  const values = useQuotaValue(entry);
+  const estimate = useQuotaValue(entry);
   const history = state?.data ?? [];
   const windows = new Map<number | null, QuotaWindow>();
   for (const point of [...history].sort((a, b) => a.observedAtMs - b.observedAtMs)) windows.set(point.windowMinutes, point);
@@ -126,11 +127,11 @@ function QuotaCard({ entry, now, busy, refresh }: {
     </div>
     {state?.data === null && <p className="gw-quota-card-note">{t("无法读取本地额度历史")}</p>}
     {!windows.size && <p className="gw-quota-card-note">{state ? t("等待首次额度采样") : t("读取中…")}</p>}
-    {windows.size > 0 && <QuotaChart entry={entry} windows={[...windows.values()]} history={history} values={values} now={now} />}
+    {windows.size > 0 && <QuotaChart entry={entry} windows={[...windows.values()]} history={history} values={estimate?.windows ?? []} localIntervals={estimate?.localIntervals ?? []} now={now} />}
   </article>;
 }
 
-function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; values: WindowQuotaValue[]; now: number }) {
+function QuotaChart({ entry, history, windows, values, localIntervals, now }: { localIntervals?: QuotaValueSummary["localIntervals"]; entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; values: WindowQuotaValue[]; now: number }) {
   const [selected, setSelected] = useState<number | "all">("all");
   const [page, setPage] = useState<"trend" | "calendar">("trend");
   const [showRecent, setShowRecent] = useState(false);
@@ -149,7 +150,7 @@ function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPo
       name: windowName(window),
       last: cycle.points.at(-1),
       fresh: Boolean(quota && current && quotaPercentLeft(quota, current, now, age) !== null),
-      trend: quotaTrend(cycle.points, minutes, now, quota, age),
+      trend: quotaTrend(cycle.points, minutes, now, quota, age, localIntervals),
       pace: quotaPace(quota, minutes, now, age),
     };
   });
@@ -345,6 +346,7 @@ function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPo
           : forecast.reachesReset ? tf("重置时预计剩余 {0}%", [percent(forecast.endLeft)])
             : tf("短期推算：{0} 剩余 {1}%", [quotaDate(forecast.endAt), percent(forecast.endLeft)]))
           : !last ? t("等待首次额度采样") : reason === "stale" ? t("最近读数已过期，暂不预测")
+            : reason === "unattributed" ? t("本机消耗样本不足，暂不预测")
             : reason === "flat" ? t("消耗变化太小，暂不预测") : reason === "exhausted" ? t("最近实测已用完")
               : tf("已记录 {0} 个样本，暂不预测", [cycle.points.length]);
         return <div className="gw-quota-curve-reading" data-series={key} data-tone={tone} key={key}>

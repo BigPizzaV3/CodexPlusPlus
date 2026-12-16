@@ -37,7 +37,7 @@ export function quotaPace(quota: ProviderQuota | null | undefined, minutes: numb
   return window.usedPercent - (1 - left / length) * 100;
 }
 
-export function quotaTrend(history: QuotaObservation[], minutes: number | null, now: number, quota?: ProviderQuota | null, maxAgeSeconds = 600) {
+export function quotaTrend(history: QuotaObservation[], minutes: number | null, now: number, quota?: ProviderQuota | null, maxAgeSeconds = 600, localIntervals?: readonly [number | null, number, number][]) {
   const hours = windowHours(minutes);
   const horizon = Math.min(35 * 24, Math.max(24, hours * 2)) * HOUR;
   const gapLimit = Math.min(18, Math.max(.75, hours / 12)) * HOUR;
@@ -57,13 +57,25 @@ export function quotaTrend(history: QuotaObservation[], minutes: number | null, 
   const recent = segments.at(-1) ?? [];
   const current = quota?.windows.find(item => item.windowMinutes === minutes);
   const reset = last?.resetsAtMs;
-  const noForecast = (reason: "insufficient" | "stale" | "flat" | "exhausted") => ({ segments, last, forecast: undefined, reason });
+  const noForecast = (reason: "insufficient" | "stale" | "flat" | "exhausted" | "unattributed") => ({ segments, last, forecast: undefined, reason });
   if (!last || reset == null || !quota || !current || current.resetsAtMs !== reset) return noForecast("insufficient");
   if (!quotaWindowFresh(quota, current, now, maxAgeSeconds)
       || (now - last.observedAtMs) > Math.max(maxAgeSeconds * 1000, gapLimit / 2)
       || Math.abs(current.usedPercent - last.usedPercent) > .1) return noForecast("stale");
   if (last.usedPercent >= 100) return noForecast("exhausted");
   const cohort = recent.filter(point => last.observedAtMs - point.observedAtMs <= Math.min(120, hours / 2) * HOUR);
+  // 排除无本机请求的消耗跳变，保留账号实测值，只使用跳变后连续的样本推算。
+  if (localIntervals) {
+    const starts = new Map(localIntervals.filter(([window]) => window === minutes).map(([, from, to]) => [to, from]));
+    for (let index = cohort.length - 1; index > 0; index--) {
+      const point = cohort[index], previous = cohort[index - 1];
+      if (point.usedPercent > previous.usedPercent && starts.get(point.observedAtMs) !== previous.observedAtMs) {
+        cohort.splice(0, index);
+        if (cohort.length < 3) return noForecast("unattributed");
+        break;
+      }
+    }
+  }
   const first = cohort[0];
   const span = first ? last.observedAtMs - first.observedAtMs : 0;
   if (cohort.length < 3 || span < Math.min(4, Math.max(.25, hours / 15)) * HOUR) return noForecast("insufficient");
