@@ -746,7 +746,7 @@ pub fn build_model_catalog_json(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false, None)
+    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false, None, false)
 }
 
 /// 使用指定模板（或内置 bundled 模板）构建 catalog。
@@ -756,7 +756,7 @@ pub fn build_model_catalog_json_with_template(
     fallback_window: Option<u64>,
     template: Option<&Value>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, template, None, false, None)
+    build_model_catalog_json_with_capabilities(entries, fallback_window, template, None, false, None, false)
 }
 
 /// 使用显式 provider capability 构建 catalog。
@@ -774,6 +774,7 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
     use_responses_lite_override: Option<bool>,
     deepseek_metadata: bool,
     provider_multi_agent: Option<&str>,
+    chat_completions: bool,
 ) -> String {
     let models: Vec<Value> = entries
         .iter()
@@ -788,6 +789,12 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                     .map(|template| (template, false))
                     .unwrap_or_else(|| model_template_entry(&entry.slug))
             };
+            // 原生缓存的 code_mode_only 会让 CLI 只发自定义 exec，Chat 转换上游拿不到
+            // exec_command / write_stdin（#3776）。只清除借来的限制，后续用户覆写仍优先。
+            // null 也供网关二次套用同名模板时识别，不能只在这里 remove。
+            if chat_completions && model["tool_mode"] == "code_mode_only" {
+                model["tool_mode"] = Value::Null;
+            }
             let metadata_window = model.get("context_window").and_then(Value::as_u64);
             let context_window = entry
                 .suffix_window

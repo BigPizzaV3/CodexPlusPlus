@@ -50,6 +50,20 @@ fn vendor_metadata_map(vendor_json: &str, map: &mut BTreeMap<String, serde_json:
     }
 }
 
+struct CodexHomeGuard(std::ffi::OsString);
+impl CodexHomeGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", path) };
+        Self(previous.unwrap_or_default())
+    }
+}
+impl Drop for CodexHomeGuard {
+    fn drop(&mut self) {
+        unsafe { std::env::set_var("CODEX_HOME", &self.0) };
+    }
+}
+
 fn codex_bin() -> PathBuf {
     std::env::var_os("CODEX_E2E_CODEX_BIN")
         .map(PathBuf::from)
@@ -199,20 +213,6 @@ base_url = "https://relay.example.test/v1"
 fn e2e_runtime_cache_base_composes_with_compat_overlay() {
     // CODEX_HOME 是进程级环境变量，与其它测试模块串行。
     let _state = crate::common::global_state_lock();
-    struct CodexHomeGuard(std::ffi::OsString);
-    impl CodexHomeGuard {
-        fn set(path: &std::path::Path) -> Self {
-            let previous = std::env::var_os("CODEX_HOME");
-            unsafe { std::env::set_var("CODEX_HOME", path) };
-            Self(previous.unwrap_or_default())
-        }
-    }
-    impl Drop for CodexHomeGuard {
-        fn drop(&mut self) {
-            unsafe { std::env::set_var("CODEX_HOME", &self.0) };
-        }
-    }
-
     let apply_profile = |home: &std::path::Path, model_list: &str| {
         let model_slug = model_list.lines().next().unwrap_or("").to_string();
         let profile = RelayProfile {
@@ -347,4 +347,79 @@ base_url = "https://relay.example.test/v1"
     );
     assert!(text.contains("gpt-5.6"), "codex 输出应包含 gpt-5.6 系模型");
     println!("[E2E] 真实 codex 解析组合 catalog OK");
+}
+
+/// 真实 CLI 只连接本机 Mock，收第一份请求后立即返回 400，不产生或执行任何工具调用。
+#[tokio::test]
+#[ignore = "需显式指定带 Astra/Sol 目录的 Codex CLI"]
+async fn e2e_chat_catalog_exposes_shell_and_summary_in_real_codex() {
+    use serde_json::{Value, json};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path}};
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let bin = codex_bin();
+    let (ok, output) = run_codex_debug_models(&bin, home);
+    assert!(ok, "CLI 无法读取内置目录");
+    let native: Value = serde_json::from_str(output.split("--- stderr ---").next().unwrap()
+        .trim_start_matches("--- stdout ---").trim()).unwrap();
+    let native_models = native["models"].as_array().unwrap();
+    let models = ["gpt-6.3-astra", "gpt-6.2-sol"];
+    for slug in models {
+        assert!(native_models.iter().any(|m| m["slug"] == slug && m["tool_mode"] == "code_mode_only"),
+            "该版本 CLI 不含复现所需的 {slug} 模板");
+    }
+    std::fs::write(home.join("models_cache.json"), native.to_string()).unwrap();
+    let _guard = CodexHomeGuard::set(home);
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error":{"message":"offline fixture finished"}})))
+        .mount(&server).await;
+    let mut gateway = codex_plus_core::gateway::store::GatewaySettings::default();
+    let relay = RelayProfile {
+        id: "fixture".into(), name: "Fixture".into(), model: models[0].into(),
+        model_list: models.join("\n"), relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::ChatCompletions,
+        model_metadata: json!({
+            "gpt-6.3-astra": {"supports_reasoning_summaries":true,"default_reasoning_summary":"auto"},
+            "gpt-6.2-sol": {"supports_reasoning_summary_parameter":true,"default_reasoning_summary":"auto"}
+        }).to_string(),
+        ..Default::default()
+    };
+    gateway.providers.push(codex_plus_core::gateway::store::GatewayProvider::new(relay, "custom"));
+    let binding = codex_plus_core::gateway::store::AgentBinding {
+        model: models[0].into(), token: "local-fixture".into(), ..Default::default()
+    };
+    let profile = codex_plus_core::gateway::apply::codex_gateway_profile(&gateway, &binding, server.address().port(), false).unwrap();
+    apply_relay_profile_to_home_with_switch_rules(home, &profile, "").unwrap();
+    let doc: toml::Value = std::fs::read_to_string(home.join("config.toml")).unwrap().parse().unwrap();
+    let catalog = home.join(doc["model_catalog_json"].as_str().unwrap());
+    let catalog: Value = serde_json::from_slice(&std::fs::read(&catalog).unwrap()).unwrap();
+    // 只改测试上游，实际使用生成目录里的声明，不拼装 tools。
+    for slug in models {
+        let generated = catalog["models"].as_array().unwrap().iter().find(|m| m["slug"] == slug).unwrap();
+        assert_eq!(generated["default_reasoning_summary"], "auto");
+        let cfg = format!("model = {slug:?}\nmodel_provider = 'fixture'\nmodel_catalog_json = 'selected.json'\nmodel_reasoning_summary = 'auto'\ncheck_for_update_on_startup = false\n[analytics]\nenabled = false\n[features]\nunified_exec = true\nshell_tool = true\n[model_providers.fixture]\nname = 'Fixture'\nbase_url = '{}/v1'\nenv_key = 'LOCAL_TEST_ONLY'\nwire_api = 'responses'\nsupports_websockets = false\nrequest_max_retries = 0\nstream_max_retries = 0\n",server.uri());
+        std::fs::write(home.join("selected.json"), json!({"models":[generated]}).to_string()).unwrap();
+        std::fs::write(home.join("config.toml"), cfg).unwrap();
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.env_clear();
+        for name in ["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(name) { cmd.env(name, value); }
+        }
+        cmd.current_dir(home).stdin(std::process::Stdio::null())
+            .env("HOME",home).env("USERPROFILE",home).env("CFFIXED_USER_HOME",home)
+            .env("CODEX_HOME",home).env("LOCAL_TEST_ONLY","offline-fixture")
+            .env("NO_PROXY","127.0.0.1,localhost").env("HTTPS_PROXY","http://127.0.0.1:1")
+            .args(["exec","--ephemeral","--skip-git-repo-check","--json","--sandbox","read-only","Reply only OK. Do not use tools."])
+            .kill_on_drop(true);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await.expect("本地 CLI 请求超时").unwrap();
+        assert!(!result.status.success(), "本地模拟端应拒绝生成");
+        let requests = server.received_requests().await.unwrap();
+        let request = requests.iter().rev().filter_map(|r|r.body_json::<Value>().ok()).find(|r|r["model"]==slug).expect("未收到 CLI 请求");
+        assert_eq!(request["reasoning"]["summary"], "auto", "{slug}");
+        let converted = codex_plus_core::protocol_proxy::responses_to_chat_completions(request).unwrap();
+        let names: Vec<_> = converted["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(names.contains(&"exec_command") && names.contains(&"write_stdin"), "{slug}: {names:?}");
+    }
 }

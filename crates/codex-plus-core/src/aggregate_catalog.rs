@@ -1159,6 +1159,7 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
         Some(false),
         false,
         provider_multi_agent,
+        profile.protocol == crate::settings::RelayProtocol::ChatCompletions,
     );
     let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
     // 官方池成员同步的是模型 ID，不一定有同版本的本机目录。只补已知型号的

@@ -200,6 +200,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
     const reasons = [];
     if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
     if (profile.protocol !== "responses") reasons.push("协议转换");
     if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
     if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");

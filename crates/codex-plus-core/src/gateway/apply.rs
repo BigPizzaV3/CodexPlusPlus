@@ -778,6 +778,7 @@ fn codex_model_metadata(
                 fields.insert("service_tiers".into(), json!([]));
                 fields.insert("additional_speed_tiers".into(), json!([]));
             }
+            narrow_chat_tools(&mut fields, &member_fields);
             // 组里轮到不收图的那家就会失败：图片能力取各成员的交集。
             narrow_image_capability(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
@@ -854,6 +855,7 @@ fn codex_model_metadata(
                 .map(|(relay, _)| relay.id.as_str())
                 .collect::<std::collections::HashSet<_>>()
                 .len();
+            narrow_chat_tools(&mut fields, &member_fields);
             narrow_image_capability(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
             let all_support_fast = !members.is_empty()
@@ -960,6 +962,7 @@ fn codex_model_metadata(
                     })
                     .map(|entry| catalog_ui_fields(&entry))
                     .collect();
+                narrow_chat_tools(&mut fields, &member_fields);
                 narrow_image_capability(&mut fields, &member_fields);
                 narrow_multi_agent_version(
                     &mut fields,
@@ -1231,6 +1234,12 @@ fn member_catalog_entry_from_profile(
     Some(entry)
 }
 
+fn narrow_chat_tools(fields: &mut Map<String, Value>, members: &[Map<String, Value>]) {
+    if members.iter().any(|m| m.get("tool_mode").is_some_and(Value::is_null)) {
+        fields.insert("tool_mode".into(), Value::Null);
+    }
+}
+
 /// 目录条目里选择器要用的字段；整条（含基础指令等大字段）不进设置文件。
 fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
     let mut fields = Map::new();
@@ -1255,6 +1264,27 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
     ] {
         if let Some(value) = entry.get(key).filter(|value| !value.is_null()) {
             fields.insert(key.to_string(), value.clone());
+        }
+    }
+    // 只透传解除 code_mode_only 的明确标记，不能把借来的官方 exec 限制带到混合路由。
+    if entry.get("tool_mode").is_some_and(Value::is_null) {
+        fields.insert("tool_mode".into(), Value::Null);
+    }
+    // 新版 Codex 按 parameter 标记判断是否发送摘要，旧版仍读 summaries。
+    // 优先保留显式的新版布尔值（含 false），仅在缺失时兼容旧目录（#3792）。
+    let parameter = "supports_reasoning_summary_parameter";
+    let default = "default_reasoning_summary";
+    if entry["codex_plus_reasoning_parameters"] == "omit" {
+        fields.insert(parameter.into(), json!(false));
+        fields.insert(default.into(), json!("none"));
+    } else {
+        if let Some(supported) = entry[parameter].as_bool()
+            .or_else(|| entry["supports_reasoning_summaries"].as_bool())
+        {
+            fields.insert(parameter.into(), json!(supported));
+        }
+        if let Some(summary @ ("auto" | "concise" | "detailed" | "none")) = entry[default].as_str() {
+            fields.insert(default.into(), json!(summary));
         }
     }
     // 网关层最终会生成一个指向本机代理的 RelayProfile，那里已经拿不到真实上游。
@@ -6111,6 +6141,62 @@ mod tests {
         );
         assert_eq!(fields["additional_speed_tiers"][0], "fast");
         assert!(!fields.contains_key("base_instructions"));
+    }
+
+    #[test]
+    fn chat_tool_defaults_survive_gateway_templates_without_rewriting_explicit_modes() {
+        let relay = |id: &str, protocol| RelayProfile {
+            id: id.into(),
+            name: id.into(),
+            relay_mode: RelayMode::PureApi,
+            protocol,
+            model: "gpt-6-sol".into(),
+            model_list: "gpt-6-sol".into(),
+            ..Default::default()
+        };
+        let native = relay("native", RelayProtocol::Responses);
+        let mut chat = relay("chat", RelayProtocol::ChatCompletions);
+        let entry = |profile: &RelayProfile| {
+            crate::aggregate_catalog::build_member_catalog(profile).unwrap()["models"][0].clone()
+        };
+        assert_eq!(entry(&native)["tool_mode"], "code_mode_only");
+        assert!(entry(&chat)["tool_mode"].is_null());
+        let mut gateway = GatewaySettings::default();
+        for provider in [native, chat.clone()] {
+            gateway.providers.push(crate::gateway::store::GatewayProvider::new(provider, "custom"));
+        }
+        let binding = AgentBinding {
+            model: "gpt-6-sol".into(),
+            token: "fixture".into(),
+            ..Default::default()
+        };
+        let profile = codex_gateway_profile(&gateway, &binding, 57390, false).unwrap();
+        let catalog = crate::aggregate_catalog::build_member_catalog(&profile).unwrap();
+        let bare = catalog["models"].as_array().unwrap().iter()
+            .find(|m| m["slug"] == "gpt-6-sol").unwrap();
+        assert!(bare["tool_mode"].is_null(), "混合路由不应只提供 exec");
+        chat.model_metadata = json!({"gpt-6-sol":{"tool_mode":"code_mode_only"}}).to_string();
+        assert_eq!(entry(&chat)["tool_mode"], "code_mode_only");
+    }
+
+    #[test]
+    fn reasoning_summary_capabilities_honor_explicit_false_and_omit() {
+        let parameter = "supports_reasoning_summary_parameter";
+        let default = "default_reasoning_summary";
+        let mut entry = json!({"supports_reasoning_summaries": true, "default_reasoning_summary": "concise"});
+        let old = catalog_ui_fields(&entry);
+        assert_eq!(old[parameter], true);
+        assert_eq!(old[default], "concise");
+        entry[parameter] = json!(false);
+        assert_eq!(catalog_ui_fields(&entry)[parameter], false);
+        entry[parameter] = json!(true);
+        entry["codex_plus_reasoning_parameters"] = json!("omit");
+        let omit = catalog_ui_fields(&entry);
+        assert_eq!(omit[parameter], false);
+        assert_eq!(omit[default], "none");
+        let missing = catalog_ui_fields(&json!({"default_reasoning_summary": "invalid"}));
+        assert!(!missing.contains_key(parameter));
+        assert!(!missing.contains_key(default));
     }
 
     #[test]

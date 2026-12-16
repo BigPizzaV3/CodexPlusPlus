@@ -21,6 +21,8 @@ export function localProxyReasons(profile: RelayProfile, legacyProxy = false): s
   if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
   const reasons: string[] = [];
   if (legacyProxy) reasons.push("旧版独立代理");
+  // 即使 custom 表中保留上游地址，OpenAI 会话身份也会通过根级 openai_base_url 转发。
+  if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
   // 非 Responses 上游需要本地协议转换。
   if (profile.protocol !== "responses") reasons.push("协议转换");
   if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");

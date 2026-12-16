@@ -772,7 +772,97 @@ fn direct_responses_does_not_forward_unmatched_gateway_credentials() {
     profile.base_url = "https://relay.example/v1".into();
     profile.upstream_base_url = profile.base_url.clone();
     profile.api_key = "fixture-direct".into();
-    assert_eq!(relay_profile_base_url(&profile), gateway);
+    for compat in [false, true] {
+        profile.strip_image_generation_tool = compat;
+        let original = profile.clone();
+        assert_eq!(relay_profile_base_url(&profile), gateway);
+        assert!(normalize_relay_profile_for_storage(&mut profile).is_err());
+        assert_eq!(profile, original);
+        let home = tempfile::tempdir().unwrap();
+        assert!(apply_relay_profile_to_home_with_switch_rules(home.path(), &profile, "").is_err());
+        assert!(!home.path().join("config.toml").exists());
+    }
+}
+
+#[test]
+fn explicit_adoption_rejects_our_gateway_but_keeps_a_self_hosted_path() {
+    for (port, managed) in [(57321, true), (65420, false)] {
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}/gw/codex/v1");
+        write_live(home.path(), &api("local", &endpoint, "fixture-local"));
+        let mut profile = api("direct", "https://relay.example/v1", "fixture-direct");
+        let original = profile.clone();
+        let result = backfill_relay_profile_from_home_with_common_and_policy(
+            home.path(), &mut profile, &mut String::new(), RelayBackfillPolicy::AdoptLiveIdentity,
+        );
+        if managed {
+            assert!(result.is_err());
+            assert_eq!(profile, original);
+        } else {
+            result.unwrap();
+            assert_eq!(relay_profile_base_url(&profile), endpoint);
+            assert_eq!(relay_profile_api_key(&profile), "fixture-local");
+        }
+    }
+}
+
+#[test]
+fn saved_direct_gateway_snapshot_restores_only_a_verified_upstream_key() {
+    let gateway = "http://127.0.0.1:57321/gw/codex/v1";
+    let upstream = "https://relay.example/v1";
+    let mut profile = api("direct", upstream, "fixture-direct");
+    normalize_relay_profile_for_storage(&mut profile).unwrap();
+    profile.config_contents = api("direct", gateway, "fixture-local").config_contents;
+    let mut loaded: RelayProfile = serde_json::from_value(serde_json::to_value(profile).unwrap()).unwrap();
+    assert!(loaded.base_url.is_empty() && loaded.api_key.is_empty());
+    let mut invalid = loaded.clone();
+    invalid.api_keys[0].api_key = "cpx-gw-codex-fixture".into();
+    assert_eq!(relay_profile_base_url(&invalid), gateway);
+    assert!(normalize_relay_profile_for_storage(&mut invalid).is_err());
+    normalize_relay_profile_for_storage(&mut loaded).unwrap();
+    assert_eq!(loaded.base_url, upstream);
+    assert_eq!(relay_profile_api_key(&loaded), "fixture-direct");
+    assert!(loaded.config_contents.contains(upstream));
+    assert!(!loaded.config_contents.contains(gateway));
+}
+
+#[test]
+fn self_hosted_loopback_does_not_inherit_a_stale_upstream() {
+    let local = "http://127.0.0.1:65420/v1";
+    let mut profile = api("local", local, "fixture-local");
+    profile.upstream_base_url = "https://stale.example/v1".into();
+    profile.config_contents = format!("openai_base_url = '{local}'\n{}", profile.config_contents);
+    let home = tempfile::tempdir().unwrap();
+    write_live(home.path(), &profile);
+    backfill_relay_profile_from_home_with_common(home.path(), &mut profile, &mut String::new()).unwrap();
+    normalize_relay_profile_for_storage(&mut profile).unwrap();
+    assert_eq!(profile.upstream_base_url, local);
+    assert_eq!(relay_profile_api_key(&profile), "fixture-local");
+    assert!(!profile.config_contents.contains("stale.example"));
+    let config: toml::Value = profile.config_contents.parse().unwrap();
+    assert_eq!(config["openai_base_url"].as_str(), Some(local));
+    assert_eq!(config["model_providers"]["custom"]["base_url"].as_str(), Some(local));
+}
+
+#[test]
+fn openai_identity_uses_the_same_custom_transport_for_endpoint_and_key() {
+    let mut profile = api("direct", "https://relay.example/v1", "fixture-direct");
+    profile.auth_contents.clear();
+    profile.api_key.clear();
+    profile.config_contents = r#"model_provider = "openai"
+[model_providers.previous]
+base_url = "https://previous.example/v1"
+[model_providers.openai]
+experimental_bearer_token = "fixture-stale"
+[model_providers.custom]
+base_url = "https://relay.example/v1"
+experimental_bearer_token = "fixture-direct"
+"#.into();
+    assert_eq!(relay_profile_base_url(&profile), "https://relay.example/v1");
+    assert_eq!(relay_profile_api_key(&profile), "fixture-direct");
+    normalize_relay_profile_for_storage(&mut profile).unwrap();
+    assert!(!profile.config_contents.contains("previous.example"));
+    assert!(!profile.config_contents.contains("fixture-stale"));
 }
 
 #[test]

@@ -1858,6 +1858,61 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     assert_ne!(names[0], names[2]);
 }
 
+#[test]
+fn gateway_preserves_reasoning_summary_when_rebuilding_catalog() {
+    let fixture = fixture(57397);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    for (name, default, support) in [("First", "auto", None), ("Second", "none", Some(false))] {
+        let input = ProviderInput {
+            name: name.into(),
+            base_url: format!("https://{name}.test/v1"),
+            protocol: RelayProtocol::Responses,
+            model: "summary-model".into(),
+            model_list: "summary-model\ngpt-6.3-astra".into(),
+            ..deepseek_input()
+        };
+        create_provider(&ctx.gateway, &input, "", None).unwrap();
+        let mut fields = json!({"supports_reasoning_summaries": true, "default_reasoning_summary": default});
+        if let Some(support) = support {
+            fields["supports_reasoning_summary_parameter"] = json!(support);
+        }
+        let metadata = json!({"summary-model": fields, "gpt-6.3-astra": {
+            "supports_reasoning_summary_parameter": true,
+            "default_reasoning_summary": "detailed"
+        }});
+        set_provider_metadata(&ctx.gateway, &profile_id_of(ctx, name), &metadata.to_string()).unwrap();
+    }
+    let first = profile_id_of(ctx, "First");
+    let second = profile_id_of(ctx, "Second");
+    let pinned = format!("{first}/summary-model");
+    save_group(&ctx.gateway, &GroupInput {
+        name: "Summary".into(),
+        members: vec![GroupMember { model: pinned.clone(), weight: 1 }],
+        ..GroupInput::default()
+    }).unwrap();
+    ctx.settings.save(&BackendSettings { relay_profiles_enabled: true, ..Default::default() }).unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    for refresh in [false, true] {
+        if refresh { refresh_enabled(ctx).unwrap(); }
+        let catalog = codex_catalog(ctx);
+        let entry = |slug: &str| catalog["models"].as_array().unwrap().iter()
+            .find(|entry| entry["slug"] == slug).unwrap_or_else(|| panic!("missing {slug}"));
+        for slug in [pinned.as_str(), "group/summary", "summary-model"] {
+            let model = entry(slug);
+            assert_eq!(model["default_reasoning_summary"], "auto", "{slug}");
+            assert_eq!(model["supports_reasoning_summary_parameter"], true, "{slug}");
+            assert_eq!(model["supports_reasoning_summaries"], true, "{slug}");
+        }
+        let explicit = entry(&format!("{second}/summary-model"));
+        assert_eq!(explicit["supports_reasoning_summary_parameter"], false);
+        assert_eq!(explicit["default_reasoning_summary"], "none");
+        let prefixed = entry(&format!("{second}/gpt-6.3-astra"));
+        assert_eq!(prefixed["supports_reasoning_summary_parameter"], true);
+        assert_eq!(prefixed["default_reasoning_summary"], "detailed");
+    }
+}
+
 /// 模型组在 Codex 里能不能开 Fast（#2740）：每个成员都支持才开，有一个不支持就不开。
 #[test]
 fn codex_group_offers_fast_only_when_every_member_supports_it() {

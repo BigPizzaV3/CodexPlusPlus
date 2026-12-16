@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { profileHasModelRoutes, profileRequiresLocalProxy } from "./relay-local-proxy.ts";
-import { relayProviderView } from "./relay-local-proxy.ts";
+import { localProxyReasons, profileHasModelRoutes, profileRequiresLocalProxy, relayProviderView } from "./relay-local-proxy.ts";
 import type { RelayProfile } from "./app-types";
 
 /**
@@ -23,6 +22,16 @@ const base = {
 test("纯直连供应商（responses、无开关）不需要本地代理", () => {
   assert.equal(profileRequiresLocalProxy(base), false);
   assert.equal(relayProviderView(base), "direct");
+});
+
+test("OpenAI 会话身份单独触发本地转发，保留并列原因，纯官方登录除外", () => {
+  const remote = { ...base, sessionProvider: "openai" as const };
+  assert.deepEqual(localProxyReasons(remote), ["OpenAI 会话身份"]);
+  assert.equal(relayProviderView(remote), "routing");
+  assert.deepEqual(localProxyReasons({ ...remote, stripImageGenerationTool: true }, true),
+    ["旧版独立代理", "OpenAI 会话身份", "移除生图工具"]);
+  assert.deepEqual(localProxyReasons({ ...remote, relayMode: "official", officialMixApiKey: false }), []);
+  assert.deepEqual(localProxyReasons({ ...base, sessionProvider: "custom" }), []);
 });
 
 test("非 Responses 协议 / 模型路由仍判为需要代理", () => {
