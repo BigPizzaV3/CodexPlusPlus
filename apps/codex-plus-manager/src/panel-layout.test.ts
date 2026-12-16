@@ -155,6 +155,7 @@ it("keeps the native sidebar in a no-rail titlebar shell", () => {
     delete h.nodes["nav[data-app-navigation-rail]"];
     h.position(h.overlay);
     assert.equal(h.overlay.style.left, `${320 / zoom}px`, "no rail: the native feature sidebar stays visible");
+    assert.equal(h.overlay.style.values.get("--codex-plus-page-radius"), `${12 / zoom}px`);
     assert.equal(h.overlay.dataset.codexPlusSidebar, "detached", "no rail: Codex++ uses an in-page column instead of replacing the sidebar");
     assert.equal(h.overlay.style.values.get("--codex-plus-native-sidebar-width"), undefined);
 
@@ -164,6 +165,7 @@ it("keeps the native sidebar in a no-rail titlebar shell", () => {
     // overlay 必须贴齐窗口左边缘，不能留出一整列空白。
     h.position(h.overlay);
     assert.equal(h.overlay.style.left, "0px", "no rail + collapsed sidebar: fill from left edge without leaving a blank gap");
+    assert.equal(h.overlay.style.values.get("--codex-plus-page-radius"), "0px");
     assert.equal(h.overlay.dataset.codexPlusSidebar, "detached");
     assert.equal(h.overlay.style.values.get("--codex-plus-native-peek-width"), undefined);
 
