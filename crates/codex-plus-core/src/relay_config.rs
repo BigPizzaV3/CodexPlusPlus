@@ -3740,6 +3740,13 @@ fn windows_is_absolute(path: &str) -> bool {
         || path.starts_with(r"\\")
 }
 
+// 仅处理没有禁用、工具白名单、审批等额外策略的 Windows 托管启动项。
+fn is_managed_windows_mcp_transport(entry: &dyn toml_edit::TableLike) -> bool {
+    entry.get("command").and_then(Item::as_str)
+        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path))
+        && entry.iter().all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"))
+}
+
 /// Windows 桌面管道随启动变化。即使程序还在，也不能把快照里的管道写回去盖住插件。
 /// 只处理托管的启动参数，带禁用、工具限制或审批设置等额外字段的条目保留（#3742）。
 fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
@@ -3749,20 +3756,13 @@ fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
     let Some(entry) = servers.get("cua_repl").and_then(Item::as_table_like) else {
         return;
     };
-    let managed = entry
-        .get("command")
-        .and_then(Item::as_str)
-        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path));
     let has_pipe = entry
         .get("env")
         .and_then(Item::as_table_like)
         .and_then(|env| env.get("SKY_CUA_NATIVE_PIPE_DIRECTORY"))
         .and_then(Item::as_str)
         .is_some_and(|pipe| !pipe.trim().is_empty());
-    let transport_only = entry
-        .iter()
-        .all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"));
-    if managed && has_pipe && transport_only {
+    if has_pipe && is_managed_windows_mcp_transport(entry) {
         servers.remove("cua_repl");
     }
 }
@@ -3868,6 +3868,19 @@ fn codex_managed_mcp_entry_stale_reason(
         if !command.is_empty() && path_is_absolute(command) && !path_exists(command) {
             return Some("command_missing");
         }
+    }
+    // #3742：桌面升级后启动命令可能仍存在，但 env 中的 Node 或 worker 已换哈希目录。
+    // 仅判断确实不存在的本机托管可执行文件，不尝试打开、探测或复用桌面通信管道。
+    if is_managed_windows_mcp_transport(entry)
+        && let Some(env) = entry.get("env").and_then(Item::as_table_like)
+        && ["NODE_REPL_NODE_PATH", "CUA_REPL_NODE_REPL_PATH"].iter().any(|key| {
+            env.get(key).and_then(Item::as_str).is_some_and(|path| {
+                windows_is_absolute(path) && path_is_absolute(path)
+                    && is_codex_managed_install_path(path) && !path_exists(path)
+            })
+        })
+    {
+        return Some("runtime_env_path_missing");
     }
     let args = entry.get("args").and_then(Item::as_array)?;
     let missing_arg = args
@@ -9809,6 +9822,25 @@ args = ["--import", "file:///C:/Users/Aqiw/.codex/plugins/cache/openai-bundled/u
 "#;
         let out = run(text, &[NEW_NODE, NEW_CUA_REPL]);
         assert!(!out.contains("cua_repl"), "{out}");
+    }
+
+    #[test]
+    fn windows_managed_cua_rejects_a_missing_worker_without_losing_custom_policy() {
+        let old_worker = r"C:\Users\test\AppData\Local\OpenAI\Codex\runtimes\cua_node\aaaaaaaaaaaaaaaa\bin\node_repl.exe";
+        let config = |command: &str, extra: &str, worker: &str| format!(
+            "[mcp_servers.cua_repl]\ncommand = '{command}'\n{extra}[mcp_servers.cua_repl.env]\nCUA_REPL_NODE_REPL_PATH = '{worker}'\n"
+        );
+        let stale = config(NEW_NODE, "", old_worker);
+        assert!(!run(&stale, &[NEW_NODE]).contains("cua_repl"));
+        for safe in [
+            config("node", "", old_worker),
+            config(NEW_NODE, "enabled = false\n", old_worker),
+            config(NEW_NODE, "enabled_tools = ['js_reset']\n", old_worker),
+            config(NEW_NODE, "", r"C:\custom\node_repl.exe"),
+            config(NEW_NODE, "", NEW_NODE),
+        ] {
+            assert!(run(&safe, &[NEW_NODE]).contains("cua_repl"));
+        }
     }
 
     #[test]
