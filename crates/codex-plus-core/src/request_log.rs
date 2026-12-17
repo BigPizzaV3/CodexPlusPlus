@@ -382,6 +382,27 @@ impl RequestLogEntry {
         }
     }
 
+    /// 状态条等展示层用的模型名：模型 slug 前缀是创建供应商时固定的稳定路由 ID
+    /// （issue #3800），供应商改名后继续展示会把旧内部 ID 当成当前供应商名。
+    /// 模型 slug 前缀与 `relay_id` 一致且供应商仍在时，用请求发生时的
+    /// `relay_name`（当时的显示名）替换前缀；其余情况（无供应商、名称为空、
+    /// 模型不带该前缀）原样返回，绝不改写非本供应商的模型名。
+    pub fn display_model(&self) -> String {
+        let model = self.model.trim();
+        let relay_id = self.relay_id.trim();
+        let relay_name = self.relay_name.trim();
+        if relay_id.is_empty() || relay_name.is_empty() {
+            return model.to_string();
+        }
+        match model
+            .strip_prefix(relay_id)
+            .filter(|rest| rest.starts_with('/') && rest.len() > 1)
+        {
+            Some(rest) => format!("{relay_name}{rest}"),
+            None => model.to_string(),
+        }
+    }
+
     /// 生图请求（生成或编辑）。
     pub fn is_image(&self) -> bool {
         self.wire_api.starts_with("image")
@@ -1261,6 +1282,32 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn display_model_maps_stale_provider_prefix_to_current_name() {
+        let mut row = entry("display-model");
+        row.model = "old-provider/kimi-k2".to_string();
+        row.relay_id = "old-provider".to_string();
+        row.relay_name = "新供应商".to_string();
+        assert_eq!(row.display_model(), "新供应商/kimi-k2");
+
+        // 名称没变：展示名保持原样，不重复拼接。
+        row.relay_name = "old-provider".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+
+        // 无供应商 / 无名称 / 前缀对不上：原样返回，绝不误改。
+        row.relay_name = String::new();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+        row.relay_id = String::new();
+        row.relay_name = "新供应商".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+        row.relay_id = "relay-a".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+
+        // 非供应商前缀的内部模型名不受影响。
+        row.model = "cpx-memory/extract".to_string();
+        assert_eq!(row.display_model(), "cpx-memory/extract");
+    }
 
     #[test]
     fn request_purpose_requires_explicit_unambiguous_evidence() {
