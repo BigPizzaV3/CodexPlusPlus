@@ -1021,6 +1021,10 @@ fn codex_model_metadata(
         fields.insert("description".into(), json!(format!("{upstream} · {group}")));
         fields.insert("codex_plus_group".into(), json!(group));
         fields.insert("codex_plus_group_id".into(), json!(relay.id));
+        // 路由前缀只用于选供应商。传递真实模型名，避免在每份网关配置中复制整段提示词。
+        if model != upstream && crate::official_login::member_uses_official_login_transport(relay) {
+            fields.insert("codex_plus_template_slug".into(), json!(upstream));
+        }
         if codex_favorite(gateway, &relays, &model) {
             fields.insert("codex_plus_favorite".into(), json!(true));
         }
@@ -6363,6 +6367,9 @@ mod tests {
         gateway.providers[1].relay.model_metadata =
             r#"{"gpt-6.3-astra":{"input_modalities":["text","image"]}}"#.into();
         let mixed = catalog(&gateway);
+        assert_eq!(mixed["official/gpt-6.3-astra"]["codex_plus_template_slug"], "gpt-6.3-astra");
+        assert!(mixed["second/gpt-6.3-astra"].get("codex_plus_template_slug").is_none());
+        assert!(mixed["gpt-6.3-astra"].get("codex_plus_template_slug").is_none());
         assert_eq!(mixed["official/gpt-6.3-astra"]["tool_mode"], "code_mode_only");
         assert_eq!(mixed["official/gpt-6.3-astra"]["input_modalities"], json!(["text", "image", "audio"]));
         assert_eq!(mixed["second/gpt-6.3-astra"]["input_modalities"], json!(["text", "image"]));
