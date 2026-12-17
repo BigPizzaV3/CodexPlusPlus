@@ -277,28 +277,34 @@ fn project_with_selection(
     proposed: &str,
     selection: Option<&NativeAuthSelection>,
     selected_auth: Option<&str>,
+    preserve_local_login: bool,
 ) -> anyhow::Result<String> {
     let mut proposed = auth_object(proposed)?;
-    let live = auth_object(live)?;
+    let live_object = auth_object(live)?;
     // Non-login fields remain live-owned unless the caller intentionally changes them.
-    for (key, value) in &live {
+    for (key, value) in &live_object {
         if !["tokens", "auth_mode", "last_refresh"].contains(&key.as_str()) {
             proposed.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
     let proposed = serde_json::to_string(&proposed)?;
+    let live_serialized = serde_json::to_string(&live_object)?;
+    let keep_local_login =
+        preserve_local_login && crate::chatgpt_compat_apply::auth_has_local_login(&live_serialized);
     match selection {
+        Some(NativeAuthSelection::None) if keep_local_login => {
+            merge_selected_auth(&proposed, Some(&live_serialized))
+        }
         Some(NativeAuthSelection::None) => merge_selected_auth(&proposed, None),
         Some(NativeAuthSelection::Account { .. }) => merge_selected_auth(
             &proposed,
             Some(selected_auth.context("所选 ChatGPT 账号不存在")?),
         ),
-        None if crate::official_login::official_login_from_auth_contents(
-            &serde_json::to_string(&live)?,
-        )
-        .is_some() =>
+        None if keep_local_login => merge_selected_auth(&proposed, Some(&live_serialized)),
+        None if crate::official_login::official_login_from_auth_contents(&live_serialized)
+            .is_some() =>
         {
-            merge_selected_auth(&proposed, Some(&serde_json::to_string(&live)?))
+            merge_selected_auth(&proposed, Some(&live_serialized))
         }
         None => Ok(proposed),
     }
@@ -306,11 +312,22 @@ fn project_with_selection(
 
 /// Final native auth projection. Callers must still compare live bytes before publishing.
 pub fn project_native_auth(home: &Path, proposed: &str) -> anyhow::Result<String> {
+    project_native_auth_with_local_login(home, proposed, true)
+}
+
+pub(crate) fn project_native_auth_with_local_login(
+    home: &Path,
+    proposed: &str,
+    allow_local_login: bool,
+) -> anyhow::Result<String> {
     if !is_default_home(home) {
         return Ok(proposed.to_string());
     }
     let settings = SettingsStore::default().load()?;
-    if settings.native_auth_selection.is_none() {
+    let preserve_local_login = allow_local_login
+        && settings.chatgpt_compat_enabled
+        && crate::chatgpt_compat_apply::enabled();
+    if settings.native_auth_selection.is_none() && !preserve_local_login {
         return Ok(proposed.to_string());
     }
     let live = read_auth(home)?;
@@ -328,6 +345,7 @@ pub fn project_native_auth(home: &Path, proposed: &str) -> anyhow::Result<String
         proposed,
         settings.native_auth_selection.as_ref(),
         selected.as_deref(),
+        preserve_local_login,
     )
 }
 
@@ -569,7 +587,7 @@ pub fn selected_account_ref(settings: &BackendSettings) -> Option<String> {
 }
 
 pub fn selection_allows_auto_lend(settings: &BackendSettings) -> bool {
-    settings.native_auth_selection.is_none()
+    settings.native_auth_selection.is_none() && !settings.chatgpt_compat_enabled
 }
 
 pub fn selection_account_ref(settings: &BackendSettings) -> Option<&str> {
@@ -871,6 +889,7 @@ mod tests {
             &proposed.to_string(),
             Some(&NativeAuthSelection::None),
             None,
+            false,
         )
         .unwrap();
         let none: Value = serde_json::from_str(&none).unwrap();
@@ -878,6 +897,33 @@ mod tests {
         assert!(none.get("auth_mode").is_none());
         assert_eq!(none["custom"]["keep"], true);
         assert_eq!(none["OPENAI_API_KEY"], "new-api");
+        // #3807：启用虚拟账号时保留本地假登录，但仍清掉真实 ChatGPT 账号。
+        let stripped_real = project_with_selection(
+            &live.to_string(),
+            &proposed.to_string(),
+            Some(&NativeAuthSelection::None),
+            None,
+            true,
+        )
+        .unwrap();
+        let stripped_real: Value = serde_json::from_str(&stripped_real).unwrap();
+        assert!(stripped_real.get("tokens").is_none());
+        let fake_live = crate::chatgpt_compat::fake_auth_json(Some(r#"{"OPENAI_API_KEY":"old-api"}"#));
+        let preserved_local = project_with_selection(
+            &fake_live,
+            r#"{"OPENAI_API_KEY":"new-api"}"#,
+            Some(&NativeAuthSelection::None),
+            None,
+            true,
+        )
+        .unwrap();
+        let preserved_local: Value = serde_json::from_str(&preserved_local).unwrap();
+        assert_eq!(preserved_local["auth_mode"], "chatgpt");
+        assert_eq!(
+            preserved_local["tokens"]["account_id"],
+            crate::chatgpt_compat_apply::account_id()
+        );
+        assert_eq!(preserved_local["OPENAI_API_KEY"], "new-api");
         let selection = NativeAuthSelection::Account {
             account_ref: "alice".to_string(),
         };
@@ -886,6 +932,7 @@ mod tests {
             &proposed.to_string(),
             Some(&selection),
             Some(&auth("alice", 1)),
+            false,
         )
         .unwrap();
         assert!(same_credential_generation(&selected, &auth("alice", 1)));
