@@ -366,7 +366,18 @@ pub fn run() {
                 MAIN_WINDOW_URL
             };
             lightweight::install_ready_listener(app.handle());
-            build_main_window(app.handle(), url, !start_minimized)?;
+            // 先按隐藏创建主窗口，等前端加载完成（监听已注册）再显示：
+            // 直接可见地创建会先闪一帧未渲染的空白窗口（#3794）。等不到就绪时超时兜底显示。
+            build_main_window(app.handle(), url, false)?;
+            if !start_minimized {
+                let startup_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    lightweight::main_window_wait_ready().await;
+                    let _ = startup_app.run_on_main_thread(move || {
+                        show_main_window(&startup_app);
+                    });
+                });
+            }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
             // Codex 钩子的分发条目里写的是程序绝对路径：程序换了位置（更新、换安装目录）后

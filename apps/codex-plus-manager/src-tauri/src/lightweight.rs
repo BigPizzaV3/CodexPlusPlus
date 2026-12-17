@@ -181,6 +181,16 @@ fn wait_until_ready(timeout: Duration) -> bool {
 
 /// 快捷面板发请求前调用：主窗口不在就按原配置重建（保持隐藏），等前端注册好监听再返回。
 /// 返回主窗口是否就绪；超时也返回，面板照常发请求，由面板自己的超时兜底。
+/// 等主窗口前端就绪（超过上限也返回，调用方负责兜底显示窗口）。
+pub async fn main_window_wait_ready() {
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        wait_until_ready(READY_TIMEOUT);
+    })
+    .await;
+}
+
+/// 快捷面板发请求前调用：主窗口不在就按原配置重建（保持隐藏），等前端注册好监听再返回。
+/// 返回主窗口是否就绪；超时也返回，面板照常发请求，由面板自己的超时兜底。
 #[tauri::command]
 pub async fn main_window_prepare<R: Runtime>(app: AppHandle<R>) -> bool {
     // 有请求要处理：先别销毁，处理完由主窗口重新排期。
