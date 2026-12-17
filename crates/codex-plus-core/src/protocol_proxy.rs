@@ -9699,7 +9699,7 @@ async fn send_responses_upstream_request(
         original_user_agent, beta_features, session_headers, official_credential,
         want_zstd,
     )?;
-    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    let mut response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
     // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
     // 部分上游（如 OpenDesign）不回 415，而是把 zstd 二进制正文当 JSON 解析、
@@ -9711,7 +9711,6 @@ async fn send_responses_upstream_request(
         if status == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
             fallback_reason = Some("415");
         } else if status == reqwest::StatusCode::BAD_REQUEST {
-            let mut response = response;
             match read_limited_upstream_body(&mut response, ZSTD_400_PROBE_LIMIT).await {
                 Ok(body) if upstream_rejects_compressed_body_json(&body) => {
                     fallback_reason = Some("400-invalid_json");
@@ -18118,7 +18117,7 @@ mod relay_custom_header_tests {
                         error_body
                     )
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
                 };
                 stream.write_all(resp.as_bytes()).await.unwrap();
             }
