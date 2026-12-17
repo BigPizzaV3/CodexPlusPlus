@@ -371,10 +371,11 @@ pub fn run() {
             build_main_window(app.handle(), url, false)?;
             if !start_minimized {
                 let startup_app = app.handle().clone();
+                let ready_app = startup_app.clone();
                 tauri::async_runtime::spawn(async move {
                     lightweight::main_window_wait_ready().await;
                     let _ = startup_app.run_on_main_thread(move || {
-                        show_main_window(&startup_app);
+                        show_main_window(&ready_app);
                     });
                 });
             }
