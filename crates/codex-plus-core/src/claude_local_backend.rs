@@ -166,7 +166,8 @@ impl Host for CodexPlusHost {
     }
 
     fn load_config(&self) -> Result<ClaudeLocalSettings> {
-        Ok(SettingsStore::default().load()?.claude_desktop_local)
+        let settings = SettingsStore::default().load()?;
+        Ok(localization_follows_feature_toggle(settings))
     }
 
     fn save_config(&self, config: &ClaudeLocalSettings) -> Result<()> {
@@ -496,6 +497,17 @@ fn local_binding(gateway: &GatewaySettings, config: &ClaudeLocalSettings) -> Res
         binding.token = new_client_token(&agent);
     }
     Ok(binding)
+}
+
+/// 「Chinese UI」只有一个开关：`claudeAppLocalization`（Claude Local Features 页的
+/// 界面汉化开关经 `claude_localization_set_localization` 写入）。完整功能模式的本地服务
+/// 此前读的是 `claudeDesktopLocal.localization`（默认 true，且没有独立开关），关掉
+/// Chinese UI 后本地服务仍按 zh-Hans 启动（#3798）。这里把开关同步给本地服务配置。
+fn localization_follows_feature_toggle(
+    mut settings: crate::settings::BackendSettings,
+) -> ClaudeLocalSettings {
+    settings.claude_desktop_local.localization = settings.claude_app_localization;
+    settings.claude_desktop_local
 }
 
 fn save_config(store: &SettingsStore, config: ClaudeLocalSettings) -> Result<()> {
@@ -841,6 +853,18 @@ mod tests {
         assert_eq!(pick_context_tokens(None, None), None, "都没有就不设，交给 Claude Code");
         assert_eq!(pick_context_tokens(Some(0), Some(0)), None, "0 不是窗口");
         assert_eq!(pick_context_tokens(Some(0), Some(272_000)), Some(272_000));
+    }
+
+    #[test]
+    fn localization_toggle_drives_local_service_config() {
+        // Chinese UI 开关关闭时，本地服务也必须按原语言启动（#3798）。
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.claude_app_localization = false;
+        let config = localization_follows_feature_toggle(settings.clone());
+        assert!(!config.localization, "关掉 Chinese UI 后本地服务不应再注入中文");
+        settings.claude_app_localization = true;
+        let config = localization_follows_feature_toggle(settings);
+        assert!(config.localization, "开着时本地服务保持中文界面");
     }
 
     #[test]
