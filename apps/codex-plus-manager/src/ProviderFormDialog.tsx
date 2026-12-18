@@ -41,6 +41,7 @@ import { windowSummary } from "./ProviderWindowsDialog";
 import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
+import { SubscriptionExpiry } from "./SubscriptionExpiry";
 import { RelayHeaderRows } from "./RelayHeaderRows";
 import { providerHeaderInputs } from "./relay-headers";
 
@@ -332,6 +333,7 @@ export function ProviderFormDialog({
         {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? <SubscriptionExpiry entry={form.entry} /> : null}
           {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
