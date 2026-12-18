@@ -2862,15 +2862,20 @@ async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
 
 #[tokio::test]
 async fn updated_handover_exit_records_phase_in_status_store() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut hooks = FakeHooks::new(events);
     hooks.wait_exit_kind = codex_plus_core::launcher::CodexExitKind::UpdatedHandover;
-    let handle = launch_codex_plus(
+    let handle = launch_and_inject_with_hooks(
         LaunchOptions {
+            app_dir: Some(app_dir),
             debug_port: 9229,
             helper_port: 57321,
-            app_dir: None,
-            extra_args: vec![],
+            status_store: StatusStore::new(temp.path().join("latest-status.json")),
+            ..Default::default()
         },
         &hooks,
     )
