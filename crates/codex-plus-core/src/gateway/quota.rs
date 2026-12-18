@@ -43,6 +43,7 @@ pub struct QuotaWindow {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderQuota {
+    pub plan_type: Option<String>,
     pub windows: Vec<QuotaWindow>,
     pub updated_at_ms: u64,
     /// 完整 usage 库存；部分响应头不能证明未返回的窗口不适用。
@@ -500,6 +501,8 @@ pub fn parse_chatgpt_usage(value: &Value, now_ms: u64) -> Option<ProviderQuota> 
         windows,
         updated_at_ms: now_ms,
         windows_complete: true,
+        plan_type: value.get("plan_type").and_then(Value::as_str)
+            .map(str::trim).filter(|plan| !plan.is_empty()).map(str::to_owned),
         official_allowed: allowed,
         official_limit_reached: reached,
         credits_available: value.get("credits").and_then(|credits| {
@@ -1534,6 +1537,7 @@ mod tests {
 
     #[test]
     fn parses_chatgpt_usage_and_copilot_user() {
+        assert_eq!(weekly_usage("free", 1000).plan_type.as_deref(), Some("free"));
         let usage = json!({
             "plan_type": "pro",
             "rate_limit": {

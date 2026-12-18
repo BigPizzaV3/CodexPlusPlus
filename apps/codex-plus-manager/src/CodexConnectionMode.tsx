@@ -7,6 +7,7 @@ import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
 import {
   bindingFromDraft,
   draftFromBinding,
@@ -399,6 +400,7 @@ export function CodexProviderList({
               <CxBadge title={reasonHint}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
+            {isChatgptAccount && entry ? <GraceBadge entry={entry} /> : null}
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
@@ -408,7 +410,7 @@ export function CodexProviderList({
         key={item.key}
         muted={muted}
         onClick={onRowClick}
-        title={maskAccountName(item.name)}
+        title={isChatgptAccount && entry ? <SubscriptionName entry={entry} name={item.name} /> : maskAccountName(item.name)}
         {...sortProps}
       >
         {isChatgptAccount && entry ? (

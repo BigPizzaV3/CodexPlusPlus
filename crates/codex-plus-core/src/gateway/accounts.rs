@@ -2173,11 +2173,25 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// 账号类供应商的类型（`copilot` / `grok` / `chatgpt-api`）；普通供应商为 None。
+/// 订阅截止时间与登录令牌的有效期无关。
+pub fn subscription_until_ms(relay: &RelayProfile) -> Option<u64> {
+    if !crate::official_login::member_uses_official_login_transport(relay) {
+        return None;
+    }
+    let auth: Value = serde_json::from_str(&relay.auth_contents).ok()?;
+    let claims = jwt_claims(auth.pointer("/tokens/id_token")?.as_str()?);
+    super::quota::parse_rfc3339_ms(
+        claims.pointer("/https:~1~1api.openai.com~1auth/chatgpt_subscription_active_until")?.as_str()?,
+    )
+}
+
 /// 订阅账号的套餐，如「ChatGPT Pro」「Copilot Pro+」「SuperGrok」；不是订阅账号或读不出来时为空。
-/// 只读登录时存下的凭据，不发请求。
+/// 优先使用同账号的 usage 读数，登录时的套餐可能已过期。
 pub fn account_plan(relay: &RelayProfile) -> String {
     if crate::official_login::member_uses_official_login_transport(relay) {
+        if let Some(plan) = super::quota::quota_for_relay(relay).and_then(|quota| quota.plan_type) {
+            return with_plan("ChatGPT", &plan);
+        }
         let value: Value = serde_json::from_str(&relay.auth_contents).unwrap_or(Value::Null);
         let id_token = value
             .pointer("/tokens/id_token")
