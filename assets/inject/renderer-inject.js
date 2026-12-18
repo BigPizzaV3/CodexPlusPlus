@@ -937,11 +937,13 @@
     "Code mode 输出截断保护": "Code Mode Output Truncation Guard",
     "Code mode 预热": "Code Mode Warmup",
     "Code mode（仅此模式）": "Code Mode (Only)",
+    "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。": "In Codex 26.1212+, showing Ultra in the model picker is controlled by Statsig flag 1186680773 and Available Reasoning Levels.",
     "Codex App Tools（跨会话操控 MCP）": "Codex App Tools (Cross-Thread MCP)",
     "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop ships with the full suite of official Local Plugins (",
     "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "All experimental flags exposed by Codex App Server. Changes are written to config.toml under",
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex will restore the settings from before connecting to Local Service. Changes to be reverted are shown below.",
     "Codex 会话身份": "Codex session identity",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here.",
     "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex pushes a remote default on startup when unset; once written here, config.toml takes precedence.",
     "Codex 启动时总是把它推成关闭；要开必须在这里写入（写进 config.toml 的值优先）。": "Codex always pushes this off on startup; to enable it, write it here (config.toml takes precedence).",
     "Codex 和工作使用额度已用完": "Codex and work usage limit reached",
@@ -2030,6 +2032,7 @@
     "当前环境无法转换本地 SenseVoice 音频": "Unable to convert local SenseVoice audio in this environment",
     "当前纯 API 供应商不可用": "The current API-only provider is unavailable.",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "Page is not connected to the Codex desktop bridge (electronBridge unavailable)",
+    "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "This page is not connected to the Codex desktop bridge (settings, applicationState, and electronBridge are all unavailable)",
     "当前项目已不在项目列表中，请重新选择。": "Current project is no longer in the list. Please choose another.",
     "当前默认成员不是官方登录账号，无法把登录同步到 Codex；只有「官方登录」类型的成员才有 ChatGPT 凭据。": "The current default member is not an official-login account, so its login cannot be synced into Codex; only official-login members carry ChatGPT credentials.",
     "录制你在 Mac 上的鼠标点击、输入和窗口交互（最长 30 分钟），自动提炼成可复用 Skill。纯本地 stdio MCP。": "Record mouse clicks, typing, and window actions on your Mac (up to 30 min) and distill them into reusable Skills. Fully local stdio MCP.",
@@ -48693,6 +48696,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       description: "在输入框模型推理滑块里露出 Ultra 档位选项。",
       kind: "boolean",
       defaultValue: false,
+      hint: "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。",
     },
     {
       group: "模型与推理",
@@ -48701,6 +48705,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
       kind: "efforts",
       defaultValue: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
+      hint: "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。",
     },
     {
       group: "模型与推理",
@@ -49255,30 +49260,125 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
 
-  /** 获取 Codex 宿主服务 applicationState（26.1201+ Electron 原生 RPC）。 */
-  async function codexPlusFeatureLabApplicationStateService() {
+  /** 获取 Codex 宿主服务对象（26.1201+ Electron 原生 RPC，含 settings 与 applicationState）。 */
+  async function codexPlusFeatureLabHostServices() {
     if (typeof codexHostServices !== "function") return null;
     try {
-      const host = await codexHostServices();
-      return host?.applicationState || null;
+      return (await codexHostServices()) || null;
     } catch {
       return null;
     }
   }
 
+  /** 判断两个隐藏设置值是否等价（用于判断恢复默认后是否仍属于自定义覆盖）。 */
+  function codexPlusFeatureLabValueEquals(left, right) {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (left.length !== right.length) return false;
+      for (let i = 0; i < left.length; i += 1) {
+        if (!codexPlusFeatureLabValueEquals(left[i], right[i])) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** 查找已知隐藏设置的默认值（供 host.settings 恢复默认时通过 schema 校验）。 */
+  function codexPlusFeatureLabDefaultForKey(key) {
+    const spec = codexPlusFeatureLabHiddenSettingSpecs.find((item) => item.key === key);
+    return spec ? spec.defaultValue : undefined;
+  }
+
+  /** 释放订阅句柄（先 unsubscribe 再调用 Symbol.dispose）。 */
+  function codexPlusFeatureLabReleaseSubscription(sub) {
+    if (!sub) return;
+    try {
+      if (typeof sub.unsubscribe === "function") sub.unsubscribe();
+    } catch {}
+    try {
+      const disposeKey = typeof Symbol === "function" ? Symbol.dispose : undefined;
+      if (disposeKey && typeof sub[disposeKey] === "function") sub[disposeKey]();
+    } catch {}
+  }
+
+  /** 通过 applicationState.subscribePersistedAtoms 拉取一次持久化原子快照并立即退订。 */
+  async function codexPlusFeatureLabReadSubscribedPersistedAtoms(appState) {
+    if (!appState || typeof appState.subscribePersistedAtoms !== "function") return null;
+    let snapshot = null;
+    let settleSnapshot = null;
+    const waitSnapshot = new Promise((resolve) => {
+      settleSnapshot = resolve;
+    });
+    let sub = null;
+    let timer = null;
+    try {
+      const onEvent = (payload) => {
+        if (payload && payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)) {
+          snapshot = { ...payload.state };
+          settleSnapshot(snapshot);
+        }
+      };
+      sub = await appState.subscribePersistedAtoms(onEvent);
+      if (snapshot) return snapshot;
+      return await Promise.race([
+        waitSnapshot,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), 900);
+        }),
+      ]);
+    } catch {
+      return snapshot;
+    } finally {
+      if (timer) clearTimeout(timer);
+      codexPlusFeatureLabReleaseSubscription(sub);
+    }
+  }
+
   /**
-   * 读取 Codex 客户端持久化原子状态（electron-persisted-atom-state）。
-   * 优先走 26.1201+ 宿主服务 applicationState.read（避免触发已废弃的 persisted-atom-sync-request），
-   * 不可用时再回退旧版 persisted-atom-sync-request 桥接消息与 getCodexGlobalState。
+   * 读取 Codex 客户端隐藏设置与持久化原子状态。
+   * Codex Desktop 26.1209/26.1212 起将客户端隐藏设置统一迁入宿主服务 settings（config.toml [desktop]），
+   * 且 applicationState.read("electron-persisted-atom-state") 因不在全局状态白名单内固定返回 null；
+   * 因此优先合并 host.settings.readAll() 与 applicationState.subscribePersistedAtoms() 快照，
+   * 均不可用时再回退 applicationState.read、旧版 persisted-atom-sync-request 与 getCodexGlobalState。
    */
   async function codexPlusFeatureLabReadPersistedAtoms() {
-    const appState = await codexPlusFeatureLabApplicationStateService();
+    const host = await codexPlusFeatureLabHostServices();
+    const settingsSvc = host?.settings || null;
+    const appState = host?.applicationState || null;
+
+    let merged = null;
+    if (appState && typeof appState.subscribePersistedAtoms === "function") {
+      const subscribed = await codexPlusFeatureLabReadSubscribedPersistedAtoms(appState);
+      if (subscribed) merged = { ...subscribed };
+    }
+
+    if (settingsSvc && typeof settingsSvc.readAll === "function") {
+      try {
+        const all = await codexPlusFeatureLabSettleRpc(settingsSvc.readAll());
+        const configured = all?.configuredValues;
+        if (configured && typeof configured === "object" && !Array.isArray(configured)) {
+          if (!merged) merged = {};
+          for (const [k, v] of Object.entries(configured)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        } else if (all?.values && typeof all.values === "object" && !Array.isArray(all.values)) {
+          if (!merged) merged = {};
+          for (const [k, v] of Object.entries(all.values)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        }
+      } catch {
+        // 宿主 settings 读取失败时继续走 persisted-atom 回退链。
+      }
+    }
+
+    if (merged) return merged;
+
     if (appState && typeof appState.read === "function") {
       try {
         const result = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
         const raw = result && Object.prototype.hasOwnProperty.call(result, "value") ? result.value : result;
         if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
-        if (raw == null) return {};
       } catch {
         // 宿主服务读取异常时继续走旧桥接与全局状态回退。
       }
@@ -49314,19 +49414,32 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   /**
-   * 热写入单个 persisted-atom；deleted=true 时重置为默认值。
-   * 26.1201+ Electron 已移除 message-from-view 的 persisted-atom-update，优先走宿主服务
-   * applicationState.updatePersistedAtom(key, deleted ? undefined : value)，
-   * 不可用时再依次回退旧版桥接消息与全局状态读改写。
+   * 热写入单个客户端隐藏设置；deleted=true 时重置为默认值。
+   * 优先走 26.1209/26.1212 宿主服务 settings.write(key, value)（持久化到 [desktop] 并推送所有窗口；
+   * 恢复默认时传入对应默认值以满足主进程 schema 校验），不可用或主进程不识别该键时再依次回退
+   * applicationState.updatePersistedAtom、旧版桥接消息与全局状态读改写。
    */
-  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false } = {}) {
+  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false, defaultValue } = {}) {
     if (!key || typeof key !== "string") throw new Error("配置键不合法");
-    const nextValue = deleted
-      ? undefined
-      : (typeof structuredClone === "function" ? structuredClone(value) : value);
+    const clone = (input) => (typeof structuredClone === "function" ? structuredClone(input) : input);
+    const nextValue = deleted ? undefined : clone(value);
     const errors = [];
 
-    const appState = await codexPlusFeatureLabApplicationStateService();
+    const host = await codexPlusFeatureLabHostServices();
+    const settingsSvc = host?.settings || null;
+    const appState = host?.applicationState || null;
+
+    if (settingsSvc && typeof settingsSvc.write === "function") {
+      const fallbackDefault = defaultValue !== undefined ? defaultValue : codexPlusFeatureLabDefaultForKey(key);
+      const settingsValue = deleted ? (fallbackDefault !== undefined ? clone(fallbackDefault) : undefined) : nextValue;
+      try {
+        await codexPlusFeatureLabSettleRpc(settingsSvc.write(key, settingsValue));
+        return;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
     if (appState && typeof appState.updatePersistedAtom === "function") {
       try {
         await codexPlusFeatureLabSettleRpc(appState.updatePersistedAtom(key, nextValue));
@@ -49376,7 +49489,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
 
     if (errors.length) throw errors[0];
-    throw new Error("当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）");
+    throw new Error("当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）");
   }
 
   /** 查询 Mini / 刘海浮窗当前是否打开。 */
@@ -50211,7 +50324,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
     const readSpecValue = (spec) => {
       if (Object.prototype.hasOwnProperty.call(state.atoms, spec.key) && state.atoms[spec.key] !== undefined) {
-        return { value: state.atoms[spec.key], custom: true };
+        const value = state.atoms[spec.key];
+        return { value, custom: !codexPlusFeatureLabValueEquals(value, spec.defaultValue) };
       }
       return { value: spec.defaultValue, custom: false };
     };
@@ -50219,7 +50333,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const updateAtom = async (spec, nextValue, { deleted = false } = {}) => {
       setStatus(`正在写入 ${spec.key}…`);
       try {
-        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, { deleted });
+        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, {
+          deleted,
+          defaultValue: spec.defaultValue,
+        });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
         setStatus(
