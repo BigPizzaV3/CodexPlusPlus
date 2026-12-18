@@ -593,6 +593,15 @@ pub(crate) async fn open_responses_for_agent(
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
     // 记忆托管请求（cpx-memory/extract / cpx-memory/consolidation，#3718）由路由层按阶段严格解析，
     // 不参与起名改写、子代理继承或已退役模型拦截。
+    // 非 ASCII 供应商/模型组在 Codex 传输层使用纯 ASCII 路由别名（#3830），入站先还原为逻辑模型名，
+    // 使子代理继承、停用/退役拦截、动态路由、普通/预热/压缩转发与请求日志都看到一致的逻辑身份。
+    if *agent == ToolId::Codex
+        && let Some(binding) = gateway.active_binding(agent)
+        && let Some(raw_model) = request.get("model").and_then(Value::as_str)
+        && let Some(logical) = route::codex_alias_target(&gateway, binding, raw_model)
+    {
+        request["model"] = Value::String(logical);
+    }
     let requested_model = request.get("model").and_then(Value::as_str).unwrap_or("");
     let is_memory_request = crate::aggregate_catalog::is_aggregate_memory_model(requested_model);
     let title_model = if is_memory_request {
@@ -2052,6 +2061,15 @@ async fn handle_models(
             "has_more": false,
             "first_id": models.first(),
             "last_id": models.last()
+        }),
+        ToolId::Codex => json!({
+            "object": "list",
+            "data": models.iter().map(|model| json!({
+                "id": route::codex_transport_model(model),
+                "object": "model",
+                "created": 0,
+                "owned_by": "codex-plus"
+            })).collect::<Vec<_>>()
         }),
         _ => json!({
             "object": "list",

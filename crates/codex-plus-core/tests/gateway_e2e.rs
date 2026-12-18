@@ -1973,6 +1973,136 @@ async fn gateway_end_to_end() {
     assert_eq!(post(port, path, token, &request("unrecognized-model")).await.0, 200);
     assert_eq!(generic_seen.lock().unwrap().last().unwrap().1["model"], "deepseek-v4-pro");
 
+    // #3830：非 ASCII 供应商/模型组经 Codex /v1/models 暴露纯 ASCII 传输标识，
+    // 附带 x-codex-routing-hint 请求头发起预热（generate: false）、普通会话与远程压缩
+    // (/responses/compact) 均能准确还原并路由到目标上游。
+    let compact_json = serde_json::to_string(&json!({
+        "id": "resp_compact_3830",
+        "object": "response.compaction",
+        "output": [{"type": "compaction", "id": "cmp_3830", "encrypted_content": "enc_3830"}]
+    }))
+    .unwrap();
+    let (non_ascii_base, non_ascii_seen) = mock_upstream(vec![
+        (200, "text/event-stream", chat_sse("prewarm ok")),
+        (200, "text/event-stream", chat_sse("turn ok")),
+        (200, "application/json", compact_json),
+    ])
+    .await;
+    let mut non_ascii_relay = relay(
+        "catalog(本地分组)",
+        &non_ascii_base,
+        "synthetic-non-ascii",
+        RelayProtocol::Responses,
+        "model-name",
+    );
+    non_ascii_relay.name = "catalog(本地分组)".into();
+    let mut other_relay = relay(
+        "ascii-peer",
+        &generic_base,
+        "synthetic-ascii-peer",
+        RelayProtocol::Responses,
+        "model-name",
+    );
+    other_relay.name = "ASCII Peer".into();
+    gateway.providers.extend(providers(vec![non_ascii_relay, other_relay]));
+    gateway.groups.push(GatewayGroup {
+        id: "本地分组".into(),
+        name: "本地分组".into(),
+        mode: GroupMode::InOrder,
+        members: vec![GroupMember {
+            model: "catalog(本地分组)/model-name".into(),
+            weight: 1,
+        }],
+        ..GatewayGroup::default()
+    });
+    let non_ascii_binding = binding("catalog(本地分组)/model-name", token);
+    gateway.bindings.insert("codex".into(), non_ascii_binding);
+    save(&gateway);
+
+    let codex_models = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/gw/codex/v1/models"))
+        .header("x-api-key", token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let codex_ids: Vec<String> = codex_models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_string())
+        .collect();
+    for id in &codex_ids {
+        let hv = reqwest::header::HeaderValue::from_str(id).unwrap();
+        assert_eq!(hv.to_str().unwrap(), id, "Codex /v1/models 返回非 ASCII id: {id}");
+    }
+    let transport_provider = codex_plus_core::gateway::route::codex_transport_model("catalog(本地分组)/model-name");
+    let transport_group = codex_plus_core::gateway::route::codex_transport_model("group/本地分组");
+    assert!(codex_ids.contains(&transport_provider), "{codex_ids:?}");
+    assert!(codex_ids.contains(&transport_group), "{codex_ids:?}");
+
+    let client = reqwest::Client::new();
+    // 1) 预热风格请求（generate: false）+ x-codex-routing-hint 请求头
+    let prewarm = client
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+        .header("x-api-key", token)
+        .header("x-codex-routing-hint", &transport_provider)
+        .json(&json!({
+            "model": transport_provider,
+            "generate": false,
+            "stream": true,
+            "input": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prewarm.status(), 200);
+    let _ = prewarm.text().await.unwrap();
+
+    // 2) 普通会话请求（通过中文模型组传输别名）+ x-codex-routing-hint 请求头
+    let turn = client
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses"))
+        .header("x-api-key", token)
+        .header("x-codex-routing-hint", &transport_group)
+        .json(&json!({
+            "model": transport_group,
+            "stream": true,
+            "input": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn.status(), 200);
+    let _ = turn.text().await.unwrap();
+
+    // 3) 远程压缩请求（/responses/compact）+ x-codex-routing-hint 请求头
+    let compact = client
+        .post(format!("http://127.0.0.1:{port}/gw/codex/v1/responses/compact"))
+        .header("x-api-key", token)
+        .header("x-codex-routing-hint", &transport_provider)
+        .json(&json!({
+            "model": transport_provider,
+            "input": [{"role": "user", "content": "summarize"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact.status(), 200);
+    let _ = compact.text().await.unwrap();
+
+    {
+        let recorded = non_ascii_seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "预热、普通会话和压缩都应命中中文供应商上游");
+        assert!(recorded[0].0.contains("POST /v1/responses "));
+        assert_eq!(recorded[0].1["model"], "model-name");
+        assert!(recorded[1].0.contains("POST /v1/responses "));
+        assert_eq!(recorded[1].1["model"], "model-name");
+        assert!(recorded[2].0.contains("POST /v1/responses/compact "));
+        assert_eq!(recorded[2].1["model"], "model-name");
+    }
+
     stop_during_helper_replacement(port);
 }
 
