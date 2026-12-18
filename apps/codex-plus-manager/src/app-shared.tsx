@@ -128,6 +128,7 @@ export const defaultSettings: BackendSettings = {
   protocolProxyAutoRetryMaxAttempts: 5,
   protocolProxyAutoRetryAttemptsVersion: 1,
   protocolProxyAutoRetryIntervalSeconds: 2,
+  protocolProxyAutoRetryTotalWaitSeconds: 120,
   protocolProxyAutoRetryStatusCodes: [],
   protocolProxyAutoRetryMode: "streaming",
   protocolProxyAutoRetryCommitDelayMs: 1000,

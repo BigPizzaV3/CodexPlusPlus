@@ -13,12 +13,14 @@ fn proxy_auto_retry_defaults_to_off_and_missing_keys_stay_off() {
     assert!(!defaults.protocol_proxy_auto_retry);
     assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
     assert_eq!(defaults.protocol_proxy_auto_retry_interval_seconds, 2);
+    assert_eq!(defaults.protocol_proxy_auto_retry_total_wait_seconds, 120);
     assert_eq!(defaults.protocol_proxy_auto_retry_mode, "streaming");
     assert_eq!(defaults.protocol_proxy_auto_retry_commit_delay_ms, 1000);
     let raw = serde_json::to_value(&defaults).unwrap();
     assert_eq!(raw["protocolProxyAutoRetry"], json!(false));
     assert_eq!(raw["protocolProxyAutoRetryMaxAttempts"], json!(5));
     assert_eq!(raw["protocolProxyAutoRetryIntervalSeconds"], json!(2));
+    assert_eq!(raw["protocolProxyAutoRetryTotalWaitSeconds"], json!(120));
     assert_eq!(raw["protocolProxyAutoRetryCommitDelayMs"], json!(1000));
 
     // 没有这些键的 settings.json（新装，或 2.9.0 保存时已经丢掉）：补默认值，开关是关的。
@@ -30,6 +32,7 @@ fn proxy_auto_retry_defaults_to_off_and_missing_keys_stay_off() {
     assert!(!settings.protocol_proxy_auto_retry);
     assert_eq!(settings.protocol_proxy_auto_retry_max_attempts, 5);
     assert_eq!(settings.protocol_proxy_auto_retry_interval_seconds, 2);
+    assert_eq!(settings.protocol_proxy_auto_retry_total_wait_seconds, 120);
     assert_eq!(settings.protocol_proxy_auto_retry_mode, "streaming");
     assert_eq!(settings.protocol_proxy_auto_retry_commit_delay_ms, 1000);
     assert!(settings.codex_app_thread_id_badge);
@@ -37,7 +40,7 @@ fn proxy_auto_retry_defaults_to_off_and_missing_keys_stay_off() {
 
 #[test]
 fn old_settings_with_auto_retry_keys_are_read_and_kept_on_save() {
-    // 2.8.0 及更早显式开着的用户：按存的值读入，整份保存、部分更新后六个键都还在（2.9.0 会丢掉）。
+    // 旧配置缺少等待上限时补默认值；已存在的重试设置整份保存、部分更新后仍保留。
     let old = r#"{"providerSyncEnabled":false,"protocolProxyAutoRetry":true,"protocolProxyAutoRetryMaxAttempts":3,"protocolProxyAutoRetryIntervalSeconds":4,"protocolProxyAutoRetryStatusCodes":[429,503],"protocolProxyAutoRetryMode":"buffered","protocolProxyAutoRetryCommitDelayMs":1500,"customField":1}"#;
     let assert_kept = |saved: &serde_json::Value| {
         assert_eq!(saved["protocolProxyAutoRetry"], json!(true), "{saved}");
@@ -58,7 +61,10 @@ fn old_settings_with_auto_retry_keys_are_read_and_kept_on_save() {
     assert_eq!(loaded.protocol_proxy_auto_retry_status_codes, vec![429, 503]);
     assert_eq!(loaded.protocol_proxy_auto_retry_mode, "buffered");
     store.save(&loaded).unwrap();
-    assert_kept(&serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap());
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_kept(&saved);
+    assert_eq!(saved["protocolProxyAutoRetryTotalWaitSeconds"], json!(120));
 
     // 只改别的键的部分更新也不能把它们丢掉。
     std::fs::write(&path, old).unwrap();
@@ -67,6 +73,13 @@ fn old_settings_with_auto_retry_keys_are_read_and_kept_on_save() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved["providerSyncEnabled"], json!(true));
     assert_kept(&saved);
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .protocol_proxy_auto_retry_total_wait_seconds,
+        120
+    );
 }
 
 #[test]
@@ -79,12 +92,14 @@ fn proxy_auto_retry_round_trips_through_partial_updates() {
     settings.protocol_proxy_auto_retry = false;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_total_wait_seconds = 240;
     settings.protocol_proxy_auto_retry_commit_delay_ms = 2500;
     store.save(&settings).unwrap();
     let loaded = store.load().unwrap();
     assert!(!loaded.protocol_proxy_auto_retry);
     assert_eq!(loaded.protocol_proxy_auto_retry_max_attempts, 3);
     assert_eq!(loaded.protocol_proxy_auto_retry_interval_seconds, 0);
+    assert_eq!(loaded.protocol_proxy_auto_retry_total_wait_seconds, 240);
     assert_eq!(loaded.protocol_proxy_auto_retry_commit_delay_ms, 2500);
 
     // 四个键都要真正写进去，证明 merge 白名单里都有。
@@ -93,6 +108,7 @@ fn proxy_auto_retry_round_trips_through_partial_updates() {
             "protocolProxyAutoRetry": true,
             "protocolProxyAutoRetryMaxAttempts": 7,
             "protocolProxyAutoRetryIntervalSeconds": 9,
+            "protocolProxyAutoRetryTotalWaitSeconds": 300,
             "protocolProxyAutoRetryMode": "buffered",
             "protocolProxyAutoRetryCommitDelayMs": 0,
         }))
@@ -101,6 +117,7 @@ fn proxy_auto_retry_round_trips_through_partial_updates() {
     assert!(updated.protocol_proxy_auto_retry);
     assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 7);
     assert_eq!(updated.protocol_proxy_auto_retry_interval_seconds, 9);
+    assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 300);
     assert_eq!(updated.protocol_proxy_auto_retry_mode, "buffered");
     assert_eq!(updated.protocol_proxy_auto_retry_commit_delay_ms, 0);
 
@@ -109,6 +126,7 @@ fn proxy_auto_retry_round_trips_through_partial_updates() {
     assert_eq!(raw["protocolProxyAutoRetry"], json!(true));
     assert_eq!(raw["protocolProxyAutoRetryMaxAttempts"], json!(7));
     assert_eq!(raw["protocolProxyAutoRetryIntervalSeconds"], json!(9));
+    assert_eq!(raw["protocolProxyAutoRetryTotalWaitSeconds"], json!(300));
     assert_eq!(raw["protocolProxyAutoRetryMode"], json!("buffered"));
     assert_eq!(raw["protocolProxyAutoRetryCommitDelayMs"], json!(0));
     // 只改这三个键不该动到别的字段。
@@ -122,6 +140,7 @@ fn proxy_auto_retry_ranges_are_clamped_on_load_and_update() {
     let mut raw = serde_json::to_value(BackendSettings::default()).unwrap();
     raw["protocolProxyAutoRetryMaxAttempts"] = json!(999);
     raw["protocolProxyAutoRetryIntervalSeconds"] = json!(999);
+    raw["protocolProxyAutoRetryTotalWaitSeconds"] = json!(9999);
     raw["protocolProxyAutoRetryCommitDelayMs"] = json!(99999);
     std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
@@ -129,23 +148,27 @@ fn proxy_auto_retry_ranges_are_clamped_on_load_and_update() {
     let loaded = store.load().unwrap();
     assert_eq!(loaded.protocol_proxy_auto_retry_max_attempts, 20);
     assert_eq!(loaded.protocol_proxy_auto_retry_interval_seconds, 30);
+    assert_eq!(loaded.protocol_proxy_auto_retry_total_wait_seconds, 3600);
     assert_eq!(loaded.protocol_proxy_auto_retry_commit_delay_ms, 10000);
 
     let updated = store
         .update(json!({
             "protocolProxyAutoRetryMaxAttempts": 1000,
             "protocolProxyAutoRetryIntervalSeconds": 1000,
+            "protocolProxyAutoRetryTotalWaitSeconds": 0,
             "protocolProxyAutoRetryCommitDelayMs": 100000,
         }))
         .unwrap();
     assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 20);
     assert_eq!(updated.protocol_proxy_auto_retry_interval_seconds, 30);
+    assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 1);
     assert_eq!(updated.protocol_proxy_auto_retry_commit_delay_ms, 10000);
 
     let raw: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(raw["protocolProxyAutoRetryMaxAttempts"], json!(20));
     assert_eq!(raw["protocolProxyAutoRetryIntervalSeconds"], json!(30));
+    assert_eq!(raw["protocolProxyAutoRetryTotalWaitSeconds"], json!(1));
     assert_eq!(raw["protocolProxyAutoRetryCommitDelayMs"], json!(10000));
 }
 

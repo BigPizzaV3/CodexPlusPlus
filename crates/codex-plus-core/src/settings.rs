@@ -1965,7 +1965,7 @@ pub struct BackendSettings {
     /// 上游明确额度耗尽或登录失效时不重试（#3229）。
     #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，但累计退避等待固定最多 120 秒。
+    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，仍受累计退避等待上限约束。
     #[serde(
         rename = "protocolProxyAutoRetryMaxAttempts",
         default = "default_protocol_proxy_auto_retry_max_attempts"
@@ -1984,8 +1984,14 @@ pub struct BackendSettings {
         default = "default_protocol_proxy_auto_retry_interval_seconds"
     )]
     pub protocol_proxy_auto_retry_interval_seconds: u64,
+    /// 单个请求自动重试的累计退避等待上限（秒），不含每次上游请求耗时。
+    #[serde(
+        rename = "protocolProxyAutoRetryTotalWaitSeconds",
+        default = "default_protocol_proxy_auto_retry_total_wait_seconds"
+    )]
+    pub protocol_proxy_auto_retry_total_wait_seconds: u64,
     /// 上游直接返回这些 HTTP 状态码时由代理退避重发（Retry-After 优先），
-    /// 与重试次数和固定 120 秒累计退避上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
+    /// 与重试次数和累计退避等待上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
     /// 需要的用户自行加入 429 等（issue #2653）。
     #[serde(
         rename = "protocolProxyAutoRetryStatusCodes",
@@ -2203,6 +2209,8 @@ impl Default for BackendSettings {
                 PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION,
             protocol_proxy_auto_retry_interval_seconds:
                 default_protocol_proxy_auto_retry_interval_seconds(),
+            protocol_proxy_auto_retry_total_wait_seconds:
+                default_protocol_proxy_auto_retry_total_wait_seconds(),
             protocol_proxy_auto_retry_status_codes:
                 default_protocol_proxy_auto_retry_status_codes(),
             protocol_proxy_auto_retry_mode: default_protocol_proxy_auto_retry_mode(),
@@ -2731,7 +2739,7 @@ pub fn default_protocol_proxy_auto_retry_max_attempts() -> u32 {
 }
 
 /// `protocolProxyAutoRetryMaxAttempts` 的当前语义版本。版本 0 / 缺失表示旧配置，
-/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍固定封顶 120 秒）。
+/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍受单独上限约束）。
 pub const PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION: u32 = 1;
 
 pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
@@ -2744,6 +2752,16 @@ pub fn default_protocol_proxy_auto_retry_interval_seconds() -> u64 {
 
 pub fn clamp_protocol_proxy_auto_retry_interval_seconds(value: u64) -> u64 {
     value.min(30)
+}
+
+pub const PROTOCOL_PROXY_AUTO_RETRY_TOTAL_WAIT_SECONDS_MAX: u64 = 3_600;
+
+pub fn default_protocol_proxy_auto_retry_total_wait_seconds() -> u64 {
+    120
+}
+
+pub fn clamp_protocol_proxy_auto_retry_total_wait_seconds(value: u64) -> u64 {
+    value.clamp(1, PROTOCOL_PROXY_AUTO_RETRY_TOTAL_WAIT_SECONDS_MAX)
 }
 
 /// 默认不重试任何 HTTP 状态码：HTTP 错误重试曾按使用反馈整体下线（bd4e90d1），
@@ -4025,6 +4043,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_protocol_proxy_auto_retry_interval_seconds(value)),
         );
     }
+    if let Some(value) = source
+        .get("protocolProxyAutoRetryTotalWaitSeconds")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "protocolProxyAutoRetryTotalWaitSeconds".to_string(),
+            Value::from(clamp_protocol_proxy_auto_retry_total_wait_seconds(value)),
+        );
+    }
     if let Some(items) = source
         .get("protocolProxyAutoRetryStatusCodes")
         .and_then(Value::as_array)
@@ -5013,6 +5040,10 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         clamp_protocol_proxy_auto_retry_interval_seconds(
             settings.protocol_proxy_auto_retry_interval_seconds,
         );
+    settings.protocol_proxy_auto_retry_total_wait_seconds =
+        clamp_protocol_proxy_auto_retry_total_wait_seconds(
+            settings.protocol_proxy_auto_retry_total_wait_seconds,
+        );
     settings.protocol_proxy_auto_retry_mode =
         normalize_protocol_proxy_auto_retry_mode(&settings.protocol_proxy_auto_retry_mode);
     settings.protocol_proxy_auto_retry_status_codes =
@@ -5371,6 +5402,7 @@ mod tests {
     fn retry_and_upstream_timeout_settings_default_clamp_and_round_trip() {
         let defaults = BackendSettings::default();
         assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
+        assert_eq!(defaults.protocol_proxy_auto_retry_total_wait_seconds, 120);
         assert_eq!(
             defaults.protocol_proxy_auto_retry_attempts_version,
             PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
@@ -5397,6 +5429,7 @@ mod tests {
         }
         let legacy: BackendSettings = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.protocol_proxy_auto_retry_attempts_version, 0);
+        assert_eq!(legacy.protocol_proxy_auto_retry_total_wait_seconds, 120);
         assert_eq!(legacy.upstream_connect_timeout_secs, 5);
         assert_eq!(legacy.upstream_stream_idle_timeout_secs, 300);
 
@@ -5405,11 +5438,13 @@ mod tests {
         let updated = store
             .update(json!({
                 "protocolProxyAutoRetryMaxAttempts": 0,
+                "protocolProxyAutoRetryTotalWaitSeconds": 3600,
                 "upstreamConnectTimeoutSecs": 0,
                 "upstreamStreamIdleTimeoutSecs": 36_000,
             }))
             .unwrap();
         assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 3600);
         assert_eq!(
             updated.protocol_proxy_auto_retry_attempts_version,
             PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
@@ -5420,11 +5455,13 @@ mod tests {
         let updated = store
             .update(json!({
                 "protocolProxyAutoRetryMaxAttempts": 99,
+                "protocolProxyAutoRetryTotalWaitSeconds": 9999,
                 "upstreamConnectTimeoutSecs": 500,
                 "upstreamStreamIdleTimeoutSecs": 1,
             }))
             .unwrap();
         assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 20);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 3600);
         assert_eq!(updated.upstream_connect_timeout_secs, 300);
         assert_eq!(updated.upstream_stream_idle_timeout_secs, 30);
         let stored = fs::read_to_string(dir.path().join("settings.json")).unwrap();
