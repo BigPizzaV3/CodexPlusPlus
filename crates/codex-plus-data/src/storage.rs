@@ -2869,6 +2869,8 @@ mod history_base_delete_guard_tests {
 
         // 引用方只剩孤儿 rollout（库里没行）：消息仍含 id，便于对照排查。
         let db = create_threads_db(&db_path);
+        // 孤儿场景要求库里没有引用方行：清掉第一段插入的两行后只保留目标会话。
+        db.execute("DELETE FROM threads", []).unwrap();
         db.execute(
             "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
             [logical, leaf_path.to_str().unwrap(), "目标会话"],
