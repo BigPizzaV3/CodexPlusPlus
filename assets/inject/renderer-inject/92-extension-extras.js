@@ -348,7 +348,7 @@
         field.value = String(question.input.default ?? "");
         field.placeholder = String(question.input.placeholder ?? "");
       }
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
         codexPlusTranslateInjectedSubtree(overlay);
       }
       const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;

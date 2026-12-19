@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RefreshCw } from "lucide-react";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 
 type BackupUsage = { backupCount: number; measuredCount: number; bytes: number; errors: string[] };
 type CachedUsage = { usage: BackupUsage; revision: string; scannedAt: number };
@@ -47,7 +47,7 @@ export function SkillBackupUsage({ backupRevision }: { backupRevision: string })
   const usage = result?.usage;
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   const unit = usage?.bytes ? Math.min(Math.floor(Math.log(usage.bytes) / Math.log(1024)), units.length - 1) : 0;
-  const locale = typeof getLanguage === "function" && getLanguage() === "en" ? "en-US" : "zh-CN";
+  const locale = intlLocale();
   const size = usage ? `${(usage.bytes / (1024 ** unit)).toLocaleString(locale, { maximumFractionDigits: unit ? 1 : 0 })} ${units[unit]}` : "";
   return <div>
     <div className="mg-row-actions">

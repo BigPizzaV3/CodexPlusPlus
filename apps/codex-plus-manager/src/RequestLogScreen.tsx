@@ -32,7 +32,7 @@ import { usePolling } from "./use-polling";
 import { Menu, MenuItem } from "./ManagementPages";
 import { errorText } from "@/lib/utils";
 import { mergeRequestLogDelta, reuseRequestLogEntries, type RequestLogCursor } from "./request-log-merge";
-import { getLanguage, t, tf } from "@/i18n";
+import { intlLocale, t, tf } from "@/i18n";
 import { CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
 import { RequestBodyInspector, type RequestBodyInspectorPoolItem } from "./RequestBodyInspector";
 import type { RequestLogEntry, Status } from "./app-types";
@@ -61,7 +61,7 @@ function formatRequestLogTime(timestampMs: number) {
     date.getFullYear() === now.getFullYear()
     && date.getMonth() === now.getMonth()
     && date.getDate() === now.getDate();
-  const time = date.toLocaleTimeString(getLanguage() === "en" ? "en-US" : "zh-CN", { hour12: false });
+  const time = date.toLocaleTimeString(intlLocale(), { hour12: false });
   return sameDay ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`;
 }
 
@@ -502,7 +502,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   }, [hasRunning]);
 
   const { sinceMs, untilMs } = usageRangeBounds(range);
-  const localDate = (ms: number) => new Date(ms).toLocaleDateString(getLanguage() === "en" ? "en-US" : "zh-CN");
+  const localDate = (ms: number) => new Date(ms).toLocaleDateString(intlLocale());
   const rangeLabel = sinceMs === null ? t("全部时间") : untilMs === null
     ? tf("本地时间 {0} 00:00 至今", [localDate(sinceMs)])
     : tf("本地时间 {0} 全天", [localDate(sinceMs)]);
@@ -869,7 +869,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         <p className="field-hint request-log-note">
           {rangeLabel}{more || partial ? " · " : ""}
           {more ? tf("只显示最近 {0} 条。", [REQUEST_LOG_LIMIT]) : ""}
-          {partial && oldestMs ? tf("请求日志按大小滚动，最早只到 {0}；更早的请求只计入统计。", [new Date(oldestMs).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })]) : ""}
+          {partial && oldestMs ? tf("请求日志按大小滚动，最早只到 {0}；更早的请求只计入统计。", [new Date(oldestMs).toLocaleString(intlLocale(), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })]) : ""}
         </p>
       ) : null}
     </div>

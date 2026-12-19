@@ -3,12 +3,17 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 889
+      "lines": 973
     },
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
       "lines": 3162
+    },
+    {
+      "name": "01-i18n-tw.generated.js",
+      "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
+      "lines": 3303
     },
     {
       "name": "01-registry.js",
@@ -63,7 +68,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 4394
+      "lines": 4466
     },
     {
       "name": "41-extension-detail.js",
@@ -78,7 +83,7 @@
     {
       "name": "41-extension-publish.js",
       "description": "侧栏内发布拓展到 GitHub：检查、版本草稿、提交、结果与分享",
-      "lines": 204
+      "lines": 205
     },
     {
       "name": "42-provider-editing.generated.js",
@@ -193,7 +198,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1778
+      "lines": 1780
     },
     {
       "name": "91-remote-events.js",
@@ -263,7 +268,7 @@
     {
       "name": "96-daily-ui.js",
       "description": "新任务偏好、侧栏显示项目与消息书签",
-      "lines": 846
+      "lines": 848
     },
     {
       "name": "96-dream-skin-page.js",

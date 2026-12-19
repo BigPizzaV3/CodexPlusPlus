@@ -105,7 +105,7 @@ export const defaultSettings: BackendSettings = {
   codexAppPasteFix: false,
   codexAppPromptArgs: true,
   codexAppSlashSkillsBar: true,
-  codexAppForceChineseLocale: false,
+  codexAppForceChineseLocale: "off",
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
   codexAppThreadScrollRestore: true,

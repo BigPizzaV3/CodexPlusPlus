@@ -119,7 +119,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   relayProfilesEnabled: boolean;
   localConfigProviderImported: boolean;
   enhancementsEnabled: boolean;
-  uiLanguage?: "" | "zh" | "en";
+  uiLanguage?: "" | "zh" | "zh-TW" | "en";
   codexAppStandaloneQuotaUnlock: boolean;
   codexAppPluginMarketplaceUnlock: boolean;
   codexAppModelWhitelistUnlock: boolean;
@@ -133,7 +133,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppPasteFix: boolean;
   codexAppPromptArgs: boolean;
   codexAppSlashSkillsBar: boolean;
-  codexAppForceChineseLocale: boolean;
+  codexAppForceChineseLocale: "off" | "system" | "zh-CN" | "zh-TW";
   codexAppThreadIdBadge: boolean;
   codexAppConversationView: boolean;
   codexAppThreadScrollRestore: boolean;

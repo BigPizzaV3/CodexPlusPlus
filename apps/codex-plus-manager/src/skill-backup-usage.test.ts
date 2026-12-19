@@ -55,6 +55,7 @@ test("backup usage scans on opening and manual refresh, and labels incomplete re
     },
     t: (value: string) => value,
     tf: (value: string, args: any[]) => value.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
+    intlLocale: () => "zh-CN",
     invoke: (command: string) => {
       calls.push(command);
       return new Promise((resolve, reject) => { resolveUsage = resolve; rejectUsage = reject; });

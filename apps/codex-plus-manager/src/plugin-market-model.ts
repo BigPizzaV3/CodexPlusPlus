@@ -61,12 +61,13 @@ const shelfKey = (text: string) => text.trim().toLowerCase().replace(/[^a-z0-9]+
  * 合集照列成员；分类里一个插件只列一次；目录没列到的按包里的分类归组，认不出的进「其他」。
  * 没有分组的旧索引返回空，页面直接平铺。
  */
-export function pluginMarketShelves(plugins: MarketPlugin[], sections: MarketSection[], language: "zh" | "en"): MarketShelf[] {
+export function pluginMarketShelves(plugins: MarketPlugin[], sections: MarketSection[], language: "zh" | "zh-TW" | "en"): MarketShelf[] {
   if (!sections.length) return [];
   const byId = new Map(plugins.map((plugin) => [plugin.id, plugin]));
   const shelves: MarketShelf[] = sections.map((section) => ({
     slug: section.slug,
-    title: (language === "zh" ? section.title.zh : undefined) || section.title.en || section.slug,
+    // zh / zh-TW 都优先取 catalog 里对应语言的标题，再退回 en / slug。
+    title: section.title[language] || section.title.zh || section.title.en || section.slug,
     plugins: [],
   }));
   const rank = new Map<string, number>();
@@ -90,7 +91,7 @@ export function pluginMarketShelves(plugins: MarketPlugin[], sections: MarketSec
     if (placed.has(plugin.id)) continue;
     let index = rank.get(shelfKey(plugin.category || "Other")) ?? other;
     if (index === undefined) {
-      index = other = shelves.push({ slug: "other", title: language === "zh" ? "其他" : "Other", plugins: [] }) - 1;
+      index = other = shelves.push({ slug: "other", title: language === "en" ? "Other" : "其他", plugins: [] }) - 1;
     }
     shelves[index].plugins.push(plugin);
   }

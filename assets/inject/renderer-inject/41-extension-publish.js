@@ -1,6 +1,7 @@
   async function openCodexPlusExtensionPublish(page, id) {
     const t = codexPlusL;
-    const message = (text) => escapeHtml(codexPlusUiIsEnglish() ? codexPlusTranslatePlainText(text) : text);
+    // codexPlusT 按当前界面语言（en / zh-TW / zh）翻译，简中原样返回。
+    const message = (text) => escapeHtml(codexPlusT(text));
     const mine = codexPlusExtensionSources.mine;
     if (mine.busy) {
       showToast(t("GitHub 操作仍在进行中。", "A GitHub operation is still in progress."), { type: "warn" });
