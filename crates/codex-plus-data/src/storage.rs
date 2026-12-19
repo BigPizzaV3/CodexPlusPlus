@@ -835,9 +835,12 @@ impl SQLiteStorageAdapter {
             &file_sources,
             DeleteIntent::Manual,
         )? {
+            // 引用方只报 UUID 时用户无从下手（#3796）：能查到标题就带上，
+            // 并明确给出处理路径——先删引用方，再删本会话。
+            let who = dependent_display(db, &dependent);
             return Ok(failed(
                 &thread_id,
-                format!("forked history still references it (referenced by {dependent})"),
+                format!("forked history still references it (referenced by {who})；请先删除该会话，再删除本会话"),
             ));
         }
         self.add_thread_sidebar_backups(&mut tables, &thread_id)?;
@@ -2275,6 +2278,26 @@ fn find_history_base_dependent(
     Ok(None)
 }
 
+/// 把引用方标识展示成「标题 (id)」；查不到标题（引用方是孤儿 rollout 或不在当前库）
+/// 时原样返回 id（#3796）。
+fn dependent_display(db: &Connection, dependent: &str) -> String {
+    let Ok(uuid) = uuid::Uuid::parse_str(dependent.trim()) else {
+        return dependent.to_string();
+    };
+    let Ok(title) = db.query_row(
+        "SELECT title FROM threads WHERE id = ?1 LIMIT 1",
+        [dependent.trim()],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return dependent.to_string();
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return dependent.to_string();
+    }
+    format!("「{title}」({uuid})")
+}
+
 fn history_scan_meta(
     path: &Path,
     intent: DeleteIntent,
@@ -2661,7 +2684,7 @@ mod history_base_delete_guard_tests {
     fn create_threads_db(path: &Path) -> Connection {
         let db = Connection::open(path).unwrap();
         db.execute_batch(
-            "CREATE TABLE threads (
+            "CREATE TABLE IF NOT EXISTS threads (
                 id TEXT PRIMARY KEY,
                 rollout_path TEXT NOT NULL,
                 title TEXT NOT NULL DEFAULT ''
@@ -2791,6 +2814,81 @@ mod history_base_delete_guard_tests {
             result.message
         );
         assert!(leaf_path.exists(), "被拒绝时不应删除 rollout 文件");
+    }
+
+    /// issue #3796：拒绝删除时提示要能操作——引用方是本地库里的会话就带标题，
+    /// 是查不到的孤儿 rollout 时至少保留 id。
+    #[test]
+    fn forked_history_block_message_names_referencing_thread_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        let db = create_threads_db(&db_path);
+
+        let logical = "00000000-0000-4000-8000-000000000c01";
+        let leaf_seg = "00000000-0000-4000-8000-000000000c02";
+        let external = "00000000-0000-4000-8000-000000000c03";
+        let leaf_path = sessions.join(format!("rollout-2026-12-03T10-00-00-{leaf_seg}.jsonl"));
+        let external_path = sessions.join(format!("rollout-2026-12-03T11-00-00-{external}.jsonl"));
+        write_meta(&leaf_path, json!({ "id": logical }));
+        write_meta(
+            &external_path,
+            json!({"id": external, "history_base": {"thread_id": logical}}),
+        );
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [logical, leaf_path.to_str().unwrap(), "目标会话"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [external, external_path.to_str().unwrap(), "外部分支会话"],
+        )
+        .unwrap();
+        drop(db);
+
+        let adapter = SQLiteStorageAdapter::new(
+            db_path.clone(),
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home.clone());
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains("外部分支会话"),
+            "引用方在本地库里时应带标题：{}",
+            result.message
+        );
+        assert!(
+            result.message.contains("请先删除该会话"),
+            "应给出处理路径：{}",
+            result.message
+        );
+
+        // 引用方只剩孤儿 rollout（库里没行）：消息仍含 id，便于对照排查。
+        let db = create_threads_db(&db_path);
+        // 孤儿场景要求库里没有引用方行：清掉第一段插入的两行后只保留目标会话。
+        db.execute("DELETE FROM threads", []).unwrap();
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [logical, leaf_path.to_str().unwrap(), "目标会话"],
+        )
+        .unwrap();
+        drop(db);
+        let adapter = SQLiteStorageAdapter::new(
+            db_path,
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home);
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains(external),
+            "孤儿 rollout 引用时至少应保留 id：{}",
+            result.message
+        );
     }
 
     #[test]
