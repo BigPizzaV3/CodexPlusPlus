@@ -538,10 +538,33 @@ fn codex_gateway_model_catalog_for_identity(
     binding: &AgentBinding,
     signed_in: bool,
 ) -> CodexGatewayModelCatalog {
-    let model_list = agent_gateway_model_list(gateway, binding, &ToolId::Codex);
-    let use_review_route = !signed_in && !binding.auto_review_model.trim().is_empty();
-    let model_metadata = codex_model_metadata(gateway, binding, &model_list, use_review_route);
-    let model_auto_compact = codex_model_auto_compact(gateway, binding, &model_list);
+    let mut model_list = agent_gateway_model_list(gateway, binding, &ToolId::Codex);
+    let mut model_auto_compact = codex_model_auto_compact(gateway, binding, &model_list);
+    // 只覆盖官方 GPT 及含官方成员的裸名自动入口，指定中转和自定义组保留原值。
+    let preset = match binding.extra.get("officialContextPreset").and_then(Value::as_u64) {
+        Some(240000) => Some((272000, "88.235294%")),
+        Some(500000) => Some((500000, "90%")),
+        Some(1100000) => Some((1100000, "90%")),
+        _ => None,
+    };
+    if let Some((window, percent)) = preset {
+        let mut limits: BTreeMap<String, String> = serde_json::from_str(&model_auto_compact).unwrap_or_default();
+        model_list = model_list.lines().map(|line| {
+            let (slug, _) = crate::model_suffix::parse_model_suffix(line);
+            if !slug.starts_with("group/") && slug.rsplit('/').next().is_some_and(|s| s.starts_with("gpt-"))
+                && route::model_entry_members(gateway, binding, &slug).iter().any(|(relay, _)| {
+                    crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("chatgpt")
+                        || crate::official_login::is_official_login_profile(relay)
+                })
+            {
+                limits.insert(slug.clone(), percent.to_string());
+                format!("{slug}[{window}]")
+            } else { line.to_string() }
+        }).collect::<Vec<_>>().join("\n");
+        if !limits.is_empty() {
+            model_auto_compact = serde_json::to_string(&limits).unwrap_or(model_auto_compact);
+        }
+    }
     CodexGatewayModelCatalog {
         model_list,
         model_metadata,
@@ -6252,6 +6275,43 @@ mod tests {
         assert!(catalog(&binding, true)["gpt-6.3-astra"][key].is_null());
         binding.auto_review_model = "  ".into();
         assert!(catalog(&binding, false)["gpt-6.3-astra"][key].is_null());
+    }
+
+    #[test]
+    fn official_context_preset_updates_window_and_compaction_and_can_reset() {
+        let slug = "gpt-6.2-astra";
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "official".into(),
+                    relay_mode: RelayMode::Official,
+                    protocol: RelayProtocol::Responses,
+                    auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","account_id":"fixture"}}"#.into(),
+                    model: slug.into(),
+                    model_list: slug.into(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let mut binding = AgentBinding { model: slug.into(), ..AgentBinding::default() };
+        let baseline = codex_gateway_model_catalog(&gateway, &binding);
+        for (preset, window, compact) in [
+            (240_000, 272_000, "88.235294%"),
+            (500_000, 500_000, "90%"),
+            (1_100_000, 1_100_000, "90%"),
+        ] {
+            binding.extra.insert("officialContextPreset".into(), json!(preset));
+            let catalog = codex_gateway_model_catalog(&gateway, &binding);
+            assert!(catalog.model_list.lines().any(|entry| entry == format!("{slug}[{window}]")));
+            let compact_map: Value = serde_json::from_str(&catalog.model_auto_compact).unwrap();
+            assert_eq!(compact_map[slug], compact);
+        }
+        binding.extra.remove("officialContextPreset");
+        let restored = codex_gateway_model_catalog(&gateway, &binding);
+        assert_eq!(restored.model_list, baseline.model_list);
+        assert_eq!(restored.model_auto_compact, baseline.model_auto_compact);
     }
 
     #[test]
