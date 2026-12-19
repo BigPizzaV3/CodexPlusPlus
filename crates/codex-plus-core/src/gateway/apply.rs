@@ -694,14 +694,16 @@ fn codex_model_metadata(
         if crate::aggregate_catalog::is_aggregate_memory_model(&model) {
             // 全局聚合记忆托管模型（#3718）：沿用目标模型的能力元数据，标记为隐藏，不进 Codex 选择器。
             let members = route::codex_memory_target_members(gateway, binding, &model);
-            let mut fields = members
-                .first()
-                .and_then(|(relay, upstream)| {
+            let member_fields: Vec<Map<String, Value>> = members
+                .iter()
+                .filter_map(|(relay, upstream)| {
                     let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
                     member_catalog_entry(gateway, &mut member_catalogs, &relays, index, upstream)
                 })
                 .map(|entry| catalog_ui_fields(&entry))
-                .unwrap_or_default();
+                .collect();
+            let mut fields = member_fields.first().cloned().unwrap_or_default();
+            narrow_search_tool(&mut fields, &member_fields);
             if members
                 .iter()
                 .any(|(relay, _)| crate::relay_config::upstream_rejects_tool_search(relay))
@@ -779,6 +781,7 @@ fn codex_model_metadata(
                 fields.insert("additional_speed_tiers".into(), json!([]));
             }
             narrow_chat_tools(&mut fields, &member_fields);
+            narrow_search_tool(&mut fields, &member_fields);
             // 组里轮到不收图的那家就会失败：图片能力取各成员的交集。
             narrow_image_capability(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
@@ -963,6 +966,7 @@ fn codex_model_metadata(
                     .map(|entry| catalog_ui_fields(&entry))
                     .collect();
                 narrow_chat_tools(&mut fields, &member_fields);
+                narrow_search_tool(&mut fields, &member_fields);
                 narrow_image_capability(&mut fields, &member_fields);
                 narrow_multi_agent_version(
                     &mut fields,
@@ -972,6 +976,22 @@ fn codex_model_metadata(
             } else {
                 fields.insert("display_name".into(), json!(display));
                 fields.insert("codex_plus_group_id".into(), Value::Null);
+                let member_fields: Vec<Map<String, Value>> = auto_members
+                    .iter()
+                    .filter_map(|(member, member_upstream)| {
+                        let index = relays.iter().position(|relay| relay.id == member.id)?;
+                        member_catalog_entry(
+                            gateway,
+                            &mut member_catalogs,
+                            &relays,
+                            index,
+                            member_upstream,
+                        )
+                    })
+                    .map(|entry| catalog_ui_fields(&entry))
+                    .collect();
+                narrow_chat_tools(&mut fields, &member_fields);
+                narrow_search_tool(&mut fields, &member_fields);
                 narrow_multi_agent_version(&mut fields, &[], providers);
             }
             if codex_favorite(gateway, &relays, &model) {
@@ -1240,6 +1260,15 @@ fn narrow_chat_tools(fields: &mut Map<String, Value>, members: &[Map<String, Val
     }
 }
 
+fn narrow_search_tool(fields: &mut Map<String, Value>, members: &[Map<String, Value>]) {
+    if members
+        .iter()
+        .any(|m| m.get("supports_search_tool") == Some(&json!(false)))
+    {
+        fields.insert("supports_search_tool".into(), json!(false));
+    }
+}
+
 /// 目录条目里选择器要用的字段；整条（含基础指令等大字段）不进设置文件。
 fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
     let mut fields = Map::new();
@@ -1248,6 +1277,9 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         "supported_reasoning_levels",
         "default_reasoning_level",
         "supports_reasoning_summaries",
+        // tool_search 延迟加载能力（#3809）：成员目录按协议与用户覆写算出后带到网关目录，
+        // 避免 Chat Completions 供应商的 DeepSeek/Kimi 被外层 Responses 模板强行压回 false。
+        "supports_search_tool",
         // Fast（优先处理）按这两个字段判断能不能开；不带过去 Codex 里的 Fast 按钮就一直是灰的。
         "service_tiers",
         "additional_speed_tiers",
@@ -6177,6 +6209,111 @@ mod tests {
         assert!(bare["tool_mode"].is_null(), "混合路由不应只提供 exec");
         chat.model_metadata = json!({"gpt-6-sol":{"tool_mode":"code_mode_only"}}).to_string();
         assert_eq!(entry(&chat)["tool_mode"], "code_mode_only");
+    }
+
+    #[test]
+    fn chat_completions_deepseek_enables_search_tool_and_stays_consistent_with_group() {
+        let relay = |id: &str, protocol| RelayProfile {
+            id: id.into(),
+            name: id.into(),
+            relay_mode: RelayMode::PureApi,
+            protocol,
+            model: "deepseek-v4.1-flash".into(),
+            model_list: "deepseek-v4.1-flash".into(),
+            ..Default::default()
+        };
+        let chat = relay("opencode-go", RelayProtocol::ChatCompletions);
+        let responses = relay("deepseek-responses", RelayProtocol::Responses);
+        let member_entry = |profile: &RelayProfile| {
+            crate::aggregate_catalog::build_member_catalog(profile).unwrap()["models"][0].clone()
+        };
+        // Chat Completions 代理把 tool_search 转为标准 function 工具，不应继承 DeepSeek Responses 的 false；
+        // Responses 路径仍保留内置元数据里的 false。
+        assert_eq!(member_entry(&chat)["supports_search_tool"], true);
+        assert_eq!(member_entry(&responses)["supports_search_tool"], false);
+
+        // 单 Chat 供应商：直选 deepseek-v4.1-flash 与 group/deepseek 必须一致开启 supports_search_tool。
+        let mut gateway = GatewaySettings::default();
+        gateway
+            .providers
+            .push(crate::gateway::store::GatewayProvider::new(chat.clone(), "custom"));
+        gateway.groups.push(crate::gateway::store::GatewayGroup {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            members: vec![crate::gateway::store::GroupMember {
+                model: "opencode-go/deepseek-v4.1-flash".into(),
+                weight: 1,
+            }],
+            ..Default::default()
+        });
+        let binding = AgentBinding {
+            model: "deepseek-v4.1-flash".into(),
+            token: "fixture".into(),
+            ..Default::default()
+        };
+        let profile = codex_gateway_profile(&gateway, &binding, 57390, false).unwrap();
+        let catalog = crate::aggregate_catalog::build_member_catalog(&profile).unwrap();
+        let find = |cat: &Value, slug: &str| {
+            cat["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["slug"] == slug)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(find(&catalog, "deepseek-v4.1-flash")["supports_search_tool"], true);
+        assert_eq!(find(&catalog, "group/deepseek")["supports_search_tool"], true);
+
+        // 用户显式通过 model_metadata 或 disable_tool_search 关闭时，直选与模型组都必须尊重 false。
+        let mut explicit_off = chat.clone();
+        explicit_off.model_metadata =
+            json!({"deepseek-v4.1-flash": {"supports_search_tool": false}}).to_string();
+        assert_eq!(member_entry(&explicit_off)["supports_search_tool"], false);
+        let mut gw_off = gateway.clone();
+        gw_off.providers[0].relay = explicit_off;
+        let cat_off = crate::aggregate_catalog::build_member_catalog(
+            &codex_gateway_profile(&gw_off, &binding, 57390, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(find(&cat_off, "deepseek-v4.1-flash")["supports_search_tool"], false);
+        assert_eq!(find(&cat_off, "group/deepseek")["supports_search_tool"], false);
+
+        let mut flag_off = chat.clone();
+        flag_off.disable_tool_search = true;
+        assert_eq!(member_entry(&flag_off)["supports_search_tool"], false);
+
+        // 混合路由（Chat + Responses 共用裸名/模型组）必须收敛到 false，避免轮到 Responses 成员时 400。
+        let mut gw_mixed = gateway.clone();
+        gw_mixed
+            .providers
+            .push(crate::gateway::store::GatewayProvider::new(responses.clone(), "custom"));
+        gw_mixed.groups[0].members.push(crate::gateway::store::GroupMember {
+            model: "deepseek-responses/deepseek-v4.1-flash".into(),
+            weight: 1,
+        });
+        let cat_mixed = crate::aggregate_catalog::build_member_catalog(
+            &codex_gateway_profile(&gw_mixed, &binding, 57390, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(find(&cat_mixed, "opencode-go/deepseek-v4.1-flash")["supports_search_tool"], true);
+        assert_eq!(find(&cat_mixed, "deepseek-responses/deepseek-v4.1-flash")["supports_search_tool"], false);
+        assert_eq!(find(&cat_mixed, "deepseek-v4.1-flash")["supports_search_tool"], false);
+        assert_eq!(find(&cat_mixed, "group/deepseek")["supports_search_tool"], false);
+
+        // Responses 供应商若用户显式覆写 supports_search_tool=true，网关目录也应保留用户覆写。
+        let mut responses_override = responses;
+        responses_override.model_metadata =
+            json!({"deepseek-v4.1-flash": {"supports_search_tool": true}}).to_string();
+        let mut gw_override = GatewaySettings::default();
+        gw_override
+            .providers
+            .push(crate::gateway::store::GatewayProvider::new(responses_override, "custom"));
+        let cat_override = crate::aggregate_catalog::build_member_catalog(
+            &codex_gateway_profile(&gw_override, &binding, 57390, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(find(&cat_override, "deepseek-v4.1-flash")["supports_search_tool"], true);
     }
 
     #[test]
