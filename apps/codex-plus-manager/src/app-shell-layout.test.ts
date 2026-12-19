@@ -527,6 +527,7 @@ test("服务设置与请求避震由本地服务页共用，直连高级页不�
   assert.match(functionSource("SharedServiceSettings"), /helperMaxRequestBodyMib/);
   const retry = functionSource("RequestRetrySettings");
   assert.match(retry, /protocolProxyAutoRetryStatusCodes/);
+  assert.match(retry, /protocolProxyAutoRetryTotalWaitSeconds/);
   assert.match(retry, /request_max_retries \/ stream_max_retries/);
   assert.doesNotMatch(functionSource("ProxySettingsScreen"), /helperMaxRequestBodyMib|protocolProxyAutoRetryMaxAttempts/);
   assert.match(prop("RelayScreen", "advanced"), /<ProxySettingsScreen/);
