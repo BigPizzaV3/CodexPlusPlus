@@ -1155,7 +1155,7 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     let catalog_json = build_model_catalog_json_with_capabilities(
         &entries,
         fallback,
-        None,
+        |_| None,
         Some(false),
         false,
         provider_multi_agent,
