@@ -3813,6 +3813,162 @@ fn auto_group_settings_patch_preserves_latest_fields() {
 }
 
 #[test]
+fn auto_group_member_weights_save_route_preserve_and_reset() {
+    use codex_plus_core::gateway::apply::{
+        AutoGroupSettingsInput, save_auto_group_settings, save_auto_group_with_hidden,
+    };
+    use codex_plus_core::gateway::route::{active_auto_group, auto_groups, resolve_plan};
+    use codex_plus_core::gateway::store::AutoGroupSettings;
+    use codex_plus_core::tools::ToolId;
+
+    let fixture = fixture(57397);
+    let store = &fixture.ctx.gateway;
+    let model = "weighted-auto-fixture";
+    let add = |name: &str| {
+        create_provider(
+            store,
+            &ProviderInput {
+                name: name.into(),
+                model: model.into(),
+                model_list: model.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap();
+    };
+    let weights = || {
+        auto_groups(&store.load().unwrap())
+            .into_iter()
+            .find(|group| group.name == model)
+            .unwrap()
+            .members
+            .into_iter()
+            .map(|member| (member.model, member.weight))
+            .collect::<Vec<_>>()
+    };
+    add("a");
+    add("b");
+    store
+        .update(|gateway| {
+            let binding = gateway
+                .bindings
+                .entry(ToolId::Claude.as_str().into())
+                .or_default();
+            binding.enabled = true;
+            binding.model = model.into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+
+    // 切换按权重并把 a 设为 3：保存后目录视图、生效自动组和实际路由均按 3:1 生效。
+    let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "mode": "weighted",
+        "sticky": "off",
+        "memberWeights": { "a/weighted-auto-fixture": 3 }
+    }))
+    .unwrap();
+    let gateway = save_auto_group_settings(store, model, &patch).unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 3),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+    let active = active_auto_group(&gateway, model).unwrap();
+    assert_eq!(
+        active
+            .members
+            .iter()
+            .map(|member| (member.model.as_str(), member.weight))
+            .collect::<Vec<_>>(),
+        [
+            ("a/weighted-auto-fixture", 3),
+            ("b/weighted-auto-fixture", 1),
+        ]
+    );
+    let a_first = (0..8)
+        .map(|_| {
+            resolve_plan(&gateway, &ToolId::Claude, model, None)
+                .unwrap()
+                .candidates[0]
+                .relay
+                .id
+                .clone()
+        })
+        .filter(|id| id == "a")
+        .count();
+    assert_eq!(a_first, 6, "自动组按权重 3:1，8 次里应有 6 次先试 a");
+
+    // 单独修改 b 的权重时保留 a 的权重；停用再启用 a 同样保留。
+    let patch_b: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "memberWeights": { "b/weighted-auto-fixture": 2 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, model, &patch_b).unwrap();
+    set_provider_enabled(store, "a", false).unwrap();
+    set_provider_enabled(store, "a", true).unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 3),
+            ("b/weighted-auto-fixture".into(), 2),
+        ]
+    );
+
+    // 把 a 改回默认权重 1，仅清除 a 的自定义项并保留 b。
+    let reset_a: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "memberWeights": { "a/weighted-auto-fixture": 1 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, model, &reset_a).unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 2),
+        ]
+    );
+
+    // 删除供应商 b 后清除旧权重，重新添加同名供应商回到默认权重 1。
+    delete_provider(store, "b").unwrap();
+    add("b");
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+
+    // 恢复默认后清空自定义权重并移除默认记录。
+    let patch_a4: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "memberWeights": { "a/weighted-auto-fixture": 4 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, model, &patch_a4).unwrap();
+    let reset =
+        save_auto_group_with_hidden(store, model, AutoGroupSettings::default(), None).unwrap();
+    assert!(!reset.auto_groups.contains_key(model));
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+}
+
+#[test]
 fn auto_group_settings_save_and_reset_to_default() {
     use codex_plus_core::gateway::apply::{save_auto_group, save_auto_group_with_hidden};
     use codex_plus_core::gateway::store::AutoGroupSettings;
