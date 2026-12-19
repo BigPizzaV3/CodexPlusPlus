@@ -217,6 +217,7 @@ export function GatewayPage({
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
 const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
+type AutoGroupSettingsPatch = GroupSettingsPatch & { memberWeights?: Record<string, number> };
 
 /** 路由页：你建的组、动态路由规则和自动组。 */
 function RoutingView({ payload, busy, run, view, notify, onManageProviders }: { payload: GatewayPayload | null; busy: string | null; run: Run; view: "settings" | "dynamic" | "requests"; notify: Notify; onManageProviders?: () => void }) {
@@ -302,12 +303,11 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
       agent,
     }, t("保存组"), true);
   };
-  const saveAuto = (group: AutoGroupEntry, patch: GroupSettingsPatch) => {
-    void run(`auto:${group.id}`, "save_gateway_auto_group_settings", {
+  const saveAuto = (group: AutoGroupEntry, patch: AutoGroupSettingsPatch) =>
+    run(`auto:${group.id}`, "save_gateway_auto_group_settings", {
       model: group.name,
       settings: patch,
     }, t("保存自动组"), true);
-  };
   const remove = async (group: GatewayGroupEntry) => {
     const message = group.sharedWith?.length
       ? tf("删除共享组「{0}」？{1} 也将失去这个组，引用它的模型可能不可用。", [group.name, group.sharedWith.map(agentName).join(", ")])
@@ -426,10 +426,11 @@ function RoutingSettings({ payload, busy, run, onManageProviders }: { payload: G
             busy={busy}
             group={group}
             key={group.id}
-            onChange={(patch) => saveAuto(group, patch)}
+            onChange={(patch) => void saveAuto(group, patch)}
             onReorder={(models) => run(`auto:${group.id}`, "reorder_gateway_auto_group_members", { model: group.name, models }, t("调整顺序"), true)}
-            onToggleEnabled={() => void run(`auto:${group.id}`, "set_gateway_auto_group_enabled", { model: group.name, enabled: group.hidden }, t("保存自动组"), true)}
             onReset={group.customized ? () => void run(`auto:${group.id}`, "save_gateway_auto_group", { model: group.name, settings: {} }, t("恢复默认"), true) : undefined}
+            onToggleEnabled={() => void run(`auto:${group.id}`, "set_gateway_auto_group_enabled", { model: group.name, enabled: group.hidden }, t("保存自动组"), true)}
+            onWeightChange={(model, weight) => saveAuto(group, { memberWeights: { [model]: weight } })}
             views={views}
           />
         ))
@@ -535,7 +536,7 @@ function viewOf(views: Map<string, MemberView>, model: string): MemberView {
 /** 卡片只在组本身、它用到的成员状态或 busy 变了时重渲染（回调每次都是新的，但只依赖组和 run，不比较）。 */
 function sameGroupCard(previous: GroupCardProps, next: GroupCardProps): boolean {
   if (previous.source !== next.source || previous.sharedWith !== next.sharedWith) return false;
-  if (previous.busy !== next.busy || previous.auto !== next.auto || Boolean(previous.onReset) !== Boolean(next.onReset)) return false;
+  if (previous.busy !== next.busy || previous.auto !== next.auto || Boolean(previous.onReset) !== Boolean(next.onReset) || Boolean(previous.onWeightChange) !== Boolean(next.onWeightChange)) return false;
   if (previous.unavailable !== next.unavailable && JSON.stringify(previous.unavailable ?? {}) !== JSON.stringify(next.unavailable ?? {})) return false;
   if (previous.group !== next.group && JSON.stringify(previous.group) !== JSON.stringify(next.group)) return false;
   if (previous.views === next.views) return true;
@@ -558,6 +559,7 @@ type GroupCardProps = {
   onReorder: (models: string[]) => Promise<boolean>;
   onToggleEnabled: () => void;
   onReset?: () => void;
+  onWeightChange?: (model: string, weight: number) => Promise<boolean>;
 };
 
 const routeMemberCollision: CollisionDetection = (args) =>
@@ -578,6 +580,7 @@ const GroupCard = memo(function GroupCard({
   onReorder,
   onToggleEnabled,
   onReset,
+  onWeightChange,
 }: GroupCardProps) {
   const [sorting, setSorting] = useState(false);
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
@@ -617,6 +620,7 @@ const GroupCard = memo(function GroupCard({
           member={member}
           mode={group.mode}
           onPick={() => onChange({ pick: member.model })}
+          onWeightChange={onWeightChange ? (weight) => onWeightChange(member.model, weight) : undefined}
           picked={picked === member.model}
           sortable={sortable}
           unavailable={unavailable[member.model.trim()]}
@@ -706,6 +710,7 @@ function RouteMember({
   unavailable,
   disabled,
   onPick,
+  onWeightChange,
 }: {
   id: string;
   member: GroupMember;
@@ -719,7 +724,27 @@ function RouteMember({
   unavailable?: string;
   disabled: boolean;
   onPick: () => void;
+  onWeightChange?: (weight: number) => Promise<boolean>;
 }) {
+  const [weightText, setWeightText] = useState<string | null>(null);
+  const [pendingWeight, setPendingWeight] = useState<number | null>(null);
+  const cancelWeightRef = useRef(false);
+  useEffect(() => {
+    if (mode !== "weighted") setWeightText(null);
+  }, [mode]);
+  const commitWeight = async (raw: string | null) => {
+    setWeightText(null);
+    if (raw === null || !onWeightChange) return;
+    const parsed = parseWeight(raw);
+    const next = parsed === null ? null : Math.min(parsed, 0xffff_ffff);
+    if (next === null || next === member.weight) return;
+    setPendingWeight(next);
+    try {
+      await onWeightChange(next);
+    } finally {
+      setPendingWeight(null);
+    }
+  };
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id,
     disabled: !sortable || disabled,
@@ -749,7 +774,42 @@ function RouteMember({
         <strong>{name}</strong>
         <small>{target ? prettyModelName(target.model) : view.group ? view.sub : member.model}</small>
       </span>
-      {mode === "weighted" ? <span className="gw-route-member-weight">{tf("权重 {0}", [member.weight])}</span> : null}
+      {mode === "weighted" ? (
+        onWeightChange ? (
+          <label className="gw-inline-field gw-route-member-weight gw-route-member-weight-editor">
+            <span>{t("权重")}</span>
+            <input
+              className="gw-inline-input gw-weight-input"
+              disabled={disabled || pendingWeight !== null || Boolean(unavailable)}
+              min={1}
+              onBlur={() => {
+                if (cancelWeightRef.current) {
+                  cancelWeightRef.current = false;
+                  setWeightText(null);
+                  return;
+                }
+                void commitWeight(weightText);
+              }}
+              onChange={(event) => setWeightText(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  cancelWeightRef.current = true;
+                  setWeightText(null);
+                  event.currentTarget.blur();
+                }
+              }}
+              type="number"
+              value={weightText ?? String(pendingWeight ?? member.weight)}
+            />
+          </label>
+        ) : (
+          <span className="gw-route-member-weight">{tf("权重 {0}", [member.weight])}</span>
+        )
+      ) : null}
       {unavailable ? (
         <span className="gw-route-member-status" data-state="unavailable" title={t("这个成员留在组里，但不参与调用；供应商恢复后自动可用")}>
           <XCircle aria-hidden="true" className="h-3.5 w-3.5" />

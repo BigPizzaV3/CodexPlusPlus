@@ -3528,6 +3528,19 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   white-space: nowrap;
 }
 
+.shell .gw-route-member-weight-editor {
+  gap: 6px;
+  font-size: 12px;
+}
+
+.shell .gw-route-member-weight-editor .gw-weight-input {
+  width: 58px;
+  height: 26px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .shell .gw-route-member-status {
   font-size: 12px;
   white-space: nowrap;
@@ -3557,9 +3570,13 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
     --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto;
   }
 
+  .shell .gw-route-member-row:has(> .gw-route-member-weight-editor) {
+    --gw-route-member-columns: 22px 22px minmax(0, 1fr) auto auto;
+  }
+
   .shell .gw-route-member-row > .gw-quota-badge,
   .shell .gw-route-member-row > .gw-route-member-speed,
-  .shell .gw-route-member-row > .gw-route-member-weight {
+  .shell .gw-route-member-row > span.gw-route-member-weight {
     display: none;
   }
 }
