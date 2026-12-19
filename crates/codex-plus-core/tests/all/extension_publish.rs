@@ -200,7 +200,7 @@ fn builds_readme_and_archive() {
     assert_eq!(names, ["codexpp.json", "hooks/guard.mjs", "main.js"], "压缩包根目录就是包根目录");
 }
 
-/// 假 gh：记录参数；repo create 建本地裸仓库，release / topic 只记录，tag 查询读裸仓库。
+/// 假 gh：repo create 建本地裸仓库，独立记录已创建的 Release。
 #[cfg(unix)]
 fn fake_gh(dir: &Path, remotes: &Path, log: &Path) -> std::path::PathBuf {
     let script = format!(
@@ -212,16 +212,16 @@ case "$1 $2" in
   "api user") echo tester; exit 0;;
   "repo view") [ -d "$REMOTES/$3.git" ] && echo '{{"name":"x"}}' && exit 0; exit 1;;
   "repo create") mkdir -p "$REMOTES/$3.git" && git init -q --bare --initial-branch=main "$REMOTES/$3.git" && exit 0;;
-  "release create") [ -f "$4" ] && exit 0; echo "missing asset $4" >&2; exit 1;;
+  "release create")
+    [ -f "$4" ] || exit 1
+    echo "$3" >> "$REMOTES/releases"; exit $?;;
   "repo edit") [ ! -f "$REMOTES/fail-topic" ]; exit $?;;
   "auth git-credential") exit 0;;
 esac
 if [ "$1" = api ]; then
   case "$2" in
     licenses/*) printf 'MIT License\n\nCopyright (c) [year] [fullname]\n'; exit 0;;
-    repos/*/git/ref/tags/*)
-      repo=$(echo "$2" | sed -E 's#repos/(.*)/git/ref/tags/.*#\1#'); tag=${{2##*/tags/}}
-      git --git-dir="$REMOTES/$repo.git" rev-parse -q --verify "refs/tags/$tag" >/dev/null && exit 0; exit 1;;
+    repos/*/releases) cat "$REMOTES/releases"; exit $?;;
   esac
 fi
 exit 1
@@ -257,6 +257,7 @@ if "%~1 %~2"=="repo create" (
 )
 if "%~1 %~2"=="release create" if exist "%~4" (
   echo release create %~3 %~nx4 >> "%LOG%"
+  >>"%REMOTES%\releases" echo %~3
   exit /b 0
 )
 if "%~1 %~2"=="repo edit" (
@@ -268,10 +269,9 @@ if "%~1 %~2"=="api licenses/mit" (
   echo Copyright ^(c^) [year] [fullname]
   exit /b 0
 )
-if "%~1"=="api" (
-  for /f "tokens=2,3,7 delims=/" %%A in ("%~2") do (
-    if exist "%REMOTES%\%%A\%%B.git\refs\tags\%%C" exit /b 0
-  )
+if "%~1 %~2"=="api repos/tester/codexpp-word-count/releases" (
+  type "%REMOTES%\releases"
+  exit /b
 )
 exit /b 1
 "#, remotes.strip_prefix(dir).unwrap().display(), log.strip_prefix(dir).unwrap().display());
@@ -288,7 +288,7 @@ fn publishes_end_to_end_against_a_local_remote() {
     fs::create_dir_all(&remotes).unwrap();
     let log = root.join("gh.log");
     let gitconfig = root.join("gitconfig");
-    fs::write(&gitconfig, "[user]\n\tname = Tester\n\temail = tester@example.com\n[init]\n\tdefaultBranch = main\n").unwrap();
+    fs::write(&gitconfig, "[user]\n\tname = Tester\n\temail = tester@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = true\n").unwrap();
     let manager = manager(root);
     let mut original = good_manifest();
     original["version"] = json!("invalid");
@@ -354,12 +354,26 @@ fn publishes_end_to_end_against_a_local_remote() {
     options.published_repo = report.published_repo;
     options.base_version = report.version;
 
-    // 同一个版本再发：远端已有 tag，停在检查版本。
+    // 已有完整发布，不能重复上传。
     let again = publisher.publish(&manager, "word-count", &options);
     assert_eq!(again["ok"], false);
     assert!(again["error"].as_str().unwrap().contains("已经有 v1.0.0"), "{again:#}");
     // 前端按结构化错误码提示「版本号 +1」，不匹配错误文案。
     assert_eq!(again["errorCode"], "version_taken", "{again:#}");
+
+    // 模拟已推送标签但未创建 Release。内容变更必须拒绝，恢复原包后允许续发。
+    fs::write(remotes.join("releases"), "").unwrap();
+    let entry = manager.user_dir().join("word-count/main.js");
+    let before = fs::read(&entry).unwrap();
+    fs::write(&entry, "changed()").unwrap();
+    let changed = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(changed["errorCode"], "version_taken", "{changed:#}");
+    fs::write(entry, before).unwrap();
+    let resumed = publisher.publish(&manager, "word-count", &options);
+    assert_eq!(resumed["ok"], true, "{resumed:#}");
+    let steps = resumed["steps"].as_array().unwrap().iter().map(|step| step["step"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(steps.contains(&"创建 release") && !steps.contains(&"推送") && !steps.contains(&"打标签"), "{steps:?}");
+    assert_eq!(fs::read_to_string(remotes.join("releases")).unwrap().trim(), "v1.0.0");
 
     // 升版本后再发：走「取回仓库」，不再新建；进度逐步推送，每步先 running 再 ok。
     options.version = "1.0.1".into();

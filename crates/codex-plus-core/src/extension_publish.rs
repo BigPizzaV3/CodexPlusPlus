@@ -588,7 +588,7 @@ struct StepLog<'a> {
     on_progress: &'a dyn Fn(&StepEvent),
 }
 
-/// 远端仓库已经有这个版本的 tag：前端据 `errorCode: "version_taken"` 提示把版本号 +1，不靠匹配错误文案。
+/// 已有发布或标签内容冲突时，前端据 `version_taken` 提示更换版本。
 #[derive(Debug)]
 struct VersionTaken {
     repo: String,
@@ -807,9 +807,6 @@ impl Publisher {
             if report.source_repo.as_ref().is_some_and(|source| !source.eq_ignore_ascii_case(&repo)) {
                 bail!("仓库 {repo} 已存在，且不是当前拓展的来源。请换一个仓库名，避免覆盖已有内容。");
             }
-            if self.gh(&["api", &format!("repos/{repo}/git/ref/tags/{tag}")]).is_ok() {
-                return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
-            }
             Ok(format!("{repo} 已存在，发布 {tag}"))
         })?;
         ensure_unchanged()?;
@@ -894,21 +891,39 @@ impl Publisher {
         }
         steps.run("整理文件", || Ok(format!("{} 个文件{}", files.len(), if extras.is_empty() { String::new() } else { format!("，生成 {}", extras.join("、")) })))?;
 
-        let message = format!("release {tag}");
-        steps.run("提交", || self.git(&["add", "-A"], &work).and_then(|_| self.git(&["commit", "--allow-empty", "-m", &message], &work)))?;
-        steps.run("打标签", || self.git(&["tag", "-a", &tag, "-m", &tag], &work))?;
-        let helper = format!("credential.helper=!'{}' auth git-credential", self.gh.display());
         let tag_ref = format!("refs/tags/{tag}");
-        steps.run("推送", || {
-            ensure_unchanged()?;
-            self.git(&["-c", "credential.helper=", "-c", &helper, "push", "origin", "HEAD", &tag_ref], &work)
-        })?;
+        if exists && self.git(&["tag", "--list", &tag], &work)? == tag {
+            steps.run("核对未完成的发布", || {
+                // 推送与创建 Release 是两个独立操作。只续发当前提交的同一份包，不移动标签。
+                let releases = self.gh(&["api", &format!("repos/{repo}/releases"), "--paginate", "--jq", ".[].tag_name"])?;
+                let tagged = self.git(&["rev-parse", &format!("{tag_ref}^{{commit}}")], &work)?;
+                // 按 Git 实际提交的文件树比较，避免 Windows 的 LF/CRLF 转换导致误判。
+                self.git(&["add", "-A", "--force"], &work)?;
+                if releases.lines().any(|name| name == tag)
+                    || tagged != self.git(&["rev-parse", "HEAD"], &work)?
+                    || self.git(&["write-tree"], &work)? != self.git(&["rev-parse", "HEAD^{tree}"], &work)?
+                {
+                    return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
+                }
+                ensure_unchanged()?;
+                Ok(format!("{tag} 与待发布内容一致，继续创建 release"))
+            })?;
+        } else {
+            let message = format!("release {tag}");
+            steps.run("提交", || self.git(&["add", "-A"], &work).and_then(|_| self.git(&["commit", "--allow-empty", "-m", &message], &work)))?;
+            steps.run("打标签", || self.git(&["tag", "-a", &tag, "-m", &tag], &work))?;
+            let helper = format!("credential.helper=!'{}' auth git-credential", self.gh.display());
+            steps.run("推送", || {
+                ensure_unchanged()?;
+                self.git(&["-c", "credential.helper=", "-c", &helper, "push", "origin", "HEAD", &tag_ref], &work)
+            })?;
+        }
 
         let archive = work_root.join(crate::extension_discovery::asset_name(id, &tag));
         let archive_text = archive.to_string_lossy().to_string();
         steps.run("创建 release", || {
             build_archive(&work, &archive).context("打包失败")?;
-            self.gh(&["release", "create", &tag, &archive_text, "--repo", &repo, "--title", &tag, "--generate-notes"])
+            self.gh(&["release", "create", &tag, &archive_text, "--repo", &repo, "--title", &tag, "--verify-tag", "--generate-notes"])
         })?;
         steps.run("添加 topic", || self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC]))?;
 
