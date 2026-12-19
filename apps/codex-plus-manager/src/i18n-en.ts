@@ -2235,6 +2235,12 @@ export const EN_PLAIN: Record<string, string> = {
   "Codex 应用": "Codex app",
   "Codex 应用路径": "Codex app path",
   "Codex 意外停止": "Codex stopped unexpectedly",
+  "Codex 已更新": "Codex updated",
+  "检测到 Codex 已更新并切换到新进程，请重启 Codex 以恢复 Codex++ 增强接入。":
+    "Codex updated and switched to a new process. Restart Codex to reattach Codex++ enhancements.",
+  "Codex 自动更新后切换了新进程，增强脚本尚未挂载；重启 Codex 即可恢复":
+    "Codex switched to a new process after an automatic update, so enhancements are not attached yet. Restart Codex to restore them.",
+  "更新交接": "Updated handover",
   "Codex 版本": "Codex version",
   "Codex CLI 路径": "Codex CLI path",
   "Codex++ 导入": "Codex++ import",

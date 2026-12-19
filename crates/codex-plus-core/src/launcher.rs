@@ -355,6 +355,28 @@ impl std::fmt::Debug for LaunchHandle {
     }
 }
 
+/// 自动更新后旧受管进程正常退出、新版本 Codex 主进程已接管的终态 phase 标识（#3823）。
+pub const UPDATED_HANDOVER_PHASE: &str = "updated_handover";
+
+/// 受管 Codex 进程退出分类（#3823）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexExitKind {
+    /// 常规停止或无替代进程的退出。
+    Stopped,
+    /// 受管进程以退出码 0 正常退出，且检测到同族新版本/替代 Codex 主进程已接管运行。
+    UpdatedHandover,
+}
+
+/// 根据退出码与是否存在接替主进程，判定是否为自动更新交接（纯函数）。
+///
+/// 非零退出码一律按普通停止/异常退出处理，绝不误判为正常更新交接。
+pub fn classify_codex_exit(exit_code: Option<u32>, replacement_running: bool) -> CodexExitKind {
+    match (exit_code, replacement_running) {
+        (Some(0), true) => CodexExitKind::UpdatedHandover,
+        _ => CodexExitKind::Stopped,
+    }
+}
+
 impl LaunchHandle {
     pub async fn stop_isolated_api_quota_gate(&self) {
         if let Some(runtime) = &self.isolated_quota_gate {
@@ -365,7 +387,7 @@ impl LaunchHandle {
     pub async fn wait_for_codex_exit(&self) -> anyhow::Result<()> {
         let result = self
             .hooks
-            .wait_for_codex_exit(&self.launch, self.debug_port)
+            .wait_for_codex_exit_outcome(&self.launch, self.debug_port)
             .await;
         self.stop_isolated_api_quota_gate().await;
         if self.helper_started {
@@ -373,13 +395,20 @@ impl LaunchHandle {
         }
         self.hooks.stop_native_browser_compatibility().await;
         crate::extension_launch::run_scripts("after", &self.extension_launch_context, &self.extension_launches).await;
-        let (status, message) = match &result {
-            Ok(()) => (
+        let (status, phase, message) = match &result {
+            Ok(CodexExitKind::UpdatedHandover) => (
                 "stopped",
+                Some(UPDATED_HANDOVER_PHASE),
+                "Codex exited cleanly after updating to a new process; restart Codex from Codex++ to reattach enhancements.".to_string(),
+            ),
+            Ok(CodexExitKind::Stopped) => (
+                "stopped",
+                None,
                 "Codex target is no longer available; launcher stopped.".to_string(),
             ),
             Err(error) => (
                 "failed",
+                None,
                 format!("Codex process monitoring failed: {error:#}"),
             ),
         };
@@ -389,6 +418,7 @@ impl LaunchHandle {
                 "debug_port": self.debug_port,
                 "helper_port": self.helper_port,
                 "status": status,
+                "phase": phase,
                 "message": message,
             }),
         );
@@ -396,6 +426,7 @@ impl LaunchHandle {
             &self.status_store,
             self.status_started_at_ms,
             status,
+            phase,
             &message,
         ) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -403,7 +434,7 @@ impl LaunchHandle {
                 serde_json::json!({ "message": format!("{error:#}") }),
             );
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -411,18 +442,20 @@ fn save_terminal_launch_status(
     store: &StatusStore,
     started_at_ms: u64,
     status: &str,
+    phase: Option<&str>,
     message: &str,
 ) -> anyhow::Result<()> {
     let Some(mut latest) = store.load_latest()? else {
         return Ok(());
     };
     // 重启过程中管理器可能已写入新请求；旧 launcher 不能把它覆盖成 stopped。
-    if latest.started_at_ms != started_at_ms {
+    // 同样，管理器已写入用户主动停止（user_stopped）的终态也不能被擦成无 phase。
+    if latest.started_at_ms != started_at_ms || latest.phase.as_deref() == Some("user_stopped") {
         return Ok(());
     }
     latest.status = status.to_string();
     latest.message = message.to_string();
-    latest.phase = None;
+    latest.phase = phase.map(str::to_string);
     latest.progress = Some(100);
     store.save_latest(&latest)
 }
@@ -576,6 +609,15 @@ pub trait LaunchHooks: Send + Sync {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()>;
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<CodexExitKind> {
+        self.wait_for_codex_exit(launch, debug_port)
+            .await
+            .map(|()| CodexExitKind::Stopped)
+    }
     async fn shutdown_helper(&self, helper_port: u16);
     async fn terminate_codex(&self, launch: &CodexLaunch);
 }
@@ -2139,6 +2181,16 @@ impl LaunchHooks for DefaultLaunchHooks {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()> {
+        self.wait_for_codex_exit_outcome(launch, debug_port)
+            .await
+            .map(|_| ())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<CodexExitKind> {
         match launch {
             CodexLaunch::Process { .. } => {
                 if let Some(mut child) = self.child.lock().await.take() {
@@ -2205,7 +2257,18 @@ impl LaunchHooks for DefaultLaunchHooks {
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            let unattached_main_running = tokio::task::spawn_blocking(|| {
+                !crate::watcher::find_macos_codex_processes_without_debug_port().is_empty()
+            })
+            .await
+            .unwrap_or(false);
+            if unattached_main_running {
+                return Ok(CodexExitKind::UpdatedHandover);
+            }
+        }
+        Ok(CodexExitKind::Stopped)
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {
@@ -7293,14 +7356,14 @@ async fn existing_main_instances_blocking_debug_launch(
     .unwrap_or_default()
 }
 
-/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
+/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 `(PID, 可执行文件路径)`。
 ///
 /// 只认同一包族：另装的 ChatGPT 桌面版也叫 ChatGPT.exe，单实例锁互不相干。
 #[cfg(windows)]
-fn same_package_codex_process_ids(
+fn same_package_codex_process_candidates(
     processes: &[crate::windows_integration::WindowsProcessInfo],
     executable: &Path,
-) -> Vec<u32> {
+) -> Vec<(u32, String)> {
     let Some(file_name) = executable.file_name().map(|name| name.to_string_lossy()) else {
         return Vec::new();
     };
@@ -7308,15 +7371,24 @@ fn same_package_codex_process_ids(
     processes
         .iter()
         .filter(|info| info.exe_file.eq_ignore_ascii_case(&file_name))
-        .filter(|info| {
-            info.executable_path.as_deref().is_some_and(|path| {
-                crate::packaged_launch::same_windows_apps_package_family(
-                    &path.to_string_lossy(),
-                    &executable_text,
-                )
-            })
+        .filter_map(|info| {
+            let path = info.executable_path.as_deref()?;
+            let path_text = path.to_string_lossy().into_owned();
+            crate::packaged_launch::same_windows_apps_package_family(&path_text, &executable_text)
+                .then_some((info.process_id, path_text))
         })
-        .map(|info| info.process_id)
+        .collect()
+}
+
+/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
+#[cfg(windows)]
+fn same_package_codex_process_ids(
+    processes: &[crate::windows_integration::WindowsProcessInfo],
+    executable: &Path,
+) -> Vec<u32> {
+    same_package_codex_process_candidates(processes, executable)
+        .into_iter()
+        .map(|(pid, _)| pid)
         .collect()
 }
 
@@ -7921,10 +7993,11 @@ async fn wait_for_windows_packaged_exit(
     activation: Option<crate::windows_integration::TrackedWindowsProcess>,
     identity: PackagedLaunchIdentity,
     debug_port: u16,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CodexExitKind> {
     use crate::windows_integration::{TrackedWindowsProcess, capture_debug_listener};
     let mut tracked = identity.process;
     let mut exit_logged = false;
+    let mut tracked_exit_code: Option<u32> = None;
     let mut browser = PackagedBrowserBinding {
         initial_id: identity.browser_id,
         replaced: false,
@@ -8000,11 +8073,12 @@ async fn wait_for_windows_packaged_exit(
             let alive = process.is_alive()?;
             // 确认实际监听进程退出就留证，不等 10 秒宽限，也不用中转进程的退出码代替（#3362）。
             if !alive && !exit_logged {
+                tracked_exit_code = process.exit_code().ok().flatten();
                 log_windows_codex_exit(
                     debug_port,
                     Some(process.process_id),
                     "packaged_listener",
-                    process.exit_code().ok().flatten(),
+                    tracked_exit_code,
                 );
                 exit_logged = true;
             }
@@ -8022,12 +8096,36 @@ async fn wait_for_windows_packaged_exit(
                 })
         };
         if !grace.keep_waiting(process_alive, owned_browser, std::time::Instant::now()) {
+            let exited_pid = tracked.as_ref().map(|process| process.process_id);
+            let executable_for_probe = executable.to_path_buf();
+            let replacement_pids = tokio::task::spawn_blocking(move || {
+                let candidates = same_package_codex_process_candidates(
+                    &crate::windows_integration::enumerate_processes(),
+                    &executable_for_probe,
+                );
+                crate::packaged_launch::replacement_packaged_codex_main_pids(
+                    candidates,
+                    &executable_for_probe.to_string_lossy(),
+                    exited_pid,
+                    debug_port,
+                    crate::windows_integration::process_command_line,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            let exit_kind = classify_codex_exit(tracked_exit_code, !replacement_pids.is_empty());
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "launcher.packaged_target_exited",
                 serde_json::json!({
                     "debug_port": debug_port,
                     "activation_pid": activation_pid,
-                    "process_id": tracked.as_ref().map(|process| process.process_id),
+                    "process_id": exited_pid,
+                    "exit_code_hex": tracked_exit_code.map(windows_exit_code_hex),
+                    "replacement_pids": replacement_pids,
+                    "exit_kind": match exit_kind {
+                        CodexExitKind::Stopped => "stopped",
+                        CodexExitKind::UpdatedHandover => UPDATED_HANDOVER_PHASE,
+                    },
                     "process_alive": process_alive,
                     "owned_browser_available": owned_browser,
                     "browser_identity_bound": browser.initial_id.is_some(),
@@ -8038,7 +8136,7 @@ async fn wait_for_windows_packaged_exit(
                     "activation_grace_ms": 30000,
                 }),
             );
-            return Ok(());
+            return Ok(exit_kind);
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -9617,7 +9715,7 @@ mod tests {
                 ..LaunchStatus::default()
             })
             .unwrap();
-        save_terminal_launch_status(&store, 10, "stopped", "Codex exited").unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "Codex exited").unwrap();
         let status = store.load_latest().unwrap().unwrap();
         assert_eq!(status.status, "stopped");
         assert_eq!(status.message, "Codex exited");
@@ -9636,8 +9734,60 @@ mod tests {
             ..LaunchStatus::default()
         };
         store.save_latest(&next_request).unwrap();
-        save_terminal_launch_status(&store, 10, "stopped", "old process exited").unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "old process exited").unwrap();
         assert_eq!(store.load_latest().unwrap(), Some(next_request));
+    }
+
+    #[test]
+    fn terminal_status_records_updated_handover_phase_and_preserves_user_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StatusStore::new(temp.path().join("status.json"));
+        store
+            .save_latest(&LaunchStatus {
+                status: "running".to_string(),
+                started_at_ms: 10,
+                phase: Some("ready".to_string()),
+                debug_port: Some(9229),
+                ..LaunchStatus::default()
+            })
+            .unwrap();
+        save_terminal_launch_status(
+            &store,
+            10,
+            "stopped",
+            Some(UPDATED_HANDOVER_PHASE),
+            "Codex updated",
+        )
+        .unwrap();
+        let handed_over = store.load_latest().unwrap().unwrap();
+        assert_eq!(handed_over.status, "stopped");
+        assert_eq!(handed_over.phase.as_deref(), Some(UPDATED_HANDOVER_PHASE));
+
+        // 管理器标记 user_stopped 后，旧 launcher 写终态不得覆盖掉 user_stopped。
+        store
+            .save_latest(&LaunchStatus {
+                status: "stopped".to_string(),
+                started_at_ms: 10,
+                phase: Some("user_stopped".to_string()),
+                message: "Codex 已停止。".to_string(),
+                ..LaunchStatus::default()
+            })
+            .unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "Codex exited").unwrap();
+        let user_stopped = store.load_latest().unwrap().unwrap();
+        assert_eq!(user_stopped.phase.as_deref(), Some("user_stopped"));
+    }
+
+    #[test]
+    fn classify_codex_exit_requires_zero_exit_code_and_replacement_process() {
+        assert_eq!(classify_codex_exit(Some(0), true), CodexExitKind::UpdatedHandover);
+        assert_eq!(classify_codex_exit(Some(0), false), CodexExitKind::Stopped);
+        assert_eq!(classify_codex_exit(Some(1), true), CodexExitKind::Stopped);
+        assert_eq!(
+            classify_codex_exit(Some(0xC000_0005), true),
+            CodexExitKind::Stopped
+        );
+        assert_eq!(classify_codex_exit(None, true), CodexExitKind::Stopped);
     }
 
     #[test]

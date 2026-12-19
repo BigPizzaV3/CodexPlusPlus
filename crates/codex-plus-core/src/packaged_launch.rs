@@ -740,6 +740,59 @@ fn windows_apps_package_family(path: &str) -> Option<(String, String)> {
     (!name.is_empty() && !publisher_id.is_empty()).then_some((name, publisher_id))
 }
 
+/// 从 `…\WindowsApps\<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>\…` 取出 `<Version>`（小写）。
+#[cfg(any(windows, test))]
+pub fn windows_apps_package_version(path: &str) -> Option<String> {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    let (_, after) = normalized.split_once("\\windowsapps\\")?;
+    let package_full_name = after.split('\\').next()?;
+    let segments = package_full_name.split('_').collect::<Vec<_>>();
+    if segments.len() < 5 {
+        return None;
+    }
+    let version = segments.get(1)?.trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// 找出受管打包版 Codex 退出后仍在运行的同包族替代主进程 PID（issue #3823）。
+///
+/// 用于区分「Codex 自动更新后由新版本进程正常接管」与「真正崩溃退出」：
+/// - 排除刚刚退出的旧 PID；
+/// - 排除 Electron 子进程（`--type=`）与带 `--user-data-dir` 的隔离多开实例；
+/// - 读到命令行时，只要是同包族的主进程即视为接替（不只依赖 `--codex-update-attempt`）；
+/// - 即使权限受限读不到新进程命令行，只要路径属于同包族且 MSIX 版本号已变化，也识别为更新接替。
+#[cfg(any(windows, test))]
+pub fn replacement_packaged_codex_main_pids(
+    candidates: impl IntoIterator<Item = (u32, String)>,
+    old_executable: &str,
+    exited_pid: Option<u32>,
+    debug_port: u16,
+    mut command_line: impl FnMut(u32) -> Option<String>,
+) -> Vec<u32> {
+    let old_version = windows_apps_package_version(old_executable);
+    let mut ids = candidates
+        .into_iter()
+        .filter(|(pid, _)| Some(*pid) != exited_pid)
+        .filter(|(pid, path)| {
+            match classify_existing_codex_process(command_line(*pid).as_deref(), debug_port) {
+                ExistingCodexProcess::MainWithoutDebugPort
+                | ExistingCodexProcess::MainWithDebugPort => true,
+                ExistingCodexProcess::Child | ExistingCodexProcess::IsolatedInstance => false,
+                ExistingCodexProcess::Unknown => {
+                    let candidate_version = windows_apps_package_version(path);
+                    old_version.is_some()
+                        && candidate_version.is_some()
+                        && candidate_version != old_version
+                }
+            }
+        })
+        .map(|(pid, _)| pid)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// 已有主实例挡住启动时给用户看的提示。
 pub fn existing_main_instance_blocks_launch_message(
     debug_port: u16,
@@ -3047,5 +3100,53 @@ mod tests {
                 format!("--user-data-dir={}", user_data_dir.display()),
             ]
         }));
+    }
+
+    #[test]
+    fn replacement_packaged_codex_detects_updated_main_process_and_filters_children_and_isolated() {
+        let old_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        let new_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        assert_eq!(
+            windows_apps_package_version(old_exe).as_deref(),
+            Some("26.1212.5555.0")
+        );
+        assert_eq!(
+            windows_apps_package_version(new_exe).as_deref(),
+            Some("26.1215.2850.0")
+        );
+        assert!(same_windows_apps_package_family(old_exe, new_exe));
+
+        let candidates = vec![
+            (41692, old_exe.to_string()),
+            (9236, new_exe.to_string()),
+            (9237, new_exe.to_string()),
+            (9238, new_exe.to_string()),
+            (9239, new_exe.to_string()),
+            (9240, old_exe.to_string()),
+        ];
+        let pids = replacement_packaged_codex_main_pids(
+            candidates,
+            old_exe,
+            Some(41692),
+            9229,
+            |pid| match pid {
+                // 新版本带 --codex-update-attempt 启动的主进程（#3823 真实命令行）
+                9236 => Some(format!(
+                    r#""{new_exe}" --codex-update-attempt=b9a731a3-c0db-40e9-9d40-a9af24dbbfb5"#
+                )),
+                // Electron renderer 子进程，必须排除
+                9237 => Some(format!(r#""{new_exe}" --type=renderer"#)),
+                // 多开隔离实例，必须排除
+                9238 => Some(format!(
+                    r#""{new_exe}" --user-data-dir=C:\Users\demo\alt --remote-debugging-port=9330"#
+                )),
+                // 权限受限读不到命令行，但路径版本已切换为新版本，应识别
+                9239 => None,
+                // 读不到命令行且仍是旧版本路径，宁漏不误，不视为更新接替
+                9240 => None,
+                _ => None,
+            },
+        );
+        assert_eq!(pids, vec![9236, 9239]);
     }
 }

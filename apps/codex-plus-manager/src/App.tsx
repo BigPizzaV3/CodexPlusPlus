@@ -50,7 +50,7 @@ import {
   type ProviderSyncStreamProgress,
 } from "./provider-sync-flow";
 import { preferredProviderSyncTarget } from "./provider-sync-target";
-import { resolveLaunchStatus, launchCompletionNotice } from "./launch-status";
+import { resolveLaunchStatus, launchCompletionNotice, classifyCodexExitNotice } from "./launch-status";
 import type { DreamSkinCommunityResult, DreamSkinRuntimeResult } from "./dream-skin";
 import { subscribeLanguage, getLanguage, t, tf, toggleLanguage } from "@/i18n";
 import { relayProfileSwitchValidation, isAggregateRelayProfile, activeRelayProfile, configureRelayProfileEditing, createRelayProfile, syncLegacyRelayFields } from "./relay-profile-editing";
@@ -619,6 +619,7 @@ export function App() {
     helperPort: "57321",
   });
   const prevLaunchStatusRef = useRef<string | null>(null);
+  const handledTerminalLaunchRef = useRef<string | null>(null);
   const overviewRequestSequence = useRef(0);
   const launchPendingRef = useRef(false);
   const [launchPending, setLaunchPending] = useState(false);
@@ -800,13 +801,26 @@ export function App() {
     const requestSequence = ++overviewRequestSequence.current;
     const result = await run(() => call<OverviewResult>("load_overview"));
     if (result && requestSequence === overviewRequestSequence.current) {
-      // 崩溃检测：进程从运行状态变为停止/失败 → 弹出通知
+      // 崩溃检测：进程从运行状态变为停止/失败时区分自动更新交接、用户停止与真正崩溃（#3823）。
       const prev = prevLaunchStatusRef.current;
       const current = result.latest_launch?.status;
       // 用户在侧栏点了「停止」不算意外停止。
       const stoppedByUser = result.latest_launch?.phase === "user_stopped";
-      if (prev && prev === "running" && current && !stoppedByUser && (current === "stopped" || current === "failed" || current === "crashed")) {
+      const exitNotice = classifyCodexExitNotice(
+        prev,
+        result.latest_launch,
+        result.runtime_health,
+        handledTerminalLaunchRef.current,
+      );
+      handledTerminalLaunchRef.current = exitNotice.nextHandledTerminalKey;
+      if (!stoppedByUser && exitNotice.kind === "unexpected_stop" && current) {
         showNotice(t("Codex 意外停止"), tf("进程状态：{0}。是否要重新启动？", [current]), "failed");
+      } else if (!stoppedByUser && exitNotice.kind === "updated_handover") {
+        showNotice(
+          t("Codex 已更新"),
+          t("检测到 Codex 已更新并切换到新进程，请重启 Codex 以恢复 Codex++ 增强接入。"),
+          "accepted",
+        );
       }
       prevLaunchStatusRef.current = current ?? null;
       setOverview(result);

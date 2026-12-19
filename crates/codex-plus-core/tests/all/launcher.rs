@@ -2860,6 +2860,37 @@ async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     assert_eq!(terminal.phase, None);
 }
 
+#[tokio::test]
+async fn updated_handover_exit_records_phase_in_status_store() {
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = FakeHooks::new(events);
+    hooks.wait_exit_kind = codex_plus_core::launcher::CodexExitKind::UpdatedHandover;
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: 9229,
+            helper_port: 57321,
+            status_store: StatusStore::new(temp.path().join("latest-status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+    handle.wait_for_codex_exit().await.unwrap();
+    let terminal = handle.status_store.load_latest().unwrap().unwrap();
+    assert_eq!(terminal.status, "stopped");
+    assert_eq!(
+        terminal.phase.as_deref(),
+        Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
+    );
+    assert!(terminal.message.contains("updating to a new process"));
+}
+
 #[derive(Clone)]
 struct FakeHooks {
     directory: Arc<tempfile::TempDir>,
@@ -2878,6 +2909,7 @@ struct FakeHooks {
     /// 模拟与占用/保留都无关的其他 bind 失败，验证错误原样冒泡。
     helper_bind_other_error: Option<String>,
     wait_error: bool,
+    wait_exit_kind: codex_plus_core::launcher::CodexExitKind,
     captured_launch_identity: Arc<Mutex<bool>>,
     record_identity_capture: bool,
     wait_until_exit: Option<Arc<tokio::sync::Notify>>,
@@ -2902,6 +2934,7 @@ impl FakeHooks {
             remaining_helper_bind_forbidden: Arc::new(Mutex::new(0)),
             helper_bind_other_error: None,
             wait_error: false,
+            wait_exit_kind: codex_plus_core::launcher::CodexExitKind::Stopped,
             captured_launch_identity: Arc::new(Mutex::new(false)),
             record_identity_capture: false,
             wait_until_exit: None,
@@ -3176,6 +3209,15 @@ impl LaunchHooks for FakeHooks {
             );
         }
         Ok(())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<codex_plus_core::launcher::CodexExitKind> {
+        self.wait_for_codex_exit(launch, debug_port).await?;
+        Ok(self.wait_exit_kind)
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {

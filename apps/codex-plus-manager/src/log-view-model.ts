@@ -143,6 +143,7 @@ const STATUS_TEXT: Record<string, string> = {
   failed: "失败",
   error: "出错",
   user_stopped: "手动停止",
+  updated_handover: "更新交接",
 };
 
 export function diagnosticStatusText(status: string): string {
