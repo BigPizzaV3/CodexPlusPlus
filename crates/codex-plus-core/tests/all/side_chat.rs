@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use base64::Engine;
 use codex_plus_core::side_chat::{save, source_snapshot};
 use serde_json::{Value, json};
 
@@ -133,9 +134,28 @@ fn invalid_or_incomplete_data_writes_no_saved_file() {
         invalid[field] = value;
         assert!(save(home.path(), &invalid).is_err());
     }
-    let mut active = input.clone();
-    active["turns"][0]["status"] = json!("inProgress");
-    assert!(save(home.path(), &active).is_err());
+    let mut invalid = input.clone();
+    invalid["turns"][0]["status"] = json!("inProgress");
+    assert!(save(home.path(), &invalid).is_err());
+    invalid["turns"][0]["status"] = json!("completed");
+    invalid["turns"][0]["items"][1]["status"] = json!("in_progress");
+    assert!(save(home.path(), &invalid).is_err());
+    invalid = input.clone();
+    for path in [
+        home.path().join("missing.png"),
+        home.path().join("not-image.png"),
+    ] {
+        if path.ends_with("not-image.png") {
+            fs::write(&path, b"not an image").unwrap();
+        }
+        invalid["turns"][0]["items"][0]["content"] = json!([{"type":"localImage","path":path}]);
+        assert!(
+            save(home.path(), &invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("图片")
+        );
+    }
     let mut images = input.clone();
     images["turns"][0]["items"][0]["content"] =
         json!([{"type":"image","url":"data:image/png;base64,test"}]);
@@ -146,6 +166,71 @@ fn invalid_or_incomplete_data_writes_no_saved_file() {
             .contains("图片")
     );
     assert!(!home.path().join("sessions/2026").exists());
+}
+
+fn add_image_turn(home: &Path, input: &mut Value) -> String {
+    let path = home.join("clipboard.png");
+    image::RgbaImage::new(1, 1).save(&path).unwrap();
+    let url = format!(
+        "data:{};base64,{}",
+        "image/png",
+        base64::engine::general_purpose::STANDARD.encode(fs::read(&path).unwrap())
+    );
+    input["turns"].as_array_mut().unwrap().push(json!({
+        "turnId":"image-turn","status":"completed","items":[
+            {"id":"u2","type":"userMessage","content":[
+                {"type":"localImage","path":path},
+                {"type":"text","text":"compare","text_elements":[]},
+                {"type":"image","url":url,"detail":"original"},
+                {"type":"local_image","path":path},
+                {"type":"image","url":"https://example.org/image.png"}
+            ]},
+            {"id":"a2","type":"agentMessage","text":"Full answer","phase":"final_answer"}
+        ]
+    }));
+    url
+}
+
+#[test]
+fn saves_mixed_images_in_order_without_depending_on_temporary_files() {
+    let home = tempfile::tempdir().unwrap();
+    let mut input = fixture(home.path());
+    let url = add_image_turn(home.path(), &mut input);
+    let rows = saved_rows(&save(home.path(), &input).unwrap());
+    let side: Vec<_> = rows
+        .iter()
+        .map(|row| &row["payload"])
+        .filter(|p| p["turn_id"] == "image-turn")
+        .collect();
+    assert_eq!(side.last().unwrap()["type"], "task_complete");
+    assert_eq!(
+        side[1]["item"]["content"][0],
+        json!({"type":"image","image_url":url})
+    );
+    assert_eq!(side[2]["item"]["content"][0]["text"], "Full answer");
+    let event = rows
+        .iter()
+        .find(|r| r["payload"]["message"] == "compare")
+        .unwrap();
+    assert_eq!(
+        event["payload"]["images"],
+        json!([url, url, url, "https://example.org/image.png"])
+    );
+    let message = rows
+        .iter()
+        .find(|r| r["payload"]["content"][1]["text"] == "compare")
+        .unwrap();
+    assert_eq!(
+        message["payload"]["content"],
+        json!([
+            {"type":"input_image","image_url":url},
+            {"type":"input_text","text":"compare"},
+            {"type":"input_image","image_url":url,"detail":"original"},
+            {"type":"input_image","image_url":url},
+            {"type":"input_image","image_url":"https://example.org/image.png"}
+        ])
+    );
+    assert!(!rows.iter().any(|r| r.to_string().contains("clipboard.png")));
 }
 
 #[test]
@@ -340,6 +425,7 @@ fn native_app_server_restores_saved_history_and_lists_it_after_restart() {
         json!({"id":"r1","type":"reasoning","summary":["Recorded reasoning summary"],"content":[]}),
         json!({"id":"p1","type":"plan","text":"Recorded plan"}),
     ]);
+    let url = add_image_turn(home.path(), &mut input);
     let saved = save(home.path(), &input).unwrap();
     let log = home.path().join("native-test.log");
     for restarted in [false, true] {
@@ -355,7 +441,7 @@ fn native_app_server_restores_saved_history_and_lists_it_after_restart() {
         let thread = &read["thread"];
         assert_eq!(thread["ephemeral"], false);
         let turns = thread["turns"].as_array().unwrap();
-        assert_eq!(turns.len(), 2, "{read}");
+        assert_eq!(turns.len(), 3, "{read}");
         assert_eq!(turns[0]["id"], "parent-turn");
         assert_eq!(
             turns[0]["items"][0]["content"][0]["text"],
@@ -378,6 +464,21 @@ fn native_app_server_restores_saved_history_and_lists_it_after_restart() {
             "Recorded reasoning summary"
         );
         assert_eq!(turns[1]["items"][5]["text"], "Recorded plan");
+        assert_eq!(turns[2]["status"], "completed");
+        let items = &turns[2]["items"];
+        assert_eq!(
+            items[0]["id"],
+            "u2",
+            "{items}: {}",
+            fs::read_to_string(&log).unwrap()
+        );
+        assert_eq!(items[0]["content"][0]["url"], url);
+        assert_eq!(items[0]["content"][2]["url"], url);
+        assert_eq!(
+            items[0]["content"][4]["url"],
+            "https://example.org/image.png"
+        );
+        assert_eq!(items[1]["text"], "Full answer");
         let listed = server.request(
             "thread/list",
             json!({"limit":20,"sourceKinds":["appServer","cli","vscode","exec","unknown"]}),
