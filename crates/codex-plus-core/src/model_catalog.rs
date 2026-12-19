@@ -499,9 +499,13 @@ fn group_base_url(
         .unwrap_or_default()
 }
 
-/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，剥掉成员前缀；
-/// 默认成员的 slug 本来就是裸名，`[1M]` 这类窗口后缀交给查价的候选名处理。
+/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，Codex 非 ASCII 传输别名是
+/// `cpx-route-<hex>/<上游>`，分别剥掉前缀；默认成员的 slug 本来就是裸名，
+/// `[1M]` 这类窗口后缀交给查价的候选名处理。
 fn entry_upstream_model<'a>(slug: &'a str, group_id: &str) -> &'a str {
+    if let Some(upstream) = crate::gateway::route::strip_codex_transport_alias_prefix(slug) {
+        return upstream;
+    }
     if group_id.trim().is_empty() {
         return slug;
     }
@@ -2731,5 +2735,10 @@ mod price_overlay_tests {
         );
         assert_eq!(entry_upstream_model("deepseek-chat", group), "deepseek-chat");
         assert_eq!(entry_upstream_model("cpx-other/x", ""), "cpx-other/x");
+        let transport = crate::gateway::route::codex_transport_model("catalog(本地分组)/gpt-6.3-astra");
+        assert_eq!(
+            entry_upstream_model(&transport, "catalog(本地分组)"),
+            "gpt-6.3-astra"
+        );
     }
 }
