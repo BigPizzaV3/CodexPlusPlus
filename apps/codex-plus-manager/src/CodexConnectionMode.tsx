@@ -32,6 +32,7 @@ import { duplicateRelayProfile, isAggregateRelayProfile } from "./relay-profile-
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
+import { orderSubscriptionSlots } from "./subscription-reset-order";
 import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "@/i18n";
@@ -242,6 +243,13 @@ export function CodexProviderList({
     [profiles, entries, activeOfficialExternalId],
   );
   const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
+  const resetPriority = payload?.gateway.bindings?.codex?.subscriptionResetPriority === true;
+  const [quotaTick, setQuotaTick] = useState(0);
+  useEffect(() => {
+    if (!resetPriority) return;
+    const timer = setInterval(() => setQuotaTick((value) => value + 1), 5_000);
+    return () => clearInterval(timer);
+  }, [resetPriority]);
   // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序），不再按启用状态重排。
   const primaryItems = useMemo(() => {
     const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
@@ -249,8 +257,9 @@ export function CodexProviderList({
     // 聚合按共享供应商的顺序列：本地服务按这个顺序选供应商，自动组也按它依次尝试。
     const poolOrder = new Map((payload?.pool ?? []).map((entry, index) => [entry.id, index]));
     const rank = (item: CodexUnifiedProvider) => poolOrder.get(item.poolEntry?.id ?? "") ?? Number.MAX_SAFE_INTEGER;
-    return items.map((item, index) => ({ item, index })).sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index).map(({ item }) => item);
-  }, [unified, mode, payload]);
+    const ordered = items.map((item, index) => ({ item, index })).sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index).map(({ item }) => item);
+    return resetPriority ? orderSubscriptionSlots(ordered, (item) => item.poolEntry, (entry) => poolProviderOn(entry, exclude), Date.now()) : ordered;
+  }, [unified, mode, payload, resetPriority, quotaTick]);
   const foldedItems = useMemo(
     () => unified.filter((item) => (mode === "aggregate" ? !codexItemSupportsAggregate(item) : !codexItemSupportsDirect(item))),
     [unified, mode],
@@ -591,6 +600,14 @@ export function CodexProviderList({
       ) : null}
       {takenOverByGateway && mode === "direct" ? (
         <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
+      ) : null}
+      {mode === "aggregate" && entries.filter((entry) => entry.account === "chatgpt").length > 1 ? (
+        <div className="gw-provider-reset-order" title={t("新会话优先选择可用且 5h 最早重置的官方订阅；同一会话保持上游，仅额度不足、不可用或失败时切换，以保护缓存。指定供应商或自定义路由组沿用原规则。") }>
+          <span>{t("新会话：官方订阅优先用 5h 最早重置的账号")}</span>
+          <Switch label={t("官方订阅按 5h 重置时间自动排序")} on={resetPriority}
+            pending={busy === "subscriptionResetPriority"}
+            onToggle={() => void run("subscriptionResetPriority", "save_gateway_subscription_reset_priority", { enabled: !resetPriority }, t("保存订阅排序"), true)} />
+        </div>
       ) : null}
       <CxCard>
         {primaryItems.length ? (

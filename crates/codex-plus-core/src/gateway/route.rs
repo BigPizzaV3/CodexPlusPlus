@@ -2252,8 +2252,9 @@ fn recall_answer(
     group: &GatewayGroup,
     conversation: &str,
     now: Instant,
+    ttl_override: Option<Duration>,
 ) -> Option<(String, String)> {
-    let ttl = sticky_ttl(group.sticky)?;
+    let ttl = ttl_override.or_else(|| sticky_ttl(group.sticky))?;
     let table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2447,7 +2448,7 @@ fn resolve_plan_with(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    let (model, mapped_to_default, group, group_id, image_group, sticky_ttl, mut relays) =
+    let (model, mapped_to_default, group, group_id, image_group, sticky_ttl, mut relays, reset_priority) =
         if let Some(stage) = GatewayMemoryStage::from_model(requested_model) {
             // 全局聚合记忆模型（#3718）：严格按该阶段配置的目标路由，不可用时直接报错，
             // 不走「未知模型 → 默认模型」也不剥离供应商前缀回退给其他供应商。
@@ -2460,7 +2461,7 @@ fn resolve_plan_with(
             )?;
             let group_id = group.as_ref().map(|group| group.id.clone());
             let sticky_ttl = group.as_ref().and_then(|group| sticky_ttl(group.sticky));
-            (target, false, group, group_id, None, sticky_ttl, relays)
+            (target, false, group, group_id, None, sticky_ttl, relays, false)
         } else {
             let default_model = binding_default_model(gateway, binding);
             let (model, mapped_to_default) =
@@ -2481,10 +2482,17 @@ fn resolve_plan_with(
                 .filter(|group| images && !group.image_input_model.trim().is_empty())
                 .cloned();
             // 改发图像输入模型的请求不参与会话固定：不记、不读，免得没图片的请求被拉去固定在图像输入模型上。
-            let sticky_ttl = group
-                .as_ref()
-                .filter(|_| image_group.is_none())
-                .and_then(|group| sticky_ttl(group.sticky));
+            let reset_priority = binding.subscription_reset_priority
+                && selected.is_none()
+                && image_group.is_none()
+                && group.as_ref().is_none_or(|group| {
+                    group.id.starts_with(AUTO_GROUP_PREFIX) && group.mode == GroupMode::InOrder
+                });
+            let sticky_ttl = if reset_priority && group.is_some() {
+                Some(SESSION_STICKY_TTL)
+            } else {
+                group.as_ref().filter(|_| image_group.is_none()).and_then(|group| sticky_ttl(group.sticky))
+            };
             let mut relays = match (selected, image_group.as_ref()) {
                 (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
                 (None, Some(group)) => {
@@ -2541,12 +2549,21 @@ fn resolve_plan_with(
             if relays.is_empty() {
                 bail!("共享供应商里没有供应商提供模型 {model}");
             }
-            (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays)
+            (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays, reset_priority)
         };
+    if reset_priority {
+        // 只交换官方订阅所在的槽位，API 供应商相对位置和显式供应商选择保持原规则。
+        let slots: Vec<_> = relays.iter().enumerate()
+            .filter(|(_, (relay, _))| crate::official_login::member_uses_official_login_transport(relay))
+            .map(|(index, _)| index).collect();
+        let mut subscriptions: Vec<_> = slots.iter().map(|&index| relays[index].clone()).collect();
+        subscriptions.sort_by_cached_key(|(relay, _)| crate::gateway::quota::best_reset_priority_rank(gateway, relay));
+        for (index, subscription) in slots.into_iter().zip(subscriptions) { relays[index] = subscription; }
+    }
     // 依次：排序本身就是优先级，记下本来该先试的成员（会话固定挪动顺序之前）。
     let preferred = group
         .as_ref()
-        .filter(|group| image_group.is_none() && group.mode == GroupMode::InOrder)
+        .filter(|group| !reset_priority && image_group.is_none() && group.mode == GroupMode::InOrder)
         .and_then(|_| relays.first())
         .map(|(relay, model)| (relay.id.clone(), model.clone()));
     let hold_on_switch = image_group.is_none()
@@ -2556,7 +2573,9 @@ fn resolve_plan_with(
     if let (Some(group), Some(conversation)) = (group.as_ref(), conversation.as_deref())
         && image_group.is_none()
         && group.mode != GroupMode::Manual
-        && let Some(remembered) = recall_answer(group, conversation, Instant::now())
+        && let Some(remembered) = recall_answer(group, conversation, Instant::now(), reset_priority.then_some(SESSION_STICKY_TTL))
+        && (!reset_priority || relays.iter().any(|(relay, model)| relay.id == remembered.0
+            && *model == remembered.1 && crate::gateway::quota::best_reset_priority_rank(gateway, relay).0 != 2))
     {
         prefer_remembered(&mut relays, &remembered);
     }

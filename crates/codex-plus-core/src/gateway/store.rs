@@ -819,6 +819,9 @@ pub enum MemoryTarget {
 pub struct AgentBinding {
     #[serde(default)]
     pub enabled: bool,
+    /// 自动模型只在官方订阅之间优先使用 5h 最早重置的账号。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subscription_reset_priority: bool,
     /// 主模型：写进 Agent 配置的默认模型，也是未知模型的改写目标。
     /// 为空时用池里第一个供应商的默认模型。
     #[serde(default)]
@@ -899,6 +902,7 @@ impl Default for AgentBinding {
     fn default() -> Self {
         Self {
             enabled: false,
+            subscription_reset_priority: false,
             model: String::new(),
             default_model_selection: None,
             model_selections: Vec::new(),

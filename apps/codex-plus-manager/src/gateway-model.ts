@@ -27,6 +27,7 @@ export type MemoryTarget =
 
 export type AgentBinding = {
   enabled: boolean;
+  subscriptionResetPriority?: boolean;
   model: string;
   defaultModelSelection?: DefaultModelSelection | null;
   extraModels: string[];
