@@ -1635,51 +1635,81 @@ impl LaunchHooks for DefaultLaunchHooks {
                 #[cfg(windows)]
                 {
                     let executable = crate::app_paths::build_codex_executable(app_dir);
-                    let blocking = existing_main_instances_blocking_debug_launch(
+                    if let Some(blocking) = existing_main_instances_blocking_debug_launch(
                         &executable,
                         debug_port,
                         &launch_extra_args,
                     )
-                    .await;
-                    if !blocking.is_empty() {
+                    .await
+                    {
                         let _ = crate::diagnostic_log::append_diagnostic_log(
                             "launcher.packaged_existing_main_instance_blocks_launch",
                             serde_json::json!({
                                 "app_user_model_id": app_user_model_id,
                                 "debug_port": debug_port,
-                                "process_ids": blocking,
+                                "process_ids": &blocking.process_ids,
+                                "reason": format!("{:?}", blocking.reason),
                                 "replace": instance.replace_blocking_main_instance,
                             }),
                         );
-                    }
-                    // 「重启 Codex」：先请它们退出、再只结束主进程本身（不连树），等退出后走下面的正常激活。
-                    if !blocking.is_empty() && instance.replace_blocking_main_instance {
-                        stop_main_instances_blocking_debug_launch(
-                            &executable,
-                            debug_port,
-                            &launch_extra_args,
-                            blocking,
-                        )
-                        .await?;
-                    } else if !blocking.is_empty() {
-                        // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出。
-                        let executable_name = executable
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Codex".to_string());
-                        anyhow::bail!(
-                            crate::packaged_launch::existing_main_instance_blocks_launch_message(
+                        // 「重启 Codex」：先请它们退出、再只结束主进程本身（不连树），等退出后走下面的正常激活。
+                        if instance.replace_blocking_main_instance {
+                            stop_main_instances_blocking_debug_launch(
+                                &executable,
                                 debug_port,
-                                &executable_name,
-                                &blocking,
+                                &launch_extra_args,
+                                blocking.process_ids,
                             )
-                        );
+                            .await?;
+                        } else {
+                            // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出或重启。
+                            let executable_name = executable
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Codex".to_string());
+                            let message = match blocking.reason {
+                                crate::packaged_launch::BlockingMainInstanceReason::MissingDebugPort => {
+                                    crate::packaged_launch::existing_main_instance_blocks_launch_message(
+                                        debug_port,
+                                        &executable_name,
+                                        &blocking.process_ids,
+                                    )
+                                }
+                                crate::packaged_launch::BlockingMainInstanceReason::CompatArgsMismatch => {
+                                    crate::packaged_launch::existing_main_instance_compat_mismatch_message(
+                                        &executable_name,
+                                        &blocking.process_ids,
+                                        crate::packaged_launch::expected_compat_spki_arg(
+                                            &launch_extra_args,
+                                        )
+                                        .is_some(),
+                                    )
+                                }
+                            };
+                            anyhow::bail!(message);
+                        }
                     }
                 }
                 // 需要透传自定义启动环境变量（如 CODEX_APP_SERVER_FORCE_CLI=1，#3435）时，
                 // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
                 #[cfg(windows)]
                 if !launch_extra_env.is_empty() {
+                    if _settings.chatgpt_compat_enabled {
+                        let env_keys: Vec<&str> =
+                            launch_extra_env.iter().map(|(k, _)| *k).collect();
+                        let has_spki_arg = crate::packaged_launch::expected_compat_spki_arg(
+                            &launch_extra_args,
+                        )
+                        .is_some();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "launcher.chatgpt_compat_launch_attached",
+                            serde_json::json!({
+                                "env_keys": env_keys,
+                                "has_spki_arg": has_spki_arg,
+                                "launch_path": "windows_packaged_context",
+                            }),
+                        );
+                    }
                     let executable = crate::app_paths::build_codex_executable(app_dir);
                     let discovered_pid = launch_packaged_main_in_package_context(
                         app_dir,
@@ -7257,16 +7287,20 @@ fn codex_process_ids_for_diagnostics(executable: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// 找出会挡住本次带调试端口启动的主 Codex 进程（issue #2764）。
+/// 找出会挡住本次带调试端口启动的主 Codex 进程（issue #2764 / #3840）。
 ///
-/// 只有「调试端口当前没有 Codex 在应答」且「确有没带本次端口的主进程」时才返回非空；
-/// 归类逻辑见 `packaged_launch::main_instances_blocking_debug_launch`（纯函数，有单测）。
+/// 涵盖两类场景：
+/// - 调试端口当前没有 Codex 在应答且确有没带本次端口的主进程；
+/// - 已有主进程虽带本次调试端口，但虚拟账号 SPKI 参数与本次启动不一致（即使 CDP 端口可连，
+///   也不能静默复用旧进程，否则旧进程缺少 `CODEX_CA_CERTIFICATE` / `CODEX_API_BASE_URL`）。
+///
+/// 归类逻辑见 `packaged_launch::blocking_main_instances_for_debug_launch`（纯函数，有单测）。
 #[cfg(windows)]
 async fn existing_main_instances_blocking_debug_launch(
     executable: &Path,
     debug_port: u16,
     launch_args: &[String],
-) -> Vec<u32> {
+) -> Option<crate::packaged_launch::BlockingMainInstances> {
     let executable = executable.to_path_buf();
     let launch_args = launch_args.to_vec();
     tokio::task::spawn_blocking(move || {
@@ -7275,22 +7309,19 @@ async fn existing_main_instances_blocking_debug_launch(
             &executable,
         );
         if candidates.is_empty() {
-            return Vec::new();
+            return None;
         }
-        let blocking = crate::packaged_launch::main_instances_blocking_debug_launch(
+        crate::packaged_launch::blocking_main_instances_for_debug_launch(
             candidates,
             debug_port,
             &launch_args,
+            crate::cdp::endpoint_available(debug_port),
             crate::windows_integration::process_command_line,
-        );
-        // 端口上已经有 Codex 在应答时交给原有流程（激活会复用它），不拦。
-        if blocking.is_empty() || crate::cdp::endpoint_available(debug_port) {
-            return Vec::new();
-        }
-        blocking
+        )
     })
     .await
-    .unwrap_or_default()
+    .ok()
+    .flatten()
 }
 
 /// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
@@ -8648,7 +8679,7 @@ pub fn build_macos_cleanup_command(
     ])
 }
 
-const CHATGPT_COMPAT_SPKI_ARG_PREFIX: &str = "--ignore-certificate-errors-spki-list=";
+use crate::packaged_launch::CHATGPT_COMPAT_SPKI_ARG_PREFIX;
 
 pub fn select_macos_debug_launch_action(
     app_running: bool,
