@@ -81,6 +81,7 @@ function harness(official = true, configured = true, customHeaders?: Array<{ key
     "./ProviderWindowsDialog": { windowSummary: () => "" },
     "./provider-sync-model": sync,
     "./subscription-policy": policies,
+    "./SubscriptionExpiry": { SubscriptionExpiry: "SubscriptionExpiry" },
     "./AppSelect": { AppSelect: "AppSelect" },
     "./ProviderFormDialog.css": {},
     "./NativeAuthControls.css": {},
@@ -126,6 +127,7 @@ function submit(tree: Element) {
 test("官方账号真实表单保留名称模型代理和额度编辑，不暴露API连接或登录凭据", () => {
   const f = harness();
   let tree = f.render();
+  assert.equal(find(tree, element => element.type === "SubscriptionExpiry").props.entry, f.entry);
   assert.equal(find(tree, element => element.type === "Button" && element.props.type === "submit").props.disabled, false, "官方空URL不妨碍保存");
   assert.doesNotMatch(text(tree), /API Key|授权|synthetic-refresh-token/);
   assert.equal(children(tree).some(element => element.props?.role === "radiogroup"), false);
@@ -204,6 +206,7 @@ test("旧官方账号仅改名不会自动创建订阅拦截策略", () => {
 test("普通API供应商真实表单保持连接和Key编辑，不加入代理或订阅额度字段", () => {
   const f = harness(false);
   const tree = f.render();
+  assert.equal(children(tree).some(element => element.type === "SubscriptionExpiry"), false);
   assert.match(text(tree), /API Key/);
   assert.doesNotMatch(text(tree), /HTTP 代理|ChatGPT 订阅额度/);
   assert.equal(children(tree).some(element => element.props?.role === "radiogroup"), true);
@@ -283,6 +286,7 @@ test("新建自定义供应商初始不弹红字报错，兼容选项和自定�
     "./ProviderWindowsDialog": { windowSummary: () => "" },
     "./provider-sync-model": sync,
     "./subscription-policy": policies,
+    "./SubscriptionExpiry": { SubscriptionExpiry: "SubscriptionExpiry" },
     "./AppSelect": { AppSelect: "AppSelect" },
     "./ProviderFormDialog.css": {},
     "./NativeAuthControls.css": {},

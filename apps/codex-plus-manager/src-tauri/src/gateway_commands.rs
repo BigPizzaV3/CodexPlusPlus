@@ -62,6 +62,7 @@ pub struct GatewayPoolEntry {
     pub account: String,
     /// 订阅账号的套餐（如「ChatGPT Pro」「Copilot Pro+」）；普通供应商为空。
     pub plan: String,
+    pub subscription_until_ms: Option<u64>,
     /// 这个 ChatGPT 账号正借给 Codex 登录（Codex 以官方身份接入网关）。
     pub lent_to_codex: bool,
     /// ChatGPT 账号手上的额度重置卡；只有订阅账号有，未查过时为 None。
@@ -359,6 +360,7 @@ fn pool_entry(
         image_models: codex_plus_core::gateway::images::provider_image_models(relay),
         account: account_kind(relay),
         plan: codex_plus_core::gateway::accounts::account_plan(relay),
+        subscription_until_ms: codex_plus_core::gateway::accounts::subscription_until_ms(relay),
         lent_to_codex: codex_plus_core::official_login::is_lent_to_codex(relay),
         reset_credits: codex_plus_core::gateway::reset_credits::cached(&relay.id),
         proxy: relay.gateway_proxy.clone().unwrap_or_default(),
