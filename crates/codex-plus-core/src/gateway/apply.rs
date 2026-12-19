@@ -1266,6 +1266,22 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
             fields.insert(key.to_string(), value.clone());
         }
     }
+    // GPT-6.3-Astra 的音频输入能力由官方模型契约声明。路由前缀、供应商
+    // 元数据覆盖和自动组生成不能把它从最终目录中丢掉。
+    if entry
+        .get("slug")
+        .and_then(Value::as_str)
+        .is_some_and(|slug| slug.eq_ignore_ascii_case("gpt-6.3-astra"))
+    {
+        let modalities = fields
+            .entry("input_modalities")
+            .or_insert_with(|| json!(["text", "image"]));
+        if let Some(values) = modalities.as_array_mut()
+            && !values.iter().any(|value| value.as_str() == Some("audio"))
+        {
+            values.push(json!("audio"));
+        }
+    }
     // 只透传解除 code_mode_only 的明确标记，不能把借来的官方 exec 限制带到混合路由。
     if entry.get("tool_mode").is_some_and(Value::is_null) {
         fields.insert("tool_mode".into(), Value::Null);
