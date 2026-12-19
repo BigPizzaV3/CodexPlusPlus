@@ -223,3 +223,23 @@ test("跨设备的额度跳变仍显示，推算只采用后续有本机请求�
     assert.equal(quotaTrend(points, 300, now, quota, 600, evidence).reason, "unattributed");
   }
 });
+
+test("本地历史领先当前快照且同周期重置时间微漂时仍保留当前周期，未来读数仍拦截", () => {
+  const hour = 3_600_000;
+  const now = 1000 * hour;
+  const reset = now + 2 * hour;
+  const earlier = { windowMinutes: 300, usedPercent: 14, observedAtMs: now - 30 * 60_000, resetsAtMs: reset };
+  const snapshot = { windowMinutes: 300, usedPercent: 20, observedAtMs: now - 5_000, resetsAtMs: reset };
+  const newerInSameCycle = { windowMinutes: 300, usedPercent: 24, observedAtMs: now - 1_000, resetsAtMs: reset + 1_000 };
+  const cycle = quotaCycle([earlier, newerInSameCycle], snapshot, snapshot.observedAtMs, now);
+  assert.ok(cycle.current, "同周期历史领先快照 1 秒漂移时不应清空当前周期");
+  assert.deepEqual(cycle.points.map(sample => sample.usedPercent), [14, 20, 24]);
+  assert.equal(cycle.end, reset + 1_000);
+
+  // 未来时间戳且历史只有旧周期时仍应拦截，不能把旧周期误当当前周期。
+  const oldCyclePoint = { windowMinutes: 300, usedPercent: 80, observedAtMs: now - 6 * hour, resetsAtMs: reset - 5 * hour };
+  const futureWindow = { windowMinutes: 300, usedPercent: 10, observedAtMs: now + 60_000, resetsAtMs: reset };
+  const blocked = quotaCycle([oldCyclePoint], futureWindow, futureWindow.observedAtMs, now);
+  assert.equal(blocked.current, undefined);
+  assert.deepEqual(blocked.points, []);
+});
