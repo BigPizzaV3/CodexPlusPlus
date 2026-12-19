@@ -16,6 +16,7 @@ function runtime(firstRead?: Promise<any>, active = true) {
     turns: 1, ephemeral: false, failResume: false, changeDuringResume: false, changeDuringStart: false,
     readFailure: "", preflightFailure: "", pendingDuringRead: false, failUnsubscribe: false, missingMode: false,
     waitingRead: null as Promise<any> | null, failAfterResume: false,
+    perModelContext: false,
   };
   const window = {} as any;
   const notices: string[] = [];
@@ -31,10 +32,18 @@ function runtime(firstRead?: Promise<any>, active = true) {
   const api = new Function("window", "codexRemoteSessionActiveProfile",
     "postJson", "codexAppServerPreparationTimeoutMs", "codexBridgePreparationReadTimeoutMs",
     "sendCodexPlusDiagnostic", "showToast",
+    "codexPerModelContextEnabled", "codexThreadRuntimeContext", "codexThreadContextConfig",
     `${readFragment}\n${fragment}\nreturn { reconnect: prepareCodexGatewayReconnect, baseline: initializeCodexGatewayBaseline,
       noteStart: noteCodexGatewayThreadStart };`)(
     window, profile, bridge, 30, 30, (name: string) => diagnostics.push(name),
-    (message: string) => notices.push(message));
+    (message: string) => notices.push(message),
+    () => state.perModelContext,
+    async () => ({
+      model: "chosen",
+      config: { model_context_window: 500000, model_auto_compact_token_limit: 450000 },
+      signature: '["native",500000,450000]',
+    }),
+    (config: any, context: any) => ({ thread_unload_delay_secs: 0, ...config, ...context.config }));
   const baseline = api.baseline(active);
   const client = {
     async getConversation() {
@@ -367,6 +376,20 @@ describe("gateway reconnect on the next turn", () => {
     assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
     env.state.preflightFailure = "thread/read";
     await assert.rejects(env.run(), /正在检查连接/);
+  });
+
+  it("includes per-model context config and zero unload delay on gateway reconnect resume (#3837)", async () => {
+    const env = runtime();
+    await env.baseline;
+    env.state.perModelContext = true;
+    env.state.generation = "two";
+    await env.run();
+    const resumeCall = env.calls.find((call) => call.method === "thread/resume");
+    assert.ok(resumeCall);
+    assert.equal(resumeCall.params.config?.thread_unload_delay_secs, 0);
+    assert.equal(resumeCall.params.config?.model_context_window, 500000);
+    assert.equal(resumeCall.params.config?.model_auto_compact_token_limit, 450000);
+    assert.equal(resumeCall.params.config?.model_reasoning_effort, "high");
   });
 });
 

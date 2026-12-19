@@ -341,6 +341,55 @@ describe("provider resume RPC gate without context helpers", () => {
     assert.equal(env.calls[0].method, "thread/read");
     assert.equal(env.sent.at(-1)![0], "resolve");
   });
+
+  it("includes per-model context config and zero unload delay when provider resume reloads a thread (#3837)", async () => {
+    const calls: any[] = [];
+    const window = { __codexPlusUnloadWaitTimeoutMs: 1500, __codexPlusUnloadWaitPollMs: 100 } as any;
+    const settings: any = {
+      providerSyncEnabled: true,
+      relayProfilesEnabled: true,
+      activeRelayId: "relay",
+      relayProfiles: [{ id: "relay", relayMode: "pureApi", configContents: 'model_provider = "custom"' }],
+    };
+    let status = "idle";
+    let source = "openai";
+    const postJson = async (_route: string, payload: any) => {
+      source = payload.target_provider;
+      return { status: "ok" };
+    };
+    const api = new Function(
+      "window", "codexPlusBackendSettings", "codexModelCatalog", "sendCodexPlusDiagnostic",
+      "postJson", "codexAppServerPreparationTimeoutMs",
+      "codexPerModelContextEnabled", "codexThreadRuntimeContext", "codexThreadContextConfig",
+      `${provider}\nreturn { align: prepareCodexThreadProviderResume };`,
+    )(
+      window, settings, {}, () => {}, postJson, 2000,
+      () => true,
+      async () => ({
+        model: "chosen",
+        config: { model_context_window: 500000, model_auto_compact_token_limit: 450000 },
+        signature: '["native",500000,450000]',
+      }),
+      (config: any, context: any) => ({ thread_unload_delay_secs: 0, ...config, ...context.config }),
+    );
+    const sendRequest = async (method: string, params: any) => {
+      calls.push({ method, params });
+      if (method === "thread/read") {
+        return { thread: { id: params.threadId, status: { type: status }, modelProvider: source, model: "chosen" } };
+      }
+      if (method === "config/read") return { config: { model_provider: "custom" } };
+      if (method === "thread/unsubscribe") { status = "notLoaded"; return { status: "ok" }; }
+      if (method === "thread/resume") { status = "idle"; return { modelProvider: "custom", model: "chosen", thread: { id: params.threadId } }; }
+      return {};
+    };
+    await api.align({ threadId: "thread", model: "chosen" }, "local", sendRequest, null, null, null, true);
+    const resumeCall = calls.find((call) => call.method === "thread/resume");
+    assert.ok(resumeCall);
+    assert.equal(resumeCall.params.config?.thread_unload_delay_secs, 0);
+    assert.equal(resumeCall.params.config?.model_context_window, 500000);
+    assert.equal(resumeCall.params.config?.model_auto_compact_token_limit, 450000);
+    assert.equal(window.__codexPlusThreadContexts?.get("thread"), '["native",500000,450000]');
+  });
 });
 
 describe("provider preparation", () => {
