@@ -1,6 +1,6 @@
 //! SSH 远端连接与本机回环中转地址的冲突提示（issue #1195）。
 //!
-//! Codex 的「设置 → 连接 → SSH 服务器」由 Codex 自己建立和维护，Codex++ 不往远端写任何配置。
+//! Codex 的「设置 → 连接 → SSH 服务器」由 Codex 自己建立和维护，本检测不往远端写任何配置。用户选择的临时跟随由 ssh_provider 单独管理。
 //! 但本机 config.toml 里的中转地址常是 `http://127.0.0.1:<端口>`（Codex++ 本地代理 / 网关），
 //! 这类地址一旦被带到远端 Codex 的配置里，就指向服务器自己，请求会静默失败。
 //! 这里只做只读检测，并给出 `ssh -R` 反向端口转发的做法，不改任何配置。
@@ -198,7 +198,7 @@ fn safe_ssh_token(value: &str) -> bool {
         })
 }
 
-fn ssh_destination(connection: &serde_json::Map<String, Value>) -> (Option<String>, Option<u16>) {
+pub(crate) fn ssh_destination(connection: &serde_json::Map<String, Value>) -> (Option<String>, Option<u16>) {
     let port =
         string_field(connection, &["sshPort", "port"]).and_then(|port| port.parse::<u16>().ok());
     // ssh config 里的别名本身就能连（用户、端口都在别名里），优先用它。

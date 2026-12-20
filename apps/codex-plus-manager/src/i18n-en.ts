@@ -5,6 +5,23 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "SSH 远端跟随供应商（实验）": "Follow providers over SSH (experimental)",
+  "允许 SSH 远端跟随本机供应商？": "Allow this SSH host to use the current local provider?",
+  "连接并跟随": "Connect and follow",
+  "本机配置切换已关闭，远端请求已暂停。断开可还原远端配置。": "Provider switching is off. Remote requests are paused. Disconnect to restore the remote configuration.",
+  "让已登记的 Linux 远端通过本机请求模型。需要免交互 SSH、已保存的主机指纹和 Python 3.11+。": "Let a registered Linux host use models through this computer. Requires non-interactive SSH, a known host key and Python 3.11+.",
+  "请先启用本机供应商配置切换并选择可用的供应商。": "Enable provider switching and select an available local provider first.",
+  "正在断开…": "Disconnecting…",
+  "选择远端": "Choose host",
+  "SSH 连接中断。远端会尝试自动还原，请检查远端配置。": "SSH connection lost. The remote host will try to restore its configuration. Verify the result.",
+  "远端的受管配置已更改，未覆盖。请对照远端 config.toml.codex-plus-ssh.bak 检查并还原。": "The managed remote entries changed and were left intact. Review the remote config.toml.codex-plus-ssh.bak backup to restore them.",
+  "SSH 连接失败。请确认主机指纹已保存、可免交互登录、允许反向转发，并已安装 Python 3.11 或更高版本。": "SSH connection failed. Check the saved host key, non-interactive sign-in, remote forwarding and Python 3.11 or later.",
+  "已断开 SSH 跟随并还原远端配置。": "Disconnected from SSH and restored the remote configuration.",
+  "已有 SSH 跟随连接，请先断开。": "Disconnect the current SSH session first.",
+  "SSH 远端已变更，请刷新列表。": "The registered host changed. Refresh the list.",
+  "无法确认反向转发仅监听远端回环地址，未写入配置。": "Could not verify a loopback-only remote listener. No settings were changed.",
+  "远端已有 SSH 跟随连接，请先断开。": "This host has an active session. Disconnect it first.",
+  "远端配置无效、不可安全改写或使用了 profile，未接入。": "Remote configuration is invalid, unsafe to update, or uses a profile. The session was not started.",
   "自行管理 Codex 配置": "Manage Codex configuration yourself",
   "检查模型目录": "Check model catalog",
   "注释目录指针": "Comment out catalog reference",
@@ -5508,6 +5525,8 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "将临时修改 {0} 上的 ~/.codex/config.toml 并在远端备份。连接期间，能读取远端配置的人可使用本机模型额度。只连接可信的独享服务器。本机 Key 和登录信息不会复制过去。首次使用或断开后可能需要重新连接 Codex。": "Temporarily update ~/.codex/config.toml on {0} and keep a backup on that host. Anyone who can read that file can use your model allowance while connected. Only use a trusted private server. Your local keys and sign-in details stay on this computer. You may need to reconnect Codex after starting or stopping.",
+  "{0} 的新请求跟随本机当前供应商和默认模型。请保持管理器运行。": "New requests from {0} use the current local provider and default model. Keep the manager running.",
   "当前模型列表来自 model-catalogs/{0}。只在 config.toml 中注释掉这一行 model_catalog_json，保留目录文件、当前模型和登录信息。重启 Codex 后按供应商原有方式加载模型。": "The model list comes from model-catalogs/{0}. Comment out only model_catalog_json in config.toml and keep the catalog file, current model and sign-in details. Restart Codex to load models from the provider as usual.",
   "请检查第 {0} 行。每行只填一个 https://chatgpt.com/c/ 链接，不含查询参数或片段。": "Check line {0}. Use one https://chatgpt.com/c/ link per line without a query or fragment.",
   "新增 {0} 条会话，补全 {1} 个缺失标题。": "Added {0} conversations and filled in {1} missing titles.",

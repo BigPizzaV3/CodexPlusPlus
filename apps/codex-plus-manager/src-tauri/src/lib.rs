@@ -775,6 +775,7 @@ pub fn run() {
             commands::load_relay_proxy,
             commands::load_relay_proxies,
             commands::release_codex_model_catalog,
+            commands::ssh_provider_session,
             commands::set_relay_proxy,
             commands::load_relay_feature,
             commands::set_relay_feature,

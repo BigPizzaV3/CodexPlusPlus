@@ -2883,12 +2883,19 @@ pub(crate) fn decode_protocol_proxy_request_body(
     body: &[u8],
     content_encoding: Option<&str>,
 ) -> anyhow::Result<String> {
+    decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
+}
+
+fn decode_proxy_body_limited(
+    body: &[u8],
+    content_encoding: Option<&str>,
+    max_body_bytes: usize,
+) -> anyhow::Result<String> {
     let encoding = content_encoding.unwrap_or_default().trim();
     let decoded = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         body.to_vec()
     } else if encoding.eq_ignore_ascii_case("zstd") {
         let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body))?;
-        let max_body_bytes = configured_http_body_bytes();
         let mut limited = decoder.take((max_body_bytes + 1) as u64);
         let mut decoded = Vec::new();
         limited.read_to_end(&mut decoded)?;
@@ -3399,6 +3406,7 @@ pub(crate) enum ProxyOpener {
 }
 
 mod proxy_stream;
+pub(crate) mod ssh_relay;
 mod web_search_stream;
 pub(crate) use proxy_stream::forward_upstream_stream;
 

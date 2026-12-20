@@ -133,6 +133,7 @@ pub mod settings;
 pub mod settings_catalog;
 pub mod skills;
 pub mod ssh_remote_loopback;
+pub mod ssh_provider;
 pub mod status;
 pub mod stepwise;
 pub mod newapi;

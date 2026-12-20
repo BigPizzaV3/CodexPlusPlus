@@ -10697,9 +10697,30 @@ pub fn load_relay_proxy(profile_id: String) -> CommandResult<Value> {
     )
 }
 
+/// 仅允许管理器主窗口控制 SSH。此命令不注册到注入、脚本或远程控制路由。
+#[tauri::command]
+pub async fn ssh_provider_session(
+    window: tauri::WebviewWindow,
+    action: String,
+    destination: Option<String>,
+    port: Option<u16>,
+) -> Result<codex_plus_core::ssh_provider::Status, String> {
+    if window.label() != "main" {
+        return Err("请从管理器主窗口操作".into());
+    }
+    codex_plus_core::ssh_provider::control(&action, destination.as_deref().unwrap_or_default(), port)
+        .await.map_err(str::to_string)
+}
+
 /// 仅供管理器的自管模式使用。与手动切换共用锁，确认时重读设置与文件。
 #[tauri::command]
-pub async fn release_codex_model_catalog(revision: Option<String>) -> CommandResult<Value> {
+pub async fn release_codex_model_catalog(
+    window: tauri::WebviewWindow,
+    revision: Option<String>,
+) -> CommandResult<Value> {
+    if window.label() != "main" {
+        return failed("请从管理器主窗口操作", json!({}));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let run = || -> anyhow::Result<_> {
             let _guard = relay_switch_mutex().lock()
