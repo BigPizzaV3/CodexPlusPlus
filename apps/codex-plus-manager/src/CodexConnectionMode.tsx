@@ -596,6 +596,28 @@ export function CodexProviderList({
       {takenOverByGateway && mode === "direct" ? (
         <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
       ) : null}
+      {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
+        <CxCard>
+          <CxRow title={t("官方 GPT 上下文")} detail={t("含自动聚合，重启 Codex 生效。实际窗口上限取决于上游。")}>
+            <div className="mg-segmented" role="group" aria-label={t("官方 GPT 上下文")}>
+              {([
+                [0, t("默认"), t("恢复各模型原设置")],
+                [240000, "240K", t("272K 窗口，240K 压缩")],
+                [500000, "500K", t("500K 窗口，450K 压缩")],
+                [1100000, "1.1M", t("1.1M 窗口，990K 压缩")],
+              ] as const).map(([preset, label, hint]) => {
+                const active = (payload?.gateway.bindings?.codex?.officialContextPreset ?? 0) === preset;
+                return (
+                  <button key={preset} type="button" aria-pressed={active} title={hint}
+                    disabled={!payload || busy !== null || active}
+                    onClick={() => void run("contextPreset", "save_gateway_context_preset", { preset }, t("切换上下文"), true)}
+                  >{label}</button>
+                );
+              })}
+            </div>
+          </CxRow>
+        </CxCard>
+      ) : null}
       <CxCard>
         {primaryItems.length ? (
           mode === "aggregate" ? (
