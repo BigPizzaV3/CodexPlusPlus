@@ -574,6 +574,7 @@ pub fn run() {
             gateway_commands::load_gateway_port,
             gateway_commands::save_gateway_port,
             gateway_commands::save_gateway_subagent_model_policy,
+            gateway_commands::save_gateway_context_preset,
             gateway_commands::save_gateway_subscription_reset_priority,
             gateway_commands::reset_gateway_key_health,
             gateway_commands::create_gateway_provider,

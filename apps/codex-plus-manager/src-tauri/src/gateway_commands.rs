@@ -1595,6 +1595,25 @@ pub fn save_gateway_multi_agent_routing(
     )
 }
 
+#[tauri::command]
+pub async fn save_gateway_context_preset(preset: u64) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        if !matches!(preset, 0 | 240000 | 500000 | 1100000) {
+            return failed("无效的上下文档位", current_payload());
+        }
+        let result = GatewayStore::default().update(|gateway| {
+            let extra = &mut gateway.bindings.entry("codex".to_string()).or_default().extra;
+            if preset == 0 {
+                extra.remove("officialContextPreset");
+            } else {
+                extra.insert("officialContextPreset".into(), serde_json::json!(preset));
+            }
+            Ok(())
+        }).and_then(|_| apply::refresh_enabled_coalesced_wait(&context()));
+        respond("上下文档位已保存，重启 Codex 后生效。", "保存或刷新目录失败", result)
+    }).await
+}
+
 /// Codex 自动模型在官方订阅之间按 5h 重置时间调度；仅影响之后的请求。
 #[tauri::command]
 pub fn save_gateway_subscription_reset_priority(
