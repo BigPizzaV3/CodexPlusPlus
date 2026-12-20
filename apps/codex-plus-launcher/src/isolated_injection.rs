@@ -83,8 +83,26 @@ async fn cold_inject_reload_and_repair_without_restarting_desktop() -> Result<()
         anyhow::ensure!(timeout(Duration::from_secs(31), hooks.ensure_injection(port, helper, app)).await?, "冷启动注入失败");
         assert_live(port, &id).await?;
         eprintln!("first-live-ms={}", first.elapsed().as_millis());
+        // 没有需要预加载的拓展时，启动钩子可以直接返回。这里必须实际换一份文档，
+        // 不能把 Page.reload 返回后、导航开始前仍然健康的旧页面误计为刷新成功。
+        let ws = owned_page(port, &id).await?;
+        let mark = "Object.defineProperty(document, '__cppBeforeReload', {value: true}).__cppBeforeReload";
+        let marked = bridge::evaluate_script(&ws, mark).await?;
+        anyhow::ensure!(marked.pointer("/result/result/value") == Some(&json!(true)), "未能标记旧文档");
         let reload = Instant::now();
-        hooks.reload_for_extension_preloads(port).await?;
+        bridge::send_cdp_command(&ws, "Page.reload", json!({})).await?;
+        timeout(Duration::from_secs(30), async {
+            let fresh = "document.readyState === 'complete' && location.protocol === 'app:' && !document.__cppBeforeReload";
+            loop {
+                if let Ok(result) = bridge::evaluate_script(&ws, fresh).await
+                    && result.pointer("/result/result/value") == Some(&json!(true))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }).await.context("隔离主窗口未加载新文档")?;
+        anyhow::ensure!(owned_page(port, &id).await? == ws, "刷新后主窗口发生变化");
         assert_live(port, &id).await?;
         eprintln!("reload-live-ms={}", reload.elapsed().as_millis());
         let ws = owned_page(port, &id).await?;
