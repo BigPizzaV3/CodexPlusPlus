@@ -2083,14 +2083,16 @@ fn expand_group(
     }
     visiting.push(group.id.clone());
     let mut relays: Vec<(RelayProfile, String)> = Vec::new();
-    for member in ordered_members(group, advance) {
+    for (member, member_advance) in
+        select_group_members_for_expansion(gateway, binding, group, depth, visiting, advance)
+    {
         for (relay, model) in expand_model(
             gateway,
             binding,
             member.model.trim(),
             depth + 1,
             visiting,
-            advance,
+            member_advance,
         ) {
             if !relays
                 .iter()
@@ -2107,6 +2109,148 @@ fn expand_group(
         _ => {}
     }
     relays
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberQuotaClass {
+    Empty,
+    Available { has_non_subscription: bool },
+    BlockedStop,
+    BlockedSkippable { next_permitted_only: bool },
+}
+
+fn classify_member_quota(
+    gateway: &GatewaySettings,
+    relays: &[(RelayProfile, String)],
+) -> MemberQuotaClass {
+    if relays.is_empty() {
+        return MemberQuotaClass::Empty;
+    }
+    let mut has_available = false;
+    let mut has_non_subscription = false;
+    let mut has_stop = false;
+    let mut has_next_permitted = false;
+    for (relay, _) in relays {
+        let mut relay_permitted = false;
+        let mut last_action = None;
+        for view in relay.credential_views() {
+            match crate::gateway::quota::dispatch_decision(gateway, &view) {
+                Ok(()) => {
+                    relay_permitted = true;
+                    if !crate::official_login::member_uses_official_login_transport(&view) {
+                        has_non_subscription = true;
+                    }
+                    break;
+                }
+                Err(blocked) => {
+                    last_action = Some(blocked.action);
+                }
+            }
+        }
+        if relay_permitted {
+            has_available = true;
+        } else if let Some(action) = last_action {
+            match action {
+                crate::gateway::store::SubscriptionLimitAction::Stop => has_stop = true,
+                crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
+                    has_next_permitted = true;
+                }
+                crate::gateway::store::SubscriptionLimitAction::ApiFallback => {}
+            }
+        }
+    }
+    if has_available {
+        MemberQuotaClass::Available {
+            has_non_subscription,
+        }
+    } else if has_stop {
+        MemberQuotaClass::BlockedStop
+    } else {
+        MemberQuotaClass::BlockedSkippable {
+            next_permitted_only: has_next_permitted,
+        }
+    }
+}
+
+/// 按权重 / 轮换展开前先将确定会被本地额度策略跳过（且不违背 `Stop` / `NextPermitted` 边界）
+/// 或展开为空的成员移出本轮槽位分配，避免受限成员的权重全数倾斜到紧邻的下一成员；
+/// 这些成员仍保留在列表末尾，供预览和后续 `DispatchGate` 兜底处理，恢复可用后自动按原权重回归。
+fn select_group_members_for_expansion(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    group: &GatewayGroup,
+    depth: usize,
+    visiting: &mut Vec<String>,
+    advance: bool,
+) -> Vec<(GroupMember, bool)> {
+    if !matches!(group.mode, GroupMode::Weighted | GroupMode::Rotate) || group.members.len() < 2 {
+        return ordered_members(group, advance)
+            .into_iter()
+            .map(|member| (member, advance))
+            .collect();
+    }
+    let classes: Vec<MemberQuotaClass> = group
+        .members
+        .iter()
+        .map(|member| {
+            let preview = expand_model(
+                gateway,
+                binding,
+                member.model.trim(),
+                depth + 1,
+                visiting,
+                false,
+            );
+            classify_member_quota(gateway, &preview)
+        })
+        .collect();
+    let any_available = classes
+        .iter()
+        .any(|class| matches!(class, MemberQuotaClass::Available { .. }));
+    if !any_available {
+        return ordered_members(group, advance)
+            .into_iter()
+            .map(|member| (member, advance))
+            .collect();
+    }
+    let any_available_non_subscription = classes.iter().any(|class| {
+        matches!(
+            class,
+            MemberQuotaClass::Available {
+                has_non_subscription: true
+            }
+        )
+    });
+    let mut active = Vec::with_capacity(group.members.len());
+    let mut deferred = Vec::new();
+    for (member, class) in group.members.iter().cloned().zip(classes) {
+        let defer = match class {
+            MemberQuotaClass::Empty => true,
+            MemberQuotaClass::BlockedSkippable {
+                next_permitted_only: false,
+            } => true,
+            MemberQuotaClass::BlockedSkippable {
+                next_permitted_only: true,
+            } => !any_available_non_subscription,
+            MemberQuotaClass::Available { .. } | MemberQuotaClass::BlockedStop => false,
+        };
+        if defer {
+            deferred.push(member);
+        } else {
+            active.push(member);
+        }
+    }
+    if deferred.is_empty() || active.is_empty() {
+        return ordered_members(group, advance)
+            .into_iter()
+            .map(|member| (member, advance))
+            .collect();
+    }
+    ordered_member_slice(&group.id, group.mode, &group.pick, &active, advance)
+        .into_iter()
+        .map(|member| (member, advance))
+        .chain(deferred.into_iter().map(|member| (member, false)))
+        .collect()
 }
 
 /// 模型组的图像输入模型展开成 (供应商, 模型)（#3150）；没设图像输入模型时为空。
@@ -2450,28 +2594,37 @@ fn prefer_remembered(relays: &mut Vec<(RelayProfile, String)>, remembered: &(Str
 /// 按模型组模式排出成员的尝试顺序。轮换 / 权重的进度存在内存里，各组独立；
 /// `advance` 为 false 时只看当前进度、不往前推（count_tokens 这类预览用）。
 fn ordered_members(group: &GatewayGroup, advance: bool) -> Vec<GroupMember> {
-    let members = group.members.clone();
-    if group.mode == GroupMode::Manual {
+    ordered_member_slice(&group.id, group.mode, &group.pick, &group.members, advance)
+}
+
+fn ordered_member_slice(
+    group_id: &str,
+    mode: GroupMode,
+    pick: &str,
+    members: &[GroupMember],
+    advance: bool,
+) -> Vec<GroupMember> {
+    if mode == GroupMode::Manual {
         // 手动：只用选中的那个成员（没选或选的已不在组里时用第一个），答不了也不换。
         let picked = members
             .iter()
-            .find(|member| member.model.eq_ignore_ascii_case(group.pick.trim()))
+            .find(|member| member.model.eq_ignore_ascii_case(pick.trim()))
             .or_else(|| members.first())
             .cloned();
         return picked.into_iter().collect();
     }
     if members.len() < 2 {
-        return members;
+        return members.to_vec();
     }
-    let start = match group.mode {
+    let start = match mode {
         GroupMode::InOrder | GroupMode::Usage | GroupMode::Fast | GroupMode::Manual => 0,
-        GroupMode::Rotate => (group_counter(&group.id, advance) % members.len() as u64) as usize,
+        GroupMode::Rotate => (group_counter(group_id, advance) % members.len() as u64) as usize,
         GroupMode::Weighted => {
             let total: u64 = members
                 .iter()
                 .map(|member| u64::from(member.weight.max(1)))
                 .sum();
-            let mut slot = group_counter(&group.id, advance) % total.max(1);
+            let mut slot = group_counter(group_id, advance) % total.max(1);
             let mut index = 0;
             for (position, member) in members.iter().enumerate() {
                 let weight = u64::from(member.weight.max(1));
@@ -5487,6 +5640,353 @@ mod tests {
             assert!(!alias.contains('/'));
             let hv = HeaderValue::from_str(&alias).unwrap();
             assert_eq!(hv.to_str().unwrap(), alias);
+        }
+    }
+
+    #[test]
+    fn weighted_group_excludes_quota_limited_member_and_restores_on_recovery() {
+        use base64::Engine;
+        use crate::gateway::quota::{ProviderQuota, QuotaWindow, forget, record_for_relay};
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "weighted-quota-skip-model";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let make_sub = |id: &str, cap: u8| {
+            let mut p = provider(id, model);
+            p.relay.relay_mode = RelayMode::Official;
+            p.relay.base_url.clear();
+            p.relay.api_key.clear();
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"iss": "https://auth.openai.com", "sub": id}).to_string(),
+            );
+            p.relay.auth_contents = serde_json::json!({"tokens": {
+                "id_token": format!("header.{claims}.signature"),
+                "access_token": format!("{id}-access"),
+                "account_id": format!("{id}-workspace")
+            }})
+            .to_string();
+            let mut policy = SubscriptionPolicy {
+                on_limit: SubscriptionLimitAction::NextPermitted,
+                ..SubscriptionPolicy::default()
+            };
+            policy.window_used_percent_limits.insert("300".into(), cap);
+            p.subscription_policy = Some(policy);
+            p
+        };
+        let reading = |used: f64, allowed: bool| ProviderQuota {
+            windows: vec![QuotaWindow {
+                window_minutes: Some(300),
+                used_percent: used,
+                resets_at_ms: Some(u64::MAX),
+                observed_at_ms: Some(now),
+            }],
+            updated_at_ms: now,
+            official_allowed: Some(allowed),
+            official_limit_reached: Some(!allowed),
+            windows_complete: true,
+            ..Default::default()
+        };
+
+        let sub_a = make_sub("wq-sub-a", 99);
+        let sub_b = make_sub("wq-sub-b", 99);
+        let sub_c = make_sub("wq-sub-c", 99);
+        let mut gateway = gateway("group/wq-skip");
+        gateway.providers = vec![sub_a.clone(), sub_b.clone(), sub_c.clone()];
+        gateway.groups = vec![group(
+            "wq-skip",
+            GroupMode::Weighted,
+            vec![
+                GroupMember {
+                    model: format!("wq-sub-a/{model}"),
+                    weight: 3,
+                },
+                GroupMember {
+                    model: format!("wq-sub-b/{model}"),
+                    weight: 1,
+                },
+                GroupMember {
+                    model: format!("wq-sub-c/{model}"),
+                    weight: 3,
+                },
+            ],
+        )];
+
+        // 1) A 触达手动 99% 上限：排除 A 后，仅在 B(1) 与 C(3) 之间严格按 1:3 分配。
+        record_for_relay(&sub_a.relay, reading(99.0, true));
+        record_for_relay(&sub_b.relay, reading(10.0, true));
+        record_for_relay(&sub_c.relay, reading(10.0, true));
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        for _ in 0..8 {
+            let plan = resolve_plan(&gateway, &ToolId::Claude, "group/wq-skip", None).unwrap();
+            assert!(
+                plan.candidates.iter().all(|c| c.relay.id != "wq-sub-a"),
+                "达到上限的账号 A 不应进入候选列表"
+            );
+            *counts.entry(plan.candidates[0].relay.id.clone()).or_default() += 1;
+        }
+        assert_eq!(counts.get("wq-sub-b").copied().unwrap_or(0), 2, "B 权重 1 应命中 2/8");
+        assert_eq!(counts.get("wq-sub-c").copied().unwrap_or(0), 6, "C 权重 3 应命中 6/8");
+
+        // 2) A 官方额度耗尽：同样排除 A，B 与 C 保持 1:3。
+        record_for_relay(&sub_a.relay, reading(100.0, false));
+        counts.clear();
+        for _ in 0..8 {
+            let plan = resolve_plan(&gateway, &ToolId::Claude, "group/wq-skip", None).unwrap();
+            assert!(plan.candidates.iter().all(|c| c.relay.id != "wq-sub-a"));
+            *counts.entry(plan.candidates[0].relay.id.clone()).or_default() += 1;
+        }
+        assert_eq!(counts.get("wq-sub-b").copied().unwrap_or(0), 2);
+        assert_eq!(counts.get("wq-sub-c").copied().unwrap_or(0), 6);
+
+        // 3) A 额度恢复后，自动按原权重 3:1:3 重新参与分配。
+        record_for_relay(&sub_a.relay, reading(20.0, true));
+        counts.clear();
+        for _ in 0..7 {
+            let plan = resolve_plan(&gateway, &ToolId::Claude, "group/wq-skip", None).unwrap();
+            *counts.entry(plan.candidates[0].relay.id.clone()).or_default() += 1;
+        }
+        assert_eq!(counts.get("wq-sub-a").copied().unwrap_or(0), 3, "恢复后 A 权重 3 应命中 3/7");
+        assert_eq!(counts.get("wq-sub-b").copied().unwrap_or(0), 1, "B 权重 1 应命中 1/7");
+        assert_eq!(counts.get("wq-sub-c").copied().unwrap_or(0), 3, "C 权重 3 应命中 3/7");
+
+        // 4) 全部成员耗尽时直接返回限额错误。
+        record_for_relay(&sub_a.relay, reading(100.0, false));
+        record_for_relay(&sub_b.relay, reading(100.0, false));
+        record_for_relay(&sub_c.relay, reading(100.0, false));
+        assert!(resolve_plan(&gateway, &ToolId::Claude, "group/wq-skip", None).is_err());
+
+        for id in ["wq-sub-a", "wq-sub-b", "wq-sub-c"] {
+            forget(id);
+        }
+    }
+
+    #[test]
+    fn rotate_group_excludes_quota_limited_member_without_skew() {
+        use base64::Engine;
+        use crate::gateway::quota::{ProviderQuota, QuotaWindow, forget, record_for_relay};
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "rotate-quota-skip-model";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let make_sub = |id: &str| {
+            let mut p = provider(id, model);
+            p.relay.relay_mode = RelayMode::Official;
+            p.relay.base_url.clear();
+            p.relay.api_key.clear();
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"iss": "https://auth.openai.com", "sub": id}).to_string(),
+            );
+            p.relay.auth_contents = serde_json::json!({"tokens": {
+                "id_token": format!("header.{claims}.signature"),
+                "access_token": format!("{id}-access"),
+                "account_id": format!("{id}-workspace")
+            }})
+            .to_string();
+            p.subscription_policy = Some(SubscriptionPolicy {
+                on_limit: SubscriptionLimitAction::NextPermitted,
+                ..SubscriptionPolicy::default()
+            });
+            p
+        };
+        let reading = |used: f64, allowed: bool| ProviderQuota {
+            windows: vec![QuotaWindow {
+                window_minutes: Some(300),
+                used_percent: used,
+                resets_at_ms: Some(u64::MAX),
+                observed_at_ms: Some(now),
+            }],
+            updated_at_ms: now,
+            official_allowed: Some(allowed),
+            official_limit_reached: Some(!allowed),
+            windows_complete: true,
+            ..Default::default()
+        };
+
+        let sub_a = make_sub("rq-sub-a");
+        let sub_b = make_sub("rq-sub-b");
+        let sub_c = make_sub("rq-sub-c");
+        record_for_relay(&sub_a.relay, reading(100.0, false));
+        record_for_relay(&sub_b.relay, reading(10.0, true));
+        record_for_relay(&sub_c.relay, reading(10.0, true));
+
+        let mut gateway = gateway("group/rq-skip");
+        gateway.providers = vec![sub_a, sub_b, sub_c];
+        gateway.groups = vec![group(
+            "rq-skip",
+            GroupMode::Rotate,
+            vec![
+                member(&format!("rq-sub-a/{model}")),
+                member(&format!("rq-sub-b/{model}")),
+                member(&format!("rq-sub-c/{model}")),
+            ],
+        )];
+        let firsts: Vec<String> = (0..4)
+            .map(|_| {
+                resolve_plan(&gateway, &ToolId::Claude, "group/rq-skip", None)
+                    .unwrap()
+                    .candidates[0]
+                    .relay
+                    .id
+                    .clone()
+            })
+            .collect();
+        assert_eq!(firsts, vec!["rq-sub-b", "rq-sub-c", "rq-sub-b", "rq-sub-c"]);
+
+        for id in ["rq-sub-a", "rq-sub-b", "rq-sub-c"] {
+            forget(id);
+        }
+    }
+
+    #[test]
+    fn weighted_group_preserves_stop_and_next_permitted_api_boundaries() {
+        use base64::Engine;
+        use crate::gateway::quota::{ProviderQuota, QuotaWindow, forget, record_for_relay};
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "weighted-quota-boundary-model";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let make_sub = |id: &str, action: SubscriptionLimitAction| {
+            let mut p = provider(id, model);
+            p.relay.relay_mode = RelayMode::Official;
+            p.relay.base_url.clear();
+            p.relay.api_key.clear();
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::json!({"iss": "https://auth.openai.com", "sub": id}).to_string(),
+            );
+            p.relay.auth_contents = serde_json::json!({"tokens": {
+                "id_token": format!("header.{claims}.signature"),
+                "access_token": format!("{id}-access"),
+                "account_id": format!("{id}-workspace")
+            }})
+            .to_string();
+            p.subscription_policy = Some(SubscriptionPolicy {
+                on_limit: action,
+                ..SubscriptionPolicy::default()
+            });
+            p
+        };
+        let reading = |used: f64, allowed: bool| ProviderQuota {
+            windows: vec![QuotaWindow {
+                window_minutes: Some(300),
+                used_percent: used,
+                resets_at_ms: Some(u64::MAX),
+                observed_at_ms: Some(now),
+            }],
+            updated_at_ms: now,
+            official_allowed: Some(allowed),
+            official_limit_reached: Some(!allowed),
+            windows_complete: true,
+            ..Default::default()
+        };
+
+        // 1) on_limit = Stop 必须严格保持停止语义，不能悄悄跳过。
+        let sub_stop = make_sub("wb-stop", SubscriptionLimitAction::Stop);
+        let sub_ok = make_sub("wb-ok", SubscriptionLimitAction::NextPermitted);
+        record_for_relay(&sub_stop.relay, reading(100.0, false));
+        record_for_relay(&sub_ok.relay, reading(10.0, true));
+        let mut stop_gw = gateway("group/wb-stop-grp");
+        stop_gw.providers = vec![sub_stop, sub_ok.clone()];
+        stop_gw.groups = vec![group(
+            "wb-stop-grp",
+            GroupMode::Weighted,
+            vec![
+                GroupMember {
+                    model: format!("wb-stop/{model}"),
+                    weight: 3,
+                },
+                GroupMember {
+                    model: format!("wb-ok/{model}"),
+                    weight: 1,
+                },
+            ],
+        )];
+        let stop_errors = (0..4)
+            .filter(|_| resolve_plan(&stop_gw, &ToolId::Claude, "group/wb-stop-grp", None).is_err())
+            .count();
+        assert_eq!(stop_errors, 3, "Stop 策略在选中受限账号时仍应停止请求");
+
+        // 2) on_limit = NextPermitted 且组内混有 API 供应商时，不能把受限订阅的权重泄漏到 API。
+        let sub_next = make_sub("wb-next", SubscriptionLimitAction::NextPermitted);
+        record_for_relay(&sub_next.relay, reading(100.0, false));
+        let api = provider("wb-api", model);
+        let mut mixed_gw = gateway("group/wb-mixed-grp");
+        mixed_gw.providers = vec![sub_next, sub_ok.clone(), api.clone()];
+        mixed_gw.groups = vec![group(
+            "wb-mixed-grp",
+            GroupMode::Weighted,
+            vec![
+                GroupMember {
+                    model: format!("wb-next/{model}"),
+                    weight: 3,
+                },
+                GroupMember {
+                    model: format!("wb-ok/{model}"),
+                    weight: 1,
+                },
+                GroupMember {
+                    model: format!("wb-api/{model}"),
+                    weight: 1,
+                },
+            ],
+        )];
+        let api_hits = (0..5)
+            .filter(|_| {
+                resolve_plan(&mixed_gw, &ToolId::Claude, "group/wb-mixed-grp", None)
+                    .unwrap()
+                    .candidates[0]
+                    .relay
+                    .id
+                    == "wb-api"
+            })
+            .count();
+        assert_eq!(api_hits, 1, "NextPermitted 受限账号的权重不得转给 API 供应商");
+
+        // 3) on_limit = ApiFallback 允许回退 API 时，可安全排除受限账号并按剩余成员权重 1:3 分配。
+        let sub_fb = make_sub("wb-fb", SubscriptionLimitAction::ApiFallback);
+        record_for_relay(&sub_fb.relay, reading(100.0, false));
+        let mut fb_gw = gateway("group/wb-fb-grp");
+        fb_gw.providers = vec![sub_fb, sub_ok, api];
+        fb_gw.groups = vec![group(
+            "wb-fb-grp",
+            GroupMode::Weighted,
+            vec![
+                GroupMember {
+                    model: format!("wb-fb/{model}"),
+                    weight: 3,
+                },
+                GroupMember {
+                    model: format!("wb-ok/{model}"),
+                    weight: 1,
+                },
+                GroupMember {
+                    model: format!("wb-api/{model}"),
+                    weight: 3,
+                },
+            ],
+        )];
+        let fb_api_hits = (0..8)
+            .filter(|_| {
+                resolve_plan(&fb_gw, &ToolId::Claude, "group/wb-fb-grp", None)
+                    .unwrap()
+                    .candidates[0]
+                    .relay
+                    .id
+                    == "wb-api"
+            })
+            .count();
+        assert_eq!(fb_api_hits, 6, "ApiFallback 排除受限账号后，API 权重 3 应命中 6/8");
+
+        for id in ["wb-stop", "wb-ok", "wb-next", "wb-fb"] {
+            forget(id);
         }
     }
 }
