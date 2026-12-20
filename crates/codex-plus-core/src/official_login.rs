@@ -202,6 +202,26 @@ pub(crate) fn last_refresh_stamp(issued_at_secs: Option<u64>) -> String {
     }
 }
 
+/// 当 `auth.json` 已写入真实 ChatGPT OAuth `tokens` 时，确保 `auth_mode` 为 `"chatgpt"`
+/// 且存在非空 `last_refresh`：聚合/代理模式下文件里同时带有 `OPENAI_API_KEY`，缺失或残留
+/// `auth_mode = "apikey"` 会被 Codex app-server 判为 API Key 登录态，导致原生远程控制
+///（`remoteControl/enable`）等需要 ChatGPT OAuth 的能力报错（#3852）；缺少 `last_refresh`
+/// 亦会让 Codex 26.1029+ 判为未登录（#2890）。
+pub(crate) fn ensure_chatgpt_auth_metadata(object: &mut serde_json::Map<String, Value>) {
+    object.insert("auth_mode".to_string(), json!("chatgpt"));
+    if !has_last_refresh(object) {
+        let issued_at = object
+            .get("tokens")
+            .and_then(|tokens| tokens.get("access_token"))
+            .and_then(Value::as_str)
+            .and_then(jwt_iat_secs);
+        object.insert(
+            "last_refresh".to_string(),
+            json!(last_refresh_stamp(issued_at)),
+        );
+    }
+}
+
 fn jwt_exp_ms(token: &str) -> Option<i64> {
     jwt_claims(token)?
         .get("exp")?
@@ -421,10 +441,6 @@ pub fn auth_contents_with_member_login(
         tokens.insert("account_id".to_string(), json!(login.account_id));
     }
     object.insert("tokens".to_string(), Value::Object(tokens));
-    // Codex 靠 `auth_mode: chatgpt` 判定"这是登录态"，不写它账号仍显示未登录。
-    object
-        .entry("auth_mode".to_string())
-        .or_insert_with(|| json!("chatgpt"));
     // 刷新时间戳也带上：成员快照里的 `last_refresh` 是它最后刷新的时间。已存在（live 里的）不覆盖。
     if !has_last_refresh(&object)
         && let Some(last_refresh) = serde_json::from_str::<Value>(member_auth_contents)
@@ -434,19 +450,8 @@ pub fn auth_contents_with_member_login(
     {
         object.insert("last_refresh".to_string(), last_refresh);
     }
-    // 成员快照也没有时（网关自己登录的账号旧版不写这个字段）补一个：Codex 26.1029 起缺
-    // `last_refresh` 时 getAuthStatus 报 `Token data is not available`，启动即弹登录页（#2890）。
-    if !has_last_refresh(&object) {
-        let issued_at = object
-            .get("tokens")
-            .and_then(|tokens| tokens.get("access_token"))
-            .and_then(Value::as_str)
-            .and_then(jwt_iat_secs);
-        object.insert(
-            "last_refresh".to_string(),
-            json!(last_refresh_stamp(issued_at)),
-        );
-    }
+    // Codex 靠 `auth_mode: chatgpt` 与 `last_refresh` 判定有效 ChatGPT 登录态（#2890、#3852）。
+    ensure_chatgpt_auth_metadata(&mut object);
     Some(format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(object)).ok()?

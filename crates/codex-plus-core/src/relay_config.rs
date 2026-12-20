@@ -6891,6 +6891,12 @@ fn pure_api_auth_contents_with_live_login(
         snapshot.insert(key.clone(), value.clone());
     }
 
+    // 保留真实 ChatGPT 登录态的同时并入 OPENAI_API_KEY 时，归一化 auth_mode="chatgpt" 与 last_refresh，
+    // 防止旧快照缺字段或残留 auth_mode="apikey" 被 Codex 判为 API Key 模式（#3852）。
+    if crate::official_login::official_login_from_auth_contents(&live).is_some() {
+        crate::official_login::ensure_chatgpt_auth_metadata(&mut snapshot);
+    }
+
     Ok(format!(
         "{}\n",
         serde_json::to_string_pretty(&Value::Object(snapshot))?
@@ -9525,6 +9531,39 @@ command = \"pwsh -File end.ps1\"
         // URL 缺失/无 scheme 一律 false（安全默认，不猜测）
         assert!(!upstream_supports_responses_lite(None, official));
         assert!(!upstream_supports_responses_lite(Some(""), official));
+    }
+
+    #[test]
+    fn pure_api_openai_identity_normalizes_chatgpt_auth_mode_and_last_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let live_auth = json!({
+            "auth_mode": "apikey",
+            "tokens": {
+                "account_id": "acct-live",
+                "access_token": "eyJhbGciOiJub25lIn0.eyJpYXQiOjE3OTM3NTA0MDB9.sig",
+                "refresh_token": "rt-live",
+                "id_token": "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MSJ9.sig"
+            }
+        });
+        std::fs::write(
+            temp.path().join("auth.json"),
+            serde_json::to_string_pretty(&live_auth).unwrap(),
+        )
+        .unwrap();
+
+        let profile = RelayProfile {
+            id: "codex-gateway".into(),
+            relay_mode: RelayMode::PureApi,
+            config_contents: "model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:57321/v1\"\n".into(),
+            auth_contents: r#"{"OPENAI_API_KEY":"cpx-gw-token"}"#.into(),
+            ..RelayProfile::default()
+        };
+        let merged = pure_api_auth_contents_with_live_login(temp.path(), &profile).unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["OPENAI_API_KEY"], "cpx-gw-token");
+        assert_eq!(parsed["auth_mode"], "chatgpt");
+        assert_eq!(parsed["last_refresh"], "2026-11-04T00:00:00.000Z");
+        assert_eq!(parsed["tokens"]["account_id"], "acct-live");
     }
 }
 
