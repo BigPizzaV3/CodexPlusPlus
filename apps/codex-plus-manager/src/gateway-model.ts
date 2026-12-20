@@ -1145,8 +1145,10 @@ export function groupDisplayName(payload: GatewayPayload | null, model: string):
 export function providerDisplayName(payload: GatewayPayload | null, relayId?: string | null): string | undefined {
   const id = relayId?.trim();
   if (!id) return undefined;
-  const name = payload?.pool.find((entry) => entry.id === id)?.name?.trim();
-  return name || undefined;
+  const provider = payload?.pool.find((entry) => entry.id === id);
+  // 登录账号的短 ID 在删除后可能复用，历史记录沿用请求时的快照。
+  if (provider?.account || provider?.source?.startsWith("login:")) return undefined;
+  return provider?.name?.trim() || undefined;
 }
 
 /** 一个模型名在按钮上的显示：模型名 + 提供它的供应商；模型组显示组名。空串用池里第一个模型。 */

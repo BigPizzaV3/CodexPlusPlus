@@ -21205,8 +21205,9 @@ ${count + 1}`;
   function providerDisplayName(payload, relayId) {
     const id = relayId?.trim();
     if (!id) return void 0;
-    const name = payload?.pool.find((entry) => entry.id === id)?.name?.trim();
-    return name || void 0;
+    const provider = payload?.pool.find((entry) => entry.id === id);
+    if (provider?.account || provider?.source?.startsWith("login:")) return void 0;
+    return provider?.name?.trim() || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";

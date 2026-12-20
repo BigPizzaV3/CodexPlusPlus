@@ -233,6 +233,13 @@ impl UsageStore {
             );
         }
         let mut dated_counts = BTreeMap::new();
+        // 登录账号的短 ID 可以复用，保留历史记录的名称，避免把旧账号的用量显示在新账号名下。
+        let current_names: BTreeMap<_, _> = gateway.providers.iter()
+            .filter(|provider| !provider.source.starts_with("login:")
+                && crate::gateway::accounts::relay_account_kind(&provider.relay).is_none())
+            .map(|provider| (provider.relay.id.as_str(), provider.relay.name.trim()))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
         // 公开价格表兜底的按模型查询缓存：多天多行重复模型不再反复线性扫全表。
         let mut fallback_price_cache: std::collections::HashMap<&str, Option<ProviderPrice>> =
             std::collections::HashMap::new();
@@ -283,11 +290,8 @@ impl UsageStore {
                 };
                 let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
                 let price = effective_price.as_ref();
-                // 供应商仍在网关池中时按稳定 provider_id 解析当前名称；已删除或空名时回退历史快照（#3800）。
-                let provider_label = gateway
-                    .provider(&row.provider_id)
-                    .map(|provider| provider.relay.name.trim())
-                    .filter(|name| !name.is_empty())
+                let provider_label = current_names.get(row.provider_id.as_str())
+                    .copied()
                     .unwrap_or(row.provider.as_str());
                 add_group(
                     &mut summary.by_agent,
@@ -1208,5 +1212,11 @@ mod tests {
             .find(|route| route.provider_id == "old-provider")
             .unwrap();
         assert_eq!(renamed_route.provider, "新供应商名");
+
+        // 登录账号的短 ID 可在删除后复用，历史账单不能套用新账号名。
+        gateway.providers[0].source = "login:chatgpt".into();
+        let history = store.summary(&day, None, &gateway).unwrap();
+        let previous = history.by_provider.iter().find(|group| group.key == "old-provider").unwrap();
+        assert_eq!(previous.label, "旧供应商名");
     }
 }

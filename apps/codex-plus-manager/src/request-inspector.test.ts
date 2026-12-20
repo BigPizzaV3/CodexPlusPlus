@@ -302,4 +302,8 @@ test("供应商改名后，请求日志来源列、筛选标签、详情与搜�
 
   toolbar.props.onQuery("旧供应商名");
   assert.equal(nodes(render()).filter(node => node.props.entry?.id === "renamed-1").length, 1);
+
+  ui.publishGatewayPayload(gatewayData(entry("old-provider", { name: "新登录账号", source: "login:chatgpt", account: "chatgpt" })));
+  const historical = find(render(), p => p.entry?.id === "renamed-1");
+  assert.equal(historical.props.provider, "旧供应商名");
 });

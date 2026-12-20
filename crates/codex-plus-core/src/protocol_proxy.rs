@@ -9668,20 +9668,6 @@ fn upstream_rejects_compressed_body_json(body: &[u8]) -> bool {
     })
 }
 
-/// 压缩请求被非标准方式拒绝时，把响应按需重建回调用方（保持状态码与响应头，
-/// 正文为已缓冲的错误正文）。只用于 400 探测未命中 invalid_json 的路径。
-fn rebuild_response_from_buffered(
-    response: reqwest::Response,
-    body: Vec<u8>,
-) -> reqwest::Response {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let mut http_response = http::Response::new(body);
-    *http_response.status_mut() = status;
-    *http_response.headers_mut() = headers;
-    reqwest::Response::from(http_response)
-}
-
 async fn send_responses_upstream_request(
     relay: &crate::settings::RelayProfile,
     endpoint: &str,
@@ -9709,30 +9695,28 @@ async fn send_responses_upstream_request(
     // 部分上游（如 OpenDesign）不回 415，而是把 zstd 二进制正文当 JSON 解析、
     // 在应用层返回 400 invalid_json：此时同样进入一次未压缩重发（#3804）。
     let mut fallback_reason: Option<&'static str> = None;
-    let mut buffered_400: Option<Vec<u8>> = None;
     if compressed {
         let status = response.status();
         if status == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
             fallback_reason = Some("415");
         } else if status == reqwest::StatusCode::BAD_REQUEST {
-            match read_limited_upstream_body(&mut response, ZSTD_400_PROBE_LIMIT).await {
-                Ok(body) if upstream_rejects_compressed_body_json(&body) => {
-                    fallback_reason = Some("400-invalid_json");
-                }
-                Ok(body) => buffered_400 = Some(body),
-                // 正文超限或读取失败：不回退，原始响应原样交还调用方。
-                Err(_) => {}
+            // 多探测一个字节以识别超限正文。未命中时把已读前缀和剩余流一起交还。
+            let (body, rebuilt) = buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+            response = rebuilt;
+            if upstream_rejects_compressed_body_json(&body) {
+                fallback_reason = Some("400-invalid_json");
             }
         }
     }
     if let Some(reason) = fallback_reason {
+        drop(response);
         remember_zstd_unsupported(&relay.id);
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
             json!({
                 "relayId": relay.id,
                 "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
-                "triggerStatus": fallback_reason.map(|r| if r == "415" { 415 } else { 400 }),
+                "triggerStatus": if reason == "415" { 415 } else { 400 },
                 "reason": reason,
                 "status": if reason == "415" { 415 } else { 400 },
             }),
@@ -9743,9 +9727,6 @@ async fn send_responses_upstream_request(
             false,
         )?;
         return send_upstream_request_with_header_timeout(fallback_builder, header_timeout).await;
-    }
-    if let Some(body) = buffered_400 {
-        return Ok(rebuild_response_from_buffered(response, body));
     }
     Ok(response)
 }
@@ -18162,6 +18143,16 @@ mod relay_custom_header_tests {
 
     #[tokio::test]
     async fn send_responses_upstream_request_plain_400_does_not_fallback() {
+        check_plain_400(r#"{"error":{"code":"invalid_model","message":"unknown model","type":"invalid_request_error"}}"#.into()).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_chunked_400_preserves_all_bytes() {
+        check_plain_400("x".repeat(ZSTD_400_PROBE_LIMIT + 16384)).await;
+    }
+
+    async fn check_plain_400(expected: String) {
+        let error_body = expected.clone();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -18176,11 +18167,10 @@ mod relay_custom_header_tests {
             let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
             let body = raw[split + 4..].to_vec();
             // 普通参数校验 400：不触发回退，原样返回。
-            let error_body = r#"{"error":{"code":"invalid_model","message":"unknown model","type":"invalid_request_error"}}"#;
             stream
                 .write_all(
                     format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
                         error_body.len(),
                         error_body
                     )
@@ -18216,7 +18206,8 @@ mod relay_custom_header_tests {
         .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         let text = response.text().await.unwrap();
-        assert!(text.contains("unknown model"), "普通 400 错误正文应原样保留: {text}");
+        assert_eq!(text.len(), expected.len());
+        assert_eq!(text, expected);
         // 只收到一次请求（未回退）。
         let sent = server.await.unwrap();
         assert!(zstd::stream::decode_all(std::io::Cursor::new(&sent)).is_ok());

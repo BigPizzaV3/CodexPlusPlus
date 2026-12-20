@@ -1219,6 +1219,8 @@ pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result
             let mut cache = RECENT_TAIL_CACHE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // 取出与写回必须同时维护淘汰顺序，避免重复路径淘汰刚写回的缓存。
+            cache.1.retain(|existing| existing != path);
             cache.0.remove(path)
         };
         if let Some(mut cached) = cached {
@@ -2312,6 +2314,12 @@ mod tests {
             first.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
             ["init-4", "init-3", "init-2"]
         );
+        assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
+
+        // 同一路径反复轮询不应挤掉自身的缓存。
+        for _ in 0..RECENT_TAIL_CACHE_PATHS * 2 {
+            assert_eq!(read_recent_request_logs_at(&path, 3).unwrap().len(), 3);
+        }
         assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
 
         // 文件无变化时再次读取，不应重新触发全尾部扫描。

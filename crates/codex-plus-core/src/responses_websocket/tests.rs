@@ -170,12 +170,16 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 async fn next<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
 ) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), next_text(ws))
+        .await
+        .expect("WS fixture timed out")
+}
+// 大消息用例有自己的总等待时间，不再让普通消息的 5 秒超时提前截断它。
+async fn next_text<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Value {
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .expect("WS fixture timed out")
-            .unwrap()
-            .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
         if let Message::Text(text) = frame {
             return serde_json::from_str(&text).unwrap();
         }
@@ -1316,7 +1320,7 @@ async fn helper_ws_accepts_large_long_session_message_above_legacy_limits() {
         let mut ws = tokio_tungstenite::accept_async_with_config(socket, Some(config))
             .await
             .unwrap();
-        let request = tokio::time::timeout(Duration::from_secs(10), next(&mut ws))
+        let request = tokio::time::timeout(Duration::from_secs(10), next_text(&mut ws))
             .await
             .expect("upstream timed out waiting for large request");
         assert_eq!(request["type"], "response.create");
@@ -1341,7 +1345,7 @@ async fn helper_ws_accepts_large_long_session_message_above_legacy_limits() {
         "store": false
     });
     send(&mut ws, event).await;
-    let reply = tokio::time::timeout(Duration::from_secs(10), next(&mut ws))
+    let reply = tokio::time::timeout(Duration::from_secs(10), next_text(&mut ws))
         .await
         .expect("client timed out waiting for large response");
     assert_eq!(reply["type"], "response.completed", "{reply}");
