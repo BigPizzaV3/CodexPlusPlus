@@ -458,7 +458,7 @@ pub fn start_with_receipt(options: LaunchOptions) -> Result<LaunchReceipt> {
 
 /// 只恢复已有 Codex 的后台服务。调试端点不存在时不启动或重启官方应用。
 pub fn resume_if_running(options: LaunchOptions) -> Result<bool> {
-    if !codex_plus_core::cdp::endpoint_available_with_timeout(
+    if !codex_plus_core::cdp::wait_for_existing_app_target(
         options.debug_port,
         std::time::Duration::from_secs(3),
     ) {
@@ -1541,7 +1541,7 @@ impl LaunchHooks for LauncherHooks {
     ) -> anyhow::Result<codex_plus_core::launcher::CodexLaunch> {
         if self.attach_only {
             anyhow::ensure!(
-                codex_plus_core::cdp::endpoint_available_with_timeout(
+                codex_plus_core::cdp::wait_for_existing_app_target(
                     debug_port,
                     std::time::Duration::from_secs(3),
                 ),
@@ -2261,6 +2261,9 @@ fn default_user_script_manager() -> UserScriptManager {
     // 目录算法统一在 core，管理器、本地代理、钩子分发共用同一份。
     codex_plus_core::user_scripts::default_user_script_manager()
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod isolated_injection;
 
 #[cfg(test)]
 mod tests {

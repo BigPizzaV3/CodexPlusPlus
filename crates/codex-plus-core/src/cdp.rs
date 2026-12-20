@@ -54,96 +54,97 @@ pub fn endpoint_available_with_timeout(debug_port: u16, timeout: Duration) -> bo
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         return false;
     };
-    [
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), debug_port),
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), debug_port),
-    ]
-    .into_iter()
-    .any(|address| probe_endpoint(address, debug_port, deadline))
+    probe_loopback(debug_port, deadline) == Some(true)
 }
 
-fn probe_endpoint(address: SocketAddr, debug_port: u16, deadline: Instant) -> bool {
-    let remaining = || deadline.saturating_duration_since(Instant::now());
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, remaining()) else {
+/// 恢复后台服务时，已有 CDP 可能暂时只列出 worker。只在收到目标列表后重试，
+/// 未监听的端口仍然立即返回。两种地址、重试及分段读取共用原有的等待预算。
+pub fn wait_for_existing_app_target(debug_port: u16, timeout: Duration) -> bool {
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
         return false;
     };
-    if stream.set_write_timeout(Some(remaining())).is_err() {
-        return false;
+    while Instant::now() < deadline {
+        match probe_loopback(debug_port, deadline) {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => std::thread::sleep(
+                Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+        }
     }
+    false
+}
+
+fn probe_loopback(debug_port: u16, deadline: Instant) -> Option<bool> {
+    let mut result = None;
+    for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+        if let Some(ready) = probe_endpoint(SocketAddr::new(ip, debug_port), debug_port, deadline) {
+            if ready {
+                return Some(true);
+            }
+            result = Some(false);
+        }
+    }
+    result
+}
+
+fn probe_endpoint(address: SocketAddr, debug_port: u16, deadline: Instant) -> Option<bool> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let mut stream = TcpStream::connect_timeout(&address, remaining()).ok()?;
+    stream.set_write_timeout(Some(remaining())).ok()?;
     let request =
         format!("GET /json HTTP/1.1\r\nHost: 127.0.0.1:{debug_port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
+    stream.write_all(request.as_bytes()).ok()?;
 
     let mut response = Vec::new();
     let mut chunk = [0_u8; 8192];
     while response.len() < CDP_PROBE_MAX_BYTES {
-        let budget = remaining();
-        if budget.is_zero() || stream.set_read_timeout(Some(budget)).is_err() {
-            return false;
+        stream.set_read_timeout(Some(remaining())).ok()?;
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 || remaining().is_zero() {
+            break;
         }
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                if remaining().is_zero() {
-                    return false;
-                }
-                response.extend_from_slice(&chunk[..read]);
-                if response_contains_codex_target(&response, debug_port) {
-                    return true;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break;
-            }
-            Err(_) => return false,
+        response.extend_from_slice(&chunk[..read]);
+        // 完整的空列表也结束本轮，不等待 keep-alive 连接关闭。
+        if let Some(ready) = probe_response(&response, debug_port) {
+            return Some(ready);
         }
     }
-
-    response_contains_codex_target(&response, debug_port)
+    None
 }
 
+#[cfg(test)]
 fn response_contains_codex_target(response: &[u8], debug_port: u16) -> bool {
+    probe_response(response, debug_port) == Some(true)
+}
+
+fn probe_response(response: &[u8], debug_port: u16) -> Option<bool> {
     if response.len() > CDP_PROBE_MAX_BYTES {
-        return false;
+        return None;
     }
-    let Some(header_end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return false;
-    };
+    let header_end = response.windows(4).position(|window| window == b"\r\n\r\n")?;
     let headers = String::from_utf8_lossy(&response[..header_end]);
     let status_ok = headers
         .lines()
         .next()
         .is_some_and(|line| line.starts_with("HTTP/") && line.contains(" 200 "));
     if !status_ok {
-        return false;
+        return None;
     }
-    let Some(body) = decode_probe_response_body(&headers, &response[header_end + 4..]) else {
-        return false;
-    };
-    let Ok(targets) = serde_json::from_slice::<Vec<CdpTarget>>(&body) else {
-        return false;
-    };
-    targets.iter().any(|target| {
-        is_injectable_page_target(target)
-            // 只认能注入的桌面主页面，其他 app 页面即使标题含 Codex 也不能提前结束等待（#3559）。
-            && is_primary_codex_app_main_target(target)
-            && target
-                .url
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("app://-/")
-            && target
-                .web_socket_debugger_url
-                .as_deref()
-                .is_some_and(|url| validate_cdp_websocket_url(url, debug_port).is_ok())
-    })
+    let body = decode_probe_response_body(&headers, &response[header_end + 4..])?;
+    let targets = serde_json::from_slice::<Vec<CdpTarget>>(&body).ok()?;
+    Some(targets.iter().any(|target| is_ready_codex_app_target(target, debug_port)))
+}
+
+// 正常探测和包上下文超时后的最后一次探测共用判据。旧版 ChatGPT 网页兜底不能证明本机桌面实例已启动。
+pub(crate) fn is_ready_codex_app_target(target: &CdpTarget, debug_port: u16) -> bool {
+    is_injectable_page_target(target)
+        && is_primary_codex_app_main_target(target)
+        && target.url.trim().to_ascii_lowercase().starts_with("app://-/")
+        && target
+            .web_socket_debugger_url
+            .as_deref()
+            .is_some_and(|url| validate_cdp_websocket_url(url, debug_port).is_ok())
 }
 
 // CDP 的 HTTP/1.1 响应可能使用 chunked，不能把分块长度直接交给 JSON 解析器。
@@ -353,9 +354,8 @@ pub fn pick_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
 }
 
 pub fn pick_injectable_codex_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
-    let priorities: [fn(&CdpTarget) -> bool; 5] = [
+    let priorities: [fn(&CdpTarget) -> bool; 4] = [
         is_exact_codex_app_main_target,
-        is_primary_codex_app_target,
         is_primary_codex_app_main_target,
         is_chatgpt_desktop_page_target,
         is_supported_codex_page_target,
@@ -397,7 +397,8 @@ pub fn is_codex_page_target(target: &CdpTarget) -> bool {
 }
 
 pub fn is_primary_codex_page_target(target: &CdpTarget) -> bool {
-    is_codex_page_target(target) && auxiliary_page(target).is_none()
+    (is_codex_page_target(target) || (is_injectable_page_target(target) && is_codex_app_page_target(target)))
+        && auxiliary_page(target).is_none()
 }
 
 fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
@@ -408,10 +409,6 @@ fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
 /// 排除副窗，不依赖窗口标题包含 "Codex"（26.1201+ 标题为 "ChatGPT"，#3559）。
 pub(crate) fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
     is_codex_app_page_target(target) && auxiliary_page(target).is_none()
-}
-
-fn is_primary_codex_app_target(target: &CdpTarget) -> bool {
-    is_codex_app_page_target(target) && is_primary_codex_page_target(target)
 }
 
 fn is_chatgpt_desktop_page_target(target: &CdpTarget) -> bool {
@@ -616,6 +613,10 @@ mod endpoint_tests {
         }));
         assert!(ready(&targets));
         assert_eq!(pick(&targets).as_deref(), Some("main"));
+        let pages: Vec<CdpTarget> = serde_json::from_value(targets).unwrap();
+        let main = pick_injectable_codex_page_target(&pages).unwrap();
+        assert!(is_primary_codex_page_target(&main));
+        assert!(is_ready_codex_app_target(&main, 9229));
     }
 
     #[test]
@@ -756,7 +757,28 @@ mod endpoint_tests {
         });
         let ready = probe_endpoint(address, port, Instant::now() + Duration::from_millis(100));
         server.join().unwrap();
-        assert!(!ready);
+        assert_eq!(ready, None);
+    }
+
+    #[test]
+    fn resume_retries_worker_only_list_without_waiting_for_keep_alive_close() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            first.read(&mut request).unwrap();
+            let worker = r#"[{"type":"worker","id":"w","url":""}]"#;
+            write!(first, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{worker}", worker.len()).unwrap();
+            // 故意保留第一条连接，只有客户端主动结束这一轮才能收到第二份列表。
+            let (mut second, _) = listener.accept().unwrap();
+            second.read(&mut request).unwrap();
+            let body = target_body("当前会话", "app://-/index.html?hostId=local")
+                .replace(":9229/", &format!(":{port}/"));
+            write!(second, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert!(wait_for_existing_app_target(port, Duration::from_secs(3)));
+        server.join().unwrap();
     }
 
     #[test]

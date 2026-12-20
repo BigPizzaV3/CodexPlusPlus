@@ -1753,7 +1753,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                         );
                     }
                     let executable = crate::app_paths::build_codex_executable(app_dir);
-                    let discovered_pid = launch_packaged_main_in_package_context(
+                    let process = launch_packaged_main_in_package_context(
                         app_dir,
                         app_user_model_id,
                         debug_port,
@@ -1762,11 +1762,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                         true,
                     )
                     .await?;
-                    let process = discovered_pid.and_then(|pid| {
-                        crate::windows_integration::TrackedWindowsProcess::capture(pid, &executable)
-                            .ok()
-                            .flatten()
-                    });
+                    let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
                     *self.packaged_executable.lock().await = Some(executable);
                     *self.packaged_activation_process.lock().await = process;
                     *self.packaged_launch_identity.lock().await = None;
@@ -1826,7 +1822,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                                         "debug_port": debug_port,
                                     }),
                                 );
-                                let discovered_pid = launch_packaged_main_in_package_context(
+                                let process = launch_packaged_main_in_package_context(
                                     app_dir,
                                     app_user_model_id,
                                     debug_port,
@@ -1835,14 +1831,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                                     false,
                                 )
                                 .await?;
-                                let process = discovered_pid.and_then(|pid| {
-                                    crate::windows_integration::TrackedWindowsProcess::capture(
-                                        pid,
-                                        &executable,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                });
+                                let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
                                 *self.packaged_executable.lock().await = Some(executable);
                                 *self.packaged_activation_process.lock().await = process;
                                 *self.packaged_launch_identity.lock().await = None;
@@ -7616,10 +7605,17 @@ async fn stop_main_instances_blocking_debug_launch(
 fn packaged_context_ready_timeout(
     activation_elapsed: std::time::Duration,
     port_ready_in_host: Option<bool>,
+    configured_secs: Option<&str>,
 ) -> std::time::Duration {
     let floor = PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15));
     if port_ready_in_host == Some(true) {
-        return PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT.max(floor);
+        // 仅允许慢机放宽已确认端口后的目标等待，不延长未监听、单次注入或重试的预算。
+        let default_secs = PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT.as_secs();
+        let secs = configured_secs
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(default_secs)
+            .clamp(default_secs, 120);
+        return std::time::Duration::from_secs(secs);
     }
     PACKAGED_CONTEXT_READY_TIMEOUT
         .saturating_sub(activation_elapsed)
@@ -7633,25 +7629,24 @@ fn packaged_context_cdp_probe_outcome(
     targets: &[crate::cdp::CdpTarget],
     debug_port: u16,
 ) -> (bool, serde_json::Value) {
-    let recovered = crate::cdp::pick_injectable_codex_page_target(targets)
-        .ok()
-        .and_then(|target| target.web_socket_debugger_url)
-        .is_some_and(|url| crate::cdp::validate_cdp_websocket_url(&url, debug_port).is_ok());
+    let recovered = targets
+        .iter()
+        .any(|target| crate::cdp::is_ready_codex_app_target(target, debug_port));
     let items: Vec<serde_json::Value> = targets
         .iter()
         .take(8)
         .map(|target| {
-            let parsed = reqwest::Url::parse(target.url.trim()).ok();
-            let sanitized_url = parsed
-                .as_ref()
-                .map(|url| format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path()))
-                .unwrap_or_else(|| target.url.split('?').next().unwrap_or("").to_string());
-            let has_query = parsed.as_ref().is_some_and(|url| url.query().is_some());
+            // data: 的 path 可能就是整份页面，普通 URL 路径也可能带会话标识。只写固定分类。
+            let target_type = match target.target_type.as_str() {
+                "page" | "worker" | "service_worker" | "iframe" => target.target_type.as_str(),
+                _ => "other",
+            };
             serde_json::json!({
-                "type": target.target_type,
-                "url": sanitized_url,
-                "has_query": has_query,
+                "type": target_type,
+                "kind": crate::cdp::extension_cdp_kind(target).unwrap_or("other"),
+                "has_query": reqwest::Url::parse(target.url.trim()).is_ok_and(|u| u.query().is_some()),
                 "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
+                "matched": crate::cdp::is_ready_codex_app_target(target, debug_port),
             })
         })
         .collect();
@@ -7661,17 +7656,79 @@ fn packaged_context_cdp_probe_outcome(
     )
 }
 
-/// 超时后做一次轻量脱敏 `/json` 探查（只记 target type、是否含 query 与不含 query/fragment 的 URL 前缀），
+/// 超时后做一次轻量脱敏 `/json` 探查（只记目标分类与匹配标记），
 /// 若已发现合法可注入页面则直接回收为就绪（issue #3559）。
 #[cfg(windows)]
 async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
     match crate::cdp::list_targets(debug_port).await {
         Ok(targets) => packaged_context_cdp_probe_outcome(&targets, debug_port),
-        Err(error) => (
+        Err(_) => (
             false,
-            serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+            serde_json::json!({ "ok": false, "matched": false, "error": "target_query_failed" }),
         ),
     }
+}
+
+#[cfg(windows)]
+struct PackagedMainReadiness {
+    ready: bool,
+    timeout: std::time::Duration,
+    probe_after_timeout: Option<Value>,
+    listener_confirmed_before_wait: bool,
+    listener_query_failed: bool,
+    process: Option<crate::windows_integration::TrackedWindowsProcess>,
+}
+
+// 宿主只探 IPv4，输出被占用时也可能丢失 PORT_READY。此时以本机验证过映像的监听者
+// 补足等待预算，仍须等到可注入的主页面。两次查询间端口可能换主，交付时重新取稳定句柄。
+#[cfg(windows)]
+async fn wait_for_packaged_main_cdp(
+    debug_port: u16,
+    executable: &Path,
+    activation: &crate::packaged_launch::PackageContextActivation,
+    configured_secs: Option<&str>,
+) -> anyhow::Result<PackagedMainReadiness> {
+    use crate::windows_integration::capture_debug_listener;
+    let host_confirmed = activation.port_ready_in_host == Some(true);
+    let elapsed = std::time::Duration::from_millis(activation.elapsed_ms);
+    let path = executable.to_path_buf();
+    let configured = configured_secs.map(str::to_owned);
+    let (ready, timeout, listener_confirmed_before_wait) = tokio::task::spawn_blocking(move || {
+        let listener_confirmed = !host_confirmed
+            && matches!(capture_debug_listener(debug_port, &path), Ok(Some(_)));
+        let timeout = packaged_context_ready_timeout(
+            elapsed,
+            Some(host_confirmed || listener_confirmed),
+            configured.as_deref(),
+        );
+        let ready = crate::packaged_launch::wait_for_instance_ready(debug_port, timeout);
+        (ready, timeout, listener_confirmed)
+    })
+    .await
+    .context("包上下文 CDP 等待任务异常退出")?;
+    let (ready, probe_after_timeout) = if ready {
+        (true, None)
+    } else {
+        let (matched, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
+        (matched, Some(summary))
+    };
+    // 不能按排序随便取第一个 PID，更不能将映像不符的 PID 存入失败清理路径。
+    let listener = if ready {
+        let path = executable.to_path_buf();
+        tokio::task::spawn_blocking(move || capture_debug_listener(debug_port, &path))
+            .await
+            .context("包上下文监听进程查询任务异常退出")?
+    } else {
+        Ok(None)
+    };
+    Ok(PackagedMainReadiness {
+        ready,
+        timeout,
+        probe_after_timeout,
+        listener_confirmed_before_wait,
+        listener_query_failed: listener.is_err(),
+        process: listener.ok().flatten(),
+    })
 }
 
 /// 主实例的包上下文兜底启动（issue #2700）：AUMID 激活后进程秒退时，改用
@@ -7691,7 +7748,7 @@ async fn launch_packaged_main_in_package_context(
     extra_args: &[String],
     extra_env: &[(&str, String)],
     direct_for_env: bool,
-) -> anyhow::Result<Option<u32>> {
+) -> anyhow::Result<Option<crate::windows_integration::TrackedWindowsProcess>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
     let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper_with_env(
@@ -7745,36 +7802,23 @@ async fn launch_packaged_main_in_package_context(
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    let ready_timeout = packaged_context_ready_timeout(
-        std::time::Duration::from_millis(activation.elapsed_ms),
-        activation.port_ready_in_host,
-    );
-    let mut ready = tokio::task::spawn_blocking(move || {
-        crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
-    })
-    .await
-    .unwrap_or(false);
-    let cdp_probe_after_timeout = if ready {
-        None
-    } else {
-        let (recovered, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
-        if recovered {
-            ready = true;
-        }
-        Some(summary)
-    };
-    let discovered_pid = if ready {
-        tokio::task::spawn_blocking(move || {
-            crate::windows_integration::loopback_listener_process_ids(debug_port)
-                .ok()
-                .and_then(|pids| pids.into_iter().next())
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    let wait_started = std::time::Instant::now();
+    let PackagedMainReadiness {
+        ready,
+        timeout: ready_timeout,
+        probe_after_timeout: cdp_probe_after_timeout,
+        listener_confirmed_before_wait,
+        listener_query_failed,
+        process,
+    } = wait_for_packaged_main_cdp(
+        debug_port,
+        &executable,
+        &activation,
+        std::env::var("CODEX_PLUS_PACKAGED_CDP_WAIT_SECS").ok().as_deref(),
+    )
+    .await?;
+    let cdp_wait_ms = wait_started.elapsed().as_millis();
+    let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
     let codex_pids_after = codex_process_ids_for_diagnostics(&executable);
     // 宿主观察期间新出现过的进程（不在回退前的快照里）。
     let codex_pids_new_in_host = activation.seen_process_ids.as_ref().map(|seen| {
@@ -7800,8 +7844,9 @@ async fn launch_packaged_main_in_package_context(
             "host": activation.host,
             "exit_code": activation.exit_code,
             "activation_elapsed_ms": activation.elapsed_ms,
-            "activation_output": activation.output,
-            "command": activation.command,
+            "activation_report_present": !activation.output.is_empty(),
+            "listener_confirmed_before_wait": listener_confirmed_before_wait,
+            "listener_query_failed": listener_query_failed,
             "elevated": elevated,
             "scrubbed_env": scrubbed_env,
             "codex_pids_before": codex_pids_before,
@@ -7810,6 +7855,8 @@ async fn launch_packaged_main_in_package_context(
             "codex_pids_new_in_host": codex_pids_new_in_host,
             "wrapper_trace": wrapper_trace,
             "ready_timeout_secs": ready_timeout.as_secs(),
+            "cdp_wait_ms": cdp_wait_ms,
+            "recovered_after_timeout": ready && cdp_probe_after_timeout.is_some(),
             "cdp_probe_after_timeout": cdp_probe_after_timeout,
         }),
     );
@@ -7835,7 +7882,7 @@ async fn launch_packaged_main_in_package_context(
             codex_pids_after.len()
         );
     }
-    Ok(discovered_pid)
+    Ok(process)
 }
 
 /// 从启动参数里取出实例自己的 `--user-data-dir`（多开由管理器注入）。
@@ -9638,14 +9685,114 @@ mod tests {
         let timeout = packaged_context_ready_timeout(
             PACKAGED_CONTEXT_READY_TIMEOUT - std::time::Duration::from_secs(1),
             Some(true),
+            None,
         );
         assert_eq!(timeout, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
 
         let long_host_wait = packaged_context_ready_timeout(
             PACKAGED_CONTEXT_READY_TIMEOUT + std::time::Duration::from_secs(30),
             Some(true),
+            None,
         );
         assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn packaged_cdp_wait_recovers_missing_host_report_and_tracks_verified_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut requests = 0;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // 完整读掉请求头，避免 Windows 在仍有未读数据时关闭套接字造成连接重置。
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 4096);
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                requests += 1;
+                let mut targets = serde_json::json!([{"type":"worker", "id":"w", "url":""}]);
+                if requests > 1 {
+                    targets.as_array_mut().unwrap().push(serde_json::json!({
+                        "type":"page", "id":"p", "title":"当前会话", "url":"app://-/index.html?hostId=local",
+                        "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/p"),
+                    }));
+                }
+                let body = targets.to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let activation = crate::packaged_launch::PackageContextActivation {
+            elapsed_ms: 20_000,
+            ..Default::default()
+        };
+        let executable = std::env::current_exe().unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_packaged_main_cdp(port, &executable, &activation, Some("91")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.listener_confirmed_before_wait && result.ready);
+        assert_eq!(result.timeout.as_secs(), 91);
+        assert!(result.probe_after_timeout.is_none());
+        assert_eq!(result.process.unwrap().process_id, std::process::id());
+        let other = executable.with_file_name("not-the-listener.exe");
+        let foreign = wait_for_packaged_main_cdp(port, &other, &activation, Some("91")).await.unwrap();
+        assert_eq!(foreign.timeout.as_secs(), 15);
+        assert!(foreign.process.is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn packaged_cdp_wait_override_is_bounded_and_requires_host_confirmation() {
+        use std::time::Duration;
+        let elapsed = Duration::from_secs(5);
+        for (value, expected) in [("invalid", 60), ("0", 60), (" 95 ", 95), ("9999", 120)] {
+            assert_eq!(
+                packaged_context_ready_timeout(elapsed, Some(true), Some(value)),
+                Duration::from_secs(expected),
+            );
+            for host in [None, Some(false)] {
+                assert_eq!(
+                    packaged_context_ready_timeout(elapsed, host, Some(value)),
+                    Duration::from_secs(25),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packaged_cdp_recovery_rejects_non_main_targets_and_redacts_details() {
+        let targets: Vec<_> = [
+            ("worker", "app://-/index.html", 9229),
+            ("page", "https://chatgpt.com/c/private-thread", 9229),
+            ("page", "data:text/html,private-content", 9229),
+            ("page", "app://-/index.html?initialRoute=/avatar-overlay", 9229),
+            ("page", "app://-/index.html?initialRoute=/chatgpt/quick-chat", 9229),
+            ("page", "app://-/index.html?private-query#private-fragment", 9230),
+            ("private-type", "private-invalid-url", 9229),
+        ]
+        .into_iter()
+        .map(|(kind, url, port)| crate::cdp::CdpTarget {
+            id: "private-id".into(),
+            target_type: kind.into(),
+            title: "ChatGPT".into(),
+            url: url.into(),
+            web_socket_debugger_url: Some(format!("ws://127.0.0.1:{port}/devtools/page/private-id")),
+        })
+        .collect();
+        let (ready, summary) = packaged_context_cdp_probe_outcome(&targets, 9229);
+        assert!(!ready);
+        assert_eq!(summary["matched"], false);
+        assert_eq!(summary["targets"][3]["kind"], "avatar-overlay");
+        let text = summary.to_string();
+        assert!(!text.contains("private") && !text.contains("ChatGPT") && !text.contains("ws://"));
     }
 
     #[test]
@@ -9665,11 +9812,12 @@ mod tests {
 
     #[test]
     fn packaged_context_ready_timeout_still_subtracts_without_host_confirmation() {
-        let timeout =
-            packaged_context_ready_timeout(std::time::Duration::from_secs(20), Some(false));
+        let timeout = packaged_context_ready_timeout(
+            std::time::Duration::from_secs(20), Some(false), Some("120"),
+        );
         assert_eq!(timeout, std::time::Duration::from_secs(15));
 
-        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None);
+        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None, None);
         assert_eq!(unknown, std::time::Duration::from_secs(15));
     }
 
