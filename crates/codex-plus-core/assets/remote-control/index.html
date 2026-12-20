@@ -1198,7 +1198,7 @@
   // 两种样式共用检索范围、分页和一个事件监听。切换范围时让旧请求失效。
   let nextCursor = null, paged = false, listRequest, searchTimer, refreshPending = false;
   let changeCursor, changeRequest, changeTimer, fallback = false;
-  const listActive = () => state.me && !document.hidden && $("gate").hidden && styleNow() !== "mirror";
+  const listActive = () => state.me && navigator.onLine !== false && !document.hidden && $("gate").hidden && styleNow() !== "mirror";
   function setScope(value, archived) {
     $("cxSearch").value = $("mSearch").value = value;
     const query = value.trim();
@@ -1481,7 +1481,37 @@
     return { ...meta, turns: next.concat(turns), prefix: message.prefix };
   }
 
+  // 游标只跟着对应的会话数据在内存里流转。换线程、旧服务或轮询快照都不会沿用旧序号。
+  const streamCursors = new WeakMap();
+  function resumeQuery(view, id) {
+    const point = view?.threadId === id && streamCursors.get(view.turns);
+    return point ? "&resume=" + point.cursor + "&lastSeq=" + point.seq : "&resume=1";
+  }
+  function decodeStreamFrame(previous, seq, message, id) {
+    // 重连第一帧可以续上已确认的基线，也可以由服务端安全退回 base=0。
+    const point = previous?.threadId === id && streamCursors.get(previous.turns);
+    const base = !seq && message.base && point ? point.seq : seq;
+    const next = mergeFrame(previous, base, message);
+    if (next.threadId !== id || !Array.isArray(next.turns)) throw new Error("会话已切换");
+    if (Number.isSafeInteger(message.seq) && message.seq > 0 && typeof message.cursor === "string" &&
+        /^\d{1,10}\.[a-f0-9]{64}$/.test(message.cursor)) {
+      streamCursors.set(next.turns, { cursor: message.cursor, seq: message.seq });
+    }
+    return next;
+  }
+
   let socketFailures = 0, connectionGeneration = 0, retryTimer, heartbeat, resumeTimer;
+  const syncStatus = { via: "按需加载", reason: "", latency: null };
+  function reportSync(via, reason, latency = null) {
+    syncStatus.via = via;
+    if (reason) syncStatus.reason = reason;
+    syncStatus.latency = latency;
+    const line = $("mSyncStatus");
+    if (line) line.textContent = syncDescription();
+  }
+  function syncDescription() {
+    return [syncStatus.via, syncStatus.latency == null ? "" : syncStatus.latency + " ms", syncStatus.reason].filter(Boolean).join(" · ");
+  }
   function syncNote(text = "") {
     $("syncNote").textContent = text;
     $("syncNote").hidden = !text;
@@ -1495,15 +1525,18 @@
     clearTimeout(state.poller);
     state.poller = null;
     if (state.socket) {
+      state.socket.onopen = null;
       state.socket.onmessage = state.socket.onclose = null;
       state.socket.close();
       state.socket = null;
     }
     syncNote();
+    reportSync("按需加载");
   }
 
   // 自签证书在部分手机浏览器不能建 WSS。单飞轮询，恢复网络后再尝试实时连接。
   function startPolling(id) {
+    reportSync("定时刷新", "实时连接暂不可用");
     const generation = connectionGeneration;
     let failures = 0, polls = 0;
     async function tick() {
@@ -1531,26 +1564,46 @@
   function connectSocket(id, reset = false) {
     if (!id || state.current !== id || !$("gate").hidden || styleNow() === "mirror") return;
     closeSocket();
+    if (navigator.onLine === false) {
+      reportSync("离线", "等待网络恢复");
+      return syncNote("网络已断开，恢复后自动连接");
+    }
     if (socketFailures >= 2) return startPolling(id);
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     let baseline = reset ? null : state.view;
     const have = baseline?.prefix ? `&have=${encodeURIComponent(baseline.prefix)}` : "";
-    const socket = new WebSocket(`${scheme}://${location.host}/api/threads/${id}/stream?token=${encodeURIComponent(token)}&sync=1${have}`);
-    let seq = 0, received = false, lastSeen = Date.now();
+    const socket = new WebSocket(`${scheme}://${location.host}/api/threads/${id}/stream?token=${encodeURIComponent(token)}&sync=1${have}${resumeQuery(baseline, id)}`);
+    let seq = 0, received = false, lastSeen = Date.now(), pingAt = 0;
     state.socket = socket;
+    reportSync("正在连接");
+    socket.onopen = () => {
+      if (state.socket !== socket) return;
+      lastSeen = Date.now();
+      reportSync("WebSocket");
+    };
     heartbeat = setInterval(() => {
       if (document.hidden || state.socket !== socket) return;
-      if ((!received || seq) && Date.now() - lastSeen > 25000) socket.close();
-      else if (socket.readyState === WebSocket.OPEN && seq) socket.send("ping");
+      if ((!received || seq) && Date.now() - lastSeen > 25000) {
+        reportSync("正在重连", "心跳超时");
+        socket.close();
+      } else if (socket.readyState === WebSocket.OPEN && seq && !pingAt) {
+        pingAt = Date.now();
+        socket.send("ping");
+      }
     }, 10000);
     socket.onmessage = (event) => {
       if (state.socket !== socket || state.current !== id) return;
       lastSeen = Date.now();
-      const message = JSON.parse(event.data);
-      if (message.type === "view" || message.type === "delta") {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return socket.close(); }
+      if (message?.type === "pong" && pingAt) {
+        reportSync("WebSocket", "", Math.max(0, Date.now() - pingAt));
+        pingAt = 0;
+        return;
+      }
+      if (message?.type === "view" || message?.type === "delta") {
         try {
-          baseline = mergeFrame(baseline, seq, message);
-          if (baseline.threadId !== id) throw new Error("会话已切换");
+          baseline = decodeStreamFrame(baseline, seq, message, id);
         } catch {
           if (reset) return socket.close();
           return connectSocket(id, true);
@@ -1561,28 +1614,32 @@
         applyView(baseline);
         seq = message.seq || 0;
         if (seq && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ ack: seq }));
-      } else if (message.type === "revoked") unauthorized(message.reason);
-      else if (message.type === "closed" && message.reconnect) {
+      } else if (message?.type === "revoked") unauthorized(message.reason);
+      else if (message?.type === "closed" && message.reconnect) {
         closeSocket();
+        reportSync("正在重新同步", "会话已转移");
         retryTimer = setTimeout(resumeThread, 600);
-      } else if (message.type === "closed" || message.type === "error") {
+      } else if (message?.type === "closed" || message?.type === "error") {
         closeSocket();
+        reportSync("按需加载", "会话已关闭");
         if (state.view) applyView({ ...state.view, live: false, requests: [] });
         syncNote("实时连接中断 · 点按刷新");
       }
     };
     socket.onclose = () => {
       if (state.socket !== socket || state.current !== id) return;
+      const timedOut = syncStatus.via === "正在重连";
       closeSocket();
       if (!received) socketFailures++;
+      reportSync("正在重连", timedOut ? "" : "实时连接中断");
       syncNote("连接中断，正在重连…");
-      retryTimer = setTimeout(() => connectSocket(id), 1000 * 2 ** socketFailures);
+      retryTimer = setTimeout(() => connectSocket(id), Math.min(30000, 1000 * 2 ** socketFailures));
     };
   }
 
   async function resumeThread() {
     const id = state.current;
-    if (!id || document.hidden || !$("gate").hidden || styleNow() === "mirror") return;
+    if (!id || document.hidden || navigator.onLine === false || !$("gate").hidden || styleNow() === "mirror") return;
     socketFailures = 0;
     if (state.view?.live) {
       connectSocket(id);
@@ -1604,7 +1661,7 @@
 
   $("syncNote").onclick = resumeThread;
   function onWake() {
-    if (document.hidden) return stopChanges();
+    if (document.hidden || navigator.onLine === false) return stopChanges();
     if (!token || !$("gate").hidden) return;
     if (refreshPending) loadThreads();
     watchChanges();
@@ -1617,7 +1674,29 @@
   }
   document.addEventListener("visibilitychange", onWake);
   window.addEventListener("pagehide", stopChanges);
-  window.addEventListener("online", onWake);
+  window.addEventListener("offline", () => {
+    stopChanges();
+    closeSocket();
+    reportSync("离线", "等待网络恢复");
+    if (state.current && $("gate").hidden) syncNote("网络已断开，恢复后自动连接");
+  });
+  window.addEventListener("online", () => {
+    reportSync("正在重连", "网络已恢复");
+    onWake();
+  });
+  // 移动网络切换不一定产生 offline；忽略带宽、延迟估计的小幅变化。
+  const network = navigator.connection;
+  let transport = network?.type ?? network?.effectiveType;
+  network?.addEventListener?.("change", () => {
+    const next = network.type ?? network.effectiveType;
+    if (next === transport) return;
+    transport = next;
+    if (document.hidden || navigator.onLine === false || !token || !$("gate").hidden) return;
+    stopChanges();
+    closeSocket();
+    reportSync("正在重连", "网络已切换");
+    onWake();
+  });
   window.addEventListener("pageshow", event => { if (event.persisted) onWake(); });
 
   function nearBottom(node) {
@@ -5614,6 +5693,9 @@
       const groups = [];
       const device = el("div", "m-group");
       device.append(item("电脑", me.host || ""), item("这台设备", me.kind === "device" ? me.name : "本机浏览器"), item("权限", roleText(me.role)));
+      const syncLine = item("会话连接", syncDescription());
+      syncLine.querySelector(".value").id = "mSyncStatus";
+      device.append(syncLine);
       if (me.kind === "device" && !navigator.standalone && !matchMedia("(display-mode: standalone)").matches) {
         const install = el("button", "m-item", "添加到主屏幕");
         install.onclick = installRemote;

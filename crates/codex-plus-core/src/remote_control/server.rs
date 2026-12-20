@@ -728,6 +728,12 @@ where
     let frame = |sync: &mut Option<super::sync::ViewStream>, view: Value| {
         context.service.register_thread_images(&thread_id, &view);
         match sync {
+            Some(session) if request.query.contains_key("resume") => send(session.resumable_frame(
+                view,
+                request.query.get("have").map(String::as_str),
+                &request.query["resume"],
+                request.query.get("lastSeq").map(String::as_str),
+            )),
             Some(session) => send(session.frame(view, request.query.get("have").map(String::as_str))),
             None => send(json!({ "type": "view", "view": view })),
         }

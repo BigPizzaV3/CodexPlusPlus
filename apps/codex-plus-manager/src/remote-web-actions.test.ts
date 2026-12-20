@@ -441,3 +441,25 @@ test("手机模型入口只能在有列表时展开，推理强度档位可直�
   assert.match(html, /\.ps-legend button \{[^}]*min-height: 38px/);
   assert.match(script, /btn\.setAttribute\("aria-pressed", String\(i === previewIdx\)\)/);
 });
+
+test("移动端按当前会话的游标续传，兼容旧服务和轮询快照", () => {
+  const { resumeQuery, decodeStreamFrame } = new Function(
+    section("function mergeFrame(", "let socketFailures") + "\nreturn { resumeQuery, decodeStreamFrame };",
+  )();
+  const cursor = "3." + "a".repeat(64);
+  const view = { threadId: "a", turns: [{ items: [{ text: "一" }] }] };
+  const first = decodeStreamFrame(null, 0, { type: "view", view, cursor, seq: 7 }, "a");
+  assert.equal(resumeQuery(first, "a"), "&resume=" + cursor + "&lastSeq=7");
+  assert.equal(resumeQuery(first, "b"), "&resume=1");
+  assert.equal(resumeQuery({ ...view, turns: [...view.turns] }, "a"), "&resume=1");
+  const delta = { type: "delta", meta: { threadId: "a" }, base: 7, seq: 8, keep: 0, turns: [], append: { index: 0, text: "二" } };
+  const next = decodeStreamFrame(first, 0, delta, "a");
+  assert.equal(next.turns[0].items[0].text, "一二");
+  assert.equal(first.turns[0].items[0].text, "一");
+  assert.throws(() => decodeStreamFrame(first, 0, { ...delta, base: 8, seq: 9 }, "a"));
+  assert.throws(() => decodeStreamFrame(first, 0, delta, "b"));
+  const legacy = decodeStreamFrame(first, 0, { type: "view", view: { ...view, turns: [...view.turns] }, seq: 1 }, "a");
+  assert.equal(resumeQuery(legacy, "a"), "&resume=1");
+  const malformed = decodeStreamFrame(null, 0, { type: "view", view: legacy, seq: 1, cursor: "x&token=untrusted" }, "a");
+  assert.equal(resumeQuery(malformed, "a"), "&resume=1");
+});

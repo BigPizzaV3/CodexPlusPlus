@@ -38,6 +38,46 @@ impl ViewStream {
         }
     }
 
+    /// 只在新连接第一帧使用客户端游标。用当前数据重建旧正文并核对摘要，
+    /// 通过后沿用原序号和已有的增量算法。服务器不跨连接留存会话副本。
+    pub fn resumable_frame(
+        &mut self,
+        view: Value,
+        have: Option<&str>,
+        cursor: &str,
+        last_seq: Option<&str>,
+    ) -> Value {
+        if self.seq == 0
+            && let Some(seq) = last_seq.and_then(|raw| raw.parse::<u32>().ok()).filter(|n| *n > 0)
+            && let Some(turns) = view["turns"].as_array()
+            && let Some(last) = turns.last()
+            && let Some((bytes, _)) = cursor.split_once('.')
+            && let Ok(bytes) = bytes.parse::<usize>()
+            && let Some((index, text)) = last_text(last)
+            && let Some(prior) = text.get(..bytes)
+        {
+            let prefix = prefix_id(&view);
+            let mut previous = last.clone();
+            previous["items"][index]["text"] = json!(prior);
+            if have.unwrap_or_default() == prefix
+                && resume_cursor(&view["threadId"], &prefix, &previous, seq.into()).as_deref() == Some(cursor)
+            {
+                self.seq = seq.into();
+                self.prefix = prefix;
+                self.previous = turns[..turns.len() - 1].to_vec();
+                self.previous.push(previous);
+            }
+        }
+        let thread = view["threadId"].clone();
+        let mut frame = self.frame(view, have);
+        if let Some(last) = self.previous.last()
+            && let Some(next) = resume_cursor(&thread, &self.prefix, last, self.seq)
+        {
+            frame["cursor"] = json!(next);
+        }
+        frame
+    }
+
     pub fn frame(&mut self, mut view: Value, have: Option<&str>) -> Value {
         let turns = view["turns"].as_array().map(Vec::as_slice).unwrap_or_default();
         let base = self.seq;
@@ -68,6 +108,20 @@ impl ViewStream {
         self.previous = turns;
         frame
     }
+}
+
+fn last_text(turn: &Value) -> Option<(usize, &str)> {
+    turn["items"].as_array()?.iter().enumerate().rev().find_map(|(index, item)| {
+        item["text"].as_str().map(|text| (index, text))
+    })
+}
+
+/// 游标只含 UTF-8 字节数和摘要，不含对话正文。序号、会话、历史前缀和最后一轮须全部一致。
+fn resume_cursor(thread: &Value, prefix: &str, turn: &Value, seq: u64) -> Option<String> {
+    let (_, text) = last_text(turn)?;
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(thread, prefix, turn, seq)).ok()?;
+    Some(format!("{}.{:x}", text.len(), hash.finalize()))
 }
 
 // 只有一项的正文纯追加时才发后缀；状态、工具卡片或其他任意字段也变了就替换该轮。
@@ -159,6 +213,57 @@ mod tests {
             assert_eq!(page["turns"][39]["startedAtMs"], 47000);
             assert_eq!(earlier_page(&turns, "8").unwrap()["turns"].as_array().unwrap().len(), 8);
             assert!(earlier_page(&turns, "gone").is_err());
+        }
+    }
+
+    #[test]
+    fn reconnect_keeps_only_verified_text_including_a_single_live_turn() {
+        for single in [true, false] {
+            let make = |text: &str| {
+                let mut v = view(text);
+                if single { v["turns"].as_array_mut().unwrap().remove(0); }
+                v
+            };
+            let long = "已完成🍕".repeat(10_000);
+            let first = ViewStream::default().resumable_frame(make(&long), None, "1", None);
+            let cursor = first["cursor"].as_str().unwrap();
+            let have = first["prefix"].as_str();
+            let new = make(&format!("{long}接着写"));
+            let mut next = ViewStream::default();
+            let resumed = next.resumable_frame(new.clone(), have, cursor, Some("1"));
+            assert_eq!(resumed["base"], 1);
+            assert_eq!(resumed["seq"], 2);
+            assert_eq!(resumed["append"], json!({"index":0,"text":"接着写"}));
+            assert_eq!(resumed["turns"], json!([]));
+            assert!(resumed.to_string().len() < 500);
+            next.ack(1);
+            assert!(!next.ready());
+            next.ack(2);
+            assert!(next.ready());
+            let same = ViewStream::default().resumable_frame(
+                new.clone(), have, resumed["cursor"].as_str().unwrap(), Some("2"),
+            );
+            assert_eq!(same["base"], 2);
+            assert_eq!(same["turns"], json!([]));
+            assert!(same.get("append").is_none());
+            let mut changed = new.clone();
+            changed["turns"].as_array_mut().unwrap().last_mut().unwrap()["status"] = json!("done");
+            for (bad, seq, hint) in [
+                (changed, "1", cursor),
+                (make("变短"), "1", cursor),
+                (new.clone(), "2", cursor),
+                (new.clone(), "18446744073709551615", cursor),
+                (new.clone(), "1", "1.no"),
+                (new.clone(), "1", "0.invalid"),
+            ] {
+                let frame = ViewStream::default().resumable_frame(bad, have, hint, Some(seq));
+                assert_eq!(frame["seq"], 1);
+                assert!(frame.get("append").is_none());
+            }
+            let mut foreign = new;
+            foreign["threadId"] = json!("other");
+            let frame = ViewStream::default().resumable_frame(foreign, have, cursor, Some("1"));
+            assert_eq!(frame["type"], "view");
         }
     }
 
