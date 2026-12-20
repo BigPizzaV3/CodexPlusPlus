@@ -7,7 +7,7 @@
       "description": "内置拓展总开关。",
       "titleEn": "General",
       "descriptionEn": "Master switch for built-in extensions.",
-      "descriptionTw": "內建拓展總開關。"
+      "descriptionTw": "內建擴充套件總開關。"
     },
     {
       "id": "plugins",
@@ -52,7 +52,7 @@
       "managerTab": "general",
       "titleEn": "Pets and activity",
       "descriptionEn": "Adjust Codex's native pets and activity bar. The clickable agent pet lives under Tools → Agent pet.",
-      "descriptionTw": "調整 Codex 原生桌寵與活動進度條。可點按的 Agent 桌寵在「工具 → Agent 桌寵」裡設定。"
+      "descriptionTw": "調整 Codex 原生寵物與活動進度條。可點按的 Agent 寵物在「工具 → Agent 寵物」裡設定。"
     },
     {
       "id": "stepwise",
@@ -79,7 +79,7 @@
       "description": "允许拓展读取的本机数据。默认都关闭，按需打开。",
       "titleEn": "Extension permissions",
       "descriptionEn": "Local data extensions may read. All off by default; turn on only what you need.",
-      "descriptionTw": "允許拓展讀取的本機資料。預設都關閉，按需開啟。"
+      "descriptionTw": "允許擴充套件讀取的本機資料。預設都關閉，按需開啟。"
     }
   ],
   "items": [
@@ -96,7 +96,7 @@
       ],
       "titleEn": "Enable built-in extensions",
       "descriptionEn": "Turning this off pauses all built-in extensions (except standalone patches) and keeps service settings.",
-      "descriptionTw": "關閉後暫停全部內建拓展（獨立模式裡的補丁除外），服務配置會保留。"
+      "descriptionTw": "關閉後暫停全部內建擴充套件（獨立模式裡的補丁除外），服務組態會保留。"
     },
     {
       "key": "codexAppNativeBrowserRequireIdentification",
@@ -342,7 +342,7 @@
       ],
       "titleEn": "Custom prompt arguments",
       "descriptionEn": "When sending \"/prompts:name args\", replace $1…$9, $ARGUMENTS and $NAME (NAME=value) the way Codex CLI does, and refuse to send when an argument is missing; newly added prompt files work without a restart. The Codex app on its own only appends the arguments to the prompt.",
-      "descriptionTw": "傳送「/prompts:名字 引數」時按 Codex CLI 的規則替換 $1…$9、$ARGUMENTS 和 $名字（名字=值），缺引數時提示不傳送；新加的 prompt 檔案不用重啟就能用。Codex 應用原生只把引數接在正文後面。"
+      "descriptionTw": "傳送「/prompts:名字 引數」時按 Codex CLI 的規則替換 $1…$9、$ARGUMENTS 和 $名字（名字=值），缺引數時提示不傳送；新加的 prompt 檔案不用重啟就能用。Codex 應用程式原生只把引數接在正文後面。"
     },
     {
       "key": "codexAppSlashSkillsBar",
@@ -581,7 +581,7 @@
       ],
       "titleEn": "Real-mouse pet look",
       "descriptionEn": "V2 pets only; pet files are never modified. Maps the V2 Computer Use cursor-look animation to the real mouse cursor. V1 pets safely remain unchanged, while dragging, native hover, and active Computer Use take priority.",
-      "descriptionTw": "僅支援 V2 桌寵；不會修改寵物檔案。將 V2 的 Computer Use 游標朝向動作對映到真實滑鼠，V1 開啟後安全不生效；拖拽、原生懸停或 Computer Use 活躍時自動讓步。"
+      "descriptionTw": "僅支援 V2 寵物；不會修改寵物檔案。將 V2 的 Computer Use 游標朝向動作對映到真實滑鼠，V1 開啟後安全不生效；拖曳、原生懸停或 Computer Use 活躍時自動讓步。"
     },
     {
       "key": "codexAppStepwiseEnabled",
@@ -674,7 +674,7 @@
       ],
       "titleEn": "Local usage history",
       "descriptionEn": "Allow extensions to read local usage and tool records, including on-demand previews of tool inputs, outputs, and images from the last 24 hours. Content is not redacted and may be sensitive. Enable only trusted extensions. Turning this off stops indexing without deleting original sessions, saved indexes, or archives.",
-      "descriptionTw": "允許拓展讀取本機用量與工具記錄，並按需預覽最近 24 小時的工具輸入、輸出和圖片。原文不脫敏，可能含敏感資訊；請僅啟用信任的拓展。關閉後停止索引更新，不刪除原會話或已儲存的索引、歸檔。"
+      "descriptionTw": "允許擴充套件讀取本機用量與工具記錄，並按需預覽最近 24 小時的工具輸入、輸出和圖片。原文不脫敏，可能含敏感資訊；請僅啟用信任的擴充套件。關閉後停止索引更新，不刪除原會話或已儲存的索引、歸檔。"
     }
   ],
   "builtins": [
@@ -740,7 +740,7 @@
       "group": "chat",
       "titleEn": "Session title middleware",
       "descriptionEn": "Renames a session after its first turn using extensions' session/title middleware",
-      "descriptionTw": "首輪結束後按拓展的 session/title 中介軟體改會話標題"
+      "descriptionTw": "首輪結束後按擴充套件的 session/title 中介軟體改會話標題"
     },
     {
       "id": "model-picker-groups",
@@ -768,7 +768,7 @@
       "group": "appearance",
       "titleEn": "Instance identity badge",
       "descriptionEn": "Shows the instance name at the top of extra Codex instances (written with the public extension API)",
-      "descriptionTw": "多開例項頂部顯示例項名（用公開拓展介面寫成）"
+      "descriptionTw": "多開例項頂部顯示例項名（用公開擴充套件介面寫成）"
     },
     {
       "id": "weixin-desktop-sync",

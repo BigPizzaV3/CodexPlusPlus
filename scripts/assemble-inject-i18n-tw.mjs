@@ -7,7 +7,7 @@
  *    设置页的长说明由后端 /settings/catalog 动态下发，繁体走 catalog 自带的 descriptionTw 字段
  *    （镜像 EN 生成器排除 descriptionEn 的做法），不复制进词典，避免同一份长文案存在两处。
  * 3. 注入页专属词典 i18n-en.json 里上面没覆盖到的 plain / templates 键，用 OpenCC 就地转换
- *    （键本身就是简中源文案，s2twp 与管理器词典同一套转换）。
+ *    （键本身就是简中源文案，s2twp + tools/i18n-tw-terms.mjs 术语覆盖与管理器词典同一套转换）。
  *
  * 不做 patterns：正则规则无法机械转换成繁体，TW 未命中时回退简中原文（与 EN 模式未命中同语义）。
  *
@@ -20,6 +20,7 @@
 import { createRequire } from "node:module";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { applyTwTerms } from "../tools/i18n-tw-terms.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const managerDir = path.join(root, "apps/codex-plus-manager");
@@ -39,8 +40,10 @@ try {
   console.error("opencc-js is missing. Run:\n  cd apps/codex-plus-manager && npm install --no-save --no-package-lock opencc-js");
   process.exit(1);
 }
-// twp = s2twp：简繁转换 + 台湾地区用语转换（设置→設定、保存→儲存、刷新→重新整理 等）。
-const convert = OpenCC.Converter({ from: "cn", to: "twp" });
+// twp = s2twp：简繁转换 + 台湾地区用语转换（设置→設定、保存→儲存、刷新→重新整理 等）；
+// 项目术语（拓展→擴充套件、配置→組態 等）再由 applyTwTerms 覆盖，与管理器词典一致。
+const twp = OpenCC.Converter({ from: "cn", to: "twp" });
+const convert = (zh) => applyTwTerms(twp(zh));
 
 function loadManagerPack(source) {
   const transpiled = ts.transpileModule(source, {

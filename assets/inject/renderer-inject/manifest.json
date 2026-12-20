@@ -13,7 +13,7 @@
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3303
+      "lines": 3305
     },
     {
       "name": "01-registry.js",

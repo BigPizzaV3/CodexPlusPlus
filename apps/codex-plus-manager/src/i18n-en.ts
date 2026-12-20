@@ -5371,11 +5371,47 @@ export const EN_PLAIN: Record<string, string> = {
   "Fast 倍率": "Fast ×",
   "Fast（priority）档位相对标准价的倍率，如 2；留空时不按标准价误算": "Fast (priority) multiplier over standard price (e.g. 2); leave empty to avoid misbilling as standard",
   "实际按 Fast（priority）档位返回": "Served at Fast (priority) tier",
+  // Agent 协作「模型分工」段（2026-12-20 繁中术语轮：原先硬编码没包 t()，这里补登记）。
+  "模型分工": "Model routing",
+  "启用角色模型路由": "Enable role model routing",
+  "为 Codex Desktop 注册协调、执行和审查 agent_type；新建的原生子 agent 按角色组路由。":
+    "Registers coordinator, worker and reviewer agent_type for Codex Desktop; new native sub-agents route by role group.",
+  "只影响经 Codex++ 委派工具启动的 Codex CLI 任务；按下方角色组选择模型。":
+    "Only affects Codex CLI tasks started via the Codex++ delegation tool; choose models with the role groups below.",
+  "Codex CLI 子任务经 Gateway 路由": "Route Codex CLI subtasks through the Gateway",
+  "协调者模型组": "Coordinator model group",
+  "协调与综合任务；主对话仍尊重当前会话显式选择。":
+    "Coordination and synthesis tasks; the main conversation still respects the current session's explicit choice.",
+  "执行者模型组": "Worker model group",
+  "常规实现和明确的执行任务。": "Routine implementation and well-defined execution tasks.",
+  "审查者模型组": "Reviewer model group",
+  "代码审查、安全审计和高风险变更复核。": "Code review, security audits and high-risk change reviews.",
+  "启用前需给三种角色都选有效模型组并接入 Codex Gateway。保存后重启 Codex Desktop；未标角色的旧子线程沿用父回合模型。":
+    "Before enabling, pick a valid model group for all three roles and connect Codex Gateway. Restart Codex Desktop after saving; existing sub-threads without a role keep using the parent turn's model.",
+  // 间接键：roleLabels / statusLabels 经变量查表，扫描器看不到调用点，在这里手动登记。
+  "协调者": "Coordinator",
+  "执行者": "Worker",
+  "审查者": "Reviewer",
+  "待批准": "Pending approval",
+  // Agent 协作任务审批区的既有缺口：t() 调用早已包好、词典一直漏登，一并补齐。
+  "有任务待批准": "Tasks awaiting approval",
+  "按角色配置": "By role",
+  "任务角色": "Task role",
+  "模型组覆盖": "Model group override",
+  "待批准任务每 2 秒更新状态。": "Tasks awaiting approval refresh their status every 2 seconds.",
+  "续聊": "Continuation",
+  "任务已批准，正在排队启动。": "Task approved; queued for startup.",
+  "批准中…": "Approving…",
+  "批准并启动": "Approve and start",
+  "任务已拒绝，未启动。": "Task rejected; not started.",
+  "角色": "Role",
+  "模型组快照": "Model group snapshot",
 };
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
   "{0}执行器": "Agent for {0}",
+  "{0}：执行中 {1}/{2}，待批准 {3}，排队 {4}": "{0}: running {1}/{2}, pending approval {3}, queued {4}",
   "停用 {0} 会同时清除指向它的角色映射。继续吗？": "Disabling {0} will also remove its role assignments. Continue?",
   "按角色配置 · {0}": "By role · {0}",
   "来自 {0}": "From {0}",

@@ -7,7 +7,7 @@
 //     dictionary source file by scanning braces (no eval of the whole file).
 
 import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -17,13 +17,29 @@ export const appRoot = path.join(repoRoot, "apps", "codex-plus-manager");
 const require = createRequire(path.join(appRoot, "package.json"));
 const ts = require("typescript");
 
-export const SRC_FILES = [
-  "src/App.tsx",
-  "src/AgentCollaborationPage.tsx",
-  "src/agent-cache.tsx",
-  "src/components/ProviderPresetSelector.tsx",
-  "src/vlm-test-translation.ts",
-];
+/**
+ * 要扫描的源文件：apps/codex-plus-manager/src 下全部 .ts/.tsx。
+ * 排除测试文件与两份词典（i18n-en.ts / i18n-zh-tw.ts 是键的来源，不是调用点）。
+ * 之前只列 5 个文件，其他文件里的 t() 字面量（如 CloudSyncPanel 的 WebDAV 区）会被漏掉，
+ * 繁中词典缺键、运行时回退简中（2026-12-20 截图问题之一）。
+ */
+export function listSrcFiles() {
+  const out = [];
+  const walk = (dir) => {
+    const entries = readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(abs);
+      else if (/\.(ts|tsx)$/.test(entry.name)
+        && !/\.test\.(ts|tsx)$/.test(entry.name)
+        && entry.name !== "i18n-en.ts"
+        && entry.name !== "i18n-zh-tw.ts") out.push(abs);
+    }
+  };
+  walk(path.join(appRoot, "src"));
+  return out;
+}
 
 /** Collect the keys referenced by t()/tf() across the source and the catalog. */
 export function collectUsedKeys() {
@@ -45,8 +61,7 @@ export function collectUsedKeys() {
     ts.forEachChild(node, visit);
   };
 
-  for (const relPath of SRC_FILES) {
-    const abs = path.join(appRoot, relPath);
+  for (const abs of listSrcFiles()) {
     const text = readFileSync(abs, "utf8");
     const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     visit(sf);

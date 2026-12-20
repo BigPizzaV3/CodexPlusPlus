@@ -283,7 +283,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     enabled: false, routeCodexCliTasks: false, coordinatorGroup: "", workerGroup: "", reviewerGroup: "",
   };
   const roleGroupOptions = [
-    { value: "", label: "未设置" },
+    { value: "", label: t("未设置") },
     ...groupsForAgent(payload, "codex").filter((group) => !group.disabled)
       .map((group) => ({ value: group.id, label: group.name || group.id })),
   ];
@@ -544,26 +544,26 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         </CxCard>
       </CxSection>
 
-      <CxSection title="模型分工">
+      <CxSection title={t("模型分工")}>
         <CxCard>
           <CxRow
-            detail="为 Codex Desktop 注册协调、执行和审查 agent_type；新建的原生子 agent 按角色组路由。"
-            title="启用角色模型路由"
+            detail={t("为 Codex Desktop 注册协调、执行和审查 agent_type；新建的原生子 agent 按角色组路由。")}
+            title={t("启用角色模型路由")}
           >
             <Switch
               disabled={!payload || routingBusy}
-              label="启用角色模型路由"
+              label={t("启用角色模型路由")}
               on={roleRouting.enabled}
               onToggle={() => void saveRoleRouting({ ...roleRouting, enabled: !roleRouting.enabled })}
             />
           </CxRow>
           <CxRow
-            detail="只影响经 Codex++ 委派工具启动的 Codex CLI 任务；按下方角色组选择模型。"
-            title="Codex CLI 子任务经 Gateway 路由"
+            detail={t("只影响经 Codex++ 委派工具启动的 Codex CLI 任务；按下方角色组选择模型。")}
+            title={t("Codex CLI 子任务经 Gateway 路由")}
           >
             <Switch
               disabled={!payload || routingBusy}
-              label="Codex CLI 子任务经 Gateway 路由"
+              label={t("Codex CLI 子任务经 Gateway 路由")}
               on={roleRouting.routeCodexCliTasks}
               onToggle={() => void saveRoleRouting({ ...roleRouting, routeCodexCliTasks: !roleRouting.routeCodexCliTasks })}
             />
@@ -573,9 +573,9 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             ["workerGroup", "执行者模型组", "常规实现和明确的执行任务。"],
             ["reviewerGroup", "审查者模型组", "代码审查、安全审计和高风险变更复核。"],
           ] as const).map(([key, title, detail]) => (
-            <CxRow key={key} detail={detail} title={title}>
+            <CxRow key={key} detail={t(detail)} title={t(title)}>
               <AppSelect
-                ariaLabel={title}
+                ariaLabel={t(title)}
                 className="cx-set-select"
                 disabled={!payload || routingBusy}
                 onChange={(value) => void saveRoleRouting({ ...roleRouting, [key]: value })}
@@ -585,7 +585,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               />
             </CxRow>
           ))}
-          <p className="agent-collaboration-hint">启用前需给三种角色都选有效模型组并接入 Codex Gateway。保存后重启 Codex Desktop；未标角色的旧子线程沿用父回合模型。</p>
+          <p className="agent-collaboration-hint">{t("启用前需给三种角色都选有效模型组并接入 Codex Gateway。保存后重启 Codex Desktop；未标角色的旧子线程沿用父回合模型。")}</p>
         </CxCard>
       </CxSection>
 

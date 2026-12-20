@@ -320,8 +320,8 @@ describe("renderer-inject i18n", () => {
     assert.equal(heading.nodeValue, "供應商");
     assert.equal(buttonText.nodeValue, "設定未儲存");
     assert.equal(codeText.nodeValue, "保持中文代码片段");
-    // s2twp 把「搜索」转成「搜尋」，词典命中即改写。
-    assert.equal(input.getAttribute("placeholder"), "搜尋拓展");
+    // s2twp 把「搜索」转成「搜尋」，术语覆盖再把「拓展」换成「擴充套件」，词典命中即改写。
+    assert.equal(input.getAttribute("placeholder"), "搜尋擴充套件");
     assert.equal(input.getAttribute("aria-label"), "關閉提示");
 
     // 繁中输出也含汉字：切英文时必须从记录的简中原文重翻，不能拿繁中产物当新源文。
