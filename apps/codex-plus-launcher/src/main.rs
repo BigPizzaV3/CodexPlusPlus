@@ -1668,7 +1668,20 @@ impl LaunchHooks for LauncherHooks {
         launch: &codex_plus_core::launcher::CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()> {
-        let result = self.core.wait_for_codex_exit(launch, debug_port).await;
+        self.wait_for_codex_exit_outcome(launch, debug_port)
+            .await
+            .map(|_| ())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &codex_plus_core::launcher::CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<codex_plus_core::launcher::CodexExitKind> {
+        let result = self
+            .core
+            .wait_for_codex_exit_outcome(launch, debug_port)
+            .await;
         if let Some(state) = &self.session_state {
             mark_session_closing(state);
         }

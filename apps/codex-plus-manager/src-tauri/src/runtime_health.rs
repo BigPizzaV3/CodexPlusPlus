@@ -50,7 +50,7 @@ pub fn inspect(settings: &BackendSettings, latest: Option<&LaunchStatus>) -> Run
         helper_available,
         codex_plus_core::cdp::endpoint_available,
     );
-    health.codex_unattached = codex_running_unattached();
+    health.codex_unattached = health.codex_unattached || codex_running_unattached();
     health
 }
 
@@ -78,6 +78,11 @@ fn inspect_with(
     let server_required = settings.enhancements_enabled || proxy_port.is_some();
     let server_ok = server_required && helper_check(server_port);
     let debugger_ok = debugger_check(debug_port);
+    let handed_over_unattached = codex_running
+        && !debugger_ok
+        && latest.is_some_and(|status| {
+            status.phase.as_deref() == Some(codex_plus_core::launcher::UPDATED_HANDOVER_PHASE)
+        });
     RuntimeHealth {
         codex_app: ServiceState {
             status: if codex_running { "running" } else { "stopped" },
@@ -119,7 +124,7 @@ fn inspect_with(
             },
         },
         protocol_conversion_enabled: Some(proxy_port.is_some()),
-        codex_unattached: false,
+        codex_unattached: handed_over_unattached,
     }
 }
 
@@ -298,6 +303,24 @@ mod tests {
         assert_eq!(running.debugger.status, "disconnected");
         let stopped = inspect_with(&settings, None, false, |_| false, |_| false);
         assert_eq!(stopped.codex_app.status, "stopped");
+    }
+
+    #[test]
+    fn updated_handover_with_running_codex_marks_unattached() {
+        let settings = BackendSettings::default();
+        let latest = LaunchStatus {
+            status: "stopped".into(),
+            phase: Some("updated_handover".into()),
+            debug_port: Some(9229),
+            ..LaunchStatus::default()
+        };
+        let health = inspect_with(&settings, Some(&latest), true, |_| true, |_| false);
+        assert_eq!(health.codex_app.status, "running");
+        assert_eq!(health.debugger.status, "disconnected");
+        assert!(
+            health.codex_unattached,
+            "updated handover with live Codex and disconnected debugger should report unattached"
+        );
     }
 
     #[test]
