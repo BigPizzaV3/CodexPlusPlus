@@ -104,10 +104,18 @@ export function quotaTrend(history: QuotaObservation[], minutes: number | null, 
 /** Keep a current reading visible even before a second persisted sample arrives. */
 export function quotaCycle(history: QuotaObservation[], window: QuotaWindow, updatedAtMs: number, now: number) {
   const latest = { ...window, observedAtMs: window.observedAtMs ?? updatedAtMs };
-  const end = window.resetsAtMs ?? now;
   const cycles = quotaRecordedCycles([...history, latest].filter(point =>
     point.windowMinutes === window.windowMinutes && point.observedAtMs <= now));
-  const current = cycles.at(-1)?.points.at(-1)?.resetsAtMs === window.resetsAtMs ? cycles.at(-1) : undefined;
+  const lastCycle = cycles.at(-1);
+  const tail = lastCycle?.points.at(-1);
+  // 本地历史偶尔比内存快照更新一步且重置时间存在秒级微漂：只要当前快照已被归入最新周期，仍视为当前周期。
+  const latestAccepted = latest.observedAtMs > 0
+    && latest.observedAtMs <= now
+    && (latest.resetsAtMs == null || latest.observedAtMs <= latest.resetsAtMs)
+    && Boolean(lastCycle?.points.some(point =>
+      point.observedAtMs === latest.observedAtMs && point.resetsAtMs === latest.resetsAtMs));
+  const current = tail && (tail.resetsAtMs === window.resetsAtMs || latestAccepted) ? lastCycle : undefined;
+  const end = current ? (tail?.resetsAtMs ?? window.resetsAtMs ?? now) : (window.resetsAtMs ?? now);
   const points = current?.points ?? [];
   const start = current?.fullAt ?? points[0]?.observedAtMs ?? end - 60_000;
   return { points, current, cycles, start: Math.min(start, end - 60_000), end };
