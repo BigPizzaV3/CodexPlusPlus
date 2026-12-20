@@ -33,16 +33,22 @@ fn native_official_resume_requires_managed_alias_and_preserves_history_after_res
     {
         let mut server = NativeServer::start(&binary, home.path(), "before-repair");
         let response = server.response("thread/resume", params.clone());
-        let error = response["error"]["message"]
-            .as_str()
-            .expect("native resume must fail before repairing the missing provider");
-        let error = error.to_ascii_lowercase();
-        assert!(
-            error.contains("model provider")
-                && error.contains("codex_plus_managed")
-                && error.contains("not found"),
-            "unexpected native resume error: {response}"
-        );
+        let error = &response["error"];
+        // 新版 CLI 返回结构化错误，文案可能按语言变化。只有旧 CLI 缺少类型时再匹配旧文案。
+        if let Some(kind) = error["data"]["type"].as_str() {
+            assert_eq!(kind, "modelProviderNotConfigured");
+            assert_eq!(error["data"]["modelProvider"], "codex_plus_managed");
+        } else {
+            let message = error["message"].as_str()
+                .expect("native resume must fail before repairing the missing provider")
+                .to_ascii_lowercase();
+            assert!(
+                message.contains("model provider")
+                    && message.contains("codex_plus_managed")
+                    && message.contains("not found"),
+                "unexpected native resume error: {response}"
+            );
+        }
     }
 
     let index = home.path().join("repair-index");
