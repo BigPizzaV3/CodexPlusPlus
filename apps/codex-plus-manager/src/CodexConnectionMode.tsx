@@ -6,6 +6,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { ProviderBillingRefresh } from "./ProviderRowReadings";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
 import {
@@ -413,6 +414,7 @@ export function CodexProviderList({
         title={isChatgptAccount && entry ? <SubscriptionName entry={entry} name={item.name} /> : maskAccountName(item.name)}
         {...sortProps}
       >
+        {!entry?.account && enabled ? <ProviderBillingRefresh entry={entry} profile={profile} /> : null}
         {isChatgptAccount && entry ? (
           <button
             className="cx-secondary"

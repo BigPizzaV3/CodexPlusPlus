@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { relayBillingHoverText, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
+import { RelayBillingRefreshButton, relayBillingHoverText, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { formatRelayAmount, newApiAccessHint, relayBillingCacheKey, relayBillingGatewayCacheKey, relayBillingParts, relayBillingProbeEligible, type RelayBillingProbe } from "./relay-billing";
 import { createResetCreditsAutoRefresh, soonestResetCardExpiry, usableResetCardCount } from "./reset-card-operation";
 import { codexProviderPlan, codexProviderQuotaRows } from "./codex-unified-providers";
@@ -66,18 +66,32 @@ export function ProviderRowQuota({ entry }: { entry: GatewayPoolEntry }) {
   });
 }
 
-function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry | null; profile: RelayProfile | null; keys: number }) {
+function useRowBilling(entry: GatewayPoolEntry | null, profile: RelayProfile | null) {
   const linked = Boolean(entry?.baseUrl.trim());
   const probeKey = entry?.enabled === false ? ""
     : linked && entry ? relayBillingGatewayCacheKey(entry)
     : profile && relayBillingProbeEligible(profile) ? relayBillingCacheKey(profile) : "";
   // 和本地服务页那一行、RelayScreen 用同一个缓存键：同一家只查一次，谁刷新了几处一起变。
-  const { probe, failure } = useRelayBillingProbe(probeKey, () =>
+  const billing = useRelayBillingProbe(probeKey, () =>
     invoke<Partial<RelayBillingProbe> & { status: string }>(
       linked ? "probe_gateway_provider_billing" : "probe_relay_billing",
       linked ? { id: entry?.id } : { profile },
     ));
-  const { balance } = useProviderBalance(entry?.id ?? "", Boolean(entry?.balanceApi && entry.enabled !== false));
+  const balances = useProviderBalance(entry?.id ?? "", Boolean(entry?.balanceApi && entry.enabled !== false));
+  return { billing, balances };
+}
+
+export function ProviderBillingRefresh({ entry, profile }: { entry: GatewayPoolEntry | null; profile: RelayProfile | null }) {
+  const { billing, balances } = useRowBilling(entry, profile);
+  if (!billing.probe && !billing.failure && !entry?.balanceApi) return null;
+  return <RelayBillingRefreshButton loading={billing.loading || balances.loading} onRefresh={() => {
+    billing.refresh();
+    if (entry?.balanceApi) balances.refresh();
+  }} />;
+}
+
+function ProviderRowBilling({ entry, profile, keys }: { entry: GatewayPoolEntry | null; profile: RelayProfile | null; keys: number }) {
+  const { billing: { probe, failure }, balances: { balance } } = useRowBilling(entry, profile);
   const parts = probe ? relayBillingParts(probe) : [];
   const access = probe ? newApiAccessHint(probe) : null;
   const balanceAmount = typeof balance?.amount === "number" && Number.isFinite(balance.amount) ? balance.amount : null;
