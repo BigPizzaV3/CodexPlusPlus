@@ -200,7 +200,7 @@
       ],
       "titleEn": "Restore \"Approve for me\" when remote flags are unavailable",
       "descriptionEn": "When Codex cannot reach OpenAI's remote feature flags (common on restricted networks), \"Approve for me\" disappears from the permissions menu. When enabled, Codex++ restores just this option only if no remote flags were received at all; review requests go to your current provider. Nothing changes when remote flags load normally. Restart Codex after turning it off.",
-      "descriptionTw": "國內網路下 Codex 拉不到 OpenAI 的遠端功能開關，許可權選單裡的「替我審批」會消失。開啟後只在遠端開關完全為空時補開這一項，審批請求走當前供應商；能正常拿到遠端開關時不做任何改動。關閉後重新啟動 Codex 生效。"
+      "descriptionTw": "國內網路下 Codex 拉不到 OpenAI 的遠端功能開關，權限選單裡的「替我審批」會消失。開啟後只在遠端開關完全為空時補開這一項，審批請求走當前供應商；能正常拿到遠端開關時不做任何改動。關閉後重新啟動 Codex 生效。"
     },
     {
       "key": "codexAppStatsigOverrides",
@@ -215,7 +215,7 @@
       "restart": true,
       "titleEn": "Statsig UI enhancements",
       "descriptionEn": "Force a few client-side remote switches: hide upgrade and quota upsells, relax network retry and streaming timeouts, and turn on the Statsig switches for memories, the follow-up queue, thread timeline, side-chat attach and in-thread permission refresh. Each switch can be changed individually under Feature Lab → \"Statsig switches\" in Codex++ settings, which can also record other switches the page queries. Only local UI and timeout values change; cloud capabilities and quotas are unaffected. Restart Codex after turning this off.",
-      "descriptionTw": "強制開啟幾項介面側的遠端開關：隱藏升級與額度推銷提示、放寬網路重試與流式超時、補開記憶、訊息佇列、會話時間線、側聊 attach 與會話內許可權重新整理。每個開關都能在 Codex++ 設定的 Feature Lab →「Statsig 開關」裡單獨改，也能記錄頁面查詢過的其他開關。隻影響本機介面與超時引數，雲端能力與配額不受影響；關閉後重新啟動 Codex 生效。"
+      "descriptionTw": "強制開啟幾項介面側的遠端開關：隱藏升級與額度推銷提示、放寬網路重試與流式超時、補開記憶、訊息佇列、會話時間線、側聊 attach 與會話內權限重新整理。每個開關都能在 Codex++ 設定的 Feature Lab →「Statsig 開關」裡單獨改，也能記錄頁面查詢過的其他開關。隻影響本機介面與超時引數，雲端能力與配額不受影響；關閉後重新啟動 Codex 生效。"
     },
     {
       "key": "codexAppReportedUsageCompaction",
@@ -300,7 +300,7 @@
       "restart": true,
       "titleEn": "Disable Work view in Pure API mode",
       "descriptionEn": "Work view requires a ChatGPT account identity; with a Pure API key, sending a message fails with \"Work browser access requires an authenticated account\". When enabled, the detail mode is switched back to Codex before each launch. Restart Codex to apply.",
-      "descriptionTw": "Work 檢視要求 ChatGPT 賬號身份，純 API Key 下發送訊息會報 Work browser access requires an authenticated account。開啟後每次啟動 Codex 前把詳情模式寫回 Codex；重新啟動 Codex 後生效。"
+      "descriptionTw": "Work 檢視要求 ChatGPT 帳號身份，純 API Key 下發送訊息會報 Work browser access requires an authenticated account。開啟後每次啟動 Codex 前把詳情模式寫回 Codex；重新啟動 Codex 後生效。"
     },
     {
       "key": "codexAppMarkdownExport",
@@ -549,7 +549,7 @@
       ],
       "titleEn": "Keep local projects without the official login",
       "descriptionEn": "After signing in to ChatGPT and then switching to an API key, the local service or an aggregate provider, Codex clears the project list on every launch. When on, Codex++ carries the most recent account's projects into the current mode before launch and hands them back when you return to the official login; a backup is written first. Takes effect after restarting Codex.",
-      "descriptionTw": "登入過 ChatGPT 後改用 API Key、本機服務或聚合供應商，Codex 每次啟動都會清空專案列表。開啟後由 Codex++ 啟動前把最近使用賬號的專案帶到當前模式，切回官方登入時歸還該賬號；寫入前自動備份。重新啟動 Codex 後生效。"
+      "descriptionTw": "登入過 ChatGPT 後改用 API Key、本機服務或聚合供應商，Codex 每次啟動都會清空專案列表。開啟後由 Codex++ 啟動前把最近使用帳號的專案帶到當前模式，切回官方登入時歸還該帳號；寫入前自動備份。重新啟動 Codex 後生效。"
     },
     {
       "key": "codexAppActivityOverlayRight",
