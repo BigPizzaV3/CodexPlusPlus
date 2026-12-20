@@ -19,7 +19,7 @@ try {
         ($app -eq 'ChatGPT.exe' -and $data['PackageFullName'] -like 'OpenAI.Codex_*')) {
       $time = ([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds()
       $module = [System.IO.Path]::GetFileName($data['ModuleName'])
-      @($time,$app,$data['AppVersion'],$module,$data['ExceptionCode'],$data['FaultingOffset']) -join "`t"
+      @($time,$app,$data['AppVersion'],$module,$data['ExceptionCode'],$data['FaultingOffset'],$data['ProcessId']) -join "`t"
     }
   } | Select-Object -First 8
 } catch {
@@ -35,13 +35,54 @@ fn hex(value: &str, width: usize) -> Option<String> {
     Some(format!("0x{:0>width$}", digits.to_ascii_uppercase()))
 }
 
-fn summarize(text: &str) -> Value {
+// 仅在用户主动请求崩溃报告时读取末尾。绝不把原始诊断行、地址、用户名或请求体写进报告。
+#[cfg(windows)]
+fn recent_diagnostics() -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(codex_plus_core::diagnostic_log::diagnostic_log_path())?;
+    let limit = 2 * 1024 * 1024;
+    let start = file.metadata()?.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    // 只统计完整记录。截断的首行可能从 detail 内嵌的 JSON 开始。
+    if start > 0 {
+        let first = bytes.iter().position(|byte| *byte == b'\n').map_or(bytes.len(), |n| n + 1);
+        bytes.drain(..first);
+    }
+    Ok(bytes)
+}
+
+fn preceding_activity(bytes: &[u8], pid: u32, time: u64) -> Option<Value> {
+    let (mut requests, mut largest, mut dispatched, mut failures) = (0, 0, 0, 0);
+    // 仅关联同一管理器进程在故障前 30 秒的有限计数，不将时间相近解释为因果关系。
+    for raw in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty() && line.len() <= 65536) {
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else { continue };
+        if value["pid"].as_u64() != Some(u64::from(pid)) { continue; }
+        let Some(stamp) = value["timestamp_ms"].as_u64() else { continue };
+        if stamp > time || time - stamp > 30_000 { continue; }
+        match value["event"].as_str() {
+            Some("helper.request") if value["detail"]["method"] == "POST" => {
+                requests += 1;
+                largest = largest.max(value["detail"]["body_bytes"].as_u64().unwrap_or_default());
+            }
+            Some("protocol_proxy.upstream_request") => dispatched += 1,
+            Some("protocol_proxy.upstream_request_failed" | "protocol_proxy.upstream_stream_failed") => failures += 1,
+            _ => {}
+        }
+    }
+    (requests + dispatched + failures > 0).then(|| json!({
+        "windowSecs":30, "postRequests": requests, "maxPostBytes": largest,
+        "upstreamStarts": dispatched, "upstreamFailures": failures,
+    }))
+}
+
+fn summarize(text: &str, diagnostics: &[u8]) -> Value {
     let mut events = Vec::new();
     for line in text.lines().take(8) {
         let fields: Vec<_> = line.split('\t').collect();
-        let [time, app, version, module, exception, offset] = fields.as_slice() else {
-            continue;
-        };
+        if !(6..=7).contains(&fields.len()) { continue; }
+        let [time, app, version, module, exception, offset] = &fields[..6] else { continue };
         let app = app.to_ascii_lowercase();
         if !matches!(app.as_str(), "codex.exe" | "codex-plus-plus.exe" | "codexplusplus.exe" | "codex-plus-launcher.exe" | "chatgpt.exe") {
             continue;
@@ -54,10 +95,20 @@ fn summarize(text: &str) -> Value {
         let module = (module.len() <= 96 && module.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
             && matches!(module.to_ascii_lowercase().rsplit('.').next(), Some("exe" | "dll")))
             .then_some(module);
-        events.push(json!({
+        let mut event = json!({
             "timeMs": time, "app": app, "version": version, "module": module,
             "exceptionCode": code, "offset": hex(offset, 16),
-        }));
+        });
+        if matches!(app.as_str(), "codex-plus-plus.exe" | "codexplusplus.exe")
+            && let Some(raw) = fields.get(6)
+            && let Some(pid) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+                .map_or_else(|| raw.parse::<u32>().ok(), |hex| u32::from_str_radix(hex, 16).ok())
+            && pid != 0
+            && let Some(activity) = preceding_activity(diagnostics, pid, time)
+        {
+            event["precedingActivity"] = activity;
+        }
+        events.push(event);
     }
     if events.is_empty() && !text.trim().is_empty() {
         return json!({"status": "unavailable"});
@@ -80,7 +131,11 @@ pub(crate) async fn collect() -> Value {
         .kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(6), command.output()).await {
         Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 8192 => {
-            std::str::from_utf8(&output.stdout).map(summarize).unwrap_or_else(|_| unavailable())
+            tokio::task::spawn_blocking(move || {
+                std::str::from_utf8(&output.stdout)
+                    .map(|text| summarize(text, &recent_diagnostics().unwrap_or_default()))
+                    .unwrap_or_else(|_| json!({"status":"unavailable"}))
+            }).await.unwrap_or_else(|_| unavailable())
         }
         _ => unavailable(),
     }
@@ -95,11 +150,32 @@ mod tests {
         let data = summarize(concat!(
             "1797000000456\tCodex.exe\t26.1.2.3\tKERNELBASE.dll\tc0000409\t00000abc\r\n",
             "1797000000123\tcodex-plus-plus.exe\t2.9.12.0\tcodex-plus-plus.exe\t0xC0000409\t103d\r\n",
-        ));
+        ), &[]);
         assert_eq!(data["events"].as_array().unwrap().len(), 2);
         assert_eq!(data["events"][0]["exceptionCode"], "0xC0000409");
         assert_eq!(data["events"][1]["offset"], "0x000000000000103D");
         assert_eq!(data["events"][1]["timeMs"], 1797000000123u64);
+    }
+
+    #[test]
+    fn crash_activity_only_counts_matching_manager_without_leaking_payloads() {
+        assert_eq!(preceding_activity(b"not json", 42, 40_000), None);
+        let cut = br#"{"pid":42,"timestamp_ms":40000,"event":"protocol_proxy.upstream_stream_failed"}"#;
+        assert_eq!(preceding_activity(cut, 42, 40_000).unwrap()["upstreamFailures"], 1);
+
+        let records = br#"{"pid":42,"timestamp_ms":11000,"event":"helper.request","detail":{"method":"POST","body_bytes":999,"path":"private"}}
+{"pid":42,"timestamp_ms":10500,"event":"protocol_proxy.upstream_request","detail":{"relayName":"private"}}
+{"pid":43,"timestamp_ms":10500,"event":"protocol_proxy.upstream_request_failed"}
+{"pid":42,"timestamp_ms":9999,"event":"protocol_proxy.upstream_request_failed"}
+{"pid":42,"timestamp_ms":40001,"event":"protocol_proxy.upstream_request_failed"}"#;
+        let data = summarize("40000\tcodex-plus-plus.exe\t2.9.0\tapp.dll\tc0000409\t12\t0x2A", records);
+        assert_eq!(data["events"][0]["precedingActivity"], json!({
+            "windowSecs":30, "postRequests":1, "maxPostBytes":999, "upstreamStarts":1, "upstreamFailures":0,
+        }));
+        assert!(!data.to_string().contains("private"));
+        assert!(!data.to_string().contains("pid"));
+        let other = summarize("40000\tcodex.exe\t2.9.0\tapp.dll\tc0000409\t12\t42", records);
+        assert!(other["events"][0].get("precedingActivity").is_none());
     }
 
     #[test]
@@ -108,10 +184,10 @@ mod tests {
             "100\tprivate.exe\t2.0\tprivate.dll\tC0000005\t11\n",
             "101\tCodex.exe\tprivate\tC:\\private\\module.dll\tC0000005\tprivate\n",
             "102\tCodex.exe\t1\tprivate.dll\tinvalid\t12\n",
-        ));
+        ), &[]);
         assert_eq!(data["events"].as_array().unwrap().len(), 1);
         assert!(!data.to_string().contains("private"));
-        assert_eq!(summarize("")["events"], json!([]));
-        assert_eq!(summarize("unrecognized output")["status"], "unavailable");
+        assert_eq!(summarize("", &[])["events"], json!([]));
+        assert_eq!(summarize("unrecognized output", &[])["status"], "unavailable");
     }
 }
