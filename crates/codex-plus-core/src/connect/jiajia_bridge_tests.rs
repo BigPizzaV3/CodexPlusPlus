@@ -395,6 +395,69 @@ async fn reset_commands_still_go_to_the_direct_session_in_jiajia_mode() {
 }
 
 #[tokio::test]
+async fn discussion_commands_are_owner_only_and_never_fall_through_to_chat() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge();
+    for text in ["/讨论 A | B | C | 议题", "／DISCUSS", "/停止讨论"] {
+        assert_eq!(say(&bridge, "friend", text).await, Inbound::Handled);
+        assert!(fixture.gateway.texts().last().unwrap().contains("只对扫码绑定的本人开放"));
+    }
+    assert_eq!(say(&bridge, "me", "/讨论 没指定模型").await, Inbound::Handled);
+    assert!(fixture.gateway.texts().last().unwrap().contains("用法"));
+    bridge.inner().discussion = Some(crate::connect::AbortOnDrop(tokio::spawn(std::future::pending())));
+    say(&bridge, "friend", "/stop-discussion").await;
+    assert!(bridge.inner().discussion.is_some());
+    say(&bridge, "me", "/stop-discussion").await;
+    assert!(bridge.inner().discussion.is_none());
+    assert!(fixture.jiajia.sent().is_empty());
+}
+
+#[tokio::test]
+async fn discussion_rejects_attachments_even_in_direct_mode_and_cancels_on_disconnect() {
+    let fixture = Fixture::new().await;
+    let bridge = fixture.bridge();
+    say(&bridge, "me", "/direct").await;
+    let image: WeixinMessage = serde_json::from_value(json!({
+        "from_user_id": "me", "context_token": "ctx-me",
+        "item_list": [{ "type": 2, "image_item": { "url": "http://127.0.0.1:1/x" } }]
+    })).unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _sender = sender;
+        std::future::pending::<()>().await;
+    });
+    bridge.inner().discussion = Some(crate::connect::AbortOnDrop(task));
+    for text in ["/讨论 A | B | C | 议题", "/stop-discussion"] {
+        assert_eq!(bridge.handle_inbound(&image, text).await, Inbound::Handled);
+        assert!(fixture.gateway.texts().last().unwrap().contains("只接受纯文字"));
+        assert!(bridge.inner().discussion.is_some());
+    }
+    assert!(fixture.jiajia.sent().is_empty());
+    drop(bridge);
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(2), receiver)
+        .await.expect("断开微信连接后仍有讨论在运行").is_err());
+}
+
+#[tokio::test]
+async fn discussion_delivers_each_role_and_stops_on_model_failure() {
+    let fixture = Fixture::new().await;
+    let models = ["A".into(), "B".into(), "C".into()];
+    let mut calls = 0;
+    discussion::run_rounds(&fixture.gateway.client(), "me", "ctx-me", &models, "topic", |_| {
+        calls += 1;
+        std::future::ready(Ok(format!("发言 {calls}")))
+    }).await;
+    assert_eq!(fixture.gateway.texts(), ["提案人 · A\n发言 1", "审阅人 · B\n发言 2", "裁判 · C\n发言 3"]);
+    discussion::run_rounds(&fixture.gateway.client(), "me", "ctx-me", &models, "topic", |_| {
+        calls += 1;
+        std::future::ready(Err(anyhow::anyhow!("private failure")))
+    }).await;
+    assert_eq!(calls, 4);
+    let last = fixture.gateway.texts().pop().unwrap();
+    assert!(last.contains("讨论已停止") && !last.contains("private failure"));
+}
+
+#[tokio::test]
 async fn non_owner_contacts_cannot_use_jiajia() {
     let fixture = Fixture::new().await;
     let bridge = fixture.bridge();
