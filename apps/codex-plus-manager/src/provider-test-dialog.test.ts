@@ -31,12 +31,13 @@ function response(ok = true) {
   };
 }
 
-function harness(options: { initialModel?: string; lockModel?: boolean; models?: string[]; account?: string; permitted?: boolean; policy?: SubscriptionPolicyInput; quota?: ProviderQuota } = {}) {
+function harness(options: { initialModel?: string; lockModel?: boolean; models?: string[]; account?: string; credentials?: GatewayPoolEntry["credentials"]; permitted?: boolean; policy?: SubscriptionPolicyInput; quota?: ProviderQuota } = {}) {
   const legacyPolicy = options.permitted === undefined ? undefined : { ...defaultSubscriptionPolicy(), permitted: options.permitted };
   const entry: GatewayPoolEntry = {
     id: "provider", name: "Fixture provider", baseUrl: "https://fixture.invalid/v1",
     protocol: "responses", official: false, models: options.models ?? ["listed-model"], keyCount: 0,
     account: options.account,
+    credentials: options.credentials,
     subscriptionPolicy: options.policy ?? legacyPolicy,
     quota: options.quota ?? { updatedAtMs: Date.now(), windowsComplete: true, officialAllowed: true,
       windows: [{ windowMinutes: 300, usedPercent: 20, resetsAtMs: null }] },
@@ -160,6 +161,36 @@ function start(tree: Element) {
 function cancel(tree: Element) {
   find(tree, (element) => element.type === "Button" && text(element) === "取消测试").props.onClick();
 }
+
+test("音频测试只发给所选订阅，完整显示返回标识，不复用另一个账号的结果", async () => {
+  const f = harness({ account: "chatgpt", models: ["gpt-6.3-astra", "other"],
+    credentials: ["secondary", "official"].map(id => ({ id, kind: "account", label: id, settings: {}, plan: "Plus" })) });
+  const select = (label: string, value: string) => find(f.render(), e => e.props?.ariaLabel === label).props.onChange(value);
+  assert.equal(f.requests.length, 0);
+  start(f.render());
+  assert.equal(f.requests[0].args.audio, false);
+  assert.equal(f.requests[0].args.accountId, "official");
+  f.requests[0].result.resolve(response());
+  await flush();
+  select("测试用的账号", "secondary");
+  select("测试类型", "audio");
+  start(f.render());
+  assert.equal(f.requests[1].args.audio, true);
+  assert.equal(f.requests[1].args.accountId, "secondary");
+  f.requests[1].result.resolve({ ...response(), audio: true, reportedModels: [
+    { source: "openai-model", model: "fixture-pro1-exp" },
+    { source: "response.model", model: "fixture" },
+  ] });
+  await flush();
+  assert.match(text(f.render()), /openai-model: fixture-pro1-exp\nresponse.model: fixture/);
+  select("测试用的账号", "official");
+  assert.doesNotMatch(text(f.render()), /fixture-pro1-exp/);
+  select("测试用的模型", "other");
+  assert.doesNotMatch(text(f.render()), /测试类型/);
+  start(f.render());
+  assert.equal(f.requests[2].args.audio, false);
+  f.unmount();
+});
 
 test("限定供应商的自定义模型即使不在已列模型中，显示与实际请求仍保持一致", async () => {
   for (const models of [["listed-model"], []]) {
