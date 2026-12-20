@@ -779,6 +779,8 @@
       ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
       : "";
     if (pref === "en") return "en-US";
+    // 管理器显式选了繁中就固定 zh-TW，不再看宿主 lang / 系统语言（拓展词条按 zh-TW → zh → en 链回退）。
+    if (pref === "zh-tw" || pref === "zh-hant") return "zh-TW";
     const raw = (typeof document !== "undefined" && document.documentElement?.lang) || globalThis.navigator?.language || codexPlusFallbackLocale;
     return String(raw).trim() || codexPlusFallbackLocale;
   }

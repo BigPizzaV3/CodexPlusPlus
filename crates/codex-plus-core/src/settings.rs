@@ -1663,10 +1663,18 @@ pub struct BackendSettings {
     /// 输入框键入 `/` 时是否弹出 Skills 快捷条（#3634），默认开启。
     #[serde(rename = "codexAppSlashSkillsBar", default = "default_true")]
     pub codex_app_slash_skills_bar: bool,
-    // 默认关闭：撤下的那版会主动从 settings.json 删掉这个键，老用户升级后读不到，
-    // 若默认开启等于替他们重新打开一个从没同意过的行为。要开请显式勾选。
-    #[serde(rename = "codexAppForceChineseLocale", default)]
-    pub codex_app_force_chinese_locale: bool,
+    /// Codex 界面语言强制（旧版是「强制中文界面」布尔开关）：
+    /// - `off`（默认）：不修改；
+    /// - `system`：跟随系统语言（写入 localeOverride = null）；
+    /// - `zh-CN`：简体中文；
+    /// - `zh-TW`：繁体中文。
+    /// 兼容旧版布尔值：`true` → `zh-CN`、`false` → `off`（deserializer 内完成，无需迁移）。
+    #[serde(
+        rename = "codexAppForceChineseLocale",
+        default = "default_force_chinese_locale",
+        deserialize_with = "deserialize_force_chinese_locale"
+    )]
+    pub codex_app_force_chinese_locale: String,
     #[serde(
         rename = "codexAppTypingEffect",
         default = "default_typing_effect",
@@ -2119,7 +2127,7 @@ impl Default for BackendSettings {
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
             codex_app_slash_skills_bar: true,
-            codex_app_force_chinese_locale: false,
+            codex_app_force_chinese_locale: default_force_chinese_locale(),
             codex_app_typing_effect: default_typing_effect(),
             codex_app_thread_id_badge: false,
             codex_app_conversation_view: false,
@@ -2475,6 +2483,17 @@ pub fn normalize_typing_effect(value: &str) -> String {
     match value {
         "off" | "rainbow" | "fireworks" | "stars" => value.to_string(),
         _ => default_typing_effect(),
+    }
+}
+
+pub fn default_force_chinese_locale() -> String {
+    "off".to_string()
+}
+
+pub fn normalize_force_chinese_locale(value: &str) -> String {
+    match value {
+        "off" | "system" | "zh-CN" | "zh-TW" => value.to_string(),
+        _ => default_force_chinese_locale(),
     }
 }
 
@@ -2948,6 +2967,25 @@ where
         .as_str()
         .map(normalize_typing_effect)
         .unwrap_or_else(default_typing_effect))
+}
+
+fn deserialize_force_chinese_locale<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    // 旧版布尔值兼容：true → "zh-CN"（当年的行为就是强制简中），false → "off"。
+    if let Some(flag) = value.as_bool() {
+        return Ok(if flag {
+            "zh-CN".to_string()
+        } else {
+            default_force_chinese_locale()
+        });
+    }
+    Ok(value
+        .as_str()
+        .map(normalize_force_chinese_locale)
+        .unwrap_or_else(default_force_chinese_locale))
 }
 
 fn deserialize_stepwise_protocol<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -4149,8 +4187,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
     merge_bool_setting(target, source, "codexAppSlashSkillsBar");
-    merge_bool_setting(target, source, "codexAppForceChineseLocale");
-    if let Some(value @ ("" | "zh" | "en")) =
+    if let Some(value @ ("off" | "system" | "zh-CN" | "zh-TW")) =
+        source.get("codexAppForceChineseLocale").and_then(Value::as_str)
+    {
+        target.insert(
+            "codexAppForceChineseLocale".to_string(),
+            Value::String(value.to_string()),
+        );
+    }
+    if let Some(value @ ("" | "zh" | "zh-TW" | "en")) =
         source.get("uiLanguage").and_then(Value::as_str)
     {
         target.insert("uiLanguage".to_string(), Value::String(value.to_string()));
@@ -4941,6 +4986,8 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         settings.codex_app_whale_balance_scale = default_whale_balance_scale();
     }
     settings.codex_app_typing_effect = normalize_typing_effect(&settings.codex_app_typing_effect);
+    settings.codex_app_force_chinese_locale =
+        normalize_force_chinese_locale(&settings.codex_app_force_chinese_locale);
     settings.ccs_db_path = settings.ccs_db_path.trim().to_string();
     settings.ccs_import_sources.retain(|id, _| settings.relay_profiles.iter().any(|profile| &profile.id == id));
     let (common, extracted_context) =
@@ -5843,7 +5890,7 @@ mod tests {
         assert!(settings.relay_profiles_enabled);
         assert!(settings.enhancements_enabled);
         assert!(settings.codex_app_plugin_marketplace_unlock);
-        assert!(!settings.codex_app_force_chinese_locale);
+        assert_eq!(settings.codex_app_force_chinese_locale, "off");
         assert!(!settings.codex_app_thread_id_badge);
         assert!(!settings.codex_goals_enabled);
         assert!(settings.codex_app_path.is_empty());

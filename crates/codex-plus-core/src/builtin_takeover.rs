@@ -86,7 +86,7 @@ fn switch_off(settings: &mut BackendSettings, id: &str) {
         "reported-usage-compaction" => settings.codex_app_reported_usage_compaction = false,
         "reasoning-collapse" => settings.codex_app_third_party_reasoning_collapse = false,
         "disable-work-view" => settings.codex_app_disable_work_view = false,
-        "force-chinese-locale" => settings.codex_app_force_chinese_locale = false,
+        "force-chinese-locale" => settings.codex_app_force_chinese_locale = "off".to_string(),
         "history-turn-recovery" => settings.codex_app_history_turn_recovery = false,
         "pet-real-mouse" => settings.codex_app_pet_real_mouse_look = false,
         _ => {}

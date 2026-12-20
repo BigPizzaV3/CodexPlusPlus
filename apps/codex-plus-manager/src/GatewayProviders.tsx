@@ -23,7 +23,7 @@ import {
   usableResetCardCount,
 } from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -197,7 +197,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 重置卡的时间只到分钟；缺失时间由调用方分别标注。 */
 function creditTime(value: number | null | undefined, missing: string): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return missing;
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /**

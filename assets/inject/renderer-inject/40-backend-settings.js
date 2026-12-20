@@ -89,7 +89,7 @@
     loadBackendSettings().then((loaded) => {
       if (loaded) {
         scan();
-        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
           codexPlusRefreshInjectedLocale();
         }
         return;
@@ -196,6 +196,8 @@
       button.dataset.enabled = enabled;
       button.setAttribute("aria-checked", enabled);
     });
+    // 下拉型设置行（control: "select"）：值变了跟着同步；函数定义在后面，typeof 守卫让切片测试也能跑。
+    if (typeof mountCodexPlusBackendSelectMenus === "function") mountCodexPlusBackendSelectMenus();
     syncCodexPlusSettingsCatalogDescriptions();
   }
 
@@ -204,6 +206,56 @@
     syncCodexPlusBackendToggleButtons();
     renderCodexPlusMenu();
     scan();
+  }
+
+  /**
+   * 下拉型设置行（清单 control: "select"）：行 HTML 里只放占位容器，下拉用
+   * codexPlusCreateSelectMenu 命令式挂上（复用 .codex-plus-menu-trigger/popover/item，禁原生 <select>）。
+   * 登记表按宿主元素存：行 HTML 重建（切分组、清单刷新、切语言）后旧宿主断开连接，实例随新宿主重建。
+   */
+  const codexPlusBackendSelectMenus = new WeakMap();
+
+  function codexPlusBackendSelectItem(key) {
+    return ((codexPlusSettingsCatalog && codexPlusSettingsCatalog.items) || []).find((item) => item.key === key) || null;
+  }
+
+  function codexPlusBackendSelectOptions(item) {
+    return (Array.isArray(item && item.options) ? item.options : [])
+      .filter((option) => option && typeof option.value === "string")
+      .map((option) => [option.value, _codexPlusSettingsL(option.label, option.labelEn || "")]);
+  }
+
+  /** 设置值不在选项里（旧布尔残留、清单改了）时回退第一个选项；off 永远排第一。 */
+  function codexPlusBackendSelectValue(item, options) {
+    const stored = String(codexPlusBackendSettings[item.key] ?? "");
+    return options.some(([id]) => id === stored) ? stored : (options[0] ? options[0][0] : "");
+  }
+
+  function mountCodexPlusBackendSelectMenus() {
+    if (typeof codexPlusCreateSelectMenu !== "function") return;
+    document.querySelectorAll("[data-codex-backend-select]").forEach((host) => {
+      const key = host.getAttribute("data-codex-backend-select");
+      const item = codexPlusBackendSelectItem(key);
+      const options = codexPlusBackendSelectOptions(item);
+      if (!item || !options.length) return;
+      const value = codexPlusBackendSelectValue(item, options);
+      // 选项签名（值 + 本地化后的文字）：语言切换或清单变化时整只重建，其余时候只同步当前值。
+      const signature = JSON.stringify(options);
+      const state = codexPlusBackendSelectMenus.get(host);
+      if (state && state.signature === signature && state.menu.element.isConnected) {
+        if (state.menu.getValue() !== value) state.menu.setValue(value);
+        return;
+      }
+      host.textContent = "";
+      const menu = codexPlusCreateSelectMenu({
+        value,
+        options,
+        ariaLabel: _codexPlusSettingsL(item.title, item.titleEn || ""),
+        onChange: (next) => setBackendSetting(key, next),
+      });
+      host.appendChild(menu.element);
+      codexPlusBackendSelectMenus.set(host, { menu, signature });
+    });
   }
 
   let codexPlusUserScripts = { enabled: true, builtin_dir: "", user_dir: "", scripts: [] };
@@ -1456,8 +1508,17 @@
   function codexPlusExtensionLocale(script) {
     const locales = script?.package?.locales;
     if (!locales) return null;
-    const lang = codexPlusUiIsEnglish() ? "en" : "zh";
-    const match = Object.keys(locales).find((key) => key.toLowerCase().split("-")[0] === lang);
+    // 语言解析：繁中优先精确 zh-TW，再回退 zh 系；英文找 en；简中找 zh（找不到回退 en）。
+    const language = typeof codexPlusUiLanguage === "function"
+      ? codexPlusUiLanguage()
+      : (codexPlusUiIsEnglish() ? "en" : "zh");
+    const entries = Object.keys(locales).map((key) => [key, key.toLowerCase().split("-")]);
+    const find = (predicate) => entries.find(([, parts]) => predicate(parts))?.[0];
+    const match = language === "zh-tw"
+      ? find((parts) => parts[0] === "zh" && parts[1] === "tw") || find((parts) => parts[0] === "zh")
+      : language === "en"
+        ? find((parts) => parts[0] === "en")
+        : find((parts) => parts[0] === "zh") || find((parts) => parts[0] === "en");
     return locales[match] || locales.en;
   }
 
@@ -2244,7 +2305,7 @@
       const body = nav.isConnected ? nav.querySelector("[data-codex-plus-embedded-nav-body]") : null;
       if (body) {
         body.innerHTML = codexPlusSettingsPeekNavItems();
-        if (codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(nav);
+        if (codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(nav);
       }
     };
     // 这一页自己的分组：右边只显示选中的一组（页面整块重画后，MutationObserver 在绘制前补回 data-active），
@@ -2258,7 +2319,7 @@
           if (node.dataset.active !== value) node.dataset.active = value;
         });
       }
-      if (pageBody && codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(pageBody);
+      if (pageBody && codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(pageBody);
     };
     window.__codexPlusEmbeddedSectionObserver?.disconnect();
     window.__codexPlusEmbeddedSectionObserver = null;
@@ -2869,7 +2930,13 @@
   }
 
   /** 后端连接状态不是设置项，固定放在第一组的最前面（清单读取失败时也要能看到它）。 */
-  const _codexPlusSettingsL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+  // 第三參數 tw：catalog 下發的繁中長說明（descriptionTw 等），繁中模式優先使用；管理器式兩參呼叫不受影響。
+  const _codexPlusSettingsL = (zh, en, tw) => {
+    if (typeof codexPlusL !== "function") return zh;
+    if (typeof tw === "string" && tw.trim()
+      && typeof codexPlusUiLanguage === "function" && codexPlusUiLanguage() === "zh-tw") return tw;
+    return codexPlusL(zh, en);
+  };
   const _codexPlusSettingsTr = (text) => (typeof codexPlusTr === "function" ? codexPlusTr(text) : text);
 
   function renderCodexPlusBackendStatusRow() {
@@ -2911,9 +2978,9 @@
   function codexPlusSettingsCatalogDescription(item) {
     const enhancementsOn = codexPlusBackendSettings.enhancementsEnabled !== false;
     if (enhancementsOn && item.descriptionWhenEnhancementsOn) {
-      return _codexPlusSettingsL(item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn || "");
+      return _codexPlusSettingsL(item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn || "", item.descriptionWhenEnhancementsOnTw || "");
     }
-    return _codexPlusSettingsL(item.description || "", item.descriptionEn || "");
+    return _codexPlusSettingsL(item.description || "", item.descriptionEn || "", item.descriptionTw || "");
   }
 
   /** 总开关变化后刷新带两套说明的行。 */
@@ -2958,16 +3025,18 @@
   }
 
   // 与管理器增强页一致：「（实验）」从标题里拿出来做成小标签；说明里写了要重启 Codex 的，标题旁加「需重启」。
-  const codexPlusExperimentalTitle = /\s*(?:（实验性?）|\(experimental\))$/i;
+  const codexPlusExperimentalTitle = /\s*(?:（实验性?）|（實驗性?）|\(experimental\))$/i;
   const codexPlusRestartHint = /重启 ?Codex|重新启动 ?Codex|下次启动 ?Codex|restart(?:ing)? Codex|relaunch/i;
 
   function renderCodexPlusSettingsCatalogTitle(item, description) {
     const localizedTitle = _codexPlusSettingsL(item.title, item.titleEn || "");
     const experimental = codexPlusExperimentalTitle.test(item.title) || codexPlusExperimentalTitle.test(localizedTitle);
     const displayTitle = experimental ? localizedTitle.replace(codexPlusExperimentalTitle, "") : localizedTitle;
+    // 「需重启」判定同时看源文：description 可能已是繁中/英文，正则只认得简中源文与英文写法。
+    const sourceDescription = `${item.description || ""}${item.descriptionWhenEnhancementsOn || ""}`;
     const tags = [
       experimental ? `<em class="codex-plus-feature-tag" data-tone="experimental">${escapeHtml(_codexPlusSettingsL("实验", "Labs"))}</em>` : "",
-      item.restart === true || codexPlusRestartHint.test(description) ? `<em class="codex-plus-feature-tag">${escapeHtml(_codexPlusSettingsL("需重启", "Restart"))}</em>` : "",
+      item.restart === true || codexPlusRestartHint.test(description) || codexPlusRestartHint.test(sourceDescription) ? `<em class="codex-plus-feature-tag">${escapeHtml(_codexPlusSettingsL("需重启", "Restart"))}</em>` : "",
     ].join("");
     return escapeHtml(displayTitle) + tags;
   }
@@ -3017,6 +3086,9 @@
       const toggle = `<button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>`;
       const inputs = catalogInputs.map(renderCodexPlusSettingsCatalogInput).join("");
       control = inputs ? `<div class="codex-plus-width-control">${inputs}${toggle}</div>` : toggle;
+    } else if (item.control === "select") {
+      // 下拉行：只放占位容器，菜单由 mountCodexPlusBackendSelectMenus 在插入 DOM 后命令式挂载。
+      control = `<div class="codex-plus-select-host" data-codex-backend-select="${escapeHtml(item.key)}"></div>`;
     }
     // 不认识的控件类型宁可不显示，也不显示一个点了不生效的行。
     if (!control) return "";
@@ -3070,7 +3142,7 @@
     const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"`
       : setting ? `data-codex-backend-setting="${escapeHtml(setting)}"`
         : `data-codex-builtin-extension="${escapeHtml(entry.id)}"`;
-    const entryDesc = _codexPlusSettingsL(entry.description || "", entry.descriptionEn || "");
+    const entryDesc = _codexPlusSettingsL(entry.description || "", entry.descriptionEn || "", entry.descriptionTw || "");
     return `
                 <div class="codex-plus-row" data-codex-plus-builtin="${escapeHtml(entry.id)}">
                   <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(entry, entryDesc)}</div><div class="codex-plus-row-description">${escapeHtml(entryDesc)}</div></div>
@@ -3162,7 +3234,7 @@
       if (group.id === ambientGroupId) rows.push(renderCodexAmbientSuggestionsRow());
       if (index === 0) rows.unshift(renderCodexPlusBackendStatusRow());
       const groupTitle = _codexPlusSettingsL(group.title, group.titleEn || "");
-      const groupDesc = _codexPlusSettingsL(group.description || "", group.descriptionEn || "");
+      const groupDesc = _codexPlusSettingsL(group.description || "", group.descriptionEn || "", group.descriptionTw || "");
       const section = rows.length ? renderCodexPlusSettingsSection(groupTitle, rows.join(""), groupDesc) : "";
       // 听写与 stepwise 的服务配置（46-service-settings.js）紧跟在各自分组后面，和分组同一页。
       const service = typeof renderCodexPlusServiceSettingsAfterGroup === "function" ? renderCodexPlusServiceSettingsAfterGroup(group.id) : "";

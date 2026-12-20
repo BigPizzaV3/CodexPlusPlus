@@ -273,7 +273,7 @@
         close(true);
         if (changed && typeof onChange === "function") onChange(currentValue);
       });
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
         codexPlusTranslateInjectedSubtree(popover);
       }
       wrapper.appendChild(popover);

@@ -337,7 +337,7 @@
         const hint = row.querySelector('[aria-live="polite"]');
         if (hint) {
           hint.textContent = codexPlusRemoteRoleHints[role];
-          if (codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(hint);
+          if (codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(hint);
         }
         return;
       }

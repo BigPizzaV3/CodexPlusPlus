@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { type ResetCredit, type GatewayPoolEntry } from "./gateway-model";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { quotaCalendarRange, quotaCalendarSlots, quotaPercentLeft, type quotaCycle } from "./quota-timeline";
 import "./QuotaCalendar.css";
 
@@ -27,7 +27,7 @@ export function QuotaCalendar({ entry, minutes, cycle, now, formatDate: quotaDat
   const inspected = locked ?? hovered;
   const drag = useRef<{ id: number; x: number; y: number } | null>(null);
   const range = quotaCalendarRange(now, minutes, offset);
-  const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
+  const locale = intlLocale();
   const date = (at: number) => new Date(at).toLocaleDateString(locale, { month: "2-digit", day: "2-digit" });
   const hour = (at: number) => new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   const inRange = now >= range.start && now < range.end;

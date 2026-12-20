@@ -45,7 +45,8 @@ import { AgentGlyph, useGatewayPayload } from "./hub-shared";
 import { paletteShortcut } from "./command-palette-model";
 import { agentName } from "./gateway-model";
 import { agentTabGroups, pageVisibleForTool } from "./page-groups";
-import { getLanguage, t, tf, toggleLanguage } from "@/i18n";
+import { AppSelect } from "./AppSelect";
+import { getLanguage, setLanguage, t, tf } from "@/i18n";
 import type { Theme, ToolEntry } from "./app-types";
 import { APP_LOGO_URL } from "./app-shared";
 import { useClaudeEnhance } from "./claude-enhance";
@@ -197,7 +198,6 @@ export function AppSidebar({
   const [collapsedAgent, setCollapsedAgent] = useState<string | null>(null);
   const settingsMode = settingsModeRoutes.has(route);
   const onGlobalPage = globalNavigationRoutes.includes(route);
-  const languageLabel = getLanguage() === "en" ? t("切换到中文") : t("切换到英文");
   const themeLabel = theme === "dark" ? t("切换到浅色") : t("切换到深色");
   const connectedAgents = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
   // 供应商日常在 Codex 里管：没有 Agent 接入网关时，网关一组和接入方式的状态点都不显示。
@@ -272,9 +272,10 @@ export function AppSidebar({
         </nav>
         <footer className="cx-side-foot">
           <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}</span>
-          <button aria-label={languageLabel} className="cx-icon-button" onClick={() => void toggleLanguage()} title={languageLabel} type="button">
-            <Languages aria-hidden="true" />
-          </button>
+          {/* 管理器界面语言：三选项下拉，选项用原生书写语言名（不随界面语言翻译，同 macOS 惯例）。 */}
+          <AppSelect className="cx-side-lang" size="sm" ariaLabel={t("界面语言")} title={t("界面语言")} value={getLanguage()} triggerIcon={<Languages aria-hidden="true" />} menuWidth={140}
+            options={[{ value: "zh", label: "简体中文" }, { value: "zh-TW", label: "繁體中文" }, { value: "en", label: "English" }]}
+            onChange={(language) => { void setLanguage(language); }} />
           <button aria-label={themeLabel} className="cx-icon-button" onClick={onToggleTheme} title={themeLabel} type="button">
             {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </button>

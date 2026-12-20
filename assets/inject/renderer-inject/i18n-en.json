@@ -840,7 +840,6 @@
     "异步压缩仅根会话": "Root-Only Async Compaction",
     "异步给用户发消息": "Async User Messaging",
     "引导模型在输出中使用更清晰的终端排版与可视化结构。": "Guide the model to format Terminal output with clearer layout and visual structure.",
-    "强制中文界面": "Force Chinese UI",
     "强制关闭": "Force Off",
     "强制打开": "Force On",
     "强调色": "Accent color",
@@ -1750,7 +1749,8 @@
     "：界面、命令、模型工具、钩子、网关与后台都能由拓展接管，在对话里说一句就能造一个。": ": UI, commands, model tools, hooks, gateway, and background services can all be handled by extensions—just ask in chat to build one.",
     "；刘海切换": "; notch toggle",
     "；刘海语音": "; notch voice",
-    "；同一个对话固定用一个，它答不了才换。": "; a conversation stays pinned to one account and only switches if it fails to respond."
+    "；同一个对话固定用一个，它答不了才换。": "; a conversation stays pinned to one account and only switches if it fails to respond.",
+    "Codex 界面语言": "Codex UI Language"
   },
   "patterns": [
     [

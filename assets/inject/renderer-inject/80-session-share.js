@@ -324,7 +324,7 @@
           </div>
         </div>
       `;
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
         codexPlusTranslateInjectedSubtree(overlay);
       }
       let done = false;

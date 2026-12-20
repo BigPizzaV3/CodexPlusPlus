@@ -46,7 +46,7 @@ function harness(options?: {
     },
     "lucide-react": { RefreshCw: "RefreshCw", CalendarDays: "CalendarDays", ChartLine: "ChartLine" },
     "./components/ui/button": { Button: "button" },
-    "./i18n": { getLanguage: () => "zh", t: (s: string) => s, tf: (s: string, args: unknown[]) => s.replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n)])) },
+    "./i18n": { getLanguage: () => "zh", intlLocale: () => "zh-CN", t: (s: string) => s, tf: (s: string, args: unknown[]) => s.replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n)])) },
     "./gateway-model": gateway,
     "./quota-timeline": timeline,
     "./QuotaCalendar": { QuotaCalendar: "calendar" },

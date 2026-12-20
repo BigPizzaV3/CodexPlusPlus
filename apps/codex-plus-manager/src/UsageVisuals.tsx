@@ -3,7 +3,7 @@ import { ArrowRight, X } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { CxEmpty } from "./cx-layout";
 import { agentName, groupDisplayName, maskAccountName, prettyModelName, type GatewayPayload, type UsageRange, type UsageRouteDay, type UsageSummary } from "./gateway-model";
-import { getLanguage, t, tf } from "./i18n";
+import { getLanguage, intlLocale, t, tf } from "./i18n";
 import { openRequestLog, requestLogAgent, type RequestLogFocus } from "./UsageTabs";
 import {
   FLOW_HEIGHT, USAGE_DIMENSIONS, calendarValue, heatLevel, matchUsageFilters, usageCalendar, usageFlow, visualDays, weekDay,
@@ -21,11 +21,11 @@ const numberFormats = (locale: string) => [
   new Intl.NumberFormat(locale),
   new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }),
 ] as const;
-const numbers = { zh: numberFormats("zh-CN"), en: numberFormats("en-US") };
+const numbers = { zh: numberFormats("zh-CN"), "zh-TW": numberFormats("zh-TW"), en: numberFormats("en-US") };
 const numberText = (value: number, compact = false) => numbers[getLanguage()][compact ? 1 : 0].format(value);
 const metricLabel = (metric: UsageVisualMetric) => metric === "calls" ? t("请求") : "Token";
 const dateText = (date: string, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(
-  getLanguage() === "zh" ? "zh-CN" : "en-US", { ...options, timeZone: "UTC" },
+  intlLocale(), { ...options, timeZone: "UTC" },
 ).format(new Date(`${date}T00:00:00Z`));
 const dimensionLabels = () => ({ agent: "Agent", providerId: t("供应商"), model: t("记账模型") });
 const allDimensionLabels = () => ({ agent: t("全部 Agent"), providerId: t("全部供应商"), model: t("全部记账模型") });

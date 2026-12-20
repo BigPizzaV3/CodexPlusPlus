@@ -26,6 +26,7 @@ let codexPlusInventoryRequest = null, codexPlusUserScriptsLoaded = true;
 const codexPlusActiveEntry = () => "extensions", refreshCodexPlusExtensionsView = () => env.events.push("redraw");
 const codexPlusUiIsEnglish = () => true, codexPlusL = (_, en) => en;
 const codexPlusTranslatePlainText = text => ({ "推送": "Push", "未连接": "Disconnected" }[text] || text);
+const codexPlusT = text => ({ "推送": "Push", "未连接": "Disconnected" }[text] || text);
 const codexPlusDiscoveryIcons = { close: "" }, clearCodexPlusExtensionReadmes = () => env.events.push("clear");
 ${segment("  function escapeHtml(value)", "  function confirmDelete(")}
 ${segment("function codexPlusValidPublishVersion(", "  const codexPlusSidebarPeekEase =")}

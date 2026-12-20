@@ -391,6 +391,37 @@
   padding: 6px 4px 2px 6px;
 }
 
+/* 侧栏语言切换：下拉触发器做成 cx-icon-button 的样子，浮层仍走 app-select 组件。 */
+:root .shell .app-select.cx-side-lang {
+  flex: none;
+  width: auto;
+}
+
+:root .shell .app-select.cx-side-lang .app-select-trigger {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  padding: 0;
+}
+
+:root .shell .app-select.cx-side-lang .app-select-trigger:hover {
+  background: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+
+:root .shell .app-select.cx-side-lang .app-select-trigger svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.7;
+}
+
 :root .shell .cx-side-logo {
   width: 22px;
   height: 22px;

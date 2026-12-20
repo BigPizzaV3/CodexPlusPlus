@@ -162,7 +162,7 @@ test("配对前切换权限只更新当前行和说明，不重建页面或改�
   }
   const buttons = ["view", "message", "full"].map(role => new RoleButton(role));
   const row = { querySelectorAll: () => buttons, querySelector: () => hint };
-  const { click, state } = new Function("Element", "codexPlusUiIsEnglish",
+  const { click, state } = new Function("Element", "codexPlusUiWantsTranslation",
     `${source}\nreturn { click: codexPlusRemoteHandleClick, state: codexPlusRemotePageState };`)(RoleButton, () => false);
   for (const button of buttons) {
     await click({ target: button });

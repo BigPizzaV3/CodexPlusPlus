@@ -244,14 +244,14 @@ fn replaced_rust_side_builtins_are_switched_off_in_effective_settings() {
     let mut settings = codex_plus_core::settings::BackendSettings::default();
     settings.enhancements_enabled = true;
     settings.codex_app_native_fast_unlock = true;
-    settings.codex_app_force_chinese_locale = true;
+    settings.codex_app_force_chinese_locale = "zh-CN".to_string();
     settings.codex_app_model_whitelist_unlock = true;
     settings.codex_app_native_predictions = true;
     let replaced: std::collections::BTreeSet<String> = ["native-fast-unlock", "native-predictions"].iter().map(|id| id.to_string()).collect();
     let masked = mask_settings_with(settings.clone(), &replaced);
     assert!(!masked.codex_app_native_fast_unlock);
     assert!(!masked.codex_app_native_predictions);
-    assert!(masked.codex_app_force_chinese_locale, "没被顶替的保持原值");
+    assert_eq!(masked.codex_app_force_chinese_locale, "zh-CN", "没被顶替的保持原值");
     assert!(masked.codex_app_model_whitelist_unlock);
     settings.enhancements_enabled = false;
     assert!(mask_settings_with(settings, &replaced).codex_app_native_fast_unlock);
@@ -266,7 +266,13 @@ fn replaced_rust_side_builtins_are_switched_off_in_effective_settings() {
         let on: codex_plus_core::settings::BackendSettings = serde_json::from_value(value).unwrap();
         let only: std::collections::BTreeSet<String> = [id.to_string()].into();
         let masked = serde_json::to_value(mask_settings_with(on, &only)).unwrap();
-        assert_eq!(masked[&setting], json!(false), "{id} 被顶替后 {setting} 应读成关");
+        // 「Codex 界面语言」是字符串设置，顶替后写回 off 而不是 false。
+        let expected_off = if setting == "codexAppForceChineseLocale" {
+            json!("off")
+        } else {
+            json!(false)
+        };
+        assert_eq!(masked[&setting], expected_off, "{id} 被顶替后 {setting} 应读成关");
     }
 }
 
