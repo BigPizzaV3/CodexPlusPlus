@@ -43,6 +43,60 @@ async fn proxy_status_bridge_uses_the_injected_helper_port() {
 }
 
 #[tokio::test]
+async fn proxy_status_bridge_reuses_http_client_across_polls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_server = accepts.clone();
+
+    let server = tokio::spawn(async move {
+        let body = r#"{"status":"ok","requests":[]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_server.fetch_add(1, Ordering::SeqCst);
+            let resp = response.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let ctx = test_context().with_helper_port(port);
+    let first = handle_bridge_request(ctx.clone(), "/proxy-status", json!({})).await;
+    let second = handle_bridge_request(ctx, "/proxy-status", json!({})).await;
+    assert_eq!(first["status"], "ok");
+    assert_eq!(second["status"], "ok");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "/proxy-status 应复用共享 HTTP 客户端连接池，而非每次请求重建 Client"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn thread_resume_metadata_requires_an_explicit_local_host_before_reading_storage() {
     for payload in [json!({"thread_id":"a"}), json!({"thread_id":"a","host_id":"remote"}),
         json!({"thread_id":"a","host_id":"local","hostId":"remote"})] {

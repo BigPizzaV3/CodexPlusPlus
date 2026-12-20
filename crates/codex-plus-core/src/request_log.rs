@@ -779,6 +779,36 @@ impl RequestLogSnapshot {
     }
 }
 
+/// 生成 `/proxy-status` 只读快照（进行中的代理请求按开始时间倒序），
+/// 供本地 helper HTTP 路由与同进程桥接直读共用。
+pub(crate) fn proxy_status_snapshot() -> Value {
+    let mut active = running_requests();
+    active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
+    let requests = active
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "id": entry.id,
+                "model": entry.model,
+                "threadId": entry.thread_id,
+                "relayName": entry.relay_name,
+                "startedAtMs": entry.started_at_ms,
+                "attempts": entry.attempts,
+                "autoRetries": entry.auto_retries,
+                "retryReasons": entry.retry_reasons,
+                "phase": entry.phase,
+                "firstTokenMs": entry.first_token_ms,
+                "estimatedOutputTokens": entry.estimated_output_tokens,
+                "attemptDetails": entry.attempt_details,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "status": "ok",
+        "requests": requests
+    })
+}
+
 fn trim_request_log(
     path: &Path,
     mut file: std::fs::File,
@@ -807,6 +837,7 @@ fn trim_request_log(
         true,
     )
     .map_err(std::io::Error::other)?;
+    invalidate_recent_tail_cache(path);
     Ok(removed)
 }
 
@@ -1032,6 +1063,103 @@ pub fn read_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<Re
 
 /// 实时请求流只读日志末尾这么多字节，够放几百条记录。
 const RECENT_TAIL_BYTES: u64 = 256 * 1024;
+/// 增量 tail 缓存最多保留的最近条目数（覆盖 `/request-log/recent` 最大 limit=100）。
+const RECENT_TAIL_CACHE_LIMIT: usize = 128;
+const RECENT_TAIL_CACHE_PATHS: usize = 16;
+const RECENT_TAIL_ANCHOR_BYTES: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RECENT_TAIL_FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct RecentTailCacheEntry {
+    identity: (u64, u64),
+    parsed_offset: u64,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    head_anchor: Vec<u8>,
+    anchor: Vec<u8>,
+    end_anchor: Vec<u8>,
+    entries: VecDeque<RequestLogEntry>,
+    /// 缓存中的不带换行的末尾完整 JSON 条目（下次增量读取时仍从 `parsed_offset` 重读，避免截断半行）。
+    trailing_entry: Option<RequestLogEntry>,
+    exhausted: bool,
+}
+
+static RECENT_TAIL_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<(std::collections::HashMap<PathBuf, RecentTailCacheEntry>, VecDeque<PathBuf>)>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn invalidate_recent_tail_cache(path: &Path) {
+    let mut cache = RECENT_TAIL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.0.remove(path).is_some() {
+        cache.1.retain(|existing| existing != path);
+    }
+}
+
+fn store_recent_tail_cache(path: &Path, entry: RecentTailCacheEntry) {
+    let mut cache = RECENT_TAIL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (map, order) = &mut *cache;
+    let key = path.to_path_buf();
+    if map.insert(key.clone(), entry).is_none() {
+        order.push_back(key);
+    }
+    while order.len() > RECENT_TAIL_CACHE_PATHS {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
+}
+
+fn read_anchor_at(file: &mut std::fs::File, end_pos: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = end_pos.saturating_sub(RECENT_TAIL_ANCHOR_BYTES as u64);
+    let len = (end_pos - start) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_head_anchor(file: &mut std::fs::File, file_len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = (file_len.min(RECENT_TAIL_ANCHOR_BYTES as u64)) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn collect_recent_entries(
+    entries: &VecDeque<RequestLogEntry>,
+    trailing: Option<&RequestLogEntry>,
+    limit: usize,
+) -> Vec<RequestLogEntry> {
+    let mut out = Vec::with_capacity(limit.min(entries.len() + usize::from(trailing.is_some())));
+    if let Some(last) = trailing
+        && out.len() < limit
+    {
+        out.push(last.clone());
+    }
+    for item in entries.iter().rev() {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(item.clone());
+    }
+    out
+}
 
 /// 读取最近 `limit` 条请求日志（含正在进行的请求），按开始时间倒序返回。
 /// 给托盘、总览这种每秒轮询的实时请求流用：只读文件末尾，不每次解析整个日志。
@@ -1043,39 +1171,232 @@ pub fn read_recent_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogE
     Ok(entries)
 }
 
-/// 只读日志文件末尾一段；末尾凑不够 `limit` 条时退回整文件读取。
+/// 增量 tail 读取最近 `limit` 条请求日志：文件未变化直接复用缓存，纯追加时仅解析新增字节，
+/// 截断、轮转、原地覆写或末尾窗口不足时自动回退重读。
 pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
     use std::io::{Read, Seek, SeekFrom};
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let guard = lock_request_log()?;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_recent_tail_cache(path);
+            return Ok(Vec::new());
+        }
         Err(error) => return Err(error),
     };
-    let start = file.metadata()?.len().saturating_sub(RECENT_TAIL_BYTES);
+    let meta = file.metadata()?;
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+    let identity = crate::codex_sqlite::opened_file_identity(&file)?;
+
+    // limit 在缓存容量内时优先尝试命中缓存或增量读取。
+    if limit <= RECENT_TAIL_CACHE_LIMIT {
+        let cached = {
+            let mut cache = RECENT_TAIL_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.0.remove(path)
+        };
+        if let Some(mut cached) = cached {
+            let enough_history = cached.entries.len() + usize::from(cached.trailing_entry.is_some()) >= limit
+                || cached.exhausted;
+            if cached.identity == identity && enough_history {
+                // 分支 1：长度与修改时间均未变，核对首尾各 64 字节锚点防同毫秒原地覆写。
+                if cached.file_len == file_len && cached.modified == modified {
+                    let current_head_anchor = read_head_anchor(&mut file, file_len)?;
+                    let current_end_anchor = read_anchor_at(&mut file, file_len)?;
+                    if current_head_anchor == cached.head_anchor
+                        && current_end_anchor == cached.end_anchor
+                    {
+                        let result = collect_recent_entries(
+                            &cached.entries,
+                            cached.trailing_entry.as_ref(),
+                            limit,
+                        );
+                        store_recent_tail_cache(path, cached);
+                        return Ok(result);
+                    }
+                }
+                // 分支 2：文件确实变长且已解析偏移处锚点一致，只读新增字节。
+                if file_len > cached.file_len && file_len >= cached.parsed_offset {
+                    let current_anchor = read_anchor_at(&mut file, cached.parsed_offset)?;
+                    if current_anchor == cached.anchor {
+                        file.seek(SeekFrom::Start(cached.parsed_offset))?;
+                        let mut delta = Vec::new();
+                        file.read_to_end(&mut delta)?;
+                        let end_anchor = read_anchor_at(&mut file, file_len)?;
+                        drop(file);
+                        drop(guard);
+
+                        let mut new_parsed_offset = cached.parsed_offset;
+                        let mut trailing_entry = None;
+                        for chunk in delta.split_inclusive(|byte| *byte == b'\n') {
+                            if chunk.ends_with(b"\n") {
+                                new_parsed_offset += chunk.len() as u64;
+                                if let Ok(entry) =
+                                    serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
+                                {
+                                    cached.entries.push_back(entry);
+                                    if cached.entries.len() > RECENT_TAIL_CACHE_LIMIT {
+                                        cached.entries.pop_front();
+                                        cached.exhausted = false;
+                                    }
+                                }
+                            } else if let Ok(entry) =
+                                serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
+                            {
+                                trailing_entry = Some(entry);
+                            }
+                        }
+
+                        if new_parsed_offset > cached.parsed_offset {
+                            let consumed = (new_parsed_offset - cached.parsed_offset) as usize;
+                            let new_anchor = if consumed >= RECENT_TAIL_ANCHOR_BYTES {
+                                delta[consumed - RECENT_TAIL_ANCHOR_BYTES..consumed].to_vec()
+                            } else {
+                                let keep = RECENT_TAIL_ANCHOR_BYTES - consumed;
+                                let old_tail_start = cached.anchor.len().saturating_sub(keep);
+                                let mut combined =
+                                    Vec::with_capacity((cached.anchor.len() - old_tail_start) + consumed);
+                                combined.extend_from_slice(&cached.anchor[old_tail_start..]);
+                                combined.extend_from_slice(&delta[..consumed]);
+                                combined
+                            };
+                            cached.anchor = new_anchor;
+                            cached.parsed_offset = new_parsed_offset;
+                        }
+                        cached.file_len = file_len;
+                        cached.modified = modified;
+                        cached.end_anchor = end_anchor;
+                        cached.trailing_entry = trailing_entry;
+
+                        let result = collect_recent_entries(
+                            &cached.entries,
+                            cached.trailing_entry.as_ref(),
+                            limit,
+                        );
+                        store_recent_tail_cache(path, cached);
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+    }
+
+    // 分支 3：冷启动、截断/轮转、锚点失配或超出缓存条数时按尾部窗口（必要时整文件）重读。
+    #[cfg(test)]
+    TEST_RECENT_TAIL_FULL_SCANS.with(|count| count.set(count.get() + 1));
+    let cap = limit.max(RECENT_TAIL_CACHE_LIMIT);
+    let head_anchor = read_head_anchor(&mut file, file_len)?;
+    let start = file_len.saturating_sub(RECENT_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     drop(file);
     drop(guard);
-    let mut lines = bytes.split(|byte| *byte == b'\n');
-    // 从文件中间开始读时，第一行多半被截断，丢掉。
-    if start > 0 {
-        lines.next();
-    }
-    let mut entries = VecDeque::with_capacity(limit.min(1024));
-    for line in lines {
-        if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line.trim_ascii()) {
-            entries.push_back(entry);
-            if entries.len() > limit {
-                entries.pop_front();
+
+    let parse_slice = |buf: &[u8], base_offset: u64, skip_first_partial: bool, keep_cap: usize| {
+        let mut chunks = buf.split_inclusive(|byte| *byte == b'\n');
+        let mut parsed_offset = base_offset;
+        if skip_first_partial
+            && let Some(first) = chunks.next()
+        {
+            if first.ends_with(b"\n") {
+                parsed_offset += first.len() as u64;
+            } else {
+                return (VecDeque::new(), None, parsed_offset, false);
             }
         }
+        let mut entries = VecDeque::with_capacity(keep_cap.min(1024));
+        let mut trailing_entry = None;
+        let mut dropped = false;
+        for chunk in chunks {
+            if chunk.ends_with(b"\n") {
+                parsed_offset += chunk.len() as u64;
+                if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                    entries.push_back(entry);
+                    if entries.len() > keep_cap {
+                        entries.pop_front();
+                        dropped = true;
+                    }
+                }
+            } else if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                trailing_entry = Some(entry);
+            }
+        }
+        (entries, trailing_entry, parsed_offset, dropped)
+    };
+
+    let (mut entries, mut trailing_entry, mut parsed_offset, mut dropped) =
+        parse_slice(&bytes, start, start > 0, cap);
+    let mut used_full_file = start == 0;
+    let mut anchor_source = &bytes[..];
+    let mut anchor_base = start;
+    let mut full_bytes = Vec::new();
+
+    if start > 0 && entries.len() + usize::from(trailing_entry.is_some()) < limit {
+        let guard = lock_request_log()?;
+        full_bytes = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_recent_tail_cache(path);
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        drop(guard);
+        let parsed = parse_slice(&full_bytes, 0, false, cap);
+        entries = parsed.0;
+        trailing_entry = parsed.1;
+        parsed_offset = parsed.2;
+        dropped = parsed.3;
+        used_full_file = true;
+        anchor_source = &full_bytes[..];
+        anchor_base = 0;
     }
-    if start > 0 && entries.len() < limit {
-        return read_request_logs_at(path, limit);
+
+    let result = collect_recent_entries(&entries, trailing_entry.as_ref(), limit);
+
+    let full_fallback_matches_meta = start == 0 || !used_full_file || full_bytes.len() as u64 == file_len;
+    if limit <= RECENT_TAIL_CACHE_LIMIT && full_fallback_matches_meta {
+        let parsed_rel = (parsed_offset.saturating_sub(anchor_base)) as usize;
+        let anchor_start = parsed_rel.saturating_sub(RECENT_TAIL_ANCHOR_BYTES);
+        let anchor = anchor_source
+            .get(anchor_start..parsed_rel)
+            .unwrap_or_default()
+            .to_vec();
+        let end_start = anchor_source.len().saturating_sub(RECENT_TAIL_ANCHOR_BYTES);
+        let end_anchor = anchor_source[end_start..].to_vec();
+        let mut cached_entries = entries;
+        while cached_entries.len() > RECENT_TAIL_CACHE_LIMIT {
+            cached_entries.pop_front();
+            dropped = true;
+        }
+        store_recent_tail_cache(
+            path,
+            RecentTailCacheEntry {
+                identity,
+                parsed_offset,
+                file_len: anchor_base + anchor_source.len() as u64,
+                modified,
+                head_anchor: if anchor_base == 0 {
+                    let len = anchor_source.len().min(RECENT_TAIL_ANCHOR_BYTES);
+                    anchor_source[..len].to_vec()
+                } else {
+                    head_anchor
+                },
+                anchor,
+                end_anchor,
+                entries: cached_entries,
+                trailing_entry,
+                exhausted: used_full_file && !dropped,
+            },
+        );
     }
-    Ok(entries.into_iter().rev().collect())
+    Ok(result)
 }
 
 pub fn clear_request_logs() -> std::io::Result<()> {
@@ -1094,6 +1415,7 @@ pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    invalidate_recent_tail_cache(path);
     Ok(())
 }
 
@@ -1927,6 +2249,80 @@ mod tests {
             full.iter().map(|item| &item.id).collect::<Vec<_>>()
         );
         assert_eq!(many.len(), 50);
+    }
+
+    #[test]
+    fn recent_logs_incremental_tail_reuses_cache_and_handles_append_truncate_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        for index in 0..5 {
+            append_request_log_at(&path, &entry(&format!("init-{index}"))).unwrap();
+        }
+
+        TEST_RECENT_TAIL_FULL_SCANS.with(|count| count.set(0));
+        let first = read_recent_request_logs_at(&path, 3).unwrap();
+        assert_eq!(
+            first.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["init-4", "init-3", "init-2"]
+        );
+        assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
+
+        // 文件无变化时再次读取，不应重新触发全尾部扫描。
+        let second = read_recent_request_logs_at(&path, 3).unwrap();
+        assert_eq!(
+            second.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["init-4", "init-3", "init-2"]
+        );
+        assert_eq!(
+            TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()),
+            1,
+            "文件未变化时应复用增量 tail 缓存，避免重扫"
+        );
+
+        // 追加新行后只做增量读取，不触发全尾部扫描。
+        append_request_log_at(&path, &entry("appended-5")).unwrap();
+        append_request_log_at(&path, &entry("appended-6")).unwrap();
+        let third = read_recent_request_logs_at(&path, 4).unwrap();
+        assert_eq!(
+            third.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["appended-6", "appended-5", "init-4", "init-3"]
+        );
+        assert_eq!(
+            TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()),
+            1,
+            "仅追加新行时应按偏移增量读取，避免全尾部重扫"
+        );
+
+        // 截断或轮转替换后必须自动失效并读取到新内容。
+        clear_request_logs_at(&path).unwrap();
+        assert!(read_recent_request_logs_at(&path, 5).unwrap().is_empty());
+        append_request_log_at(&path, &entry("rotated-0")).unwrap();
+        let rotated = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            rotated.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["rotated-0"]
+        );
+
+        // 原地覆写同长度/更短内容也能正确感知。
+        let mut short_item = entry("short-a");
+        short_item.model = "m1".to_string();
+        let raw = format!("{}\n", serde_json::to_string(&short_item).unwrap());
+        std::fs::write(&path, &raw).unwrap();
+        let overwritten = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            overwritten.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["short-a"]
+        );
+        let mut same_len = entry("short-b");
+        same_len.model = "m2".to_string();
+        let raw2 = format!("{}\n", serde_json::to_string(&same_len).unwrap());
+        assert_eq!(raw.len(), raw2.len());
+        std::fs::write(&path, &raw2).unwrap();
+        let overwritten2 = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            overwritten2.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["short-b"]
+        );
     }
 
     #[test]

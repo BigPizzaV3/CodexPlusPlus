@@ -580,6 +580,50 @@ describe("codexPlus.call 的合并缓存", () => {
     assert.equal(k.callCache.size, 0);
     await assert.rejects(k.call("/settings/set", {}), /未开放的路由/);
   });
+
+  it("sessionQuery 合并窗口内的重复 /extensions/history 请求、拷贝结果且失败不留缓存", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    let fail = false;
+    const { pending, bridge } = deferredBridge();
+    const k = harness({
+      bridge: () => {
+        if (fail) return Promise.resolve({ status: "failed", message: "读取历史失败" });
+        return bridge();
+      },
+    });
+    k.installBuiltins();
+    const query: any = k.services.get("sessionQuery")!.value;
+
+    // 同参并发 listSessions 合并为一次 /extensions/history 桥请求。
+    const first = query.listSessions({ limit: 20 });
+    const second = query.listSessions({ limit: 20 });
+    assert.equal(k.calls("/extensions/history").length, 1, "同参并发 listSessions 应合并");
+    pending[0]({ status: "ok", result: [{ id: "s-1" }, { id: "s-2" }] });
+    const [a, b] = await Promise.all([first, second]);
+    assert.deepEqual(a, [{ id: "s-1" }, { id: "s-2" }]);
+    assert.deepEqual(b, [{ id: "s-1" }, { id: "s-2" }]);
+    a.reverse();
+    // 窗口内再次调用复用缓存且不受上一调用方原地修改影响。
+    const third = await query.listSessions({ limit: 20 });
+    assert.equal(k.calls("/extensions/history").length, 1, "窗口内应复用同参结果");
+    assert.deepEqual(third, [{ id: "s-1" }, { id: "s-2" }]);
+
+    // 过窗后重新发请求。
+    t.mock.timers.tick(1500);
+    const refreshed = query.listSessions({ limit: 20 });
+    assert.equal(k.calls("/extensions/history").length, 2, "过窗后应重新拉取");
+    pending[1]({ status: "ok", result: [{ id: "s-3" }] });
+    assert.deepEqual(await refreshed, [{ id: "s-3" }]);
+
+    // 失败不留缓存，下一次可立即重试成功。
+    t.mock.timers.tick(1500);
+    fail = true;
+    await assert.rejects(query.listSessions({ limit: 10 }), /读取历史失败/);
+    fail = false;
+    const recovered = query.listSessions({ limit: 10 });
+    pending[2]({ status: "ok", result: [{ id: "s-ok" }] });
+    assert.deepEqual(await recovered, [{ id: "s-ok" }]);
+  });
 });
 
 describe("同页重复注入后把用户脚本搬到新内核上", () => {

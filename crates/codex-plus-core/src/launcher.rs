@@ -2714,35 +2714,11 @@ pub(crate) async fn handle_helper_connection_on(
             "helper.backend_status_ok",
         )
     } else if path == "/proxy-status" && matches!(method, "GET" | "POST" | "OPTIONS") {
-        let mut active = crate::request_log::running_requests();
-        active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
-        let requests = active
-            .into_iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "id": entry.id,
-                    "model": entry.model,
-                    "threadId": entry.thread_id,
-                    "relayName": entry.relay_name,
-                    "startedAtMs": entry.started_at_ms,
-                    "attempts": entry.attempts,
-                    "autoRetries": entry.auto_retries,
-                    "retryReasons": entry.retry_reasons,
-                    "phase": entry.phase,
-                    "firstTokenMs": entry.first_token_ms,
-                    "estimatedOutputTokens": entry.estimated_output_tokens,
-                    "attemptDetails": entry.attempt_details,
-                })
-            })
-            .collect::<Vec<_>>();
         (
             "200 OK".to_string(),
-            serde_json::to_vec(&serde_json::json!({
-                "status": "ok",
-                "requests": requests
-            }))?,
+            serde_json::to_vec(&crate::request_log::proxy_status_snapshot())?,
             "application/json; charset=utf-8".to_string(),
-            "helper.proxy_status_ok",
+            "",
         )
     } else if path == "/diagnostics/log" && matches!(method, "POST" | "OPTIONS") {
         if method == "POST" {
@@ -2792,15 +2768,17 @@ pub(crate) async fn handle_helper_connection_on(
             "helper.unknown_path",
         )
     };
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        log_event,
-        serde_json::json!({
-            "method": method,
-            "path": path,
-            "status": status,
-            "remote_addr": remote_addr_text
-        }),
-    );
+    if !log_event.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            log_event,
+            serde_json::json!({
+                "method": method,
+                "path": path,
+                "status": status,
+                "remote_addr": remote_addr_text
+            }),
+        );
+    }
     let response = if method == "OPTIONS" {
         format!(
             "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

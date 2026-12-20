@@ -41540,15 +41540,84 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     };
   }
 
+  /**
+   * `/extensions/history` 只读查询的短窗口合并缓存（不进外部路由白名单，仅服务内置 sessionQuery）。
+   * 列表与标题类变化较慢用 1500ms 窗口，事件增量类用 400ms 窗口（低于 observeSession 最小 500ms 节拍），
+   * 失败立即移出缓存，返回结果拷贝隔离调用方修改。
+   */
+  const codexPlusHistoryCoalesceWindowMs = new Map([
+    ["listSessions", 1500],
+    ["filterSessions", 1500],
+    ["searchSessions", 1500],
+    ["readTitle", 1500],
+    ["readEventsSince", 400],
+    ["listEvents", 400],
+    ["filterEvents", 400],
+    ["readEvent", 400],
+    ["readSession", 400],
+    ["searchEvents", 400],
+  ]);
+  const codexPlusHistoryCallCache = new Map();
+  const codexPlusHistoryCallCacheLimit = 64;
+
+  function codexPlusHistoryCacheKey(method, params) {
+    try {
+      return `${method}\u0000${JSON.stringify(params ?? null)}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function codexPlusHistoryCacheDrop(cacheKey, entry) {
+    if (codexPlusHistoryCallCache.get(cacheKey) === entry) codexPlusHistoryCallCache.delete(cacheKey);
+  }
+
+  function codexPlusHistoryCacheStore(cacheKey, entry) {
+    for (const [key, cached] of codexPlusHistoryCallCache) {
+      if (entry.at - cached.at >= cached.windowMs) codexPlusHistoryCallCache.delete(key);
+    }
+    codexPlusHistoryCallCache.delete(cacheKey);
+    codexPlusHistoryCallCache.set(cacheKey, entry);
+    while (codexPlusHistoryCallCache.size > codexPlusHistoryCallCacheLimit) {
+      codexPlusHistoryCallCache.delete(codexPlusHistoryCallCache.keys().next().value);
+    }
+    const timer = setTimeout(() => codexPlusHistoryCacheDrop(cacheKey, entry), entry.windowMs);
+    if (typeof timer?.unref === "function") timer.unref();
+  }
+
+  function codexPlusHistoryCopyResult(value) {
+    if (!value || typeof value !== "object") return value;
+    if (typeof codexPlusExtensionCopyResult === "function") return codexPlusExtensionCopyResult(value);
+    try {
+      return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+    } catch {
+      return value;
+    }
+  }
+
   /** 内置的只读会话查询服务：方法名与参数对齐会话查询接口，经桥接转到 Codex++。 */
   function codexPlusSessionQueryService() {
     const invoke = (method, params) => {
       const bridge = window.__codexSessionDeleteBridge;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-      return Promise.resolve(bridge("/extensions/history", { method, params: params ?? null })).then((result) => {
-        if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${method} 调用失败`);
-        return result?.result;
-      });
+      const normalized = params ?? null;
+      const send = () =>
+        Promise.resolve(bridge("/extensions/history", { method, params: normalized })).then((result) => {
+          if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${method} 调用失败`);
+          return result?.result;
+        });
+      const windowMs = codexPlusHistoryCoalesceWindowMs.get(method);
+      const cacheKey = windowMs ? codexPlusHistoryCacheKey(method, normalized) : "";
+      if (!windowMs || !cacheKey) return send();
+      const now = Date.now();
+      let entry = codexPlusHistoryCallCache.get(cacheKey);
+      if (!entry || now - entry.at >= windowMs) {
+        const fresh = { at: now, windowMs, request: send() };
+        entry = fresh;
+        codexPlusHistoryCacheStore(cacheKey, fresh);
+        fresh.request.catch(() => codexPlusHistoryCacheDrop(cacheKey, fresh));
+      }
+      return entry.request.then((value) => codexPlusHistoryCopyResult(value));
     };
     const withId = (method) => (id, options) => invoke(method, { id, options: options ?? {} });
     const readSession = (id) => invoke("readSession", { id });
