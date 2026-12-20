@@ -5292,6 +5292,9 @@ fn pick_injectable_codex_page_target_requires_websocket() {
 
 #[tokio::test]
 async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     // Windows 环境可能禁用 IPv6 loopback 访问；不可用时跳过这个环境专用回归。
     let probe_listener = TcpListener::bind("[::1]:0")
         .await
@@ -5302,34 +5305,25 @@ async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
     }
     drop(probe_listener);
 
-    let listener = TcpListener::bind("[::1]:0")
-        .await
+    // 不能把一次 readable 通知当成完整的 GET。让 HTTP 服务端读完请求再应答，
+    // 同时校验实际访问的是这个 IPv6 监听者，避免并行用例在同号 IPv4 端口上造成假阳性。
+    let listener = std::net::TcpListener::bind("[::1]:0")
         .expect("IPv6 loopback listener should bind");
-    let port = listener.local_addr().unwrap().port();
-    let body = serde_json::to_vec(&json!([
-        {
+    let server = MockServer::builder().listener(listener).start().await;
+    let port = server.address().port();
+    let websocket = format!("ws://[::1]:{port}/devtools/page/page-1");
+    Mock::given(method("GET"))
+        .and(path("/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "id": "page-1",
             "type": "page",
             "title": "Codex",
             "url": "app://-/index.html",
-            "webSocketDebuggerUrl": format!("ws://[::1]:{port}/devtools/page/page-1"),
-        }
-    ]))
-    .unwrap();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("request should arrive");
-        let mut request = [0_u8; 1024];
-        let _ = stream.readable().await;
-        let _ = stream.try_read(&mut request);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream
-            .try_write(response.as_bytes())
-            .expect("response headers should write");
-        stream.try_write(&body).expect("response body should write");
-    });
+            "webSocketDebuggerUrl": websocket,
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let targets = list_targets(port)
         .await
@@ -5337,7 +5331,7 @@ async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
 
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].id, "page-1");
-    server.await.expect("server task should complete");
+    assert_eq!(targets[0].web_socket_debugger_url.as_deref(), Some(websocket.as_str()));
 }
 
 #[tokio::test]
