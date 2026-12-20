@@ -66,19 +66,33 @@ fn synthetic_multi_session_resource_benchmark() -> anyhow::Result<()> {
         }
     }
     let rounds = last.expect("synthetic scan did not finish");
-    let (mut count, mut tokens) = (0, 0);
-    Store::read_days(&mut store.db, cutoff, cutoff + chrono::Days::new(3), |_, _, groups| {
-        for group in groups {
-            count += group.totals.records;
-            tokens += group.totals.counts.0.total_tokens;
-        }
-        Ok(())
-    })?;
+    let totals = |db: &mut Connection| -> anyhow::Result<_> {
+        let (mut count, mut tokens) = (0, 0);
+        Store::read_days(db, cutoff, cutoff + chrono::Days::new(3), |_, _, groups| {
+            for group in groups {
+                count += group.totals.records;
+                tokens += group.totals.counts.0.total_tokens;
+            }
+            Ok(())
+        })?;
+        Ok((count, tokens))
+    };
+    let (count, tokens) = totals(&mut store.db)?;
     let bytes = store.db.pragma_query_value(None, "page_count", |row| row.get::<_, u64>(0))?
         * store.db.pragma_query_value(None, "page_size", |row| row.get::<_, u64>(0))?;
     assert_eq!(count, SESSIONS as u64 * RECORDS);
     assert_eq!(tokens, count * 2);
-    eprintln!("{SESSIONS} sessions, {count} records, {rounds} rounds, {bytes} bytes, {:?}", started.elapsed());
+    let elapsed = started.elapsed();
+    // 重开后不调用 scan，直接从已提交的日期汇总读回同一批数据。
+    drop(scan);
+    drop(store);
+    let reopened = Instant::now();
+    let mut store = Store::open(Connection::open(&database)?)?;
+    assert_eq!(totals(&mut store.db)?, (count, tokens));
+    eprintln!(
+        "{SESSIONS} sessions, {count} records, {tokens} tokens, {rounds} rounds, {bytes} bytes, scan {elapsed:?}, reopen and read {:?}",
+        reopened.elapsed()
+    );
     Ok(())
 }
 
