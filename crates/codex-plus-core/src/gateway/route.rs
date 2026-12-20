@@ -21,54 +21,6 @@ use crate::gateway::store::{
 use crate::settings::RelayProfile;
 use crate::tools::ToolId;
 
-/// Codex 0.179 places the model ID in an HTTP routing header. Keep the
-/// original routing identity reversible without exposing non-ASCII bytes.
-pub(crate) const CODEX_WIRE_PREFIX: &str = "cpx-utf8-";
-
-pub(crate) fn codex_wire_model(model: &str) -> String {
-    use std::fmt::Write as _;
-    if !model.starts_with(CODEX_WIRE_PREFIX)
-        && model.bytes().all(|byte| (b' '..=b'~').contains(&byte))
-    {
-        return model.to_owned();
-    }
-    let mut encoded = String::from(CODEX_WIRE_PREFIX);
-    for byte in model.bytes() {
-        if (b' '..=b'~').contains(&byte) && byte != b'%' {
-            encoded.push(byte as char);
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
-pub(crate) fn codex_route_model(model: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let Some(encoded) = model.strip_prefix(CODEX_WIRE_PREFIX) else {
-        return Cow::Borrowed(model);
-    };
-    let mut decoded = Vec::with_capacity(encoded.len());
-    let mut bytes = encoded.as_bytes().iter().copied();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let Some(value) = bytes.next().and_then(|hi| {
-                let lo = bytes.next()?;
-                Some(((hi as char).to_digit(16)? * 16 + (lo as char).to_digit(16)?) as u8)
-            }) else {
-                return Cow::Borrowed(model);
-            };
-            decoded.push(value);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    match String::from_utf8(decoded) {
-        Ok(value) if codex_wire_model(&value).eq_ignore_ascii_case(model) => Cow::Owned(value),
-        _ => Cow::Borrowed(model),
-    }
-}
-
 /// 嵌套模型组最多展开几层，防止组互相引用时死循环。
 const MAX_GROUP_DEPTH: usize = 4;
 /// 「缓存有效期内固定」：上次回答后这么久内，同一会话继续先试那个成员。上游的提示词缓存一般保留几分钟到一小时。
@@ -2908,49 +2860,6 @@ mod tests {
             .into_iter()
             .map(|candidate| (candidate.relay.id, candidate.upstream_model))
             .collect()
-    }
-
-    #[test]
-    fn codex_routing_hint_uses_ascii_and_preserves_provider_identity() {
-        let model = "系统默认/gpt-6.3-astra";
-        let mut gateway = gateway(model);
-        gateway.providers.push(provider("系统默认", "gpt-6.3-astra"));
-        gateway.providers.push(provider("another", "gpt-6.3-astra"));
-        let binding = AgentBinding {
-            enabled: true,
-            model: model.into(),
-            token: crate::gateway::store::new_client_token(&ToolId::Codex),
-            ..AgentBinding::default()
-        };
-        gateway.bindings.insert("codex".into(), binding.clone());
-        let profile = crate::gateway::apply::codex_gateway_profile(
-            &gateway, &binding, 57321, true,
-        ).unwrap();
-        let wire = codex_wire_model(model);
-        assert!(reqwest::header::HeaderValue::from_str(&format!("model={model}"))
-            .unwrap().to_str().is_err());
-        assert_eq!(profile.model, wire);
-        assert!(profile.model_list.lines().all(str::is_ascii));
-        assert!(reqwest::header::HeaderValue::from_str(&format!("model={wire};tier=priority"))
-            .unwrap().to_str().is_ok());
-        let metadata: serde_json::Value = serde_json::from_str(&profile.model_metadata).unwrap();
-        assert_eq!(metadata[&wire]["codex_plus_group_id"], "系统默认");
-        assert_eq!(metadata[&wire]["codex_plus_agent_default"], true);
-        assert!(crate::gateway::server::exposed_models(&gateway, &ToolId::Codex).contains(&wire));
-        let decoded = codex_route_model(&wire);
-        let plan = resolve_plan(&gateway, &ToolId::Codex, &decoded, None).unwrap();
-        assert_eq!(plan.candidates[0].relay.id, "系统默认");
-        assert_eq!(plan.candidates[0].upstream_model, "gpt-6.3-astra");
-        for original in ["group/中文组", "%E7%B3%BB/gpt", "plain/gpt", "模型🚀", "cpx-utf8-plain"] {
-            let wire = codex_wire_model(original);
-            assert!(wire.is_ascii());
-            assert_eq!(codex_route_model(&wire), original);
-        }
-        assert_eq!(codex_wire_model("chatgpt/gpt-6.3-astra"), "chatgpt/gpt-6.3-astra");
-        assert_eq!(codex_wire_model("%E7%B3%BB/gpt"), "%E7%B3%BB/gpt");
-        for invalid in ["界".repeat(86), "中文\nmodel".into(), "中文\\model".into()] {
-            assert!(crate::relay_config::sanitize_relay_model_name(&codex_wire_model(&invalid)).is_none());
-        }
     }
 
     #[test]

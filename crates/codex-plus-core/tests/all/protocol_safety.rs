@@ -25,7 +25,7 @@ fn settings(protocol: RelayProtocol, url: &str) -> BackendSettings {
 }
 
 #[tokio::test]
-async fn gateway_provider_switch_keeps_wire_ids_out_of_legacy_aggregation() {
+async fn managed_gateway_forwards_published_routes_before_legacy_aggregation() {
     use codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID;
     let _state = crate::common::IsolatedTestState::new();
     let gateway = MockServer::start().await;
@@ -33,32 +33,40 @@ async fn gateway_provider_switch_keeps_wire_ids_out_of_legacy_aggregation() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":[]})))
         .mount(&gateway)
         .await;
-    let direct = settings(RelayProtocol::Responses, &gateway.uri());
-    let mut managed = direct.clone();
+    let mut managed = settings(RelayProtocol::Responses, &gateway.uri());
     managed.active_relay_id = CODEX_GATEWAY_RELAY_ID.into();
     managed.relay_profiles[0].id = CODEX_GATEWAY_RELAY_ID.into();
-    let wire = "cpx-utf8-%E7%B3%BB%E7%BB%9F%E9%BB%98%E8%AE%A4/gpt-6.3-astra";
-    let models = [
-        wire,
-        "cpx-utf8-chatgpt-plus-%C2%B7-fixture/gpt-6.3-astra",
-        "chatgpt/gpt-6.3-astra",
-        "cpx-utf8-group/%E7%BB%84",
-        wire,
-    ];
-    managed.relay_profiles[0].model_list = models.join("\n");
+    // #3832 的「系统默认」和包含间隔号的订阅别名，经过前置代理时仍带供应商身份。
+    let default = "cpx-route-80b32b98f2c93bf0/gpt-6.3-astra";
+    let subscription = "cpx-route-e08ac4e0a119bbfc/gpt-6.3-astra";
+    let api = "api/gpt-6.3-astra";
+    managed.relay_profiles[0].model_list = format!("{default}[1M]\n{subscription}\n{api}");
+    let models = [default, subscription, api, default];
     for model in models {
         let response = open_responses_proxy_request_with_settings(
             &json!({"model":model,"input":"hello","prompt_cache_key":"same-thread"}).to_string(),
             managed.clone(),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status_code, 200, "{model}");
     }
-    for (config, model) in [(managed.clone(), "cpx-removed/gpt"), (managed, "cpx-utf8-%ZZ/gpt"), (direct, wire)] {
+    let mut direct = settings(RelayProtocol::Responses, &gateway.uri());
+    direct.relay_profiles[0].model_list = default.into();
+    for (config, model) in [
+        (managed.clone(), "cpx-removed/gpt"),
+        (managed, "cpx-route-80b32b98f2c93bf0/removed"),
+        (direct, default),
+    ] {
         let response = open_responses_proxy_request_with_settings(
             &json!({"model":model,"input":"hello"}).to_string(),
             config,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status_code, 400, "{model}");
+        let body: Value = serde_json::from_slice(response.buffered_body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "aggregate_model_unavailable");
     }
     let requests = gateway.received_requests().await.unwrap();
     assert_eq!(requests.len(), models.len());

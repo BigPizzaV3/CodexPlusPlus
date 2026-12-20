@@ -490,7 +490,7 @@ pub fn codex_gateway_profile_on(
         &base_url,
         &binding.token,
         RelayProtocol::Responses,
-        &route::codex_wire_model(&binding_default_model(gateway, binding)),
+        &binding_default_model(gateway, binding),
         &catalog.model_list,
         &[],
     )?;
@@ -542,40 +542,11 @@ fn codex_gateway_model_catalog_for_identity(
     let use_review_route = !signed_in && !binding.auto_review_model.trim().is_empty();
     let model_metadata = codex_model_metadata(gateway, binding, &model_list, use_review_route);
     let model_auto_compact = codex_model_auto_compact(gateway, binding, &model_list);
-    let model_list = crate::tools::grok::parse_grok_model_list(&model_list)
-        .into_iter()
-        .map(|(model, window)| {
-            let wire = route::codex_wire_model(&model);
-            match window {
-                Some(window) => format!("{wire}[{window}]"),
-                None => wire,
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     CodexGatewayModelCatalog {
         model_list,
-        model_metadata: codex_wire_metadata(&model_metadata),
-        model_auto_compact: codex_wire_metadata(&model_auto_compact),
+        model_metadata,
+        model_auto_compact,
     }
-}
-
-fn codex_wire_metadata(metadata: &str) -> String {
-    let Ok(fields) = serde_json::from_str::<Map<String, Value>>(metadata) else {
-        return metadata.to_string();
-    };
-    let fields: Map<String, Value> = fields
-        .into_iter()
-        .map(|(model, mut value)| {
-            if let Some(reviewer) = value.get_mut("auto_review_model_override")
-                && let Some(slug) = reviewer.as_str()
-            {
-                *reviewer = json!(route::codex_wire_model(slug));
-            }
-            (route::codex_wire_model(&model), value)
-        })
-        .collect();
-    serde_json::to_string(&fields).unwrap_or_default()
 }
 
 /// Codex 模型列表里每项的自动压缩百分比（#3100），键是 Codex 看到的模型名（含 `<供应商 id>/`、

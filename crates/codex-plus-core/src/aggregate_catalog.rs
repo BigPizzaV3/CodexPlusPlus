@@ -86,7 +86,12 @@ pub fn resolve_active_model(
         return Ok(None);
     }
     let Some(aggregate) = active_model_aggregation(settings) else {
-        if is_aggregate_model(catalog_model) {
+        // 托管网关发布的供应商限定名也可能长得像旧聚合 ID（如 #3832 的
+        // cpx-route-…/model）。仅让当前目录中的完整 ID 原样进入网关。
+        if is_aggregate_model(catalog_model)
+            && !(settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                && crate::model_catalog::active_published_model_ids(settings).contains(catalog_model))
+        {
             anyhow::bail!("聚合模型不存在、已被移除或按模型聚合未开启：{catalog_model}");
         }
         return Ok(None);

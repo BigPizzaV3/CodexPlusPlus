@@ -1618,14 +1618,9 @@ fn codex_accepts_writable_pinned_defaults_at_the_byte_boundary() {
         enable_binding(&fixture.ctx, &ToolId::Codex, selected.clone()).unwrap();
         let config = std::fs::read_to_string(fixture.ctx.codex_home.join("config.toml")).unwrap();
         let config: toml::Value = toml::from_str(&config).unwrap();
-        let expected = if original.is_ascii() {
-            selected.model.clone()
-        } else {
-            format!("cpx-utf8-deepseek/{}", "%E7%95%8C".repeat(82))
-        };
         assert_eq!(
             config.get("model").and_then(toml::Value::as_str),
-            Some(expected.as_str())
+            Some(selected.model.as_str())
         );
     }
 }
@@ -1754,9 +1749,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     assert_eq!(pinned["codex_plus_group"], "DeepSeek");
     assert_eq!(pinned["display_name"], "DeepSeek-V4-Pro（DeepSeek）");
     let second_id = profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com");
-    let second_slug = format!("cpx-utf8-{}/deepseek-v4-pro", second_id.replace('·', "%C2%B7"));
-    let second = model(&second_slug);
-    assert_eq!(second["codex_plus_group_id"], second_id);
+    let second = model(&format!("{second_id}/deepseek-v4-pro"));
     // 打码后的账号名超过注入层认的后缀长度：用「·」前那段（池里没有别家同名开头）；分组名仍是完整账号名。
     assert_eq!(second["display_name"], "DeepSeek-V4-Pro（ChatGPT Pro）");
     assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
@@ -1846,7 +1839,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     let metadata: Value = serde_json::from_str(&profile.model_metadata).unwrap();
     let names: Vec<String> = [
         format!("{deepseek_id}/deepseek-v4-pro"),
-        second_slug,
+        format!("{second_id}/deepseek-v4-pro"),
         "deepseek-v4-pro".to_string(),
     ]
     .iter()

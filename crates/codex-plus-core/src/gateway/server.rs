@@ -586,13 +586,6 @@ pub(crate) async fn open_responses_for_agent(
         .with_extension_providers()
         .into_agent_scope(agent);
     let mut request: Value = serde_json::from_str(request_body)?;
-    if *agent == ToolId::Codex
-        && let Some(Value::String(model)) = request.get_mut("model")
-    {
-        if let std::borrow::Cow::Owned(decoded) = route::codex_route_model(model) {
-            *model = decoded;
-        }
-    }
     // 文件在改派、压缩回退、协议转换之前固定到上传账号。失效的本地 id 也不能回落到普通路由。
     if let Some(opened) = super::responses_files::open_if_bound(&gateway, agent, request_path, &mut request).await {
         return Ok(opened);
@@ -2109,9 +2102,6 @@ pub fn exposed_models(gateway: &GatewaySettings, agent: &ToolId) -> Vec<String> 
         .map(|binding| {
             if *agent == ToolId::Codex {
                 route::codex_binding_models(&gateway, binding)
-                    .into_iter()
-                    .map(|model| route::codex_wire_model(&model))
-                    .collect()
             } else {
                 route::binding_exposed_models(&gateway, binding)
             }

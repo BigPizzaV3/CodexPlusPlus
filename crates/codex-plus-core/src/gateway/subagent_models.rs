@@ -534,7 +534,7 @@ impl GatewaySettings {
         if !self.multi_agent_routing.route_codex_cli_tasks {
             bail!("Codex CLI 角色模型路由未启用");
         }
-        self.codex_role_model(group_id).map(|model| route::codex_wire_model(&model))
+        self.codex_role_model(group_id)
     }
 }
 
@@ -624,7 +624,7 @@ fn parent_rollout_model(
             if row["type"] == "turn_context" && row["payload"]["turn_id"] == turn {
                 let model = row["payload"]["model"].as_str().unwrap_or("").trim();
                 if !model.is_empty() {
-                    return Ok(route::codex_route_model(model).into_owned());
+                    return Ok(model.to_string());
                 }
             }
         }

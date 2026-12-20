@@ -6971,18 +6971,13 @@ const MODEL_NAME_FORBIDDEN_KEYWORDS: [&str; 6] = [
 
 pub(crate) fn sanitize_relay_model_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    // 路由编码每个字节最多扩成 %XX。限制原始 ID 的长度，配置仍写 ASCII 路由名。
-    if trimmed.len() > crate::gateway::route::CODEX_WIRE_PREFIX.len() + 3 * MAX_MODEL_NAME_LEN {
-        return None;
-    }
-    let model = crate::gateway::route::codex_route_model(trimmed);
-    if model.is_empty()
-        || model.len() > MAX_MODEL_NAME_LEN
-        || model.contains(['\\', '\r', '\n'])
-        || model.chars().any(char::is_control)
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_MODEL_NAME_LEN
+        || trimmed.contains(['\\', '\r', '\n'])
+        || trimmed.chars().any(char::is_control)
         || MODEL_NAME_FORBIDDEN_KEYWORDS
             .iter()
-            .any(|keyword| model.contains(keyword))
+            .any(|keyword| trimmed.contains(keyword))
     {
         return None;
     }
