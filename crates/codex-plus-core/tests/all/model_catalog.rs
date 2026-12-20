@@ -692,6 +692,29 @@ experimental_bearer_token = "relay-key"
 }
 
 #[tokio::test]
+async fn model_list_failure_does_not_expose_upstream_echoes_of_credentials() {
+    let server = spawn_models_server_with_response(403, json!({
+        "error":{"message":"Insufficient account balance for fixture-credential and fixture-secret"}
+    }).to_string());
+    let profile = RelayProfile {
+        id: "catalog-redaction".into(),
+        relay_mode: RelayMode::PureApi,
+        base_url: server.base_url.clone(),
+        api_key: "fixture-credential".into(),
+        custom_headers: vec![codex_plus_core::settings::RelayHeaderKeyValue {
+            key: "X-Private-Key".into(), value: "fixture-secret".into(),
+        }],
+        gateway_proxy: Some("direct".into()),
+        ..Default::default()
+    };
+    let error = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&profile)
+        .await.unwrap_err().to_string();
+    assert!(error.contains("HTTP 403") && error.contains("余额"));
+    assert!(!error.contains("fixture-credential") && !error.contains("fixture-secret"));
+    server.finish();
+}
+
+#[tokio::test]
 async fn model_catalog_parses_gemini_style_model_names() {
     let temp = tempfile::tempdir().unwrap();
     let server = spawn_models_server(json!({

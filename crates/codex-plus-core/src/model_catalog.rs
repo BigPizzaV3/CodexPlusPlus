@@ -1313,16 +1313,31 @@ async fn fetch_models_payload_from_source(
             (models, status, None)
         }
         Ok(Err(error)) => {
-            let (models, status) = failed_source(safe_source, error.to_string());
+            let (models, status) = failed_source(safe_source, error.without_url().to_string());
             (models, status, None)
         }
         Ok(Ok((status_code, body))) => {
-            let (models, status) = interpret_models_response(
+            let (models, mut status) = interpret_models_response(
                 status_code,
                 &body,
                 safe_source,
                 source.protocol,
             );
+            if let Some(message) = status["message"].as_str() {
+                // 有些上游在 401/403 中回显所用的 Key 或私有请求头，不能带到界面或日志里。
+                let mut safe = message.to_owned();
+                for secret in std::iter::once(source.api_key.as_str()).chain(
+                    source.headers.iter()
+                        .filter(|h| crate::gateway::provider_headers::is_secret(&h.key))
+                        .map(|h| h.value.as_str()),
+                ) {
+                    let secret = secret.trim();
+                    if !secret.is_empty() {
+                        safe = safe.replace(secret, "«已脱敏»");
+                    }
+                }
+                status["message"] = json!(crate::config_doctor::redact_secrets(&safe));
+            }
             let payload = if models.is_empty() {
                 None
             } else {
@@ -1343,7 +1358,7 @@ fn interpret_models_response(
     if !(200..300).contains(&status_code) {
         return failed_source(
             safe_source,
-            format!("HTTP {status_code}{}", upstream_error_detail(body)),
+            model_list_error(status_code, body),
         );
     }
     let Some(payload) = payload else {
@@ -1373,6 +1388,21 @@ fn interpret_models_response(
     safe_source["status"] = json!("ok");
     safe_source["models"] = json!(0);
     (Vec::new(), safe_source)
+}
+
+fn model_list_error(status: u16, body: &str) -> String {
+    let detail = upstream_error_detail(body);
+    let normalized = detail.to_ascii_lowercase();
+    let reason = match status {
+        402 | 403 | 429 if ["insufficient account balance", "insufficient balance",
+                            "insufficient_quota", "余额不足", "额度不足"]
+            .iter().any(|s| normalized.contains(s)) =>
+            "上游报告余额或额度不足，请检查该 Key 所属账户的余额和令牌额度。手动添加模型无法解除上游的额度限制。",
+        403 => "上游拒绝读取模型列表，请检查 Key 权限和该接口的访问限制。",
+        404 | 405 => "请核对 Base URL 和模型列表接口。如果上游只提供对话接口，可以手动输入模型名并按回车添加。",
+        _ => return format!("HTTP {status}{detail}"),
+    };
+    format!("HTTP {status}{detail}。{reason}")
 }
 
 fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value) {
@@ -2375,6 +2405,17 @@ mod model_fetch_tests {
             message.contains("Header中未收到Authorization参数"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn model_list_failure_distinguishes_upstream_balance_permission_and_unsupported_endpoint() {
+        let (_, status) = interpret_models_response(403,
+            r#"{"error":{"message":"Insufficient account balance"}}"#, json!({}), None);
+        let message = status["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 403") && message.contains("上游报告余额"));
+        assert!(!model_list_error(403, "not allowed").contains("余额"));
+        assert!(model_list_error(405, "").contains("手动输入模型名"));
+        assert_eq!(model_list_error(429, "rate limited"), "HTTP 429：rate limited");
     }
 
     #[test]

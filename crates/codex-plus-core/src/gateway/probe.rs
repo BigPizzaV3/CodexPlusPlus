@@ -68,6 +68,9 @@ pub struct ProbeResult {
     pub saw_reasoning: bool,
     /// 上游报的思考 token 数；协议里没有这个字段（Anthropic）时为 `None`。
     pub reasoning_tokens: Option<u64>,
+    /// 探测绕过本地冷却。成功后只读本次实际凭据与模型的剩余时间，避免误判为对话已恢复。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_seconds: Option<u64>,
     /// 失败时上游的错误原文或本地错误（截断）。
     pub error: String,
     /// 本次用的 Key 的标识（同供应商详情里 Key 列表的标识）；不用 Key 的供应商为空。
@@ -205,6 +208,11 @@ pub async fn probe_with_options(
         result.ok = false;
         result.category = "timeout".to_string();
         result.error = format!("{} 秒内没有完成，已放弃这次测试", timeout.as_secs());
+    }
+    if result.ok {
+        result.cooldown_seconds = key_pool::expand_keys(&relay).first()
+            .and_then(|selected| key_pool::cooling_remaining(&selected.key, &model, Instant::now()))
+            .map(|remaining| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
     }
     result.total_ms = elapsed_ms(started);
     Ok(result)

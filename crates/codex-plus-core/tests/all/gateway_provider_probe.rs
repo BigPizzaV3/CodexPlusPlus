@@ -230,6 +230,36 @@ async fn success_reports_reply_and_timings_without_touching_routing_state() {
 }
 
 #[tokio::test]
+async fn successful_probe_reports_only_the_tested_key_and_model_cooldown() {
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Gemini Probe Cooldown", base, RelayProtocol::ChatCompletions, &[KEY_A, KEY_B],
+    ));
+    let gateway = gateway(&store);
+    let keys = key_pool::expand_keys(&gateway.provider(&id).unwrap().relay);
+    let key = &keys.iter().find(|item| item.key.key_id == "key-2").unwrap().key;
+    key_pool::record_failure(key, "probe-default",
+        &key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(90)) },
+        Instant::now());
+    let upstream = tokio::spawn(serve(listener, (0..3)
+        .map(|_| reply(200, "text/event-stream", chat_stream("OK"))).collect()));
+    for (key_id, model, cooling) in [
+        ("key-2", "probe-default", true),
+        ("key-1", "probe-default", false),
+        ("key-2", "probe-other", false),
+    ] {
+        let result = probe_provider(&BackendSettings::default(), &gateway, &id, model, Some(key_id))
+            .await.unwrap();
+        assert!(result.ok);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["cooldownSeconds"].as_u64().is_some_and(|secs| secs > 0), cooling);
+    }
+    assert_eq!(upstream.await.unwrap().len(), 3);
+    assert!(key_pool::cooling_remaining(key, "probe-default", Instant::now()).is_some());
+    key_pool::reset(&id);
+}
+
+#[tokio::test]
 async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let (listener, base) = listen().await;
     let (_temp, store, id) = setup(input(
