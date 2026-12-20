@@ -286,7 +286,7 @@ export function RequestRetrySettings({
       <CxCard>
         <CxRow
           detail={retry
-            ? t("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 120 秒后把错误交给 Agent。")
+            ? tf("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 {0} 秒后把错误交给 Agent。", [form.protocolProxyAutoRetryTotalWaitSeconds])
             : t("默认关闭：上游出错时由 Codex 自己重试（request_max_retries / stream_max_retries）或直接报错。")}
           title={t("启用请求避震")}
           tooltip={t("开启后，经本地服务和旧版本地协议代理的请求遇到所选 HTTP 状态码、或 200 之后在流里报过载时，Codex++ 先在本地退避，再对同一个供应商的同一个模型重发；有 Retry-After 时取它和退避间隔里较长的那个。上游明说额度耗尽或登录失效、要求等待超过 30 秒、这个模型或 Key 已在冷却时不重试；聚合里还有别的候选时先换候选，最后一个才在本地退避。这是在 Codex 自己的重试之外又加的一层：重试用尽后 Codex 还会按 request_max_retries / stream_max_retries 再试，两层次数相乘。开启时建议把 Codex 的这两项保持默认或调低。")}
@@ -301,17 +301,17 @@ export function RequestRetrySettings({
                 {[form.protocolProxyAutoRetryMaxAttempts === 0
                   ? t("不限次数")
                   : tf("最多 {0} 次", [form.protocolProxyAutoRetryMaxAttempts]),
-                t("累计等待上限 120 秒"),
+                tf("累计等待上限 {0} 秒", [form.protocolProxyAutoRetryTotalWaitSeconds]),
                 tf("间隔 {0} 秒", [form.protocolProxyAutoRetryIntervalSeconds]),
                 retryModeLabel].join(" · ")}
               </span>
             </summary>
             <CxRow
               detail={form.protocolProxyAutoRetryMaxAttempts === 0
-                ? t("不限制次数；仍受 120 秒累计等待上限、可重试错误分类和取消操作约束。")
+                ? t("不限制次数；仍受累计等待上限、可重试错误分类和取消操作约束。")
                 : t("最多 20 次；次数用尽后把错误交给 Agent。")}
               title={t("最多自动重试次数")}
-              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计退避等待最多 120 秒，之后立即把错误交给 Agent。")}
+              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计退避等待达到下方上限后会停止。")}
             >
               <ClampedUnitNumberInput
                 ariaLabel={t("最多自动重试次数")}
@@ -320,6 +320,20 @@ export function RequestRetrySettings({
                 onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryMaxAttempts: next })}
                 unit={t("次")}
                 value={form.protocolProxyAutoRetryMaxAttempts}
+              />
+            </CxRow>
+            <CxRow
+              detail={t("只累计重试之间的退避等待，不含每次上游请求耗时；达到上限后把错误交给 Agent。范围 1～3600 秒。")}
+              title={t("累计退避等待上限")}
+              tooltip={t("累计计算代理每次重试前的退避等待（包括 Retry-After），不计算请求上游本身的耗时。设置范围为 1～3600 秒。")}
+            >
+              <ClampedUnitNumberInput
+                ariaLabel={t("累计退避等待上限")}
+                max={3600}
+                min={1}
+                onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryTotalWaitSeconds: next })}
+                unit={t("秒")}
+                value={form.protocolProxyAutoRetryTotalWaitSeconds}
               />
             </CxRow>
             <CxRow detail={t("之后按 2 倍指数退避并加入 50%~100% 随机抖动，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>

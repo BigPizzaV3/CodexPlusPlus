@@ -543,8 +543,6 @@ const UPSTREAM_STALE_CONNECTION_RETRY_WINDOW: Duration = Duration::from_secs(1);
 const PROXY_AUTO_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// 即使用户把间隔设成 0 秒，也给一个短地板值，避免容量错误被打成热循环。
 const PROXY_AUTO_RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
-/// 自动重试的固定累计等待上限：次数可设为无限，但单个请求不会无限期占住客户端。
-const PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET: Duration = Duration::from_secs(120);
 
 /// HTTP 错误重试前预读错误体的上限：用来认出额度耗尽 / 登录失效并记请求日志；
 /// 不重试时连同原响应头原样交回。
@@ -560,6 +558,7 @@ struct ProxyAutoRetry {
     next_delay: Duration,
     retry_index: u32,
     waited: Duration,
+    total_wait_budget: Duration,
     status_codes: Vec<u16>,
     /// 网关候选的 Key 与发往上游的模型（冷却表的键）；直连经本地代理时为 None。
     gateway_key: Option<(crate::gateway::key_pool::KeyRef, String)>,
@@ -574,11 +573,17 @@ impl ProxyAutoRetry {
             .then_some(settings.protocol_proxy_auto_retry_max_attempts);
         let base = Duration::from_secs(settings.protocol_proxy_auto_retry_interval_seconds)
             .max(PROXY_AUTO_RETRY_MIN_DELAY);
+        let total_wait_budget = Duration::from_secs(
+            crate::settings::clamp_protocol_proxy_auto_retry_total_wait_seconds(
+                settings.protocol_proxy_auto_retry_total_wait_seconds,
+            ),
+        );
         Some(Self {
             remaining: attempts,
             next_delay: base,
             retry_index: 0,
             waited: Duration::ZERO,
+            total_wait_budget,
             status_codes: settings.protocol_proxy_auto_retry_status_codes.clone(),
             gateway_key: None,
         })
@@ -588,8 +593,7 @@ impl ProxyAutoRetry {
     /// 避免次数不限但累计预算耗尽后还继续等待提交窗口或吞读错误响应体。
     fn has_budget(&self) -> bool {
         self.remaining != Some(0)
-            && PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET.saturating_sub(self.waited)
-                >= PROXY_AUTO_RETRY_MIN_DELAY
+            && self.total_wait_budget.saturating_sub(self.waited) >= PROXY_AUTO_RETRY_MIN_DELAY
     }
 
     fn retries_status(&self, status_code: u16) -> bool {
@@ -616,7 +620,7 @@ impl ProxyAutoRetry {
         let delay = retry_after
             .map_or(backoff, |after| after.max(backoff))
             .clamp(PROXY_AUTO_RETRY_MIN_DELAY, PROXY_AUTO_RETRY_MAX_DELAY);
-        if self.waited.saturating_add(delay) > PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET {
+        if self.waited.saturating_add(delay) > self.total_wait_budget {
             return None;
         }
         if let Some(remaining) = self.remaining.as_mut() {
@@ -18678,7 +18682,7 @@ mod proxy_auto_retry_tests {
         let state = ProxyAutoRetry::from_settings(&enabled_settings()).expect("打开后生效");
         assert_eq!(state.remaining, Some(5));
         assert_eq!(state.next_delay, Duration::from_secs(2));
-        assert_eq!(PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET, Duration::from_secs(120));
+        assert_eq!(state.total_wait_budget, Duration::from_secs(120));
         assert!(state.gateway_key.is_none());
     }
 
@@ -18707,7 +18711,7 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
-    fn unlimited_retry_count_is_still_backed_off_and_cannot_exceed_fixed_wait_budget() {
+    fn unlimited_retry_count_is_still_backed_off_and_cannot_exceed_configured_wait_budget() {
         let mut settings = enabled_settings();
         settings.protocol_proxy_auto_retry_max_attempts = 0;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
@@ -18716,7 +18720,25 @@ mod proxy_auto_retry_tests {
         }
         assert_eq!(state.remaining, None);
         assert_eq!(state.retry_index, 4);
-        assert_eq!(state.waited, PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET);
+        assert_eq!(state.waited, state.total_wait_budget);
+        assert!(!state.has_budget());
+        assert_eq!(state.schedule(None), None);
+    }
+
+    #[test]
+    fn configured_wait_budget_controls_total_retry_delay() {
+        let mut settings = enabled_settings();
+        settings.protocol_proxy_auto_retry_max_attempts = 0;
+        settings.protocol_proxy_auto_retry_total_wait_seconds = 240;
+        let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
+
+        for _ in 0..8 {
+            assert_eq!(
+                state.schedule(Some(Duration::from_secs(30))),
+                Some(Duration::from_secs(30))
+            );
+        }
+        assert_eq!(state.waited, Duration::from_secs(240));
         assert!(!state.has_budget());
         assert_eq!(state.schedule(None), None);
     }
@@ -18842,7 +18864,8 @@ mod proxy_auto_retry_tests {
 
         settings.protocol_proxy_auto_retry_max_attempts = 0;
         let mut unlimited = ProxyAutoRetry::from_settings(&settings).unwrap();
-        unlimited.waited = PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET
+        unlimited.waited = unlimited
+            .total_wait_budget
             .saturating_sub(PROXY_AUTO_RETRY_MIN_DELAY)
             .saturating_add(Duration::from_nanos(1));
         assert!(!unlimited.has_budget(), "剩余预算不足以进行最短退避时应视为耗尽");
