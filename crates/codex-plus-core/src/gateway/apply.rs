@@ -542,8 +542,8 @@ fn codex_gateway_model_catalog_for_identity(
     let use_review_route = !signed_in && !binding.auto_review_model.trim().is_empty();
     let model_metadata =
         codex_model_metadata(gateway, binding, &logical_model_list, use_review_route);
-    let model_auto_compact = codex_model_auto_compact(gateway, binding, &logical_model_list);
-    let model_list = codex_transport_model_list(&logical_model_list);
+    let (model_list, model_auto_compact) =
+        codex_transport_model_limits(gateway, binding, &logical_model_list);
     CodexGatewayModelCatalog {
         model_list,
         model_metadata,
@@ -551,56 +551,60 @@ fn codex_gateway_model_catalog_for_identity(
     }
 }
 
-/// 将 Codex 网关逻辑模型列表（可带 `[window]` 后缀）逐行转换为请求头安全的纯 ASCII 传输标识（#3830）。
-fn codex_transport_model_list(logical_model_list: &str) -> String {
-    logical_model_list
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let (model, window) = crate::model_suffix::parse_model_suffix(trimmed);
-            if model.is_empty() {
-                return None;
-            }
-            let transport = route::codex_transport_model(&model);
-            Some(match window {
-                Some(window) => format!("{transport}[{window}]"),
-                None => transport,
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Codex 模型列表里每项的自动压缩百分比（#3100），键是 Codex 看到的模型名（含 `<供应商 id>/`、
-/// `group/` 前缀）。百分比保留两位小数，写成直连模式认的 `"85%"` 文本；换算不出合法值的跳过，
-/// 不让一项写坏的设置拦住整份配置。没有任何一项时返回空串，生成的目录与没有这项设置时一致。
-fn codex_model_auto_compact(
+/// 先按逻辑名解析成员，再用同一个传输名写窗口和压缩阈值（含中文供应商别名）。
+/// 档位只影响生成的目录，不改供应商原有的按模型配置。
+fn codex_transport_model_limits(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
-    model_list: &str,
-) -> String {
-    let mut map = BTreeMap::new();
-    for line in model_list.lines() {
-        let (model, _) = crate::model_suffix::parse_model_suffix(line);
+    logical_model_list: &str,
+) -> (String, String) {
+    let preset = match binding.extra.get("officialContextPreset").and_then(Value::as_u64) {
+        Some(240_000) => Some((272_000, "88.235294%")),
+        Some(500_000) => Some((500_000, "90%")),
+        Some(1_100_000) => Some((1_100_000, "90%")),
+        _ => None,
+    };
+    let mut models = Vec::new();
+    let mut limits = BTreeMap::new();
+    for line in logical_model_list.lines() {
+        let (model, window) = crate::model_suffix::parse_model_suffix(line);
+        if model.is_empty() {
+            continue;
+        }
         let transport = route::codex_transport_model(&model);
-        if model.is_empty() || map.contains_key(&transport) {
-            continue;
-        }
-        let Some(percent) = route::model_entry_auto_compact(gateway, binding, &model) else {
-            continue;
+        let selected = preset.filter(|_| {
+            !model.starts_with("group/")
+                && model.rsplit('/').next().is_some_and(|name| name.starts_with("gpt-"))
+                && route::model_entry_members(gateway, binding, &model)
+                    .iter()
+                    .any(|(relay, _)| crate::official_login::is_official_login_profile(relay)
+                        || crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("chatgpt"))
+        });
+        let window = if let Some((window, percent)) = selected {
+            limits.insert(transport.clone(), percent.to_owned());
+            Some(window)
+        } else {
+            if !limits.contains_key(&transport)
+                && let Some(percent) = route::model_entry_auto_compact(gateway, binding, &model)
+            {
+                let token = format!("{}%", (percent * 100.0).round() / 100.0);
+                if crate::model_suffix::parse_compact_percent(&token).is_some() {
+                    limits.insert(transport.clone(), token);
+                }
+            }
+            window
         };
-        let token = format!("{}%", (percent * 100.0).round() / 100.0);
-        if crate::model_suffix::parse_compact_percent(&token).is_some() {
-            map.insert(transport, token);
-        }
+        models.push(match window {
+            Some(window) => format!("{transport}[{window}]"),
+            None => transport,
+        });
     }
-    if map.is_empty() {
-        return String::new();
-    }
-    serde_json::to_string(&map).unwrap_or_default()
+    let compact = if limits.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&limits).unwrap_or_default()
+    };
+    (models.join("\n"), compact)
 }
 
 /// 没登录 ChatGPT 时的托管供应商：显式写 `requires_openai_auth = false`，与直连模式手加的
@@ -6485,6 +6489,70 @@ mod tests {
         assert!(catalog(&binding, true)["gpt-6.3-astra"][key].is_null());
         binding.auto_review_model = "  ".into();
         assert!(catalog(&binding, false)["gpt-6.3-astra"][key].is_null());
+    }
+
+    #[test]
+    fn official_context_preset_updates_window_and_compaction_and_can_reset() {
+        let slug = "gpt-6.2-astra";
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "official".into(),
+                    relay_mode: RelayMode::Official,
+                    protocol: RelayProtocol::Responses,
+                    auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","account_id":"fixture"}}"#.into(),
+                    model: slug.into(),
+                    model_list: slug.into(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let mut binding = AgentBinding { model: slug.into(), ..AgentBinding::default() };
+        let baseline = codex_gateway_model_catalog(&gateway, &binding);
+        for (preset, window, compact) in [
+            (240_000, 272_000, "88.235294%"),
+            (500_000, 500_000, "90%"),
+            (1_100_000, 1_100_000, "90%"),
+        ] {
+            binding.extra.insert("officialContextPreset".into(), json!(preset));
+            let catalog = codex_gateway_model_catalog(&gateway, &binding);
+            assert!(catalog.model_list.lines().any(|entry| entry == format!("{slug}[{window}]")));
+            let compact_map: Value = serde_json::from_str(&catalog.model_auto_compact).unwrap();
+            assert_eq!(compact_map[slug], compact);
+        }
+        binding.extra.remove("officialContextPreset");
+        let restored = codex_gateway_model_catalog(&gateway, &binding);
+        assert_eq!(restored.model_list, baseline.model_list);
+        assert_eq!(restored.model_auto_compact, baseline.model_auto_compact);
+        assert_eq!(restored.model_metadata, baseline.model_metadata);
+
+        // 中文供应商的压缩映射与目录必须使用同一个传输名，指定中转不跟随档位。
+        gateway.providers[0].relay.id = "订阅".into();
+        let mut api = gateway.providers[0].clone();
+        api.relay.id = "api".into();
+        api.relay.relay_mode = RelayMode::PureApi;
+        api.relay.auth_contents.clear();
+        api.context_window = Some(128_000);
+        gateway.providers.push(api);
+        binding.auto_review_model = slug.into();
+        let before = codex_gateway_model_catalog(&gateway, &binding);
+        binding.extra.insert("officialContextPreset".into(), json!(500_000));
+        let catalog = codex_gateway_model_catalog(&gateway, &binding);
+        let alias = route::codex_transport_model(&format!("订阅/{slug}"));
+        assert!(catalog.model_list.lines().any(|line| line == format!("{alias}[500000]")), "{}", catalog.model_list);
+        assert!(catalog.model_list.lines().any(|line| line == format!("api/{slug}[128000]")));
+        let limits: Value = serde_json::from_str(&catalog.model_auto_compact).unwrap();
+        assert_eq!(limits[&alias], "90%");
+        assert_eq!(limits[slug], "90%");
+        assert!(limits[format!("api/{slug}")].is_null());
+        assert_eq!(catalog.model_metadata, before.model_metadata);
+        let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(metadata[&alias]["auto_review_model_override"], "codex-auto-review");
+        let signed = codex_gateway_model_catalog_for_identity(&gateway, &binding, true);
+        let metadata: Value = serde_json::from_str(&signed.model_metadata).unwrap();
+        assert!(metadata[&alias]["auto_review_model_override"].is_null());
     }
 
     #[test]

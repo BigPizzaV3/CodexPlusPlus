@@ -27,6 +27,7 @@ export type MemoryTarget =
 
 export type AgentBinding = {
   enabled: boolean;
+  officialContextPreset?: number;
   model: string;
   defaultModelSelection?: DefaultModelSelection | null;
   extraModels: string[];
