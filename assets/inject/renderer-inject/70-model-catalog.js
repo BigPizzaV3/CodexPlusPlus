@@ -1399,7 +1399,7 @@
           { threadId, includeTurns: false },
           codexManagedSessionRecoveryOptions(),
         );
-        if (read?.thread?.status?.type !== "notLoaded") return params;
+        if (read?.thread?.status?.type !== "notLoaded" || read?.thread?.ephemeral === true) return params;
         // 切走后原生线程可能已经卸载，旧签名不能代表本次打开的配置。
         window.__codexPlusThreadContexts?.delete(threadId);
         const modelHint = String(params?.model || read?.thread?.model || "").trim();
@@ -1420,6 +1420,68 @@
       }
     }
     return params;
+  }
+
+  // #3837：Codex 26.1201+ 打开已有会话经 capnweb RPC 走 resumeConversation（外层参数不透传 config），
+  // 若不提前以带 context.config + thread_unload_delay_secs: 0 的冷 thread/resume 加载，首轮发送时
+  // refreshCodexThreadModelBeforeTurn 会被迫 thread/unsubscribe 并等待 60 秒空闲卸载。
+  async function preloadCodexThreadColdContext(params, hostId, originalSendRequest) {
+    if (hostId !== "local" || !codexPerModelContextEnabled()
+        || typeof originalSendRequest !== "function"
+        || params?.excludeTurns || params?.config?.model_context_window) return false;
+    const { threadId } = codexThreadModelRequestState("thread/resume", params);
+    if (!threadId) return false;
+    try {
+      const recoveryOptions = codexManagedSessionRecoveryOptions();
+      const read = await originalSendRequest(
+        "thread/read",
+        { threadId, includeTurns: false },
+        recoveryOptions,
+      );
+      if (read?.thread?.status?.type !== "notLoaded" || read?.thread?.ephemeral === true) return false;
+      const managed = typeof codexManagedSessionConnection === "function" && !!codexManagedSessionConnection();
+      const providerSyncEnabled = typeof codexPlusBackendSettings !== "undefined"
+        && !!codexPlusBackendSettings.providerSyncEnabled;
+      const targetProvider = typeof codexRemoteSessionTargetProvider === "function"
+        ? codexRemoteSessionTargetProvider() : "";
+      const sourceProvider = String(read?.thread?.modelProvider || "").trim();
+      // 未开供应商同步且线程归属其他供应商时，不越过原生 modelProviderMismatch 提示强行加载。
+      if (!providerSyncEnabled && !managed && targetProvider && sourceProvider && sourceProvider !== targetProvider) {
+        return false;
+      }
+      window.__codexPlusThreadContexts?.delete(threadId);
+      const modelHint = String(params?.model || read?.thread?.model || "").trim();
+      const context = await codexThreadRuntimeContext(
+        modelHint ? { ...params, threadId, model: modelHint } : { ...params, threadId },
+        true,
+      );
+      if (!context) return false;
+      // 不注入 model / modelProvider（受管聚合连接除外），保留 rollout 持久化模型与推理设置。
+      let resumeParams = {
+        threadId,
+        excludeTurns: true,
+        config: codexThreadContextConfig(params?.config, context),
+      };
+      if (managed && typeof applyCodexManagedSessionConnection === "function") {
+        resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, hostId);
+      }
+      codexColdResumeContexts.set(resumeParams, {
+        threadId,
+        model: context.model,
+        signature: context.signature,
+      });
+      const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
+      noteCodexThreadRuntimeContext("thread/resume", resumeParams, resumed, hostId);
+      return true;
+    } catch (error) {
+      if (typeof sendCodexPlusDiagnostic === "function") {
+        sendCodexPlusDiagnostic("thread_cold_context_preload_failed", {
+          threadId,
+          errorMessage: String(error?.message || error),
+        });
+      }
+      return false;
+    }
   }
 
   function noteCodexThreadRuntimeContext(method, params, result, hostId) {

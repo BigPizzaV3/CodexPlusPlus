@@ -527,6 +527,24 @@
         signal?.throwIfAborted();
         let resumeParams = codexThreadProviderResumeParams(threadId, targetProvider, params, current.thread);
         if (managed) resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, hostId);
+        let appliedContext = null;
+        if (typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled()
+            && typeof codexThreadRuntimeContext === "function" && typeof codexThreadContextConfig === "function") {
+          try {
+            const modelHint = String(resumeParams.model || current.thread?.model || "").trim();
+            appliedContext = await codexThreadRuntimeContext(
+              modelHint ? { ...resumeParams, threadId, model: modelHint } : { ...resumeParams, threadId },
+              true,
+            );
+            signal?.throwIfAborted();
+            if (appliedContext) {
+              resumeParams = { ...resumeParams, config: codexThreadContextConfig(resumeParams.config, appliedContext) };
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            appliedContext = null;
+          }
+        }
         state.resuming = ++codexThreadProviderResumeSequence;
         try {
           const resumed = await sendRequest("thread/resume", resumeParams,
@@ -536,6 +554,14 @@
           if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
           state.client = client;
           state.preparedProvider = targetProvider;
+          if (appliedContext) {
+            const actualModel = String(resumed?.model || resumed?.thread?.model || "").trim();
+            if (!actualModel || actualModel === appliedContext.model) {
+              const contexts = window.__codexPlusThreadContexts ||= new Map();
+              contexts.set(threadId, appliedContext.signature);
+              if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+            }
+          }
         } finally {
           state.resuming = null;
         }
@@ -735,6 +761,24 @@
             model: settings?.model ?? params.model ?? read.thread.model ?? null,
             config: effort === null ? {} : { model_reasoning_effort: effort },
           };
+          let appliedContext = null;
+          if (typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled()
+              && typeof codexThreadRuntimeContext === "function" && typeof codexThreadContextConfig === "function") {
+            try {
+              const modelHint = String(resumeParams.model || read.thread?.model || "").trim();
+              appliedContext = await codexThreadRuntimeContext(
+                modelHint ? { ...resumeParams, threadId, model: modelHint } : { ...resumeParams, threadId },
+                true,
+              );
+              signal.throwIfAborted();
+              if (appliedContext) {
+                resumeParams.config = codexThreadContextConfig(resumeParams.config, appliedContext);
+              }
+            } catch (error) {
+              signal.throwIfAborted();
+              appliedContext = null;
+            }
+          }
           let unloaded = read.thread.status.type === "notLoaded";
           let resumed;
           if (client && !unloaded) {
@@ -787,6 +831,14 @@
             signal.throwIfAborted();
           }
           if (resumed.modelProvider !== provider) throw new Error("会话尚未切换到目标供应商，请重试");
+          if (appliedContext) {
+            const actualModel = String(resumed?.model || resumed?.thread?.model || "").trim();
+            if (!actualModel || actualModel === appliedContext.model) {
+              const contexts = window.__codexPlusThreadContexts ||= new Map();
+              contexts.set(threadId, appliedContext.signature);
+              if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+            }
+          }
           if (effort === null) {
             const collaborationMode = params.collaborationMode?.mode
               ? params.collaborationMode : resumed.collaborationMode;
