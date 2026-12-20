@@ -4975,6 +4975,137 @@ pub(crate) fn managed_catalog_pointer(home: &Path, relative: &str, config: &str)
         .context("解析受管模型 catalog 绝对路径失败")?.to_string_lossy().to_string())
 }
 
+/// 只接受当前 Codex 主目录内的普通文件。校验路径不等于确认它属于当前供应商。
+fn local_catalog_relative(home: &Path, raw_path: &str) -> anyhow::Result<Option<PathBuf>> {
+    let path = Path::new(raw_path);
+    let absolute_home = std::path::absolute(home)?;
+    let relative = if path.is_absolute() {
+        let Ok(relative) = path.strip_prefix(&absolute_home) else { return Ok(None); };
+        relative
+    } else { path };
+    // 旧产物只有 model-catalogs/<id>.json 两层。拒绝 ..、嵌套目录与其它前缀，
+    // 不使用 apply 时用于识别旧管理器目录的宽松启发式。
+    let mut components = relative
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir);
+    let Some(std::path::Component::Normal(root)) = components.next() else {
+        return Ok(None);
+    };
+    let Some(std::path::Component::Normal(filename)) = components.next() else {
+        return Ok(None);
+    };
+    if root != "model-catalogs"
+        || Path::new(filename).extension() != Some(std::ffi::OsStr::new("json"))
+        || components.next().is_some()
+    {
+        return Ok(None);
+    }
+    let catalog_dir = home.join(root);
+    let catalog_path = catalog_dir.join(filename);
+    // 软链或目录联接可能把看似受管的路径指到用户外部目录；保守地保持原状。
+    for (candidate, expect_directory) in [(&catalog_dir, true), (&catalog_path, false)] {
+        let metadata = match std::fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("检查受管模型 catalog 路径失败"),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+                return Ok(None);
+            }
+        }
+        if metadata.file_type().is_symlink()
+            || (expect_directory && !metadata.is_dir())
+            || (!expect_directory && !metadata.is_file())
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Path::new(root).join(filename)))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogReleasePreview {
+    pub file: String,
+    pub revision: String,
+}
+
+/// 停止接管后可单独注释掉当前供应商的受管目录指针。未提供预览版本时绝不写入。
+/// 不接收前端给的路径、配置或供应商。保留原文件、用户指定的模型与所有其他字节。
+pub fn release_managed_catalog_in_home(
+    home: &Path,
+    settings: &BackendSettings,
+    expected_revision: Option<&str>,
+) -> anyhow::Result<Option<CatalogReleasePreview>> {
+    let id = settings.active_relay_id.as_str();
+    if settings.relay_profiles_enabled
+        || id.is_empty()
+        || id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        || !settings.relay_profiles.iter().any(|profile| profile.id == id)
+    {
+        return Ok(None);
+    }
+    let path = home.join("config.toml");
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => anyhow::bail!("无法检查 Codex 配置文件。"),
+    }
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|_| anyhow::anyhow!("无法读取 Codex 配置文件。"))?;
+    let doc = toml_edit::ImDocument::parse(contents.as_str())
+        .map_err(|_| anyhow::anyhow!("无法解析 Codex 配置，未修改模型目录。"))?;
+    let key = "model_catalog_json";
+    let Some(item) = doc.get(key) else { return Ok(None) };
+    let Some(raw_path) = item.as_str() else { return Ok(None) };
+    let Some(relative) = local_catalog_relative(home, raw_path)? else { return Ok(None) };
+    let Some(file) = relative.file_name().and_then(|file| file.to_str()) else { return Ok(None) };
+    let stem = sanitize_catalog_filename(id);
+    let migrated = file.strip_prefix(&format!("{stem}-context-"))
+        .and_then(|tail| tail.strip_suffix(".json"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    if file != format!("{stem}.json") && migrated.is_none() {
+        return Ok(None);
+    }
+    let catalog = std::fs::read(home.join(&relative))
+        .map_err(|_| anyhow::anyhow!("无法读取供应商模型目录。"))?;
+    let digest = format!("{:x}", sha2::Sha256::digest(&catalog));
+    if migrated.is_some_and(|saved| saved != digest)
+        || !serde_json::from_slice::<Value>(&catalog).is_ok_and(|doc| doc["models"].is_array())
+    {
+        return Ok(None);
+    }
+    let Some(start) = doc.as_table().key(key).and_then(|key| key.span()).map(|span| span.start)
+    else { return Ok(None) };
+    let Some(end) = item.span().map(|span| span.end) else { return Ok(None) };
+    // 只注释单行键，保留 CRLF、注释、顺序、用户的 model 和嵌套同名字段。
+    if contents[start..end].contains(['\r', '\n']) {
+        return Ok(None);
+    }
+    let revision = format!("{:x}", sha2::Sha256::new()
+        .chain_update(id).chain_update([0]).chain_update(&contents).chain_update(digest).finalize());
+    let preview = CatalogReleasePreview { file: file.to_string(), revision };
+    if let Some(expected) = expected_revision {
+        anyhow::ensure!(
+            expected == preview.revision
+                && std::fs::read(&path).is_ok_and(|live| live == contents.as_bytes()),
+            "配置或目录已变更，请重新预览。"
+        );
+        let mut next = contents.clone();
+        next.insert_str(start, "# ");
+        anyhow::ensure!(
+            toml_edit::ImDocument::parse(next.as_str()).is_ok_and(|updated| !updated.contains_key(key)),
+            "无法安全注释目录指针，未修改配置。"
+        );
+        crate::settings::atomic_write(&path, next.as_bytes())
+            .map_err(|_| anyhow::anyhow!("无法保存 Codex 配置文件。"))?;
+    }
+    Ok(Some(preview))
+}
+
 /// 只迁移当前 home 内的受管目录，不重放供应商配置或改写用户外部目录。
 /// 原生 Windows 需要绝对路径（#2529），WSL 则保留共享 home 下的相对路径（#2591）。
 /// 升级时另发一份无固定窗口上限的目录，让随后启动的进程支持上下文热更新。
@@ -5002,45 +5133,11 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
     let Some(raw_path) = doc.get("model_catalog_json").and_then(Item::as_str) else {
         return Ok(false);
     };
-    let path = Path::new(raw_path);
-    let absolute_home = std::path::absolute(home)?;
-    let relative = if path.is_absolute() {
-        let Ok(relative) = path.strip_prefix(&absolute_home) else { return Ok(false); };
-        relative
-    } else { path };
-    // 旧产物只有 model-catalogs/<id>.json 两层。拒绝 ..、嵌套目录与其它前缀，
-    // 不使用 apply 时用于识别旧管理器目录的宽松启发式。
-    let mut components = relative
-        .components()
-        .filter(|component| *component != std::path::Component::CurDir);
-    let Some(std::path::Component::Normal(root)) = components.next() else {
+    let Some(relative) = local_catalog_relative(home, raw_path)? else {
         return Ok(false);
     };
-    let Some(std::path::Component::Normal(filename)) = components.next() else {
-        return Ok(false);
-    };
-    if root != "model-catalogs"
-        || Path::new(filename).extension() != Some(std::ffi::OsStr::new("json"))
-        || components.next().is_some()
-    {
-        return Ok(false);
-    }
-    let catalog_dir = home.join(root);
-    let catalog_path = catalog_dir.join(filename);
-    // 软链或目录联接可能把看似受管的路径指到用户外部目录；保守地保持原状。
-    for (candidate, expect_directory) in [(&catalog_dir, true), (&catalog_path, false)] {
-        let metadata = match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error).context("检查受管模型 catalog 路径失败"),
-        };
-        if metadata.file_type().is_symlink()
-            || (expect_directory && !metadata.is_dir())
-            || (!expect_directory && !metadata.is_file())
-        {
-            return Ok(false);
-        }
-    }
+    let catalog_path = home.join(&relative);
+    let filename = relative.file_name().expect("已验证两级相对路径");
     // 旧版可能只因导入的默认模型命中内置模板就生成了一份静态目录（#3734）。
     // 只解除当前纯官方账号自己的指针，保留文件、外部目录和显式覆写。
     let profile = settings.active_relay_profile();
@@ -5085,7 +5182,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
         }
         migrated
     } else {
-        relative.to_path_buf()
+        relative
     };
     let pointer = managed_catalog_pointer(home, &relative.to_string_lossy(), &contents)?;
     if raw_path == pointer { return Ok(false); }

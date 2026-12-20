@@ -10697,6 +10697,29 @@ pub fn load_relay_proxy(profile_id: String) -> CommandResult<Value> {
     )
 }
 
+/// 仅供管理器的自管模式使用。与手动切换共用锁，确认时重读设置与文件。
+#[tauri::command]
+pub async fn release_codex_model_catalog(revision: Option<String>) -> CommandResult<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let run = || -> anyhow::Result<_> {
+            let _guard = relay_switch_mutex().lock()
+                .map_err(|_| anyhow::anyhow!("供应商切换锁已损坏，请重启管理器后再试。"))?;
+            let settings = SettingsStore::default().load()
+                .map_err(|_| anyhow::anyhow!("无法读取供应商配置。"))?;
+            codex_plus_core::relay_config::release_managed_catalog_in_home(
+                &codex_plus_core::relay_config::default_codex_home_dir(),
+                &settings,
+                revision.as_deref(),
+            )
+        };
+        match run() {
+            Ok(None) if revision.is_some() => failed("配置或目录已变更，请重新预览。", json!({})),
+            Ok(preview) => ok("", json!({ "preview": preview })),
+            Err(error) => failed(&error.to_string(), json!({})),
+        }
+    }).await.unwrap_or_else(|_| failed("无法检查 Codex 配置文件。", json!({})))
+}
+
 /// 一次读出多个供应商的独立代理（「Codex 连接 → 高级」里的供应商列表用），不再每个供应商单独请求一次。
 #[tauri::command]
 pub fn load_relay_proxies(profile_ids: Vec<String>) -> CommandResult<Value> {

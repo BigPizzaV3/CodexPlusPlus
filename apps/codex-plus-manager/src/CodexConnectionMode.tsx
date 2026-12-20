@@ -185,6 +185,7 @@ export function CodexProviderList({
   onFormChange,
   onEditLinked,
   onSwitchProfile,
+  onDisconnectGateway,
   onSwitchChatgptDirect,
   onAdd,
   onShowOtherAgents,
@@ -212,6 +213,7 @@ export function CodexProviderList({
   onFormChange: (next: BackendSettings) => Promise<unknown> | void;
   /** 打开 Codex 直连供应商编辑页。 */
   onEditLinked: (relayId: string) => boolean;
+  onDisconnectGateway?: () => void;
   /** 直连模式下选择使用某家直连供应商。 */
   onSwitchProfile: (profileId: string) => void;
   /** 直连模式下选择使用某个 ChatGPT 账号（写入登录态 + 切到官方直连）。 */
@@ -608,7 +610,13 @@ export function CodexProviderList({
         </Suspense>
       ) : null}
       {takenOverByGateway && mode === "direct" ? (
-        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
+        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info">
+          {onDisconnectGateway ? (
+            <button className="cx-secondary" disabled={switching || busy !== null} onClick={() => onDisconnectGateway()} type="button">
+              {t("预览断开并还原")}
+            </button>
+          ) : null}
+        </CxBanner>
       ) : null}
       {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
         <CxCard>

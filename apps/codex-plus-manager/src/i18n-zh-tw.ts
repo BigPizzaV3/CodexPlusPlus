@@ -8,6 +8,25 @@
 
 // Plain strings: t("中文") -> TW_PLAIN["中文"].
 export const TW_PLAIN: Record<string, string> = {
+  "自行管理 Codex 配置": "自行管理 Codex 設定",
+  "检查模型目录": "檢查模型目錄",
+  "注释目录指针": "註解目錄指標",
+  "已注释目录指针。重启 Codex 后生效，取消该行注释可恢复。": "已註解目錄指標。重新啟動 Codex 後生效，取消該行註解可還原。",
+  "没有找到当前供应商可解除的受管目录。外部目录和手写配置保持原样。": "沒有找到目前供應商可解除的受管目錄。外部目錄與手寫設定保持原樣。",
+  "保留当前配置并关闭供应商配置切换。已经写入的地址和模型目录不会自动还原，依赖本地转发的连接仍需运行 Codex++。关闭后可单独检查并解除受管模型目录。": "保留目前設定並關閉供應商設定切換。已寫入的位址和模型目錄不會自動還原，依賴本機轉送的連線仍需執行 Codex++。關閉後可單獨檢查並解除受管模型目錄。",
+  "关闭配置切换": "關閉設定切換",
+  "已停止自动切换供应商。当前配置仍保留，若模型列表受限，可检查本机受管目录。": "已停止自動切換供應商。目前設定仍保留，若模型清單受限，可檢查本機受管目錄。",
+  "预览断开并还原": "預覽中斷連線並還原",
+  "先预览并还原接入前的直连配置，再关闭供应商配置切换。": "先預覽並還原接入前的直連設定，再關閉供應商設定切換。",
+  "关闭后不再自动改写供应商和模型目录，保留现有文件。需要恢复原生模型列表时，可在页顶检查受管目录。": "關閉後不再自動改寫供應商和模型目錄，保留現有檔案。需要還原原生模型清單時，可在頁首檢查受管目錄。",
+  "无法检查 Codex 配置文件。": "無法檢查 Codex 設定檔。",
+  "无法读取 Codex 配置文件。": "無法讀取 Codex 設定檔。",
+  "无法解析 Codex 配置，未修改模型目录。": "無法解析 Codex 設定，未修改模型目錄。",
+  "无法读取供应商模型目录。": "無法讀取供應商模型目錄。",
+  "配置或目录已变更，请重新预览。": "設定或目錄已變更，請重新預覽。",
+  "无法安全注释目录指针，未修改配置。": "無法安全註解目錄指標，未修改設定。",
+  "无法保存 Codex 配置文件。": "無法儲存 Codex 設定檔。",
+  "无法读取供应商配置。": "無法讀取供應商設定。",
   "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "在本機 Copilot 框架的 Chat 中選 codexplus 群組（需 VS Code 1.122+）。沒出現時執行 Developer: Reload Window。Claude 和 Codex 框架需各自設定模型與登入。",
   "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "在本機 Copilot 框架的 Chat 中選 codexplus 群組。沒出現時執行 Developer: Reload Window。Claude 和 Codex 框架需各自設定模型與登入。",
   "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。": "重新啟動 WorkBuddy 後選擇 Codex++ 模型。接入只讓 WorkBuddy 呼叫本機服務，其他 Agent 不會取得它的內建額度。",
@@ -6164,6 +6183,7 @@ export const TW_PLAIN: Record<string, string> = {
 
 // Interpolated templates: tf("…{0}…", args) -> TW_TEMPLATE[key].
 export const TW_TEMPLATE: Record<string, string> = {
+  "当前模型列表来自 model-catalogs/{0}。只在 config.toml 中注释掉这一行 model_catalog_json，保留目录文件、当前模型和登录信息。重启 Codex 后按供应商原有方式加载模型。": "目前模型清單來自 model-catalogs/{0}。僅在 config.toml 中註解這一行 model_catalog_json，保留目錄檔案、目前模型和登入資訊。重新啟動 Codex 後依供應商原有方式載入模型。",
   "请检查第 {0} 行。每行只填一个 https://chatgpt.com/c/ 链接，不含查询参数或片段。": "請檢查第 {0} 行。每行只填一個 https://chatgpt.com/c/ 連結，不含查詢參數或片段。",
   "新增 {0} 条会话，补全 {1} 个缺失标题。": "新增 {0} 筆對話，補上 {1} 個缺少的標題。",
   "{0} 的预计订阅顺序为 {1}": "{0} 的預計訂閱順序為 {1}",

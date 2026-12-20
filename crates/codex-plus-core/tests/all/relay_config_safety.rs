@@ -80,6 +80,100 @@ fn disabled_supplier_management_never_repairs_or_routes_live_config() {
 }
 
 #[test]
+fn self_managed_catalog_release_preserves_everything_except_the_explicit_pointer() {
+    use codex_plus_core::relay_config::release_managed_catalog_in_home as release;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("config.toml");
+    let catalog = home.join("model-catalogs/user.json");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    let data = r#"{"models":[{"slug":"custom-model"}]}"#;
+    std::fs::write(&catalog, data).unwrap();
+    let profile = api("user", "https://custom.example/v1", "fixture-user");
+    write_live(home, &profile);
+    let mut settings = BackendSettings {
+        relay_profiles_enabled: false,
+        active_relay_id: profile.id.clone(),
+        relay_profiles: vec![profile.clone()],
+        ..BackendSettings::default()
+    };
+    let initial = concat!(
+        "# keep my model\r\nmodel = 'gpt-6.3'\r\n",
+        "  'model_catalog_json' = 'model-catalogs/user.json' # catalog\r\n",
+        "[profiles.work]\r\nmodel_catalog_json = 'keep.json'\r\n",
+    );
+    std::fs::write(&config, initial).unwrap();
+    let preview = release(home, &settings, None).unwrap().unwrap();
+    assert_eq!(preview.file, "user.json");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), initial);
+    let apply = |settings: &BackendSettings| release(home, settings, Some(&preview.revision));
+    settings.relay_profiles_enabled = true;
+    assert!(apply(&settings).unwrap().is_none());
+    settings.relay_profiles_enabled = false;
+    std::fs::write(&config, format!("# edited\n{initial}")).unwrap();
+    assert!(apply(&settings).is_err());
+    std::fs::write(&config, initial).unwrap();
+    std::fs::write(&catalog, r#"{"models":[]}"#).unwrap();
+    assert!(apply(&settings).is_err());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), initial);
+    std::fs::write(&catalog, data).unwrap();
+    assert!(apply(&settings).unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), initial.replacen("  'model", "  # 'model", 1));
+    assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), profile.auth_contents);
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), data);
+    assert!(apply(&settings).unwrap().is_none());
+}
+
+#[test]
+fn self_managed_catalog_release_rejects_unowned_paths_and_checks_migrated_content() {
+    use codex_plus_core::relay_config::release_managed_catalog_in_home as release;
+    use sha2::Digest;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("config.toml");
+    let dir = home.join("model-catalogs");
+    let data = r#"{"models":[]}"#;
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let settings = BackendSettings {
+        relay_profiles_enabled: false,
+        active_relay_id: "me".into(),
+        relay_profiles: vec![api("me", "https://example.com/v1", "fixture-me")],
+        ..BackendSettings::default()
+    };
+    let external = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(external.path().join("model-catalogs")).unwrap();
+    let outside = external.path().join("model-catalogs/me.json");
+    std::fs::write(&outside, data).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("me.json")).unwrap();
+    for file in ["other.json", "sub/me.json", "me-context-wrong.json"] {
+        std::fs::write(dir.join(file), data).unwrap();
+    }
+    for path in [
+        outside.to_string_lossy().to_string(),
+        "model-catalogs/other.json".into(),
+        "model-catalogs/sub/me.json".into(),
+        "model-catalogs/me.json".into(),
+        "model-catalogs/me-context-wrong.json".into(),
+        "model-catalogs/../model-catalogs/me.json".into(),
+    ] {
+        let text = format!("model_catalog_json = '{path}'\n");
+        std::fs::write(&config, &text).unwrap();
+        assert!(release(home, &settings, None).unwrap().is_none(), "{path}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    }
+    let migrated = dir.join(format!("me-context-{:x}.json", sha2::Sha256::digest(data)));
+    let text = format!("model_catalog_json = '{}'\n", migrated.display());
+    std::fs::write(&config, &text).unwrap();
+    std::fs::write(&migrated, r#"{"models":[{}]}"#).unwrap();
+    assert!(release(home, &settings, None).unwrap().is_none());
+    std::fs::write(&migrated, data).unwrap();
+    let preview = release(home, &settings, None).unwrap().unwrap();
+    assert!(release(home, &settings, Some(&preview.revision)).unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), format!("# {text}"));
+}
+
+#[test]
 fn unknown_endpoint_drift_refuses_backfill_without_mutating_any_snapshot() {
     for live_key in ["fixture-a", "fixture-b"] {
         let home = tempfile::tempdir().unwrap();

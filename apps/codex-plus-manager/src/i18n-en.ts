@@ -5,6 +5,25 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "自行管理 Codex 配置": "Manage Codex configuration yourself",
+  "检查模型目录": "Check model catalog",
+  "注释目录指针": "Comment out catalog reference",
+  "已注释目录指针。重启 Codex 后生效，取消该行注释可恢复。": "The catalog reference was commented out. Restart Codex to apply. Uncomment the line to restore it.",
+  "没有找到当前供应商可解除的受管目录。外部目录和手写配置保持原样。": "No managed catalog was found for the current provider. External catalogs and custom settings were left intact.",
+  "保留当前配置并关闭供应商配置切换。已经写入的地址和模型目录不会自动还原，依赖本地转发的连接仍需运行 Codex++。关闭后可单独检查并解除受管模型目录。": "Keep the current configuration and turn off provider switching. Existing addresses and model catalogs stay in place. Local forwarding still needs Codex++ running. You can check and detach a managed catalog afterwards.",
+  "关闭配置切换": "Turn off provider switching",
+  "已停止自动切换供应商。当前配置仍保留，若模型列表受限，可检查本机受管目录。": "Provider switching is off. Your current configuration was kept. If models are missing, check the managed catalog.",
+  "预览断开并还原": "Preview disconnect and restore",
+  "先预览并还原接入前的直连配置，再关闭供应商配置切换。": "Preview and restore the previous direct configuration, then turn off provider switching.",
+  "关闭后不再自动改写供应商和模型目录，保留现有文件。需要恢复原生模型列表时，可在页顶检查受管目录。": "Turn off automatic provider and catalog changes and keep the existing files. Check the managed catalog at the top of this page to restore the native model list.",
+  "无法检查 Codex 配置文件。": "Could not check the Codex configuration file.",
+  "无法读取 Codex 配置文件。": "Could not read the Codex configuration file.",
+  "无法解析 Codex 配置，未修改模型目录。": "Could not parse the Codex configuration. The catalog was left unchanged.",
+  "无法读取供应商模型目录。": "Could not read the provider model catalog.",
+  "配置或目录已变更，请重新预览。": "The configuration or catalog changed. Preview again.",
+  "无法安全注释目录指针，未修改配置。": "Could not safely comment out the catalog reference. The configuration was left unchanged.",
+  "无法保存 Codex 配置文件。": "Could not save the Codex configuration file.",
+  "无法读取供应商配置。": "Could not read the provider configuration.",
   "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "Select the codexplus group in local Copilot Chat (VS Code 1.122+). If missing, run Developer: Reload Window. The Claude and Codex harnesses each require their own model and sign-in settings.",
   "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "Select the codexplus group in local Copilot Chat. If missing, run Developer: Reload Window. The Claude and Codex harnesses each require their own model and sign-in settings.",
   "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。": "Restart WorkBuddy and select a Codex++ model. This lets WorkBuddy use the local gateway. Its built-in credits are not shared with other agents.",
@@ -5489,6 +5508,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "当前模型列表来自 model-catalogs/{0}。只在 config.toml 中注释掉这一行 model_catalog_json，保留目录文件、当前模型和登录信息。重启 Codex 后按供应商原有方式加载模型。": "The model list comes from model-catalogs/{0}. Comment out only model_catalog_json in config.toml and keep the catalog file, current model and sign-in details. Restart Codex to load models from the provider as usual.",
   "请检查第 {0} 行。每行只填一个 https://chatgpt.com/c/ 链接，不含查询参数或片段。": "Check line {0}. Use one https://chatgpt.com/c/ link per line without a query or fragment.",
   "新增 {0} 条会话，补全 {1} 个缺失标题。": "Added {0} conversations and filled in {1} missing titles.",
   "{0} 的预计订阅顺序为 {1}": "Expected subscription order for {0}: {1}",
