@@ -203,15 +203,40 @@ pub fn claude_gateway_provider(
     if let Some(subagent_model) = subagent.as_deref() {
         target_models.push(subagent_model);
     }
+    let picker_models = if binding.claude_model_picker {
+        route::binding_exposed_models(gateway, binding)
+    } else {
+        Vec::new()
+    };
+    // 选到池中第三方模型时也不能假设它实现了 Anthropic 服务端检查。
+    target_models.extend(picker_models.iter().map(String::as_str));
     if claude_binding_needs_auto_mode_server_disabled(gateway, binding, &target_models) {
         env.insert("CLAUDE_CODE_AUTO_MODE_SERVER".to_string(), json!("0"));
+    }
+    let mut settings_config = json!({ "env": env });
+    if !picker_models.is_empty() {
+        let options = picker_models.iter().map(|model| {
+            // 与 /v1/models 使用同一份 ID，别名与组名只供展示，不替代路由键。
+            let name = route::model_display_name(gateway, model);
+            let label = if name != model {
+                name.to_owned()
+            } else {
+                route::model_entry_display_name(gateway, binding, model)
+                    .unwrap_or_else(|| model.clone())
+            };
+            json!({ "model": model, "label": label })
+        }).collect::<Vec<_>>();
+        settings_config["modelPicker"] = json!({
+            "replaceBuiltInOptions": false,
+            "options": options,
+        });
     }
     ClaudeProvider {
         id: GATEWAY_PROVIDER_ID.to_string(),
         name: "Codex++ 本地服务".to_string(),
         website_url: String::new(),
         notes: "由 Codex++ 本地服务模式管理，请在本地服务模式里修改或关闭。".to_string(),
-        settings_config: json!({ "env": Value::Object(env) }),
+        settings_config,
         created_at: 0,
         ccs_source_id: String::new(),
     }

@@ -98,6 +98,14 @@ test("上下文窗口支持 k / M 写法", () => {
   assert.ok(Number.isNaN(parseContextWindow("abc") as number));
 });
 
+test("Claude 模型选择器只在主动开启后写入绑定", () => {
+  const draft = draftFromBinding(blankBinding());
+  assert.equal(draft.claudeModelPicker, false);
+  const enabled = bindingFromDraft({ ...draft, claudeModelPicker: true }, undefined);
+  assert.equal(draftFromBinding(enabled).claudeModelPicker, true);
+  assert.equal(bindingFromDraft(draft, enabled).claudeModelPicker, false);
+});
+
 test("表单与绑定互转：挑选、token 与恢复现场沿用", () => {
   const previous = { ...blankBinding(), enabled: true, token: "cpx-gw-claude-x", restore: { claudePreviousProviderId: "kimi" } };
   const draft = { ...draftFromBinding(previous), model: " group/daily ", haiku: "deepseek-v4-flash", contextWindow: "1M", poolExclude: ["glm"] };

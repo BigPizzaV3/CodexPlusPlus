@@ -296,6 +296,48 @@ fn claude_without_previous_provider_snapshots_live_config_and_restores_it() {
 }
 
 #[test]
+fn claude_picker_tracks_exposed_models_preserves_roles_and_restores_user_lineup() {
+    let fixture = fixture(57393);
+    let ctx = &fixture.ctx;
+    let original = json!({"replaceBuiltInOptions": true, "options": [{"model":"personal"}]});
+    std::fs::write(
+        ctx.claude.claude_home.join("settings.json"),
+        json!({"modelPicker": original, "env": {"ANTHROPIC_BASE_URL": "https://hand.test"}}).to_string(),
+    ).unwrap();
+    let selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert!(read_settings_json(ctx).get("modelPicker").is_none());
+
+    let (_, group) = save_group(&ctx.gateway, &GroupInput {
+        name: "Daily".into(),
+        members: vec![GroupMember { model: "deepseek-v4-flash".into(), weight: 1 }],
+        ..GroupInput::default()
+    }).unwrap();
+    let mut selected = selected;
+    selected.claude_model_picker = true;
+    let gateway = enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    let live = read_settings_json(ctx);
+    assert_eq!(live["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "deepseek-v4-flash");
+    assert_eq!(live["modelPicker"]["replaceBuiltInOptions"], false);
+    let options = live["modelPicker"]["options"].as_array().unwrap();
+    let scoped = gateway.for_agent(&ToolId::Claude);
+    assert_eq!(
+        options.iter().map(|entry| entry["model"].as_str().unwrap()).collect::<Vec<_>>(),
+        codex_plus_core::gateway::route::binding_exposed_models(&scoped, scoped.binding(&ToolId::Claude).unwrap())
+    );
+    assert!(options.contains(&json!({"model": format!("group/{group}"), "label": "Daily"})));
+    assert!(options.iter().any(|entry| entry["model"] == "deepseek-v4-flash"));
+    delete_group(&ctx.gateway, &group).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert!(!read_settings_json(ctx)["modelPicker"].to_string().contains("group/"));
+    selected.claude_model_picker = false;
+    enable_binding(ctx, &ToolId::Claude, selected).unwrap();
+    assert!(read_settings_json(ctx).get("modelPicker").is_none());
+    disable_binding(ctx, &settings(), &ToolId::Claude).unwrap();
+    assert_eq!(read_settings_json(ctx)["modelPicker"], original);
+}
+
+#[test]
 fn claude_with_nothing_configured_is_cleared_on_disable() {
     let fixture = fixture(57397);
     let ctx = &fixture.ctx;

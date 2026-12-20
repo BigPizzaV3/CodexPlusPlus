@@ -50,6 +50,7 @@ export type AgentBinding = {
   memoryConsolidationTarget?: MemoryTarget;
   contextWindow?: number | null;
   claudeEnableEffort: boolean;
+  claudeModelPicker?: boolean;
   /** 这个 Agent 不用的池内供应商（「挑选」里取消勾选的）。 */
   poolExclude?: string[];
   /** 往池里添加供应商时默认也给它用（旧版后端没有这个字段，视为开）。 */
@@ -597,6 +598,7 @@ export type BindingDraft = {
   memoryConsolidationTarget?: MemoryTarget;
   contextWindow: string;
   claudeEnableEffort: boolean;
+  claudeModelPicker: boolean;
   poolExclude: string[];
   autoJoinProviders: boolean;
 };
@@ -634,6 +636,7 @@ export function draftFromBinding(binding: AgentBinding | undefined): BindingDraf
     memoryConsolidationTarget: source.memoryConsolidationTarget,
     contextWindow: source.contextWindow ? String(source.contextWindow) : "",
     claudeEnableEffort: source.claudeEnableEffort,
+    claudeModelPicker: source.claudeModelPicker === true,
     poolExclude: [...(source.poolExclude ?? [])],
     autoJoinProviders: source.autoJoinProviders !== false,
   };
@@ -777,6 +780,7 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
     memoryConsolidationTarget: draft.memoryConsolidationTarget,
     contextWindow: window && Number.isFinite(window) ? window : null,
     claudeEnableEffort: draft.claudeEnableEffort,
+    claudeModelPicker: draft.claudeModelPicker,
     poolExclude: [...draft.poolExclude],
     autoJoinProviders: draft.autoJoinProviders,
   };

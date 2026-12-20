@@ -1761,6 +1761,8 @@ export const EN_PLAIN: Record<string, string> = {
   "多 Key 轮换": "Multi-key rotation",
   "子代理": "Subagent",
   "已切换": "Failed over",
+  "在 /model 中显示聚合模型": "Show pooled models in /model",
+  "保留内置档位，追加此 Agent 可用的模型和路由组。需要 Claude Code 2.1.242 或更新版本。": "Keep the built-in options and add this agent’s models and routing groups. Requires Claude Code 2.1.242 or later.",
   "强制启用推理强度": "Always send reasoning effort",
   "恢复直连": "Restore direct connection",
   "更换 token": "Rotate token",

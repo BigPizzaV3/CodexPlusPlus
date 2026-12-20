@@ -862,6 +862,11 @@ function AgentDetail({
             value={windowText}
           />
         </SetLine>
+        {agent.agent === "claude" ? (
+          <SetLine title={t("在 /model 中显示聚合模型")} hint={t("保留内置档位，追加此 Agent 可用的模型和路由组。需要 Claude Code 2.1.242 或更新版本。")}>
+            <Switch pending={busy !== null} label={t("在 /model 中显示聚合模型")} on={draft.claudeModelPicker} onToggle={() => onSave({ ...draft, claudeModelPicker: !draft.claudeModelPicker })} />
+          </SetLine>
+        ) : null}
         {isClaude ? (
           <SetLine hint={t("非 claude-* 模型名时也照常发送 effort")} title={t("强制启用推理强度")} tooltip={t("非 claude-* 模型名时 Claude Code 默认不发 effort，打开后照常发送。")}>
             <Switch pending={busy !== null} label={t("强制启用推理强度")} on={draft.claudeEnableEffort} onToggle={() => onSave({ ...draft, claudeEnableEffort: !draft.claudeEnableEffort })} />

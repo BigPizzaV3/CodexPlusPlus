@@ -885,6 +885,9 @@ pub struct AgentBinding {
     /// 非 claude-* 模型名时 Claude Code 默认不发 effort，打开后强制启用。
     #[serde(default)]
     pub claude_enable_effort: bool,
+    /// 将当前绑定实际暴露的模型追加到 Claude Code 的 /model 菜单。
+    #[serde(default)]
+    pub claude_model_picker: bool,
     /// 这个 Agent 不使用的池内供应商（「挑选」里取消勾选的）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_exclude: Vec<String>,
@@ -923,6 +926,7 @@ impl Default for AgentBinding {
             memory_consolidation_target: None,
             context_window: None,
             claude_enable_effort: false,
+            claude_model_picker: false,
             pool_exclude: Vec::new(),
             auto_join_providers: true,
             token: String::new(),
