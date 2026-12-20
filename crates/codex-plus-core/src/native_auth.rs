@@ -603,12 +603,17 @@ pub(crate) fn merge_selected_auth(live: &str, selected: Option<&str>) -> anyhow:
         object.remove(key);
     }
     match selected {
-        Some(selected) => {
-            let selected = auth_object(selected).context("选中的 ChatGPT 凭证格式无效")?;
+        Some(selected_raw) => {
+            let selected = auth_object(selected_raw).context("选中的 ChatGPT 凭证格式无效")?;
             for key in ["tokens", "auth_mode", "last_refresh"] {
-                if let Some(value) = selected.get(key) {
+                if let Some(value) = selected.get(key)
+                    && !value.is_null()
+                {
                     object.insert(key.to_string(), value.clone());
                 }
+            }
+            if crate::official_login::official_login_from_auth_contents(selected_raw).is_some() {
+                crate::official_login::ensure_chatgpt_auth_metadata(&mut object);
             }
         }
         None => {
@@ -1014,5 +1019,57 @@ mod tests {
             project_native_auth_config_with(no_key, Some(&account), false, false).unwrap(),
             no_key
         );
+    }
+
+    #[test]
+    fn merge_selected_auth_backfills_chatgpt_auth_mode_and_last_refresh_for_real_tokens() {
+        let issued_at = 1_793_750_400_u64;
+        let legacy_selected = json!({
+            "tokens": {
+                "account_id": "acct-team-1",
+                "id_token": jwt(json!({"sub": "user-1", "iss": "https://auth.openai.com"})),
+                "access_token": jwt(json!({"sub": "user-1", "iat": issued_at})),
+                "refresh_token": "rt-team-1",
+            }
+        })
+        .to_string();
+        let merged = merge_selected_auth(
+            r#"{"OPENAI_API_KEY":"cpx-gw-token"}"#,
+            Some(&legacy_selected),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["OPENAI_API_KEY"], "cpx-gw-token");
+        assert_eq!(parsed["auth_mode"], "chatgpt");
+        assert_eq!(parsed["last_refresh"], "2026-11-04T00:00:00.000Z");
+        assert_eq!(parsed["tokens"]["account_id"], "acct-team-1");
+
+        // 即使旧快照里残留了 auth_mode = "apikey"，包含真实 ChatGPT tokens 时也必须归一化为 "chatgpt"。
+        let polluted_selected = json!({
+            "auth_mode": "apikey",
+            "tokens": {
+                "account_id": "acct-team-1",
+                "id_token": jwt(json!({"sub": "user-1", "iss": "https://auth.openai.com"})),
+                "access_token": jwt(json!({"sub": "user-1", "iat": issued_at})),
+                "refresh_token": "rt-team-1",
+            }
+        })
+        .to_string();
+        let normalized = merge_selected_auth(
+            r#"{"OPENAI_API_KEY":"cpx-gw-token"}"#,
+            Some(&polluted_selected),
+        )
+        .unwrap();
+        let normalized: Value = serde_json::from_str(&normalized).unwrap();
+        assert_eq!(normalized["auth_mode"], "chatgpt");
+        assert_eq!(normalized["last_refresh"], "2026-11-04T00:00:00.000Z");
+
+        // 显式清空登录身份时不补 auth_mode 或 last_refresh。
+        let cleared = merge_selected_auth(&merged, None).unwrap();
+        let cleared: Value = serde_json::from_str(&cleared).unwrap();
+        assert_eq!(cleared["OPENAI_API_KEY"], "cpx-gw-token");
+        assert!(cleared.get("tokens").is_none());
+        assert!(cleared.get("auth_mode").is_none());
+        assert!(cleared.get("last_refresh").is_none());
     }
 }
