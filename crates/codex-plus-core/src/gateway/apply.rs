@@ -4021,6 +4021,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     }, Vec::new())?;
@@ -4084,6 +4085,7 @@ pub fn copy_grok_profile(
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     }, Vec::new())?;
@@ -4415,6 +4417,9 @@ pub struct ProviderInput {
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
+    /// 本地压缩缓存只在实际命中的纯 API Responses 路由使用。旧客户端不传时保留原值。
+    #[serde(default)]
+    pub local_compaction_prompt_at_end: Option<bool>,
     /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）；不传表示不改。
     #[serde(default)]
     pub multi_agent: Option<String>,
@@ -4497,6 +4502,7 @@ fn build_relay(
         .unwrap_or_default()
         .to_string();
     relay.disable_tool_search = input.disable_tool_search.unwrap_or(false);
+    relay.local_compaction_prompt_at_end = input.local_compaction_prompt_at_end.unwrap_or(false);
     relay.multi_agent = input
         .multi_agent
         .as_deref()
@@ -4800,6 +4806,9 @@ fn update_provider_in(
     // 没传「不发 tool_search」时沿用原来的选择。
     if input.disable_tool_search.is_none() {
         relay.disable_tool_search = provider.relay.disable_tool_search;
+    }
+    if input.local_compaction_prompt_at_end.is_none() {
+        relay.local_compaction_prompt_at_end = provider.relay.local_compaction_prompt_at_end;
     }
     // 没传「Multi-Agent 协议」时沿用原来的选择（#3486）。
     if input.multi_agent.is_none() {
@@ -6896,6 +6905,7 @@ mod tests {
                 zstd_request_compression: None,
                 compaction_model: None,
                 disable_tool_search: None,
+                local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
             },
@@ -6949,6 +6959,7 @@ mod tests {
                 zstd_request_compression: None,
                 compaction_model: None,
                 disable_tool_search: None,
+                local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
             },

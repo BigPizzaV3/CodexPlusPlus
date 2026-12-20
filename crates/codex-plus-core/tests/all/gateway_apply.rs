@@ -66,8 +66,26 @@ fn deepseek_input() -> ProviderInput {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
+    }
+}
+
+#[test]
+fn local_compaction_provider_option_is_opt_in_and_survives_older_editors() {
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let mut input = deepseek_input();
+    input.name = "reuse".into();
+    input.protocol = RelayProtocol::Responses;
+    let (_, id) = create_provider(store, &input, "custom", None).unwrap();
+    let enabled = || store.load().unwrap().provider(&id).unwrap().relay.local_compaction_prompt_at_end;
+    assert!(!enabled());
+    for (value, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+        input.local_compaction_prompt_at_end = value;
+        update_provider(store, &id, &input).unwrap();
+        assert_eq!(enabled(), expected);
     }
 }
 
@@ -94,6 +112,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
@@ -1754,6 +1773,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             zstd_request_compression: None,
             compaction_model: None,
             disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
         },
@@ -2017,6 +2037,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 zstd_request_compression: None,
                 compaction_model: None,
                 disable_tool_search: None,
+                local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
             },
@@ -5286,6 +5307,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
@@ -5484,6 +5506,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
@@ -5984,6 +6007,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             zstd_request_compression: None,
             compaction_model: None,
             disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
         },

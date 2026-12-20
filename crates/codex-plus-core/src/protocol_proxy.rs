@@ -5292,7 +5292,15 @@ async fn open_responses_proxy_request_once(
             && !crate::extension_gateway::builtin_replaced("builtin:local-compaction");
         let cache_key = relay.local_compaction_prompt_at_end_enabled()
             .then(|| local_compaction::key(&relay, &logical_body, session_headers))
-            .flatten();
+            .flatten()
+            .map(|key| {
+                // 共享池可引用同 ID 的直连供应商，仍要隔离两个入口和不同的 Key 槽位。
+                if let Some(scope) = forced.as_ref().and_then(|forced| forced.gateway_retry.as_ref()) {
+                    json!(["gateway", scope.key.key_id, key]).to_string()
+                } else {
+                    key
+                }
+            });
         let cache_context = if !local_compaction_request {
             cache_key.as_ref()
                 .and_then(|_| local_compaction::RequestContext::from_request(&logical_body))

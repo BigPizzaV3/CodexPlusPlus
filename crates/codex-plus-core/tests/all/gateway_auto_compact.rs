@@ -79,6 +79,7 @@ fn deepseek_input() -> ProviderInput {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     }

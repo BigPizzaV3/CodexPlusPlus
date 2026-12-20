@@ -141,6 +141,7 @@ export function ProviderFormDialog({
   const chosenModel = defaultModel(draft);
   const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
+  const showCompactionReuse = draft.protocol === "responses" && !(form.mode === "edit" && form.entry.account);
   const compatEnabledCount =
     Number(draft.stripImageGenerationTool === true)
     + Number(draft.stripResponsesImageDetail === true)
@@ -148,6 +149,7 @@ export function ProviderFormDialog({
     + Number(Boolean(draft.imageCompress))
     + Number(draft.zstdRequestCompression === true)
     + Number(draft.disableToolSearch === true)
+    + Number(showCompactionReuse && draft.localCompactionPromptAtEnd === true)
     + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2")
     + Number(Boolean(draft.compactionModel?.trim()));
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
@@ -536,6 +538,20 @@ export function ProviderFormDialog({
               </summary>
               <div className="pf-fold-body pf-compat-list">
                 <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
+                {showCompactionReuse ? (
+                  <label className="pf-switch">
+                    <input
+                      checked={draft.localCompactionPromptAtEnd === true}
+                      onChange={(event) => update({ localCompactionPromptAtEnd: event.currentTarget.checked })}
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>{t("本地压缩缓存复用（实验）")}</strong>
+                      <small>{t("仅在压缩跟随主模型，且会话、供应商、API Key 和模型均相同时补回工具声明。切换线路或密钥后分别记录。可能增加输入费用或影响摘要质量，不保证命中缓存。默认关闭。")}</small>
+                    </span>
+                    <span aria-hidden="true" className="toggle-switch-visual"><span className="toggle-switch-thumb" /></span>
+                  </label>
+                ) : null}
                 {!subscriptionEditing ? (
                       <>
                         <div className="pf-field">

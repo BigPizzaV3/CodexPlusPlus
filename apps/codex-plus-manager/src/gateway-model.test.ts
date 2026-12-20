@@ -588,6 +588,7 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     imageCompress: false,
     zstdRequestCompression: false,
     disableToolSearch: false,
+    localCompactionPromptAtEnd: false,
     multiAgent: "",
     compactionModel: "",
     customHeaders: [],
@@ -618,6 +619,10 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
   // #2868：「不发送 tool_search」从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], disableToolSearch: true }).disableToolSearch, true);
   assert.equal(providerInput({ ...editing, disableToolSearch: true }).disableToolSearch, true);
+  assert.equal(providerDraftFromEntry(payload().pool[0]).localCompactionPromptAtEnd, false);
+  const reuse = providerDraftFromEntry({ ...payload().pool[0], localCompactionPromptAtEnd: true });
+  assert.equal(providerInput(reuse).localCompactionPromptAtEnd, true);
+  assert.equal(providerInput({ ...reuse, localCompactionPromptAtEnd: false }).localCompactionPromptAtEnd, false);
   // #3486：Multi Agent 协议从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], multiAgent: "v1" }).multiAgent, "v1");
   assert.equal(providerInput({ ...editing, multiAgent: "v1" }).multiAgent, "v1");

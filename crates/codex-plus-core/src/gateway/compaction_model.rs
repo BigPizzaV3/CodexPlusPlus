@@ -239,6 +239,10 @@ pub fn decide(
         }
         body["reasoning"]["effort"] = Value::String(effort.to_string());
     }
+    // 改发专用压缩模型时，即使它也曾作为主模型答过同一会话，也不能移用该轮工具。
+    for candidate in plan.candidates.iter_mut().chain(plan.waiting.iter_mut().map(|w| &mut w.candidate)) {
+        candidate.relay.local_compaction_prompt_at_end = false;
+    }
     Decision::Use(CompactionRoute { model, plan, body })
 }
 

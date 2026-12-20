@@ -308,6 +308,15 @@ async fn open_candidates(
                 last_error = Some(error);
                 continue;
             }
+            // 此时已完成故障转移、Key 选择和按模型切换协议。只改本次转发的副本。
+            prepared.relay.local_compaction_prompt_at_end &= plan.agent == crate::tools::ToolId::Codex
+                && prepared.relay.relay_mode == crate::settings::RelayMode::PureApi
+                && prepared.relay.protocol == RelayProtocol::Responses
+                && !prepared.relay.uses_no_auth()
+                && !prepared.relay.api_key.trim().is_empty()
+                && crate::gateway::accounts::relay_account_kind(&prepared.relay).is_none()
+                && !crate::official_login::member_uses_official_login_transport(&prepared.relay)
+                && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             let candidate = &prepared;
             let busy = recorder.begin(candidate);
             let started = Instant::now();

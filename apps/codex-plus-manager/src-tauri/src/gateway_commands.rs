@@ -87,6 +87,7 @@ pub struct GatewayPoolEntry {
     pub compaction_model: String,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
+    pub local_compaction_prompt_at_end: bool,
     /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
     pub multi_agent: String,
     /// 上次检查时上游有、列表里没有的模型（界面提示新模型）。
@@ -373,6 +374,7 @@ fn pool_entry(
         zstd_request_compression: relay.zstd_request_compression,
         compaction_model: relay.compaction_model.clone(),
         disable_tool_search: relay.disable_tool_search,
+        local_compaction_prompt_at_end: relay.local_compaction_prompt_at_end,
         multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
         upstream_gone: upstream.1,
@@ -2936,6 +2938,7 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
