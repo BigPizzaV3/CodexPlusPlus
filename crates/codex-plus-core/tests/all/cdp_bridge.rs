@@ -880,8 +880,20 @@ fn rejects_cdp_websocket_with_wrong_scheme_or_missing_port() {
     assert!(validate_cdp_websocket_url("ws://127.0.0.1/devtools/page/1", 9222).is_err());
 }
 
+fn assert_default_dream_skin_art(script: &str) {
+    // 完整脚本还包含赞助图等其他图片。只核对实际交给皮肤的透明占位图。
+    let (mime, bytes) = assets::dream_skin_default_image();
+    assert_eq!(mime, "image/png");
+    assert_eq!(bytes.len(), 68);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    assert!(script.contains(&format!(
+        r#"window.__CODEX_PLUS_DREAM_SKIN_ART__ = "data:image/png;base64,{encoded}";"#
+    )));
+}
+
 #[test]
 fn injection_script_installs_dream_skin_from_backend_settings() {
+    let _guard = super::common::global_state_lock();
     let mut settings = codex_plus_core::settings::BackendSettings {
         codex_app_dream_skin_enabled: true,
         codex_app_dream_skin_paused: false,
@@ -913,11 +925,7 @@ fn injection_script_installs_dream_skin_from_backend_settings() {
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_REVISION__"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_ART__"));
-    assert!(script.contains(if cfg!(windows) {
-        "data:image/jpeg;base64,"
-    } else {
-        "data:image/png;base64,"
-    }));
+    assert_default_dream_skin_art(&script);
     assert!(script.contains("codex-dream-skin-style"));
     assert!(script.contains("codex-dream-skin-chrome"));
     assert!(script.contains("URL.createObjectURL(new Blob"));
@@ -965,6 +973,7 @@ fn injection_script_installs_dream_skin_from_backend_settings() {
 
 #[test]
 fn dream_skin_live_update_script_excludes_the_full_renderer_runtime() {
+    let _guard = super::common::global_state_lock();
     let settings = codex_plus_core::settings::BackendSettings {
         codex_app_dream_skin_enabled: true,
         codex_app_dream_skin_theme_config: codex_plus_core::settings::DreamSkinThemeConfig {
@@ -985,11 +994,7 @@ fn dream_skin_live_update_script_excludes_the_full_renderer_runtime() {
     assert!(probe.contains("__CODEX_GLASS_VISION_SKIN_STATE__"));
     assert!(update.contains("Lightweight Theme"));
     assert!(update.contains("__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__"));
-    assert!(update.contains(if cfg!(windows) {
-        "data:image/jpeg;base64,"
-    } else {
-        "data:image/png;base64,"
-    }));
+    assert_default_dream_skin_art(&update);
     assert!(!metadata_only_update.contains("base64,"));
     assert!(!update.contains("__CODEX_PLUS_SPONSOR_IMAGES__"));
     assert!(!update.contains("__codexSessionDeleteObserver"));
