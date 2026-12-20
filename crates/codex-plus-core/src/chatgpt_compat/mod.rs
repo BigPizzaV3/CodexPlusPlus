@@ -221,13 +221,9 @@ fn reply_for_with_store(
     }
     // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
-        let settings_user = recordings()
-            .get(&format!("GET {SETTINGS_USER_PATH}"))
-            .map(|recording| recording.body)
-            .unwrap_or("{}");
         let (status, body) = account_settings::account_user_setting_reply(
             path,
-            settings_user,
+            settings_user_baseline_body(),
             &store(),
         );
         return (
@@ -444,6 +440,14 @@ const JSON: &str = "application/json";
 
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
+
+/// 录制的 `GET /backend-api/settings/user` 基线响应正文，供兼容后端与本地桥接共读同一份基线。
+pub fn settings_user_baseline_body() -> &'static str {
+    recordings()
+        .get(&format!("GET {SETTINGS_USER_PATH}"))
+        .map(|recording| recording.body)
+        .unwrap_or("{}")
+}
 
 /// 本地假登录 JWT 需要携带的 OAuth scope：与 `gateway::accounts::CHATGPT_SCOPES` 一致，
 /// 桌面端会校验 `api.connectors.read` / `api.connectors.invoke` 判定登录态（#2908 / #3515）。

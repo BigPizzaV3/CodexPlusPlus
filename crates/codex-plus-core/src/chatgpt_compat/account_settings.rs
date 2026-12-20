@@ -165,14 +165,15 @@ fn normalize_enabled_efforts(efforts: impl IntoIterator<Item = String>) -> Vec<S
         .collect()
 }
 
-fn baseline_enabled_efforts(settings_user_body: &str) -> HashSet<String> {
+fn baseline_visibility(settings_user_body: &str) -> ReasoningEffortVisibility {
     let from_recording = serde_json::from_str::<Value>(settings_user_body)
         .ok()
         .and_then(|value| {
-            value
+            let vis = value
                 .get("settings")
-                .and_then(|settings| settings.get(FEATURE_REASONING_EFFORT_VISIBILITY))
-                .and_then(|vis| vis.get("enabled"))
+                .and_then(|settings| settings.get(FEATURE_REASONING_EFFORT_VISIBILITY))?;
+            let enabled = vis
+                .get("enabled")
                 .and_then(Value::as_array)
                 .map(|items| {
                     items
@@ -181,28 +182,59 @@ fn baseline_enabled_efforts(settings_user_body: &str) -> HashSet<String> {
                         .filter(|effort| valid_reasoning_effort(effort))
                         .map(str::to_string)
                         .collect::<HashSet<_>>()
-                })
+                })?;
+            let source = vis
+                .get("source")
+                .and_then(Value::as_str)
+                .filter(|s| valid_visibility_source(s))
+                .unwrap_or("migrated")
+                .to_string();
+            let uses_defaults = vis
+                .get("uses_defaults")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(ReasoningEffortVisibility {
+                enabled: normalize_enabled_efforts(enabled),
+                source,
+                uses_defaults,
+            })
         });
-    from_recording.unwrap_or_else(|| {
-        DEFAULT_ENABLED_REASONING_EFFORTS
+    from_recording.unwrap_or_else(|| ReasoningEffortVisibility {
+        enabled: DEFAULT_ENABLED_REASONING_EFFORTS
             .iter()
             .map(|effort| (*effort).to_string())
-            .collect()
+            .collect(),
+        source: "default".to_string(),
+        uses_defaults: true,
     })
 }
 
-fn parse_reasoning_effort_visibility_patch(
-    raw_value: &str,
+fn baseline_enabled_efforts(settings_user_body: &str) -> HashSet<String> {
+    baseline_visibility(settings_user_body)
+        .enabled
+        .into_iter()
+        .collect()
+}
+
+/// 读取当前对虚拟账号实际生效的 `model_picker_reasoning_effort_visibility`（已保存优先，否则沿用录制基线）。
+pub fn effective_reasoning_effort_visibility(
+    settings_user_body: &str,
+    store: &AccountSettingsStore,
+) -> ReasoningEffortVisibility {
+    store
+        .reasoning_effort_visibility()
+        .unwrap_or_else(|| baseline_visibility(settings_user_body))
+}
+
+fn apply_reasoning_effort_visibility_patch(
+    patch_map: &serde_json::Map<String, Value>,
     settings_user_body: &str,
     store: &AccountSettingsStore,
 ) -> Option<ReasoningEffortVisibility> {
-    let Value::Object(patch_map) = serde_json::from_str::<Value>(raw_value).ok()? else {
-        return None;
-    };
     if patch_map.is_empty() {
         return None;
     }
-    for (effort, val) in &patch_map {
+    for (effort, val) in patch_map {
         if !valid_reasoning_effort(effort) || !(val.is_boolean() || val.is_null()) {
             return None;
         }
@@ -213,7 +245,7 @@ fn parse_reasoning_effort_visibility_patch(
         .map(|saved| saved.enabled.into_iter().collect())
         .unwrap_or_else(|| baseline_enabled_efforts(settings_user_body));
 
-    for (effort, val) in &patch_map {
+    for (effort, val) in patch_map {
         match val {
             Value::Bool(true) => {
                 enabled.insert(effort.clone());
@@ -242,6 +274,56 @@ fn parse_reasoning_effort_visibility_patch(
         },
         uses_defaults: reset_to_defaults,
     })
+}
+
+fn parse_reasoning_effort_visibility_patch(
+    raw_value: &str,
+    settings_user_body: &str,
+    store: &AccountSettingsStore,
+) -> Option<ReasoningEffortVisibility> {
+    let Value::Object(patch_map) = serde_json::from_str::<Value>(raw_value).ok()? else {
+        return None;
+    };
+    apply_reasoning_effort_visibility_patch(&patch_map, settings_user_body, store)
+}
+
+/// 按局部 patch 更新虚拟账号的 `model_picker_reasoning_effort_visibility` 并从磁盘回读，
+/// 仅修改 patch 中出现的档位，不覆盖其他档位或强调色。
+pub fn patch_reasoning_effort_visibility(
+    patch_map: &serde_json::Map<String, Value>,
+    settings_user_body: &str,
+    store: &AccountSettingsStore,
+) -> anyhow::Result<ReasoningEffortVisibility> {
+    let next = apply_reasoning_effort_visibility_patch(patch_map, settings_user_body, store)
+        .ok_or_else(|| anyhow::anyhow!("推理档位偏好参数不合法"))?;
+    if next.enabled.is_empty() {
+        anyhow::bail!("至少需要保留一个可用的推理强度档位");
+    }
+    store.set_reasoning_effort_visibility(next)?;
+    Ok(effective_reasoning_effort_visibility(
+        settings_user_body,
+        store,
+    ))
+}
+
+/// 将虚拟账号的 `model_picker_reasoning_effort_visibility` 恢复为默认基线（不含 `persistent`），不改动其他账号设置。
+pub fn reset_reasoning_effort_visibility(
+    settings_user_body: &str,
+    store: &AccountSettingsStore,
+) -> anyhow::Result<ReasoningEffortVisibility> {
+    let next = ReasoningEffortVisibility {
+        enabled: DEFAULT_ENABLED_REASONING_EFFORTS
+            .iter()
+            .map(|effort| (*effort).to_string())
+            .collect(),
+        source: "default".to_string(),
+        uses_defaults: true,
+    };
+    store.set_reasoning_effort_visibility(next)?;
+    Ok(effective_reasoning_effort_visibility(
+        settings_user_body,
+        store,
+    ))
 }
 
 /// `settings/user` 应答：把 `settings.chat_theme` 换成本机记的强调色。
@@ -489,5 +571,56 @@ mod tests {
             body["settings"]["model_picker_reasoning_effort_visibility"]["source"],
             "migrated"
         );
+    }
+
+    #[test]
+    fn patch_and_reset_reasoning_effort_visibility_preserves_other_efforts_and_explicit_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountSettingsStore::at(dir.path().join("s.json"));
+        store.set_chat_theme("purple").unwrap();
+
+        // 初始未自定义时返回录制基线：不含 persistent。
+        let initial = effective_reasoning_effort_visibility(SETTINGS_USER, &store);
+        assert!(!initial.enabled.iter().any(|e| e == "persistent"));
+        assert_eq!(initial.source, "migrated");
+
+        // 先关闭 ultra，再单独开启 persistent：不得覆盖 ultra=false 或强调色。
+        let mut off_ultra = serde_json::Map::new();
+        off_ultra.insert("ultra".into(), Value::Bool(false));
+        let after_ultra = patch_reasoning_effort_visibility(&off_ultra, SETTINGS_USER, &store).unwrap();
+        assert!(!after_ultra.enabled.iter().any(|e| e == "ultra"));
+
+        let mut on_persistent = serde_json::Map::new();
+        on_persistent.insert("persistent".into(), Value::Bool(true));
+        let after_on =
+            patch_reasoning_effort_visibility(&on_persistent, SETTINGS_USER, &store).unwrap();
+        assert!(after_on.enabled.iter().any(|e| e == "persistent"));
+        assert!(!after_on.enabled.iter().any(|e| e == "ultra"));
+        assert_eq!(after_on.source, "user");
+        assert_eq!(store.chat_theme(), "purple");
+
+        // 显式关闭 persistent 后持久化保留，不会被自动重新开启。
+        let mut off_persistent = serde_json::Map::new();
+        off_persistent.insert("persistent".into(), Value::Bool(false));
+        let after_off =
+            patch_reasoning_effort_visibility(&off_persistent, SETTINGS_USER, &store).unwrap();
+        assert!(!after_off.enabled.iter().any(|e| e == "persistent"));
+        assert_eq!(after_off.source, "user");
+        assert_eq!(effective_reasoning_effort_visibility(SETTINGS_USER, &store), after_off);
+
+        // 禁止清空全部档位。
+        let mut clear_all = serde_json::Map::new();
+        for effort in &after_off.enabled {
+            clear_all.insert(effort.clone(), Value::Bool(false));
+        }
+        assert!(patch_reasoning_effort_visibility(&clear_all, SETTINGS_USER, &store).is_err());
+
+        // 恢复默认：回到默认基线（不含 persistent），保留强调色。
+        let reset = reset_reasoning_effort_visibility(SETTINGS_USER, &store).unwrap();
+        assert!(!reset.enabled.iter().any(|e| e == "persistent"));
+        assert!(reset.enabled.iter().any(|e| e == "ultra"));
+        assert_eq!(reset.source, "default");
+        assert!(reset.uses_defaults);
+        assert_eq!(store.chat_theme(), "purple");
     }
 }
