@@ -305,6 +305,41 @@ describe("renderer-inject i18n", () => {
     assert.ok(Object.keys(h.codexPlusInjectTwTemplates).length > 300, "繁中模板应覆盖注入页动态文案");
   });
 
+  it("英文切到繁中时，简繁同形的词和未命中的词恢复原文", async () => {
+    const h = await createI18nHarness("en-US");
+    const label = makeText("模型");
+    const root = makeElement("button", { title: "取消", "aria-label": "保存" }, [label]);
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(label.nodeValue, "Model");
+    assert.equal(root.getAttribute("title"), "Cancel");
+    assert.equal(root.getAttribute("aria-label"), "Save");
+    delete h.codexPlusInjectTwDict["保存"];
+    h.setHtmlLang("zh-TW");
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(label.nodeValue, "模型");
+    assert.equal(root.getAttribute("title"), "取消");
+    assert.equal(root.getAttribute("aria-label"), "保存");
+    h.setHtmlLang("en-US");
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(label.nodeValue, "Model");
+    assert.equal(root.getAttribute("aria-label"), "Save");
+  });
+
+  it("重绘复用原节点时不把新状态覆盖为旧文案", async () => {
+    const h = await createI18nHarness("en-US");
+    const label = makeText("供应商");
+    const root = makeElement("button", { title: "保存" }, [label]);
+    h.codexPlusTranslateInjectedSubtree(root);
+    label.nodeValue = "GPT-5";
+    root.setAttribute("title", "API");
+    for (const lang of ["en-US", "zh-TW", "zh-CN"]) {
+      h.setHtmlLang(lang);
+      h.codexPlusTranslateInjectedSubtree(root);
+      assert.equal(label.nodeValue, "GPT-5");
+      assert.equal(root.getAttribute("title"), "API");
+    }
+  });
+
   it("DOM 子树翻译在繁中模式下生效，繁中→英文→简中切换无损", async () => {
     const h = await createI18nHarness("zh-TW");
     const heading = makeText("供应商");

@@ -2491,9 +2491,21 @@ pub fn default_force_chinese_locale() -> String {
 }
 
 pub fn normalize_force_chinese_locale(value: &str) -> String {
+    valid_force_chinese_locale(value)
+        .map(str::to_owned)
+        .unwrap_or_else(default_force_chinese_locale)
+}
+
+fn valid_force_chinese_locale(value: &str) -> Option<&str> {
+    matches!(value, "off" | "system" | "zh-CN" | "zh-TW").then_some(value)
+}
+
+fn parse_force_chinese_locale(value: &Value) -> Option<&str> {
+    // 旧版设置文件和仍在运行的旧客户端都使用布尔值，true 表示强制简中。
     match value {
-        "off" | "system" | "zh-CN" | "zh-TW" => value.to_string(),
-        _ => default_force_chinese_locale(),
+        Value::Bool(true) => Some("zh-CN"),
+        Value::Bool(false) => Some("off"),
+        _ => value.as_str().and_then(valid_force_chinese_locale),
     }
 }
 
@@ -2974,17 +2986,8 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Value::deserialize(deserializer)?;
-    // 旧版布尔值兼容：true → "zh-CN"（当年的行为就是强制简中），false → "off"。
-    if let Some(flag) = value.as_bool() {
-        return Ok(if flag {
-            "zh-CN".to_string()
-        } else {
-            default_force_chinese_locale()
-        });
-    }
-    Ok(value
-        .as_str()
-        .map(normalize_force_chinese_locale)
+    Ok(parse_force_chinese_locale(&value)
+        .map(str::to_owned)
         .unwrap_or_else(default_force_chinese_locale))
 }
 
@@ -4187,8 +4190,9 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
     merge_bool_setting(target, source, "codexAppSlashSkillsBar");
-    if let Some(value @ ("off" | "system" | "zh-CN" | "zh-TW")) =
-        source.get("codexAppForceChineseLocale").and_then(Value::as_str)
+    if let Some(value) = source
+        .get("codexAppForceChineseLocale")
+        .and_then(parse_force_chinese_locale)
     {
         target.insert(
             "codexAppForceChineseLocale".to_string(),

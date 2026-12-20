@@ -120,6 +120,29 @@ fn force_chinese_locale_migrates_legacy_bool_and_whitelists_strings() {
 }
 
 #[test]
+fn partial_updates_accept_legacy_locale_flags_and_ignore_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let store = SettingsStore::new(path.clone());
+
+    for (input, expected) in [
+        (json!("zh-TW"), "zh-TW"),
+        (json!("unsupported"), "zh-TW"),
+        (Value::Null, "zh-TW"),
+        (json!(true), "zh-CN"),
+        (json!(false), "off"),
+        (json!("system"), "system"),
+    ] {
+        let updated = store
+            .update(json!({"codexAppForceChineseLocale": input}))
+            .unwrap();
+        assert_eq!(updated.codex_app_force_chinese_locale, expected, "{input}");
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["codexAppForceChineseLocale"], expected, "{input}");
+    }
+}
+
+#[test]
 fn force_chinese_locale_strings_round_trip_through_json() {
     for value in ["off", "system", "zh-CN", "zh-TW"] {
         let mut settings = BackendSettings::default();

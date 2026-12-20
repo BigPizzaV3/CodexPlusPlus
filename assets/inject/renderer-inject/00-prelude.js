@@ -856,67 +856,56 @@
     return style;
   }
 
-  // 原始中文快照（WeakMap 不泄露脱离节点）：英文下翻成英文，切回中文时原样还原。
+  // 只在当前值仍是上次译文时复用原文。宿主复用节点显示新数据后，旧记录立即失效。
   const codexPlusOriginTextMap = new WeakMap();
   const codexPlusOriginAttrMap = new WeakMap();
   const codexPlusObservedTranslateContainers = new WeakMap();
 
   /**
-   * 同步注入页容器的界面语言：
-   * - 英文 / 繁中模式下，把文本节点与 placeholder/aria-label/title 按词典+模式表翻译，并记住原始中文；
-   * - 切回简中模式时，把之前翻译过的节点无损恢复为原始中文；
-   * - 跳过 script/style/code/pre/textarea，绝不改写用户输入或代码片段。
+   * 同步注入页容器的界面语言。简繁同形或词典缺词时也要恢复原文，
+   * 避免切换语言后保留上一种译文。跳过用户输入和代码片段。
    */
   function codexPlusTranslateInjectedSubtree(root) {
     if (!root || typeof document === "undefined") return;
     const translating = codexPlusUiWantsTranslation();
     const attrs = ["placeholder", "aria-label", "title"];
+    const sourceText = (cur, saved) => saved && cur === saved.out ? saved.zh : cur;
+    const translate = (zh) => translating && zh ? codexPlusTranslatePlainText(zh, 0) || zh : zh;
     const visitElement = (el) => {
       if (!el || el.nodeType !== 1) return;
       const tag = el.tagName;
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "CODE" || tag === "PRE" || tag === "TEXTAREA") return;
       let attrRecord = codexPlusOriginAttrMap.get(el);
       for (const attr of attrs) {
+        const saved = attrRecord?.[attr];
+        if (!translating && !saved) continue;
         const cur = el.getAttribute(attr);
-        if (translating) {
-          if (!cur) continue;
-          // 命中上一次翻译产物时用记录的原文做源（繁中→英文时繁中输出也含汉字，不能当新源文）。
-          const attrRec = attrRecord?.[attr];
-          const orig = codexPlusHasChineseRe.test(cur)
-            ? (attrRec && cur === attrRec.out ? attrRec.zh : cur)
-            : (attrRec?.zh ?? null);
-          if (!orig) continue;
-          const next = codexPlusTranslatePlainText(orig, 0);
-          if (next && next !== orig) {
-            if (!attrRecord) {
-              attrRecord = {};
-              codexPlusOriginAttrMap.set(el, attrRecord);
-            }
-            attrRecord[attr] = { zh: orig, out: next };
-            if (cur !== next) el.setAttribute(attr, next);
+        const zh = sourceText(cur, saved);
+        const next = translate(zh);
+        if (next !== zh) {
+          if (!attrRecord) {
+            attrRecord = {};
+            codexPlusOriginAttrMap.set(el, attrRecord);
           }
-        } else if (attrRecord?.[attr] && cur === attrRecord[attr].out) {
-          el.setAttribute(attr, attrRecord[attr].zh);
+          if (!saved || saved.zh !== zh || saved.out !== next) attrRecord[attr] = { zh, out: next };
+        } else if (saved) {
+          delete attrRecord[attr];
         }
+        if (cur !== next) el.setAttribute(attr, next);
       }
       for (const child of el.childNodes) {
         if (child.nodeType === 3) {
-          const cur = child.nodeValue || "";
           const saved = codexPlusOriginTextMap.get(child);
-          if (translating) {
-            // 命中上一次翻译产物时用记录的原文做源（繁中→英文时繁中输出也含汉字，不能当新源文）。
-            const orig = codexPlusHasChineseRe.test(cur)
-              ? (saved && cur === saved.out ? saved.zh : cur)
-              : (saved?.zh ?? null);
-            if (!orig) continue;
-            const next = codexPlusTranslatePlainText(orig, 0);
-            if (next && next !== orig) {
-              codexPlusOriginTextMap.set(child, { zh: orig, out: next });
-              if (cur !== next) child.nodeValue = next;
-            }
-          } else if (saved && cur === saved.out) {
-            child.nodeValue = saved.zh;
+          if (!translating && !saved) continue;
+          const cur = child.nodeValue || "";
+          const zh = sourceText(cur, saved);
+          const next = translate(zh);
+          if (next !== zh) {
+            if (!saved || saved.zh !== zh || saved.out !== next) codexPlusOriginTextMap.set(child, { zh, out: next });
+          } else if (saved) {
+            codexPlusOriginTextMap.delete(child);
           }
+          if (cur !== next) child.nodeValue = next;
         } else if (child.nodeType === 1) {
           visitElement(child);
         }
