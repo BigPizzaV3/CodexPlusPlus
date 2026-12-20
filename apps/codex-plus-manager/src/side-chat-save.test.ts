@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../../../assets/inject/renderer-inject/85-side-chat-save.js", import.meta.url), "utf8");
+const bundle = readFileSync(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
+const fragment = readFileSync(new URL("../../../assets/inject/renderer-inject/85-side-chat-save.js", import.meta.url), "utf8");
+const start = bundle.indexOf(fragment);
+assert.notEqual(start, -1, "组装脚本必须包含当前旁支保存分片");
+const source = bundle.slice(start, start + fragment.length);
 
 test("manager and in-app toggles share the persisted setting and obey the master switch", async () => {
   const style = readFileSync(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
@@ -159,15 +163,127 @@ test("closing a side releases its snapshot only after native success, including 
   }
 });
 
-test("blocks active turns, approval requests, running tools, and incomplete paginated history", () => {
+test("detects active replies, approvals and tools but never saves incomplete history", () => {
   const { api } = harness();
   const active = conversation(); active.turns[0].status = "inProgress";
-  assert.throws(() => api.ready(active), /等待/);
+  assert.equal(api.ready(active).active, true);
   const approval: any = conversation(); approval.requests = [{}];
-  assert.throws(() => api.ready(approval), /等待/);
-  const tool: any = conversation(); tool.turns[0].items.push({ status: "inProgress" });
-  assert.throws(() => api.ready(tool), /等待/);
+  assert.equal(api.ready(approval).active, true);
+  const tool: any = conversation(); tool.turns[0].items.push({ status: "in_progress" });
+  assert.equal(api.ready(tool).active, true);
+  assert.equal(api.ready(conversation()).active, false);
+  assert.throws(() => api.ready({ ...active, hostId: "remote" }), /本地/);
+  assert.throws(() => api.ready({ ...active, turns: [] }), /没有/);
+  active.turns[0].turnId = "";
+  assert.throws(() => api.ready(active), /完整加载/);
   assert.throws(() => api.ready({ ...conversation(), turnsPagination: { hasLoadedOldest: false } }), /完整加载/);
+});
+
+test("the installed button waits for the full reply and approvals, then saves once without navigating", async () => {
+  const c: any = conversation();
+  c.requests.push({ id: "approval" });
+  c.turns[0].status = "inProgress";
+  c.turns[0].items[0].content.push({ type: "localImage", path: "clipboard.png" });
+  c.turns[0].items.push({ id: "a1", type: "agentMessage", text: "partial" });
+  const { api, calls, context } = harness({ post: async (path, body) => {
+    assert.equal(path, "/side-chat/save");
+    assert.equal(body.turns[0].status, "completed");
+    assert.equal(body.turns[0].items[1].text, "full reply");
+    assert.equal(body.turns[0].items[0].content[1].path, "clipboard.png");
+    assert.equal(body.requests, undefined);
+    return { status: "ok", session_id: "saved", path: "/saved.jsonl" };
+  } });
+  const native: string[] = [];
+  const manager = {
+    getConversation: async (id: string) => id === "side" ? c : { id: "parent" },
+    getRecentConversations: async () => [], getThreadProjectAssignment: async () => null,
+    sendRequest: async (method: string) => {
+      native.push(method);
+      if (method === "thread/read") return { thread: { id: "saved", ephemeral: false, path: "/saved.jsonl",
+        turns: [{ id: "t1", status: "completed", items: [
+          { id: "u1", content: [{ type: "text", text: "hello" }, { type: "image", url: "https://example.org/test.png" }] }, { id: "a1", text: "full reply" },
+        ] }] } };
+      return {};
+    },
+  };
+  api.state.manager = new WeakRef(manager);
+  api.state.entries.set("side", { source: { source_id: "parent", content: "fixed" } });
+  let button: any, scan: any, click: any, tick: any;
+  context.setTimeout = (resume: () => void) => { tick = resume; };
+  const tab = {
+    getAttribute: () => "sidechat:side",
+    querySelector: (selector: string) => selector.includes("side-chat-save") ? button : {},
+    insertBefore: (node: any) => { button = node; },
+    querySelectorAll: () => assert.fail("must not close a running side"),
+  };
+  context.document.querySelectorAll = () => [tab];
+  context.document.createElement = () => ({ style: {}, dataset: {}, getAttribute() {}, setAttribute() {}, removeAttribute() {}, appendChild() {} });
+  context.installActionButtonEvents = (_tab: any, _button: any, fn: any) => { click = fn; };
+  context.codexPlusAlignWith = (_ctx: any, handler: any) => { scan = handler; };
+  context.codexServiceTierDispatcherFromModule = () => assert.fail("must not navigate");
+  context.codexPlusSideChatSaveExtension({ intercept() {} });
+  scan();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.disabled, false);
+  assert.match(button.dataset.codexActionLabel, /本轮结束后/);
+  const event = { preventDefault() {}, stopPropagation() {} };
+  click(event);
+  click(event);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button.textContent, "取消保存");
+  assert.equal(button.disabled, false);
+  assert.equal(calls.filter(call => call.path).length, 0);
+  assert.equal(c.requests.length, 1);
+  c.turns[0].status = "completed";
+  c.turns[0].items[1].text = "full reply";
+  tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(call => call.path).length, 0, "尚有审批请求时不能保存");
+  c.requests = [];
+  tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(native, ["thread/resume", "thread/read"]);
+  assert.equal(calls.filter(call => call.path).length, 1);
+  assert.match(calls.at(-1).toast[0], /已保存为普通会话，可从聊天列表打开/);
+  assert.equal(button.textContent, "保存");
+});
+
+test("canceling a queued save, disabling the feature or closing the side never writes a partial file", async () => {
+  for (const stop of ["cancel", "disable", "close", "lost-turn"]) {
+    const { api, calls, context } = harness();
+    const c = conversation();
+    c.turns[0].status = "inProgress";
+    const manager = { getConversation: () => c };
+    api.state.manager = new WeakRef(manager);
+    let tick: any;
+    context.setTimeout = (resume: () => void) => { tick = resume; };
+    const saving = api.save("side");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(api.state.entries.get("side").waiting, true);
+    if (stop === "cancel") await api.save("side");
+    if (stop === "disable") context.codexPlusSettings = () => ({ sideChatSave: false });
+    if (stop === "close") await api.send({ hostId: "local" }, "thread/stop", { threadId: "side" }, async () => ({}));
+    if (stop === "lost-turn") c.turns[0].turnId = "replacement";
+    c.turns[0].status = "completed";
+    tick();
+    await saving;
+    if (stop === "lost-turn") assert.match(calls.at(-1).toast[0], /完整加载/);
+    assert.equal(calls.filter(call => call.path).length, 0);
+    assert.ok(!api.state.entries.get("side")?.busy);
+  }
+});
+
+test("readback rejects missing or changed attachments even when the item ID matches", () => {
+  const { api } = harness();
+  const url = "https://example.org/image.png";
+  const turns = [{ turnId: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "image", url }] }] }];
+  const item: any = { id: "u1", content: [] };
+  const thread = { id: "saved", ephemeral: false, path: "/saved.jsonl", turns: [{ id: "t1", status: "completed", items: [item] }] };
+  assert.throws(() => api.verify(thread, "saved", turns), /图片/);
+  item.content.push({ type: "image", url: `${url}?other` });
+  assert.throws(() => api.verify(thread, "saved", turns), /图片/);
+  item.content[0].url = url;
+  assert.doesNotThrow(() => api.verify(thread, "saved", turns));
 });
 
 test("uses canonical island order and deduplicates live turn overlays", () => {
@@ -268,7 +384,7 @@ test("failed naming retains the side and retries the same saved conversation", a
     },
     sendRequest: async (method: string) => method === "thread/read" ? { thread: {
       id: "saved", ephemeral: false, path: "/saved.jsonl",
-      turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }],
+      turns: [{ id: "t1", status: "completed", items: conversation().turns[0].items }],
     } } : {},
   };
   api.state.manager = new WeakRef(manager);
@@ -312,7 +428,7 @@ test("successful save opens the ordinary thread and only closes an unchanged sid
         assert.equal(id, "saved"); assert.equal(title, "需求讨论 (2)"); nativeCalls.push("setThreadTitle");
       }, sendRequest: async (method: string) => {
       nativeCalls.push(method);
-      if (method === "thread/read") return { thread: { id: "saved", ephemeral: false, path: "/saved.jsonl", turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }] } };
+      if (method === "thread/read") return { thread: { id: "saved", ephemeral: false, path: "/saved.jsonl", turns: [{ id: "t1", status: "completed", items: conversation().turns[0].items }] } };
       return {};
     } };
     api.state.manager = new WeakRef(manager);
@@ -343,7 +459,7 @@ test("inherits the parent project ID even when two projects have the same name a
       } },
       sendRequest: async (method: string) => method === "thread/read" ? { thread: {
         id: "saved", ephemeral: false, path: "/saved.jsonl",
-        turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }],
+        turns: [{ id: "t1", status: "completed", items: conversation().turns[0].items }],
       } } : {},
     };
     api.state.manager = new WeakRef(manager);
@@ -375,7 +491,7 @@ test("failed or mismatched project assignment retains the side and reuses the sa
       } },
       sendRequest: async (method: string) => method === "thread/read" ? { thread: {
         id: "saved", ephemeral: false, path: "/saved.jsonl",
-        turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }],
+        turns: [{ id: "t1", status: "completed", items: conversation().turns[0].items }],
       } } : {},
     };
     if (mode === "unavailable") delete manager.threadWorkspaceStorage;
@@ -401,7 +517,7 @@ function rpcStub(conversations: Record<string, any>, extra: Record<string, any> 
     sendRequest: async (method: string) => {
       calls.push(method);
       if (method === "thread/read") return { thread: { id: "saved", ephemeral: false, path: "/saved.jsonl",
-        turns: [{ id: "t1", status: "completed", items: [{ id: "u1" }] }] } };
+        turns: [{ id: "t1", status: "completed", items: conversation().turns[0].items }] } };
       return {};
     },
     setThreadTitle: async (id: string, title: string) => { calls.push(`title:${id}:${title}`); },

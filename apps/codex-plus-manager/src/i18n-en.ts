@@ -2272,7 +2272,7 @@ export const EN_PLAIN: Record<string, string> = {
   "界面语言、对话宽度、回答折叠、主题与多开标识。": "Interface language, conversation width, answer folding, themes and instance badge.",
   "内置拓展总开关。": "Master switch for built-in extensions.",
   "旁支保存": "Save side chats",
-  "在本地 Side Chat 标签页显示「保存」。回复结束后可保存为普通会话，包含创建旁支时的主历史。建议开启后新建旁支。": "Show Save on local side chat tabs. Once the reply finishes, save as a normal conversation including the parent history at the fork. Enable before creating a side chat.",
+  "将本地侧聊及分叉时的主历史保存为普通会话，支持图片。回复中点击「保存」，会在本轮结束后自动保存。": "Save local side chats as regular chats, including images and the parent history at the fork. Click Save during a reply to save automatically when the turn ends.",
   "点击建议后直接发送到当前会话。": "Send a suggestion directly to the current conversation when clicked.",
   "控制下一步建议与回答大纲。": "Configure next-step suggestions and the answer outline.",
   "根据当前回答生成下一步建议。": "Generate next-step suggestions from the current answer.",
