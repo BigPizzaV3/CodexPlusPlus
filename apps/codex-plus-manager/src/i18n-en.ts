@@ -5,6 +5,10 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "Select the codexplus group in local Copilot Chat (VS Code 1.122+). If missing, run Developer: Reload Window. The Claude and Codex harnesses each require their own model and sign-in settings.",
+  "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "Select the codexplus group in local Copilot Chat. If missing, run Developer: Reload Window. The Claude and Codex harnesses each require their own model and sign-in settings.",
+  "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。": "Restart WorkBuddy and select a Codex++ model. This lets WorkBuddy use the local gateway. Its built-in credits are not shared with other agents.",
+  "重启 WorkBuddy AI 后选择 Codex++ 模型。接入只让 WorkBuddy AI 调用本地服务，其他 Agent 不会获得它的内置额度。": "Restart WorkBuddy AI and select a Codex++ model. This lets WorkBuddy AI use the local gateway. Its built-in credits are not shared with other agents.",
   "搜索 Agent，如 DeepSeek Harness 或 dsh": "Search agents, e.g. DeepSeek Harness or dsh",
   "未找到匹配的 Agent": "No matching agents",
   "请先运行一次 dsh，确认配置在 ~/.dsh 或 DSH_HOME 指向的目录，或将 dsh 加入 PATH，再点击右上角刷新。": "Run dsh once. Check ~/.dsh or DSH_HOME for its configuration, or add dsh to PATH, then click Refresh at the top right.",

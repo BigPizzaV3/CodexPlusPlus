@@ -825,7 +825,7 @@ pub const VSCODE: AgentSpec = AgentSpec {
     detect: |env| vscode_user(env, &STABLE).is_dir() || env.has_binary("code"),
     config_path: |env| vscode_user(env, &STABLE).join("chatLanguageModels.json"),
     write: |env, wiring, set| vscode_write(env, &STABLE, wiring, set),
-    hint: "在 Chat 的模型选择器里选 codexplus 分组下的模型（需 VS Code 1.122+）；没出现时执行 Developer: Reload Window",
+    hint: "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。",
 };
 
 pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
@@ -837,7 +837,7 @@ pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
     detect: |env| vscode_user(env, &INSIDERS).is_dir() || env.has_binary("code-insiders"),
     config_path: |env| vscode_user(env, &INSIDERS).join("chatLanguageModels.json"),
     write: |env, wiring, set| vscode_write(env, &INSIDERS, wiring, set),
-    hint: "在 Chat 的模型选择器里选 codexplus 分组下的模型；没出现时执行 Developer: Reload Window",
+    hint: "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。",
 };
 
 pub const VSCODIUM: AgentSpec = AgentSpec {
@@ -2036,6 +2036,8 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["name"], "mine");
         assert_eq!(list[1]["name"], "codexplus");
+        assert_eq!(list[1]["vendor"], "customendpoint");
+        assert_eq!(list[1]["apiType"], "chat-completions");
         // VS Code 自己写进分组的设置保留。
         assert_eq!(list[1]["settings"]["x"], 1);
         assert_eq!(
@@ -2083,6 +2085,26 @@ mod tests {
             "cpx-gw-vscodium-1"
         );
         assert!(group["models"][0].get("contextWindow").is_none());
+    }
+
+    #[test]
+    fn vscode_harnesses_are_configured_separately() {
+        for spec in [&VSCODE, &VSCODE_INSIDERS] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = AgentEnv::at(temp.path());
+            let files = connect(spec, &env, spec.id);
+            let root = (spec.config_path)(&env);
+            let models = json_of(&files[&root]);
+            assert_eq!(models[0]["vendor"], "customendpoint");
+            assert_eq!(models[0]["apiType"], "chat-completions");
+            let settings = json_of(&files[&root.with_file_name("settings.json")]);
+            assert_eq!(settings.as_object().unwrap().len(), 1);
+            assert!(settings.get("chat.defaultModel").is_some());
+            assert_eq!(files.len(), 2);
+            for harness in ["Copilot", "Claude", "Codex"] {
+                assert!(spec.hint.contains(harness));
+            }
+        }
     }
 
     #[test]

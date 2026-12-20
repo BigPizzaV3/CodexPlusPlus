@@ -1757,7 +1757,7 @@ pub const WORKBUDDY: AgentSpec = AgentSpec {
     detect: |env| workbuddy_path(env).parent().is_some_and(Path::exists),
     config_path: workbuddy_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_path(env), wiring, set),
-    hint: "在 WorkBuddy 的模型选择器里选 Codex++ 的模型；接入后重启 WorkBuddy",
+    hint: "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
@@ -1769,7 +1769,7 @@ pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
     detect: |env| env.home_path(".workbuddy-ai").exists(),
     config_path: workbuddy_ai_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_ai_path(env), wiring, set),
-    hint: "在 WorkBuddy AI 的模型选择器里选 Codex++ 的模型；接入后重启 WorkBuddy AI",
+    hint: "重启 WorkBuddy AI 后选择 Codex++ 模型。接入只让 WorkBuddy AI 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 fn codebuddy_dir(env: &AgentEnv) -> PathBuf {

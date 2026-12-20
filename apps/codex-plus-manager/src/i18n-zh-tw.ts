@@ -8,6 +8,10 @@
 
 // Plain strings: t("中文") -> TW_PLAIN["中文"].
 export const TW_PLAIN: Record<string, string> = {
+  "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "在本機 Copilot 框架的 Chat 中選 codexplus 群組（需 VS Code 1.122+）。沒出現時執行 Developer: Reload Window。Claude 和 Codex 框架需各自設定模型與登入。",
+  "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。": "在本機 Copilot 框架的 Chat 中選 codexplus 群組。沒出現時執行 Developer: Reload Window。Claude 和 Codex 框架需各自設定模型與登入。",
+  "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。": "重新啟動 WorkBuddy 後選擇 Codex++ 模型。接入只讓 WorkBuddy 呼叫本機服務，其他 Agent 不會取得它的內建額度。",
+  "重启 WorkBuddy AI 后选择 Codex++ 模型。接入只让 WorkBuddy AI 调用本地服务，其他 Agent 不会获得它的内置额度。": "重新啟動 WorkBuddy AI 後選擇 Codex++ 模型。接入只讓 WorkBuddy AI 呼叫本機服務，其他 Agent 不會取得它的內建額度。",
   "搜索 Agent，如 DeepSeek Harness 或 dsh": "搜尋 Agent，例如 DeepSeek Harness 或 dsh",
   "未找到匹配的 Agent": "找不到符合的 Agent",
   "请先运行一次 dsh，确认配置在 ~/.dsh 或 DSH_HOME 指向的目录，或将 dsh 加入 PATH，再点击右上角刷新。": "請先執行一次 dsh，確認設定在 ~/.dsh 或 DSH_HOME 指向的目錄，或將 dsh 加入 PATH，再按右上角的重新整理。",

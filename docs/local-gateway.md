@@ -122,6 +122,14 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 - **订阅额度**：ChatGPT 订阅账号读每次响应的 `x-codex-*` 头，并每 10 分钟查 `wham/usage`；Copilot 查
   `copilot_internal/user` 的本月高级请求。只在内存（`gateway::quota`），供应商池的账号行显示剩余比例和各窗口重置时间。
 
+## VS Code Chat 和客户端内置额度
+
+**在 VS Code 切换框架后找不到模型。** 「VS Code Chat」写入本机的 `chatLanguageModels.json` 与 `chat.defaultModel`。在本地 Copilot 框架下选 `codexplus` 分组，必要时执行 `Developer: Reload Window`。新版使用 `customendpoint` 与 `chat-completions`，旧版 Copilot Chat 可能使用 `customoai`。更改协议字段不会替 Claude 或 Codex 框架完成认证。使用这两个框架时，请按各自的要求登录或配置模型。要接入独立的 Claude Code 或 Codex 客户端，在「Agent 接入」里分别选择对应的 Agent。
+
+按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
+
+**在其他 Agent 里使用 WorkBuddy 或 Trae 的积分。** 「Agent 接入」让客户端调用这里配置的模型。WorkBuddy 和 WorkBuddy AI 只接收模型配置，Codex++ 不读取它们或 Trae 的登录凭据，也不转发客户端专有额度。如果服务商提供允许外部调用的 API，请在「供应商」添加服务商给出的地址和 API Key，再给需要共享的 Agent 选择同一个供应商或模型组。计费与额度取决于该 API 账户的约定。
+
 ## 在 Linux 上查找 DeepSeek Harness
 
 在「本地服务 → Agent 接入」搜索 `dsh`，结果包含折叠的实验 Agent。刚安装时点右上角刷新，立即重新探测。检测不会执行命令，也不会为了显示入口创建配置。
