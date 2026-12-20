@@ -43195,12 +43195,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const source = await sideChatSavedSource(conversation, entry);
       const assignment = await manager.getThreadProjectAssignment(source.source_id);
       if (entry.fingerprint !== fingerprint) {
-        entry.fingerprint = fingerprint;
-        entry.saveId = crypto.randomUUID();
-        entry.savedAt = new Date().toISOString();
-        entry.written = null;
-        entry.savedName = sideChatForkTitle(await manager.getConversation(source.source_id),
+        // 初始化全部成功后再提交本次保存缓存，避免 randomUUID 或标题拉取失败后重试跳过初始化。
+        const saveId = crypto.randomUUID();
+        const savedAt = new Date().toISOString();
+        const savedName = sideChatForkTitle(await manager.getConversation(source.source_id),
           await manager.getRecentConversations());
+        entry.fingerprint = fingerprint;
+        entry.saveId = saveId;
+        entry.savedAt = savedAt;
+        entry.written = null;
+        entry.savedName = savedName;
       }
       if (!entry.written) {
         const result = await postJson("/side-chat/save", {

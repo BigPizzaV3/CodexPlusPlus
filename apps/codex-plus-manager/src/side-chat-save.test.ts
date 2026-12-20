@@ -368,6 +368,88 @@ test("failed verification retains the original side and reuses the written file 
   assert.ok(context.window.__codexPlusSideChatSaveState.entries.has("side"));
 });
 
+test("failed save initialization does not poison cache on retry", async (t) => {
+  const buildScenario = () => {
+    const saveRequests: any[] = [];
+    const titles: Array<[string, string]> = [];
+    const { api, calls, context } = harness({ post: async (path, body) => {
+      assert.equal(path, "/side-chat/save");
+      saveRequests.push(body);
+      return { status: "ok", session_id: "saved", path: "/saved.jsonl" };
+    } });
+    const c = conversation();
+    let failVerify = false;
+    let recent: () => Promise<any[]> = async () => [];
+    const manager = {
+      requestClient: {},
+      getConversation: async (id: string) => id === "parent" ? { id: "parent", title: "需求讨论" } : c,
+      getRecentConversations: () => recent(),
+      getThreadProjectAssignment: async () => null,
+      setThreadTitle: async (id: string, title: string) => { titles.push([id, title]); },
+      sendRequest: async (method: string) => method === "thread/read" ? { thread: {
+        id: "saved", ephemeral: false, path: "/saved.jsonl",
+        turns: failVerify ? [] : [{ id: "t1", status: "completed", items: c.turns[0].items }],
+      } } : {},
+    };
+    api.state.manager = new WeakRef(manager);
+    api.state.entries.set("side", { source: { source_id: "parent", content: "fixed parent" } });
+    return { api, calls, context, saveRequests, titles, setRecent: (fn: () => Promise<any[]>) => { recent = fn; }, setFailVerify: (v: boolean) => { failVerify = v; } };
+  };
+
+  await t.test("randomUUID failure recovers save_id, saved_at and fork title on retry", async () => {
+    const { api, calls, context, saveRequests, titles } = buildScenario();
+    let uuidCalls = 0;
+    context.crypto = {
+      randomUUID: () => {
+        uuidCalls++;
+        if (uuidCalls === 1) throw Error("uuid unavailable");
+        return "33333333-3333-4333-8333-333333333333";
+      },
+    };
+    await api.save("side");
+    assert.equal(saveRequests.length, 0);
+    assert.equal(calls.at(-1).toast[0], "uuid unavailable");
+    await api.save("side");
+    assert.equal(saveRequests.length, 1);
+    assert.equal(saveRequests[0].save_id, "33333333-3333-4333-8333-333333333333");
+    assert.equal(typeof saveRequests[0].saved_at, "string");
+    assert.ok(Number.isFinite(Date.parse(saveRequests[0].saved_at)));
+    assert.deepEqual(titles, [["saved", "需求讨论 (2)"]]);
+    assert.equal(calls.at(-1).toast[0], "已保存为普通会话「需求讨论 (2)」，可从聊天列表打开");
+  });
+
+  await t.test("getRecentConversations failure recovers fork title on retry and preserves post-write reuse", async () => {
+    const { api, calls, saveRequests, titles, setRecent, setFailVerify } = buildScenario();
+    let recentCalls = 0;
+    setRecent(async () => {
+      recentCalls++;
+      if (recentCalls === 1) throw Error("recent list unavailable");
+      return [
+        { id: "parent", title: "需求讨论" },
+        { id: "fork-2", forkedFromId: "parent", title: "需求讨论 (2)" },
+      ];
+    });
+    await api.save("side");
+    assert.equal(saveRequests.length, 0);
+    assert.equal(calls.at(-1).toast[0], "recent list unavailable");
+
+    setFailVerify(true);
+    await api.save("side");
+    assert.equal(saveRequests.length, 1);
+    assert.equal(saveRequests[0].save_id, "22222222-2222-4222-8222-222222222222");
+    assert.equal(typeof saveRequests[0].saved_at, "string");
+    assert.ok(Number.isFinite(Date.parse(saveRequests[0].saved_at)));
+    assert.equal(titles.length, 0);
+    assert.match(calls.at(-1).toast[0], /不完整/);
+
+    setFailVerify(false);
+    await api.save("side");
+    assert.equal(saveRequests.length, 1, "已写入后校验失败再重试必须沿用原文件");
+    assert.deepEqual(titles, [["saved", "需求讨论 (3)"]]);
+    assert.equal(calls.at(-1).toast[0], "已保存为普通会话「需求讨论 (3)」，可从聊天列表打开");
+  });
+});
+
 test("failed naming retains the side and retries the same saved conversation", async () => {
   let writes = 0, names = 0;
   const { api, calls, context } = harness({ post: async () => {
