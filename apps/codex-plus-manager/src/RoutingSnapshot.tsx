@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, CircleCheck, CircleMinus, CircleX, GitBranch, Server, Terminal } from "lucide-react";
-import { agentName, allGroups, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
+import { agentName, allGroups, formatTokens, maskAccountName, providerDisplayName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { flowAgent, type FlowEntry } from "./request-flow-model";
 import { requestContext, routingPathTargets } from "./routing-session-model";
@@ -25,7 +25,7 @@ export function RoutingPath({ entry, payload }: { entry: FlowEntry; payload: Gat
         const state = accepted ? "answered" : observed?.outcome;
         const Icon = accepted ? CircleCheck : state === "skipped" ? CircleMinus : state ? CircleX : Server;
         return <div className="route-path-node" key={JSON.stringify([target.relayId, target.model])} data-outcome={state}>
-          <Icon aria-hidden="true" /><div><b>{maskAccountName(target.relayName || target.relayId)}</b><code>{target.model}</code></div>
+          <Icon aria-hidden="true" /><div><b>{maskAccountName(providerDisplayName(payload, target.relayId) ?? (target.relayName || target.relayId))}</b><code>{target.model}</code></div>
           <small>{t(accepted ? "上游已接受" : state === "skipped" ? "已跳过" : state ? "尝试失败" : "候选")}</small>
         </div>;
       })}

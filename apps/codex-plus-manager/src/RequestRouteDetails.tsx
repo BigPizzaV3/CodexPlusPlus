@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { ArrowRight, CircleCheck, CircleMinus, CircleX } from "lucide-react";
-import { failureLabel, formatTokens, maskAccountName, type RouteRecordView, type RouteStepView } from "./gateway-model";
+import { failureLabel, formatTokens, maskAccountName, providerDisplayName, type GatewayPayload, type RouteRecordView, type RouteStepView } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { requestRouteTiming, requestTimingStages } from "./request-route-timing";
 import "./RequestRouteDetails.css";
@@ -26,7 +26,6 @@ type RouteEntry = {
 
 const duration = (ms: number) => ms < 1000 ? tf("{0} 毫秒", [ms]) : tf("{0} 秒", [(ms / 1000).toFixed(2)]);
 const percentage = (part: number, total: number) => `${(part / total * 100).toLocaleString(undefined, { maximumFractionDigits: 2 })}%`;
-const provider = (id: string | undefined, name: string) => maskAccountName(name || id || "");
 
 function stepLabel(step: RouteStepView): string {
   if (step.outcome === "answered") return t("上游已接受");
@@ -39,9 +38,10 @@ const stageLabel: Record<string, string> = {
   prepare: "请求进入到路由开始", route: "路由开始到上游接受", body: "上游接受到首段响应", transfer: "首段响应至完成", finish: "上游接受到完成", first: "请求开始到首段响应",
 };
 
-export function RequestRouteDetails({ entry, agent, groupLabel, hideUsage = false, story = false, exchange }: {
-  entry: RouteEntry; agent: string; groupLabel?: string; hideUsage?: boolean; story?: boolean; exchange?: ReactNode;
+export function RequestRouteDetails({ entry, agent, groupLabel, hideUsage = false, story = false, exchange, payload = null }: {
+  entry: RouteEntry; agent: string; groupLabel?: string; hideUsage?: boolean; story?: boolean; exchange?: ReactNode; payload?: GatewayPayload | null;
 }) {
+  const provider = (id: string | undefined, name: string) => maskAccountName(providerDisplayName(payload, id) ?? (name || id || ""));
   const route = entry.route;
   const input = entry.usage?.inputTokens;
   const window = route?.contextWindow;
@@ -57,7 +57,8 @@ export function RequestRouteDetails({ entry, agent, groupLabel, hideUsage = fals
   const requestedModel = route?.requestedModel || entry.model;
   const actualModel = entry.upstreamModel;
   const contextRatio = input != null && window && window > 0 ? input / window * 100 : null;
-  const upstream = entry.relayName ? provider(entry.relayId, entry.relayName) : t("未知供应商");
+  const resolvedUpstream = provider(entry.relayId, entry.relayName ?? "");
+  const upstream = resolvedUpstream || t("未知供应商");
   const stages = story ? requestTimingStages(entry) : [];
   const outcome = !finished ? t("进行中") : entry.success === undefined ? "" : t(entry.success ? "成功" : "失败");
   const status = [outcome, entry.statusCode ? `HTTP ${entry.statusCode}` : ""].filter(Boolean).join(" · ");
@@ -87,8 +88,8 @@ export function RequestRouteDetails({ entry, agent, groupLabel, hideUsage = fals
         {switchedUpstream && <small>{t("已尝试切换供应商")}</small>}
       </div></li>}
       {finished ? <li data-success={entry.success}><div>
-        <b>{entry.relayName ? upstream : outcome || t("请求结束")}</b>{actualModel && <> · <code>{actualModel}</code></>}
-        {entry.relayName && outcome && ` · ${outcome}`}
+        <b>{resolvedUpstream ? upstream : outcome || t("请求结束")}</b>{actualModel && <> · <code>{actualModel}</code></>}
+        {resolvedUpstream && outcome && ` · ${outcome}`}
         {resultEvidence && <small>{resultEvidence}</small>}
       </div></li> : <li><div>{t("进行中")}</div></li>}
     </ol> : <div className="request-route-path">

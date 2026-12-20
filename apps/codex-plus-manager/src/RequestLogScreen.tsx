@@ -11,6 +11,7 @@ import { AgentGlyph, useGatewayPayload } from "./hub-shared";
 import {
   agentName,
   groupDisplayName,
+  providerDisplayName,
   formatQueueWait,
   formatRequestCost,
   maskAccountName,
@@ -168,9 +169,10 @@ function requestLogErrorSummary(error: string): string {
 
 type RequestLogRowProps = {
   entry: RequestLogEntry;
-  /** 模型名、上游模型名的展示名（分组别名），父组件按 entries 缓存好传进来。 */
+  /** 模型名、上游模型名与供应商当前展示名，父组件按 entries 缓存好传进来。 */
   model: string;
   upstream: string;
+  provider: string;
   expanded: boolean;
   /** 只有进行中的行用得到（算已用时）；其它行传 0，免得每秒跟着重渲染。 */
   nowMs: number;
@@ -180,14 +182,13 @@ type RequestLogRowProps = {
 };
 
 /** 请求日志的一行（含展开的明细）。按 props 记忆：自动刷新时只有变了的行（进行中、新来的）才重渲染。 */
-const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expanded, nowMs, onToggle, pool, onReplayed }: RequestLogRowProps) {
+const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, provider, expanded, nowMs, onToggle, pool, onReplayed }: RequestLogRowProps) {
   const running = entry.state === "running";
   const detailId = `request-log-detail-${entry.id}`;
   const purpose = requestPurpose(entry);
   const safeError = useMemo(() => maskRequestText(entry.error ?? ""), [entry.error]);
   const errorSummary = safeError ? requestLogErrorSummary(safeError).slice(0, 180) : "";
   const retryReasons = maskRequestText(requestLogRetryReasons(entry));
-  const provider = maskAccountName(maskRequestText(entry.relayName));
   const [copiedField, setCopiedField] = useState<"id" | "error" | "diagnostic" | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -624,13 +625,17 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   // 筛的时间段（或点进来的那一项）比日志里最早的一条还早：日志里看到的比统计少。
   const partial = oldestMs !== null && (sinceMs ?? 0) < oldestMs && (range !== "all" || relayFilter !== null || modelFilter !== "");
 
-  // 模型展示名（分组别名）按 entries 和网关数据算一次，行组件和搜索都用它，不再每行每次渲染线性查找。
+  // 模型展示名（分组别名）与供应商当前展示名按 entries 和网关数据算一次，行组件和搜索都用它，不再每行每次渲染线性查找。
   const displayNames = useMemo(() => {
-    const names = new Map<string, { model: string; upstream: string }>();
+    const names = new Map<string, { model: string; upstream: string; provider: string; rawProvider: string }>();
     for (const entry of entries) {
+      const currentProvider = providerDisplayName(payload, entry.relayId);
+      const resolvedProvider = currentProvider ?? (entry.relayName || entry.relayId || "");
       names.set(entry.id, {
         model: maskRequestText(groupDisplayName(payload, entry.model) ?? entry.model),
         upstream: maskRequestText(groupDisplayName(payload, entry.upstreamModel) ?? entry.upstreamModel),
+        provider: maskAccountName(maskRequestText(resolvedProvider)),
+        rawProvider: currentProvider ?? "",
       });
     }
     return names;
@@ -695,7 +700,10 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         t(requestDispatch(entry)),
         displayNames.get(entry.id)?.model,
         displayNames.get(entry.id)?.upstream,
+        displayNames.get(entry.id)?.provider,
+        displayNames.get(entry.id)?.rawProvider,
         entry.relayName,
+        entry.relayId,
         entry.path,
         entry.threadId ?? "",
         entry.threadTitle ?? "",
@@ -801,7 +809,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         <div className="request-log-chips">
           {relayFilter ? (
             <button className="request-log-chip" onClick={() => setRelayFilter(null)} title={t("去掉这个筛选")} type="button">
-              {tf("供应商：{0}", [relayFilter.unknown ? t("未知") : maskAccountName(maskRequestText(relayFilter.label))])}
+              {tf("供应商：{0}", [relayFilter.unknown ? t("未知") : maskAccountName(maskRequestText(providerDisplayName(payload, relayFilter.id) ?? relayFilter.label))])}
               <X aria-hidden="true" className="h-3 w-3" />
             </button>
           ) : null}
@@ -847,6 +855,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                     onReplayed={() => void load(false)}
                     onToggle={toggleExpanded}
                     pool={inspectorPool}
+                    provider={names?.provider ?? maskAccountName(maskRequestText(entry.relayName || entry.relayId || ""))}
                     upstream={names?.upstream ?? entry.upstreamModel}
                   />
                 );

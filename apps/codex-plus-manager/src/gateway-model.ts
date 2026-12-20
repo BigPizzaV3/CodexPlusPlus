@@ -1141,6 +1141,14 @@ export function groupDisplayName(payload: GatewayPayload | null, model: string):
   return found(payload?.groups ?? []) ?? found(allGroups(payload));
 }
 
+/** 仅解析供应商池中仍存在供应商的当前显示名；已删除或缺少 ID 时由调用方回退日志快照。 */
+export function providerDisplayName(payload: GatewayPayload | null, relayId?: string | null): string | undefined {
+  const id = relayId?.trim();
+  if (!id) return undefined;
+  const name = payload?.pool.find((entry) => entry.id === id)?.name?.trim();
+  return name || undefined;
+}
+
 /** 一个模型名在按钮上的显示：模型名 + 提供它的供应商；模型组显示组名。空串用池里第一个模型。 */
 export function modelDisplay(payload: GatewayPayload | null, model: string, exclude: string[] = [], selection?: DefaultModelSelection | null): ModelView {
   const title = model.trim() || agentModels(payload, exclude)[0] || "";

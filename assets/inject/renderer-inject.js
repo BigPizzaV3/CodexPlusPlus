@@ -20361,6 +20361,7 @@ ${key} = ${value}`]);
     prettyModelName: () => prettyModelName,
     priceFromDraft: () => priceFromDraft,
     protocolLabel: () => protocolLabel,
+    providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
@@ -21135,6 +21136,12 @@ ${count + 1}`;
     const key = model.trim().toLowerCase();
     const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
     return found(payload?.groups ?? []) ?? found(allGroups(payload));
+  }
+  function providerDisplayName(payload, relayId) {
+    const id = relayId?.trim();
+    if (!id) return void 0;
+    const name = payload?.pool.find((entry) => entry.id === id)?.name?.trim();
+    return name || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";

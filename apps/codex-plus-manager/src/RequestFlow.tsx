@@ -9,7 +9,7 @@ import { keepIfSame } from "./use-polling";
 import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "./i18n";
-import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountName, relativeTime, type GatewayPayload } from "./gateway-model";
+import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountName, providerDisplayName, relativeTime, type GatewayPayload } from "./gateway-model";
 import { AgentIcon } from "./gateway-ui";
 import { clockTime, flowAgent, flowElapsed, flowStatus, returningLinks, type FlowEntry } from "./request-flow-model";
 import "./RequestFlow.css";
@@ -87,7 +87,7 @@ export function useRequestFlow(intervalMs: number, limit = 30, includeThreadTitl
 export function FlowRequestRow({ entry, payload, now = Date.now() }: { entry: FlowEntry; payload: GatewayPayload | null; now?: number }) {
   const status = flowStatus(entry);
   const agent = flowAgent(entry);
-  const relay = maskAccountName(entry.relayName || entry.relayId || "");
+  const relay = maskAccountName(providerDisplayName(payload, entry.relayId) ?? (entry.relayName || entry.relayId || ""));
   const requested = groupDisplayName(payload, entry.model) ?? entry.model;
   const upstream = groupDisplayName(payload, entry.upstreamModel ?? "") ?? entry.upstreamModel;
   const model = upstream || requested || "—";

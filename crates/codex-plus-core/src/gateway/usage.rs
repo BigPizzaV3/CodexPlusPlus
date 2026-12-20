@@ -283,6 +283,12 @@ impl UsageStore {
                 };
                 let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
                 let price = effective_price.as_ref();
+                // 供应商仍在网关池中时按稳定 provider_id 解析当前名称；已删除或空名时回退历史快照（#3800）。
+                let provider_label = gateway
+                    .provider(&row.provider_id)
+                    .map(|provider| provider.relay.name.trim())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(row.provider.as_str());
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -293,7 +299,7 @@ impl UsageStore {
                 add_group(
                     &mut summary.by_provider,
                     &row.provider_id,
-                    &row.provider,
+                    provider_label,
                     &row.counts,
                     price,
                 );
@@ -314,7 +320,7 @@ impl UsageStore {
                     date: day.clone(),
                     agent: row.agent.clone(),
                     provider_id: row.provider_id.clone(),
-                    provider: row.provider.clone(),
+                    provider: provider_label.to_string(),
                     model: row.model.clone(),
                     counts: row.counts,
                 });
@@ -1139,5 +1145,68 @@ mod tests {
         gateway.providers[0] = provider;
         let fast_cost = entry_cost(&fast_entry, &gateway).unwrap();
         assert!((fast_cost.amount - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summary_resolves_current_provider_name_and_falls_back_for_deleted_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("gateway-usage.json"));
+        let day = local_day(1_790_000_000_000);
+        let text = serde_json::json!({
+            "version": 1,
+            "days": {
+                day.clone(): [
+                    {
+                        "agent": "codex",
+                        "providerId": "old-provider",
+                        "provider": "旧供应商名",
+                        "model": "gpt-6-sol",
+                        "calls": 3,
+                        "inputTokens": 300,
+                        "outputTokens": 100
+                    },
+                    {
+                        "agent": "codex",
+                        "providerId": "gone-provider",
+                        "provider": "已删旧站",
+                        "model": "gpt-6-sol",
+                        "calls": 1,
+                        "inputTokens": 100,
+                        "outputTokens": 50
+                    }
+                ]
+            }
+        });
+        std::fs::write(&store.path, text.to_string()).unwrap();
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "old-provider".to_string(),
+                name: "新供应商名".to_string(),
+                ..RelayProfile::default()
+            },
+            "custom",
+        ));
+
+        let summary = store.summary(&day, None, &gateway).unwrap();
+        let renamed = summary
+            .by_provider
+            .iter()
+            .find(|group| group.key == "old-provider")
+            .unwrap();
+        assert_eq!(renamed.label, "新供应商名");
+        let gone = summary
+            .by_provider
+            .iter()
+            .find(|group| group.key == "gone-provider")
+            .unwrap();
+        assert_eq!(gone.label, "已删旧站");
+        let renamed_route = summary
+            .daily_routes
+            .iter()
+            .find(|route| route.provider_id == "old-provider")
+            .unwrap();
+        assert_eq!(renamed_route.provider, "新供应商名");
     }
 }

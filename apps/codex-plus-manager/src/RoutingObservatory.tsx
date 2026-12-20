@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { ArrowUpRight, ChevronLeft, ChevronRight, MessageSquare, Pin, Radio, Search } from "lucide-react";
 import { AppSelect } from "./AppSelect";
 import { CxEmpty, CxSection } from "./cx-layout";
-import { agentName, allGroups, formatTokens, maskAccountName, type GatewayPayload } from "./gateway-model";
+import { agentName, allGroups, formatTokens, maskAccountName, providerDisplayName, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
 import { clockTime, flowAgent, flowStatus, type FlowEntry } from "./request-flow-model";
 import { FlowRequestRow, useRequestFlow } from "./RequestFlow";
@@ -44,10 +44,17 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
       if (purpose !== "all" && isContextCompaction(entry) !== (purpose === "compact")) return false;
       if (status !== "all" && flowStatus(entry) !== status) return false;
       if (!needle) return true;
-      const provider = (id?: string, name?: string) => maskAccountName(name || id || "");
+      const providerNames = (id?: string, name?: string) => {
+        const current = providerDisplayName(payload, id);
+        return [
+          current ? maskAccountName(current) : "",
+          current ?? "",
+          maskAccountName(name || id || ""),
+        ];
+      };
       return [group.title, group.thread, entry.id, flowAgent(entry), agentName(flowAgent(entry)), entry.model,
-        entry.upstreamModel, provider(entry.relayId, entry.relayName),
-        ...(entry.route?.steps.flatMap(step => [provider(step.relayId, step.relayName), step.model]) ?? []),
+        entry.upstreamModel, ...providerNames(entry.relayId, entry.relayName),
+        ...(entry.route?.steps.flatMap(step => [...providerNames(step.relayId, step.relayName), step.model]) ?? []),
       ].some(value => value?.toLocaleLowerCase().includes(needle));
     });
     return shows.length ? [{ group, shows }] : [];
@@ -110,7 +117,7 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
       <RoutingTotals activity={stats} onFailure={groups.some(group => group.requests.some(request => flowStatus(request) === "error")) ? () => {
         setPeriod("recent"); setPurpose("all"); setQuery(""); setStatus("error"); resetList();
       } : undefined} />
-      <RequestRouteDetails entry={entry} agent={agentName(flowAgent(entry))} hideUsage story
+      <RequestRouteDetails entry={entry} agent={agentName(flowAgent(entry))} hideUsage payload={payload} story
         groupLabel={allGroups(payload).find(group => group.id === entry.route?.groupId)?.name}
         exchange={<RoutingExchange entry={entry} onUsage={() => openRequestLog({ agent: requestLogAgent(flowAgent(entry)), relayId: entry.relayId || undefined, model: entry.model || undefined, range: "all" })} />} />
       <div className="route-context-target"><RoutingContext entry={entry} requests={timeline} onPick={pick} /></div>
