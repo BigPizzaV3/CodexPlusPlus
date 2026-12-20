@@ -8,6 +8,7 @@ import { AgentDiscussion } from "./AgentDiscussion";
 import { AppSelect } from "./AppSelect";
 import { Switch } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
+import { AutoApproveSession } from "./agent-collaboration-auto-approve";
 import { agentQueueState, DEFAULT_MAX_CONCURRENT_TASKS_LIMIT, normalizeConcurrency } from "./agent-collaboration-queue";
 import { groupDisplayName, groupsForAgent, type GatewayResult } from "./gateway-model";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
@@ -111,6 +112,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const [dirty, setDirty] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
+  const [autoApprove, setAutoApprove] = useState<"off" | "starting" | "on">("off");
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
@@ -137,9 +139,17 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const busyRef = useRef(false);
   const dirtyRef = useRef(false);
   const mcpInFlight = useRef(false);
+  const approval = useRef<AutoApproveSession | null>(null);
+  const stopAutoApprove = useCallback(() => {
+    if (!approval.current) return;
+    approval.current = null;
+    setAutoApprove("off");
+    setNotice("");
+  }, []);
 
   const applySnapshot = useCallback((next: Snapshot, saved = false) => {
     const normalized = { ...next, config: copyConfig(next.config) };
+    if (approval.current && !approval.current.matches(normalized.config, dirtyRef.current)) stopAutoApprove();
     setSnapshot(normalized);
     // 普通快照不触发运行时检查，也不能抹掉用户最近一次显式刷新的结果。
     if (saved) setRuntime(null);
@@ -154,7 +164,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       ? current : [...next.tasks].sort((a, b) => b.createdAtMs - a.createdAtMs)[0]?.id ?? "");
     const deletableSet = new Set(next.tasks.filter((task) => !unfinished(task)).map((task) => task.id));
     setCheckedIds((current) => current.filter((id) => deletableSet.has(id)));
-  }, []);
+  }, [stopAutoApprove]);
 
   const refresh = useCallback(async () => {
     if (!mounted.current || readInFlight.current || busyRef.current) return;
@@ -185,6 +195,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     mcpInFlight.current = false;
     void refresh();
     return () => {
+      approval.current = null;
       mounted.current = false;
       lifecycle.current += 1;
       requestSequence.current += 1;
@@ -194,13 +205,14 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const hasUnfinishedTasks = snapshot?.tasks.some(unfinished) ?? false;
   const hasRunnableTasks = snapshot?.tasks.some((task) => task.status === "queued" || task.status === "running") ?? false;
   const hasApprovalPending = snapshot?.tasks.some((task) => task.status === "awaiting_approval") ?? false;
+  const autoApproveActive = autoApprove === "on";
   useEffect(() => {
     if (hasUnfinishedTasks) setDebugOpen(true);
   }, [hasUnfinishedTasks]);
   // 空闲时也接收其他 MCP 客户端提交的任务，发现活跃任务后缩短刷新间隔；窗口不可见时暂停，重新可见时补一轮。
-  usePolling(refresh, hasUnfinishedTasks ? 2000 : 10000, { immediate: false });
+  usePolling(refresh, hasUnfinishedTasks || autoApproveActive ? 2000 : 10000, { immediate: false });
 
-  const mutate = async (action: string, payload: unknown, onSuccess?: (next: Snapshot) => void): Promise<boolean> => {
+  const mutate = async (action: string, payload: unknown, onSuccess?: (next: Snapshot) => void, session?: AutoApproveSession): Promise<boolean> => {
     if (!mounted.current || busyRef.current) return false;
     busyRef.current = true;
     const epoch = lifecycle.current;
@@ -214,12 +226,14 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     try {
       const next = await invoke<Snapshot>("agent_collaboration_request", { action, payload });
       if (!mounted.current || lifecycle.current !== epoch || sequence !== requestSequence.current) return false;
+      if (session && session !== approval.current) return false;
       applySnapshot(next, action === "save_config");
       setReadError("");
-      onSuccess?.(next);
+      // 应用快照时如果发现配置变化，会关闭本轮自动批准。
+      if (!session || session === approval.current) onSuccess?.(next);
       return true;
     } catch (error) {
-      if (mounted.current && lifecycle.current === epoch) {
+      if (mounted.current && lifecycle.current === epoch && (!session || session === approval.current)) {
         setActionError(errorText(error));
         if (refreshesCodex) setRuntime({ status: "error", message: errorText(error), reloadSucceeded: false, toolsReady: false, toolCount: 0, threadVerified: false, cacheRefreshed: false });
       }
@@ -232,11 +246,15 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     }
   };
 
-  const editConfig = (next: CollaborationConfig) => {
+  const markConfigDirty = () => {
+    stopAutoApprove();
     dirtyRef.current = true;
     setDirty(true);
-    setDraft(next);
     setNotice("");
+  };
+  const editConfig = (next: CollaborationConfig) => {
+    markConfigDirty();
+    setDraft(next);
   };
   useEffect(() => { setRuntimeText(String(draft.maxRuntimeMinutes)); }, [draft.maxRuntimeMinutes]);
   const parsedRuntimeMinutes = (text: string) => {
@@ -249,9 +267,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     setRuntimeText(text);
     const value = parsedRuntimeMinutes(text);
     if (value === null) {
-      dirtyRef.current = true;
-      setDirty(true);
-      setNotice("");
+      markConfigDirty();
       return;
     }
     if (value !== draft.maxRuntimeMinutes) editConfig({ ...draft, maxRuntimeMinutes: value });
@@ -289,6 +305,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   ];
   const saveRoleRouting = async (routing: typeof roleRouting) => {
     if (!payload || routingBusy) return;
+    stopAutoApprove();
     setRoutingBusy(true);
     setActionError("");
     setNotice("");
@@ -333,6 +350,34 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const tasks = [...(snapshot?.tasks ?? [])].sort((a, b) => b.createdAtMs - a.createdAtMs);
   const selected = tasks.find((task) => task.id === selectedId);
   const continuation = tasks.find((task) => task.id === continueTaskId);
+  const canStartAutoApprove = snapshot?.config.enabled && draft.enabled && !dirty && !busy && !routingBusy;
+  const toggleAutoApprove = async () => {
+    if (approval.current) {
+      stopAutoApprove();
+      setNotice(t("已关闭自动批准。"));
+      return;
+    }
+    if (!canStartAutoApprove || !snapshot || dirtyRef.current || busyRef.current) return;
+    const session = new AutoApproveSession(snapshot.config);
+    approval.current = session;
+    setAutoApprove("starting");
+    // 与写操作串行，淘汰点击前已在途的轮询。基线读取失败时保持关闭。
+    const ok = await mutate("snapshot", {}, (next) => {
+      session.initialize(next.tasks);
+      setAutoApprove("on");
+      setNotice(t("已开启自动批准。已有待批准任务仍需手动处理。"));
+    }, session);
+    if (!ok && approval.current === session) stopAutoApprove();
+  };
+  useEffect(() => {
+    const session = approval.current;
+    if (!session || !autoApproveActive || busy || busyRef.current || !snapshot) return;
+    const id = session.takeNext(snapshot, dirtyRef.current);
+    if (!id) return;
+    void mutate("approve", { id }, () => setNotice(t("已自动批准任务，正在排队启动。")), session);
+    // mutate 每次渲染都是新函数，这里只由活动状态、快照或忙碌状态变化触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoApproveActive, snapshot, busy]);
   const enabledAgents = snapshot?.config.agents.filter((agent) => agent.enabled) ?? [];
   const byRole = !continuation && agentId === "byRole";
   const mappedId = snapshot?.config.roleAgents?.[taskRole];
@@ -481,7 +526,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       <button type="button" aria-pressed={!discussion} data-active={!discussion} onClick={() => setDiscussion(false)}>
         {t("委派任务")}{hasUnfinishedTasks ? ` · ${t("执行中")}` : ""}
       </button>
-      <button type="button" aria-pressed={discussion} data-active={discussion} onClick={() => setDiscussion(true)}>{t("多模型讨论")}</button>
+      <button type="button" aria-pressed={discussion} data-active={discussion} onClick={() => { stopAutoApprove(); setDiscussion(true); }}>{t("多模型讨论")}</button>
     </div>
     {/* 两个面板保持挂载，切换时不丢任务草稿或已经收到的回答。 */}
     <div className="agent-collaboration-content" hidden={!discussion}>
@@ -516,6 +561,19 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               <input id="agent-collaboration-runtime" type="number" min={1} max={maxRuntimeMinutesLimit} step={1} value={runtimeText} disabled={!snapshot || busy === "save_config"} aria-invalid={parsedRuntimeMinutes(runtimeText) === null} onChange={(event) => editRuntimeText(event.target.value)} onBlur={() => { if (parsedRuntimeMinutes(runtimeText) === null) setRuntimeText(String(draft.maxRuntimeMinutes)); saveOnBlur(); }} />
               <span>{t("分钟")}</span>
             </label>
+          </CxRow>
+          <CxRow
+            badges={autoApprove !== "off" ? <CxBadge tone="warn">{autoApproveActive ? t("仅本页有效") : t("正在读取任务…")}</CxBadge> : null}
+            detail={t("默认关闭。仅自动批准开启后新到的任务，已有任务仍需手动处理。修改协作设置或离开委派任务页会关闭此开关。")}
+            title={t("自动批准后续任务")}
+            tooltip={t("适用于所有客户端的委派任务。跳过逐条检查后，任务可能修改文件并消耗模型额度。关闭开关不会撤回已发出的批准请求。")}
+          >
+            <Switch
+              disabled={autoApprove === "off" && !canStartAutoApprove}
+              label={t("自动批准后续任务")}
+              on={autoApprove !== "off"}
+              onToggle={toggleAutoApprove}
+            />
           </CxRow>
         </CxCard>
       </CxSection>
@@ -793,7 +851,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <div className="agent-collaboration-section-head">
           <div>
             <h2 id="agent-collaboration-tasks-title">{t("任务与结果")} <span className="agent-collaboration-count">{tasks.length}</span></h2>
-            <p role="status">{hasRunnableTasks ? t("任务执行期间每 2 秒更新状态。") : hasApprovalPending ? t("待批准任务每 2 秒更新状态。") : t("每 10 秒检查新任务，可接收其他客户端派发的任务。")}</p>
+            <p role="status">{autoApproveActive ? t("自动批准已开启，每 2 秒检查新任务。") : hasRunnableTasks ? t("任务执行期间每 2 秒更新状态。") : hasApprovalPending ? t("待批准任务每 2 秒更新状态。") : t("每 10 秒检查新任务，可接收其他客户端派发的任务。")}</p>
             {agentLoads.length > 0 && <p className="agent-collaboration-hint" aria-label={t("各 Agent 并发情况")}>{agentLoads.map(({ agent, state }) => tf("{0}：执行中 {1}/{2}，待批准 {3}，排队 {4}", [agent.name, state.running, state.concurrency, state.awaitingApproval, state.queued])).join(t("；"))}</p>}
           </div>
           {tasks.some((task) => !unfinished(task)) ? (
