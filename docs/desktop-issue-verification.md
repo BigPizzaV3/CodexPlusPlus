@@ -4,13 +4,13 @@
 
 ## 注入、重载与 Windows 包启动（#3191、#3559）
 
-macOS 已安装 ChatGPT.app 时，可在仓库根目录运行：
+macOS 上安装 ChatGPT.app 后，可以在仓库根目录运行下面的隔离测试。
 
 ```sh
 cargo test --release -p codex-plus-launcher --lib isolated_injection:: -- --ignored --nocapture
 ```
 
-此用例会新开一个隔离的未登录窗口，调试端口由该实例随机分配，不连接已打开的个人窗口。依次验证主窗口识别、首次注入、刷新后注入、模拟桥接丢失和原窗口恢复。每一步都会检查页面端拓展对象、脚本启动器和本地服务请求往返，而不是仅看端口能否连接。测试结束后退出这个隔离进程。
+此用例会新开一个隔离的未登录窗口，调试端口由该实例随机分配，不连接已打开的个人窗口。依次验证主窗口识别、首次注入、刷新后注入、模拟桥接丢失和原窗口恢复。刷新前先给旧文档加标记，再发送 `Page.reload`。只有同一窗口的新文档加载完毕、旧标记消失，页面的拓展对象和脚本启动器已就绪，而且本地服务请求已往返，才会记录刷新耗时。测试结束后退出这个隔离进程。
 
 在 Windows 上验证商店版启动前，可先在当前分支跑以下离线夹具；不需要安装包或账号：
 
@@ -37,3 +37,14 @@ cargo test --release -p codex-plus-core --test resident_helper -- --nocapture
 在管理器前端目录运行 `node --test src/read-scheduler.test.ts`。用固定时钟、同一会话和同一批只读路由运行十分钟，分别统计传统轮询和错峰调度的桥接次数。覆盖暂停、恢复、热重载以及桥接请求慢于轮询间隔的情况。只在隔离调试窗口中，可以在重新注入前设置 `window.__CODEX_PLUS_ADAPTIVE_POLLING__ = false` 作为对照。该开关不写入用户配置，不影响写操作和模型转发。
 
 用同一客户端、相同窗口大小和相同会话数量独立测量滚动。保留主题、缩放和 GPU 设置，记录滚轮事件数、帧间隔 P95、最大值和超过 50 毫秒的次数。合成列表不能代表真实大型会话，桥接次数也不能当成 CPU 百分比。
+
+## CDP 回环探测（#3858、#3191）
+
+```sh
+cargo test --locked -p codex-plus-core --lib -- cdp::endpoint_tests::cdp_reuses_the_client cdp::endpoint_tests::cdp_probes_do_not_follow
+cargo test --locked -p codex-plus-core --test all cdp_bridge::list_targets_can_query_ipv6_loopback_cdp_endpoint -- --exact
+```
+
+两种探测只请求回环地址上的 HTTP 服务。测试连续更换目标和浏览器身份，确认每次读取的是最新一代数据。另一服务返回重定向时，应拒绝跟随。IPv6 用例只在完整收到 `GET /json` 后应答，校验请求次数和完整调试地址。
+
+在 macOS 上比较相同长度的进程采样，按 `cdp::list_targets`、`cdp::browser_identity` 和 `start_bridge_watchdog` 调用栈检查 `load_native_certs`。其他路径的 HTTPS 请求可能需要读取系统证书。进程总 CPU 时间还包括服务转发、历史解析和其他任务，不能据此推算单一路由的耗时。
