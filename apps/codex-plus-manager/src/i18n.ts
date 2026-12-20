@@ -28,6 +28,7 @@ function resolveInitialLanguage(): Language {
 }
 
 let LANG: Language = resolveInitialLanguage();
+let languageRequest = 0;
 const listeners = new Set<() => void>();
 // 词典只在用到时才加载（几百 KB 的源码）：中文用户、托盘面板不再解析它们。
 // 启动时 main.tsx 先等它加载完再渲染；运行中切换语言时 setLanguage 先加载再通知界面。
@@ -96,9 +97,11 @@ export function intlLocale(): string {
 
 /** 原地切换（先加载词典再通知界面），绝不把包含凭据的表单草稿写入浏览器存储。 */
 export async function setLanguage(language: Language): Promise<void> {
+  // 选回当前语言也要取消在途的切换，防止慢到的词典覆盖最后一次选择。
+  const request = ++languageRequest;
   if (LANG === language) return;
   await loadLanguagePack(language);
-  if (LANG === language) return;
+  if (request !== languageRequest) return;
   try {
     window.localStorage.setItem(STORAGE_KEY, language);
   } catch {

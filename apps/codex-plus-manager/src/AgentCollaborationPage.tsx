@@ -78,11 +78,21 @@ const defaultConfig = (): CollaborationConfig => ({
   maxRuntimeMinutes: defaultMaxRuntimeMinutes,
 });
 const statusLabels: Record<TaskStatus, string> = {
-  awaiting_approval: "待批准", queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
+  get awaiting_approval() { return t("待批准"); },
+  get queued() { return t("排队中"); },
+  get running() { return t("执行中"); },
+  get completed() { return t("已完成"); },
+  get failed() { return t("失败"); },
+  get cancelled() { return t("已取消"); },
+  get interrupted() { return t("已中断"); },
 };
-const statusLabel = (status: TaskStatus) => statusLabels[status] ? t(statusLabels[status]) : status;
+const statusLabel = (status: TaskStatus) => statusLabels[status] ?? status;
 const unfinished = (task: TaskRecord) => task.status === "awaiting_approval" || task.status === "queued" || task.status === "running";
-const roleLabels: Record<AgentRole, string> = { coordinator: "协调者", worker: "执行者", reviewer: "审查者" };
+const roleLabels: Record<AgentRole, string> = {
+  get coordinator() { return t("协调者"); },
+  get worker() { return t("执行者"); },
+  get reviewer() { return t("审查者"); },
+};
 const absolutePath = (value: string) => /^(?:\/|[a-zA-Z]:[\\/]|\\\\)/.test(value.trim());
 const runtimeReady = (runtime?: CodexRuntime | null) => runtime?.status === "ready"
   && runtime.reloadSucceeded === true && runtime.toolsReady === true && runtime.cacheRefreshed === true;
@@ -586,10 +596,10 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             const id = draft.roleAgents?.[role] ?? "";
             const unavailable = id && (!draftEnabledAgents.some((agent) => agent.id === id)
               || snapshot?.availability?.find((item) => item.id === id)?.available === false);
-            return <CxRow key={role} title={t(roleLabels[role])}
+            return <CxRow key={role} title={roleLabels[role]}
               badges={unavailable ? <CxBadge tone="warn">{t("执行器不可用")}</CxBadge> : null}>
               <AppSelect
-                ariaLabel={tf("{0}执行器", [t(roleLabels[role])])}
+                ariaLabel={tf("{0}执行器", [roleLabels[role]])}
                 className="cx-set-select"
                 disabled={!snapshot || busy === "save_config" || (!draftEnabledAgents.length && !id)}
                 onChange={(next) => setRoleAgent(role, next)}
@@ -629,13 +639,13 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             />
           </CxRow>
           {([
-            ["coordinatorGroup", "协调者模型组", "协调与综合任务；主对话仍尊重当前会话显式选择。"],
-            ["workerGroup", "执行者模型组", "常规实现和明确的执行任务。"],
-            ["reviewerGroup", "审查者模型组", "代码审查、安全审计和高风险变更复核。"],
+            ["coordinatorGroup", t("协调者模型组"), t("协调与综合任务；主对话仍尊重当前会话显式选择。")],
+            ["workerGroup", t("执行者模型组"), t("常规实现和明确的执行任务。")],
+            ["reviewerGroup", t("审查者模型组"), t("代码审查、安全审计和高风险变更复核。")],
           ] as const).map(([key, title, detail]) => (
-            <CxRow key={key} detail={t(detail)} title={t(title)}>
+            <CxRow key={key} detail={detail} title={title}>
               <AppSelect
-                ariaLabel={t(title)}
+                ariaLabel={title}
                 className="cx-set-select"
                 disabled={!payload || routingBusy}
                 onChange={(value) => void saveRoleRouting({ ...roleRouting, [key]: value })}
@@ -832,7 +842,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               disabled={submitting}
               id="agent-collaboration-role"
               onChange={(next) => setTaskRole(next as AgentRole)}
-              options={Object.entries(roleLabels).map(([value, label]) => ({ value, label: t(label) }))}
+              options={Object.entries(roleLabels).map(([value, label]) => ({ value, label }))}
               value={taskRole}
             /></div>
             {targetAgent?.id === "codex" && roleRouting.routeCodexCliTasks && <div className="mg-field"><span>{t("模型组覆盖")}</span><AppSelect
@@ -938,7 +948,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
                   >
                     <span className="agent-collaboration-task-title"><strong>{agentName(task.agentId)}</strong><span className="agent-collaboration-status" data-status={task.status}>{statusLabel(task.status)}</span></span>
                     <span className="agent-collaboration-task-prompt">{task.prompt}</span>
-                    <small>{formatTime(task.createdAtMs)}{task.role ? ` · ${t(roleLabels[task.role])}` : ""}{task.roleMapped ? ` · ${t("角色映射")}` : ""}{task.modelGroup ? ` · group/${task.modelGroup}` : ""}{task.parentTaskId ? ` · ${t("续聊")}` : ""}</small>
+                    <small>{formatTime(task.createdAtMs)}{task.role ? ` · ${roleLabels[task.role]}` : ""}{task.roleMapped ? ` · ${t("角色映射")}` : ""}{task.modelGroup ? ` · group/${task.modelGroup}` : ""}{task.parentTaskId ? ` · ${t("续聊")}` : ""}</small>
                   </button>
                 </li>
               );
@@ -980,8 +990,8 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             </div></div>
             <dl className="agent-collaboration-task-meta">
               <dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd>
-              {selected.role && <><dt>{t("角色")}</dt><dd>{t(roleLabels[selected.role])}</dd></>}
-              {selected.roleMapped && selected.role && <><dt>{t("角色映射")}</dt><dd>{t(roleLabels[selected.role])} → {agentName(selected.agentId)} ({selected.agentId})</dd></>}
+              {selected.role && <><dt>{t("角色")}</dt><dd>{roleLabels[selected.role]}</dd></>}
+              {selected.roleMapped && selected.role && <><dt>{t("角色映射")}</dt><dd>{roleLabels[selected.role]} → {agentName(selected.agentId)} ({selected.agentId})</dd></>}
               {selected.modelGroup && <><dt>{t("模型组快照")}</dt><dd>group/{selected.modelGroup}</dd></>}
               <dt>{t("任务 ID")}</dt><dd>{selected.id}</dd>
               <dt>{t("更新时间")}</dt><dd>{formatTime(selected.updatedAtMs)}</dd>
