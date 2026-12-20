@@ -3038,18 +3038,16 @@ fn write_codex_live_atomic_with(
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
     let old_auth = read_optional_bytes(&auth_path)?;
-    let apply_native_selection = crate::native_auth::is_default_home(home)
-        && SettingsStore::default().load()?.native_auth_selection.is_some();
-    let auth_bytes = auth_bytes.or_else(|| {
-        apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
-    });
-    let projected_auth = auth_bytes
-        .map(|bytes| {
-            let proposed = std::str::from_utf8(bytes).context("auth.json 不是有效 UTF-8")?;
-            crate::native_auth::project_native_auth(home, proposed).map(String::into_bytes)
-        })
-        .transpose()?;
-    let auth_bytes = projected_auth.as_deref();
+    let is_default_home = crate::native_auth::is_default_home(home);
+    let default_settings = if is_default_home {
+        Some(SettingsStore::default().load()?)
+    } else {
+        None
+    };
+    let chatgpt_compat_active = default_settings
+        .as_ref()
+        .is_some_and(|settings| settings.chatgpt_compat_enabled)
+        && crate::chatgpt_compat_apply::enabled();
     #[cfg(windows)]
     let normalized_config_text = config_text.map(normalize_config_text_for_write);
     #[cfg(windows)]
@@ -3066,11 +3064,39 @@ fn write_codex_live_atomic_with(
             sync_managed_session_provider(&mut doc, had_managed);
             let rendered = ensure_trailing_newline(doc.to_string());
             let projected = crate::native_auth::project_native_auth_config(home, &rendered)?;
+            let projected = if chatgpt_compat_active {
+                crate::chatgpt_compat_apply::project_config_contents(&projected)?
+            } else {
+                projected
+            };
             Some(ensure_trailing_newline(projected))
         }
         None => None,
     };
     let config_text = config_text.as_deref();
+
+    let allow_local_login = config_text.map_or_else(
+        || crate::chatgpt_compat_apply::uses_custom_provider(home).unwrap_or(false),
+        crate::chatgpt_compat_apply::config_supports_local_login,
+    );
+    let apply_native_selection = default_settings
+        .as_ref()
+        .is_some_and(|settings| settings.native_auth_selection.is_some());
+    let auth_bytes = auth_bytes.or_else(|| {
+        apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
+    });
+    let projected_auth = auth_bytes
+        .map(|bytes| {
+            let proposed = std::str::from_utf8(bytes).context("auth.json 不是有效 UTF-8")?;
+            crate::native_auth::project_native_auth_with_local_login(
+                home,
+                proposed,
+                allow_local_login,
+            )
+            .map(String::into_bytes)
+        })
+        .transpose()?;
+    let auth_bytes = projected_auth.as_deref();
 
     if let Some(config_text) = config_text {
         validate_toml_config(config_text, &config_path)?;
@@ -3080,10 +3106,16 @@ fn write_codex_live_atomic_with(
     }
 
     let old_config = read_optional_bytes(&config_path)?;
+    let auth_changed = auth_bytes.is_some_and(|bytes| old_auth.as_deref() != Some(bytes));
+    let config_changed =
+        config_text.is_some_and(|text| old_config.as_deref() != Some(text.as_bytes()));
+    if !auth_changed && !config_changed {
+        return Ok(None);
+    }
     let backup_path = create_live_backup(home, old_config.as_deref(), old_auth.as_deref())?;
     let mut auth_written = false;
 
-    if let Some(auth_bytes) = auth_bytes {
+    if auth_changed && let Some(auth_bytes) = auth_bytes {
         if read_optional_bytes(&auth_path)? != old_auth {
             anyhow::bail!("原生登录已被其他进程更新，已停止覆盖，请重试");
         }
@@ -3093,7 +3125,7 @@ fn write_codex_live_atomic_with(
         auth_written = true;
     }
 
-    if let Some(config_text) = config_text {
+    if config_changed && let Some(config_text) = config_text {
         let result = (|| {
             if read_optional_bytes(&config_path)? != old_config {
                 anyhow::bail!("config.toml 已被其他进程更新，已停止覆盖，请重试");

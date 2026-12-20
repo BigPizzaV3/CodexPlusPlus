@@ -182,9 +182,13 @@ fn toml_provider_has_own_key(table: &toml_edit::Item) -> bool {
 ///
 /// `requires_openai_auth = true` 又没有 `experimental_bearer_token` / `env_key` / 鉴权请求头的供应商会拿
 /// `auth.json` 的登录当凭据，换成假登录后同样发不出去，也算不上。
-fn uses_custom_provider(home: &Path) -> anyhow::Result<bool> {
+pub(crate) fn uses_custom_provider(home: &Path) -> anyhow::Result<bool> {
     let text = restore::read_optional(&home.join("config.toml"))?;
-    let value = restore::toml_value(text.as_deref())?;
+    uses_custom_provider_text(text.as_deref())
+}
+
+fn uses_custom_provider_text(text: Option<&str>) -> anyhow::Result<bool> {
+    let value = restore::toml_value(text)?;
     let Some(provider) = value
         .get("model_provider")
         .and_then(Value::as_str)
@@ -199,6 +203,46 @@ fn uses_custom_provider(home: &Path) -> anyhow::Result<bool> {
         .unwrap_or(false);
     let has_own_key = table.is_some_and(json_provider_has_own_key);
     Ok(!needs_login || has_own_key)
+}
+
+/// 目标 `config.toml` 文本是否允许叠加虚拟账号（非内置 `openai` 且自带凭据或无需 OpenAI 登录）。
+pub(crate) fn config_supports_local_login(config_contents: &str) -> bool {
+    uses_custom_provider_text(Some(config_contents)).unwrap_or(false)
+}
+
+/// `auth.json` 文本当前是否承载本地虚拟账号假登录。
+pub(crate) fn auth_has_local_login(auth_contents: &str) -> bool {
+    serde_json::from_str::<Value>(auth_contents)
+        .ok()
+        .is_some_and(|auth| {
+            auth.get("tokens")
+                .is_some_and(chatgpt_compat::is_local_login_tokens)
+        })
+}
+
+/// 写入默认 `codex_home/config.toml` 前的虚拟账号投影（#3807）：
+/// 虚拟账号已激活且目标配置支持虚拟账号时，在落盘前一次性叠加上 `chatgpt_base_url` 与
+/// `requires_openai_auth = true`，避免网关刷新或直连切换先写出无虚拟账号的中间态触发 Codex 刷新掉登录。
+pub(crate) fn project_config_contents(config_contents: &str) -> anyhow::Result<String> {
+    if !enabled() || !config_supports_local_login(config_contents) {
+        return Ok(config_contents.to_string());
+    }
+    let Ok(mut doc) = config_contents.parse::<DocumentMut>() else {
+        return Ok(config_contents.to_string());
+    };
+    doc["chatgpt_base_url"] = toml_edit::value(backend_url());
+    if let Some((provider, original)) = provider_needing_login_declaration(&doc) {
+        save_provider_declaration(&ProviderDeclaration {
+            provider: provider.clone(),
+            original,
+        })?;
+        doc["model_providers"][provider.as_str()]["requires_openai_auth"] = toml_edit::value(true);
+    }
+    let mut rendered = doc.to_string();
+    if config_contents.ends_with('\n') && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Ok(rendered)
 }
 
 fn backend_url() -> String {

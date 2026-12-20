@@ -6708,3 +6708,259 @@ fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids()
     assert!(plan.candidates[0].relay.base_url.contains("replacement.test"));
     assert!(resolve_plan(&gateway, &ToolId::Codex, CONSOLIDATE, None).is_err());
 }
+
+/// #3807：开启虚拟账号（chatgpt_compat_enabled）后，在网关模式新增/删除供应商触发
+/// `refresh_enabled` 不应抹掉 `auth.json` 的本地假登录和 `config.toml` 的
+/// `chatgpt_base_url` / `requires_openai_auth = true`，也不应误推 `connection_generation`。
+#[test]
+fn gateway_provider_add_and_delete_preserves_virtual_login_and_connection_generation() {
+    use codex_plus_core::chatgpt_compat_apply;
+    use codex_plus_core::gateway::connection_generation;
+    use codex_plus_core::settings::{NativeAuthSelection, SettingsStore};
+
+    let _isolated = crate::common::IsolatedTestState::new();
+    let home = codex_plus_core::codex_home::default_codex_home_dir();
+    let _ = chatgpt_compat_apply::release(&home);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = chatgpt_compat_apply::release(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(home.clone());
+
+    let mut fixture = fixture(57411);
+    fixture.ctx.codex_home = home.clone();
+    fixture.ctx.settings = SettingsStore::default();
+    let ctx = &fixture.ctx;
+    seed_direct_with_user_root_settings(ctx);
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+
+    // 模拟在「Codex 登录身份」选择「虚拟账号」后的落盘状态：
+    // settings.chatgpt_compat_enabled = true 且 native_auth_selection = Some(None)。
+    let mut settings = ctx.settings.load().unwrap();
+    settings.chatgpt_compat_enabled = true;
+    settings.native_auth_selection = Some(NativeAuthSelection::None);
+    ctx.settings.save(&settings).unwrap();
+    chatgpt_compat_apply::reconcile(&home, true).unwrap();
+
+    let assert_virtual_login_intact = |stage: &str| {
+        let config_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let config: toml::Value = config_text.parse().unwrap();
+        let chatgpt_base_url = config
+            .get("chatgpt_base_url")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        assert!(
+            chatgpt_base_url.contains("localhost:") && chatgpt_base_url.ends_with("/backend-api/"),
+            "{stage} 后 config.toml 丢失 chatgpt_base_url：{config_text}"
+        );
+        let provider = config["model_provider"].as_str().unwrap();
+        assert_eq!(
+            config["model_providers"][provider]["requires_openai_auth"].as_bool(),
+            Some(true),
+            "{stage} 后 requires_openai_auth 被改回 false：{config_text}"
+        );
+        let auth: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            auth["auth_mode"].as_str(),
+            Some("chatgpt"),
+            "{stage} 后 auth.json 丢失虚拟登录 auth_mode：{auth}"
+        );
+        assert_eq!(
+            auth.pointer("/tokens/account_id").and_then(Value::as_str),
+            Some(chatgpt_compat_apply::account_id()),
+            "{stage} 后 auth.json 丢失虚拟登录 tokens：{auth}"
+        );
+    };
+    assert_virtual_login_intact("启用虚拟账号");
+    let generation_before = connection_generation::read(&home).unwrap();
+
+    // 1. 新增供应商并刷新网关配置。
+    let mut second = deepseek_input();
+    second.name = "Second Relay".into();
+    second.base_url = "https://api.second.test/v1".into();
+    second.model = "second-model".into();
+    second.model_list = "second-model".into();
+    let (_, second_id) = create_provider(&ctx.gateway, &second, "manual", None).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_virtual_login_intact("新增供应商");
+    assert_eq!(
+        connection_generation::read(&home).unwrap(),
+        generation_before,
+        "新增供应商后不应触发无意义的连接代际变化"
+    );
+
+    // 2. 删除供应商并刷新网关配置。
+    delete_provider(&ctx.gateway, &second_id).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_virtual_login_intact("删除供应商");
+    assert_eq!(
+        connection_generation::read(&home).unwrap(),
+        generation_before,
+        "删除供应商后不应触发无意义的连接代际变化"
+    );
+
+    // 3. 即使 native_auth_selection 为 None（旧版设置），新增可借出的官方账号供应商也不应自动借出覆盖虚拟登录。
+    let mut settings_legacy = ctx.settings.load().unwrap();
+    settings_legacy.native_auth_selection = None;
+    ctx.settings.save(&settings_legacy).unwrap();
+    ctx.gateway
+        .update(|gateway| {
+            let mut official = RelayProfile::default();
+            official.id = "chatgpt-pool".into();
+            official.name = "ChatGPT Pool".into();
+            official.relay_mode = RelayMode::Official;
+            official.model = "gpt-5.4".into();
+            official.model_list = "gpt-5.4".into();
+            official.auth_contents = json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": "real-pool-token",
+                    "refresh_token": "real-pool-refresh",
+                    "account_id": "acc-pool-real"
+                },
+                "codex_plus_gateway_owned": true
+            })
+            .to_string();
+            gateway
+                .providers
+                .push(codex_plus_core::gateway::store::GatewayProvider::new(
+                    official,
+                    "login:chatgpt",
+                ));
+            Ok(())
+        })
+        .unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_virtual_login_intact("新增官方账号供应商");
+    assert_eq!(
+        connection_generation::read(&home).unwrap(),
+        generation_before,
+        "新增官方账号供应商不应抢占虚拟登录并触发重连"
+    );
+
+    // 4. 关闭虚拟账号时仍能干净还原 chatgpt_base_url 与 requires_openai_auth = false。
+    chatgpt_compat_apply::release(&home).unwrap();
+    let restored: toml::Value = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(restored.get("chatgpt_base_url").is_none());
+    assert_eq!(
+        restored["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+        Some(false)
+    );
+}
+
+/// #3807：直连模式下启用虚拟账号后，在自定义 API Key 供应商之间切换应保留虚拟登录，
+/// 切到内置官方供应商时不把虚拟登录带进去。
+#[test]
+fn direct_custom_provider_switch_preserves_virtual_login_while_official_clears_it() {
+    use codex_plus_core::chatgpt_compat_apply;
+    use codex_plus_core::relay_switch::switch_relay_profile_in_home;
+    use codex_plus_core::settings::{NativeAuthSelection, SettingsStore};
+
+    let _isolated = crate::common::IsolatedTestState::new();
+    let home = codex_plus_core::codex_home::default_codex_home_dir();
+    let _ = chatgpt_compat_apply::release(&home);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = chatgpt_compat_apply::release(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(home.clone());
+
+    let store = SettingsStore::default();
+    let mut relay_a = codex_plus_core::provider_import::pool_relay_profile(
+        "Direct A",
+        "https://api.direct-a.test/v1",
+        "sk-direct-a",
+        RelayProtocol::Responses,
+        "gpt-5.4",
+        "gpt-5.4",
+        &[],
+    )
+    .unwrap();
+    relay_a.id = "direct-a".into();
+    let mut relay_b = codex_plus_core::provider_import::pool_relay_profile(
+        "Direct B",
+        "https://api.direct-b.test/v1",
+        "sk-direct-b",
+        RelayProtocol::Responses,
+        "gpt-5.4",
+        "gpt-5.4",
+        &[],
+    )
+    .unwrap();
+    relay_b.id = "direct-b".into();
+    let mut official = RelayProfile::default();
+    official.id = "official".into();
+    official.name = "Official".into();
+    official.relay_mode = RelayMode::Official;
+    official.config_contents = "model = \"gpt-5.4\"\n".into();
+    official.auth_contents = "{}".into();
+
+    let mut settings = BackendSettings::default();
+    settings.relay_profiles_enabled = true;
+    settings.active_relay_id = "direct-a".into();
+    settings.relay_profiles = vec![relay_a, relay_b, official];
+    switch_relay_profile_in_home(&store, &home, settings, "").unwrap();
+
+    let mut settings = store.load().unwrap();
+    settings.chatgpt_compat_enabled = true;
+    settings.native_auth_selection = Some(NativeAuthSelection::None);
+    store.save(&settings).unwrap();
+    chatgpt_compat_apply::reconcile(&home, true).unwrap();
+
+    // 切到另一家直连 API Key 供应商：保留虚拟登录与 chatgpt_base_url。
+    let mut next = store.load().unwrap();
+    next.active_relay_id = "direct-b".into();
+    switch_relay_profile_in_home(&store, &home, next, "direct-a").unwrap();
+    let config_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    let config: toml::Value = config_text.parse().unwrap();
+    assert!(
+        config
+            .get("chatgpt_base_url")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|url| url.contains("localhost:") && url.ends_with("/backend-api/")),
+        "切换直连自定义供应商后丢失 chatgpt_base_url：{config_text}"
+    );
+    let provider = config["model_provider"].as_str().unwrap();
+    assert_eq!(
+        config["model_providers"][provider]["requires_openai_auth"].as_bool(),
+        Some(true),
+        "切换直连自定义供应商后 requires_openai_auth 应保持 true：{config_text}"
+    );
+    let auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(
+        auth.pointer("/tokens/account_id").and_then(Value::as_str),
+        Some(chatgpt_compat_apply::account_id()),
+        "切换直连自定义供应商后丢失虚拟登录：{auth}"
+    );
+
+    // 切到内置官方供应商：不得把 chatgpt_base_url 或假登录带进官方配置。
+    let mut to_official = store.load().unwrap();
+    to_official.active_relay_id = "official".into();
+    switch_relay_profile_in_home(&store, &home, to_official, "direct-b").unwrap();
+    let official_config: toml::Value = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(official_config.get("chatgpt_base_url").is_none());
+    let official_auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
+    assert!(official_auth.pointer("/tokens/account_id").is_none());
+}
