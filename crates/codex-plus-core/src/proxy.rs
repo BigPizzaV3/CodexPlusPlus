@@ -145,13 +145,22 @@ pub fn detect_system_proxy_for_url(url: &str) -> Option<String> {
 /// 探测要等 DHCP / DNS 超时，每个上游都挨一次就成了所有 Windows 用户的首字延迟。
 /// 结果按目标源短时缓存，PAC 脚本不必每个请求都下载执行一次。
 pub fn detect_system_proxy_for_relay_url(url: &str) -> Option<String> {
-    if let Some(proxy) = detect_system_proxy() {
-        return Some(proxy);
-    }
+    relay_proxy_for_url(url).filter(|proxy| !crate::relay_proxy::is_direct_proxy(proxy))
+}
+
+/// 内部保留 PAC 的 DIRECT 决定。公开查询仍只返回可用的代理地址。
+pub(crate) fn relay_proxy_for_url(url: &str) -> Option<String> {
     #[cfg(windows)]
-    { cached_auto_proxy_for_url(url, |url| windows_pac_proxy(url, RELAY_AUTO_PROXY_POLICY)) }
+    {
+        windows_system_proxy_for_url(Some(url)).or_else(|| {
+            cached_auto_proxy_for_url(url, |url| windows_pac_proxy(url, RELAY_AUTO_PROXY_POLICY))
+        })
+    }
     #[cfg(not(windows))]
-    { let _ = url; None }
+    {
+        let _ = url;
+        detect_system_proxy()
+    }
 }
 
 /// 按 URL 求自动代理时允许用哪些来源。
@@ -295,9 +304,16 @@ fn windows_pac_proxy(url: &str, policy: AutoProxyPolicy) -> Option<String> {
         };
         let mut info = WINHTTP_PROXY_INFO::default();
         let result = WinHttpGetProxyForUrl(session, PCWSTR(url_wide.as_ptr()), &mut options, &mut info);
-        let proxy = if result.is_ok() && info.dwAccessType != WINHTTP_ACCESS_TYPE_NO_PROXY {
-            wide_ptr_to_string(info.lpszProxy.0).and_then(|value| parse_windows_proxy_server(&value))
-        } else { None };
+        let proxy = if result.is_err() {
+            None
+        } else {
+            windows_auto_proxy_result(
+                url,
+                policy,
+                info.dwAccessType == WINHTTP_ACCESS_TYPE_NO_PROXY,
+                wide_ptr_to_string(info.lpszProxy.0).as_deref(),
+            )
+        };
         for pointer in [info.lpszProxy, info.lpszProxyBypass] {
             if !pointer.is_null() { let _ = GlobalFree(HGLOBAL(pointer.0.cast())); }
         }
@@ -337,27 +353,52 @@ fn normalize_proxy_url(value: &str) -> Option<String> {
     Some(format!("http://{value}"))
 }
 
+#[cfg(any(test, windows))]
+fn windows_auto_proxy_result(
+    url: &str,
+    policy: AutoProxyPolicy,
+    direct: bool,
+    proxy: Option<&str>,
+) -> Option<String> {
+    if direct {
+        // WinHTTP 明确选了直连，不等于查不到系统设置。转发时不能再套上环境代理。
+        return (policy == AutoProxyPolicy::PacUrlOnly)
+            .then(|| crate::relay_proxy::DIRECT_PROXY.to_string());
+    }
+    parse_windows_proxy_server_for_url(proxy?, Some(url))
+}
+
+#[cfg(any(test, windows))]
 fn parse_windows_proxy_server(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
+    parse_windows_proxy_server_for_url(value, None)
+}
 
-    if value.contains('=') {
-        for wanted_scheme in ["https", "http"] {
-            for entry in value.split(';').map(str::trim) {
-                let Some((scheme, proxy)) = entry.split_once('=') else {
-                    continue;
-                };
-                if scheme.eq_ignore_ascii_case(wanted_scheme) {
-                    return normalize_proxy_url(proxy);
-                }
-            }
+/// WinHTTP 的列表用分号或空白隔开，每项可限定目标协议（#3220）。
+/// 只取首个适用的地址，不能把后备代理拼进端口或误把 HTTPS 的代理用在 HTTP 上。
+#[cfg(any(test, windows))]
+fn parse_windows_proxy_server_for_url(value: &str, url: Option<&str>) -> Option<String> {
+    let entries = || value.split(|c: char| c == ';' || c.is_ascii_whitespace())
+        .filter(|entry| !entry.is_empty());
+    let by_scheme = |wanted: &str| entries().find_map(|entry| {
+        let (scheme, proxy) = entry.split_once('=')?;
+        if !scheme.eq_ignore_ascii_case(wanted) {
+            return None;
         }
-        return None;
-    }
-
-    normalize_proxy_url(value)
+        normalize_proxy_url(proxy)
+    });
+    let scoped = match url.and_then(|url| url.trim().split_once("://")) {
+        Some((scheme, _)) => by_scheme(scheme),
+        None => by_scheme("https").or_else(|| by_scheme("http")),
+    };
+    scoped.or_else(|| entries().find_map(|entry| {
+        // 带认证信息的完整 URL 也可能含等号。
+        if let Some((prefix, _)) = entry.split_once('=')
+            && !prefix.contains("://")
+        {
+            return None;
+        }
+        normalize_proxy_url(entry)
+    }))
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -457,13 +498,22 @@ fn platform_system_proxy() -> Option<String> {
 
 #[cfg(windows)]
 fn windows_system_proxy() -> Option<String> {
+    windows_system_proxy_for_url(None)
+}
+
+#[cfg(windows)]
+fn windows_system_proxy_for_url(url: Option<&str>) -> Option<String> {
     use self::wininet::{INTERNET_SETTINGS, read_dword, read_string};
 
     if read_dword(INTERNET_SETTINGS, "ProxyEnable")? == 0 {
         return None;
     }
 
-    parse_windows_proxy_server(&read_string(INTERNET_SETTINGS, "ProxyServer")?)
+    let proxies = read_string(INTERNET_SETTINGS, "ProxyServer")?;
+    match url {
+        Some(url) => parse_windows_proxy_server_for_url(&proxies, Some(url)),
+        None => parse_windows_proxy_server(&proxies),
+    }
 }
 
 /// HKCU 下 WinINET 代理设置的读取（系统代理检测与 Codex 启动的 NO_PROXY 共用）。
@@ -654,6 +704,34 @@ mod tests {
             ),
             Some("http://secure-proxy.example.test:8443".to_string())
         );
+    }
+
+    #[test]
+    fn relay_pac_direct_is_distinct_from_missing_or_failed_detection() {
+        let url = "https://relay.example/v1";
+        assert_eq!(
+            windows_auto_proxy_result(url, RELAY_AUTO_PROXY_POLICY, true, None).as_deref(),
+            Some(crate::relay_proxy::DIRECT_PROXY)
+        );
+        assert_eq!(windows_auto_proxy_result(url, RELAY_AUTO_PROXY_POLICY, false, None), None);
+        assert_eq!(windows_auto_proxy_result(url, AutoProxyPolicy::PacAndAutoDetect, true, None), None);
+    }
+
+    #[test]
+    fn relay_proxy_list_matches_target_scheme_and_uses_one_address() {
+        let proxies = "https=secure.test:3128 http=plain.test:8080;http=backup.test:80";
+        for (url, expected) in [
+            ("http://relay.example/v1", "http://plain.test:8080"),
+            ("https://relay.example/v1", "http://secure.test:3128"),
+        ] {
+            assert_eq!(
+                windows_auto_proxy_result(url, RELAY_AUTO_PROXY_POLICY, false, Some(proxies)).as_deref(),
+                Some(expected),
+            );
+        }
+        assert_eq!(parse_windows_proxy_server_for_url("https=secure.test:3128", Some("http://relay.example")), None);
+        assert_eq!(parse_windows_proxy_server("one.test:80;two.test:90").as_deref(), Some("http://one.test:80"));
+        assert_eq!(parse_windows_proxy_server(" one.test:80  two.test:90 ").as_deref(), Some("http://one.test:80"));
     }
 
     #[test]
