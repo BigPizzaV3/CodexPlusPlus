@@ -869,25 +869,53 @@ fn untyped_stream_error(data: &Value) -> bool {
         })
 }
 
+fn explicit_responses_terminal(data: &Value) -> bool {
+    match data["type"].as_str() {
+        Some("response.completed") => {
+            data.pointer("/response/status").is_none_or(|s| s == "completed")
+                && data.pointer("/response/error").is_none_or(Value::is_null)
+                && data.get("error").is_none_or(Value::is_null)
+        }
+        Some("response.failed" | "response.incomplete" | "error") => true,
+        _ => untyped_stream_error(data),
+    }
+}
+
+/// 个别兼容站在最后一个完整 JSON 与 data: [DONE] 之间只写一个换行。
+/// 只在前一段已经是明确终态时修复分帧。普通多行 data、残缺 JSON 和仅有
+/// [DONE] 都不能生成成功事件，失败终态也必须继续按失败处理。
+pub(crate) fn split_joined_done(block: &str, responses: bool) -> Option<(&str, &str)> {
+    let trimmed = block.trim_end_matches(['\r', '\n']);
+    if !trimmed.trim_end().ends_with("[DONE]") {
+        return None;
+    }
+    let split = trimmed.rfind('\n')? + 1;
+    if strip_sse_field(&trimmed[split..], "data")?.trim() != "[DONE]" {
+        return None;
+    }
+    let (event, marker) = block.split_at(split);
+    let data = sse_block_json(event)?;
+    let terminal = if responses {
+        explicit_responses_terminal(&data)
+    } else {
+        data.pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || data.get("error").is_some_and(Value::is_object)
+    };
+    terminal.then_some((event, marker))
+}
+
 /// 部分上游在最后一个 data 行后直接正常结束 HTTP。只给完整 JSON 中明确的
 /// Responses 终态补分隔符，不能仅凭 event 行、[DONE]、残缺 JSON 或 EOF 判成功。
 fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
     if tail.is_empty() || tail.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
         return None;
     }
-    let json = sse_block_json(std::str::from_utf8(tail).ok()?)?;
-    match json.get("type").and_then(Value::as_str).unwrap_or_default() {
-        "response.completed" => {
-            if json.pointer("/response/status").is_some_and(|s| s != "completed")
-                || json.pointer("/response/error").is_some_and(|e| !e.is_null())
-                || json.get("error").is_some_and(|e| !e.is_null())
-            {
-                return None;
-            }
-        }
-        "response.failed" | "response.incomplete" | "error" => {}
-        _ if untyped_stream_error(&json) => {}
-        _ => return None,
+    let block = std::str::from_utf8(tail).ok()?;
+    let json = sse_block_json(split_joined_done(block, true).map_or(block, |(event, _)| event))?;
+    if !explicit_responses_terminal(&json) {
+        return None;
     }
     Some(if tail.ends_with(b"\r\n") {
         b"\r\n"
@@ -951,8 +979,16 @@ async fn read_responses_stream_for_buffering(
             };
         }
         while let Some(boundary) = next_sse_boundary(&buffered, scanned.max(resume)) {
-            let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
-            scanned = boundary;
+            let raw = &buffered[scanned..boundary];
+            // 只在 UTF-8 有效时用文本字节偏移修改原始流，不能拿替换字符的长度定位。
+            let split = std::str::from_utf8(raw).ok()
+                .and_then(|text| split_joined_done(text, true))
+                .map(|(event, _)| event.len());
+            let block = String::from_utf8_lossy(&raw[..split.unwrap_or(raw.len())]).into_owned();
+            if let Some(offset) = split {
+                buffered.insert(scanned + offset, b'\n');
+            }
+            scanned = boundary + usize::from(split.is_some());
             let Some(event) = sse_block_type(&block) else {
                 continue;
             };
@@ -1275,8 +1311,8 @@ fn normalized_overload_failure_event(data_json: &Value) -> Option<String> {
 /// Codex 只把 `response.failed` / `response.incomplete` 当终态；裸 `error`
 /// 事件会被当成网络断流（stream closed before response.completed）自动重试，
 /// 而策略拒绝重试也不会成功，只会反复触发。只认明确的策略/审核类 code，
-/// 其它 `error` 事件保持原样转发，不改变既有行为。
-fn normalized_policy_failure_event(data_json: &Value) -> Option<String> {
+/// 另处理上游明确拒绝输入长度的错误，其它事件保持原样。
+fn normalized_permanent_failure_event(data_json: &Value) -> Option<String> {
     let error = data_json.get("error")?;
     let code = error.get("code").and_then(Value::as_str).unwrap_or_default();
     let message = error
@@ -1288,7 +1324,13 @@ fn normalized_policy_failure_event(data_json: &Value) -> Option<String> {
         || lowered.contains("cyber policy")
         || lowered.contains("content_policy")
         || lowered.contains("moderation");
-    if !is_policy_rejection {
+    // 已超出窗口的同一份输入也不能靠重连恢复。仅匹配明确错误码，避免把
+    // 过载、网关超时等可重试问题一并归为不可重试。
+    let context_exceeded = matches!(
+        code.to_ascii_lowercase().as_str(),
+        "context_length_exceeded" | "max_context_length_exceeded" | "request_too_large"
+    );
+    if !is_policy_rejection && !context_exceeded {
         return None;
     }
     let response_id = data_json
@@ -3419,6 +3461,7 @@ impl CompactionSseConverter {
     }
 
     fn handle_upstream_sse_block(&mut self, block: &str) {
+        let block = split_joined_done(block, self.responses_wire).map_or(block, |(event, _)| event);
         let mut event_name = "";
         let mut data_parts: Vec<&str> = Vec::new();
         for line in block.lines() {
@@ -4589,6 +4632,13 @@ impl ChatSseToResponsesConverter {
     }
 
     fn handle_block(&mut self, block: &str, output: &mut String, at_eof: bool) {
+        if let Some((event, marker)) = split_joined_done(block, false) {
+            self.handle_block(event, output, at_eof);
+            if !self.failed {
+                self.handle_block(marker, output, at_eof);
+            }
+            return;
+        }
         let mut event_name: Option<String> = None;
         let mut data_parts = Vec::new();
         for line in block.lines() {
@@ -5541,8 +5591,13 @@ async fn open_responses_proxy_request_once(
                 );
             }
         }
-        let header_timeout =
-            responses_request_header_timeout(is_stream, is_compaction_request, via_gateway);
+        let header_timeout = responses_request_header_timeout(
+            settings.upstream_stream_header_timeout_secs,
+            is_stream,
+            is_compaction_request,
+            via_gateway,
+            &request_json,
+        );
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.upstream_request",
             json!({
@@ -7882,15 +7937,16 @@ fn response_header_timeout(is_stream: bool) -> Option<Duration> {
 /// - 自定义正数时覆盖流式与非流式模型请求，压缩/网关跳至少保持 [`UPSTREAM_SLOW_HEADER_TIMEOUT`]；
 /// - 未配置时沿用内置默认（压缩/网关跳/非流式 600s，流式 120s）。
 fn responses_request_header_timeout(
+    configured: Option<u64>,
     is_stream: bool,
     compaction: bool,
     via_gateway: bool,
+    request: &Value,
 ) -> Option<Duration> {
-    let configured = SettingsStore::default()
-        .load()
-        .ok()
-        .and_then(|settings| settings.upstream_stream_header_timeout_secs);
-    resolve_responses_request_header_timeout(configured, is_stream, compaction, via_gateway)
+    // Codex 在普通 /responses 上发内联摘要时仍带 stream=true。只让它和原生
+    // 压缩共用响应头等待预算；返回内容仍按普通文字流处理，不能封装成 checkpoint。
+    let summary = local_compaction::is_summary_request(request, COMPACTION_SUMMARY_INSTRUCTION);
+    resolve_responses_request_header_timeout(configured, is_stream, compaction || summary, via_gateway)
 }
 
 fn image_header_timeout() -> Option<Duration> {
@@ -19268,6 +19324,90 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
+    fn inline_summary_has_compaction_budget_without_changing_regular_streams() {
+        let mut body = json!({"input":[{"role":"user","content":COMPACTION_SUMMARY_INSTRUCTION}]});
+        let timeout = |body: &Value, configured| {
+            responses_request_header_timeout(configured, true, false, false, body)
+        };
+        assert_eq!(timeout(&body, None), Some(Duration::from_secs(600)));
+        assert_eq!(timeout(&body, Some(240)), Some(Duration::from_secs(600)));
+        assert_eq!(timeout(&body, Some(0)), None);
+        body["input"][0]["content"] = json!("continue");
+        assert_eq!(timeout(&body, None), Some(Duration::from_secs(120)));
+        assert_eq!(timeout(&body, Some(240)), Some(Duration::from_secs(240)));
+        body["client_metadata"] = json!({"x-codex-turn-metadata":
+            r#"{"request_kind":"compaction","compaction":{"implementation":"responses"}}"#});
+        assert_eq!(timeout(&body, None), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn joined_done_preserves_a_real_terminal_across_chunk_and_eof_boundaries() {
+        for sep in ["\n", "\r\n"] {
+            for suffix in ["", "\n\n", "\r\n\r\n"] {
+                let done = format!("{sep}data: [DONE]{suffix}");
+                let body = format!("data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[]}}}}{done}");
+                for width in [1, 7, body.len()] {
+                    let mut t = ResponsesSseTransformer::default();
+                    let mut bytes = Vec::new();
+                    for part in body.as_bytes().chunks(width) {
+                        bytes.extend(t.push_bytes(part));
+                    }
+                    bytes.extend(t.flush_eof());
+                    assert!(t.has_completed());
+                    assert!(t.finish().is_none());
+                    let output = String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
+                    assert!(output.contains("}}\n\ndata: [DONE]\n\n"), "{output}");
+                }
+
+                let mut chat = ChatSseToResponsesConverter::default();
+                let body = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"你好\"}},\"finish_reason\":\"stop\"}}]}}{done}");
+                let mut bytes = Vec::new();
+                for part in body.as_bytes().chunks(2) {
+                    bytes.extend(chat.push_bytes(part));
+                }
+                bytes.extend(chat.flush_eof());
+                bytes.extend(chat.finish());
+                let output = String::from_utf8(bytes).unwrap();
+                assert!(output.contains("你好"));
+                assert_eq!(output.matches("event: response.completed").count(), 1);
+                assert!(!chat.has_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn joined_done_does_not_upgrade_a_cutoff_or_rejection_to_success() {
+        for body in [
+            "data: {\"type\":\"response.completed\"",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private\"}",
+            "data: [DONE]",
+        ] {
+            let frame = format!("{body}\ndata: [DONE]\n\n");
+            assert!(split_joined_done(&frame, true).is_none());
+            let mut t = ResponsesSseTransformer::default();
+            t.push_bytes(frame.as_bytes());
+            assert!(!t.has_completed());
+            assert!(!t.finish().unwrap().contains("private"));
+        }
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data: [DONE]\n\n");
+        assert!(t.finish().unwrap().contains("[DONE]"));
+        for code in ["context_length_exceeded", "max_context_length_exceeded", "request_too_large"] {
+            let mut t = ResponsesSseTransformer::default();
+            let frame = format!("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"code\":\"{code}\",\"message\":\"too long\"}}}}\ndata: [DONE]\n\n");
+            let output = String::from_utf8(t.push_bytes(frame.as_bytes())).unwrap();
+            assert!(t.has_failed());
+            assert!(output.contains("event: response.failed"));
+            assert!(output.contains(code));
+            assert!(!output.contains("[DONE]"));
+        }
+        let mut chat = ChatSseToResponsesConverter::default();
+        chat.push_bytes(b"data: {\"choices\":[{\"finish_reason\":\"insufficient_system_resource\"}]}\ndata: [DONE]\n\n");
+        assert!(chat.has_failed());
+    }
+
+    #[test]
     fn native_eof_requires_explicit_valid_terminal_json() {
         for tail in [
             "event: response.completed\ndata: {",
@@ -19322,6 +19462,7 @@ mod compaction_probe_body_limit_tests {
 #[derive(Default)]
 pub(crate) struct ResponsesSseTransformer {
     buf: Vec<u8>,
+    saw_done_marker: bool,
     event_tail: [u8; 4],
     completed: bool,
     failed: bool,
@@ -19862,7 +20003,6 @@ impl ResponsesSseTransformer {
 
     /// Flush after stream EOF. Returns failure reason if any.
     pub(crate) fn finish(mut self) -> Option<String> {
-        self.buf.clear();
         if let Some(failure) = self.failure.take() {
             return Some(failure);
         }
@@ -19871,7 +20011,17 @@ impl ResponsesSseTransformer {
         } else if self.unclassified_large_event {
             Some(UNKNOWN_LARGE_EVENT_STATUS.to_string())
         } else {
-            Some("原生 Responses 上游在完成事件前结束了响应流".to_string())
+            let reason = "原生 Responses 上游在完成事件前结束了响应流";
+            // 只区分简短的终止形态，不记录上游帧原文。
+            Some(if !self.buf.is_empty() {
+                format!("{reason}（末帧未结束，剩余 {} 字节）", self.buf.len())
+            } else if self.saw_done_marker {
+                format!("{reason}（收到 [DONE]，缺少 response.completed）")
+            } else if self.final_response_invalid {
+                format!("{reason}（存在无法解析的事件）")
+            } else {
+                reason.to_string()
+            })
         }
     }
 
@@ -19894,6 +20044,16 @@ impl ResponsesSseTransformer {
             }
         };
 
+        if let Some((event, marker)) = split_joined_done(event_str, true) {
+            let mut frame = event.as_bytes().to_vec();
+            frame.push(b'\n');
+            let mut output = self.process_event(&frame);
+            if !self.failed {
+                output.extend_from_slice(marker.as_bytes());
+            }
+            return output;
+        }
+
         // 先提取 SSE event: 字段作为回退类型名（与 NativeResponsesSseObserver 一致）
         let sse_event_name = event_str
             .lines()
@@ -19908,7 +20068,9 @@ impl ResponsesSseTransformer {
         let data_json: Value = match serde_json::from_str(&data_json_str) {
             Ok(v) => v,
             Err(_) => {
-                if data_json_str.trim() != "[DONE]" {
+                if data_json_str.trim() == "[DONE]" {
+                    self.saw_done_marker = true;
+                } else {
                     self.final_response_invalid = true;
                 }
                 return event_bytes.to_vec();
@@ -20003,7 +20165,7 @@ impl ResponsesSseTransformer {
             // before response.completed」的网络断流自动重试。不可重试的策略拒绝
             // （cyber_policy 等）必须改写成 response.failed 让 Codex 明确终止。
             if event_type == "error"
-                && let Some(normalized) = normalized_policy_failure_event(data_json)
+                && let Some(normalized) = normalized_permanent_failure_event(data_json)
             {
                 return normalized.into_bytes();
             }

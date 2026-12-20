@@ -218,6 +218,10 @@ impl ExecSseAdapter {
     }
 
     fn handle_frame(&mut self, block: &str, output: &mut Vec<u8>) -> Result<()> {
+        if let Some((event, marker)) = crate::protocol_proxy::split_joined_done(block, true) {
+            self.handle_frame(event.trim_end_matches(['\r', '\n']), output)?;
+            return self.handle_frame(marker.trim_end_matches(['\r', '\n']), output);
+        }
         let mut event_name = None;
         let mut data = Vec::new();
         for line in block.lines() {
@@ -1471,6 +1475,17 @@ mod tests {
             assert!(adapter.push_bytes(&frame("response.function_call_arguments.delta",
                 json!({"type":"response.function_call_arguments.delta","item_id":item_id,"call_id":call_id,"delta":"unsafe"}))).is_err());
         }
+    }
+
+    #[test]
+    fn joined_done_only_finishes_after_validated_terminal() {
+        let mut adapter = ExecSseAdapter::new();
+        let terminal = completed("a", r#"{"input":"ok"}"#);
+        let block = format!("data: {terminal}\ndata: [DONE]\n\n");
+        let output = adapter.push_bytes(block.as_bytes()).unwrap();
+        assert_eq!(events(&output).iter().filter(|e| e["type"] == "response.completed").count(), 1);
+        assert!(adapter.terminal_success);
+        assert!(adapter.done_marker_seen);
     }
 
     #[test]
