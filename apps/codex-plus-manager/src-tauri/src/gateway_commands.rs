@@ -269,14 +269,13 @@ const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok]
 
 const INSTALLED_GENERIC_AGENTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 接入页和工具管理共用一次安装探测，避免反复扫描整条 PATH（#3623）。
+type InstalledAgents = Option<(std::time::Instant, Vec<&'static str>)>;
+static INSTALLED_AGENTS: Mutex<InstalledAgents> = Mutex::new(None);
+
+/// 接入页和工具管理共用一次安装探测。手动刷新后不能让先前的扫描覆盖新结果。
 pub(crate) fn cached_installed_generic_agents() -> Vec<&'static str> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, Vec<&'static str>)>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((captured_at, ids)) = guard.as_ref()
+    let mut cache = INSTALLED_AGENTS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((captured_at, ids)) = cache.as_ref()
         && captured_at.elapsed() < INSTALLED_GENERIC_AGENTS_TTL
     {
         return ids.clone();
@@ -292,9 +291,7 @@ pub(crate) fn cached_installed_generic_agents() -> Vec<&'static str> {
                 .filter(|id| env.has_binary(id)),
         )
         .collect();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((std::time::Instant::now(), ids.clone()));
-    }
+    *cache = Some((std::time::Instant::now(), ids.clone()));
     ids
 }
 
@@ -1185,8 +1182,13 @@ fn notify_codex_model_catalog_changed() {
 /// 界面每隔几秒轮询一次：读设置、gateway.json、检查各 Agent 配置漂移都是文件 IO，
 /// 放到阻塞线程池里做，不占主线程。返回格式不变。
 #[tauri::command]
-pub async fn load_gateway() -> CommandResult<Option<GatewayPayload>> {
-    match tauri::async_runtime::spawn_blocking(load_gateway_blocking).await {
+pub async fn load_gateway(rescan_agents: Option<bool>) -> CommandResult<Option<GatewayPayload>> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        if rescan_agents == Some(true) {
+            *INSTALLED_AGENTS.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        }
+        load_gateway_blocking()
+    }).await {
         Ok(result) => result,
         Err(error) => failed(&format!("读取网关状态失败：{error}"), None),
     }
@@ -4714,7 +4716,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
     }
     let run = || -> Result<serde_json::Value, String> {
         Ok(match command {
-            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway())),
+            "load_gateway" => to_value(tauri::async_runtime::block_on(load_gateway(None))),
             "probe_provider_row_billing" => {
                 let id: String = arg(&args, "id")?;
                 let direct: bool = arg(&args, "direct")?;

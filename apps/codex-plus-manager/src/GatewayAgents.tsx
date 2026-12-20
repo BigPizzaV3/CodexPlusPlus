@@ -11,6 +11,7 @@ import { AgentConfigButton, OpenAgentConfig } from "./AgentConfigEditor";
 import { agentDiagnosticPresentation, canReconnectAgent, diagnosticErrorLabel, diagnosticEvidenceLabel } from "./gateway-agent-safety";
 import {
   agentModels,
+  matchesGatewayAgent,
   agentPoolProviders,
   GROUP_MODEL_PREFIX,
   bindingFromDraft,
@@ -50,7 +51,7 @@ import { GatewayNavContext, publishGatewayPayload, saveGatewayAgentOrder, takeGa
 import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
-import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, moveOptionFocus, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import { enabledProvidersFirst, keepListOrder, poolProviderOn } from "./codex-unified-providers";
@@ -103,6 +104,7 @@ export function AgentsView({
   /** 嵌在别的页面的弹窗里：展开状态不和「Agent 接入」页共用。 */
   embedded?: boolean;
 }) {
+  const [search, setSearch] = useState("");
   const agents = payload?.agents ?? [];
   // 展开的那一行、「未接入」折叠状态在切换页签后保留；嵌在弹窗里时不和页面共用。
   // 从总览点某个 Agent 跳过来：展开那一行并滚到它（没接入的先展开「未接入」）。
@@ -152,8 +154,32 @@ export function AgentsView({
   };
   // 参照 Cursor 的 Customize：「已接入」「未接入」两节，每个 Agent 一行；选模型 + 打开开关就算接入，详情在行下展开。
   const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map((agent) => row(agent))}</CxCard>;
+  const toolbar = payload && !embedded ? (
+    <CxToolbar query={search} onQuery={setSearch} placeholder={t("搜索 Agent，如 DeepSeek Harness 或 dsh")} />
+  ) : null;
+  if (toolbar && search.trim()) {
+    // 单独渲染搜索结果，清空查询后恢复折叠与排序，避免在子集上重排隐藏的 Agent。
+    const matches = agents.filter((agent) => matchesGatewayAgent(agent, search));
+    const harness = matchesGatewayAgent({ agent: "dsh", name: "DeepSeek Harness" }, search);
+    return (
+      <div className="gw-agents cx-page">
+        {toolbar}
+        {matches.length ? list(matches) : (
+          <CxCard>
+            <CxEmpty
+              title={t("未找到匹配的 Agent")}
+              detail={harness
+                ? t("请先运行一次 dsh，确认配置在 ~/.dsh 或 DSH_HOME 指向的目录，或将 dsh 加入 PATH，再点击右上角刷新。")
+                : t("检查 Agent 是否已安装，再点击右上角刷新。")}
+            />
+          </CxCard>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="gw-agents cx-page">
+      {toolbar}
       {!payload ? <CxCard><CxLoading rows={4} /></CxCard> : null}
       {payload && agents.length === 0 ? (
         <CxCard>

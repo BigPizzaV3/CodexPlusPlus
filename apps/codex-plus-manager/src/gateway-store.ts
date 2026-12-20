@@ -108,11 +108,13 @@ export function publishGatewayPayload(result: GatewayResult) {
  * 立刻读一次网关状态（已有同一代的读取在进行就共用它），返回后端的原始答复。
  * 读的过程中有保存推来了新数据：这份答复是旧的，不收下。
  */
-export function refreshGateway(): Promise<GatewayResult> {
+export function refreshGateway(rescanAgents = false): Promise<GatewayResult> {
+  // 手动检测不能被正在运行的旧轮询吞掉，也不能让后到的旧答复覆盖检测结果。
+  if (rescanAgents) generation += 1;
   if (inFlight && inFlight.generation === generation) return inFlight.promise;
   const started = generation;
   lastStarted = Date.now();
-  const promise: Promise<GatewayResult> = invoke<GatewayResult>("load_gateway")
+  const promise: Promise<GatewayResult> = invoke<GatewayResult>("load_gateway", rescanAgents ? { rescanAgents: true } : undefined)
     .then(
       (result) => {
         if (started === generation) {

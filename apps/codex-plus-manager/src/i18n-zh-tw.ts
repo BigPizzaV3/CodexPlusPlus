@@ -8,6 +8,10 @@
 
 // Plain strings: t("中文") -> TW_PLAIN["中文"].
 export const TW_PLAIN: Record<string, string> = {
+  "搜索 Agent，如 DeepSeek Harness 或 dsh": "搜尋 Agent，例如 DeepSeek Harness 或 dsh",
+  "未找到匹配的 Agent": "找不到符合的 Agent",
+  "请先运行一次 dsh，确认配置在 ~/.dsh 或 DSH_HOME 指向的目录，或将 dsh 加入 PATH，再点击右上角刷新。": "請先執行一次 dsh，確認設定在 ~/.dsh 或 DSH_HOME 指向的目錄，或將 dsh 加入 PATH，再按右上角的重新整理。",
+  "检查 Agent 是否已安装，再点击右上角刷新。": "檢查 Agent 是否已安裝，再按右上角的重新整理。",
   "网关拓展开发者模式": "閘道擴充功能開發人員模式",
   "开启网关拓展开发者模式？": "開啟閘道擴充功能開發人員模式？",
   "了解风险并开启": "瞭解風險並開啟",

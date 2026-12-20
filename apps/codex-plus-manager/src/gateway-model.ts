@@ -435,6 +435,13 @@ export type GatewayDisconnectPreview = {
   fullSwitch?: { relayId: string; name: string } | null;
 };
 
+/** 搜索不受页面折叠状态影响。保留命令别名，例如 dsh、vscode-insiders。 */
+export function matchesGatewayAgent(agent: { agent: string; name: string }, text: string): boolean {
+  const normalize = (value: string) => value.toLowerCase().replace(/[\s._-]+/g, "");
+  const query = normalize(text);
+  return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+}
+
 export type GatewayAgentView = {
   agent: GatewayAgentId;
   name: string;

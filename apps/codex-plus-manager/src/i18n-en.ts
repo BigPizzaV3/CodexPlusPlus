@@ -5,6 +5,10 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "搜索 Agent，如 DeepSeek Harness 或 dsh": "Search agents, e.g. DeepSeek Harness or dsh",
+  "未找到匹配的 Agent": "No matching agents",
+  "请先运行一次 dsh，确认配置在 ~/.dsh 或 DSH_HOME 指向的目录，或将 dsh 加入 PATH，再点击右上角刷新。": "Run dsh once. Check ~/.dsh or DSH_HOME for its configuration, or add dsh to PATH, then click Refresh at the top right.",
+  "检查 Agent 是否已安装，再点击右上角刷新。": "Check that the agent is installed, then click Refresh at the top right.",
   "网关拓展开发者模式": "Gateway extension developer mode",
   "开启网关拓展开发者模式？": "Enable gateway extension developer mode?",
   "了解风险并开启": "Accept risks and enable",

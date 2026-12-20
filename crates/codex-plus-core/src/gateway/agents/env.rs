@@ -275,6 +275,21 @@ impl AgentEnv {
         ] {
             dirs.push(self.home.join(extra));
         }
+        // Linux 桌面快捷方式通常不加载交互式 shell 的 PATH。
+        if self.os == Os::Linux {
+            dirs.extend([
+                self.home_path("bin"),
+                self.home_path(".asdf/shims"),
+                self.xdg_data().join("mise/shims"),
+                self.xdg_data().join("pnpm"),
+            ]);
+            if let Some(pnpm) = self.dir_var("PNPM_HOME") {
+                dirs.push(pnpm);
+            }
+            if let Some(prefix) = self.dir_var("NPM_CONFIG_PREFIX").or_else(|| self.dir_var("npm_config_prefix")) {
+                dirs.push(prefix.join("bin"));
+            }
+        }
         if self.process_env {
             dirs.push(PathBuf::from("/opt/homebrew/bin"));
             dirs.push(PathBuf::from("/usr/local/bin"));
@@ -339,6 +354,34 @@ mod tests {
         let dir = home.join(".local").join("bin");
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn linux_gui_finds_dsh_without_shell_path_or_default_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = AgentEnv::at(temp.path()).with_os(Os::Linux);
+        let dsh = crate::gateway::agents::spec("dsh").unwrap();
+        assert!(!crate::gateway::agents::installed(dsh, &env));
+        for (directory, var, value) in [
+            (".local/share/pnpm", "PATH", ""),
+            ("local-tools", "PNPM_HOME", "~/local-tools"),
+            ("npm/bin", "NPM_CONFIG_PREFIX", "~/npm"),
+            ("data/mise/shims", "XDG_DATA_HOME", "~/data"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(directory);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("dsh"), "fixture").unwrap();
+            let agent_env = AgentEnv::at(root.path()).with_os(Os::Linux).with_var(var, value);
+            assert!(crate::gateway::agents::installed(dsh, &agent_env), "{directory}");
+            assert!(!root.path().join(".dsh").exists());
+        }
+        let dir = temp.path().join("harness");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cordis.patch.yml"), "").unwrap();
+        let env = AgentEnv::at(temp.path()).with_os(Os::Linux).with_var("DSH_HOME", "~/harness");
+        assert!(crate::gateway::agents::installed(dsh, &env));
+        assert_eq!((dsh.config_path)(&env), dir.join("cordis.patch.yml"));
     }
 
     #[test]

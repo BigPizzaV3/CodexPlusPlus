@@ -124,7 +124,7 @@ export function GatewayPage({
   const refresh = async () => {
     setRefreshing(true);
     try {
-      const result = await refreshGateway();
+      const result = await refreshGateway(true);
       if (result.status !== "ok") await notify(t("读取失败"), result.message, "failed");
       else await notify(t("已刷新"), result.message, "ok");
     } catch (error) {
