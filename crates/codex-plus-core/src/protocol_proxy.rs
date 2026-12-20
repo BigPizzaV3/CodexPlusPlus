@@ -5032,9 +5032,15 @@ async fn open_responses_proxy_request_once(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    // 托管网关的可逆 ID 也以 cpx- 开头，须原样转交网关解码，不能按旧聚合成员解析。
+    let gateway_wire = settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        && matches!(
+            crate::gateway::route::codex_route_model(&source_model),
+            std::borrow::Cow::Owned(_)
+        );
     // 聚合指定了审批成员（#2703）、记忆成员（#3539）或命名成员（#3560）时，对应请求先按指定成员解析，
     // 不再交给默认成员 / 轮转（不可用时直接 400 报错，绝不静默改派）。
-    let aggregate_model = match if forced.is_some() {
+    let aggregate_model = match if forced.is_some() || gateway_wire {
         Ok(None)
     } else {
         crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model)
@@ -5085,7 +5091,7 @@ async fn open_responses_proxy_request_once(
     if let Some(binding) = &aggregate_model {
         request_json["model"] = Value::String(binding.upstream_model.clone());
     }
-    let model_route = if aggregate_model.is_some() || forced.is_some() {
+    let model_route = if aggregate_model.is_some() || forced.is_some() || gateway_wire {
         None
     } else {
         select_model_route(&settings, &source_model)?
@@ -5101,6 +5107,7 @@ async fn open_responses_proxy_request_once(
     if aggregate_model.is_none()
         && model_route.is_none()
         && forced.is_none()
+        && !gateway_wire
         // 拓展用 gateway.replaces 关掉了目录外模型映射：模型名原样转发，映射由拓展在 request 段自己做。
         && !crate::extension_gateway::builtin_replaced("builtin:unlisted-model-mapping")
         && let Some(replacement) = unlisted_model_replacement(&settings, &source_model)

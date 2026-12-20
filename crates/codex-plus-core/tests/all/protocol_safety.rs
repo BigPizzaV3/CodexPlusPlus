@@ -24,6 +24,49 @@ fn settings(protocol: RelayProtocol, url: &str) -> BackendSettings {
     }
 }
 
+#[tokio::test]
+async fn gateway_provider_switch_keeps_wire_ids_out_of_legacy_aggregation() {
+    use codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID;
+    let _state = crate::common::IsolatedTestState::new();
+    let gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":[]})))
+        .mount(&gateway)
+        .await;
+    let direct = settings(RelayProtocol::Responses, &gateway.uri());
+    let mut managed = direct.clone();
+    managed.active_relay_id = CODEX_GATEWAY_RELAY_ID.into();
+    managed.relay_profiles[0].id = CODEX_GATEWAY_RELAY_ID.into();
+    let wire = "cpx-utf8-%E7%B3%BB%E7%BB%9F%E9%BB%98%E8%AE%A4/gpt-6.3-astra";
+    let models = [
+        wire,
+        "cpx-utf8-chatgpt-plus-%C2%B7-fixture/gpt-6.3-astra",
+        "chatgpt/gpt-6.3-astra",
+        "cpx-utf8-group/%E7%BB%84",
+        wire,
+    ];
+    managed.relay_profiles[0].model_list = models.join("\n");
+    for model in models {
+        let response = open_responses_proxy_request_with_settings(
+            &json!({"model":model,"input":"hello","prompt_cache_key":"same-thread"}).to_string(),
+            managed.clone(),
+        ).await.unwrap();
+        assert_eq!(response.status_code, 200, "{model}");
+    }
+    for (config, model) in [(managed.clone(), "cpx-removed/gpt"), (managed, "cpx-utf8-%ZZ/gpt"), (direct, wire)] {
+        let response = open_responses_proxy_request_with_settings(
+            &json!({"model":model,"input":"hello"}).to_string(),
+            config,
+        ).await.unwrap();
+        assert_eq!(response.status_code, 400, "{model}");
+    }
+    let requests = gateway.received_requests().await.unwrap();
+    assert_eq!(requests.len(), models.len());
+    for (request, model) in requests.iter().zip(models) {
+        assert_eq!(request.body_json::<Value>().unwrap()["model"], model);
+    }
+}
+
 fn events(bytes: &[u8]) -> Vec<Value> {
     std::str::from_utf8(bytes)
         .unwrap()
