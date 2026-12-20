@@ -10,6 +10,14 @@ fn extension(path: &Path, expected: &str) -> bool {
 }
 
 #[tauri::command]
+pub async fn import_chatgpt_sidebar(window: tauri::WebviewWindow) -> Result<Vec<IndexRow>, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("forbidden".into());
+    }
+    codex_plus_core::chatgpt_history::read_desktop_sidebar().await.map_err(|_| "sidebar_unavailable".into())
+}
+
+#[tauri::command]
 pub async fn import_chatgpt_export(window: tauri::WebviewWindow, zip: bool) -> Result<Option<Vec<IndexRow>>, String> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return Err("forbidden".into());

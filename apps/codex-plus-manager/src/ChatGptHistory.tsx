@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ExternalLink, FileUp } from "lucide-react";
 import { t, tf } from "./i18n";
+import { appConfirm } from "./app-dialog";
 import { CxBanner, CxCard, CxEmpty, CxRow, CxSection, CxToolbar } from "./cx-layout";
 import { matchesManagementQuery } from "./management-model";
 import { addChatLinks, chatHistorySnapshot, currentChatHistory, importChatHistory, replaceChatHistory, subscribeChatHistory } from "./chatgpt-history";
@@ -40,6 +41,34 @@ export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) 
       setLinkNotice(tf("新增 {0} 条会话，补全 {1} 个缺失标题。", [result.added, result.named]));
     }
   };
+  const readSidebar = async () => {
+    const confirmed = await appConfirm(t("请先核对桌面端登录的账号。仅读取主窗口侧栏已显示的 ChatGPT 标题和会话 ID，最多 500 条。不会读取正文或请求云端记录。"), {
+      title: t("从桌面侧栏导入？"), confirmText: t("导入"),
+    });
+    if (!confirmed || currentChatHistory() !== rows) return;
+    setLinkNotice("");
+    setLoading(true);
+    setError("");
+    try {
+      const result = await importChatHistory(rows, [async () => {
+        const items = await invoke<unknown[]>("import_chatgpt_sidebar");
+        return items.length ? items : null;
+      }]);
+      if (result === "changed") {
+        setError(t("会话索引已变化，请重新导入。"));
+      } else if (result === "cancelled") {
+        setLinkNotice(t("未找到已显示的 ChatGPT 会话。请展开桌面主窗口的聊天侧栏，或改用导出文件。"));
+      } else {
+        setQuery("");
+        setLimit(100);
+        setLinkNotice(t("已合并侧栏会话。可滚动加载更多后再次导入。"));
+      }
+    } catch {
+      setError(t("无法读取桌面侧栏。请通过 Codex++ 启动桌面端，确认只有一个主窗口后重试。"));
+    } finally {
+      setLoading(false);
+    }
+  };
   const read = async (zip: boolean) => {
     setLinkNotice("");
     setLoading(true);
@@ -74,6 +103,7 @@ export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) 
   };
   return <div className="cx-page cx-sessions">
     <CxToolbar query={query} onQuery={text => { setQuery(text); setLimit(100); }} placeholder={t("搜索标题或会话 ID")}>
+      <button type="button" className="cx-secondary" disabled={loading} onClick={() => void readSidebar()}>{t("从桌面侧栏导入")}</button>
       <button type="button" className="cx-secondary" disabled={loading} onClick={() => void read(true)}><FileUp />{t("导入 ZIP")}</button>
       <button type="button" className="cx-secondary" disabled={loading} onClick={() => void read(false)}>{t("读取 JSON")}</button>
     </CxToolbar>
@@ -94,7 +124,7 @@ export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) 
       {loading && <p role="status" className="cx-muted">{t("处理中…")}</p>}
       {saved && <p role="status" className="cx-muted">{t("索引已保存")}</p>}
       <CxCard>
-        {!rows.length ? <CxEmpty title={t("查看 ChatGPT 模式下的对话")} detail={t("从 ChatGPT 设置导出数据，选择原始 ZIP 或 conversations.json 分卷。不会自动读取云端记录。")}/> : !filtered.length ? <CxEmpty title={t("没有匹配的会话")} /> : null}
+        {!rows.length ? <CxEmpty title={t("查看 ChatGPT 模式下的对话")} detail={t("可从桌面侧栏导入已显示的会话。查看完整历史时，请选择 ChatGPT 导出的原始 ZIP 或 conversations.json 分卷。")}/> : !filtered.length ? <CxEmpty title={t("没有匹配的会话")} /> : null}
         {filtered.slice(0, limit).map(item => <CxRow key={item.id} title={item.title || t("未命名会话")} detail={[item.archived && t("已归档"), item.updated && new Date(item.updated).toLocaleString(), item.id].filter(Boolean).join(" · ")}>
           <button className="cx-link" type="button" disabled={loading} title={t("只移除本地索引，不影响云端对话。")}
             onClick={() => {

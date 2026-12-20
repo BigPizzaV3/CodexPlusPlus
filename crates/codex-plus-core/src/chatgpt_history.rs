@@ -1,4 +1,6 @@
-//! 只读取用户选择的 ChatGPT 导出包。正文和附件不进入索引或 IPC。
+//! 只读取用户选择的 ChatGPT 导出包或主动导入的桌面侧栏条目。正文和附件不进入索引或 IPC。
+mod sidebar;
+pub use sidebar::read_desktop_sidebar;
 use anyhow::{Result, ensure};
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};

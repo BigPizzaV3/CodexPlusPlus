@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { addChatLink, addChatLinks, chatHistoryScope, chatHistorySnapshot, chatIdFromLink, currentChatHistory, importChatHistory, indexChatHistory, replaceChatHistory, subscribeChatHistory, switchChatHistoryScope } from "./chatgpt-history.ts";
 
@@ -160,4 +161,47 @@ test("an older part fills a missing title without overriding newer metadata or s
     assert.equal(row.updated, 20000);
     assert.equal(row.archived, true);
   }
+});
+
+test("manual sidebar import reads rendered native ChatGPT metadata only, even behind the manager", async () => {
+  const script = readFileSync(new URL("../../../crates/codex-plus-core/assets/chatgpt-sidebar.js", import.meta.url), "utf8");
+  const read = new Function("location", "document", "window", "return (" + script + ")");
+  const location = { protocol: "app:", host: "-", pathname: "/index.html" };
+  const window = {} as { top?: unknown };
+  window.top = window;
+  const item = (id: string, title: string, excluded = false, rendered = true) => ({
+    getAttribute(key: string) { assert.equal(key, "data-sidebar-archive-chatgpt-id"); return id; },
+    closest(selector: string) {
+      for (const marker of ["data-codex-plus-ext", "data-sidebar-archive-thread-id", "aria-hidden", "[hidden]"]) {
+        assert.ok(selector.includes(marker));
+      }
+      return excluded;
+    },
+    getClientRects: () => rendered ? [{}] : [],
+    querySelector: () => ({ innerText: title }),
+    get innerText() { throw new Error("no extra text should be read when a label exists"); },
+  });
+  const document = {
+    visibilityState: "hidden",
+    querySelectorAll(selector: string) {
+      assert.equal(selector, "[data-sidebar-navigation-root] [data-sidebar-archive-chatgpt-id]");
+      return [item("chat-1234", " Test\u202e \nnot a title"), item("chat-1234", "dup"), item("chat-5678", "x", true),
+        item("chat-0000", "hidden", false, false), item("bad/path", "malformed")];
+    },
+  };
+  assert.deepEqual(read(location, document, window), [{ id: "chat-1234", title: "Test" }]);
+  assert.equal(read({ ...location, protocol: "https:" }, document, window), null);
+  assert.equal(read(location, document, { top: window }), null);
+  const initial = indexChatHistory([{ conversation_id: "chat-1234", update_time: 100, is_archived: true }]);
+  replaceChatHistory(initial);
+  assert.equal(await importChatHistory(initial, [async () => [{ conversation_id: "chat-1234", title: "Test" }]]), "imported");
+  assert.deepEqual(currentChatHistory(), [{ id: "chat-1234", title: "Test", updated: 100000, archived: true }]);
+  replaceChatHistory([]);
+});
+
+test("manual desktop import is confirmed in the main manager window and cannot accept a caller-supplied port", () => {
+  const page = readFileSync(new URL("./ChatGptHistory.tsx", import.meta.url), "utf8");
+  const command = readFileSync(new URL("../src-tauri/src/chatgpt_history_commands.rs", import.meta.url), "utf8");
+  assert.match(page, /const readSidebar = async \(\) => \{[\s\S]*?await appConfirm[\s\S]*?if \(!confirmed \|\| currentChatHistory\(\) !== rows\) return;[\s\S]*?invoke<unknown\[\]>\("import_chatgpt_sidebar"\)/);
+  assert.match(command, /import_chatgpt_sidebar\(window: tauri::WebviewWindow\)[^{]+\{\s*if window\.label\(\) != crate::MAIN_WINDOW_LABEL/);
 });

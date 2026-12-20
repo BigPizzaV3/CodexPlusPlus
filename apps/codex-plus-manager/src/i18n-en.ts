@@ -5,6 +5,14 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "请先核对桌面端登录的账号。仅读取主窗口侧栏已显示的 ChatGPT 标题和会话 ID，最多 500 条。不会读取正文或请求云端记录。": "Check which account is signed in on the desktop. Import up to 500 ChatGPT titles and IDs shown in the main sidebar. Message content and cloud history are not requested.",
+  "从桌面侧栏导入？": "Import from desktop sidebar?",
+  "会话索引已变化，请重新导入。": "The conversation index changed. Import again.",
+  "未找到已显示的 ChatGPT 会话。请展开桌面主窗口的聊天侧栏，或改用导出文件。": "No ChatGPT conversations are visible. Expand the chat sidebar in the main desktop window or use an export.",
+  "已合并侧栏会话。可滚动加载更多后再次导入。": "Sidebar entries merged. Scroll to load more and import again.",
+  "无法读取桌面侧栏。请通过 Codex++ 启动桌面端，确认只有一个主窗口后重试。": "Cannot read the desktop sidebar. Start the desktop app from Codex++ and make sure only one main window is open.",
+  "从桌面侧栏导入": "Import from desktop sidebar",
+  "可从桌面侧栏导入已显示的会话。查看完整历史时，请选择 ChatGPT 导出的原始 ZIP 或 conversations.json 分卷。": "Import visible conversations from the desktop sidebar. For the full history, select the ZIP or conversations.json parts exported by ChatGPT.",
   "OpenTunnel（实验性）": "OpenTunnel (experimental)",
   "使用本机隧道身份，重启后复用同一域名": "Reuse the same hostname after restarting with this device’s tunnel identity",
   "使用内置 OpenTunnel 创建公网 HTTPS 入口。域名会出现在公开的证书透明度日志中，任何人都能打开配对页。TLS 在本机终止，只有配对设备能访问会话。关闭后保留本机身份和地址。": "The built-in OpenTunnel client creates a public HTTPS address. Its hostname appears in public Certificate Transparency logs and anyone can open the pairing page. TLS terminates on this computer. Only paired devices can access sessions. Disabling the tunnel keeps its identity and address on this computer.",

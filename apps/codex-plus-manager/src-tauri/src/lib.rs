@@ -470,6 +470,7 @@ pub fn run() {
             commands::set_full_access_lock,
             commands::restart_codex_plus,
             commands::stop_codex_plus,
+            chatgpt_history_commands::import_chatgpt_sidebar,
             chatgpt_history_commands::import_chatgpt_export,
             chatgpt_history_commands::save_chatgpt_index,
             commands::load_settings,
