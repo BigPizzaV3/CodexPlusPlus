@@ -26,3 +26,7 @@
 ## 回归验证
 
 运行 `cargo test --locked -p codex-plus-core --lib --test all -- remote_control:: --test-threads=3`。本地回环中继测试覆盖真实客户端的桥接、TLS 转发、同源检查、权限和重连。联公网的 Cloudflare 冒烟测试默认跳过。管理器目录下的 `node --test src/remote-control-page.test.ts src/remote-web-actions.test.ts` 覆盖确认提示、配对入口、换源和游标兼容。
+
+如果本机已有支持 `routeWebSocket` 的 Playwright 和 Chromium，可将 `NODE_PATH` 指向现有模块目录，将 `CODEX_TEST_BROWSER_PATH` 指向浏览器可执行文件。从仓库根目录运行 `node scripts/test-remote-reconnect.cjs`。测试在隔离环境运行完整页面，使用模拟的 HTTP 和 WebSocket 数据，不注册隧道、不请求真实会话。
+
+触屏和桌面视图分别模拟三次断网。预期只读取一次会话快照，后续都带上游标和上次确认的序号。确认过的文字只发送一次，编辑和设备权限撤销都应阻止发送。实际网络切换、后台保活和系统通知仍需在手机上验证。
