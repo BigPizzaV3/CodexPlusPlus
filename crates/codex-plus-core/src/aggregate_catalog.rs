@@ -730,7 +730,11 @@ pub fn build_catalog_json(
             } else if let Some(model) = model.as_object_mut() {
                 model.remove("codex_plus_default");
             }
-            model["comp_hash"] = json!("codex-plus-aggregate");
+            model["comp_hash"] = if model["tool_mode"] == "code_mode_only" {
+                json!("codex-plus-aggregate-code-mode")
+            } else {
+                json!("codex-plus-aggregate")
+            };
             // 聚合会切换上游；经典子代理任务使用明文，避免跨成员解密失败。
             model["multi_agent_version"] = json!("v1");
             model["use_responses_lite"] = json!(false);
@@ -803,7 +807,11 @@ fn append_hidden_memory_catalog_entries(
         entry["slug"] = json!(slug);
         entry["display_name"] = json!(format!("{upstream}（{}）", relay.name));
         entry["description"] = json!(format!("{upstream} · {}", relay.name));
-        entry["comp_hash"] = json!("codex-plus-aggregate");
+        entry["comp_hash"] = if entry["tool_mode"] == "code_mode_only" {
+            json!("codex-plus-aggregate-code-mode")
+        } else {
+            json!("codex-plus-aggregate")
+        };
         entry["multi_agent_version"] = json!("v1");
         entry["use_responses_lite"] = json!(false);
         entry["visibility"] = json!("hide");

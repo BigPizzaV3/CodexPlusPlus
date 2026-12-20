@@ -5532,6 +5532,11 @@ pub(crate) fn parse_model_metadata_map(metadata_json: &str) -> anyhow::Result<se
             anyhow::bail!("model_metadata 的模型 {slug} 值必须是对象");
         }
         validate_catalog_model_fields(slug, metadata, false)?;
+        if let Some(mode) = metadata.get("tool_mode").filter(|mode| !mode.is_null())
+            && !matches!(mode.as_str(), Some("direct" | "code_mode_only"))
+        {
+            anyhow::bail!("model_metadata 的模型 {slug} 的 tool_mode 只支持 direct 或 code_mode_only");
+        }
         let normalized = crate::model_suffix::parse_model_suffix(slug).0;
         if normalized.is_empty() {
             continue;
@@ -5620,6 +5625,32 @@ mod managed_catalog_predicate_tests {
     use crate::model_suffix::ModelCatalogEntry;
     use serde_json::{Value, json};
     use std::collections::HashSet;
+
+    #[test]
+    fn tool_mode_overrides_separate_incompatible_history_and_keep_native_hash() {
+        let catalog = json!({"models": [
+            {"slug":"native","tool_mode":"code_mode_only","comp_hash":"native"},
+            {"slug":"third","comp_hash":"plain"}
+        ]});
+        let mut profile = crate::settings::RelayProfile {
+            model_metadata: json!({"native":{"tool_mode":"code_mode_only"},
+                                   "third":{"tool_mode":"code_mode_only"}}).to_string(),
+            ..Default::default()
+        };
+        let apply = |profile: &crate::settings::RelayProfile| {
+            let map = parse_model_metadata_map(&profile.model_metadata).unwrap();
+            let result = apply_model_metadata_overrides(&catalog.to_string(), &map).unwrap();
+            serde_json::from_str::<Value>(&result).unwrap()
+        };
+        let response = apply(&profile);
+        assert_eq!(response["models"][0]["comp_hash"], "native");
+        assert_eq!(response["models"][1]["comp_hash"], "plain-code-mode");
+        profile.model_metadata = json!({"native":{"tool_mode":"direct"}}).to_string();
+        let direct = apply(&profile);
+        assert_eq!(direct["models"][0]["comp_hash"], "native-direct");
+        assert_eq!(direct["models"][1]["comp_hash"], "plain");
+        assert!(parse_model_metadata_map(r#"{"a":{"tool_mode":"auto"}}"#).is_err());
+    }
 
     #[test]
     fn prefixed_official_model_inherits_native_template_before_route_overrides() {
@@ -5859,6 +5890,7 @@ pub(crate) fn apply_model_metadata_overrides(
         let Some(model_object) = model.as_object_mut() else {
             continue;
         };
+        let was_code_mode = model_object.get("tool_mode").and_then(Value::as_str) == Some("code_mode_only");
         for (key, value) in user_override {
             // 窗口与压缩阈值由 model_windows / model_auto_compact 生成（issue #2191）；
             // max_context_window 是 codex 运行时的 clamp 权威，绝不能被历史 metadata 残留值覆盖。
@@ -5870,6 +5902,13 @@ pub(crate) fn apply_model_metadata_overrides(
                 continue;
             }
             model_object.insert(key.clone(), value.clone());
+        }
+        // Code Mode 和普通工具历史不兼容，显式启用时保留原分组并隔开两种历史。
+        let code_mode = model["tool_mode"].as_str() == Some("code_mode_only");
+        if was_code_mode != code_mode && !user_override.contains_key("comp_hash") {
+            let base = model["comp_hash"].as_str().unwrap_or("codex-plus");
+            let mode = if code_mode { "code-mode" } else { "direct" };
+            model["comp_hash"] = json!(format!("{base}-{mode}"));
         }
         if user_override.get("codex_plus_reasoning_parameters").and_then(Value::as_str) == Some("omit") {
             model["supported_reasoning_levels"] = json!([]);

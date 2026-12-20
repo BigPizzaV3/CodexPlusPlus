@@ -653,6 +653,13 @@
   cursor: pointer;
 }
 
+.gw-portal .pf-tool-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
 .gw-portal .pf-reasoning-levels {
   display: flex;
   flex-wrap: wrap;

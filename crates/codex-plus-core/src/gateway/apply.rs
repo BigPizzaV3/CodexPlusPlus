@@ -736,7 +736,37 @@ fn codex_model_metadata(
     let mut seen_visible_provider_models: std::collections::HashSet<(usize, String)> =
         std::collections::HashSet::new();
     let mut metadata = Map::new();
+    // 只认保存在单个供应商上的显式覆盖。成员目录已经叠加过内置模板，不能从中推断声明。
+    let mut tool_modes = BTreeMap::new();
+    for relay in &relays {
+        if let Ok(overrides) = crate::relay_config::parse_model_metadata_map(&relay.model_metadata) {
+            for (slug, entry) in overrides {
+                if let Some(mode @ ("direct" | "code_mode_only")) = entry["tool_mode"].as_str() {
+                    tool_modes.insert((relay.id.as_str(), slug), mode.to_owned());
+                }
+            }
+        }
+    }
     let insert_metadata = |metadata: &mut Map<String, Value>, model: String, mut fields: Map<String, Value>| {
+        if !tool_modes.is_empty() {
+            // 多家、嵌套组及单独的图像输入成员必须协议和选择一致。混合时写 null，
+            // 防止下一次用同名官方模板生成目录时重新带回 code_mode_only。
+            let mut members = route::codex_model_members(gateway, binding, &model);
+            if let Some(group) = gateway.groups.iter().find(|g| g.model_id().eq_ignore_ascii_case(&model))
+                && !group.image_input_model.trim().is_empty()
+            {
+                members.extend(route::group_image_input_members(gateway, binding, group));
+            }
+            let modes = members.iter().map(|(relay, upstream)| {
+                let slug = crate::model_suffix::parse_model_suffix(upstream).0.to_ascii_lowercase();
+                let mode = tool_modes.get(&(relay.id.as_str(), slug)).map(String::as_str);
+                (relay.protocol_for_model(upstream), mode)
+            }).collect::<Vec<_>>();
+            if let Some(mode) = modes.iter().find_map(|(_, mode)| *mode) {
+                let unanimous = modes.iter().all(|pair| *pair == (RelayProtocol::Responses, Some(mode)));
+                fields.insert("tool_mode".into(), if unanimous { json!(mode) } else { Value::Null });
+            }
+        }
         let transport = route::codex_transport_model(&model);
         if transport != model
             && fields
@@ -6660,6 +6690,53 @@ mod tests {
         relay.relay_mode = RelayMode::PureApi;
         relay.model_metadata.clear();
         assert_eq!(catalog(&gateway)["gpt-6.2-astra"]["service_tiers"], json!([]));
+    }
+
+    #[test]
+    fn explicit_tool_modes_require_unanimous_native_responses_in_every_route() {
+        let mut gateway = GatewaySettings::default();
+        for id in ["a", "b"] {
+            let relay = RelayProfile {
+                id: id.into(), name: id.into(), relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                model: "muse".into(), model_list: "muse\nother".into(),
+                model_metadata: json!({"Muse[1M]":{"tool_mode":"code_mode_only"},
+                                       "other":{"tool_mode":"direct"}}).to_string(),
+                ..Default::default()
+            };
+            gateway.providers.push(GatewayProvider::new(relay, "custom"));
+        }
+        let binding = AgentBinding { model: "muse".into(), token: "fixture".into(), ..Default::default() };
+        let group: GatewayGroup = serde_json::from_value(json!({
+            "id":"daily", "name":"Daily", "mode":"inOrder",
+            "members":[{"model":"a/muse","weight":1},{"model":"b/muse","weight":1}]
+        })).unwrap();
+        gateway.groups.push(group);
+        let catalog = |gateway: &GatewaySettings| {
+            let profile = codex_gateway_profile(gateway, &binding, 57390, false).unwrap();
+            let catalog = crate::aggregate_catalog::build_member_catalog(&profile).unwrap();
+            let mut by_slug = json!({});
+            for model in catalog["models"].as_array().unwrap() {
+                by_slug[model["slug"].as_str().unwrap()] = model.clone();
+            }
+            by_slug
+        };
+        let all = catalog(&gateway);
+        for name in ["a/muse", "b/muse", "muse", "group/daily"] {
+            assert_eq!(all[name]["tool_mode"], "code_mode_only", "{name}");
+        }
+        assert_eq!(all["other"]["tool_mode"], "direct");
+        gateway.providers[1].relay.model_protocols.insert("muse".into(), RelayProtocol::ChatCompletions);
+        let mixed = catalog(&gateway);
+        assert_eq!(mixed["a/muse"]["tool_mode"], "code_mode_only");
+        for name in ["b/muse", "muse", "group/daily"] {
+            assert!(mixed[name].is_object() && mixed[name]["tool_mode"].is_null(), "{name}");
+        }
+        gateway.providers[1].relay.model_protocols.clear();
+        gateway.groups[0].image_input_model = "a/other".into();
+        assert!(catalog(&gateway)["group/daily"]["tool_mode"].is_null());
+        gateway.providers[1].relay.model_metadata.clear();
+        assert!(catalog(&gateway)["muse"]["tool_mode"].is_null());
     }
 
     #[test]

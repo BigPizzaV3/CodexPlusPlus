@@ -379,6 +379,7 @@ export function builtinEntryToImportDocument(
   // Lite 由供应商策略决定；模板里的值不是用户显式指定的覆盖。
   const metadata = { ...entry };
   delete metadata.use_responses_lite;
+  delete metadata.tool_mode;
   return serializeModelMetadataDocument(
     rowSlug || entry.slug,
     metadata,
@@ -791,6 +792,29 @@ function synchronizeModelCapability(
   return parsed.ok ? { document, preview: parsed.value } : null;
 }
 
+export type ModelToolMode = "inherit" | "direct" | "code_mode_only";
+
+export function modelToolMode(metadata: ModelMetadata | null | undefined): ModelToolMode {
+  const value = metadata?.tool_mode;
+  return value === "direct" || value === "code_mode_only" ? value : "inherit";
+}
+
+export function setModelToolMode(value: string, slug: string, mode: ModelToolMode): string {
+  const map = parseModelMetadataMap(value);
+  const key = modelMetadataKey(slug);
+  if (!key) return value;
+  const entry = { ...map[key] };
+  if (mode === "inherit") delete entry.tool_mode;
+  else entry.tool_mode = mode;
+  if (Object.keys(entry).length) map[key] = entry;
+  else delete map[key];
+  return serializeModelMetadataMap(map);
+}
+
+export function synchronizeModelMetadataToolMode(source: string, slug: string, mode: ModelToolMode) {
+  return synchronizeModelEnum(source, slug, "tool_mode", mode);
+}
+
 export type ModelMultiAgentMode = "inherit" | "v1" | "v2" | "disabled";
 
 /** 每模型 multi_agent_version 声明：inherit=未写（跟随供应商级/Auto），其余为显式值。 */
@@ -808,6 +832,13 @@ export function modelMultiAgentMode(metadata: ModelMetadata | null | undefined):
 export function synchronizeModelMetadataMultiAgentVersion(
   source: string, targetSlug: string, mode: ModelMultiAgentMode,
 ): { document: string; preview: ImportedModelMetadata } | null {
+  return synchronizeModelEnum(source, targetSlug, "multi_agent_version", mode);
+}
+
+function synchronizeModelEnum(
+  source: string, targetSlug: string, field: "tool_mode" | "multi_agent_version",
+  mode: ModelToolMode | ModelMultiAgentMode,
+): { document: string; preview: ImportedModelMetadata } | null {
   let root: unknown;
   try {
     root = source.trim() ? JSON.parse(unwrapJsonCompatibleDocument(source))
@@ -815,8 +846,8 @@ export function synchronizeModelMetadataMultiAgentVersion(
   } catch { return null; }
   const matches = documentCandidates(root)?.filter((entry) => slugMatchesIgnoreCase(entry.slug, targetSlug));
   if (!matches || matches.length !== 1) return null;
-  if (mode === "inherit") delete matches[0].multi_agent_version;
-  else matches[0].multi_agent_version = mode;
+  if (mode === "inherit") delete matches[0][field];
+  else matches[0][field] = mode;
   const document = JSON.stringify(root, null, 2);
   const parsed = parseModelMetadataDocument(document, targetSlug);
   return parsed.ok ? { document, preview: parsed.value } : null;
@@ -948,6 +979,9 @@ export function validateModelCapabilities(metadata: ModelMetadata): string | nul
         return "supported_reasoning_levels 的每一项都必须包含 effort 和 description 字符串。";
       }
     }
+  }
+  if (metadata.tool_mode != null && modelToolMode(metadata) === "inherit") {
+    return "tool_mode 只支持 direct 或 code_mode_only（留空/删除该键表示默认）。";
   }
   // 上游 MultiAgentVersion 枚举（openai/codex protocol.rs）只有 disabled/v1/v2；
   // 不存在 "auto" 字面值——Auto 的表达是不写该键。

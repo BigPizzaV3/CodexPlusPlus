@@ -18,6 +18,9 @@ import {
   metadataMatchesBuiltin,
   metadataSourceTags,
   modelMetadataKey,
+  modelToolMode,
+  setModelToolMode,
+  synchronizeModelMetadataToolMode,
   parseModelRowName,
   modelSlugFromRowName,
   normalizeTokenCountInput,
@@ -36,6 +39,21 @@ import {
 } from "./model-metadata.ts";
 
 describe("model metadata helpers", () => {
+  it("changes tool mode only for the selected model and does not inherit a borrowed template", () => {
+    const base = { one: { display_name: "A", supports_search_tool: true }, two: { tool_mode: "direct" } };
+    const updated = setModelToolMode(JSON.stringify(base), "One[1M]", "code_mode_only");
+    assert.equal(modelToolMode(parseModelMetadataMap(updated).one), "code_mode_only");
+    assert.deepEqual(parseModelMetadataMap(setModelToolMode(updated, "ONE", "inherit")), base);
+    const original = { models: [{ slug: "one", custom: 42 }, { slug: "two", tool_mode: "direct" }] };
+    const draft = synchronizeModelMetadataToolMode(JSON.stringify(original), "one", "direct");
+    assert.equal(draft?.preview.metadata.tool_mode, "direct");
+    assert.deepEqual(JSON.parse(synchronizeModelMetadataToolMode(draft!.document, "one", "inherit")!.document), original);
+    assert.equal(synchronizeModelMetadataToolMode("invalid", "one", "direct"), null);
+    assert.equal(parseModelMetadataDocument('{"slug":"one","tool_mode":"unknown"}', "one").ok, false);
+    const template = builtinEntryToImportDocument({ slug: "one", tool_mode: "code_mode_only" });
+    assert.ok(!template.includes("tool_mode"));
+  });
+
   it("metadata map keys normalize suffixes and casing across every mutation", () => {
     const initial = JSON.stringify({ "DeepSeek-V4-Pro[1M]": { temperature: 0.2 } });
     const normalized = parseModelMetadataMap(initial);

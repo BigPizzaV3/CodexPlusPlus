@@ -84,6 +84,9 @@ import {
   modelFastSupportMode,
   synchronizeModelMetadataImageSupport,
   modelMultiAgentMode,
+  modelToolMode,
+  synchronizeModelMetadataToolMode,
+  type ModelToolMode,
   synchronizeModelMetadataLiteSupport,
   synchronizeModelMetadataFastSupport,
   synchronizeModelMetadataMultiAgentVersion,
@@ -2354,6 +2357,28 @@ function RelayProfileEditor({
                               />
                               <p className="field-hint">{t("按当前供应商逐模型声明。仅在上游支持 service_tier=priority 时选择支持；继承会清除自定义声明，取消不会保存修改。")}</p>
                             </Field>
+                            {profile.protocol === "responses" ? (
+                              <Field label={t("工具模式")}>
+                                <AppSelect
+                                  ariaLabel={t("工具模式")}
+                                  value={modelToolMode(metadataImportPreview?.metadata)}
+                                  options={[
+                                    { value: "inherit", label: t("默认") },
+                                    { value: "direct", label: t("直接调用") },
+                                    { value: "code_mode_only", label: "Code Mode" },
+                                  ]}
+                                  onChange={(value) => {
+                                    const changed = synchronizeModelMetadataToolMode(metadataImportDocument, slug, value as ModelToolMode);
+                                    if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
+                                    setMetadataImportDocument(changed.document);
+                                    setMetadataImportPreview(changed.preview);
+                                    setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                    setMetadataImportError("");
+                                  }}
+                                />
+                                <p className="field-hint">{t("Code Mode 只提供 exec 工具，需原生 Responses 上游支持。不会改动 tool_search 设置。")}</p>
+                              </Field>
+                            ) : null}
                             <div className="form-row">
                               <Field label={t("Responses Lite 支持")}>
                                 <AppSelect value={metadataImportPreview?.metadata.use_responses_lite === true ? "supported" : metadataImportPreview?.metadata.use_responses_lite === false ? "unsupported" : "inherit"}
