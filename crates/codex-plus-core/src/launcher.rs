@@ -6651,7 +6651,7 @@ fn resolve_http_body_bytes(env_value: Option<&str>, setting_bytes: usize) -> usi
         .unwrap_or_else(|| normalize_http_body_bytes(setting_bytes))
 }
 
-fn configured_http_body_bytes() -> usize {
+pub(crate) fn configured_http_body_bytes() -> usize {
     let stored = CONFIGURED_HTTP_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let setting_bytes = if stored == 0 {
         DEFAULT_HTTP_BODY_BYTES

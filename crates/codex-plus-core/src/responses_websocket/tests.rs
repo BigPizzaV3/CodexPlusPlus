@@ -1299,5 +1299,186 @@ async fn helper_ws_unknown_previous_response_asks_for_full_context_without_upstr
     finish(task).await;
 }
 
+#[tokio::test]
+async fn helper_ws_accepts_large_long_session_message_above_legacy_limits() {
+    if isolated("helper_ws_accepts_large_long_session_message_above_legacy_limits").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let large_payload = "a".repeat(33 * 1024 * 1024);
+    let expected_len = large_payload.len();
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(64 * 1024 * 1024))
+            .max_frame_size(Some(64 * 1024 * 1024));
+        let mut ws = tokio_tungstenite::accept_async_with_config(socket, Some(config))
+            .await
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), next(&mut ws))
+            .await
+            .expect("upstream timed out waiting for large request");
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["input"].as_str().map(str::len), Some(expected_len));
+        send(&mut ws, completed("resp_large_ok", "")).await;
+        let _ = ws.next().await;
+    });
+    let (url, task) = helper(1).await;
+    let request = format!("{url}/v1/responses").into_client_request().unwrap();
+    let client_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024 * 1024))
+        .max_frame_size(Some(64 * 1024 * 1024));
+    let (mut ws, response) =
+        tokio_tungstenite::connect_async_with_config(request, Some(client_config), false)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), 101);
+    let event = json!({
+        "type": "response.create",
+        "model": "ws-model",
+        "input": large_payload,
+        "store": false
+    });
+    send(&mut ws, event).await;
+    let reply = tokio::time::timeout(Duration::from_secs(10), next(&mut ws))
+        .await
+        .expect("client timed out waiting for large response");
+    assert_eq!(reply["type"], "response.completed", "{reply}");
+    assert_eq!(reply["response"]["id"], "resp_large_ok");
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+}
+
+#[tokio::test]
+async fn ws_config_follows_configured_http_body_limit() {
+    if isolated("ws_config_follows_configured_http_body_limit").await {
+        return;
+    }
+    let mib = 1024 * 1024;
+    let default_cfg = ws_config();
+    assert_eq!(default_cfg.max_message_size, Some(128 * mib));
+    assert_eq!(default_cfg.max_frame_size, Some(128 * mib));
+
+    crate::launcher::set_http_body_limit_bytes(256 * mib);
+    let raised_cfg = ws_config();
+    assert_eq!(raised_cfg.max_message_size, Some(256 * mib));
+    assert_eq!(raised_cfg.max_frame_size, Some(256 * mib));
+
+    crate::launcher::set_http_body_limit_bytes(16 * mib);
+    let clamped_low = ws_config();
+    assert_eq!(clamped_low.max_message_size, Some(32 * mib));
+    assert_eq!(clamped_low.max_frame_size, Some(32 * mib));
+}
+
+#[tokio::test]
+async fn helper_ws_logs_sanitized_message_too_long_and_sends_size_close_frame() {
+    if isolated("helper_ws_logs_sanitized_message_too_long_and_sends_size_close_frame").await {
+        return;
+    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let log_path = _fixture.temp.path().join("ws-diag.log");
+    let previous_log = crate::diagnostic_log::swap_diagnostic_log_path_for_tests(Some(log_path.clone()));
+
+    let server_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+    let limit = 64 * 1024;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = server_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let read_ahead = buf[header_end..].to_vec();
+        let result = handle_with_limit(
+            &mut stream,
+            &headers,
+            read_ahead,
+            "/v1/responses",
+            crate::launcher::ProxyOpener::Legacy,
+            limit,
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        result
+    });
+
+    // 用真实双分片帧（每帧 40 KiB ≤ 64 KiB 单帧上限，累计 80 KiB > 64 KiB 总消息上限）
+    // 验证分帧累计超限时同样触发 MessageTooLong、发送 1009 关闭帧并记录脱敏诊断日志。
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let request = format!("ws://{server_addr}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    let (mut client_ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+
+    let secret_marker = "SECRET_PAYLOAD_SHOULD_NOT_BE_LOGGED";
+    let mut part1 = format!(
+        "{{\"type\":\"response.create\",\"model\":\"ws-model\",\"input\":\"{secret_marker}"
+    );
+    part1.push_str(&"x".repeat(40 * 1024 - part1.len()));
+    let part2 = format!("{}\"}}", "y".repeat(40 * 1024));
+    let _ = client_ws
+        .send(Message::Frame(Frame::message(
+            part1.into_bytes(),
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await;
+    let _ = client_ws
+        .send(Message::Frame(Frame::message(
+            part2.into_bytes(),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await;
+
+    let close_code = loop {
+        match tokio::time::timeout(Duration::from_secs(5), client_ws.next()).await {
+            Ok(Some(Ok(Message::Close(Some(frame))))) => break Some(frame.code),
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break None,
+        }
+    };
+    let server_result = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .unwrap();
+    assert!(server_result.is_err(), "exceeding limit must fail server read");
+    assert_eq!(close_code, Some(CloseCode::Size), "client should receive 1009 CloseCode::Size");
+
+    let _ = crate::diagnostic_log::flush_diagnostic_log();
+    crate::diagnostic_log::set_diagnostic_log_path_for_tests(previous_log);
+    let logs = std::fs::read_to_string(&log_path).expect("read diagnostic log");
+    assert!(
+        logs.contains("helper.responses_websocket_read_error"),
+        "expected structured ws read error log, got: {logs}"
+    );
+    assert!(logs.contains("\"errorKind\":\"message_too_long\""), "{logs}");
+    assert!(logs.contains("\"direction\":\"client\""), "{logs}");
+    assert!(logs.contains("\"messageBytes\":"), "{logs}");
+    assert!(logs.contains("\"limitBytes\":65536"), "{logs}");
+    assert!(
+        !logs.contains(secret_marker),
+        "diagnostic log must never include payload content: {logs}"
+    );
+}
+
 mod lifecycle;
 mod origin;

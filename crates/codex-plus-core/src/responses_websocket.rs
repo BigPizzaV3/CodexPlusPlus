@@ -337,10 +337,78 @@ pub(crate) async fn prepare(
     })))
 }
 
-fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+fn ws_message_limit_bytes() -> usize {
+    crate::launcher::configured_http_body_bytes()
+}
+
+fn ws_config_with_limit(
+    limit: usize,
+) -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(16 * 1024 * 1024))
-        .max_frame_size(Some(16 * 1024 * 1024))
+        .max_message_size(Some(limit))
+        .max_frame_size(Some(limit))
+}
+
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    ws_config_with_limit(ws_message_limit_bytes())
+}
+
+/// 记录脱敏的 WS 帧读取错误，便于区分消息超限与上游断流，绝不记录消息正文。
+fn log_ws_read_error(
+    direction: &str,
+    path: &str,
+    error: &tokio_tungstenite::tungstenite::Error,
+    limit_bytes: usize,
+) {
+    use tokio_tungstenite::tungstenite::{Error as WsError, error::CapacityError};
+    if matches!(error, WsError::ConnectionClosed | WsError::AlreadyClosed) {
+        return;
+    }
+    let detail = match error {
+        WsError::Capacity(CapacityError::MessageTooLong { size, max_size }) => json!({
+            "direction": direction,
+            "path": path,
+            "errorKind": "message_too_long",
+            "messageBytes": size,
+            "limitBytes": max_size,
+            "limitMib": max_size / (1024 * 1024),
+        }),
+        WsError::Capacity(_) => json!({
+            "direction": direction,
+            "path": path,
+            "errorKind": "capacity",
+            "limitBytes": limit_bytes,
+        }),
+        WsError::Protocol(_) => json!({
+            "direction": direction,
+            "path": path,
+            "errorKind": "protocol",
+            "limitBytes": limit_bytes,
+        }),
+        WsError::Io(io_err) => json!({
+            "direction": direction,
+            "path": path,
+            "errorKind": "io",
+            "ioKind": format!("{:?}", io_err.kind()),
+            "limitBytes": limit_bytes,
+        }),
+        WsError::Utf8 => json!({
+            "direction": direction,
+            "path": path,
+            "errorKind": "utf8",
+            "limitBytes": limit_bytes,
+        }),
+        _ => json!({
+            "direction": direction,
+            "path": path,
+            "errorKind": "other",
+            "limitBytes": limit_bytes,
+        }),
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "helper.responses_websocket_read_error",
+        detail,
+    );
 }
 
 #[derive(Clone)]
@@ -565,7 +633,11 @@ fn start_connection(
                     None => break,
                 },
                 event = socket.next() => match event {
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(error)) => {
+                        log_ws_read_error("upstream", "", &error, ws_message_limit_bytes());
+                        break;
+                    }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                     Some(Ok(message)) => if events.send(UpstreamEvent::Frame(id.clone(), message)).await.is_err() { break; },
                 }
@@ -832,6 +904,29 @@ async fn close_for_http_fallback<S: tokio::io::AsyncRead + tokio::io::AsyncWrite
     let _ = tokio::time::timeout(Duration::from_secs(5), ws.close(Some(frame))).await;
 }
 
+async fn close_for_message_too_long<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    max_size: usize,
+) {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let reason = if max_size >= 1024 * 1024 {
+        format!(
+            "WebSocket message exceeds {} MiB limit",
+            max_size / (1024 * 1024)
+        )
+    } else {
+        format!("WebSocket message exceeds {} bytes limit", max_size)
+    };
+    let frame = CloseFrame {
+        code: CloseCode::Size,
+        reason: reason.into(),
+    };
+    // tungstenite 遇到 MessageTooLong 时可能已把 1009 关闭帧排进发送缓冲；
+    // 先尝试 close 再 flush，确保对端读到明确的 1009 而不是直接被 RST。
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.flush()).await;
+}
+
 async fn send_message<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     message: Message,
@@ -910,7 +1005,26 @@ pub(crate) async fn handle(
     headers: &str,
     read_ahead: Vec<u8>,
     path: &str,
+    opener: crate::launcher::ProxyOpener,
+) -> anyhow::Result<()> {
+    handle_with_limit(
+        stream,
+        headers,
+        read_ahead,
+        path,
+        opener,
+        ws_message_limit_bytes(),
+    )
+    .await
+}
+
+async fn handle_with_limit(
+    stream: &mut tokio::net::TcpStream,
+    headers: &str,
+    read_ahead: Vec<u8>,
+    path: &str,
     mut opener: crate::launcher::ProxyOpener,
+    max_message_bytes: usize,
 ) -> anyhow::Result<()> {
     let request_line = headers.lines().next().unwrap_or_default();
     let mut request = http::Request::builder()
@@ -992,9 +1106,14 @@ pub(crate) async fn handle(
     }
     wire.push_str("\r\n");
     stream.write_all(wire.as_bytes()).await?;
-    let mut ws =
-        WebSocketStream::from_partially_read(stream, read_ahead, Role::Server, Some(ws_config()))
-            .await;
+    let mut ws = WebSocketStream::from_partially_read(
+        stream,
+        read_ahead,
+        Role::Server,
+        Some(ws_config_with_limit(max_message_bytes)),
+    )
+    .await;
+    let max_queued_bytes = max_message_bytes;
     // 官方身份的本地代理原本再跳一次网关；WS 直接调用同一网关准备入口，避免双重 hooks 与日志。
     if matches!(opener, crate::launcher::ProxyOpener::Legacy)
         && crate::gateway::apply::codex_hops_through_gateway()
@@ -1064,7 +1183,8 @@ pub(crate) async fn handle(
                     }
                     Ok(ClientEvent::Create(lane, body)) => {
                         if (!lane.is_empty() && !lanes.contains(&lane) && lanes.len() >= 32)
-                            || queue.len() >= 64 || queued_bytes.saturating_add(text.len()) > 32 * 1024 * 1024
+                            || queue.len() >= 64
+                            || queued_bytes.saturating_add(text.len()) > max_queued_bytes
                         {
                             send_message(&mut ws, error_event(&lane, 429, "本地 WS 流或待处理请求数量已达上限")).await?;
                         } else {
@@ -1077,7 +1197,19 @@ pub(crate) async fn handle(
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                 Some(Ok(Message::Close(_))) | None => return Ok(()),
-                Some(Err(error)) => return Err(anyhow::Error::from(error)),
+                Some(Err(error)) => {
+                    log_ws_read_error("client", path, &error, max_message_bytes);
+                    if let tokio_tungstenite::tungstenite::Error::Capacity(
+                        tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
+                            max_size,
+                            ..
+                        },
+                    ) = &error
+                    {
+                        close_for_message_too_long(&mut ws, *max_size).await;
+                    }
+                    return Err(anyhow::Error::from(error));
+                }
                 _ => send_message(&mut ws, error_event("", 400, "Responses WS 请求必须是 JSON 文本事件")).await?,
             },
             result = opened_rx.recv(), if !preparing.0.is_empty() => {
