@@ -1754,7 +1754,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     assert_eq!(pinned["codex_plus_group"], "DeepSeek");
     assert_eq!(pinned["display_name"], "DeepSeek-V4-Pro（DeepSeek）");
     let second_id = profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com");
-    let second = model(&format!("cpx-utf8-{}/deepseek-v4-pro", second_id.replace('·', "%C2%B7")));
+    let second_slug = format!("cpx-utf8-{}/deepseek-v4-pro", second_id.replace('·', "%C2%B7"));
+    let second = model(&second_slug);
     assert_eq!(second["codex_plus_group_id"], second_id);
     // 打码后的账号名超过注入层认的后缀长度：用「·」前那段（池里没有别家同名开头）；分组名仍是完整账号名。
     assert_eq!(second["display_name"], "DeepSeek-V4-Pro（ChatGPT Pro）");
@@ -1845,7 +1846,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     let metadata: Value = serde_json::from_str(&profile.model_metadata).unwrap();
     let names: Vec<String> = [
         format!("{deepseek_id}/deepseek-v4-pro"),
-        format!("{second_id}/deepseek-v4-pro"),
+        second_slug,
         "deepseek-v4-pro".to_string(),
     ]
     .iter()
