@@ -8,6 +8,7 @@
 
 // Plain strings: t("中文") -> TW_PLAIN["中文"].
 export const TW_PLAIN: Record<string, string> = {
+  "保留内置档位，追加此 Agent 可用的模型和模型组。需要 Claude Code 2.1.242 或更新版本。": "保留內建選項，新增此 Agent 可用的模型和模型群組。需要 Claude Code 2.1.242 或更新版本。",
   "OpenTunnel（实验性）": "OpenTunnel（實驗性）",
   "使用本机隧道身份，重启后复用同一域名": "使用本機隧道身分，重啟後沿用相同網域名稱",
   "使用内置 OpenTunnel 创建公网 HTTPS 入口。域名会出现在公开的证书透明度日志中，任何人都能打开配对页。TLS 在本机终止，只有配对设备能访问会话。关闭后保留本机身份和地址。": "使用內建 OpenTunnel 建立公開的 HTTPS 入口。網域名稱會出現在公開的憑證透明度記錄中，任何人都能開啟配對頁。TLS 在本機終止，只有配對裝置能存取工作階段。關閉後保留本機身分和位址。",

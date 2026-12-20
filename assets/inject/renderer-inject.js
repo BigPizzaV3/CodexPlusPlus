@@ -24026,6 +24026,7 @@ ${key} = ${value}`]);
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
+    matchesGatewayAgent: () => matchesGatewayAgent,
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
@@ -24447,6 +24448,11 @@ ${count + 1}`;
     }
     return ordered;
   }
+  function matchesGatewayAgent(agent, text) {
+    const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
+    const query = normalize(text);
+    return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
   }
@@ -24482,6 +24488,9 @@ ${count + 1}`;
       memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
+      claudeModelPicker: source.claudeModelPicker === true,
+      claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+      claudeAutoModeTarget: source.claudeAutoModeTarget,
       poolExclude: [...source.poolExclude ?? []],
       autoJoinProviders: source.autoJoinProviders !== false
     };
@@ -24581,6 +24590,9 @@ ${count + 1}`;
       memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
+      claudeModelPicker: draft.claudeModelPicker,
+      claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+      claudeAutoModeTarget: draft.claudeAutoModeTarget,
       poolExclude: [...draft.poolExclude],
       autoJoinProviders: draft.autoJoinProviders
     };
@@ -24941,6 +24953,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "整个会话固定（重启保留）";
       case "session":
         return "整个会话固定";
       case "off":
@@ -24951,6 +24965,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":
         return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
       case "off":
@@ -25281,7 +25297,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -25314,6 +25330,7 @@ ${count + 1}`;
       imageCompress: entry.imageCompress ?? false,
       zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
+      localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
@@ -25337,6 +25354,7 @@ ${count + 1}`;
       imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
       zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
+      localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}

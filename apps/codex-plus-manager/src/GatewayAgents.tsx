@@ -908,7 +908,7 @@ function AgentDetail({
           </SetLine>
         ) : null}
         {agent.agent === "claude" ? (
-          <SetLine title={t("在 /model 中显示聚合模型")} hint={t("保留内置档位，追加此 Agent 可用的模型和路由组。需要 Claude Code 2.1.242 或更新版本。")}>
+          <SetLine title={t("在 /model 中显示聚合模型")} hint={t("保留内置档位，追加此 Agent 可用的模型和模型组。需要 Claude Code 2.1.242 或更新版本。")}>
             <Switch pending={busy !== null} label={t("在 /model 中显示聚合模型")} on={draft.claudeModelPicker} onToggle={() => onSave({ ...draft, claudeModelPicker: !draft.claudeModelPicker })} />
           </SetLine>
         ) : null}
