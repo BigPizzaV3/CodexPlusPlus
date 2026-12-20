@@ -214,12 +214,26 @@ fn decode_probe_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+// 看门狗、远控和拓展都频繁探测 CDP。只复用 HTTP 客户端，不缓存目标、浏览器身份或连接。
+// 两个调用点都使用本机明文 HTTP，禁用重定向，避免探测时反复读取系统证书或访问其他主机。
+async fn loopback_http_client() -> anyhow::Result<&'static reqwest::Client> {
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_try_init(|| async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_built_in_native_certs(false)
+                .pool_max_idle_per_host(0)
+                .timeout(CDP_HTTP_TIMEOUT)
+                .build()
+                .context("failed to build CDP HTTP client")
+        })
+        .await
+}
+
 pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(CDP_HTTP_TIMEOUT)
-        .build()
-        .context("failed to build CDP HTTP client")?;
+    let client = loopback_http_client().await?;
 
     let urls = [
         format!("http://127.0.0.1:{debug_port}/json"),
@@ -227,7 +241,7 @@ pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
     ];
     let mut errors = Vec::new();
     for url in urls {
-        match query_targets_url(&client, &url, debug_port).await {
+        match query_targets_url(client, &url, debug_port).await {
             Ok(targets) => return Ok(targets),
             Err(error) => errors.push(format!("{url}: {error:#}")),
         }
@@ -240,11 +254,7 @@ pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
 }
 
 pub async fn browser_identity(debug_port: u16) -> anyhow::Result<CdpBrowserIdentity> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(CDP_HTTP_TIMEOUT)
-        .build()
-        .context("failed to build CDP HTTP client")?;
+    let client = loopback_http_client().await?;
     let urls = [
         format!("http://127.0.0.1:{debug_port}/json/version"),
         format!("http://[::1]:{debug_port}/json/version"),
@@ -537,6 +547,71 @@ mod endpoint_tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    #[tokio::test]
+    async fn cdp_reuses_the_client_but_rechecks_targets_and_browser_identity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        let targets = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/json"))
+            .respond_with(move |_: &Request| {
+                let id = targets.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200).set_body_json(json!([{
+                    "id": format!("page-{id}"), "type": "page", "url": "app://-/index.html",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/{id}"),
+                }]))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let browsers = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/json/version"))
+            .respond_with(move |_: &Request| {
+                let id = browsers.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Browser": "Codex",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/{id}"),
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = loopback_http_client().await.unwrap();
+        for n in 0..2 {
+            let (pages, identity) = tokio::join!(list_targets(port), browser_identity(port));
+            assert_eq!(pages.unwrap()[0].id, format!("page-{n}"));
+            assert_eq!(identity.unwrap().browser_id().unwrap(), n.to_string());
+            assert!(std::ptr::eq(client, loopback_http_client().await.unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_probes_do_not_follow_redirects_away_from_the_listener() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let source = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", other.uri()))
+            .expect(2)
+            .mount(&source)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(0)
+            .mount(&other)
+            .await;
+        assert!(list_targets(source.address().port()).await.is_err());
+        assert!(browser_identity(source.address().port()).await.is_err());
+    }
 
     fn target_body(title: &str, url: &str) -> String {
         serde_json::json!([{
