@@ -549,6 +549,27 @@ impl Drop for Connection {
     }
 }
 
+// 小消息沿用 30 秒。按 128 KiB/s 给慢上行预留时间，仍限制卡死连接的占用。
+fn upstream_write_timeout(bytes: usize) -> Duration {
+    let secs = (bytes as u64).div_ceil(128 * 1024).clamp(30, 600);
+    Duration::from_secs(secs)
+}
+
+async fn write_upstream<S>(
+    socket: &mut WebSocketStream<S>,
+    message: Message,
+    limit: Duration,
+) -> Result<(), &'static str>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(limit, socket.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("write_error"),
+        Err(_) => Err("write_timeout"),
+    }
+}
+
 fn start_connection(
     id: String,
     mut socket: UpstreamSocket,
@@ -560,12 +581,35 @@ fn start_connection(
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(message) => {
-                        if !matches!(tokio::time::timeout(Duration::from_secs(30), socket.send(message)).await, Ok(Ok(()))) { break; }
+                        let bytes = message.len();
+                        let limit = upstream_write_timeout(bytes);
+                        let started = tokio::time::Instant::now();
+                        let result = write_upstream(&mut socket, message, limit).await;
+                        let elapsed = started.elapsed();
+                        if result.is_err() || elapsed >= Duration::from_secs(30) {
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "helper.responses_websocket_upstream_write",
+                                json!({
+                                    "outcome": result.err().unwrap_or("slow_success"),
+                                    "messageBytes": bytes,
+                                    "elapsedMs": elapsed.as_millis(),
+                                    "timeoutSecs": limit.as_secs(),
+                                }),
+                            );
+                        }
+                        // 取消写入后帧可能已部分发送，必须丢弃连接，不在此处重放。
+                        if result.is_err() { break; }
                     }
                     None => break,
                 },
                 event = socket.next() => match event {
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "helper.responses_websocket_upstream_read_error", json!({}),
+                        );
+                        break;
+                    }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                     Some(Ok(message)) => if events.send(UpstreamEvent::Frame(id.clone(), message)).await.is_err() { break; },
                 }

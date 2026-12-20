@@ -1301,3 +1301,49 @@ async fn helper_ws_unknown_previous_response_asks_for_full_context_without_upstr
 
 mod lifecycle;
 mod origin;
+
+#[test]
+fn upstream_write_budget_scales_with_payload_and_is_bounded() {
+    for (bytes, secs) in [
+        (0, 30),
+        (1_024, 30),
+        (13_326_915, 102),
+        (56_000_000, 428),
+        (128 * 1024 * 1024, 600),
+    ] {
+        assert_eq!(upstream_write_timeout(bytes), Duration::from_secs(secs));
+    }
+}
+
+#[tokio::test]
+async fn upstream_write_distinguishes_stall_from_broken_pipe() {
+    let (stream, peer) = tokio::io::duplex(64);
+    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+    let message = Message::text("x".repeat(4096));
+    let result = write_upstream(&mut ws, message, Duration::from_millis(50)).await;
+    assert_eq!(result, Err("write_timeout"));
+    drop(peer);
+
+    let (stream, peer) = tokio::io::duplex(64);
+    drop(peer);
+    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+    let result = write_upstream(&mut ws, Message::text("test"), Duration::from_secs(1)).await;
+    assert_eq!(result, Err("write_error"));
+}
+
+#[tokio::test]
+async fn upstream_write_delivers_large_message_under_backpressure() {
+    let (stream, peer) = tokio::io::duplex(8192);
+    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+    let message = Message::text("x".repeat(5 * 1024 * 1024));
+    let limit = upstream_write_timeout(message.len());
+    let send = write_upstream(&mut ws, message.clone(), limit);
+    let receive = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.next().await.unwrap().unwrap()
+    };
+    let (result, received) = tokio::join!(send, receive);
+    result.unwrap();
+    assert_eq!(received, message);
+}
