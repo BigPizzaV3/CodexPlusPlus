@@ -1317,7 +1317,9 @@
 }
 
 .gw-mode-tabs {
-  width: max-content;
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .gw-share-targets {

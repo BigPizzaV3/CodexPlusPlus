@@ -215,7 +215,7 @@ export function GatewayPage({
 
 /** 卡片上路由方式的选项（顺序与组编辑器一致）。 */
 const MODE_OPTIONS: GroupMode[] = ["inOrder", "rotate", "weighted", "usage", "fast", "manual"];
-const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "off"];
+const STICKY_OPTIONS: GroupSticky[] = ["cache", "session", "sessionPersistent", "off"];
 type GroupSettingsPatch = Partial<Pick<GatewayGroupEntry, "mode" | "sticky" | "hideMembers" | "pick">>;
 type AutoGroupSettingsPatch = GroupSettingsPatch & { memberWeights?: Record<string, number> };
 
@@ -1073,7 +1073,6 @@ function GroupEditor({
     { value: "fast", label: t("速度优先") },
     { value: "manual", label: t("手动") },
   ];
-  const stickies: GroupSticky[] = ["cache", "session", "off"];
   const patternText = pattern.trim();
   const patternHits = isPattern(patternText) ? patternMatches(payload, patternText) : [];
   const addPattern = () => {
@@ -1148,7 +1147,7 @@ function GroupEditor({
           <div className="gw-field">
             <span>{t("会话固定")}</span>
             <div aria-label={t("会话固定")} className="gw-tabs gw-mode-tabs" role="radiogroup">
-              {stickies.map((item) => (
+              {STICKY_OPTIONS.map((item) => (
                 <button aria-checked={sticky === item} data-active={sticky === item} key={item} onClick={() => setSticky(item)} role="radio" type="button">
                   {t(groupStickyLabel(item))}
                 </button>

@@ -2748,6 +2748,8 @@ export const EN_PLAIN: Record<string, string> = {
   "额度优先：订阅账号里剩余额度最多的先试；没有额度数据的排在后面，额度用完的排最后。": "Most quota first: the subscription with the most quota left goes first; ones without quota data come after, used-up ones last.",
   "速度优先：最近响应最快的先试；还没测过的先试一次，之后按实测速度排。": "Fastest first: the one that answered fastest lately goes first; untested ones are tried once, then ranked by measured speed.",
   "整个会话固定": "Whole conversation",
+  "整个会话固定（重启保留）": "Keep across restarts",
+  "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "Prefer the same member after a restart. Expires 24 hours after the last answer. Temporary failover lasts up to 10 minutes. The local record contains a hashed session ID, group and member details, and no keys.",
   "不固定": "Off",
   "缓存期内固定": "While cached",
   "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。": "A conversation keeps trying the member that last answered first, moving only when it can't answer: the most cache saved.",

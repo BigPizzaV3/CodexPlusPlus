@@ -7,6 +7,8 @@
 //!
 //! 模型组还会记住每个会话上次是哪个成员回答的（见 [`GroupSticky`]），下次先试它，保住上游的提示词缓存。
 
+pub(super) mod sticky_store;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -66,6 +68,8 @@ pub struct RoutePlan {
     pub conversation: Option<String>,
     /// 模型组「固定」的有效期；不是模型组或组设成不固定时为 None（不记会话）。
     pub sticky_ttl: Option<Duration>,
+    /// 仅显式选择跨重启固定时，才按 Agent 和组读取本地会话绑定。
+    pub persistent_sticky: bool,
     /// 「依次」组本来该先试的上游 (供应商 id, 模型)，不管它是否在冷却；别的成员回答时只算临时顶替。
     /// 其余模式为 None。
     pub preferred: Option<(String, String)>,
@@ -2505,6 +2509,18 @@ fn sticky_table() -> &'static Mutex<StickyTable> {
     TABLE.get_or_init(Mutex::default)
 }
 
+fn is_temporary_fallback(plan: &RoutePlan, candidate: &GatewayCandidate, holding: bool) -> bool {
+    let same = |relay: &str, model: &str| {
+        relay == candidate.relay.id && model == candidate.upstream_model
+    };
+    match &plan.preferred {
+        Some((relay, model)) => !same(relay, model),
+        None if plan.hold_on_switch => holding || plan.candidates.first()
+            .is_some_and(|first| !same(&first.relay.id, &first.upstream_model)),
+        None => false,
+    }
+}
+
 /// 记下这个会话在组里是哪个上游回答的。没有组、组不固定或没有会话标识时不记。
 /// 按优先级排序的组里由后面的成员顶替回答时，只临时固定 [`FALLBACK_STICKY_TTL`]，
 /// 而且从第一次顶替算起，不随后续成功续期。
@@ -2514,6 +2530,10 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
     else {
         return;
     };
+    if plan.persistent_sticky {
+        sticky_store::remember(plan, candidate, group, conversation);
+        return;
+    }
     let now = Instant::now();
     let mut table = sticky_table()
         .lock()
@@ -2522,24 +2542,11 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
     if table.len() >= STICKY_LIMIT && !table.contains_key(&key) {
         trim_sticky(&mut table, now);
     }
-    let same = |relay: &str, model: &str| {
-        relay == candidate.relay.id && model == candidate.upstream_model
-    };
-    let fallback = match &plan.preferred {
-        Some((relay, model)) => !same(relay, model),
-        None if plan.hold_on_switch => {
-            let switched = plan
-                .candidates
-                .first()
-                .is_some_and(|first| !same(&first.relay.id, &first.upstream_model));
-            // 顶替期内同一个成员接着回答：仍按顶替算，到期才重新按额度排。
-            let holding = table.get(&key).is_some_and(|(relay, model, at, ttl, was_fallback)| {
-                *was_fallback && same(relay, model) && now.duration_since(*at) < *ttl
-            });
-            switched || holding
-        }
-        None => false,
-    };
+    let holding = table.get(&key).is_some_and(|(relay, model, at, ttl, was_fallback)| {
+        *was_fallback && *relay == candidate.relay.id && *model == candidate.upstream_model
+            && now.duration_since(*at) < *ttl
+    });
+    let fallback = is_temporary_fallback(plan, candidate, holding);
     let (ttl, at) = if fallback {
         // 同一个顶替成员还在临时固定期内：保留第一次顶替的时间，到期就回去试前面的成员。
         let since = table
@@ -2598,11 +2605,15 @@ fn trim_sticky(table: &mut StickyTable, now: Instant) {
 
 /// 这个会话在组里该先试的上游 (供应商 id, 模型)：按组的固定方式，过期或不固定时返回 None。
 fn recall_answer(
+    agent: &ToolId,
     group: &GatewayGroup,
     conversation: &str,
     now: Instant,
     ttl: Duration,
 ) -> Option<(String, String)> {
+    if group.sticky == GroupSticky::SessionPersistent {
+        return sticky_store::recall(agent, &group.id, conversation);
+    }
     let table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2617,7 +2628,7 @@ fn sticky_ttl(sticky: GroupSticky) -> Option<Duration> {
     match sticky {
         GroupSticky::Off => None,
         GroupSticky::Cache => Some(CACHE_STICKY_TTL),
-        GroupSticky::Session => Some(SESSION_STICKY_TTL),
+        GroupSticky::Session | GroupSticky::SessionPersistent => Some(SESSION_STICKY_TTL),
     }
 }
 
@@ -2931,7 +2942,7 @@ fn resolve_plan_with(
             .is_some_and(|group| group.mode == GroupMode::Usage);
     let remembered = |ttl: Option<Duration>| {
         let group = group.as_ref().filter(|group| group.mode != GroupMode::Manual)?;
-        recall_answer(group, conversation.as_deref()?, Instant::now(), ttl?)
+        recall_answer(agent, group, conversation.as_deref()?, Instant::now(), ttl?)
     };
     if !check_reset_order && let Some(answer) = remembered(sticky_ttl) {
         prefer_remembered(&mut relays, &answer);
@@ -3104,6 +3115,9 @@ fn resolve_plan_with(
         group_id,
         conversation,
         sticky_ttl,
+        persistent_sticky: sticky_ttl.is_some() && group.as_ref().is_some_and(|group| {
+            group.sticky == GroupSticky::SessionPersistent && group.mode != GroupMode::Manual
+        }),
         preferred,
         hold_on_switch,
         candidates,
@@ -4235,6 +4249,91 @@ mod tests {
             pattern_matches(&gateway, "kimi/*"),
             vec!["kimi/kimi-k3", "kimi/kimi-k3-turbo"]
         );
+    }
+
+    #[test]
+    fn persistent_sticky_reopens_the_original_deadline_and_invalidates_removed_members() {
+        use crate::gateway::store::{GatewayPathTestScope, GatewayStore};
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(dir.path());
+        let store = GatewayStore::default();
+        let file = dir.path().join(sticky_store::FILE);
+        let session = "session-private-3850";
+        let mut settings = gateway("group/fast");
+        let plan = |settings: &GatewaySettings| {
+            preview_plan(settings, &ToolId::Claude, "group/fast", Some(session)).unwrap()
+        };
+        let default_plan = plan(&settings);
+        remember_answer(&default_plan, &default_plan.candidates[0]);
+        assert!(!file.exists(), "默认不会建库");
+
+        settings.groups[0].sticky = GroupSticky::SessionPersistent;
+        settings.providers[1].relay.api_key = "never-write-this-key".into();
+        store.save(&settings).unwrap();
+        let first = plan(&settings);
+        let fallback = first.candidates.iter().find(|c| c.relay.id == "kimi").unwrap();
+        remember_answer(&first, fallback);
+        let bytes = std::fs::read(&file).unwrap();
+        let disk = String::from_utf8_lossy(&bytes);
+        assert!(!disk.contains(session) && !disk.contains("never-write-this-key"));
+        let db = || rusqlite::Connection::open(&file).unwrap();
+        let times = || db().query_row("SELECT updated,expires FROM bindings", [], |row| {
+            Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?))
+        }).unwrap();
+        let (start, end) = times();
+        assert_eq!(end - start, FALLBACK_STICKY_TTL.as_millis() as u64);
+        // 关闭数据库连接后从磁盘重新加载。不等到真实时间流逝，模拟还差一分钟到期。
+        db().execute("UPDATE bindings SET expires=?1", [start + 60_000]).unwrap();
+        let reloaded = plan(&store.load().unwrap());
+        assert_eq!(reloaded.candidates[0].relay.id, "kimi");
+        remember_answer(&reloaded, &reloaded.candidates[0]);
+        assert_eq!(times().1, start + 60_000);
+        assert!(sticky_store::recall(&ToolId::Codex, "fast", session).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", "another").is_none());
+        db().execute("UPDATE bindings SET expires=0", []).unwrap();
+        assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
+        remember_answer(&first, fallback);
+        settings.providers[1].enabled = false;
+        assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
+        store.save(&settings).unwrap();
+        settings.providers[1].enabled = true;
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", session).is_none());
+        remember_answer(&first, fallback);
+        settings.groups[0].sticky = GroupSticky::Session;
+        store.save(&settings).unwrap();
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", session).is_none());
+    }
+
+    #[test]
+    fn persistent_auto_group_survives_reordering_and_only_matching_stream_failure_revokes_it() {
+        use crate::gateway::store::{GatewayPathTestScope, GatewayStore};
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(dir.path());
+        let store = GatewayStore::default();
+        let mut settings = gateway("deepseek-v4-pro");
+        settings.auto_models = true;
+        let model = "deepseek-v4-pro";
+        settings.auto_groups.insert(model.into(), AutoGroupSettings {
+            sticky: GroupSticky::SessionPersistent, mode: GroupMode::InOrder,
+            ..Default::default()
+        });
+        let plan = |settings: &GatewaySettings| {
+            preview_plan(settings, &ToolId::Claude, model, Some("test-auto-3850")).unwrap()
+        };
+        let original = plan(&settings);
+        let candidate = &original.candidates[0];
+        let id = original.group_id.as_deref().unwrap();
+        remember_answer(&original, candidate);
+        let db = rusqlite::Connection::open(dir.path().join(sticky_store::FILE)).unwrap();
+        let ttl: u64 = db.query_row("SELECT expires-updated FROM bindings", [], |row| row.get(0)).unwrap();
+        assert_eq!(ttl, SESSION_STICKY_TTL.as_millis() as u64);
+        drop(db);
+        settings.auto_groups.get_mut(model).unwrap().member_order = vec!["mirror".into(), "ds".into()];
+        store.save(&settings).unwrap();
+        sticky_store::forget(&ToolId::Claude, id, "test-auto-3850", "mirror", model);
+        assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
+        sticky_store::forget(&ToolId::Claude, id, "test-auto-3850", "ds", model);
+        assert_eq!(plan(&settings).candidates[0].relay.id, "mirror");
     }
 
     #[test]

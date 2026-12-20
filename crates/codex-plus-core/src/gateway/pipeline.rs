@@ -558,6 +558,7 @@ struct StreamWatch {
     disable_on_auth_error: bool,
     key_conversation: Option<String>,
     group: Option<(String, String)>,
+    persistent_agent: Option<crate::tools::ToolId>,
     since: Instant,
 }
 
@@ -599,6 +600,7 @@ fn watch_stream(
             key_conversation: key_conversation.map(str::to_string),
             group,
             since: now,
+            persistent_agent: plan.persistent_sticky.then(|| plan.agent.clone()),
         },
     );
 }
@@ -654,12 +656,15 @@ pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome
         key_pool::unpin_conversation(&watch.key, conversation);
     }
     if let Some((group, conversation)) = &watch.group {
-        crate::gateway::route::forget_answer(
-            group,
-            conversation,
-            &watch.key.relay_id,
-            &watch.upstream_model,
-        );
+        if let Some(agent) = &watch.persistent_agent {
+            crate::gateway::route::sticky_store::forget(
+                agent, group, conversation, &watch.key.relay_id, &watch.upstream_model,
+            );
+        } else {
+            crate::gateway::route::forget_answer(
+                group, conversation, &watch.key.relay_id, &watch.upstream_model,
+            );
+        }
     }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "gateway.stream_cut_off",
@@ -1491,6 +1496,7 @@ mod stream_watch_tests {
                 key_conversation: Some("conv".to_string()),
                 group: None,
                 since: Instant::now(),
+                persistent_agent: None,
             },
         );
         key

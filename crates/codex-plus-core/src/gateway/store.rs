@@ -640,6 +640,8 @@ pub enum GroupSticky {
     Cache,
     /// 整个会话固定：会话里一直先试上次回答的成员，除非它答不了。
     Session,
+    /// 按原到期时间恢复未过期的会话，临时顶替不续期。仅显式启用时写入。
+    SessionPersistent,
     /// 不固定：每个请求按模式重新排。
     Off,
 }
@@ -1954,6 +1956,8 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     if !existed {
         set_private(path)?;
     }
+    // 只维护已经启用过的绑定库，写配置成功后再清除失效成员。清理错误不能阻断设置保存。
+    super::route::sticky_store::prune(path, &settings);
     Ok(())
 }
 
@@ -2063,14 +2067,14 @@ where
 }
 
 #[cfg(unix)]
-fn set_private(path: &Path) -> anyhow::Result<()> {
+pub(super) fn set_private(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("无法设置权限 {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn set_private(_path: &Path) -> anyhow::Result<()> {
+pub(super) fn set_private(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 

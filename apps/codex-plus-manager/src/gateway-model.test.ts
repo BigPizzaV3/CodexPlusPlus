@@ -24,6 +24,8 @@ import {
   keyLabel,
   gatewayPresets,
   groupModelId,
+  groupStickyLabel,
+  groupStickyDescription,
   groupDisplayName,
   memberLabel,
   memberStatus,
@@ -1025,4 +1027,11 @@ test("全局聚合记忆提取与整合模型（#3718）随绑定草稿往返，
   const agents = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8");
   assert.match(agents, /title=\{t\("记忆提取模型"\)\}/);
   assert.match(agents, /title=\{t\("记忆整合模型"\)\}/);
+});
+
+test("跨重启固定须显式选择，普通会话与缓存固定仍独立", () => {
+  assert.equal(groupStickyLabel(undefined), "缓存期内固定");
+  assert.equal(groupStickyLabel("session"), "整个会话固定");
+  assert.match(groupStickyLabel("sessionPersistent"), /重启保留/);
+  assert.match(groupStickyDescription("sessionPersistent"), /24 小时.*10 分钟.*不保存密钥/);
 });

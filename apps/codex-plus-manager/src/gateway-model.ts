@@ -15,7 +15,7 @@ export type UnknownModelPolicy = "mapToDefault" | "passthrough";
 export type KeyRotationMode = "sticky" | "roundRobin";
 export type GroupMode = "inOrder" | "rotate" | "weighted" | "usage" | "fast" | "manual";
 /** 同一会话在组里固定用哪个成员：缓存有效期内（默认）/ 整个会话 / 不固定。 */
-export type GroupSticky = "cache" | "session" | "off";
+export type GroupSticky = "cache" | "session" | "sessionPersistent" | "off";
 
 export type ClaudeRoleModels = { opus: string; sonnet: string; haiku: string; subagent: string };
 
@@ -1282,6 +1282,8 @@ export function groupModeDescription(mode: string): string {
 
 export function groupStickyLabel(sticky: string | undefined): string {
   switch (sticky) {
+    case "sessionPersistent":
+      return "整个会话固定（重启保留）";
     case "session":
       return "整个会话固定";
     case "off":
@@ -1293,6 +1295,8 @@ export function groupStickyLabel(sticky: string | undefined): string {
 
 export function groupStickyDescription(sticky: string | undefined): string {
   switch (sticky) {
+    case "sessionPersistent":
+      return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
     case "session":
       return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
     case "off":
