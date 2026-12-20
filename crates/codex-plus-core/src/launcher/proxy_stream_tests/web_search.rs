@@ -26,7 +26,7 @@ async fn deliver_search_fixture(
     session_headers: ProxySessionHeaders<'_>,
 ) -> anyhow::Result<Option<String>> {
     let request = context.original_request.clone();
-    upstream.web_search_context = Some(context);
+    upstream.web_search_context = Some(Box::new(context));
     let mut log = ProxyRequestLog::begin_with("POST", "/responses", Some(&request), None, true);
     log.record_upstream(upstream);
     crate::launcher::write_http_stream_headers(writer, "200 OK", "text/event-stream").await?;
@@ -46,7 +46,7 @@ fn live_fixture(response: reqwest::Response, base: &str) -> UpstreamProxyRespons
     settings.web_search.enabled = true;
     settings.web_search.provider = WebSearchProvider::Exa;
     settings.web_search.exa_api_key = "fixture".into();
-    upstream.web_search_context = Some(WebSearchExecutionContext {
+    upstream.web_search_context = Some(Box::new(WebSearchExecutionContext {
         relay: RelayProfile {
             base_url: format!("{base}/v1"),
             api_key: "fixture".into(),
@@ -65,7 +65,7 @@ fn live_fixture(response: reqwest::Response, base: &str) -> UpstreamProxyRespons
         original_user_agent: None,
         beta_features: None,
         search_endpoint: Some(format!("{base}/search")),
-    });
+    }));
     upstream
 }
 

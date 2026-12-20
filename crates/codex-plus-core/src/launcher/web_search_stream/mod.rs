@@ -50,7 +50,7 @@ impl<S: SseSink> SearchStream<'_, S> {
 pub(super) async fn forward_web_search_protocol_proxy_stream(
     sink: &mut impl SseSink,
     upstream: &mut crate::protocol_proxy::UpstreamProxyResponse,
-    context: crate::protocol_proxy::WebSearchExecutionContext,
+    context: Box<crate::protocol_proxy::WebSearchExecutionContext>,
     session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
     wait: UpstreamWait<'_>,
     terminal: &mut Option<crate::request_log::FinalResponseUsage>,
@@ -98,7 +98,7 @@ pub(super) async fn forward_web_search_protocol_proxy_stream(
 async fn forward_web_search_after_headers(
     stream: &mut SearchStream<'_, impl SseSink>,
     converter: &mut crate::protocol_proxy::ChatSseToResponsesConverter,
-    context: crate::protocol_proxy::WebSearchExecutionContext,
+    context: Box<crate::protocol_proxy::WebSearchExecutionContext>,
     session_headers: crate::protocol_proxy::ProxySessionHeaders<'_>,
     first_response: reqwest::Response,
 ) -> anyhow::Result<Option<String>> {

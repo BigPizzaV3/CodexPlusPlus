@@ -2779,7 +2779,8 @@ pub struct UpstreamProxyResponse {
     /// 原生 WS 的准备结果；HTTP 调用始终为 None。
     pub(crate) websocket: Option<Box<crate::responses_websocket::PreparedWebsocket>>,
     /// live 上游响应需要由 launcher 做服务端 Web Search 流式编排时携带。
-    pub(crate) web_search_context: Option<WebSearchExecutionContext>,
+    /// 按需分配，避免每条响应（包括错误与非搜索请求）在多层异步转发中携带整份配置的栈空间。
+    pub(crate) web_search_context: Option<Box<WebSearchExecutionContext>>,
     pub response: Option<reqwest::Response>,
 }
 
@@ -6974,7 +6975,7 @@ async fn open_responses_proxy_request_once(
                 }),
             );
             return Ok(UpstreamProxyResponse {
-                web_search_context: Some(WebSearchExecutionContext {
+                web_search_context: Some(Box::new(WebSearchExecutionContext {
                     relay: relay.clone(),
                     endpoint: endpoint.clone(),
                     chat_request: upstream_body.clone(),
@@ -6983,7 +6984,7 @@ async fn open_responses_proxy_request_once(
                     original_user_agent: original_user_agent.map(str::to_string),
                     beta_features: beta_features.map(str::to_string),
                     search_endpoint: None,
-                }),
+                })),
                 status_code,
                 is_stream: true,
                 content_type,
