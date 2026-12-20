@@ -7700,6 +7700,104 @@
       })?.catch?.(() => {});
     } catch {}
   }
+  // 内置只读轮询共用一只定时器。这里只决定何时取数，不传递数据，也不绕过
+  // ctx.call 的路由白名单、实例权限、同参合并与每个调用方自己的超时。
+  function createCodexPlusReadScheduler() {
+    const jobs = new Set();
+    let timer = null;
+    let activeUntil = 0;
+    let disposed = false;
+    let earliest = 0;
+    const now = () => Date.now();
+    const active = () => now() < activeUntil;
+    const dueAt = (job) => document.hidden ? job.hiddenDue : job.due;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = null;
+      if (disposed) return;
+      let next = Infinity;
+      for (const job of jobs) if (!job.busy) next = Math.min(next, dueAt(job));
+      if (Number.isFinite(next)) timer = setTimeout(run, Math.max(0, Math.max(earliest, next) - now()));
+    };
+    const run = () => {
+      if (disposed) return;
+      const at = now();
+      let selected;
+      for (const job of jobs) {
+        if (!job.busy && dueAt(job) <= at && (!selected || dueAt(job) < dueAt(selected))) selected = job;
+      }
+      if (!selected) return arm();
+      const job = selected;
+      // 错开同时到期的任务，不让慢桥接占住其余读数的刷新机会。
+      earliest = at + 75;
+      job.busy = true;
+      job.due = Infinity;
+      job.hiddenDue = Infinity;
+      const done = (delay) => {
+        if (!jobs.has(job)) return;
+        job.busy = false;
+        if (Number.isFinite(delay)) job.due = Math.min(job.due, now() + Math.max(100, delay));
+        if (job.hiddenMs) job.hiddenDue = now() + job.hiddenMs;
+        arm();
+      };
+      Promise.resolve().then(() => jobs.has(job) ? job.read(active()) : null)
+        .then(done, () => done(30000));
+      arm();
+    };
+    const watch = (read, { initialMs = 0, hiddenMs = 0 } = {}) => {
+      const job = { read, busy: false, due: now() + initialMs, hiddenMs, hiddenDue: hiddenMs ? now() + hiddenMs : Infinity };
+      if (!disposed) jobs.add(job);
+      arm();
+      return {
+        schedule(delay) {
+          if (!jobs.has(job)) return;
+          // 在途时收到唤醒信号，当前请求完成后只补一次。
+          job.due = Math.min(job.due, now() + Math.max(0, delay));
+          if (!job.busy) arm();
+        },
+        stop() { jobs.delete(job); arm(); },
+      };
+    };
+    const wake = () => {
+      const at = now();
+      for (const job of jobs) {
+        if (!document.hidden) job.due = at;
+        else if (job.hiddenMs) job.hiddenDue = at + job.hiddenMs;
+      }
+      arm();
+    };
+    const noteTurn = () => {
+      const wasActive = active();
+      activeUntil = now() + 15000;
+      if (!wasActive && !document.hidden) wake();
+    };
+    const onSubmit = (event) => {
+      if (event.type === "keydown" && (event.key !== "Enter" || event.shiftKey || event.isComposing)) return;
+      if (!event.target?.closest?.("[data-codex-composer-root], [data-composer-surface-variant]")) return;
+      if (event.type === "click" && !event.target.closest("button[type=submit], [data-testid=send-button]")) return;
+      noteTurn();
+    };
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("keydown", onSubmit, true);
+    window.addEventListener("click", onSubmit, true);
+    return {
+      watch, active, noteTurn,
+      dispose() {
+        disposed = true;
+        clearTimeout(timer);
+        jobs.clear();
+        document.removeEventListener("visibilitychange", wake);
+        window.removeEventListener("keydown", onSubmit, true);
+        window.removeEventListener("click", onSubmit, true);
+      },
+    };
+  }
+
+  window.__codexPlusReadScheduler?.dispose?.();
+  window.__codexPlusReadScheduler = window.__CODEX_PLUS_ADAPTIVE_POLLING__ === false
+      || typeof document === "undefined" || typeof document.addEventListener !== "function" || typeof window.addEventListener !== "function"
+    ? null
+    : createCodexPlusReadScheduler();
   // Generated from extension-cards.css, extension-markdown.js and extension-publish.js by assemble-renderer-inject.mjs.
   const codexPlusExtensionCardsCss = "/* 两个宿主共用布局；颜色随各自的明暗主题。 */\n:root .shell .ext-market-grid {\n  --ext-fg: hsl(var(--foreground));\n  --ext-sub: hsl(var(--muted-foreground));\n  --ext-bg: hsl(var(--card));\n  --ext-line: hsl(var(--border));\n  --ext-accent: hsl(var(--primary));\n  --ext-ok: hsl(var(--status-success));\n  --ext-warn: hsl(var(--status-warning));\n  --ext-danger: hsl(var(--status-error));\n}\n.codex-plus-extensions-grid {\n  --ext-fg: var(--codex-plus-text);\n  --ext-sub: var(--codex-plus-text-secondary);\n  --ext-bg: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary));\n  --ext-line: var(--codex-plus-settings-card-border, var(--codex-plus-border));\n  --ext-accent: var(--codex-plus-switch-on);\n  --ext-ok: var(--codex-plus-success);\n  --ext-warn: var(--codex-plus-warning);\n  --ext-danger: var(--codex-plus-danger);\n}\n:is(:root .shell .ext-market-grid, .codex-plus-extensions-grid) {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(224px, 100%), 1fr));\n  gap: 10px 12px;\n  min-width: 0;\n  align-items: stretch;\n}\n:is(:root .shell .ext-cover-card, .codex-plus-extension-card:not(.codex-plus-dsh-plugin)) {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  padding: 0;\n  border: 1px solid var(--ext-line);\n  border-radius: 8px;\n  color: var(--ext-fg);\n  background: var(--ext-bg);\n  font: 400 13px/18px \"Segoe UI\", system-ui, \"PingFang SC\", \"Microsoft YaHei UI\", sans-serif;\n  letter-spacing: 0;\n  transition: border-color .15s ease, box-shadow .15s ease;\n\n  &:hover, &:focus-within {\n    border-color: color-mix(in srgb, var(--ext-fg) 20%, var(--ext-line));\n    box-shadow: 0 2px 8px rgb(0 0 0 / 7%);\n  }\n  & :is(.ext-market-row-main, .codex-plus-extension-card-select) {\n    display: flex;\n    flex: 1;\n    flex-direction: column;\n    align-items: stretch;\n    gap: 0;\n    min-width: 0;\n    padding: 0;\n    text-align: start;\n    text-decoration: none;\n    border-radius: 7px 7px 0 0;\n    border: 0;\n    background: none;\n    font: inherit;\n    letter-spacing: 0;\n    color: inherit;\n  }\n  & :is(button, a):not(:disabled) { cursor: pointer; }\n  & :is(button, a):focus-visible { outline: 2px solid var(--ext-accent); outline-offset: -2px; }\n  &[data-muted=\"true\"] .ext-market-row-main,\n  &[data-dimmed=\"true\"] .codex-plus-extension-card-select { opacity: .68; }\n\n  & :is(.ext-cover-stage, .codex-plus-extension-cover) {\n    position: relative;\n    display: block;\n    flex: none;\n    overflow: hidden;\n    border-radius: 7px 7px 0 0;\n    width: 100%;\n    aspect-ratio: 5 / 2;\n    min-height: 78px;\n    max-height: 90px;\n    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));\n  }\n  & :is(.ext-cover-img, .codex-plus-extension-cover-img) {\n    position: absolute;\n    inset: 0;\n    width: 100%;\n    height: 100%;\n    object-fit: cover;\n  }\n  & .codex-plus-extension-cover[data-has-image=\"true\"] .codex-plus-extension-cover-auto { display: none; }\n  & :is(.ext-cover-float-badge, .codex-plus-extension-cover-float) {\n    position: absolute;\n    top: 8px;\n    right: 12px;\n  }\n  & :is(.ext-cover-auto, .codex-plus-extension-cover-auto) {\n    --ink: #6f64cb;\n    &[data-palette=\"1\"] { --ink: #008879; }\n    &[data-palette=\"2\"] { --ink: #b87916; }\n    &[data-palette=\"3\"] { --ink: #d4516f; }\n    &[data-palette=\"4\"] { --ink: #227dcc; }\n    &[data-palette=\"5\"] { --ink: #a0569e; }\n    &[data-palette=\"6\"] { --ink: #519049; }\n    &[data-palette=\"7\"] { --ink: #c3592f; }\n    position: absolute;\n    inset: 0;\n    display: flex;\n    flex-direction: column;\n    justify-content: space-between;\n    gap: 3px;\n    padding: 8px 12px;\n    color: color-mix(in srgb, var(--ink) 33%, var(--ext-fg));\n    background: linear-gradient(120deg, color-mix(in srgb, var(--ink) 12%, var(--ext-bg)), color-mix(in srgb, var(--ink) 27%, var(--ext-bg)));\n  }\n  & :is(.ext-cover-watermark, .codex-plus-extension-cover-watermark) {\n    position: absolute;\n    bottom: -16px;\n    right: -4px;\n    color: var(--ink);\n    opacity: .16;\n    font: 800 86px/1 \"Segoe UI\", system-ui, sans-serif;\n  }\n  & :is(.ext-cover-auto-top, .codex-plus-extension-cover-top) {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 6px;\n  }\n  & :is(.ext-cover-auto-bottom, .codex-plus-extension-cover-bottom) { position: relative; }\n  & :is(.ext-cover-eyebrow, .codex-plus-extension-cover-eyebrow, .ext-cover-slug, .codex-plus-extension-cover-slug, .ext-cover-chip, .codex-plus-extension-cover-chip) {\n    display: block;\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 11.5px;\n    line-height: 16px;\n  }\n  & :is(.ext-cover-slug, .codex-plus-extension-cover-slug) { font-size: 15px; line-height: 20px; font-weight: 650; }\n  & :is(.ext-cover-chips, .codex-plus-extension-cover-chips) { display: flex; gap: 8px; margin-top: 1px; }\n  & :is(.ext-cover-auto-badge .cx-badge, .ext-cover-float-badge .cx-badge, .codex-plus-extension-cover-pill) {\n    display: inline-flex;\n    align-items: center;\n    gap: 3px;\n    padding: 0 7px;\n    height: 20px;\n    border: 0;\n    border-radius: 5px;\n    color: var(--ext-fg);\n    background: color-mix(in srgb, var(--ext-bg) 94%, transparent);\n    font-size: 11px;\n    font-weight: 550;\n    white-space: nowrap;\n    box-shadow: 0 1px 3px rgb(0 0 0 / 8%);\n  }\n  & :is(.ext-cover-body, .codex-plus-extension-card-body) {\n    display: grid;\n    grid-template-rows: 38px 36px;\n    gap: 4px;\n    padding: 8px 12px;\n    min-width: 0;\n  }\n  & :is(.ext-cover-head, .codex-plus-extension-card-head) {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n    min-width: 0;\n  }\n  & :is(.ext-local-icon-shell, .ext-market-icon, .codex-plus-extension-card-icon) {\n    position: relative;\n    flex: none;\n    display: inline-grid;\n    place-items: center;\n    width: 32px;\n    height: 32px;\n    box-sizing: border-box;\n  }\n  & .ext-local-status-dot {\n    position: absolute;\n    right: -2px;\n    bottom: -2px;\n    box-sizing: border-box;\n    width: 10px;\n    height: 10px;\n    border-radius: 50%;\n    border: 2px solid var(--ext-bg);\n    background: color-mix(in srgb, var(--ext-sub) 55%, transparent);\n    &[data-tone=\"ok\"] { background: var(--ext-ok); }\n    &[data-tone=\"warn\"] { background: var(--ext-warn); }\n    &[data-tone=\"danger\"] { background: var(--ext-danger); }\n  }\n  & :is(.ext-market-icon, .codex-plus-extension-card-icon) {\n    overflow: hidden;\n    border: 1px solid var(--ext-line);\n    border-radius: 8px;\n    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));\n    color: var(--ext-sub);\n    font-size: 13px;\n    font-weight: 600;\n  }\n  & :is(.ext-market-icon img.ext-row-avatar, .codex-plus-extension-card-icon img):not([data-loading=\"true\"]) {\n    display: block;\n    width: 30px;\n    height: 30px;\n    object-fit: cover;\n  }\n  & .codex-plus-extension-card-icon svg { width: 20px; height: 20px; }\n  & :is(.ext-market-row-text, .codex-plus-extension-card-copy) {\n    display: grid;\n    min-width: 0;\n    gap: 1px;\n  }\n  & :is(.ext-market-row-title, .codex-plus-extension-card-heading) { min-width: 0; }\n  & :is(.ext-market-row-title strong, .codex-plus-extension-card-title) {\n    display: block;\n    color: var(--ext-fg);\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    font-size: 14px;\n    line-height: 19px;\n    font-weight: 600;\n    letter-spacing: 0;\n  }\n  & :is(.ext-market-row-badges, .codex-plus-extension-card-badges) {\n    display: flex;\n    flex-wrap: wrap;\n    align-items: center;\n    gap: 4px;\n    overflow: hidden;\n    max-height: 18px;\n    font-size: 11px;\n    line-height: 17px;\n    color: var(--ext-sub);\n  }\n  & :is(.ext-market-row-description, .codex-plus-extension-card-description) {\n    display: -webkit-box;\n    -webkit-box-orient: vertical;\n    -webkit-line-clamp: 2;\n    overflow: hidden;\n    overflow-wrap: anywhere;\n    font: inherit;\n    color: var(--ext-sub);\n  }\n  & :is(.ext-market-row-controls, .codex-plus-extension-card-actions) {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 4px;\n    height: 40px;\n    box-sizing: border-box;\n    padding: 0 6px 0 12px;\n    border-top: 1px solid color-mix(in srgb, var(--ext-line) 75%, transparent);\n    color: var(--ext-sub);\n  }\n  & :is(.ext-cover-meta, .codex-plus-extension-card-meta) {\n    font-size: 12px;\n    font-variant-numeric: tabular-nums;\n    &:has(span) { display: flex; gap: 4px; }\n    &, & > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n    & > span + span { flex: none; max-width: 64%; }\n  }\n  & :is(.ext-cover-actions, .codex-plus-extension-card-buttons, .ext-market-row-more) {\n    display: inline-flex;\n    align-items: center;\n    gap: 4px;\n    flex: none;\n  }\n  & .toggle-switch-visual { width: 32px; height: 20px; }\n  & .toggle-switch-thumb { top: 2px; left: 2px; }\n  & .relay-bare-switch > input:checked ~ .toggle-switch-visual .toggle-switch-thumb { transform: translateX(12px); }\n  & .codex-plus-toggle[data-enabled=\"true\"] { background: var(--ext-ok); }\n  & :is(.mg-icon-button, .cx-icon-button, .codex-plus-discovery-icon-button, .ext-install-pill) {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    flex: none;\n    width: 30px;\n    height: 30px;\n    padding: 0;\n    border: none;\n    border-radius: 6px;\n    background: none;\n    color: var(--ext-sub);\n    & svg { width: 16px; height: 16px; }\n    &:is(.ext-install-pill, .codex-plus-install-pill) {\n      width: auto;\n      padding: 0 10px;\n      gap: 4px;\n      color: var(--ext-fg);\n      border-radius: 14px;\n      border: 1px solid var(--ext-line);\n      font: 550 12px/18px \"Segoe UI\", system-ui, sans-serif;\n      & svg { width: 14px; height: 14px; }\n    }\n    &:is(button):hover:not(:disabled), &[aria-expanded=\"true\"] {\n      color: var(--ext-fg);\n      background: color-mix(in srgb, var(--ext-fg) 8%, transparent);\n    }\n  }\n}\n\n/* README 的 Markdown 正文。 */\n.codex-plus-markdown { color: var(--codex-plus-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }\n.codex-plus-markdown > :first-child { margin-top: 0; }\n.codex-plus-markdown h1, .codex-plus-markdown h2, .codex-plus-markdown h3, .codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { margin: 1.4em 0 .6em; font-weight: 600; line-height: 1.3; }\n.codex-plus-markdown h1 { font-size: 24px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown h2 { font-size: 19px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown h3 { font-size: 16px; }\n.codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { font-size: 14px; }\n.codex-plus-markdown p, .codex-plus-markdown ul, .codex-plus-markdown ol, .codex-plus-markdown blockquote, .codex-plus-markdown pre, .codex-plus-markdown .codex-plus-markdown-table { margin: 0 0 12px; }\n/* Codex 自己的样式把列表符号清掉了，这里补回。 */\n.codex-plus-markdown ul, .codex-plus-markdown ol { padding-left: 22px; }\n.codex-plus-markdown ul { list-style: disc; }\n.codex-plus-markdown ul ul { list-style: circle; }\n.codex-plus-markdown ol { list-style: decimal; }\n.codex-plus-markdown li { display: list-item; }\n.codex-plus-markdown li + li { margin-top: 2px; }\n.codex-plus-markdown li > ul, .codex-plus-markdown li > ol { margin: 2px 0 0; }\n.codex-plus-markdown li.codex-plus-markdown-task { list-style: none; margin-left: -20px; }\n.codex-plus-markdown li.codex-plus-markdown-task input { margin: 0 6px 0 0; vertical-align: -1px; }\n.codex-plus-markdown a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }\n.codex-plus-markdown a:hover { text-decoration: underline; }\n.codex-plus-markdown code { padding: 1px 5px; border-radius: 4px; background: var(--codex-plus-bg-hover); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }\n.codex-plus-markdown pre { overflow: auto; padding: 12px 14px; border-radius: 8px; background: var(--codex-plus-bg-hover); line-height: 1.5; }\n.codex-plus-markdown pre code { padding: 0; background: transparent; font-size: 12px; white-space: pre; }\n.codex-plus-markdown blockquote { padding: 0 0 0 12px; border-left: 3px solid var(--codex-plus-border); color: var(--codex-plus-text-secondary); }\n.codex-plus-markdown hr { height: 1px; margin: 20px 0; border: 0; background: var(--codex-plus-border-subtle); }\n.codex-plus-markdown img { max-width: 100%; vertical-align: middle; }\n.codex-plus-markdown .codex-plus-markdown-table { overflow-x: auto; }\n.codex-plus-markdown table { border-collapse: collapse; font-size: 13px; }\n.codex-plus-markdown th, .codex-plus-markdown td { padding: 6px 12px; border: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown th { background: var(--codex-plus-bg-hover); font-weight: 600; }\n";
 /**
@@ -15926,8 +16024,18 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     if (codexPlusBackendGeneration !== window.__codexPlusBackendGeneration) return;
     if (window.__codexPlusBackendHeartbeat &&
         window.__codexPlusBackendHeartbeatGeneration === codexPlusBackendGeneration) return;
-    if (window.__codexPlusBackendHeartbeat) clearInterval(window.__codexPlusBackendHeartbeat);
+    if (window.__codexPlusBackendHeartbeat?.stop) window.__codexPlusBackendHeartbeat.stop();
+    else if (window.__codexPlusBackendHeartbeat) clearInterval(window.__codexPlusBackendHeartbeat);
     window.__codexPlusBackendHeartbeatGeneration = codexPlusBackendGeneration;
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) {
+      // 隐藏窗口仍要维持桥接健康检查，显示后立即补刷。降级时保持原有恢复速度。
+      window.__codexPlusBackendHeartbeat = scheduler.watch(async (active) => {
+        await checkBackendStatus();
+        return active || codexPlusBackendFailureCount || codexPlusActiveEntry() ? 5000 : 10000;
+      }, { hiddenMs: 30000 });
+      return;
+    }
     window.__codexPlusBackendHeartbeat = setInterval(checkBackendStatus, 5000);
     checkBackendStatus();
   }
@@ -45333,6 +45441,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const listeners = codexPlusExtensionListeners.get("session/event");
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete("session/event");
+          codexPlusStopUnusedSessionWatcher();
         };
       },
       observeSession(id, handler, options = {}) {
@@ -45999,6 +46108,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    */
   const codexPlusSessionWatchEvents = ["session/event", "agent/status", "tools/result", "agent/created", "agent/error"];
   let codexPlusSessionWatcher = null;
+  let cancelCodexPlusSessionWatcher = null;
+
+  function codexPlusStopUnusedSessionWatcher() {
+    if (!codexPlusWantsSessionWatch()) cancelCodexPlusSessionWatcher?.();
+  }
 
   function codexPlusWantsSessionWatch() {
     return codexPlusSessionWatchEvents.some((event) => codexPlusExtensionListeners.get(event)?.size);
@@ -46022,28 +46136,41 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const calls = new Map();
     let primed = false;
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
-    // 实测把 /extensions/history 顶到 137 次/分钟。这里缓存列表，每 4 轮刷新一次。
+    // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
     let round = 0;
+    const scheduler = window.__codexPlusReadScheduler;
+    let job = null;
+    let idleRounds = 0;
+    let lastListAt = 0;
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (job) job.stop();
+      else clearTimeout(codexPlusSessionWatcher);
+      codexPlusSessionWatcher = null;
+      cancelCodexPlusSessionWatcher = null;
+    };
+    cancelCodexPlusSessionWatcher = stop;
     const tick = async () => {
-      if (!stillCurrent()) {
-        clearTimeout(codexPlusSessionWatcher);
-        codexPlusSessionWatcher = null;
-        return;
-      }
-      if (!codexPlusWantsSessionWatch()) {
-        codexPlusSessionWatcher = null;
-        return;
-      }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      let changed = false;
+      let failed = false;
       try {
-        if (!cachedSessions || round % 4 === 0) {
+        const refreshList = scheduler
+          ? Date.now() - lastListAt >= (idleRounds >= 4 && !scheduler.active() ? 15000 : 6000)
+          : round % 4 === 0;
+        if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
+          lastListAt = Date.now();
         }
         round += 1;
         // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
         // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
         const activeId = codexPlusCurrentSessionId();
         for (const session of cachedSessions || []) {
+          if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
           if (!cursor) {
             if (primed) codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
@@ -46058,9 +46185,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           }
           const isActive = Boolean(activeId) && session.id === activeId;
           if (!isActive && cursor.updatedAt === session.updatedAt) continue;
-          cursor.updatedAt = session.updatedAt;
-          const events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 }).catch(() => []);
+          let events;
+          try {
+            events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+          } catch {
+            failed = true;
+            continue;
+          }
+          if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+          // 读失败或还有下一页时不推进非活跃会话的时间戳，否则会漏掉剩余事件。
+          cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
+            changed = true;
             cursor.next = event.seq + 1;
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
@@ -46069,11 +46205,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           }
         }
         primed = true;
-      } catch {}
-      // 后台标签页里没人看，降到一个量级更低的节拍，别在用户切走之后继续占桥。
+      } catch { failed = true; }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      if (scheduler) {
+        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
+        if (changed) scheduler.noteTurn();
+        return failed ? 15000 : idleRounds >= 4 ? 10000 : 1500;
+      }
       codexPlusSessionWatcher = setTimeout(tick, document.hidden ? 30000 : 1500);
     };
-    codexPlusSessionWatcher = setTimeout(tick, 0);
+    if (scheduler) job = scheduler.watch(tick, { hiddenMs: 30000 });
+    codexPlusSessionWatcher = job || setTimeout(tick, 0);
   }
 
   /** 页面通知里的 agent 描述：只有会话 id，不能往会话里插话。 */
@@ -46200,6 +46342,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           return dispatcher.subscribe(method, (params) => {
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
+              if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
+                window.__codexPlusReadScheduler?.noteTurn();
+              }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}
           });
@@ -46751,6 +46896,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const listeners = codexPlusExtensionListeners.get(event);
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete(event);
+          if (codexPlusSessionWatchEvents.includes(event)) codexPlusStopUnusedSessionWatcher();
         });
       },
       emit(event, ...args) {

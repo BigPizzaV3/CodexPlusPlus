@@ -25,6 +25,7 @@
       window.__codexPlusUsageStatusLineRuntime?.dispose?.();
       const disposeScan = ctx.onScan(() => codexPlusUsageSyncDom(), { phase: "light" });
       const disposeAgentStatus = ctx.on("agent/status", ({ sessionId, status }) => {
+        if (status === "running" && sessionId === codexPlusUsageState.threadId) codexPlusUsageSchedule(0);
         if (status === "idle" || status === "aborted") codexPlusUsageNoteTurnCompleted(sessionId);
       });
       const disposeLegacyCompletion = ctx.on("codex/turn/completed", (params) => {

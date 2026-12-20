@@ -234,6 +234,7 @@
           const listeners = codexPlusExtensionListeners.get("session/event");
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete("session/event");
+          codexPlusStopUnusedSessionWatcher();
         };
       },
       observeSession(id, handler, options = {}) {
@@ -900,6 +901,11 @@
    */
   const codexPlusSessionWatchEvents = ["session/event", "agent/status", "tools/result", "agent/created", "agent/error"];
   let codexPlusSessionWatcher = null;
+  let cancelCodexPlusSessionWatcher = null;
+
+  function codexPlusStopUnusedSessionWatcher() {
+    if (!codexPlusWantsSessionWatch()) cancelCodexPlusSessionWatcher?.();
+  }
 
   function codexPlusWantsSessionWatch() {
     return codexPlusSessionWatchEvents.some((event) => codexPlusExtensionListeners.get(event)?.size);
@@ -923,28 +929,41 @@
     const calls = new Map();
     let primed = false;
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
-    // 实测把 /extensions/history 顶到 137 次/分钟。这里缓存列表，每 4 轮刷新一次。
+    // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
     let round = 0;
+    const scheduler = window.__codexPlusReadScheduler;
+    let job = null;
+    let idleRounds = 0;
+    let lastListAt = 0;
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (job) job.stop();
+      else clearTimeout(codexPlusSessionWatcher);
+      codexPlusSessionWatcher = null;
+      cancelCodexPlusSessionWatcher = null;
+    };
+    cancelCodexPlusSessionWatcher = stop;
     const tick = async () => {
-      if (!stillCurrent()) {
-        clearTimeout(codexPlusSessionWatcher);
-        codexPlusSessionWatcher = null;
-        return;
-      }
-      if (!codexPlusWantsSessionWatch()) {
-        codexPlusSessionWatcher = null;
-        return;
-      }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      let changed = false;
+      let failed = false;
       try {
-        if (!cachedSessions || round % 4 === 0) {
+        const refreshList = scheduler
+          ? Date.now() - lastListAt >= (idleRounds >= 4 && !scheduler.active() ? 15000 : 6000)
+          : round % 4 === 0;
+        if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
+          lastListAt = Date.now();
         }
         round += 1;
         // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
         // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
         const activeId = codexPlusCurrentSessionId();
         for (const session of cachedSessions || []) {
+          if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
           if (!cursor) {
             if (primed) codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
@@ -959,9 +978,18 @@
           }
           const isActive = Boolean(activeId) && session.id === activeId;
           if (!isActive && cursor.updatedAt === session.updatedAt) continue;
-          cursor.updatedAt = session.updatedAt;
-          const events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 }).catch(() => []);
+          let events;
+          try {
+            events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+          } catch {
+            failed = true;
+            continue;
+          }
+          if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+          // 读失败或还有下一页时不推进非活跃会话的时间戳，否则会漏掉剩余事件。
+          cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
+            changed = true;
             cursor.next = event.seq + 1;
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
@@ -970,11 +998,17 @@
           }
         }
         primed = true;
-      } catch {}
-      // 后台标签页里没人看，降到一个量级更低的节拍，别在用户切走之后继续占桥。
+      } catch { failed = true; }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      if (scheduler) {
+        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
+        if (changed) scheduler.noteTurn();
+        return failed ? 15000 : idleRounds >= 4 ? 10000 : 1500;
+      }
       codexPlusSessionWatcher = setTimeout(tick, document.hidden ? 30000 : 1500);
     };
-    codexPlusSessionWatcher = setTimeout(tick, 0);
+    if (scheduler) job = scheduler.watch(tick, { hiddenMs: 30000 });
+    codexPlusSessionWatcher = job || setTimeout(tick, 0);
   }
 
   /** 页面通知里的 agent 描述：只有会话 id，不能往会话里插话。 */
@@ -1101,6 +1135,9 @@
           return dispatcher.subscribe(method, (params) => {
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
+              if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
+                window.__codexPlusReadScheduler?.noteTurn();
+              }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}
           });
@@ -1652,6 +1689,7 @@
           const listeners = codexPlusExtensionListeners.get(event);
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete(event);
+          if (codexPlusSessionWatchEvents.includes(event)) codexPlusStopUnusedSessionWatcher();
         });
       },
       emit(event, ...args) {

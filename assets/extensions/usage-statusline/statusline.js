@@ -57,6 +57,8 @@
     /** 拓展装着时为 true：观察与轮询只在这期间跑。 */
     running: false,
     timer: 0,
+    pollJob: null,
+    emptyRounds: 0,
     node: null,
     parts: null,
     threadId: "",
@@ -998,6 +1000,10 @@
 
   function codexPlusUsageSchedule(delay) {
     if (!codexPlusUsageState.running) return;
+    if (codexPlusUsageState.pollJob) {
+      codexPlusUsageState.pollJob.schedule(delay);
+      return;
+    }
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
   }
@@ -1028,6 +1034,7 @@
     if (changed) {
       codexPlusUsageState.threadId = threadId;
       codexPlusUsageState.failures = 0;
+      codexPlusUsageState.emptyRounds = 0;
       codexPlusUsageState.lastFingerprint = "";
     }
     codexPlusUsageShow(node);
@@ -1144,7 +1151,7 @@
     }
   }
 
-  async function codexPlusUsageTick() {
+  async function codexPlusUsageTick(active = false) {
     if (!codexPlusUsageState.running) return;
     if (!codexPlusUsageEnabled()) {
       codexPlusUsageHide();
@@ -1189,8 +1196,14 @@
     if (snapshot) {
       codexPlusUsageRender(snapshot);
       codexPlusUsageRenderTurnUsage(threadId);
-      // 刚有事件说明本轮在跑，加密轮询；本轮已经结束就拉长间隔。
-      codexPlusUsageSchedule(snapshot.stale ? codexPlusUsageIdleIntervalMs : codexPlusUsageActiveIntervalMs);
+      // 速度文字的淡化阈值是两分钟，不能据此让已结束的轮次继续每秒取数。
+      const scheduled = Boolean(codexPlusUsageState.pollJob);
+      const latest = codexPlusUsageState.cache.get(threadId)?.events?.at(-1);
+      const quiet = scheduled && !active && !(Date.now() - Date.parse(latest?.t) < 15000);
+      codexPlusUsageState.emptyRounds = 0;
+      if (codexPlusUsageState.failures >= codexPlusUsageFailureLimit) codexPlusUsageSchedule(30000);
+      else if (quiet) codexPlusUsageSchedule(15000);
+      else codexPlusUsageSchedule(snapshot.stale && !scheduled ? codexPlusUsageIdleIntervalMs : codexPlusUsageActiveIntervalMs);
       return;
     }
     if (codexPlusUsageState.failures >= codexPlusUsageFailureLimit) {
@@ -1202,7 +1215,9 @@
     // 用较慢的间隔等第一条数据，避免空转。
     codexPlusUsageRender(null);
     codexPlusUsageRenderTurnUsage(threadId);
-    codexPlusUsageSchedule(codexPlusUsageWarmupIntervalMs);
+    codexPlusUsageState.emptyRounds += 1;
+    const idle = codexPlusUsageState.pollJob && !active && codexPlusUsageState.emptyRounds > 3;
+    codexPlusUsageSchedule(idle ? 15000 : codexPlusUsageWarmupIntervalMs);
   }
 
   /**
@@ -1215,7 +1230,9 @@
     codexPlusUsageInstallStyle();
     if (!codexPlusUsageState.observer) codexPlusUsageObserve();
     codexPlusUsageSyncDom();
-    codexPlusUsageSchedule(600);
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) codexPlusUsageState.pollJob = scheduler.watch(codexPlusUsageTick, { initialMs: 600 });
+    else codexPlusUsageSchedule(600);
   }
 
   /** 立即重新挂载、取一次数（插槽容器变了时由 main.js 调）。 */
@@ -1226,6 +1243,8 @@
 
   function stopCodexPlusUsageStatusLine() {
     codexPlusUsageState.running = false;
+    codexPlusUsageState.pollJob?.stop();
+    codexPlusUsageState.pollJob = null;
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = 0;
     codexPlusUsageState.observer?.disconnect();

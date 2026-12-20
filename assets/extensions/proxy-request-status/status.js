@@ -29,6 +29,7 @@
     /** 拓展装着时为 true：轮询只在这期间跑。 */
     running: false,
     pollTimer: 0,
+    pollJob: null,
     tickTimer: 0,
     node: null,
     requests: [],
@@ -309,7 +310,9 @@
     if (document.hidden) return;
     codexPlusProxyStatusState.inFlight = true;
     try {
-      codexPlusProxyStatusState.requests = await codexPlusProxyStatusFetch();
+      const requests = await codexPlusProxyStatusFetch();
+      if (!codexPlusProxyStatusState.running) return;
+      codexPlusProxyStatusState.requests = requests;
       codexPlusProxyStatusState.failures = 0;
     } catch {
       // 超时或失败沿用上一次的结果；桥接自己的看门狗负责判定失效与重注入。
@@ -326,20 +329,32 @@
     codexPlusProxyStatusState.running = true;
     codexPlusProxyStatusInstallStyle();
     codexPlusProxyStatusRender();
-    codexPlusProxyStatusState.pollTimer = window.setInterval(
-      () => void codexPlusProxyStatusRefresh(),
-      codexPlusProxyStatusPollMs,
-    );
-    codexPlusProxyStatusState.tickTimer = window.setInterval(() => {
-      codexPlusProxyStatusState.nowMs = Date.now();
+    const state = codexPlusProxyStatusState;
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) {
+      state.pollJob = scheduler.watch(async (active) => {
+        state.nowMs = Date.now();
+        await codexPlusProxyStatusRefresh();
+        if (state.failures) return Math.min(30000, 2500 * 2 ** Math.min(state.failures - 1, 4));
+        if (active || state.requests.length) return codexPlusProxyStatusPollMs;
+        return state.slotHosts.size ? 12000 : 20000;
+      });
+    } else {
+      state.pollTimer = window.setInterval(() => void codexPlusProxyStatusRefresh(), codexPlusProxyStatusPollMs);
+      void codexPlusProxyStatusRefresh();
+    }
+    state.tickTimer = window.setInterval(() => {
+      if (document.hidden || (!state.requests.length && !state.shownThreadId)) return;
+      state.nowMs = Date.now();
       codexPlusProxyStatusRender();
     }, codexPlusProxyStatusTickMs);
-    void codexPlusProxyStatusRefresh();
   }
 
   /** 停用 / 热重载：停掉轮询，摘掉状态条与样式（留一个隐藏节点等于每次重载多挂一个）。 */
   function stopCodexPlusProxyStatus() {
     codexPlusProxyStatusState.running = false;
+    codexPlusProxyStatusState.pollJob?.stop();
+    codexPlusProxyStatusState.pollJob = null;
     window.clearInterval(codexPlusProxyStatusState.pollTimer);
     window.clearInterval(codexPlusProxyStatusState.tickTimer);
     codexPlusProxyStatusState.pollTimer = 0;

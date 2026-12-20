@@ -21,6 +21,11 @@
       "lines": 235
     },
     {
+      "name": "02-read-scheduler.js",
+      "description": "内置只读轮询的可见性、轮次唤醒与错峰调度",
+      "lines": 98
+    },
+    {
       "name": "09-extension-presentation.generated.js",
       "description": "与管理器共用的拓展卡片样式和 README 渲染器",
       "lines": 283
@@ -68,7 +73,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 4466
+      "lines": 4476
     },
     {
       "name": "41-extension-detail.js",
@@ -198,7 +203,7 @@
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1849
+      "lines": 1887
     },
     {
       "name": "91-remote-events.js",
