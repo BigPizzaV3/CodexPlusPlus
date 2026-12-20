@@ -6509,18 +6509,34 @@ mod tests {
             }))
             .unwrap(),
         );
-        let mut binding = AgentBinding { model: slug.into(), ..AgentBinding::default() };
+        let mut binding = AgentBinding {
+            model: slug.into(),
+            token: "fixture".into(),
+            ..AgentBinding::default()
+        };
         let baseline = codex_gateway_model_catalog(&gateway, &binding);
-        for (preset, window, compact) in [
-            (240_000, 272_000, "88.235294%"),
-            (500_000, 500_000, "90%"),
-            (1_100_000, 1_100_000, "90%"),
+        for (preset, window, compact, limit) in [
+            (240_000, 272_000, "88.235294%", 240_000),
+            (500_000, 500_000, "90%", 450_000),
+            (1_100_000, 1_100_000, "90%", 990_000),
         ] {
             binding.extra.insert("officialContextPreset".into(), json!(preset));
             let catalog = codex_gateway_model_catalog(&gateway, &binding);
             assert!(catalog.model_list.lines().any(|entry| entry == format!("{slug}[{window}]")));
             let compact_map: Value = serde_json::from_str(&catalog.model_auto_compact).unwrap();
             assert_eq!(compact_map[slug], compact);
+
+            // 校验 Codex 实际读取的整数阈值，尤其是 272K 档的非整百分比。
+            let profile = codex_gateway_profile(&gateway, &binding, 57390, false).unwrap();
+            let payload = crate::aggregate_catalog::build_member_catalog(&profile).unwrap();
+            let model = payload["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["slug"] == slug)
+                .unwrap();
+            assert_eq!(model["context_window"], window);
+            assert_eq!(model["auto_compact_token_limit"], limit);
         }
         binding.extra.remove("officialContextPreset");
         let restored = codex_gateway_model_catalog(&gateway, &binding);
