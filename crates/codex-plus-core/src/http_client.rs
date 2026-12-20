@@ -366,6 +366,14 @@ pub(crate) fn protocol_proxy_client_for_relay(
     user_agent: &str,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<reqwest::Client> {
+    // Copilot 单次选模授权只发给签发它的站点，禁止随重定向交给别的服务。
+    if relay.custom_headers.iter().any(|h| h.key.eq_ignore_ascii_case("copilot-session-token")) {
+        return build_client_with_proxy_choice(user_agent, &resolve_relay_proxy_choice(relay)?, ClientOptions {
+            connect_timeout: crate::settings::configured_upstream_connect_timeout(),
+            redirect: Some(reqwest::redirect::Policy::none()),
+            ..ClientOptions::default()
+        });
+    }
     cached_relay_client(
         user_agent,
         resolve_relay_proxy_choice(relay)?,

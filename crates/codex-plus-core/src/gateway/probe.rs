@@ -328,6 +328,13 @@ async fn run(
             }
             result.http_status = Some(response.status_code);
             result.wire_api = wire_label(response.wire_api).to_string();
+            if super::copilot_auto::is_alias(model)
+                && accounts::relay_account_kind(relay).as_deref() == Some("copilot")
+                && let Some(trace) = response.request_trace.as_ref()
+                && trace.upstream_model_bound && !trace.upstream_model.is_empty()
+            {
+                observe_model(&mut result.reported_models, "Copilot Auto", &trace.upstream_model);
+            }
             if class.is_some() || !response.is_success() {
                 let body = response.read_body().await.unwrap_or_default();
                 if let Ok(value) = serde_json::from_slice::<Value>(&body) {

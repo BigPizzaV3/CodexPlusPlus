@@ -654,7 +654,7 @@ pub fn parse_copilot_token(value: &Value) -> anyhow::Result<CopilotToken> {
         .pointer("/endpoints/api")
         .and_then(Value::as_str)
         .map(|base| base.trim().trim_end_matches('/').to_string())
-        .filter(|base| base.starts_with("https://") && base.contains("githubcopilot.com"))
+        .filter(|base| super::copilot_auto::eligible_base(base))
         .unwrap_or_else(|| COPILOT_DEFAULT_API.to_string());
     Ok(CopilotToken {
         token,
@@ -781,7 +781,14 @@ pub async fn fetch_copilot_models_outcome(
         .json::<Value>()
         .await
         .context("GitHub Copilot 返回的模型列表不是有效 JSON")?;
-    let parsed = parse_copilot_models_outcome(&value);
+    let mut parsed = parse_copilot_models_outcome(&value);
+    // 无手选模型的 Student 账号只公布服务端确认开放的自动档，不将受限模型加回列表。
+    if parsed.models.is_empty() && copilot_plan_label(&token.sku, &token.api_base) == "Copilot Student"
+        && let Some(alias) = super::copilot_auto::discover(token, proxy).await
+            .context("Copilot Student 没有可选的独立模型，无法确认 Copilot Fusion 标准档权限")?
+    {
+        parsed.models.push(alias.into());
+    }
     if parsed.models.is_empty() {
         return Err(copilot_empty_models_error(
             &token.sku,
@@ -906,7 +913,7 @@ pub fn copilot_empty_models_error(
     let plan = copilot_plan_label(sku, api_base);
     if plan == "Copilot Student" {
         return anyhow::anyhow!(
-            "当前账号为 Copilot Student 套餐，GitHub 限制了独立模型选择（仅开放 Copilot Fusion 自动路由），上游未返回可手动选择的独立模型；当前版本暂未适配 Copilot Fusion 路由"
+            "当前账号为 Copilot Student 套餐，GitHub 限制了独立模型选择，上游没有返回可用的 Copilot Fusion 或 Auto 标准档。请检查账号授权并重新同步"
         );
     }
     if picker_disabled_chat_count > 0 {

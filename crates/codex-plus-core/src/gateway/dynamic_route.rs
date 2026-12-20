@@ -617,7 +617,7 @@ fn detect_tool_count(request: &Value) -> u32 {
 }
 
 /// 提取最新一条包含文本的用户消息内容（跨 Responses / Anthropic / Chat / Gemini）。
-fn extract_last_user_text(request: &Value) -> String {
+pub(super) fn extract_last_user_text(request: &Value) -> String {
     // 1. Responses：`input`（字符串或消息数组）
     if let Some(input) = request.get("input") {
         match input {

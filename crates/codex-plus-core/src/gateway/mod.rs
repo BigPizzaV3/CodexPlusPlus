@@ -40,6 +40,7 @@ pub mod codex_link;
 pub mod coding_plan;
 pub mod compaction_model;
 pub mod connection_generation;
+mod copilot_auto;
 pub mod credentials;
 pub mod diagnostics;
 pub mod disconnect_preview;

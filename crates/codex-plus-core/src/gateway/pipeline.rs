@@ -401,6 +401,11 @@ async fn open_candidates(
                     if let GatewayUpstream::Pipeline(response) = &upstream
                         && let Some(inner) = &response.request_trace
                     {
+                        if inner.upstream_model_bound && super::copilot_auto::is_alias(&trace.upstream_model)
+                            && crate::gateway::accounts::relay_account_kind(&candidate.relay).as_deref() == Some("copilot")
+                        {
+                            trace.upstream_model.clone_from(&inner.upstream_model);
+                        }
                         trace.wire_api = inner.wire_api.clone();
                         trace.first_output_at_ms = inner.first_output_at_ms;
                         trace.auto_retries = inner.auto_retries;
@@ -893,7 +898,13 @@ async fn send_pipeline(
     has_more: bool,
     cache_session: Option<&str>,
 ) -> Result<UpstreamProxyResponse, AttemptError> {
+    let auto = super::copilot_auto::resolve(candidate, &request.responses_body)
+        .await.map_err(AttemptError::Transport)?;
+    let candidate = auto.as_ref().unwrap_or(candidate);
     let mut body = request.responses_body.clone();
+    if auto.is_some() {
+        body["model"] = Value::String(candidate.upstream_model.clone());
+    }
     if candidate.relay.protocol == RelayProtocol::Responses {
         anthropic_inbound::strip_unreplayable_reasoning(&mut body);
     }
