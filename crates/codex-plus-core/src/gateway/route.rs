@@ -23,7 +23,7 @@ use crate::tools::ToolId;
 
 /// Codex 0.179 places the model ID in an HTTP routing header. Keep the
 /// original routing identity reversible without exposing non-ASCII bytes.
-const CODEX_WIRE_PREFIX: &str = "cpx-utf8-";
+pub(crate) const CODEX_WIRE_PREFIX: &str = "cpx-utf8-";
 
 pub(crate) fn codex_wire_model(model: &str) -> String {
     use std::fmt::Write as _;
@@ -2948,6 +2948,9 @@ mod tests {
         }
         assert_eq!(codex_wire_model("chatgpt/gpt-6.3-astra"), "chatgpt/gpt-6.3-astra");
         assert_eq!(codex_wire_model("%E7%B3%BB/gpt"), "%E7%B3%BB/gpt");
+        for invalid in ["界".repeat(86), "中文\nmodel".into(), "中文\\model".into()] {
+            assert!(crate::relay_config::sanitize_relay_model_name(&codex_wire_model(&invalid)).is_none());
+        }
     }
 
     #[test]
