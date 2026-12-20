@@ -1299,5 +1299,406 @@ async fn helper_ws_unknown_previous_response_asks_for_full_context_without_upstr
     finish(task).await;
 }
 
+/// 按固定节拍限速读取字节的模拟流，用于快速回归慢速上行（持续写入但总耗时超过单次停滞阈值）。
+struct ThrottledReadStream {
+    inner: tokio::io::DuplexStream,
+    max_chunk: usize,
+    delay: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl ThrottledReadStream {
+    fn new(inner: tokio::io::DuplexStream, max_chunk: usize, delay: Duration) -> Self {
+        Self {
+            inner,
+            max_chunk,
+            delay,
+            sleep: None,
+        }
+    }
+}
+
+impl AsyncRead for ThrottledReadStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => self.sleep = None,
+            }
+        }
+        let max_len = buf.remaining().min(self.max_chunk);
+        let mut temp = vec![0u8; max_len];
+        let mut sub = ReadBuf::new(&mut temp);
+        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {
+                let filled = sub.filled();
+                buf.put_slice(filled);
+                if !filled.is_empty() && !self.delay.is_zero() {
+                    self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ThrottledReadStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 写入立即返回 BrokenPipe 的模拟流，用于确定性验证 write_error 分类与诊断详情。
+struct FailingWriteStream {
+    inner: tokio::io::DuplexStream,
+}
+
+impl AsyncRead for FailingWriteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FailingWriteStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated upstream write broken pipe",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn upstream_slow_uplink_making_progress_completes_past_stall_timeout() {
+    // 4 KiB 缓冲 + 上游每 35ms 仅读 4 KiB，发送 64 KiB 总耗时 > 500ms（约 3 倍于 180ms 停滞阈值），
+    // 且上传中途上游发 Ping，验证按写入进度续期不会误判超时，且能正常收到响应。
+    let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(client_io),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let server_ws = WebSocketStream::from_raw_socket(
+        ThrottledReadStream::new(server_io, 4 * 1024, Duration::from_millis(35)),
+        Role::Server,
+        Some(ws_config()),
+    )
+    .await;
+
+    let payload_text = format!(
+        r#"{{"type":"response.create","input":"{}"}}"#,
+        "a".repeat(64 * 1024)
+    );
+    let expected = payload_text.clone();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "slow-progress".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(180),
+    );
+
+    let server_task = tokio::spawn(async move {
+        let mut server_ws = server_ws;
+        server_ws
+            .send(Message::Ping(b"keepalive".to_vec().into()))
+            .await
+            .unwrap();
+        let mut got_text = None;
+        while let Some(frame) = server_ws.next().await {
+            match frame.unwrap() {
+                Message::Text(text) => {
+                    got_text = Some(text.to_string());
+                    break;
+                }
+                Message::Pong(_) => {}
+                other => panic!("unexpected server frame: {other:?}"),
+            }
+        }
+        assert_eq!(got_text.as_deref(), Some(expected.as_str()));
+        server_ws
+            .send(Message::Text(completed("slow-ok", "").to_string().into()))
+            .await
+            .unwrap();
+    });
+
+    let started = Instant::now();
+    conn.sender
+        .send(Message::Text(payload_text.into()))
+        .await
+        .unwrap();
+
+    match tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        UpstreamEvent::Frame(id, Message::Text(text)) => {
+            assert_eq!(id, "slow-progress");
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["type"], "response.completed");
+            assert_eq!(value["response"]["id"], "slow-ok");
+        }
+        other => panic!(
+            "slow uplink with active write progress should not close, got {:?}",
+            match other {
+                UpstreamEvent::Closed(id, reason) => format!("Closed({id}, {reason:?})"),
+                UpstreamEvent::Frame(id, _) => format!("Frame({id})"),
+            }
+        ),
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "test should actually span past the 180ms stall timeout (elapsed={:?})",
+        started.elapsed()
+    );
+    server_task.await.unwrap();
+    drop(conn);
+}
+
+#[tokio::test]
+async fn upstream_send_stall_times_out_with_structured_diagnostic_and_no_body() {
+    let (client_io, _server_io_stalled) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(client_io),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let secret = "SENSITIVE_BASE64_IMAGE_PAYLOAD_NEVER_LOG";
+    let payload_text = format!(
+        r#"{{"type":"response.create","input":"{}{}"}}"#,
+        secret,
+        "z".repeat(64 * 1024)
+    );
+    let expected_bytes = payload_text.len();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "stalled-1".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(160),
+    );
+    conn.sender
+        .send(Message::Text(payload_text.into()))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let UpstreamEvent::Closed(id, reason) = event else {
+        panic!("expected stalled send to emit Closed(SendTimeout)");
+    };
+    assert_eq!(id, "stalled-1");
+    match &reason {
+        UpstreamCloseReason::SendTimeout {
+            message_bytes,
+            bytes_written,
+            elapsed_ms,
+            stall_timeout_ms,
+        } => {
+            assert_eq!(*message_bytes, expected_bytes);
+            assert!(*bytes_written > 0 && (*bytes_written as usize) < expected_bytes);
+            assert!(*elapsed_ms >= 140, "elapsed_ms={elapsed_ms}");
+            assert_eq!(*stall_timeout_ms, 160);
+        }
+        other => panic!("expected SendTimeout, got {other:?}"),
+    }
+    let detail = reason.diagnostic_detail().unwrap();
+    assert_eq!(detail["reason"], "send_timeout");
+    assert_eq!(detail["duringSend"], true);
+    assert_eq!(detail["messageBytes"], expected_bytes);
+    assert_eq!(detail["stallTimeoutMs"], 160);
+    assert!(!detail.to_string().contains(secret));
+    assert!(!reason.request_log_detail().contains(secret));
+    assert!(reason.request_log_detail().contains("send_timeout"));
+    assert!(reason.client_message().contains("发送超时"));
+    drop(conn);
+}
+
+#[tokio::test]
+async fn upstream_write_error_reports_distinct_reason_and_io_kind() {
+    let (client_io, _server_io) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(FailingWriteStream { inner: client_io }),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let payload_text = r#"{"type":"response.create","input":"write-fail-body"}"#;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "write-err-1".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(500),
+    );
+    conn.sender
+        .send(Message::Text(payload_text.into()))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let UpstreamEvent::Closed(id, reason) = event else {
+        panic!("expected write error to emit Closed(WriteError)");
+    };
+    assert_eq!(id, "write-err-1");
+    match &reason {
+        UpstreamCloseReason::WriteError {
+            error_kind,
+            io_kind,
+            message_bytes,
+            stall_timeout_ms,
+            ..
+        } => {
+            assert_eq!(*error_kind, "io");
+            assert_eq!(io_kind.as_deref(), Some("BrokenPipe"));
+            assert_eq!(*message_bytes, payload_text.len());
+            assert_eq!(*stall_timeout_ms, 500);
+        }
+        other => panic!("expected WriteError, got {other:?}"),
+    }
+    let detail = reason.diagnostic_detail().unwrap();
+    assert_eq!(detail["reason"], "write_error");
+    assert_eq!(detail["ioKind"], "BrokenPipe");
+    assert!(!detail.to_string().contains("write-fail-body"));
+    assert!(reason.client_message().contains("写入失败"));
+    drop(conn);
+}
+
+#[tokio::test]
+async fn upstream_remote_close_reports_close_code_distinct_from_timeout() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(client_io),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let mut server_ws =
+        WebSocketStream::from_raw_socket(server_io, Role::Server, Some(ws_config())).await;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "remote-close-1".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(500),
+    );
+
+    server_ws
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "upstream restarting".into(),
+        })))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let UpstreamEvent::Closed(id, reason) = event else {
+        panic!("expected remote close to emit Closed(RemoteClose)");
+    };
+    assert_eq!(id, "remote-close-1");
+    assert_eq!(
+        reason,
+        UpstreamCloseReason::RemoteClose {
+            close_code: Some(1001),
+            eof: false,
+            during_send: false,
+            message_bytes: None,
+            bytes_written: None,
+            elapsed_ms: None,
+        }
+    );
+    let detail = reason.diagnostic_detail().unwrap();
+    assert_eq!(detail["reason"], "remote_close");
+    assert_eq!(detail["closeCode"], 1001);
+    assert_eq!(detail["eof"], false);
+    assert!(reason.client_message().contains("连接已关闭"));
+    drop(conn);
+}
+
+#[test]
+fn upstream_send_stall_timeout_env_override_parses_and_clamps() {
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(None),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("90")),
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some(" 120 ")),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("1")),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("99999")),
+        Duration::from_secs(3_600)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("0")),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("not-a-number")),
+        Duration::from_secs(30)
+    );
+}
+
 mod lifecycle;
 mod origin;
