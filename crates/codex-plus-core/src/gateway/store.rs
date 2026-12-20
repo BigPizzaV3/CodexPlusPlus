@@ -822,6 +822,9 @@ pub enum MemoryTarget {
 pub struct AgentBinding {
     #[serde(default)]
     pub enabled: bool,
+    /// 自动模型只在官方订阅之间优先使用 5h 最早重置的账号。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subscription_reset_priority: bool,
     /// 主模型：写进 Agent 配置的默认模型，也是未知模型的改写目标。
     /// 为空时用池里第一个供应商的默认模型。
     #[serde(default)]
@@ -902,6 +905,7 @@ impl Default for AgentBinding {
     fn default() -> Self {
         Self {
             enabled: false,
+            subscription_reset_priority: false,
             model: String::new(),
             default_model_selection: None,
             model_selections: Vec::new(),
@@ -1671,6 +1675,16 @@ impl GatewayStore {
         Ok(settings)
     }
 
+    /// 只修改 Codex 的自动组排序偏好，不改变接入状态或共享池的持久顺序。
+    pub fn set_subscription_reset_priority(&self, enabled: bool) -> anyhow::Result<()> {
+        self.update(|gateway| {
+            let codex = gateway.bindings.entry(ToolId::Codex.as_str().to_string()).or_default();
+            codex.subscription_reset_priority = enabled;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
         let _guard = self.lock();
         let res = write_store(&self.path, settings);
@@ -2189,6 +2203,30 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.bindings, settings.bindings);
         assert!(loaded.any_enabled());
+    }
+
+    #[test]
+    fn subscription_reset_priority_round_trips_only_on_codex_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut settings = GatewaySettings::default();
+        let codex = settings.bindings.entry("codex".into()).or_default();
+        codex.model = "reset-model".into();
+        codex.pool_exclude.push("excluded".into());
+        settings.bindings.entry("claude".into()).or_default().enabled = true;
+        store.save(&settings).unwrap();
+        assert!(!store.load().unwrap().bindings["codex"].subscription_reset_priority);
+        for enabled in [true, false] {
+            store.set_subscription_reset_priority(enabled).unwrap();
+            let loaded = store.load().unwrap();
+            settings.bindings.get_mut("codex").unwrap().subscription_reset_priority = enabled;
+            assert_eq!(loaded.bindings, settings.bindings);
+            let payload = serde_json::to_value(&loaded).unwrap();
+            assert_eq!(
+                payload.pointer("/bindings/codex/subscriptionResetPriority").and_then(Value::as_bool),
+                enabled.then_some(true),
+            );
+        }
     }
 
     #[test]
