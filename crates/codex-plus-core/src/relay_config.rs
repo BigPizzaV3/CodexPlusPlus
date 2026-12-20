@@ -5338,7 +5338,12 @@ fn apply_model_catalog_to_config_with_live_policy(
     let catalog_json = crate::model_suffix::build_model_catalog_json_with_capabilities(
         &entries,
         fallback.or(top_level.fallback_window()),
-        None,
+        |slug| {
+            model_metadata_override_for_slug(&model_metadata, slug)?
+                .get("codex_plus_template_slug")?
+                .as_str()
+                .map(crate::model_suffix::model_template_entry)
+        },
         (!lite_supported).then_some(false),
         official_deepseek_responses,
         provider_multi_agent,
@@ -5585,6 +5590,41 @@ mod managed_catalog_predicate_tests {
     use std::collections::HashSet;
 
     #[test]
+    fn prefixed_official_model_inherits_native_template_before_route_overrides() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::settings::RelayProfile {
+            id: "prefix-test".into(),
+            model: "gpt-6.3-astra".into(),
+            model_list: "gpt-6.3-astra\nteam/gpt-6.3-astra".into(),
+            model_metadata: json!({
+                "gpt-6.3-astra": {"multi_agent_version": "v1"},
+                "team/gpt-6.3-astra": {
+                    "codex_plus_template_slug": "gpt-6.3-astra",
+                    "multi_agent_version": "v2",
+                    "display_name": "Team Astra"
+                }
+            }).to_string(),
+            ..Default::default()
+        };
+        super::apply_model_catalog_to_config(home.path(), &profile, "").unwrap();
+        let path = home.path().join("model-catalogs/prefix-test.json");
+        let catalog: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let find = |slug: &str| catalog["models"].as_array().unwrap().iter()
+            .find(|model| model["slug"] == slug).unwrap();
+        let bare = find("gpt-6.3-astra");
+        let pinned = find("team/gpt-6.3-astra");
+        for key in ["base_instructions", "model_messages", "supports_parallel_tool_calls",
+                    "supports_reasoning_effort_updates", "experimental_supported_tools",
+                    "node_repl_auto_review_required", "tool_mode", "comp_hash"] {
+            assert_eq!(pinned.get(key), bare.get(key), "{key}");
+        }
+        assert_eq!(bare["multi_agent_version"], "v1");
+        assert_eq!(pinned["multi_agent_version"], "v2");
+        assert_eq!(pinned["display_name"], "Team Astra");
+        assert!(pinned.get("codex_plus_template_slug").is_none());
+    }
+
+    #[test]
     fn sparse_catalog_defaults_to_no_experimental_tools_and_preserves_declared_tools() {
         let mut catalog = json!({"models": [
             {"slug": "partial"},
@@ -5792,7 +5832,8 @@ pub(crate) fn apply_model_metadata_overrides(
             // max_context_window 是 codex 运行时的 clamp 权威，绝不能被历史 metadata 残留值覆盖。
             if matches!(
                 key.as_str(),
-                "slug" | "context_window" | "max_context_window" | "auto_compact_token_limit" | "codex_plus_fast_support"
+                "slug" | "context_window" | "max_context_window" | "auto_compact_token_limit"
+                | "codex_plus_fast_support" | "codex_plus_template_slug"
             ) {
                 continue;
             }

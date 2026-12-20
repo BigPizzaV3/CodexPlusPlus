@@ -746,7 +746,7 @@ pub fn build_model_catalog_json(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false, None, false)
+    build_model_catalog_json_with_template(entries, fallback_window, None)
 }
 
 /// 使用指定模板（或内置 bundled 模板）构建 catalog。
@@ -756,7 +756,10 @@ pub fn build_model_catalog_json_with_template(
     fallback_window: Option<u64>,
     template: Option<&Value>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, template, None, false, None, false)
+    build_model_catalog_json_with_capabilities(
+        entries, fallback_window, |_| template.cloned().map(|value| (value, false)),
+        None, false, None, false,
+    )
 }
 
 /// 使用显式 provider capability 构建 catalog。
@@ -770,7 +773,7 @@ pub fn build_model_catalog_json_with_template(
 pub(crate) fn build_model_catalog_json_with_capabilities(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
-    template: Option<&Value>,
+    template: impl Fn(&str) -> Option<(Value, bool)>,
     use_responses_lite_override: Option<bool>,
     deepseek_metadata: bool,
     provider_multi_agent: Option<&str>,
@@ -784,10 +787,7 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                 deepseek_model_template_entry(&entry.slug)
                     .unwrap_or_else(|| model_template_entry(&entry.slug))
             } else {
-                template
-                    .cloned()
-                    .map(|template| (template, false))
-                    .unwrap_or_else(|| model_template_entry(&entry.slug))
+                template(&entry.slug).unwrap_or_else(|| model_template_entry(&entry.slug))
             };
             // 原生缓存的 code_mode_only 会让 CLI 只发自定义 exec，Chat 转换上游拿不到
             // exec_command / write_stdin（#3776）。只清除借来的限制，后续用户覆写仍优先。
@@ -880,7 +880,7 @@ fn deepseek_model_template_entry(slug: &str) -> Option<(Value, bool)> {
     Some((template, true))
 }
 
-fn model_template_entry(slug: &str) -> (Value, bool) {
+pub(crate) fn model_template_entry(slug: &str) -> (Value, bool) {
     if let Some(metadata) = resolve_builtin_metadata(slug) {
         return (metadata.entry, true);
     }
