@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 use crate::gateway::key_pool::{self, KeyLimits, KeyRef};
+use crate::gateway::quota::{ResetRank, best_reset_priority_rank};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
     GatewaySettings, GroupMember, GroupMode, GroupSticky, MemoryTarget, UnknownModelPolicy,
@@ -2447,6 +2448,28 @@ fn sort_by_quota(relays: &mut [(RelayProfile, String)]) {
     });
 }
 
+/// 在原顺序通过 DispatchGate 后，只交换放行的官方订阅。单个订阅沿用组原有的固定和顶替规则。
+fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [(RelayProfile, String)]) -> bool {
+    let slots: Vec<_> = permitted
+        .iter()
+        .enumerate()
+        .filter(|(_, (relay, _))| crate::official_login::member_uses_official_login_transport(relay))
+        .map(|(index, _)| index)
+        .collect();
+    if slots.len() < 2 {
+        return false;
+    }
+    let mut subscriptions: Vec<_> = slots
+        .iter()
+        .map(|&index| std::mem::take(&mut permitted[index]))
+        .collect();
+    subscriptions.sort_by_cached_key(|(relay, _)| best_reset_priority_rank(gateway, relay));
+    for (index, subscription) in slots.into_iter().zip(subscriptions) {
+        permitted[index] = subscription;
+    }
+    true
+}
+
 /// 速度优先：还没试过的先试一次，其余按平均首包耗时从快到慢；失败过的按连续失败次数加罚时，
 /// 排到能用的成员后面（试过一次失败了就不会再排第一）。
 fn sort_by_speed(relays: &mut [(RelayProfile, String)]) {
@@ -2560,8 +2583,8 @@ fn recall_answer(
     group: &GatewayGroup,
     conversation: &str,
     now: Instant,
+    ttl: Duration,
 ) -> Option<(String, String)> {
-    let ttl = sticky_ttl(group.sticky)?;
     let table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2764,8 +2787,9 @@ fn resolve_plan_with(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    let (model, mapped_to_default, group, group_id, image_group, sticky_ttl, mut relays) =
-        if let Some(stage) = GatewayMemoryStage::from_model(requested_model) {
+    let memory_stage = GatewayMemoryStage::from_model(requested_model);
+    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
+        if let Some(stage) = memory_stage {
             // 全局聚合记忆模型（#3718）：严格按该阶段配置的目标路由，不可用时直接报错，
             // 不走「未知模型 → 默认模型」也不剥离供应商前缀回退给其他供应商。
             let (target, group, relays) = expand_strict_memory_target(
@@ -2860,6 +2884,14 @@ fn resolve_plan_with(
             }
             (model, mapped_to_default, group, group_id, image_group, sticky_ttl, relays)
         };
+    // 只有 Codex 的依次自动组参与。先按原顺序检查额度，连会话记住的 API 也不能越过 Stop / NextPermitted。
+    let check_reset_order = *agent == ToolId::Codex
+        && binding.subscription_reset_priority
+        && memory_stage.is_none()
+        && image_group.is_none()
+        && group.as_ref().is_some_and(|group| group.mode == GroupMode::InOrder)
+        && group_by_model(gateway, &model).is_none()
+        && relays.iter().any(|(relay, _)| crate::official_login::member_uses_official_login_transport(relay));
     // 依次：排序本身就是优先级，记下本来该先试的成员（会话固定挪动顺序之前）。
     let preferred = group
         .as_ref()
@@ -2870,12 +2902,12 @@ fn resolve_plan_with(
         && group
             .as_ref()
             .is_some_and(|group| group.mode == GroupMode::Usage);
-    if let (Some(group), Some(conversation)) = (group.as_ref(), conversation.as_deref())
-        && image_group.is_none()
-        && group.mode != GroupMode::Manual
-        && let Some(remembered) = recall_answer(group, conversation, Instant::now())
-    {
-        prefer_remembered(&mut relays, &remembered);
+    let remembered = |ttl: Option<Duration>| {
+        let group = group.as_ref().filter(|group| group.mode != GroupMode::Manual)?;
+        recall_answer(group, conversation.as_deref()?, Instant::now(), ttl?)
+    };
+    if !check_reset_order && let Some(answer) = remembered(sticky_ttl) {
+        prefer_remembered(&mut relays, &answer);
     }
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();
@@ -2908,10 +2940,27 @@ fn resolve_plan_with(
             return Err(error.into());
         }
     }
+    let reset_priority = check_reset_order && sort_subscription_slots(gateway, &mut permitted);
+    if reset_priority {
+        sticky_ttl = Some(SESSION_STICKY_TTL);
+    }
+    if check_reset_order
+        && let Some(answer) = remembered(sticky_ttl)
+        && !permitted.iter().any(|(relay, model)| {
+            reset_priority
+                && relay.id == answer.0
+                && *model == answer.1
+                && crate::official_login::member_uses_official_login_transport(relay)
+                && best_reset_priority_rank(gateway, relay) == ResetRank::Limited
+        })
+    {
+        prefer_remembered(&mut permitted, &answer);
+    }
     let preferred = preferred.filter(|(relay_id, preferred_model)| {
-        permitted
-            .iter()
-            .any(|(relay, model)| &relay.id == relay_id && model == preferred_model)
+        !reset_priority
+            && permitted.iter().any(|(relay, model)| {
+                &relay.id == relay_id && model == preferred_model
+            })
     });
     if mapped_to_default && advance && should_log_model_rewrite(agent.as_str(), requested_model.trim()) {
         // 请求的模型池里没人提供，按「未知模型」策略整个改发到默认模型的供应商（#2874）。
@@ -5370,6 +5419,192 @@ mod tests {
                 pair("kimi", "unlisted"),
             ]
         );
+    }
+
+    fn reset_subscription(id: &str, model: &str, reset: u64) -> GatewayProvider {
+        use crate::gateway::quota::{ProviderQuota, QuotaWindow, record_for_relay};
+        use base64::Engine;
+
+        let mut sub = provider(id, model);
+        sub.relay.relay_mode = RelayMode::Official;
+        sub.relay.base_url.clear();
+        sub.relay.api_key.clear();
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"iss": "https://auth.openai.com", "sub": id}).to_string(),
+        );
+        sub.relay.auth_contents = serde_json::json!({"tokens": {
+            "id_token": format!("header.{claims}.signature"),
+            "access_token": format!("{id}-access"),
+            "account_id": format!("{id}-workspace")
+        }}).to_string();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        record_for_relay(&sub.relay, ProviderQuota {
+            windows: vec![QuotaWindow {
+                window_minutes: Some(300),
+                used_percent: 20.0,
+                resets_at_ms: Some(now + reset),
+                ..Default::default()
+            }],
+            updated_at_ms: now,
+            windows_complete: true,
+            ..Default::default()
+        });
+        sub
+    }
+
+    fn reset_gateway(model: &str, providers: Vec<GatewayProvider>) -> GatewaySettings {
+        let mut settings = GatewaySettings { providers, ..Default::default() };
+        let binding = settings.bindings.entry("codex".into()).or_default();
+        binding.enabled = true;
+        binding.model = model.into();
+        binding.subscription_reset_priority = true;
+        settings
+    }
+
+    fn reset_ids(plan: &RoutePlan) -> Vec<&str> {
+        plan.candidates.iter().map(|candidate| candidate.relay.id.as_str()).collect()
+    }
+
+    #[test]
+    fn subscription_reset_priority_checks_stop_and_next_permitted_before_sort_or_sticky() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "reset-gate";
+        let mut gw = reset_gateway(model, vec![
+            reset_subscription("gate-first", model, 3_600_000),
+            provider("gate-api", model),
+            reset_subscription("gate-late", model, 1_800_000),
+            reset_subscription("gate-early", model, 900_000),
+        ]);
+        let conversation = Some("reset-gate-paid");
+        let first = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
+        assert_eq!(reset_ids(&first), ["gate-early", "gate-api", "gate-late", "gate-first"]);
+        remember_answer(&first, &first.candidates[1]);
+        gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
+            default_used_percent_limit: Some(0),
+            ..Default::default()
+        });
+        for conv in [None, conversation] {
+            let error = resolve_plan(&gw, &ToolId::Codex, model, conv).unwrap_err();
+            assert_eq!(error.downcast_ref::<SubscriptionBlocked>().unwrap().action, SubscriptionLimitAction::Stop);
+        }
+        // Stop 前已有可用成员时，只可尝试这段前缀。后面的早重置账号、已记住的 API 都不能越界。
+        gw.providers[..3].rotate_right(1);
+        let prefix = resolve_plan(&gw, &ToolId::Codex, model, conversation).unwrap();
+        assert_eq!(reset_ids(&prefix), ["gate-late"]);
+        assert_eq!(prefix.sticky_ttl, Some(CACHE_STICKY_TTL));
+        gw.providers[..3].rotate_left(1);
+        gw.providers[0].subscription_policy.as_mut().unwrap().on_limit = SubscriptionLimitAction::NextPermitted;
+        for conv in [None, conversation] {
+            let plan = resolve_plan(&gw, &ToolId::Codex, model, conv).unwrap();
+            assert_eq!(reset_ids(&plan), ["gate-early", "gate-late"]);
+            assert_eq!(reset_ids(&preview_plan(&gw, &ToolId::Codex, model, conv).unwrap()), reset_ids(&plan));
+        }
+        gw.providers[0].subscription_policy.as_mut().unwrap().on_limit = SubscriptionLimitAction::ApiFallback;
+        let plan = resolve_plan(&gw, &ToolId::Codex, model, None).unwrap();
+        assert_eq!(reset_ids(&plan), ["gate-api", "gate-early", "gate-late"]);
+    }
+
+    #[test]
+    fn subscription_reset_priority_keeps_sessions_and_respects_explicit_routes() {
+        let model = "reset-session";
+        let mut gw = reset_gateway(model, vec![
+            reset_subscription("session-late", model, 3_600_000),
+            provider("session-api", model),
+            reset_subscription("session-early", model, 900_000),
+        ]);
+        let conv = Some("reset-session-conv");
+        let first = resolve_plan(&gw, &ToolId::Codex, model, conv).unwrap();
+        assert_eq!(reset_ids(&first), ["session-early", "session-api", "session-late"]);
+        assert_eq!(first.sticky_ttl, Some(SESSION_STICKY_TTL));
+        assert_eq!(first.preferred, None);
+        remember_answer(&first, &first.candidates[0]);
+        gw.providers[0] = reset_subscription("session-late", model, 300_000);
+        let next = resolve_plan(&gw, &ToolId::Codex, model, conv).unwrap();
+        assert_eq!(reset_ids(&next)[0], "session-early");
+        let fresh = resolve_plan(&gw, &ToolId::Codex, model, None).unwrap();
+        assert_eq!(reset_ids(&fresh)[0], "session-late");
+        let explicit = resolve_plan(&gw, &ToolId::Codex, "session-early/reset-session", conv).unwrap();
+        assert_eq!(reset_ids(&explicit), ["session-early"]);
+        assert_eq!(explicit.sticky_ttl, None);
+        gw.groups.push(group("reset-custom", GroupMode::InOrder, vec![
+            member("session-early/reset-session"), member("session-late/reset-session"),
+        ]));
+        let custom = resolve_plan(&gw, &ToolId::Codex, "group/reset-custom", conv).unwrap();
+        assert_eq!(reset_ids(&custom), ["session-early", "session-late"]);
+        assert_eq!(custom.sticky_ttl, Some(CACHE_STICKY_TTL));
+        gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+        gw.providers.swap(0, 2);
+        let off = resolve_plan(&gw, &ToolId::Codex, model, None).unwrap();
+        assert_eq!(reset_ids(&off), ["session-early", "session-api", "session-late"]);
+        assert_eq!(off.preferred, Some(pair("session-early", model)));
+    }
+
+    #[test]
+    fn subscription_reset_priority_requires_two_permitted_slots_and_keeps_api_fallback_ttl() {
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "reset-api-only";
+        let mut gw = reset_gateway(model, vec![provider("reset-api-a", model), provider("reset-api-b", model)]);
+        let conv = "reset-api-conv";
+        let first = resolve_plan(&gw, &ToolId::Codex, model, Some(conv)).unwrap();
+        assert_eq!(first.sticky_ttl, Some(CACHE_STICKY_TTL));
+        assert_eq!(first.preferred, Some(pair("reset-api-a", model)));
+        remember_answer(&first, &first.candidates[1]);
+        let key = (first.group_id.clone().unwrap(), conv.to_string());
+        let held = sticky_table().lock().unwrap()[&key].clone();
+        assert_eq!(held.3, FALLBACK_STICKY_TTL);
+        assert!(held.4);
+        let next = resolve_plan(&gw, &ToolId::Codex, model, Some(conv)).unwrap();
+        assert_eq!(reset_ids(&next)[0], "reset-api-b");
+        assert_eq!(next.preferred, first.preferred);
+        gw.auto_groups.entry(model.into()).or_default().sticky = GroupSticky::Off;
+        gw.providers.push(reset_subscription("reset-only", model, 900_000));
+        let mut blocked = reset_subscription("reset-blocked", model, 300_000);
+        blocked.subscription_policy = Some(SubscriptionPolicy {
+            default_used_percent_limit: Some(0),
+            on_limit: SubscriptionLimitAction::ApiFallback,
+            ..Default::default()
+        });
+        gw.providers.push(blocked);
+        let single = resolve_plan(&gw, &ToolId::Codex, model, Some(conv)).unwrap();
+        assert_eq!(reset_ids(&single), ["reset-api-a", "reset-api-b", "reset-only"]);
+        assert_eq!(single.sticky_ttl, None);
+        assert_eq!(single.preferred, first.preferred);
+    }
+
+    #[test]
+    fn subscription_reset_priority_leaves_weighted_and_rotating_auto_groups_alone() {
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        for (model, mode) in [("reset-rotate", GroupMode::Rotate), ("reset-weighted", GroupMode::Weighted)] {
+            let mut blocked = reset_subscription(&format!("{model}-blocked"), model, 100_000);
+            blocked.subscription_policy = Some(SubscriptionPolicy {
+                default_used_percent_limit: Some(0),
+                on_limit: SubscriptionLimitAction::ApiFallback,
+                ..Default::default()
+            });
+            let slow = format!("{model}-slow");
+            let fast = format!("{model}-fast");
+            let mut gw = reset_gateway(model, vec![
+                blocked,
+                reset_subscription(&slow, model, 3_600_000),
+                reset_subscription(&fast, model, 900_000),
+            ]);
+            let auto = gw.auto_groups.entry(model.into()).or_default();
+            auto.mode = mode;
+            auto.sticky = GroupSticky::Off;
+            auto.member_weights.insert(slow.clone(), 3);
+            let mut slow_hits = 0;
+            for _ in 0..4 {
+                let plan = resolve_plan(&gw, &ToolId::Codex, model, None).unwrap();
+                assert_eq!(plan.candidates.len(), 2);
+                assert_eq!(plan.sticky_ttl, None);
+                if plan.candidates[0].relay.id == slow { slow_hits += 1; }
+            }
+            assert_eq!(slow_hits, if mode == GroupMode::Weighted { 3 } else { 2 });
+        }
     }
 
     #[test]

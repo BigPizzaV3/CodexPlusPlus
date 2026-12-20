@@ -199,6 +199,72 @@ pub fn best_remaining(relay: &RelayProfile) -> Option<f64> {
         .reduce(f64::max)
 }
 
+/// 顺序即优先级。未知或过期的读数不能证明额度已经恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ResetRank {
+    Known(u64),
+    Unknown,
+    Limited,
+}
+
+fn reset_priority_rank(
+    quota: Option<&ProviderQuota>,
+    policy: Option<&SubscriptionPolicy>,
+    now: u64,
+) -> ResetRank {
+    if policy.is_some_and(|policy| policy.default_used_percent_limit == Some(0)) {
+        return ResetRank::Limited;
+    }
+    let Some(quota) = quota else {
+        return ResetRank::Unknown;
+    };
+    let max_age = policy.map_or(600, |policy| policy.max_age_seconds);
+    let fresh = |at| at <= now && now - at <= max_age.saturating_mul(1000);
+    if fresh(quota.updated_at_ms)
+        && (quota.official_allowed == Some(false)
+            || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true)))
+    {
+        return ResetRank::Limited;
+    }
+    let mut uncertain = !fresh(quota.updated_at_ms);
+    let mut rank = ResetRank::Unknown;
+    for window in &quota.windows {
+        if !fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
+            || !window.used_percent.is_finite()
+            || !(0.0..=100.0).contains(&window.used_percent)
+            || window.resets_at_ms.is_some_and(|at| at <= now)
+        {
+            uncertain = true;
+            continue;
+        }
+        let cap = policy.and_then(|policy| {
+            window.window_minutes
+                .and_then(|minutes| policy.window_used_percent_limits.get(&minutes.to_string()).copied())
+                .or(policy.default_used_percent_limit)
+        }).unwrap_or(100).min(100);
+        if window.used_percent >= f64::from(cap) {
+            return ResetRank::Limited;
+        }
+        if window.window_minutes == Some(300) && let Some(at) = window.resets_at_ms {
+            rank = ResetRank::Known(at);
+        }
+    }
+    if uncertain { ResetRank::Unknown } else { rank }
+}
+
+pub(super) fn best_reset_priority_rank(gateway: &GatewaySettings, relay: &RelayProfile) -> ResetRank {
+    let now = now_ms();
+    relay.credential_views().iter().map(|view| {
+        // 单账号已经通过 DispatchGate；多账号时不能拿未放行账号的重置时间参与排序。
+        if !relay.accounts.is_empty() && dispatch_decision_at(gateway, view, now).is_err() {
+            return ResetRank::Limited;
+        }
+        let quota = quota_for_relay(view);
+        let policy = shared_policy(gateway, view);
+        reset_priority_rank(quota.as_ref(), policy.as_ref(), now)
+    }).min().unwrap_or(ResetRank::Unknown)
+}
+
 /// 忘掉一个供应商的额度（删除供应商时用：`login:chatgpt` 的 id 会被新登录的账号复用，
 /// 不清的话新账号会沿用旧账号的额度）。它名下其余账号的额度一起清掉。
 pub fn forget(relay_id: &str) {
@@ -890,6 +956,31 @@ mod tests {
             }))
             .unwrap(),
         );
+    }
+
+    #[test]
+    fn subscription_reset_rank_handles_weekly_limits_unknown_and_stale_readings() {
+        let now = 10_000_000;
+        let mut quota = ProviderQuota {
+            updated_at_ms: now,
+            windows: vec![QuotaWindow { window_minutes: Some(300), used_percent: 50.0,
+                resets_at_ms: Some(now + 10_000), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Known(now + 10_000));
+        quota.windows.push(QuotaWindow { window_minutes: Some(10080), used_percent: 100.0,
+            resets_at_ms: Some(now + 100_000), ..Default::default() });
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Limited);
+        quota.windows.pop();
+        quota.windows[0].resets_at_ms = Some(now);
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Unknown);
+        quota.windows[0].resets_at_ms = Some(now + 10_000);
+        quota.updated_at_ms = now - 601_000;
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Unknown);
+        assert_eq!(reset_priority_rank(None, None, now), ResetRank::Unknown);
+        quota.updated_at_ms = now;
+        let policy = SubscriptionPolicy { default_used_percent_limit: Some(40), ..Default::default() };
+        assert_eq!(reset_priority_rank(Some(&quota), Some(&policy), now), ResetRank::Limited);
     }
 
     fn reading(used_percent: f64, updated_at_ms: u64, resets_at_ms: u64) -> ProviderQuota {

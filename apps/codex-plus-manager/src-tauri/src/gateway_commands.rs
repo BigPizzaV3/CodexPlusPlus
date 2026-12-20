@@ -1595,6 +1595,15 @@ pub fn save_gateway_multi_agent_routing(
     )
 }
 
+/// Codex 自动模型在官方订阅之间按 5h 重置时间调度；仅影响之后的请求。
+#[tauri::command]
+pub fn save_gateway_subscription_reset_priority(
+    enabled: bool,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().set_subscription_reset_priority(enabled);
+    respond("订阅排序已保存。", "保存订阅排序失败", result)
+}
+
 /// 「多家自动切换」开关：多家都有的模型额外列一份按顺序自动切换的入口。改完重写开着的 Agent 配置。
 #[tauri::command]
 pub fn save_gateway_auto_models(enabled: bool) -> CommandResult<Option<GatewayPayload>> {

@@ -5,6 +5,11 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "新会话优先使用 5h 最早重置的官方订阅": "Prefer the earliest 5-hour reset for new chats",
+  "适用于按顺序尝试且有至少两个可用官方订阅的自动组": "For sequential automatic groups with at least two eligible official subscriptions",
+  "同一会话尽量沿用已回答的上游。指定供应商、自定义组和其他调度模式沿用原规则。下方列表保留手动顺序。": "Keep using the provider that answered this chat when possible. Explicit providers, custom groups and other routing modes are unaffected. The list below keeps your manual order.",
+  "官方订阅按 5h 重置时间自动排序": "Sort official subscriptions by 5-hour reset time",
+  "保存订阅排序": "Save subscription order",
   "按角色选择执行器": "Choose an agent by role",
   "执行器不可用": "Agent unavailable",
   "未点名的委派按指定角色选择已启用的 CLI，未设置的角色沿用默认子 Agent。点名和手动选择优先，按角色选择的任务需批准后才会启动。": "If no agent is named, the specified role selects an enabled CLI. Unassigned roles use the default subagent. Named and manual choices take priority. Tasks routed by role require approval before they start.",
@@ -5377,6 +5382,7 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "{0} 的预计订阅顺序为 {1}": "Expected subscription order for {0}: {1}",
   "{0}执行器": "Agent for {0}",
   "停用 {0} 会同时清除指向它的角色映射。继续吗？": "Disabling {0} will also remove its role assignments. Continue?",
   "按角色配置 · {0}": "By role · {0}",

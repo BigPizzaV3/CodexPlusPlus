@@ -34,6 +34,7 @@ import { duplicateRelayProfile, isAggregateRelayProfile } from "./relay-profile-
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
+import { subscriptionResetPreview } from "./subscription-reset-order";
 import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "@/i18n";
@@ -244,6 +245,19 @@ export function CodexProviderList({
     [profiles, entries, activeOfficialExternalId],
   );
   const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
+  const resetPriority = payload?.gateway.bindings?.codex?.subscriptionResetPriority === true;
+  const showResetPriority = mode === "aggregate" && Boolean(payload) && (resetPriority
+    || entries.filter((entry) => entry.account === "chatgpt" && poolProviderOn(entry, exclude)).length > 1);
+  const [quotaTick, setQuotaTick] = useState(0);
+  useEffect(() => {
+    if (!showResetPriority || !resetPriority) return;
+    const timer = setInterval(() => setQuotaTick((value) => value + 1), 5_000);
+    return () => clearInterval(timer);
+  }, [showResetPriority, resetPriority]);
+  const resetPreview = useMemo(
+    () => showResetPriority && payload ? subscriptionResetPreview(payload, Date.now()) : null,
+    [showResetPriority, payload, quotaTick],
+  );
   // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序），不再按启用状态重排。
   const primaryItems = useMemo(() => {
     const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
@@ -595,6 +609,24 @@ export function CodexProviderList({
       ) : null}
       {takenOverByGateway && mode === "direct" ? (
         <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
+      ) : null}
+      {showResetPriority ? (
+        <CxCard>
+          <CxRow
+            title={t("新会话优先使用 5h 最早重置的官方订阅")}
+            detail={resetPreview
+              ? tf("{0} 的预计订阅顺序为 {1}", [resetPreview.model, resetPreview.entries.map((entry) => maskAccountName(entry.name)).join(" → ")])
+              : t("适用于按顺序尝试且有至少两个可用官方订阅的自动组")}
+            tooltip={t("同一会话尽量沿用已回答的上游。指定供应商、自定义组和其他调度模式沿用原规则。下方列表保留手动顺序。")}
+          >
+            <Switch
+              label={t("官方订阅按 5h 重置时间自动排序")}
+              on={resetPriority}
+              pending={busy !== null}
+              onToggle={() => void run("subscriptionResetPriority", "save_gateway_subscription_reset_priority", { enabled: !resetPriority }, t("保存订阅排序"), true)}
+            />
+          </CxRow>
+        </CxCard>
       ) : null}
       <CxCard>
         {primaryItems.length ? (
