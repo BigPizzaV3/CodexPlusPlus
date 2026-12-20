@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addChatLink, chatIdFromLink, currentChatHistory, indexChatHistory, replaceChatHistory, subscribeChatHistory } from "./chatgpt-history.ts";
+import { addChatLink, addChatLinks, chatHistoryScope, chatHistorySnapshot, chatIdFromLink, currentChatHistory, importChatHistory, indexChatHistory, replaceChatHistory, subscribeChatHistory, switchChatHistoryScope } from "./chatgpt-history.ts";
 
 test("ChatGPT exports keep only index fields, merge parts and order by newest activity", () => {
   const first = indexChatHistory([{ conversation_id: "abcd-1234", title: "  chat  ", update_time: 5, is_archived: true, mapping: { private: "body" } }]);
@@ -54,8 +54,110 @@ test("direct links add only the id, preserve exported metadata and notify on cha
   assert.equal(changes, 2);
 });
 
+const firstId = "01234567-89ab-4def-8123-456789abcdef";
+const secondId = "01234567-89ab-4def-8123-456789abcdee";
+const firstUrl = `https://chatgpt.com/c/${firstId}`;
+const secondUrl = `https://chatgpt.com/c/${secondId}`;
+
+test("pasted chat links accept plain, titled and Markdown lines, deduplicate and publish once", () => {
+  replaceChatHistory([]);
+  let changes = 0;
+  const unsubscribe = subscribeChatHistory(() => changes++);
+  try {
+    const result = addChatLinks(`${firstUrl}\r\n\r\n- [Project notes](${firstUrl})\n第二个 项目\t${secondUrl}\n${secondUrl} 别名`);
+    assert.deepEqual(result, { added: 2, named: 0, singleId: undefined });
+    assert.deepEqual(currentChatHistory().map(row => [row.id, row.title]), [[secondId, "第二个 项目"], [firstId, "Project notes"]]);
+    assert.deepEqual(addChatLinks(firstUrl), { added: 0, named: 0, singleId: firstId });
+    assert.equal(changes, 1);
+  } finally { unsubscribe(); replaceChatHistory([]); }
+});
+
+test("pasted titles fill only missing names and never change archived state or timestamps", () => {
+  const previous = indexChatHistory([
+    { conversation_id: firstId, title: "Original", is_archived: true, update_time: 1700000000.5 },
+    { conversation_id: secondId, title: "", is_archived: true, update_time: 1700000000.1 },
+  ]);
+  replaceChatHistory(previous);
+  try {
+    assert.deepEqual(addChatLinks(`New title ${firstUrl}\n${secondUrl}\tMeeting notes`), { added: 0, named: 1, singleId: undefined });
+    assert.deepEqual(currentChatHistory(), [previous[0], { ...previous[1], title: "Meeting notes" }]);
+    assert.equal(previous[1].title, "");
+  } finally { replaceChatHistory([]); }
+});
+
+test("invalid pasted origins, paths, extra links and markup reject the entire batch with a line number", () => {
+  const previous = currentChatHistory();
+  for (const value of [
+    firstUrl.replace("https:", "http:"), firstUrl.replace(".com", ".com.example"), firstUrl.replace(".com", ".com@other.example"),
+    firstUrl.replace("chatgpt", "sub.chatgpt"), firstUrl.replace("chatgpt", "chatgрt"), firstUrl.replace(".com", ".com:443"),
+    firstUrl.replace("/c/", "/share/"), firstUrl + "?secret=1", firstUrl + "#fragment", firstUrl + "/../other",
+    firstUrl + "%2Fchild", `[title](${firstUrl}?x=1)`, `<a href="${firstUrl}">label</a>`, `${firstUrl} ${secondUrl}`,
+    `https://example.invalid ${firstUrl}`, `title ${firstUrl} more`, `[x](javascript:alert(0))`, `${"a".repeat(1025)} ${firstUrl}`,
+  ]) {
+    assert.deepEqual(addChatLinks(`${secondUrl}\n\n${value}`), { error: "invalid", line: 3 });
+    assert.equal(currentChatHistory(), previous);
+  }
+  assert.deepEqual(addChatLinks(`${firstUrl}\n`.repeat(501)), { error: "limit" });
+  assert.deepEqual(addChatLinks("x".repeat(256 * 1024 + 1)), { error: "limit" });
+  assert.equal(currentChatHistory(), previous);
+});
+
+test("ZIP metadata and saved JSON round-trip without messages, account data or attachments", async () => {
+  const source = [{ conversation_id: "chat-1234", title: "First", update_time: 1700000000.456,
+    is_archived: true, mapping: { message: "secret" }, account: "private", files: ["attachment"] }];
+  const initial = currentChatHistory();
+  assert.equal(await importChatHistory(initial, [async () => source]), "imported");
+  const rows = currentChatHistory();
+  const snapshot = chatHistorySnapshot([{ ...rows[0], ...source[0] }]);
+  assert.deepEqual(snapshot, [{ conversation_id: "chat-1234", title: "First", update_time: 1700000000.456, is_archived: true }]);
+  assert.deepEqual(indexChatHistory(JSON.parse(JSON.stringify(snapshot))), rows);
+  replaceChatHistory([]);
+});
+
+test("cancelled ZIP, malformed second part and a concurrent link leave existing entries intact", async () => {
+  const initial = indexChatHistory([{ conversation_id: "keep-1234" }]);
+  replaceChatHistory(initial);
+  const part = async () => [{ conversation_id: "part-1234" }];
+  assert.equal(await importChatHistory(initial, [async () => null]), "cancelled");
+  await assert.rejects(importChatHistory(initial, [part, async () => ({})]), /invalid_export/);
+  await assert.rejects(importChatHistory(initial, [async () => { throw Error("invalid zip"); }]), /invalid zip/);
+  assert.equal(currentChatHistory(), initial);
+  const pending = importChatHistory(initial, [part]);
+  addChatLink("https://chatgpt.com/c/next-1234");
+  assert.equal(await pending, "changed");
+  assert.deepEqual(currentChatHistory().map(row => row.id), ["keep-1234", "next-1234"]);
+  replaceChatHistory([]);
+});
+
+test("account changes clear the temporary index and invalidate pending imports even after switching back", async () => {
+  const scope = (accountRef: string) => chatHistoryScope({ activeRelayId: "shared", relayProfiles: [], nativeAuthSelection: { mode: "account", accountRef } });
+  switchChatHistoryScope(scope("A"));
+  addChatLink("https://chatgpt.com/c/test-1234");
+  const initial = currentChatHistory();
+  switchChatHistoryScope(scope("A"));
+  assert.equal(currentChatHistory(), initial);
+  const pending = importChatHistory(initial, [async () => [{ conversation_id: "late-1234" }]]);
+  switchChatHistoryScope(scope("B"));
+  assert.deepEqual(currentChatHistory(), []);
+  switchChatHistoryScope(scope("A"));
+  assert.equal(await pending, "changed");
+  assert.deepEqual(currentChatHistory(), []);
+  switchChatHistoryScope("pending");
+});
+
 test("unrelated JSON and URL-like ids are rejected", () => {
   for (const data of [{}, [3, false, null], [{ id: "some-file" }], [{ conversation_id: "https://example.test" }]]) {
     assert.throws(() => indexChatHistory(data), /invalid_export/);
+  }
+});
+
+test("an older part fills a missing title without overriding newer metadata or splitting Unicode characters", () => {
+  const old = { conversation_id: "chat-1234", title: "a".repeat(1023) + "📚!", update_time: 10, is_archived: false };
+  const fresh = { conversation_id: old.conversation_id, title: "", update_time: 20, is_archived: true };
+  for (const parts of [[fresh, old], [old, fresh]]) {
+    const [row] = indexChatHistory(parts);
+    assert.equal(row.title, "a".repeat(1023) + "📚");
+    assert.equal(row.updated, 20000);
+    assert.equal(row.archived, true);
   }
 });

@@ -6,6 +6,7 @@ mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
+mod chatgpt_history_commands;
 mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
@@ -469,6 +470,8 @@ pub fn run() {
             commands::set_full_access_lock,
             commands::restart_codex_plus,
             commands::stop_codex_plus,
+            chatgpt_history_commands::import_chatgpt_export,
+            chatgpt_history_commands::save_chatgpt_index,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
             codex_wsl_sync_commands::codex_wsl_sync_request,

@@ -68,6 +68,7 @@ pub mod gateway;
 pub mod gemini_bridge;
 pub mod chatgpt_compat;
 pub mod chatgpt_compat_apply;
+pub mod chatgpt_history;
 pub mod grok_config;
 pub mod global_dictation;
 pub mod history_turn_recovery;

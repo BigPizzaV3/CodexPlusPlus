@@ -1,70 +1,106 @@
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { ExternalLink, FileUp } from "lucide-react";
-import { t } from "./i18n";
+import { t, tf } from "./i18n";
 import { CxBanner, CxCard, CxEmpty, CxRow, CxSection, CxToolbar } from "./cx-layout";
 import { matchesManagementQuery } from "./management-model";
-import { addChatLink, currentChatHistory, indexChatHistory, replaceChatHistory, subscribeChatHistory } from "./chatgpt-history";
-import { Input } from "@/components/ui/input";
+import { addChatLinks, chatHistorySnapshot, currentChatHistory, importChatHistory, replaceChatHistory, subscribeChatHistory } from "./chatgpt-history";
+import { Textarea } from "@/components/ui/textarea";
 
 export function ChatGptHistory({ openUrl }: { openUrl: (url: string) => void }) {
-  const input = useRef<HTMLInputElement>(null);
   const rows = useSyncExternalStore(subscribeChatHistory, currentChatHistory);
-  const [link, setLink] = useState("");
+  const [links, setLinks] = useState("");
+  const [linkNotice, setLinkNotice] = useState("");
   const [copied, setCopied] = useState("");
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(100);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const filtered = useMemo(() => rows.filter(item => matchesManagementQuery([item.title, item.id], query)), [rows, query]);
-  const read = async (files: File[]) => {
-    if (!files.length) return;
+  const [saved, setSaved] = useState(false);
+  useEffect(() => { setSaved(false); }, [rows]);
+  const addLinks = () => {
+    const result = addChatLinks(links);
+    setLinkNotice("");
+    if (result.error === "limit") {
+      setError(t("每次最多添加 500 条链接，文本总长度不超过 262144 个字符。"));
+      return;
+    }
+    if (result.error === "invalid") {
+      setError(tf("请检查第 {0} 行。每行只填一个 https://chatgpt.com/c/ 链接，不含查询参数或片段。", [result.line]));
+      return;
+    }
+    setQuery(result.singleId ?? "");
+    setLimit(100);
+    setLinks("");
+    setError("");
+    if (!result.added && !result.named) {
+      setLinkNotice(t("这些会话已在索引中。"));
+    } else {
+      setLinkNotice(tf("新增 {0} 条会话，补全 {1} 个缺失标题。", [result.added, result.named]));
+    }
+  };
+  const read = async (zip: boolean) => {
+    setLinkNotice("");
     setLoading(true);
     setError("");
     try {
-      let next = rows;
-      for (const file of files) {
-        if (file.size > 128 * 1024 * 1024) {
-          setError(t("单个文件超过 128 MB，请分批导出。"));
-          return;
-        }
-        next = indexChatHistory(JSON.parse(await file.text()), next);
-      }
-      if (currentChatHistory() !== rows) {
+      const result = await importChatHistory(rows, [() => invoke("import_chatgpt_export", { zip })]);
+      if (result === "cancelled") return;
+      if (result === "changed") {
         setError(t("索引在读取过程中发生变化，请重新选择文件。"));
         return;
       }
-      replaceChatHistory(next);
       setQuery("");
       setLimit(100);
     } catch {
-      setError(t("无法识别对话文件，请选择 ChatGPT 导出的 conversations.json 或分卷文件。"));
+      setError(zip ? t("无法读取 ZIP。请选择 ChatGPT 原始导出包，或解压后分批读取对话 JSON。")
+        : t("无法识别对话文件，请选择 ChatGPT 导出的 conversations.json 或分卷文件。"));
+    } finally {
+      setLoading(false);
+    }
+  };
+  const saveIndex = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const written = await invoke<boolean>("save_chatgpt_index", { rows: chatHistorySnapshot(rows) });
+      setSaved(written && currentChatHistory() === rows);
+    } catch {
+      setError(t("索引保存失败。请使用新的 JSON 文件名，并检查磁盘空间和写入权限。"));
     } finally {
       setLoading(false);
     }
   };
   return <div className="cx-page cx-sessions">
-    <input ref={input} hidden type="file" accept=".json" multiple disabled={loading} onChange={event => {
-      const files = Array.from(event.currentTarget.files ?? []);
-      event.currentTarget.value = "";
-      void read(files);
-    }} />
     <CxToolbar query={query} onQuery={text => { setQuery(text); setLimit(100); }} placeholder={t("搜索标题或会话 ID")}>
-      <button type="button" className="cx-secondary" disabled={loading} onClick={() => input.current?.click()}><FileUp />{loading ? t("读取中…") : t("读取对话文件")}</button>
+      <button type="button" className="cx-secondary" disabled={loading} onClick={() => void read(true)}><FileUp />{t("导入 ZIP")}</button>
+      <button type="button" className="cx-secondary" disabled={loading} onClick={() => void read(false)}>{t("读取 JSON")}</button>
     </CxToolbar>
-    <CxCard><CxRow className="cx-chat-link" title={t("添加会话地址")}>
-      <Input aria-label={t("添加会话地址")} placeholder="https://chatgpt.com/c/…" disabled={loading} value={link} onChange={event => setLink(event.currentTarget.value)} />
-      <button className="cx-secondary" type="button" disabled={loading || !link.trim()} onClick={() => {
-        if (!addChatLink(link.trim())) { setError(t("请粘贴 chatgpt.com/c/ 下的会话地址，不含查询参数。")); return; }
-        setQuery(link.trim().split("/").pop() ?? "");
-        setError(""); setLink("");
-      }}>{t("添加")}</button>
+    <CxCard><CxRow className="cx-chat-link" title={t("添加会话地址")}
+      detail={t("每行一个链接。可在地址前写标题，用空格分隔，也可粘贴 Markdown 链接。")}>
+      <Textarea aria-label={t("添加会话地址")} rows={2} className="min-h-16 min-w-0 flex-1 resize-y" spellCheck={false} autoComplete="off"
+        placeholder={t("标题 https://chatgpt.com/c/…")}
+        disabled={loading} value={links} onChange={event => { setLinks(event.currentTarget.value); setLinkNotice(""); setError(""); }} />
+      <button className="cx-secondary" type="button" disabled={loading || !links.trim()} onClick={addLinks}>{t("添加")}</button>
     </CxRow></CxCard>
+    {linkNotice && <p role="status" className="cx-muted">{linkNotice}</p>}
     {error && <CxBanner tone="warn" title={error} />}
-    <CxSection title={t("ChatGPT 会话索引")} count={filtered.length} aside={rows.length > 0 && <button type="button" className="cx-link" disabled={loading} onClick={() => { replaceChatHistory([]); setCopied(""); setQuery(""); setError(""); }}>{t("清空临时索引")}</button>}>
-      <p className="cx-muted">{t("索引保留到窗口关闭。打开对话会跳转至 ChatGPT，需要登录可访问该对话的账号。")}</p>
+    <CxSection title={t("ChatGPT 会话索引")} count={filtered.length} aside={rows.length > 0 && <>
+      <button type="button" className="cx-link" disabled={loading} onClick={() => void saveIndex()}>{t("另存索引")}</button>
+      <button type="button" className="cx-link" disabled={loading} onClick={() => { replaceChatHistory([]); setLinks(""); setLinkNotice(""); setCopied(""); setQuery(""); setError(""); }}>{t("清空临时索引")}</button>
+    </>}>
+      <p className="cx-muted">{t("索引仅保留到关闭窗口或切换管理器账号。另存会将全部标题、ID、时间和归档状态写入明文 JSON，可稍后重新读取。")}</p>
+      {loading && <p role="status" className="cx-muted">{t("处理中…")}</p>}
+      {saved && <p role="status" className="cx-muted">{t("索引已保存")}</p>}
       <CxCard>
-        {!rows.length ? <CxEmpty title={t("查看 ChatGPT 模式下的对话")} detail={t("在 ChatGPT 的设置中导出数据，解压后选择 conversations.json 或多个分卷。这里不会自动同步云端记录。")}/> : !filtered.length ? <CxEmpty title={t("没有匹配的会话")} /> : null}
+        {!rows.length ? <CxEmpty title={t("查看 ChatGPT 模式下的对话")} detail={t("从 ChatGPT 设置导出数据，选择原始 ZIP 或 conversations.json 分卷。不会自动读取云端记录。")}/> : !filtered.length ? <CxEmpty title={t("没有匹配的会话")} /> : null}
         {filtered.slice(0, limit).map(item => <CxRow key={item.id} title={item.title || t("未命名会话")} detail={[item.archived && t("已归档"), item.updated && new Date(item.updated).toLocaleString(), item.id].filter(Boolean).join(" · ")}>
+          <button className="cx-link" type="button" disabled={loading} title={t("只移除本地索引，不影响云端对话。")}
+            onClick={() => {
+              replaceChatHistory(rows.filter(row => row.id !== item.id));
+              setLinkNotice(t("已从临时索引移除，云端对话未变更。"));
+            }}>{t("从索引移除")}</button>
           <button className="cx-secondary" type="button" onClick={async () => {
             try {
               await navigator.clipboard.writeText(`https://chatgpt.com/c/${item.id}`);

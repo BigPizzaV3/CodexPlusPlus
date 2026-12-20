@@ -5,6 +5,21 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "每次最多添加 500 条链接，文本总长度不超过 262144 个字符。": "Paste up to 500 links and 262,144 characters at a time.",
+  "这些会话已在索引中。": "These conversations are already in the index.",
+  "无法读取 ZIP。请选择 ChatGPT 原始导出包，或解压后分批读取对话 JSON。": "Could not read the ZIP. Select the original ChatGPT export or extract it and import the conversation JSON files in batches.",
+  "索引保存失败。请使用新的 JSON 文件名，并检查磁盘空间和写入权限。": "Could not save the index. Use a new JSON file name and check disk space and permissions.",
+  "导入 ZIP": "Import ZIP",
+  "读取 JSON": "Import JSON",
+  "每行一个链接。可在地址前写标题，用空格分隔，也可粘贴 Markdown 链接。": "Paste one link per line. You can put a title and a space before the URL or paste a Markdown link.",
+  "标题 https://chatgpt.com/c/…": "Title https://chatgpt.com/c/…",
+  "另存索引": "Save index as…",
+  "索引仅保留到关闭窗口或切换管理器账号。另存会将全部标题、ID、时间和归档状态写入明文 JSON，可稍后重新读取。": "The index clears when you close the window or switch manager accounts. Save all titles, IDs, times and archive status to a plain-text JSON file to reopen later.",
+  "索引已保存": "Index saved",
+  "从 ChatGPT 设置导出数据，选择原始 ZIP 或 conversations.json 分卷。不会自动读取云端记录。": "Export data from ChatGPT settings and select the ZIP or conversations.json files. Cloud history is never fetched automatically.",
+  "只移除本地索引，不影响云端对话。": "Remove only the local entry. The conversation stays in ChatGPT.",
+  "已从临时索引移除，云端对话未变更。": "Removed from the temporary index. The conversation in ChatGPT is unchanged.",
+  "从索引移除": "Remove from index",
   "新会话优先使用 5h 最早重置的官方订阅": "Prefer the earliest 5-hour reset for new chats",
   "适用于按顺序尝试且有至少两个可用官方订阅的自动组": "For sequential automatic groups with at least two eligible official subscriptions",
   "同一会话尽量沿用已回答的上游。指定供应商、自定义组和其他调度模式沿用原规则。下方列表保留手动顺序。": "Keep using the provider that answered this chat when possible. Explicit providers, custom groups and other routing modes are unaffected. The list below keeps your manual order.",
@@ -5461,6 +5476,8 @@ export const EN_PLAIN: Record<string, string> = {
 
 // Interpolated strings: tf("前缀 {0}", [x]) -> EN_TEMPLATE["前缀 {0}"] with {0} filled.
 export const EN_TEMPLATE: Record<string, string> = {
+  "请检查第 {0} 行。每行只填一个 https://chatgpt.com/c/ 链接，不含查询参数或片段。": "Check line {0}. Use one https://chatgpt.com/c/ link per line without a query or fragment.",
+  "新增 {0} 条会话，补全 {1} 个缺失标题。": "Added {0} conversations and filled in {1} missing titles.",
   "{0} 的预计订阅顺序为 {1}": "Expected subscription order for {0}: {1}",
   "{0}执行器": "Agent for {0}",
   "{0}：执行中 {1}/{2}，待批准 {3}，排队 {4}": "{0}: running {1}/{2}, pending approval {3}, queued {4}",
