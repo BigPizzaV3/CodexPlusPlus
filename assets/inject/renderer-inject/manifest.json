@@ -183,7 +183,7 @@
     {
       "name": "85-side-chat-save.js",
       "description": "本地旁支保存：主历史读取引用、原生缓存采集与普通会话恢复",
-      "lines": 585
+      "lines": 589
     },
     {
       "name": "85-weixin-desktop-sync.js",
