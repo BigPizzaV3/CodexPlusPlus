@@ -539,6 +539,8 @@ fn codex_gateway_model_catalog_for_identity(
     signed_in: bool,
 ) -> CodexGatewayModelCatalog {
     let mut model_list = agent_gateway_model_list(gateway, binding, &ToolId::Codex);
+    let use_review_route = !signed_in && !binding.auto_review_model.trim().is_empty();
+    let model_metadata = codex_model_metadata(gateway, binding, &model_list, use_review_route);
     let mut model_auto_compact = codex_model_auto_compact(gateway, binding, &model_list);
     // 只覆盖官方 GPT 及含官方成员的裸名自动入口，指定中转和自定义组保留原值。
     let preset = match binding.extra.get("officialContextPreset").and_then(Value::as_u64) {
