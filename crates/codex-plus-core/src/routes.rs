@@ -455,6 +455,43 @@ fn host_route(path: &str) -> Option<HostRouteHandler> {
         .cloned()
 }
 
+fn local_helper_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(2)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn fetch_proxy_status(
+    helper_port: u16,
+    resident_port: Option<u16>,
+) -> anyhow::Result<Value> {
+    // 桥接与常驻 helper 在同一进程内时直接读内存快照，省去回环 HTTP 与序列化唤醒 helper 线程。
+    if resident_port == Some(helper_port) {
+        return Ok(crate::request_log::proxy_status_snapshot());
+    }
+    match local_helper_client()
+        .post(format!("http://127.0.0.1:{helper_port}/proxy-status"))
+        .json(&serde_json::json!({}))
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+    {
+        Ok(response) => response
+            .json::<Value>()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string())),
+        Err(error) => Ok(serde_json::json!({
+            "status": "failed",
+            "message": error.to_string()
+        })),
+    }
+}
+
 pub async fn handle_bridge_request(
     ctx: BridgeContext,
     path: &str,
@@ -1079,28 +1116,12 @@ pub async fn handle_bridge_request(
             .map(|entries| json!({ "status": "ok", "entries": entries }))
         }
         "/proxy-status" => {
-            // 代理进程的实时请求状态只存在管理器内存里；桥接进程通过本地 helper
-            // 的只读路由取一份快照，供 Codex 页面里的状态条轮询。
+            // 代理进程的实时请求状态只存在管理器内存里；同进程常驻 helper 直接读取快照，
+            // 独立桥接进程则复用共享本地 HTTP 客户端访问 helper。
             let Some(helper_port) = ctx.helper_port else {
                 return json!({ "status": "failed", "message": "当前桥接未配置 helper 端口" });
             };
-            let client = reqwest::Client::new();
-            match client
-                .post(format!("http://127.0.0.1:{helper_port}/proxy-status"))
-                .json(&serde_json::json!({}))
-                .timeout(std::time::Duration::from_secs(2))
-                .send()
-                .await
-            {
-                Ok(response) => response
-                    .json::<Value>()
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string())),
-                Err(error) => Ok(serde_json::json!({
-                    "status": "failed",
-                    "message": error.to_string()
-                })),
-            }
+            fetch_proxy_status(helper_port, crate::resident_helper::resident_helper_port()).await
         }
         _ if host_route(path).is_some() => match host_route(path) {
             Some(handler) => handler(payload.clone()).await,
@@ -2525,5 +2546,13 @@ mod dictation_disabled_route_tests {
         })).await;
         assert_eq!(response["status"], "failed");
         assert!(response["message"].as_str().unwrap().contains("未启用"));
+    }
+
+    #[tokio::test]
+    async fn proxy_status_uses_in_process_snapshot_when_port_matches_resident_helper() {
+        // 端口 1 不会有本地 HTTP 服务；与 resident_port 一致时直接读取进程内快照并返回 ok。
+        let snapshot = fetch_proxy_status(1, Some(1)).await.unwrap();
+        assert_eq!(snapshot["status"], "ok");
+        assert!(snapshot["requests"].is_array());
     }
 }

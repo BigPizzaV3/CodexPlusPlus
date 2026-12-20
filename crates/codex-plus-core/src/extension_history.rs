@@ -17,6 +17,12 @@ const MAX_TEXT: usize = 20_000;
 
 static THREAD_NAMES: OnceLock<Mutex<crate::session_names::ThreadNameCache>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD_DB_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_EVENT_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Codex 注入到用户消息里的上下文块，不是用户自己说的话。
 pub(crate) const INJECTED_PREFIXES: &[&str] = &[
     "<environment_context>",
@@ -29,8 +35,9 @@ pub(crate) const INJECTED_PREFIXES: &[&str] = &[
 fn open_readonly(path: &Path) -> anyhow::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(connection) = Connection::open_with_flags(path, flags) {
-        if connection.query_row("SELECT count(*) FROM threads", [], |_| Ok(())).is_ok() {
-            return Ok(connection);
+        match connection.query_row("SELECT 1 FROM threads LIMIT 1", [], |_| Ok(())) {
+            Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(connection),
+            Err(_) => {}
         }
     }
     // WAL 模式下只读连接可能因为写不了 -shm 而打不开：退到 immutable（读到的是已落盘的内容）。
@@ -44,7 +51,9 @@ fn table_columns(connection: &Connection) -> anyhow::Result<Vec<String>> {
     Ok(columns)
 }
 
-pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, Vec<String>)> {
+fn open_thread_db_with_path(home: &Path) -> anyhow::Result<(PathBuf, Connection, Vec<String>)> {
+    #[cfg(test)]
+    TEST_THREAD_DB_OPENS.with(|count| count.set(count.get() + 1));
     for path in crate::codex_sqlite::codex_session_db_paths_from_home(home) {
         if !path.exists() {
             continue;
@@ -52,11 +61,16 @@ pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, Vec<String>)
         if let Ok(connection) = open_readonly(&path) {
             let columns = table_columns(&connection)?;
             if columns.iter().any(|column| column == "id") && columns.iter().any(|column| column == "rollout_path") {
-                return Ok((connection, columns));
+                return Ok((path, connection, columns));
             }
         }
     }
     anyhow::bail!("没有找到 Codex 的会话数据库")
+}
+
+pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, Vec<String>)> {
+    let (_, connection, columns) = open_thread_db_with_path(home)?;
+    Ok((connection, columns))
 }
 
 /// 线程表里我们会读的列；旧版本缺的列按空值处理。
@@ -361,10 +375,83 @@ fn cached_rollout_events(path: &Path) -> anyhow::Result<std::sync::Arc<Vec<Value
     Ok(events)
 }
 
-fn session_events(home: &Path, id: &str) -> anyhow::Result<(Value, Vec<Value>)> {
+/// 线程 rollout 路径缓存：(home, thread_id) → (db_path, db+wal 文件指纹, rollout_path)。
+/// 仅在数据库主文件与 WAL 文件指纹未变且 rollout 仍存在时跳过打开 SQLite。
+const ROLLOUT_PATH_CACHE_LIMIT: usize = 256;
+type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+type DbStamp = (FileStamp, FileStamp);
+type CachedRolloutPath = (PathBuf, DbStamp, PathBuf);
+static ROLLOUT_PATH_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<(
+        std::collections::HashMap<(PathBuf, String), CachedRolloutPath>,
+        std::collections::VecDeque<(PathBuf, String)>,
+    )>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn db_file_stamp(db_path: &Path) -> DbStamp {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    (file_stamp(db_path), file_stamp(Path::new(&wal)))
+}
+
+fn rollout_path_for_thread(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    let key = (home.to_path_buf(), id.to_string());
+    {
+        let cache = ROLLOUT_PATH_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((db_path, cached_stamp, rollout_path)) = cache.0.get(&key)
+            && db_file_stamp(db_path) == *cached_stamp
+            && rollout_path.is_file()
+        {
+            return Ok(rollout_path.clone());
+        }
+    }
+    let (db_path, connection, _) = open_thread_db_with_path(home)?;
+    let rollout: Option<String> = connection
+        .query_row("SELECT rollout_path FROM threads WHERE id = ?1", [id], |row| row.get(0))
+        .map_err(|_| anyhow::anyhow!("没有找到会话 {id}"))?;
+    let rollout = rollout
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .with_context(|| format!("会话 {id} 没有 rollout 文件"))?;
+    let stamp = db_file_stamp(&db_path);
+    let mut cache = ROLLOUT_PATH_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (map, order) = &mut *cache;
+    if map.insert(key.clone(), (db_path, stamp, rollout.clone())).is_none() {
+        order.push_back(key);
+    }
+    while order.len() > ROLLOUT_PATH_CACHE_LIMIT {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
+    Ok(rollout)
+}
+
+fn clone_event(event: &Value) -> Value {
+    #[cfg(test)]
+    TEST_EVENT_CLONES.with(|count| count.set(count.get() + 1));
+    event.clone()
+}
+
+fn session_events(home: &Path, id: &str) -> anyhow::Result<(Value, std::sync::Arc<Vec<Value>>)> {
     let (session, rollout) = find_thread(home, id)?;
     let rollout = rollout.with_context(|| format!("会话 {id} 没有 rollout 文件"))?;
-    Ok((session, cached_rollout_events(&rollout)?.as_ref().clone()))
+    let events = cached_rollout_events(&rollout)?;
+    Ok((session, events))
+}
+
+fn session_events_only(home: &Path, id: &str) -> anyhow::Result<std::sync::Arc<Vec<Value>>> {
+    let rollout = rollout_path_for_thread(home, id)?;
+    cached_rollout_events(&rollout)
 }
 
 /// 事件里可供文本检索的内容。
@@ -443,7 +530,7 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
         "filterSessions" => filter_sessions(home, &options)?,
         "readSession" => {
             let (session, events) = session_events(home, &id_param()?)?;
-            json!({ "session": session, "events": events })
+            json!({ "session": session, "events": events.as_ref() })
         }
         "readTitle" => {
             let id = id_param()?;
@@ -456,41 +543,48 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             title
         }
         "listEvents" => {
-            let (_, events) = session_events(home, &id_param()?)?;
+            let events = session_events_only(home, &id_param()?)?;
             let types = type_filter(&options);
-            let events = events.into_iter().filter(|event| matches_types(event, &types)).collect::<Vec<_>>();
+            let matched = events.iter().filter(|event| matches_types(event, &types)).collect::<Vec<_>>();
             let (offset, limit) = page(&options, 100);
-            let total = events.len();
+            let total = matched.len();
             let offset = offset.min(total);
             let (start, end) = if options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false) {
                 ((total - offset).saturating_sub(limit), total - offset)
             } else {
                 (offset, (offset + limit).min(total))
             };
-            Value::Array(events.into_iter().skip(start).take(end - start).map(lightweight).collect())
+            Value::Array(
+                matched[start..end]
+                    .iter()
+                    .map(|event| lightweight(clone_event(event)))
+                    .collect(),
+            )
         }
         "filterEvents" => {
-            let (_, events) = session_events(home, &id_param()?)?;
+            let events = session_events_only(home, &id_param()?)?;
             let types = type_filter(&options);
             let text = options.get("text").and_then(Value::as_str).filter(|text| !text.is_empty());
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64) as usize;
             Value::Array(
                 events
-                    .into_iter()
+                    .iter()
                     .filter(|event| matches_types(event, &types))
                     .filter(|event| text.is_none_or(|text| lowercase_contains(&event_text(event), text)))
                     .take(limit)
+                    .map(clone_event)
                     .collect(),
             )
         }
         "readEventsSince" => {
-            let (_, events) = session_events(home, &id_param()?)?;
+            let events = session_events_only(home, &id_param()?)?;
             let seq = options.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).min(MAX_PAGE as u64) as usize;
-            Value::Array(events.into_iter().skip(seq).take(limit).collect())
+            let slice = events.get(seq..).unwrap_or(&[]);
+            Value::Array(slice.iter().take(limit).map(clone_event).collect())
         }
         "readEvent" => {
-            let (_, events) = session_events(home, &id_param()?)?;
+            let events = session_events_only(home, &id_param()?)?;
             let seq = options.get("seq").and_then(Value::as_u64).context("缺少 seq")? as usize;
             let before = options.get("before").and_then(Value::as_u64).unwrap_or(0).min(50) as usize;
             let after = options.get("after").and_then(Value::as_u64).unwrap_or(0).min(50) as usize;
@@ -499,7 +593,7 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             }
             let start = seq.saturating_sub(before);
             let end = (seq + after + 1).min(events.len());
-            Value::Array(events[start..end].to_vec())
+            Value::Array(events[start..end].iter().map(clone_event).collect())
         }
         "searchSessions" => {
             let query = options.get("query").and_then(Value::as_str).unwrap_or_default();
@@ -520,12 +614,12 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             };
             let mut matches = Vec::new();
             for id in sessions {
-                let Ok((_, events)) = session_events(home, &id) else {
+                let Ok(events) = session_events_only(home, &id) else {
                     continue;
                 };
-                for event in events {
-                    if matches_types(&event, &types) && lowercase_contains(&event_text(&event), query) {
-                        matches.push(json!({ "sessionId": id, "event": lightweight(event) }));
+                for event in events.iter() {
+                    if matches_types(event, &types) && lowercase_contains(&event_text(event), query) {
+                        matches.push(json!({ "sessionId": id, "event": lightweight(clone_event(event)) }));
                     }
                 }
                 if matches.len() > offset + limit {
@@ -563,4 +657,94 @@ pub fn route_at(home: &Path, payload: &Value) -> anyhow::Result<Value> {
     let method = payload.get("method").and_then(Value::as_str).context("缺少方法名")?;
     let result = call(home, method, payload.get("params").unwrap_or(&Value::Null))?;
     Ok(json!({ "status": "ok", "result": result }))
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn read_events_since_avoids_reopening_db_and_cloning_all_events_on_idle_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let rollout = home.join("rollout-long.jsonl");
+        let mut lines = Vec::new();
+        for index in 0..100 {
+            lines.push(
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "id": format!("u-{index}"),
+                        "content": [{"type": "input_text", "text": format!("msg-{index}")}]
+                    }
+                })
+                .to_string(),
+            );
+        }
+        std::fs::write(&rollout, lines.join("\n") + "\n").unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, model TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER, first_user_message TEXT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES ('t-long', ?1, '长会话', '/work', 'gpt', 1, 10, 0, 'hi')",
+            [rollout.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        // 首轮读取末尾 1 条建立缓存。
+        let tail = call(home, "listEvents", &json!({"id": "t-long", "options": {"fromEnd": true, "limit": 1}})).unwrap();
+        assert_eq!(tail.as_array().unwrap().len(), 1);
+        let next_seq = tail[0]["seq"].as_u64().unwrap() + 1;
+
+        TEST_THREAD_DB_OPENS.with(|c| c.set(0));
+        TEST_EVENT_CLONES.with(|c| c.set(0));
+
+        // 连续空轮询 readEventsSince 不应反复打开 SQLite，也不应深拷贝整会话事件。
+        for _ in 0..5 {
+            let empty = call(home, "readEventsSince", &json!({"sessionId": "t-long", "seq": next_seq, "limit": 200})).unwrap();
+            assert_eq!(empty.as_array().unwrap().len(), 0);
+        }
+        assert_eq!(
+            TEST_THREAD_DB_OPENS.with(|c| c.get()),
+            0,
+            "rollout 路径已缓存且数据库未变更时，readEventsSince 不应重复打开 SQLite"
+        );
+        assert_eq!(
+            TEST_EVENT_CLONES.with(|c| c.get()),
+            0,
+            "无新增事件时不应整表深拷贝 cached_rollout_events"
+        );
+
+        // 追加一条新事件后，应仅拷贝新增的 1 条事件并返回。
+        let mut file = std::fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "a-new",
+                    "content": [{"type": "output_text", "text": "done"}]
+                }
+            })
+        )
+        .unwrap();
+        drop(file);
+
+        let delta = call(home, "readEventsSince", &json!({"sessionId": "t-long", "seq": next_seq, "limit": 200})).unwrap();
+        assert_eq!(delta.as_array().unwrap().len(), 1);
+        assert_eq!(delta[0]["data"]["text"], "done");
+        assert_eq!(
+            TEST_EVENT_CLONES.with(|c| c.get()),
+            1,
+            "仅应克隆返回给调用方的新增 1 条事件"
+        );
+    }
 }
