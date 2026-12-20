@@ -33,17 +33,23 @@ export function ProviderFilesField({ entry, busy, run, dirty = false }: {
   const [failed, setFailed] = useState(false);
   if (!showProviderFiles(entry)) return null;
   const enabled = entry.responsesFiles === true;
+  const defaultUpload = entry.responsesFilesDefault === true;
   const restriction = filesRestriction(entry);
   const disabled = busy !== null || (!enabled && (dirty || !!restriction));
-  const toggle = async () => {
-    if (disabled) return;
+  const defaultDisabled = busy !== null || !enabled || (!defaultUpload && (dirty || !!restriction));
+  const toggle = async (changeDefault = false) => {
+    if (changeDefault ? defaultDisabled : disabled) return;
+    const args = changeDefault
+      ? { id: entry.id, enabled: true, defaultUpload: !defaultUpload }
+      : { id: entry.id, enabled: !enabled };
     setFailed(false);
     let confirmed = false;
-    const ok = await run(`files:${entry.id}`, "set_gateway_responses_files", { id: entry.id, enabled: !enabled }, "Files API", true, {
+    const ok = await run(`files:${entry.id}`, "set_gateway_responses_files", args, "Files API", true, {
       quiet: true,
       onResult: result => {
         const saved = result.pool?.find(item => item.id === entry.id);
-        confirmed = !!result.gateway && saved?.responsesFiles === !enabled;
+        confirmed = !!result.gateway && saved?.responsesFiles === args.enabled
+          && (!changeDefault || saved.responsesFilesDefault === !defaultUpload);
       },
     });
     setFailed(!ok || !confirmed);
@@ -59,6 +65,22 @@ export function ProviderFilesField({ entry, busy, run, dirty = false }: {
         </span>
         <ToggleVisual />
       </label>
+      {enabled ? (
+        <label className="pf-switch">
+          <input
+            aria-label={t("设为原生文件上传的默认供应商")}
+            checked={defaultUpload}
+            disabled={defaultDisabled}
+            onChange={() => void toggle(true)}
+            type="checkbox"
+          />
+          <span>
+            <strong>{t("设为原生文件上传的默认供应商")}</strong>
+            <small>{t("未指定供应商的上传（包括视频）将发送到这里，替换原来的默认目标。更换地址或 Key 后请重新开启。")}</small>
+          </span>
+          <ToggleVisual />
+        </label>
+      ) : null}
       <span>{t("上传请求头（值为聚合供应商 ID）")}</span>
       <code className="pf-mono" style={{ overflowWrap: "anywhere", userSelect: "text" }}>X-Codex-Plus-Files-Provider: {entry.id}</code>
       {restriction ? <p className="pf-note" data-tone="error">{restriction}</p> : null}

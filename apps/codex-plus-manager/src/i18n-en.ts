@@ -123,6 +123,8 @@ export const EN_PLAIN: Record<string, string> = {
   "日志操作": "Log actions",
   "更新通道": "Update channel",
   "未命中确定性规则，实际请求仍可能走意图分类": "No deterministic rule matched. Live requests may still use intent classification.",
+  "设为原生文件上传的默认供应商": "Default provider for native file uploads",
+  "未指定供应商的上传（包括视频）将发送到这里，替换原来的默认目标。更换地址或 Key 后请重新开启。": "Uploads with no provider specified, including videos, will be sent here. This replaces the previous default. Turn this on again after changing the URL or API key.",
   "未能确认 Files API 设置已保存，请刷新后检查。": "Could not confirm that the Files API setting was saved. Refresh to check.",
   "未选择配置": "No settings selected",
   "未采集到上游响应报文": "No upstream response captured",

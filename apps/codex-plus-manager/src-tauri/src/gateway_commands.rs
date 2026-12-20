@@ -108,6 +108,7 @@ pub struct GatewayPoolEntry {
     pub newapi_access: Option<apply::NewApiAccessView>,
     /// 自定义请求头（#3075）：敏感头只给打码后的样子；订阅账号、官方登录等不开放编辑的为空。
     pub responses_files: bool,
+    pub responses_files_default: bool,
     pub custom_headers: Vec<codex_plus_core::gateway::provider_headers::ProviderHeaderView>,
     /// 归哪个 Agent 的页面：`codex`（引用 Codex 直连供应商的）、`claude`（从 Claude 页添加或导入的），
     /// 在「本地服务」页添加的为空。两边供应商页的「显示其他 Agent 的供应商」按它筛。
@@ -385,6 +386,7 @@ fn pool_entry(
         balance_api: codex_plus_core::gateway::balance::has_balance_api(relay),
         newapi_access: None,
         responses_files: false,
+        responses_files_default: false,
         custom_headers: codex_plus_core::gateway::provider_headers::view(relay),
         owner: None,
         linked_codex_relay: None,
@@ -512,6 +514,7 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
         .iter()
         .map(|provider| GatewayPoolEntry {
             responses_files: provider.extra.get("responsesFiles").and_then(serde_json::Value::as_bool) == Some(true),
+            responses_files_default: provider.extra.contains_key("responsesFilesDefault"),
             keys: apply::provider_keys(&provider.relay),
             newapi_access: apply::provider_newapi_access(provider),
             subscription_policy: provider.subscription_policy.clone(),
@@ -2831,9 +2834,11 @@ pub fn delete_gateway_provider(id: String) -> CommandResult<Option<GatewayPayloa
     )
 }
 
-/// 开启文件上传只对单 Key 的 Responses API 供应商生效。每次上传仍需明确指定目标。
+/// 开启文件上传只对单 Key 的 Responses API 供应商生效。原生无路由头上传需要单独确认唯一目标。
 #[tauri::command]
-pub fn set_gateway_responses_files(id: String, enabled: bool) -> CommandResult<Option<GatewayPayload>> {
+pub fn set_gateway_responses_files(
+    id: String, enabled: bool, default_upload: Option<bool>,
+) -> CommandResult<Option<GatewayPayload>> {
     let result = GatewayStore::default().update(|gateway| {
         let provider = gateway.providers.iter_mut().find(|p| p.relay.id == id)
             .context("供应商不存在")?;
@@ -2848,6 +2853,10 @@ pub fn set_gateway_responses_files(id: String, enabled: bool) -> CommandResult<O
             provider.extra.insert("responsesFiles".into(), serde_json::Value::Bool(true));
         } else {
             provider.extra.remove("responsesFiles");
+            provider.extra.remove("responsesFilesDefault");
+        }
+        if enabled && let Some(selected) = default_upload {
+            codex_plus_core::gateway::set_default_upload_provider(gateway, &id, selected)?;
         }
         Ok(())
     });

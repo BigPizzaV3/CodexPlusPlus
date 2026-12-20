@@ -66,6 +66,7 @@ pub mod redaction;
 pub mod reset_credits;
 pub mod restore;
 mod responses_files;
+pub use responses_files::set_default_upload_provider;
 pub mod route;
 pub mod server;
 pub mod sessions;

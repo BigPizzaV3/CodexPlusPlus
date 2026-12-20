@@ -152,6 +152,49 @@ async fn authenticated_upload_reference_and_delete_round_trip() {
 }
 
 #[tokio::test]
+async fn native_upload_is_opt_in_and_never_follows_a_changed_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let _scope = GatewayPathTestScope::new(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gateway = config(&listener);
+    let raw = format!("Content-Type: {TYPE}\r\n");
+    assert!(upload_target(&gateway, &raw).is_err());
+    set_default_upload_provider(&mut gateway, "files-first", true).unwrap();
+    set_default_upload_provider(&mut gateway, "files-second", true).unwrap();
+    assert!(!gateway.providers[0].extra.contains_key("responsesFilesDefault"));
+    assert_eq!(upload_target(&gateway, &headers("files-first")).unwrap().provider.relay.id, "files-first");
+    for header in [headers(""), headers("nonexistent"), headers("a,b"), headers("files-second").repeat(2)] {
+        assert!(upload_target(&gateway, &header).is_err());
+    }
+    GatewayStore::default().save(&gateway).unwrap();
+    let check = async {
+        let ((status, file), (head, bytes)) = tokio::join!(
+            call("POST", FILES, &raw, MP4),
+            mock(&listener, 201, json!({"id":"file-native", "purpose":"user_data"}))
+        );
+        assert_eq!(status, 201, "{file}");
+        assert!(head.starts_with("POST /files-second/v1/files HTTP/"));
+        assert_eq!(bytes, MP4);
+        assert!(file["id"].as_str().unwrap().starts_with(PREFIX));
+    };
+    tokio::time::timeout(Duration::from_secs(5), check).await.unwrap();
+    let valid = gateway.clone();
+    gateway.providers[0].extra.insert("responsesFilesDefault".into(), json!(true));
+    assert!(upload_target(&gateway, &raw).is_err());
+    let mut gateway = valid.clone();
+    gateway.providers[1].relay.api_key = "changed".into();
+    assert!(upload_target(&gateway, &raw).is_err());
+    let mut gateway = valid.clone();
+    gateway.providers[1].relay.upstream_base_url = "https://other.example.test/v1".into();
+    assert!(upload_target(&gateway, &raw).is_err());
+    let mut gateway = valid;
+    gateway.providers[1].enabled = false;
+    assert!(upload_target(&gateway, &raw).is_err());
+    set_default_upload_provider(&mut gateway, "files-second", false).unwrap();
+    assert!(upload_target(&gateway, &raw).is_err());
+}
+
+#[tokio::test]
 async fn disabled_or_ambiguous_uploads_never_reach_an_upstream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut gateway = config(&listener);

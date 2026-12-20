@@ -8,7 +8,7 @@
 //! | `POST /gw/grok/v1/responses` | Grok | Responses，复用 Codex 代理的输出链路 |
 //! | `GET /gw/grok/v1/models` | Grok | 模型列表（OpenAI 格式） |
 //! | `POST /gw/codex/v1/responses` | Codex | Responses，同上（保留 ChatGPT 订阅后端的私有事件） |
-//! | `POST /gw/codex/v1/files`、`DELETE /gw/codex/v1/files/{id}` | Codex | 供应商开启 `responsesFiles` 后，上传带 `X-Codex-Plus-Files-Provider` 指定供应商 id |
+//! | `POST /gw/codex/v1/files`、`DELETE /gw/codex/v1/files/{id}` | Codex | 供应商开启 `responsesFiles` 后，显式指定上传供应商或单独确认默认上传目标 |
 //! | `POST /gw/<agent>/v1/images/generations`、`/images/edits` | 任意 | 生图，发给这个 Agent 的「生图模型」（见 [`crate::gateway::images`]） |
 //!
 //! 身份靠路径，鉴权靠网关签发给该 Agent 的本地 token（`x-api-key` 或 `Authorization: Bearer`）。

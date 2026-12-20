@@ -160,3 +160,22 @@ test("直连行显示具体依赖，菜单可读完整原因，两类代理标�
   assert.match(text(aggregate), /聚合模式下经本地服务/);
   assert.equal(nodes(aggregate).filter(n => n.props.role === "radio").length, 3);
 });
+
+test("原生上传目标单独确认，不跟随 Files API 自动开启", async () => {
+  const calls: unknown[] = [];
+  const provider = { ...saved, responsesFiles: true };
+  const ui = gatewayUI(async (command, args) => {
+    calls.push([command, args]);
+    return { status: "ok", message: "", ...gatewayData({ ...provider, responsesFilesDefault: true }) };
+  });
+  const { row, host } = list(ui, provider);
+  action(row, "Files API").onClick();
+  const field = ui.mount(find(host(), p => p.entry === provider));
+  const toggle = find(field(), p => p["aria-label"] === "设为原生文件上传的默认供应商").props;
+  assert.equal(toggle.checked, false);
+  assert.match(text(field()), /包括视频/);
+  toggle.onChange();
+  await settle();
+  assert.deepEqual(calls, [["set_gateway_responses_files", { id: saved.id, enabled: true, defaultUpload: true }]]);
+  assert.doesNotMatch(text(field()), /未能确认/);
+});

@@ -1,5 +1,5 @@
 //! Codex HTTP Responses 的 Files 支持（#3700）。在 gateway.json 的目标 providers[] 项上
-//! 设置 `responsesFiles: true`，上传再用 X-Codex-Plus-Files-Provider 指定 relay.id。
+//! 设置 `responsesFiles: true`，上传带 X-Codex-Plus-Files-Provider 或使用用户单独确认的默认目标。
 //! 客户端只拿到本地 id。每个 id 一条独立记录，重启后仍能删除，同名上游 id 也不会串号。
 
 use std::fs;
@@ -204,13 +204,55 @@ async fn send_files(request: reqwest::RequestBuilder) -> Result<(u16, Value)> {
     Ok((status.as_u16(), serde_json::from_slice(&data).map_err(|_| INVALID_REPLY)?))
 }
 
+/// 允许原生客户端省略路由头。确认只适用于这一供应商当前的地址和 Key，换目标须重新确认。
+pub fn set_default_upload_provider(gateway: &mut GatewaySettings, id: &str, selected: bool) -> anyhow::Result<()> {
+    if !gateway.providers.iter().any(|p| p.relay.id == id) {
+        anyhow::bail!("供应商不存在");
+    }
+    let signature = if selected {
+        let owner = target(gateway, id).map_err(|(_, message)| anyhow::anyhow!(message))?;
+        Some(owner.signature("native-upload-default", "v1"))
+    } else {
+        None
+    };
+    for provider in &mut gateway.providers {
+        if selected || provider.relay.id == id {
+            provider.extra.remove("responsesFilesDefault");
+        }
+        if provider.relay.id == id && let Some(signature) = &signature {
+            provider.extra.insert("responsesFilesDefault".into(), json!(signature));
+        }
+    }
+    Ok(())
+}
+
+fn upload_target<'a>(gateway: &'a GatewaySettings, headers: &str) -> Result<Target<'a>> {
+    let missing = (400, "请先设置默认上传供应商，或用 X-Codex-Plus-Files-Provider 指定唯一的供应商 ID");
+    // 带了路由头却写错、留空或重复不能回退到默认，避免把附件误送到另一家。
+    if let Some(id) = header(headers, PROVIDER)? {
+        if id.is_empty() || id.contains(',') {
+            return Err(missing);
+        }
+        return target(gateway, id);
+    }
+    let mut defaults = gateway.providers.iter().filter(|p| p.extra.contains_key("responsesFilesDefault"));
+    let provider = defaults.next().ok_or(missing)?;
+    if defaults.next().is_some() {
+        return Err(missing);
+    }
+    let owner = target(gateway, &provider.relay.id)?;
+    if provider.extra["responsesFilesDefault"] != owner.signature("native-upload-default", "v1") {
+        return Err((409, "默认上传供应商的地址或 Key 已变更，请重新确认默认上传目标"));
+    }
+    Ok(owner)
+}
+
 pub(super) async fn upload(gateway: &GatewaySettings, headers: &str, body: &[u8]) -> Result<(u16, Value)> {
     if !gateway.providers.iter().any(enabled) {
         return Err(DISABLED);
     }
-    let id = header(headers, PROVIDER)?.filter(|id| !id.is_empty() && !id.contains(','))
-        .ok_or((400, "上传必须用 X-Codex-Plus-Files-Provider 指定唯一的供应商 ID"))?;
-    let owner = target(gateway, id)?;
+    let owner = upload_target(gateway, headers)?;
+    let id = &owner.provider.relay.id;
     let content_type = multipart(headers, body)?;
     let request = owner.request(reqwest::Method::POST, "/files")?;
     let _slot = owner.acquire()?;
