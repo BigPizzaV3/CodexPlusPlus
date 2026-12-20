@@ -8,6 +8,18 @@
 
 // Plain strings: t("中文") -> TW_PLAIN["中文"].
 export const TW_PLAIN: Record<string, string> = {
+  "OpenTunnel（实验性）": "OpenTunnel（實驗性）",
+  "使用本机隧道身份，重启后复用同一域名": "使用本機隧道身分，重啟後沿用相同網域名稱",
+  "使用内置 OpenTunnel 创建公网 HTTPS 入口。域名会出现在公开的证书透明度日志中，任何人都能打开配对页。TLS 在本机终止，只有配对设备能访问会话。关闭后保留本机身份和地址。": "使用內建 OpenTunnel 建立公開的 HTTPS 入口。網域名稱會出現在公開的憑證透明度記錄中，任何人都能開啟配對頁。TLS 在本機終止，只有配對裝置能存取工作階段。關閉後保留本機身分和位址。",
+  "内置官方 Rust 客户端，无需下载外部程序。切换隧道服务后需要重新开启。": "內建官方 Rust 用戶端，無需下載外部程式。切換隧道服務後需要重新開啟。",
+  "OpenTunnel 服务地址无效，请检查 OPENTUNNEL_API 和 OPENTUNNEL_DOMAIN": "OpenTunnel 服務位址無效，請檢查 OPENTUNNEL_API 和 OPENTUNNEL_DOMAIN",
+  "OpenTunnel 返回的域名与隧道身份或服务域名不符": "OpenTunnel 傳回的網域名稱與隧道身分或服務網域名稱不符",
+  "OpenTunnel 身份无效或已被撤销，请检查服务地址和本机身份": "OpenTunnel 身分無效或已被撤銷，請檢查服務位址和本機身分",
+  "OpenTunnel 证书签发或校验失败，请检查服务证书后重新开启": "OpenTunnel 憑證簽發或驗證失敗，請檢查服務憑證後重新開啟",
+  "OpenTunnel 连接中断，正在重连…": "OpenTunnel 連線中斷，正在重新連線…",
+  "OpenTunnel 初始化失败，请检查服务配置和 HTTP 或 HTTPS 代理": "OpenTunnel 初始化失敗，請檢查服務設定和 HTTP 或 HTTPS 代理",
+  "OpenTunnel 本机身份读写失败，请检查文件和目录权限": "OpenTunnel 本機身分讀寫失敗，請檢查檔案和目錄權限",
+  "隧道服务已变化，请重新确认后启用": "隧道服務已變更，請重新確認後啟用",
   "SSH 远端跟随供应商（实验）": "SSH 遠端跟隨供應商（實驗）",
   "允许 SSH 远端跟随本机供应商？": "允許 SSH 遠端跟隨本機供應商？",
   "连接并跟随": "連線並跟隨",

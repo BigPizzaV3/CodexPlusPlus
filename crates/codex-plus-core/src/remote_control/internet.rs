@@ -294,6 +294,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
     };
     if status == 200 && method == "GET" && segments == ["me"] {
         response["data"]["binaryAttachments"] = json!(true);
+        response["data"]["connection"] = json!("iroh");
     }
     response["status"] = json!(status);
     frames.codec_mut().set_max_frame_length(RESPONSE_LIMIT);

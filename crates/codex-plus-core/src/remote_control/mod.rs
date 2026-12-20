@@ -72,7 +72,7 @@ pub struct RemoteControlState {
     /// 空值表示跨网入口关闭；关闭后废弃旧身份，再次开启需重新扫码。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub internet_seed: String,
-    /// Web / 通用公网外出连接（Cloudflare Tunnel）。
+    /// Web / 通用公网外出连接（Cloudflare / OpenTunnel）。
     #[serde(default)]
     pub tunnel: tunnel::TunnelConfig,
     #[serde(default = "default_lan_port")]
@@ -248,7 +248,7 @@ struct Running {
     port: u16,
     /// 局域网入口实际监听的端口。
     lan_port: Option<u16>,
-    /// Cloudflare 隧道代理的独立回环端口（不认主令牌）。
+    /// 公网隧道代理的独立回环端口（不认主令牌）。
     tunnel_port: Option<u16>,
     stop: tokio::sync::oneshot::Sender<()>,
     thread: std::thread::JoinHandle<()>,
@@ -460,7 +460,7 @@ fn start_web(options: ListenOptions, seed: Option<String>, tunnel_config: tunnel
     if let Some(running) = hosts.web.as_ref().filter(|running| {
         running.options.same_as(&options) && (options.lan.is_none() || running.lan_port.is_some())
     }) {
-        // 只切换跨网入口或 Cloudflare 隧道时不重启网页服务，保留正在执行的后台会话和局域网订阅。
+        // 只切换跨网入口或公网隧道时不重启网页服务，保留正在执行的后台会话和局域网订阅。
         running.internet_switch.send_if_modified(|current| {
             if current == &seed { return false; }
             *current = seed;
@@ -468,6 +468,8 @@ fn start_web(options: ListenOptions, seed: Option<String>, tunnel_config: tunnel
         });
         running.tunnel_switch.send_if_modified(|current| {
             if current == &tunnel_config { return false; }
+            // 配置变化即收回旧入口，不能在新域名连通前继续接受旧 Host。
+            running.tunnel.set_off();
             *current = tunnel_config;
             true
         });
@@ -522,7 +524,7 @@ fn start_web(options: ListenOptions, seed: Option<String>, tunnel_config: tunnel
                     },
                     None => None,
                 };
-                // Cloudflare 隧道独占独立回环端口（Scope::Tunnel），绝不与认主令牌的本机入口混用。
+                // 公网隧道独占独立回环端口（Scope::Tunnel），绝不与认主令牌的本机入口混用。
                 let tunnel_listener = bind_preferred_listener("127.0.0.1", tunnel::DEFAULT_TUNNEL_PORT).await.ok();
                 let tunnel_port = tunnel_listener.as_ref().map(|(_, port)| *port);
                 let service = service::RemoteService::new(service::ServiceConfig::detect());
@@ -768,7 +770,7 @@ fn running_tunnel_url() -> Option<String> {
         .and_then(|running| running.tunnel.public_url())
 }
 
-fn set_tunnel_enabled(enabled: bool) -> anyhow::Result<Value> {
+fn set_tunnel_enabled(enabled: bool, expected_mode: Option<&str>) -> anyhow::Result<Value> {
     let mut validation_error: Option<anyhow::Error> = None;
     let (state, ()) = update_state(|state| {
         if !enabled {
@@ -777,6 +779,12 @@ fn set_tunnel_enabled(enabled: bool) -> anyhow::Result<Value> {
         }
         if !state.enabled {
             validation_error = Some(anyhow::anyhow!("请先启用远程控制"));
+            return;
+        }
+        if expected_mode.is_some_and(|mode| mode != state.tunnel.mode)
+            || (state.tunnel.is_opentunnel() && expected_mode != Some("opentunnel"))
+        {
+            validation_error = Some(anyhow::anyhow!("隧道服务已变化，请重新确认后启用"));
             return;
         }
         if state.tunnel.is_named() {
@@ -801,7 +809,7 @@ fn set_tunnel_enabled(enabled: bool) -> anyhow::Result<Value> {
 fn configure_tunnel(args: &Value) -> anyhow::Result<Value> {
     let mode = args.get("mode").and_then(Value::as_str);
     if let Some(m) = mode {
-        anyhow::ensure!(matches!(m, "quick" | "named"), "不支持的隧道模式：{m}");
+        anyhow::ensure!(matches!(m, "quick" | "named" | "opentunnel"), "不支持的隧道模式：{m}");
     }
     let parsed_token = match args.get("token").and_then(Value::as_str).map(str::trim) {
         Some(raw) if !raw.is_empty() => Some(tunnel::extract_tunnel_token(raw)?),
@@ -820,6 +828,7 @@ fn configure_tunnel(args: &Value) -> anyhow::Result<Value> {
     let mut validation_error: Option<anyhow::Error> = None;
     let (state, ()) = update_state(|state| {
         let mut next = state.tunnel.clone();
+        let switch_provider = mode.is_some_and(|m| (m == "opentunnel") != next.is_opentunnel());
         if let Some(m) = mode {
             next.mode = m.to_string();
         }
@@ -834,7 +843,10 @@ fn configure_tunnel(args: &Value) -> anyhow::Result<Value> {
         if let Some(awake) = keep_awake {
             next.keep_awake = awake;
         }
-        if let Some(en) = enabled_arg {
+        if switch_provider || (next.is_opentunnel() && !next.enabled) {
+            // 选中不同服务不代表同意创建新的公网入口，需要单独确认启用。
+            next.enabled = false;
+        } else if let Some(en) = enabled_arg {
             next.enabled = en;
         }
         if next.enabled {
@@ -927,8 +939,8 @@ pub fn dispatch(action: &str, args: &Value) -> anyhow::Result<Value> {
         "enableInternet" => set_internet_enabled(true),
         "disableInternet" => set_internet_enabled(false),
         "disableLan" => set_lan_enabled(false),
-        "enableTunnel" => set_tunnel_enabled(true),
-        "disableTunnel" => set_tunnel_enabled(false),
+        "enableTunnel" => set_tunnel_enabled(true, args.get("mode").and_then(Value::as_str)),
+        "disableTunnel" => set_tunnel_enabled(false, None),
         "configureTunnel" => configure_tunnel(args),
         "startPairing" => start_pairing(arg("role")?),
         "cancelPairing" => Ok(cancel_pairing()),
@@ -1002,27 +1014,28 @@ pub fn status() -> Value {
     let lan_error = lan_error_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let addresses = lan_port.map(lan_addresses).unwrap_or_default();
     let fingerprint = lan_port.and_then(|_| tls::load_from(&tls::tls_path())).map(|cert| cert.fingerprint());
-    let (internet_online, tunnel_snapshot, tunnel_url) = {
+    let (internet_online, tunnel_snapshot) = {
         let guard = hosts().lock().unwrap_or_else(|e| e.into_inner());
         match guard.web.as_ref() {
             Some(host) => (
                 state.lan_enabled && !state.internet_seed.is_empty() && host.internet.online(),
                 host.tunnel.snapshot(&state.tunnel, host.tunnel_port),
-                host.tunnel.public_url(),
             ),
-            None => (false, tunnel::State::default().snapshot(&state.tunnel, None), None),
+            None => (false, tunnel::State::default().snapshot(&state.tunnel, None)),
         }
     };
     let internet_enabled = state.lan_enabled && !state.internet_seed.is_empty();
+    // 地址和二维码取自同一份已校验模式的状态，避免切换服务时混用旧域名。
+    let tunnel_url = tunnel_snapshot["publicUrl"].as_str();
     let has_remote_entry = lan_port.is_some() || tunnel_url.is_some();
     let pairing = has_remote_entry.then(devices::current_pairing).flatten().map(|pairing| {
         let mut links: Vec<Value> = Vec::new();
-        if let Some(public_url) = &tunnel_url {
-            let host = tunnel::host_from_https_url(public_url).unwrap_or_else(|| public_url.clone());
+        if let Some(public_url) = tunnel_url {
+            let host = tunnel::host_from_https_url(public_url).unwrap_or_else(|| public_url.to_owned());
             let pair_url = format!("{public_url}/#pair={}", pairing.code);
             links.push(json!({
                 "address": host,
-                "kind": "cloudflare",
+                "kind": if state.tunnel.is_opentunnel() { "opentunnel" } else { "cloudflare" },
                 "url": pair_url,
                 "qrSvg": render_qr_svg(&pair_url),
             }));
@@ -1041,7 +1054,7 @@ pub fn status() -> Value {
                             let proof = internet::ticket(&state.internet_seed, &pairing.code);
                             url.push_str(&format!("&net={id}&ticket={proof}"));
                         }
-                        if let Some(cf_host) = tunnel_url.as_deref().and_then(tunnel::host_from_https_url) {
+                        if let Some(cf_host) = tunnel_url.and_then(tunnel::host_from_https_url) {
                             url.push_str(&format!("&cf={cf_host}"));
                         }
                         let alternatives = addresses.iter()

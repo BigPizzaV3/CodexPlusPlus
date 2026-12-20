@@ -320,3 +320,14 @@ test("机器人设置的渲染：没配置时只有「配置机器人」；配�
   assert.match(html, /role="alert">Codex\+\+ 管理器未运行/);
   assert.match(html, /data-codex-remote-action="robotReload">重试</);
 });
+
+test("OpenTunnel 单独确认、标明公开域名和身份保留，二维码按实际通道显示", async () => {
+  const page = await read("./RemoteControlPage.tsx");
+  assert.match(page, /value: "opentunnel", label: t\("OpenTunnel（实验性）"\)/);
+  assert.match(page, /公开的证书透明度日志.*配对设备.*保留本机身份/);
+  assert.match(page, /changeProvider = \(mode === "opentunnel"\) !== openTunnel/);
+  assert.match(page, /run\("enableTunnel", \{ mode: tunnel\?\.mode/);
+  assert.match(page, /link\.kind === "opentunnel" \? "OpenTunnel"/);
+  const web = await read("../../../crates/codex-plus-core/assets/remote-control/index.html");
+  assert.match(web, /opentunnel: "OpenTunnel".*\[me\.connection\]/);
+});

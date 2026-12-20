@@ -978,7 +978,7 @@ fn sending_prefers_native_then_legacy_then_background_without_navigation() {
     let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
     assert!(!page.contains("正在桌面打开会话…\");\n      await api(\"POST\", `/threads/${state.current}/messages`"), "发消息时不再提示打开桌面");
     assert!(page.contains("后台运行中"), "后台会话有自己的状态");
-    assert!(page.contains("message.type === \"closed\" && message.reconnect"), "推送来源换了要重连");
+    assert!(page.contains("message?.type === \"closed\" && message.reconnect"), "推送来源换了要重连");
 }
 
 /// 附件：图片作为 localImage，文件照桌面的「# Files mentioned by the user:」写法列路径；视图里再拆回来。
@@ -1379,6 +1379,38 @@ fn cloudflare_tunnel_validation_and_host_guard() {
     assert_eq!(snap["hasToken"], true);
     assert_eq!(snap["localUrl"], "http://127.0.0.1:57362");
     assert!(!snap.to_string().contains(&raw_token), "状态快照绝不能回显原始 Tunnel Token");
+}
+
+#[test]
+fn opentunnel_requires_a_separate_confirmation_after_selecting_the_provider() {
+    use codex_plus_core::remote_control as remote;
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    remote::update_state(|state| {
+        state.tunnel.enabled = true;
+        state.tunnel.token = "existing-private-cloudflare-token".into();
+    }).unwrap();
+    let config = json!({ "mode": "opentunnel", "enabled": true });
+    for _ in 0..2 {
+        let snapshot = remote::dispatch("configureTunnel", &config).unwrap();
+        assert_eq!(snapshot["tunnel"]["mode"], "opentunnel");
+        assert_eq!(snapshot["tunnel"]["enabled"], false);
+        assert_eq!(snapshot["tunnel"]["hasToken"], true);
+        assert!(snapshot["tunnel"]["publicUrl"].is_null());
+        assert!(!snapshot.to_string().contains("existing-private-cloudflare-token"));
+    }
+    remote::update_state(|state| state.enabled = true).unwrap();
+    for args in [json!({}), json!({ "mode": "quick" })] {
+        let error = remote::dispatch("enableTunnel", &args).unwrap_err();
+        assert!(error.to_string().contains("重新确认"));
+    }
+    remote::update_state(|state| {
+        state.enabled = false;
+        state.tunnel.enabled = true;
+    }).unwrap();
+    let back = remote::dispatch("configureTunnel", &json!({ "mode": "quick" })).unwrap();
+    assert_eq!(back["tunnel"]["enabled"], false);
+    assert_eq!(back["tunnel"]["mode"], "quick");
 }
 
 /// 真实联网冒烟测试：下载 cloudflared、拉起 Quick Tunnel、经公网 HTTPS 验证配对与权限边界，最后清理退出。

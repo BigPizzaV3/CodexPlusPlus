@@ -463,3 +463,42 @@ test("移动端按当前会话的游标续传，兼容旧服务和轮询快照",
   const malformed = decodeStreamFrame(null, 0, { type: "view", view: legacy, seq: 1, cursor: "x&token=untrusted" }, "a");
   assert.equal(resumeQuery(malformed, "a"), "&resume=1");
 });
+
+test("移动端换源后重新订阅当前会话，关闭的连接不能再触发重连", async () => {
+  let pending: (() => Promise<void>) | undefined;
+  let created = 0;
+  class Socket {
+    closed = false;
+    constructor(publicUrl: string) {
+      assert.match(publicUrl, /^wss:\/\/relay\.test\/api\/threads\/a\/stream\?/);
+      created++;
+    }
+    close() { this.closed = true; }
+    onmessage?: (event: { data: string }) => void;
+    onclose?: () => void;
+  }
+  const state = { current: "a", view: { live: true }, socket: null as Socket | null };
+  const { connectSocket, syncStatus } = new Function(
+    "state", "$", "WebSocket", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+    "location", "navigator", "document", "styleNow", "token", "resumeQuery", "applyView",
+    section("let socketFailures", '  $("syncNote").onclick = resumeThread;') + "\nreturn { connectSocket, syncStatus };",
+  )(state, () => ({ hidden: true }), Socket, (fn: typeof pending) => { pending = fn; }, () => { pending = undefined; },
+    noop, noop, { protocol: "https:", host: "relay.test" }, { onLine: true }, { hidden: false }, () => "structured", "demo", () => "", (view: typeof state.view) => { state.view = view; });
+  connectSocket("a");
+  const first = state.socket!;
+  const stale = first.onclose!;
+  first.onmessage!({ data: JSON.stringify({ type: "closed", reconnect: true }) });
+  assert.ok(first.closed);
+  assert.equal(syncStatus.reason, "会话已转移");
+  assert.ok(pending);
+  await pending();
+  assert.notEqual(first, state.socket);
+  assert.equal(created, 2);
+  stale();
+  assert.equal(pending, undefined);
+  assert.equal(state.socket!.closed, false);
+  state.socket!.onmessage!({ data: JSON.stringify({ type: "closed", reconnect: false }) });
+  assert.equal(state.view.live, false);
+  assert.equal(pending, undefined);
+  assert.equal(state.socket, null);
+});

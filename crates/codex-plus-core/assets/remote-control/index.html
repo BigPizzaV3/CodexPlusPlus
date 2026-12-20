@@ -5693,6 +5693,8 @@
       const groups = [];
       const device = el("div", "m-group");
       device.append(item("电脑", me.host || ""), item("这台设备", me.kind === "device" ? me.name : "本机浏览器"), item("权限", roleText(me.role)));
+      const channel = { loopback: "本机", lan: "局域网", tailscale: "Tailscale", cloudflare: "Cloudflare", opentunnel: "OpenTunnel", iroh: "iroh" }[me.connection];
+      if (channel) device.append(item("当前通道", channel));
       const syncLine = item("会话连接", syncDescription());
       syncLine.querySelector(".value").id = "mSyncStatus";
       device.append(syncLine);

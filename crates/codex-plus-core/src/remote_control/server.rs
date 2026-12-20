@@ -58,7 +58,7 @@ pub struct ServerContext {
     pub token: String,
     pub port: u16,
     pub scope: Scope,
-    /// Cloudflare 隧道状态（仅 `Scope::Tunnel` 用于校验当前公网 Host）。
+    /// 公网隧道状态（仅 `Scope::Tunnel` 用于校验当前公网 Host）。
     pub tunnel: Option<super::tunnel::State>,
 }
 
@@ -244,7 +244,7 @@ pub fn lan_host_allowed(host: Option<&str>, port: u16) -> bool {
     (name.ends_with(".local") || name.ends_with(".ts.net") || name == "localhost") && name.split('.').all(valid_label)
 }
 
-/// Cloudflare 隧道入口的 Host：只允许当前在线的隧道公网域名（忽略默认 `:443` 端口）。
+/// 公网隧道入口的 Host：只允许当前在线的隧道公网域名（忽略默认 `:443` 端口）。
 pub fn tunnel_host_allowed(host: Option<&str>, expected: Option<&str>) -> bool {
     let (Some(host), Some(expected)) = (host, expected) else {
         return false;
@@ -281,6 +281,10 @@ fn provided_token(request: &HttpRequest) -> Option<String> {
 
 fn client_source(request: &HttpRequest, context: &ServerContext, peer: &SocketAddr) -> String {
     if context.scope == Scope::Tunnel {
+        // OpenTunnel 将 TLS 字节直送本机，访客能自行填写任何 HTTP 代理头。
+        if context.tunnel.as_ref().is_some_and(super::tunnel::State::is_opentunnel) {
+            return "OpenTunnel".to_string();
+        }
         if let Some(ip) = request.header("cf-connecting-ip").map(str::trim).filter(|s| !s.is_empty()) {
             return format!("Cloudflare ({ip})");
         }
@@ -547,6 +551,20 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
         ("GET", ["me"]) => {
             let mut me = principal.describe();
             me["host"] = json!(super::host_display_name());
+            me["connection"] = json!(match context.scope {
+                Scope::Loopback => "loopback",
+                Scope::Lan => {
+                    let host = request.header("host").unwrap_or_default().to_ascii_lowercase();
+                    let name = host.split(':').next().unwrap_or_default();
+                    if name.ends_with(".ts.net") || name.parse::<IpAddr>().is_ok_and(|ip| super::tls::is_tailscale(&ip)) {
+                        "tailscale"
+                    } else {
+                        "lan"
+                    }
+                }
+                Scope::Tunnel if context.tunnel.as_ref().is_some_and(super::tunnel::State::is_opentunnel) => "opentunnel",
+                Scope::Tunnel => "cloudflare",
+            });
             Ok(me)
         }
         ("GET", ["status"]) => Ok(service.status().await),

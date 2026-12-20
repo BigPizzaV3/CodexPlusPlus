@@ -22,6 +22,8 @@ futures-util = "0.3"
 hmac = "0.12"
 # 手机跨网连接按需创建，不启用自动路由器端口映射。
 iroh = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
+# Web 外出连接可选的盲 TLS 隧道，沿用独立设备鉴权端口。
+opentunnel = "0.7.0"
 tokio-util = { version = "0.7", features = ["codec"] }
 http.workspace = true
 httpdate.workspace = true

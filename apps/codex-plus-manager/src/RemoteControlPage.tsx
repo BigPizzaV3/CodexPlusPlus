@@ -22,7 +22,7 @@ export type RemoteDevice = {
   lastAddress?: string | null;
 };
 
-export type TunnelMode = "quick" | "named";
+export type TunnelMode = "quick" | "named" | "opentunnel";
 
 export type RemoteTunnelStatus = {
   enabled: boolean;
@@ -59,7 +59,7 @@ export type RemoteControlStatus = {
     code: string;
     role: DeviceRole;
     expiresAt: number;
-    links: { address: string; kind: "lan" | "tailscale" | "cloudflare"; url: string; qrSvg?: string | null }[];
+    links: { address: string; kind: "lan" | "tailscale" | "cloudflare" | "opentunnel"; url: string; qrSvg?: string | null }[];
   } | null;
   devices?: RemoteDevice[];
 };
@@ -176,6 +176,8 @@ export function RemoteControlPage({ running, pending, onConnect }: {
   usePolling(checkBackend, 10000, { enabled: !!status?.running && !pending });
   const pairing = status?.pairing ?? null;
   const tunnel = status?.tunnel;
+  const openTunnel = tunnel?.mode === "opentunnel";
+  const tunnelProvider = openTunnel ? "OpenTunnel" : "Cloudflare";
   usePolling(async () => {
     const next = await remoteControlRequest("status");
     setStatus((current) => keepIfSame(current, next));
@@ -259,10 +261,12 @@ export function RemoteControlPage({ running, pending, onConnect }: {
       return;
     }
     const confirmed = await appConfirm(
-      t("开启后将通过 Cloudflare Tunnel 创建公网 HTTPS 入口（首次启用会自动下载 cloudflared）。只有配对过的设备才能访问；流量经由 Cloudflare 转发。"),
+      openTunnel
+        ? t("使用内置 OpenTunnel 创建公网 HTTPS 入口。域名会出现在公开的证书透明度日志中，任何人都能打开配对页。TLS 在本机终止，只有配对设备能访问会话。关闭后保留本机身份和地址。")
+        : t("开启后将通过 Cloudflare Tunnel 创建公网 HTTPS 入口（首次启用会自动下载 cloudflared）。只有配对过的设备才能访问；流量经由 Cloudflare 转发。"),
       { title: t("开启 Web 外出连接？"), confirmText: t("启用") },
     );
-    if (confirmed) void run("enableTunnel");
+    if (confirmed) void run("enableTunnel", { mode: tunnel?.mode ?? "quick" });
   };
   const saveNamedTunnel = async () => {
     const payload: Record<string, string | boolean> = {
@@ -293,7 +297,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
   return (
     <div className="remote-control-page cx-page">
       {error || status?.error || lan?.error || tunnel?.error ? (
-        <div role="alert"><CxBanner icon={<AlertTriangle />} title={error ?? status?.error ?? lan?.error ?? tunnel?.error ?? ""} tone="warn" /></div>
+        <div role="alert"><CxBanner icon={<AlertTriangle />} title={error ?? status?.error ?? lan?.error ?? (tunnel?.error ? t(tunnel.error) : "")} tone="warn" /></div>
       ) : null}
       {notice ? <div role="status"><CxBanner icon={<Smartphone />} title={notice} tone="ok" /></div> : null}
       <CxSection title={t("访问设置")} aside={status?.enabled ? (
@@ -448,12 +452,14 @@ export function RemoteControlPage({ running, pending, onConnect }: {
             <details className="cx-set-disclosure" open={tunnel?.enabled || undefined}>
               <summary>
                 {t("浏览器跨网")}
-                <span className="cx-set-summary-hint">Cloudflare Tunnel</span>
+                <span className="cx-set-summary-hint">{openTunnel ? "OpenTunnel" : "Cloudflare Tunnel"}</span>
                 {tunnel?.enabled && <CxBadge tone={tunnel.online ? "ok" : "warn"}>{tunnel.online ? t("公网已就绪") : t("未连接")}</CxBadge>}
               </summary>
               <CxRow
                 title={t("开启公网隧道")}
-                detail={t("经 Cloudflare Tunnel 提供公网 HTTPS 入口，手机浏览器切流量也能直接打开、免自签名证书警告。仅允许已配对设备访问。")}
+                detail={openTunnel
+                  ? t("内置官方 Rust 客户端，无需下载外部程序。切换隧道服务后需要重新开启。")
+                  : t("经 Cloudflare Tunnel 提供公网 HTTPS 入口，手机浏览器切流量也能直接打开、免自签名证书警告。仅允许已配对设备访问。")}
                 badges={
                   tunnel?.enabled ? (
                     <CxBadge tone={tunnel.online ? "ok" : tunnel.phase === "error" ? "warn" : "neutral"}>
@@ -478,7 +484,11 @@ export function RemoteControlPage({ running, pending, onConnect }: {
               </CxRow>
               <CxRow
                 title={t("连接方式")}
-                detail={tunnel?.mode === "named" ? t("使用自己的 Cloudflare 隧道 Token，重启地址不变") : t("无需账号或域名，每次重连会更换临时地址")}
+                detail={openTunnel
+                  ? t("使用本机隧道身份，重启后复用同一域名")
+                  : tunnel?.mode === "named"
+                    ? t("使用自己的 Cloudflare 隧道 Token，重启地址不变")
+                    : t("无需账号或域名，每次重连会更换临时地址")}
               >
                 <AppSelect<TunnelMode>
                   size="sm"
@@ -489,9 +499,12 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                   options={[
                     { value: "quick", label: t("快速连接（临时域名）"), hint: t("无需账号或域名，每次重连会更换临时地址") },
                     { value: "named", label: t("固定域名（自备隧道）"), hint: t("使用自己的 Cloudflare 隧道 Token，重启地址不变") },
+                    { value: "opentunnel", label: t("OpenTunnel（实验性）"), hint: t("使用本机隧道身份，重启后复用同一域名") },
                   ]}
                   onChange={(mode) => {
-                    void run("configureTunnel", { mode, ...(mode === "named" && !tunnel?.hasToken ? { enabled: false } : {}) });
+                    const changeProvider = (mode === "opentunnel") !== openTunnel;
+                    const disable = changeProvider || (mode === "named" && !tunnel?.hasToken);
+                    void run("configureTunnel", { mode, ...(disable ? { enabled: false } : {}) });
                   }}
                 />
               </CxRow>
@@ -537,7 +550,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                     <span className="remote-control-addresses" style={{ whiteSpace: "normal" }}>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <code>{tunnel.publicUrl}</code>
-                        <CxBadge tone="ok">Cloudflare</CxBadge>
+                        <CxBadge tone="ok">{tunnelProvider}</CxBadge>
                         <button
                           aria-label={tf("复制地址 {0}", [tunnel.publicUrl])}
                           className="cx-secondary"
@@ -597,7 +610,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                         <figure key={link.url}>
                           {link.qrSvg ? <div aria-label={tf("{0} 配对二维码", [link.address])} className="remote-control-qr" dangerouslySetInnerHTML={{ __html: link.qrSvg }} role="img" /> : null}
                           <figcaption>
-                            {link.kind === "cloudflare" ? "Cloudflare" : link.kind === "tailscale" ? "Tailscale" : t("局域网")} · <code>{link.address}</code>
+                            {link.kind === "opentunnel" ? "OpenTunnel" : link.kind === "cloudflare" ? "Cloudflare" : link.kind === "tailscale" ? "Tailscale" : t("局域网")} · <code>{link.address}</code>
                           </figcaption>
                           <button className="mg-button" type="button" onClick={() => void copyValue(`pair:${link.address}`, link.url)}>
                             {copiedKey === `pair:${link.address}` ? <Check size={14} /> : <Copy size={14} />}

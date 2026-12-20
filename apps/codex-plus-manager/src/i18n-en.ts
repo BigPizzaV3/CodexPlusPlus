@@ -5,6 +5,18 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "OpenTunnel（实验性）": "OpenTunnel (experimental)",
+  "使用本机隧道身份，重启后复用同一域名": "Reuse the same hostname after restarting with this device’s tunnel identity",
+  "使用内置 OpenTunnel 创建公网 HTTPS 入口。域名会出现在公开的证书透明度日志中，任何人都能打开配对页。TLS 在本机终止，只有配对设备能访问会话。关闭后保留本机身份和地址。": "The built-in OpenTunnel client creates a public HTTPS address. Its hostname appears in public Certificate Transparency logs and anyone can open the pairing page. TLS terminates on this computer. Only paired devices can access sessions. Disabling the tunnel keeps its identity and address on this computer.",
+  "内置官方 Rust 客户端，无需下载外部程序。切换隧道服务后需要重新开启。": "Uses the built-in official Rust client with no external download. Enable again after switching tunnel providers.",
+  "OpenTunnel 服务地址无效，请检查 OPENTUNNEL_API 和 OPENTUNNEL_DOMAIN": "Invalid OpenTunnel endpoint. Check OPENTUNNEL_API and OPENTUNNEL_DOMAIN.",
+  "OpenTunnel 返回的域名与隧道身份或服务域名不符": "The hostname returned by OpenTunnel does not match the tunnel identity or service domain.",
+  "OpenTunnel 身份无效或已被撤销，请检查服务地址和本机身份": "OpenTunnel identity is invalid or revoked. Check the endpoint and local identity.",
+  "OpenTunnel 证书签发或校验失败，请检查服务证书后重新开启": "OpenTunnel certificate issuance or validation failed. Check the certificate before enabling again.",
+  "OpenTunnel 连接中断，正在重连…": "OpenTunnel disconnected. Reconnecting…",
+  "OpenTunnel 初始化失败，请检查服务配置和 HTTP 或 HTTPS 代理": "OpenTunnel initialization failed. Check the service configuration and HTTP or HTTPS proxy.",
+  "OpenTunnel 本机身份读写失败，请检查文件和目录权限": "Cannot read or write the local OpenTunnel identity. Check file and directory permissions.",
+  "隧道服务已变化，请重新确认后启用": "The tunnel provider has changed. Confirm again before enabling.",
   "SSH 远端跟随供应商（实验）": "Follow providers over SSH (experimental)",
   "允许 SSH 远端跟随本机供应商？": "Allow this SSH host to use the current local provider?",
   "连接并跟随": "Connect and follow",

@@ -1,7 +1,8 @@
-//! Web 端 / 通用公网外出连接（Cloudflare Tunnel）。
+//! Web 端 / 通用公网外出连接（Cloudflare Tunnel / OpenTunnel）。
 //!
 //! - 快速连接（Quick Tunnel）：免账号、免域名，自动拉起 `cloudflared` 暴露随机 `https://*.trycloudflare.com`；
 //! - 固定域名（Named Tunnel）：用户粘贴 Cloudflare Tunnel Token 与自有域名，重启后地址不变。
+//! - OpenTunnel：内置官方 Rust 客户端，首次明确开启时才创建身份，后续复用同一域名。
 //! - 仅代理到独立的 `Scope::Tunnel` 回环端口（`127.0.0.1:57362`），不认本机主令牌，
 //!   只认配对过的设备令牌，且严格校验 `Host` 与 `Origin`。
 //! - 开启期间可选阻止系统闲置休眠（macOS `caffeinate -i -w <pid>`）。
@@ -18,6 +19,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
+
+mod open_tunnel;
 
 pub const DEFAULT_TUNNEL_PORT: u16 = 57362;
 const STABLE_ONLINE_SECS: u64 = 60;
@@ -37,7 +40,7 @@ fn default_keep_awake() -> bool {
 pub struct TunnelConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// `"quick"` 或 `"named"`。
+    /// "quick"、"named" 或 "opentunnel"。
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Named 模式的 Cloudflare Tunnel Token（对外状态绝不回显）。
@@ -67,10 +70,25 @@ impl TunnelConfig {
     pub fn is_named(&self) -> bool {
         self.mode.eq_ignore_ascii_case("named")
     }
+
+    pub fn is_opentunnel(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("opentunnel")
+    }
+
+    fn mode_name(&self) -> &'static str {
+        if self.is_opentunnel() {
+            "opentunnel"
+        } else if self.is_named() {
+            "named"
+        } else {
+            "quick"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct RuntimeState {
+    mode: &'static str,
     phase: &'static str,
     public_url: Option<String>,
     public_host: Option<String>,
@@ -91,6 +109,10 @@ impl Default for State {
 }
 
 impl State {
+    pub(super) fn is_opentunnel(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).mode == "opentunnel"
+    }
+
     pub fn allowed_host(&self) -> Option<String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).public_host.clone()
     }
@@ -102,16 +124,17 @@ impl State {
 
     pub fn snapshot(&self, config: &TunnelConfig, local_port: Option<u16>) -> Value {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let phase = if config.enabled { guard.phase } else { "off" };
-        let public_url = if config.enabled { guard.public_url.clone() } else { None };
-        let error = if config.enabled { guard.error.clone() } else { None };
+        let active = config.enabled && guard.mode == config.mode_name();
+        let phase = if active { guard.phase } else { "off" };
+        let public_url = if active { guard.public_url.clone() } else { None };
+        let error = if active { guard.error.clone() } else { None };
         json!({
             "enabled": config.enabled,
-            "mode": if config.is_named() { "named" } else { "quick" },
+            "mode": config.mode_name(),
             "hasToken": !config.token.is_empty(),
             "configuredUrl": config.public_url,
             "keepAwake": config.keep_awake,
-            "keepAwakeActive": config.enabled && guard.keep_awake_active,
+            "keepAwakeActive": active && guard.keep_awake_active,
             "phase": phase,
             "online": config.enabled && phase == "online" && public_url.is_some(),
             "publicUrl": public_url,
@@ -120,7 +143,7 @@ impl State {
         })
     }
 
-    fn set_off(&self) {
+    pub(super) fn set_off(&self) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.phase = "off";
         guard.public_url = None;
@@ -131,6 +154,9 @@ impl State {
 
     fn set_phase(&self, phase: &'static str, error: Option<String>) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.phase == "off" {
+            return;
+        }
         guard.phase = phase;
         guard.error = error;
         if phase != "online" {
@@ -142,6 +168,10 @@ impl State {
     fn set_online(&self, url: String) {
         let host = host_from_https_url(&url);
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // watch 通知可能晚于同步关闭；丢弃旧桥接的最后一条「已连接」消息。
+        if guard.phase == "off" {
+            return;
+        }
         guard.phase = "online";
         guard.public_url = Some(url);
         guard.public_host = host;
@@ -162,6 +192,10 @@ impl State {
                 }
                 continue;
             }
+            {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = RuntimeState { mode: config.mode_name(), phase: "starting", ..RuntimeState::default() };
+            }
             let _awake = if config.keep_awake {
                 let guard = KeepAwakeGuard::start();
                 self.set_keep_awake_active(guard.is_active());
@@ -172,13 +206,18 @@ impl State {
             };
             let changed = tokio::select! {
                 biased;
-                result = changes.changed() => result,
-                _ = self.run_loop(&config, local_port) => break,
+                result = changes.changed() => Some(result),
+                _ = self.run_loop(&config, local_port) => None,
             };
             drop(_awake);
             self.set_keep_awake_active(false);
-            if changed.is_err() {
-                self.set_off();
+            // 配置、证书或身份错误必须等用户处理，期间不占用防休眠资源。
+            let result = match changed {
+                Some(result) => result,
+                None => changes.changed().await,
+            };
+            self.set_off();
+            if result.is_err() {
                 break;
             }
         }
@@ -186,6 +225,9 @@ impl State {
     }
 
     async fn run_loop(&self, config: &TunnelConfig, local_port: u16) {
+        if config.is_opentunnel() {
+            return Box::pin(open_tunnel::run(self, local_port)).await;
+        }
         let mut backoff_secs = 3u64;
         loop {
             let started_at = Instant::now();
@@ -203,7 +245,7 @@ impl State {
                     self.set_phase("error", Some(message));
                     // 配置错误（缺 Token / 域名无效）不死循环重试，等用户修改配置。
                     if config.is_named() && (config.token.is_empty() || normalize_public_url(&config.public_url).is_err()) {
-                        std::future::pending::<()>().await;
+                        return;
                     }
                 }
             }
