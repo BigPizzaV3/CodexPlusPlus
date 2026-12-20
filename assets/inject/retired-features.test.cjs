@@ -89,7 +89,99 @@ test("force Chinese locale installs once per configuration", async () => {
   fixture.context.install();
   await fixture.settled();
   assert.equal(fixture.calls.length, afterFirst, "re-running with the same config does not resync");
-  assert.equal(fixture.context.window.__codexPlusForceChineseLocaleInstalled, "2:on:zh-CN");
+  assert.equal(fixture.context.window.__codexPlusForceChineseLocaleInstalled, "3:on:zh-CN");
+});
+
+test("renderer startup can force zh-TW through the native locale setting", async () => {
+  const fixture = installForceChinese(forceChineseContext({ enabled: true, locale: "zh-TW" }));
+  const { context } = fixture;
+  assert.equal(context.navigator.language, "zh-TW");
+  assert.deepEqual([...context.navigator.languages], ["zh-TW", "zh", "en-US", "en"]);
+  await fixture.settled();
+  assert.equal(context.window.localStorage.getItem(fixture.managedKey),
+    JSON.stringify({ appliedLocale: "zh-TW", previousValue: "en-US" }));
+  assert.deepEqual(fixture.calls.map(call => [call.method, call.params.key, call.params.value]), [
+    ["get-setting", "localeOverride", undefined],
+    ["set-setting", "localeOverride", "zh-TW"],
+  ]);
+});
+
+test("system mode clears a foreign override and leaves navigator alone", async () => {
+  // 跟随系统（locale 为 null）：把别人写过的 localeOverride 清回默认 null，
+  // 但不覆写 navigator.language / languages，App 按真实系统语种渲染。
+  const hostSettings = { localeOverride: "zh-CN" };
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: true, locale: null, hostSettings,
+  }));
+  const { context } = fixture;
+  assert.equal(context.navigator.language, "en-US");
+  assert.deepEqual(context.navigator.languages, ["en-US"]);
+  assert.equal(context.window.__codexPlusForceChineseLocaleInstalled, "3:on:null");
+  await fixture.settled();
+  await fixture.settled();
+  assert.equal(hostSettings.localeOverride, null);
+  assert.equal(context.window.localStorage.getItem(fixture.managedKey),
+    JSON.stringify({ appliedLocale: null, previousValue: "zh-CN" }));
+  assert.deepEqual(fixture.reloads, ["reload"]);
+});
+
+test("system mode is a no-op while no override is set", async () => {
+  // 用户本来就没有 localeOverride（Codex 默认 null）时，跟随系统什么都不用写。
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: true, locale: null, hostSettings: {},
+  }));
+  await fixture.settled();
+  await fixture.settled();
+  assert.deepEqual(fixture.hostCalls, [["readAll"]]);
+  assert.deepEqual(fixture.writes, []);
+  assert.deepEqual(fixture.reloads, []);
+});
+
+test("switching off restores the pre-system override recorded with a null appliedLocale", async () => {
+  // 受管记录 appliedLocale 为 null（跟随系统写回默认值）时，关闭仍要还原原值。
+  const hostSettings = { localeOverride: null };
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: false,
+    hostSettings,
+    managed: { appliedLocale: null, previousValue: "ja-JP" },
+  }));
+  await fixture.settled();
+  await fixture.settled();
+  assert.deepEqual(fixture.hostCalls, [["readAll"], ["write", "localeOverride", "ja-JP"]]);
+  assert.equal(hostSettings.localeOverride, "ja-JP");
+  assert.equal(fixture.local.has(fixture.managedKey), false);
+  assert.deepEqual(fixture.reloads, ["reload"]);
+});
+
+test("switching modes refreshes a stale managed record without losing the rollback value", async () => {
+  // zh-CN 模式切到跟随系统：受管记录里的原始回滚值 ja-JP 要保留，只换 appliedLocale。
+  const hostSettings = { localeOverride: "zh-CN" };
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: true, locale: null, hostSettings,
+    managed: { appliedLocale: "zh-CN", previousValue: "ja-JP" },
+  }));
+  await fixture.settled();
+  await fixture.settled();
+  assert.equal(hostSettings.localeOverride, null);
+  assert.equal(fixture.local.get(fixture.managedKey),
+    JSON.stringify({ appliedLocale: null, previousValue: "ja-JP" }));
+  assert.deepEqual(fixture.reloads, ["reload"]);
+});
+
+test("switching off only clears the record when the value is already the rollback target", async () => {
+  // 当前值已等于要还原的值（都是 null）：只清受管记录，不写设置也不刷新。
+  const hostSettings = { localeOverride: null };
+  const fixture = installForceChinese(forceChineseContext({
+    enabled: false,
+    hostSettings,
+    managed: { appliedLocale: null, previousValue: null },
+  }));
+  await fixture.settled();
+  await fixture.settled();
+  assert.deepEqual(fixture.hostCalls, [["readAll"]], "no host write when nothing to restore");
+  assert.equal(hostSettings.localeOverride, null);
+  assert.deepEqual(fixture.writes, [[fixture.managedKey, null]], "only the managed record is removed");
+  assert.deepEqual(fixture.reloads, []);
 });
 
 test("force Chinese locale leaves everything alone while it is switched off", async () => {
@@ -315,7 +407,7 @@ test("retired fast startup flags cannot change native fetch or Statsig initializ
 });
 
 // hostSettings 模拟 Codex 26.10+：设置只能经 app-shared 导出的宿主服务读写，state API 已不存在。
-function forceChineseContext({ enabled = true, managed = null, current = "en-US", failFirst = 0, hostSettings = null, statsig = null, sessionSeed = [], bodyText = "" } = {}) {
+function forceChineseContext({ enabled = true, locale = "zh-CN", managed = null, current = "en-US", failFirst = 0, hostSettings = null, statsig = null, sessionSeed = [], bodyText = "", navigatorLanguage = "en-US" } = {}) {
   const managedKey = "codexPlus.forceChineseLocale.managed.v1";
   const local = new Map(managed ? [[managedKey, JSON.stringify(managed)]] : []);
   const session = new Map(sessionSeed);
@@ -339,7 +431,7 @@ function forceChineseContext({ enabled = true, managed = null, current = "en-US"
   const context = vm.createContext({
     document: { body: { innerText: bodyText } },
     window: {
-      __CODEX_PLUS_FORCE_CHINESE_LOCALE__: { enabled, locale: "zh-CN" },
+      __CODEX_PLUS_FORCE_CHINESE_LOCALE__: { enabled, locale },
       ...(statsig ? { __STATSIG__: statsig } : {}),
       localStorage: {
         getItem: (key) => local.get(key) ?? null,
@@ -358,7 +450,7 @@ function forceChineseContext({ enabled = true, managed = null, current = "en-US"
       setTimeout: (callback) => { callback(); return 0; },
       clearTimeout: () => {},
     },
-    navigator: { userAgent: "test", language: "en-US", languages: ["en-US"] },
+    navigator: { userAgent: "test", language: navigatorLanguage, languages: [navigatorLanguage] },
     loadCodexAppModule: async (assetPrefix) => {
       // 宿主服务对象挂在压缩后的导出名上（实际产物里是活绑定）。
       if (host && assetPrefix === "app-shared-") return { Qot: host, tst: () => {} };

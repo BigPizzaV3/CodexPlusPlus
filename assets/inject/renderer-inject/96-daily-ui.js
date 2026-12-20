@@ -392,15 +392,17 @@
       const warn = ctx.storage.get("quotaWarning", true) === true;
       if (account !== lastAccount) { lastAccount = account; cooldown = 0; clear(); }
       const now = Date.now(), items = dailyUiQuotaReading(query(), account, now);
-      const en = typeof codexPlusUiIsEnglish === "function" && codexPlusUiIsEnglish();
+      // 轻量双语入口：英文界面用英文，繁中按词典转换（未命中回退简中），简中用原文。
+      const l = typeof codexPlusL === "function" ? codexPlusL : (zh) => zh;
+      const lang = typeof codexPlusUiLanguage === "function" ? codexPlusUiLanguage() : "";
       const rows = items.map(w => {
-        const duration = w.seconds === 18000 ? (en ? "5h" : "5 小时") : (en ? "Week" : "每周");
+        const duration = w.seconds === 18000 ? l("5 小时", "5h") : l("每周", "Week");
         const minutes = w.reset == null ? null : Math.ceil((w.reset - now) / 60000);
         const remaining = minutes == null ? "" : minutes >= 1440 ? `${Math.floor(minutes/1440)}d ${Math.floor(minutes%1440/60)}h`
           : minutes >= 60 ? `${Math.floor(minutes/60)}h ${minutes%60}m` : `${minutes}m`;
         return { ...w, duration, remaining };
       });
-      const key = JSON.stringify([rows, en, slot, compact, warn]);
+      const key = JSON.stringify([rows, lang, slot, compact, warn]);
       let panel = document.querySelector("[data-codex-plus-quota]");
       if (panel && panel.parentElement !== host) { panel.remove(); panel = null; }
       if (panel?.__quotaKey === key) return;
@@ -415,11 +417,11 @@
       panel.__quotaKey = key;
       panel.dataset.slot = slot;
       panel.dataset.compact = String(compact || !rows.length);
-      const label = en ? "ChatGPT remaining · Click to refresh" : "ChatGPT 剩余额度 · 点击刷新";
-      panel.title = [label, ...rows.map(row => `${row.duration} ${row.left}%${row.reset ? ` · ${en ? "Resets" : "重置"} ${new Date(row.reset).toLocaleString()}` : ""}`)].join("\n");
+      const label = l("ChatGPT 剩余额度 · 点击刷新", "ChatGPT remaining · Click to refresh");
+      panel.title = [label, ...rows.map(row => `${row.duration} ${row.left}%${row.reset ? ` · ${l("重置", "Resets")} ${new Date(row.reset).toLocaleString()}` : ""}`)].join("\n");
       panel.setAttribute("aria-label", panel.title);
       panel.replaceChildren();
-      if (!rows.length) panel.textContent = en ? "Quota unavailable · Refresh" : "额度暂不可用 · 刷新";
+      if (!rows.length) panel.textContent = l("额度暂不可用 · 刷新", "Quota unavailable · Refresh");
       for (const { duration, remaining, left } of rows) {
         const meter = dailyUiElement("span", "codex-plus-quota-track");
         const fill = dailyUiElement("span");

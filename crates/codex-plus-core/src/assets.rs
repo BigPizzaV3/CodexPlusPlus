@@ -655,7 +655,17 @@ pub fn hide_official_usage_alert_config(settings: &BackendSettings) -> bool {
 }
 
 pub fn force_chinese_locale_config(settings: &BackendSettings) -> Value {
-    json!({ "enabled": settings.codex_app_force_chinese_locale, "locale": "zh-CN" })
+    // 「Codex 界面语言」下拉的四种模式（旧版布尔已迁移成字符串，见 settings.rs）。
+    // system = 跟随系统：打开强制但 locale 为 null（写入 localeOverride = null，走系统语言）。
+    // zh-CN / zh-TW = 强制对应语言包；off = 不修改。
+    match settings.codex_app_force_chinese_locale.as_str() {
+        "system" => json!({ "enabled": true, "locale": null }),
+        "zh-CN" | "zh-TW" => json!({
+            "enabled": true,
+            "locale": settings.codex_app_force_chinese_locale
+        }),
+        _ => json!({ "enabled": false, "locale": null }),
+    }
 }
 
 /// Statsig 已知开关清单（中文说明 + 默认是否覆盖），见 assets/statsig-gates.json。

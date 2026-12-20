@@ -52,7 +52,7 @@ import {
 import { preferredProviderSyncTarget } from "./provider-sync-target";
 import { resolveLaunchStatus, launchCompletionNotice, classifyCodexExitNotice } from "./launch-status";
 import type { DreamSkinCommunityResult, DreamSkinRuntimeResult } from "./dream-skin";
-import { subscribeLanguage, getLanguage, t, tf, toggleLanguage } from "@/i18n";
+import { subscribeLanguage, getLanguage, t, tf, setLanguage } from "@/i18n";
 import { relayProfileSwitchValidation, isAggregateRelayProfile, activeRelayProfile, configureRelayProfileEditing, createRelayProfile, syncLegacyRelayFields } from "./relay-profile-editing";
 import { webSearchSettingsIssue } from "./web-search-settings";
 import {
@@ -720,7 +720,7 @@ export function App() {
     void invoke("write_diagnostic_event", { event, detail }).catch(() => {});
   };
 
-  // 把管理器的语言选择（zh / en）静默同步进 settings.json，供 Codex 注入页实时跟随。
+  // 把管理器的语言选择（zh / zh-TW / en）静默同步进 settings.json，供 Codex 注入页实时跟随。
   const syncedUiLanguageRef = useRef<string | null>(null);
   useEffect(() => {
     if (!settings?.settings) return;
@@ -4028,7 +4028,10 @@ export function App() {
       run: () => void (codexAppRunning ? actions.restart() : actions.launch()),
     },
     { id: "action:theme", group: t("操作"), label: theme === "dark" ? t("切换到浅色") : t("切换到深色"), keywords: "theme", icon: theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />, run: actions.toggleTheme },
-    { id: "action:language", group: t("操作"), label: getLanguage() === "en" ? t("切换到中文") : t("切换到英文"), keywords: "language", icon: <Languages className="h-4 w-4" />, run: () => void toggleLanguage() },
+    // 界面语言切到明确目标，不再二元互切：三个语言各一条动作。
+    { id: "action:language:zh", group: t("操作"), label: t("切换到简体中文"), keywords: "language 中文 chinese", icon: <Languages className="h-4 w-4" />, run: () => void setLanguage("zh") },
+    { id: "action:language:zh-tw", group: t("操作"), label: t("切换到繁体中文"), keywords: "language 中文 chinese traditional", icon: <Languages className="h-4 w-4" />, run: () => void setLanguage("zh-TW") },
+    { id: "action:language:en", group: t("操作"), label: t("切换到英文"), keywords: "language english", icon: <Languages className="h-4 w-4" />, run: () => void setLanguage("en") },
   );
 
   // 标题：Agent 自己的页面用 Agent 名字（页面在下面的胶囊里），设置模式用分类名，其余用页面名。

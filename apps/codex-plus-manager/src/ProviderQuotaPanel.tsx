@@ -2,14 +2,14 @@ import { useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CalendarDays, ChartLine, RefreshCw } from "lucide-react";
 import { Button } from "./components/ui/button";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { formatRemaining, maskAccountName, quotaWindowLabel, type GatewayPoolEntry, type QuotaObservation, type QuotaWindow } from "./gateway-model";
 import { quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaTimeScale, quotaShortWindowBand, quotaTrend } from "./quota-timeline";
 import { QuotaCalendar } from "./QuotaCalendar";
 import "./ProviderQuotaPanel.css";
 
 function quotaDate(value: number): string {
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 function windowName(window: QuotaWindow): string {
@@ -190,7 +190,7 @@ function QuotaChart({ entry, history, windows, values, localIntervals, now }: { 
   const tooltipId = useId();
   const quota = entry.quota;
   const age = entry.subscriptionPolicy?.maxAgeSeconds;
-  const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
+  const locale = intlLocale();
   const percent = (value: number) => value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const series = [...windows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity)).map((window, index) => {
     const minutes = window.windowMinutes;

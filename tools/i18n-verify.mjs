@@ -1,108 +1,28 @@
-// Verifies the English dictionary (src/i18n-en.ts) covers exactly the keys that
-// are actually referenced by t("…") / tf("…") calls in the frontend source — no
-// missing keys, no stale extras. Scanning real call sites (rather than trusting
-// tools/i18n-keys.json) means hand-added wrapped strings are validated too, not
-// just the codemod's output.
+// Verifies the dictionaries cover the keys actually referenced by t("…") /
+// tf("…") calls in the frontend source:
+//   - English (src/i18n-en.ts): exact match — no missing keys, no stale extras.
+//   - Traditional Chinese (src/i18n-zh-tw.ts): subset — every referenced key
+//     must convert (the generator unions EN dictionary keys with call sites,
+//     so extras beyond the scanned set are expected and not stale).
+// Scanning real call sites (rather than trusting tools/i18n-keys.json) means
+// hand-added wrapped strings are validated too, not just the codemod's output.
 //
 // Run after editing the dictionary, adding a t()/tf() call, or re-running the
-// codemod:
+// codemod / TW generator:
 //   node tools/i18n-verify.mjs
 
-import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, "..");
-const appRoot = path.join(repoRoot, "apps", "codex-plus-manager");
-const require = createRequire(path.join(appRoot, "package.json"));
-const ts = require("typescript");
-
-const SRC_FILES = [
-  "src/App.tsx",
-  "src/AgentCollaborationPage.tsx",
-  "src/agent-cache.tsx",
-  "src/components/ProviderPresetSelector.tsx",
-  "src/ClaudeProviderPage.tsx",
-  "src/vlm-test-translation.ts",
-];
+import { appRoot, collectUsedKeys, readRecordEntries } from "./i18n-scan.mjs";
 
 // ── Collect the keys referenced by t()/tf() across the source. ──────────────
-const usedPlain = new Set();
-const usedTemplate = new Set();
-
-function scanFile(relPath) {
-  const abs = path.join(appRoot, relPath);
-  const text = readFileSync(abs, "utf8");
-  const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-
-  const visit = (node) => {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-      const fn = node.expression.text;
-      const arg = node.arguments[0];
-      const literal =
-        arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) ? arg.text : null;
-      if (literal !== null) {
-        // tr 是 vlm-test-translation.ts 注入的翻译回调：1 参->plain，2 参->template。
-        if (fn === "t" || (fn === "tr" && node.arguments.length === 1)) usedPlain.add(literal);
-        else if (fn === "tf" || (fn === "tr" && node.arguments.length >= 2)) usedTemplate.add(literal);
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-}
-
-for (const f of SRC_FILES) scanFile(f);
-
-// 增强设置项清单的文案在管理器里以 t(item.title) 这类动态参数翻译，扫描调用点看不到，
-// 这里按 src/enhancement-catalog.ts 的 enhancementCatalogStrings() 同样的字段补进来。
-const catalog = JSON.parse(
-  readFileSync(path.join(repoRoot, "crates", "codex-plus-core", "assets", "enhancement-settings.json"), "utf8"),
-);
-for (const group of catalog.groups) {
-  usedPlain.add(group.title);
-  if (group.description) usedPlain.add(group.description);
-}
-for (const item of catalog.items) {
-  usedPlain.add(item.title);
-  usedPlain.add(item.description);
-  if (item.descriptionWhenEnhancementsOn) usedPlain.add(item.descriptionWhenEnhancementsOn);
-  for (const option of item.options ?? []) usedPlain.add(option.label);
-}
+const { usedPlain, usedTemplate } = collectUsedKeys();
 
 // ── Read the dictionary keys out of i18n-en.ts. ─────────────────────────────
 const dictSource = readFileSync(path.join(appRoot, "src", "i18n-en.ts"), "utf8");
 
 function recordKeys(varName) {
-  const re = new RegExp(`export const ${varName}\\s*:\\s*Record<string,\\s*string>\\s*=\\s*\\{`);
-  const match = re.exec(dictSource);
-  if (!match) throw new Error(`Could not find ${varName} in i18n-en.ts`);
-  const start = match.index + match[0].length - 1; // position of "{"
-  let depth = 0;
-  let i = start;
-  let inStr = null;
-  let escaped = false;
-  for (; i < dictSource.length; i++) {
-    const ch = dictSource[i];
-    if (inStr) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === inStr) inStr = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === "`") inStr = ch;
-    else if (ch === "{") depth++;
-    else if (ch === "}") {
-      depth--;
-      if (depth === 0) { i++; break; }
-    }
-  }
-  const literal = dictSource.slice(start, i);
-  // eslint-disable-next-line no-eval
-  const obj = (0, eval)(`(${literal})`);
-  return new Set(Object.keys(obj));
+  return new Set(readRecordEntries(dictSource, varName).map(([key]) => key));
 }
 
 let ok = true;
@@ -125,6 +45,24 @@ function check(label, usedSet, dictSet) {
 
 check("plain", usedPlain, recordKeys("EN_PLAIN"));
 check("template", usedTemplate, recordKeys("EN_TEMPLATE"));
+
+// ── Traditional Chinese coverage (subset check). ────────────────────────────
+const twSource = readFileSync(path.join(appRoot, "src", "i18n-zh-tw.ts"), "utf8");
+const twPlain = new Set(readRecordEntries(twSource, "TW_PLAIN").map(([key]) => key));
+const twTemplate = new Set(readRecordEntries(twSource, "TW_TEMPLATE").map(([key]) => key));
+
+function checkCovered(label, usedSet, dictSet) {
+  const missing = [...usedSet].filter((k) => !dictSet.has(k));
+  console.log(`${label}: ${usedSet.size} referenced, ${dictSet.size} translated`);
+  if (missing.length) {
+    ok = false;
+    console.log(`  MISSING from dictionary (${missing.length}):`);
+    for (const k of missing) console.log(`    ${JSON.stringify(k)}`);
+  }
+}
+
+checkCovered("plain (zh-TW)", usedPlain, twPlain);
+checkCovered("template (zh-TW)", usedTemplate, twTemplate);
 
 if (!ok) {
   console.error("\nDictionary does not match t()/tf() usage in source.");

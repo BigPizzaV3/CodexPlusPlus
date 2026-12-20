@@ -52,7 +52,7 @@ const demoSettings = {
   codexAppProxyRequestStatus: true,
   codexAppPasteFix: false,
   codexAppSlashSkillsBar: true,
-  codexAppForceChineseLocale: false,
+  codexAppForceChineseLocale: "off",
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
   codexAppThreadScrollRestore: true,

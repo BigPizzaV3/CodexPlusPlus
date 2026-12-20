@@ -7,6 +7,7 @@ import vm from "node:vm";
 const repoRoot = new URL("../../../", import.meta.url);
 const preludeUrl = new URL("../../../assets/inject/renderer-inject/00-prelude.js", import.meta.url);
 const dictUrl = new URL("../../../assets/inject/renderer-inject/01-i18n-en.generated.js", import.meta.url);
+const twDictUrl = new URL("../../../assets/inject/renderer-inject/01-i18n-tw.generated.js", import.meta.url);
 const enhancementSettingsUrl = new URL("../../../crates/codex-plus-core/assets/enhancement-settings.json", import.meta.url);
 
 type FakeNode = {
@@ -43,9 +44,10 @@ function makeElement(tagName: string, attrs: Record<string, string> = {}, childr
 }
 
 async function createI18nHarness(initialLang = "", initialUiLanguage = "") {
-  const [prelude, dict] = await Promise.all([
+  const [prelude, dict, twDict] = await Promise.all([
     readFile(preludeUrl, "utf8"),
     readFile(dictUrl, "utf8"),
+    readFile(twDictUrl, "utf8"),
   ]);
   const docElement = { lang: initialLang };
   const backendSettings: Record<string, unknown> = { uiLanguage: initialUiLanguage };
@@ -78,18 +80,22 @@ async function createI18nHarness(initialLang = "", initialUiLanguage = "") {
   context.globalThis = context;
 
   // 只抽取 prelude 里的 i18n 相关函数并接上 01-i18n-en.generated.js。
-  const startMarker = "  /**\n   * 注入端界面语言判断：";
+  const startMarker = "  /**\n   * 注入端界面语言判断";
   const startIndex = prelude.indexOf(startMarker);
   assert.ok(startIndex >= 0, "00-prelude.js 必须包含注入端界面语言判断逻辑");
   const i18nEngine = prelude.slice(startIndex);
   const script = `
     let codexPlusBackendSettings = ${JSON.stringify(backendSettings)};
     ${dict}
+    ${twDict}
     ${i18nEngine}
     globalThis.__harness = {
       setHtmlLang(v) { document.documentElement.lang = v; },
       setUiLanguage(v) { codexPlusBackendSettings = { ...codexPlusBackendSettings, uiLanguage: v }; },
       codexPlusUiIsEnglish,
+      codexPlusUiLanguage,
+      codexPlusUiWantsTranslation,
+      codexPlusL,
       codexPlusT,
       codexPlusTf,
       codexPlusTranslatePlainText,
@@ -97,6 +103,8 @@ async function createI18nHarness(initialLang = "", initialUiLanguage = "") {
       codexPlusInjectEnDict,
       codexPlusInjectEnTemplates,
       codexPlusInjectEnPatterns,
+      codexPlusInjectTwDict,
+      codexPlusInjectTwTemplates,
     };
   `;
   vm.runInContext(script, context);
@@ -104,6 +112,9 @@ async function createI18nHarness(initialLang = "", initialUiLanguage = "") {
     setHtmlLang: (v: string) => void;
     setUiLanguage: (v: string) => void;
     codexPlusUiIsEnglish: () => boolean;
+    codexPlusUiLanguage: () => string;
+    codexPlusUiWantsTranslation: () => boolean;
+    codexPlusL: (zh: string, en?: string) => string;
     codexPlusT: (zh: string) => string;
     codexPlusTf: (key: string, args?: Array<string | number>) => string;
     codexPlusTranslatePlainText: (raw: string) => string;
@@ -111,12 +122,22 @@ async function createI18nHarness(initialLang = "", initialUiLanguage = "") {
     codexPlusInjectEnDict: Record<string, string>;
     codexPlusInjectEnTemplates: Record<string, string>;
     codexPlusInjectEnPatterns: Array<[RegExp, string]>;
+    codexPlusInjectTwDict: Record<string, string>;
+    codexPlusInjectTwTemplates: Record<string, string>;
   };
 }
 
 describe("renderer-inject i18n", () => {
   it("01-i18n-en.generated.js 与源词典无漂移", () => {
     const output = execFileSync(process.execPath, ["scripts/assemble-inject-i18n.mjs", "--check"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    assert.match(output, /up to date/);
+  });
+
+  it("01-i18n-tw.generated.js 与源词典无漂移", () => {
+    const output = execFileSync(process.execPath, ["scripts/assemble-inject-i18n-tw.mjs", "--check"], {
       cwd: repoRoot,
       encoding: "utf8",
     });
@@ -233,5 +254,90 @@ describe("renderer-inject i18n", () => {
       }
     }
     assert.deepEqual(untranslated, [], `发现未翻译设置项：\n${untranslated.join("\n")}`);
+  });
+
+  it("繁体中文界面：uiLanguage 或 <html lang> 切到繁中词典转换，codexPlusL 三态各就各位", async () => {
+    const h = await createI18nHarness("", "");
+    assert.equal(h.codexPlusUiLanguage(), "zh");
+    assert.equal(h.codexPlusUiWantsTranslation(), false);
+    assert.equal(h.codexPlusT("供应商"), "供应商");
+
+    h.setHtmlLang("zh-TW");
+    assert.equal(h.codexPlusUiLanguage(), "zh-tw");
+    assert.equal(h.codexPlusUiWantsTranslation(), true);
+    assert.equal(h.codexPlusUiIsEnglish(), false);
+    assert.equal(h.codexPlusT("供应商"), "供應商");
+    assert.equal(h.codexPlusT("设置未保存"), "設定未儲存");
+    assert.equal(h.codexPlusT("正在加载…"), "正在載入…");
+    // 词典走 s2twp：台湾地区用语一并转换（保存→儲存）；未收录的条目回退原文。
+    assert.equal(h.codexPlusT("保存"), "儲存");
+    assert.equal(h.codexPlusT("本轮结束后自动保存为普通会话"), "本輪結束後自動儲存為一般對話");
+    assert.equal(h.codexPlusT("虚拟账号偏好"), "虛擬帳號偏好");
+    assert.equal(h.codexPlusT("新對話"), "新對話");
+
+    h.setHtmlLang("zh-Hant");
+    assert.equal(h.codexPlusUiLanguage(), "zh-tw");
+
+    // 管理器显式选繁中时优先于宿主 lang。
+    h.setHtmlLang("zh-CN");
+    h.setUiLanguage("zh-TW");
+    assert.equal(h.codexPlusUiLanguage(), "zh-tw");
+
+    // codexPlusL 三态：英文用英文参数，繁中走词典，简中用原文。
+    assert.equal(h.codexPlusL("5 小时", "5h"), "5 小時");
+    assert.equal(h.codexPlusL("每周", "Week"), "每週");
+    h.setUiLanguage("en");
+    assert.equal(h.codexPlusL("5 小时", "5h"), "5h");
+    h.setUiLanguage("zh");
+    assert.equal(h.codexPlusL("5 小时", "5h"), "5 小时");
+
+    // 切回简中：原样透传，零翻译。
+    h.setUiLanguage("zh-CN");
+    assert.equal(h.codexPlusUiLanguage(), "zh");
+    assert.equal(h.codexPlusT("供应商"), "供应商");
+
+    // 模板翻译：繁中模式按繁中模板渲染，简中原样。
+    h.setUiLanguage("zh-TW");
+    assert.equal(h.codexPlusTf("Codex 启动参数：{0}", ["--verbose"]), "Codex 啟動引數：--verbose");
+    h.setUiLanguage("zh");
+    assert.equal(h.codexPlusTf("Codex 启动参数：{0}", ["--verbose"]), "Codex 启动参数：--verbose");
+    assert.ok(Object.keys(h.codexPlusInjectTwDict).length > 2000, "繁中词典应覆盖注入页词条与兜底转换");
+    assert.ok(Object.keys(h.codexPlusInjectTwTemplates).length > 300, "繁中模板应覆盖注入页动态文案");
+  });
+
+  it("DOM 子树翻译在繁中模式下生效，繁中→英文→简中切换无损", async () => {
+    const h = await createI18nHarness("zh-TW");
+    const heading = makeText("供应商");
+    const buttonText = makeText("设置未保存");
+    const codeText = makeText("保持中文代码片段");
+    const input = makeElement("input", { placeholder: "搜索拓展", "aria-label": "关闭提示" });
+    const root = makeElement("div", {}, [
+      makeElement("h2", {}, [heading]),
+      makeElement("button", {}, [buttonText]),
+      makeElement("code", {}, [codeText]),
+      input,
+    ]);
+
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(heading.nodeValue, "供應商");
+    assert.equal(buttonText.nodeValue, "設定未儲存");
+    assert.equal(codeText.nodeValue, "保持中文代码片段");
+    // s2twp 把「搜索」转成「搜尋」，术语覆盖再把「拓展」换成「擴充套件」，词典命中即改写。
+    assert.equal(input.getAttribute("placeholder"), "搜尋擴充套件");
+    assert.equal(input.getAttribute("aria-label"), "關閉提示");
+
+    // 繁中输出也含汉字：切英文时必须从记录的简中原文重翻，不能拿繁中产物当新源文。
+    h.setHtmlLang("en-US");
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(heading.nodeValue, "Providers");
+    assert.equal(input.getAttribute("aria-label"), "Close notification");
+
+    // 切回简中：无损还原。
+    h.setHtmlLang("zh-CN");
+    h.codexPlusTranslateInjectedSubtree(root);
+    assert.equal(heading.nodeValue, "供应商");
+    assert.equal(buttonText.nodeValue, "设置未保存");
+    assert.equal(input.getAttribute("placeholder"), "搜索拓展");
+    assert.equal(input.getAttribute("aria-label"), "关闭提示");
   });
 });
