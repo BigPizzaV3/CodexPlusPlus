@@ -5343,7 +5343,9 @@ pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> boo
         gateway.auto_groups.retain(|_, settings| {
             let before = settings.member_order.len();
             settings.member_order.retain(|known| known != id);
-            settings.member_order.len() == before || *settings != AutoGroupSettings::default()
+            let weight_removed = settings.member_weights.remove(id).is_some();
+            let changed = settings.member_order.len() != before || weight_removed;
+            !changed || *settings != AutoGroupSettings::default()
         });
         // Agent 绑定里指向它的模型也清掉（#2897）：默认模型、附加模型、分档模型、审批 / 标题模型
         // 留着 `<id>/…` 会让请求带着这个前缀落到别家上游。清空的单值字段回落到池里的默认。
@@ -5805,13 +5807,54 @@ pub fn save_auto_group(
 }
 
 /// 自动组卡片只提交发生变化的字段，省略项沿用保存时的最新设置。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettingsInput {
     pub mode: Option<GroupMode>,
     pub sticky: Option<GroupSticky>,
     pub hide_members: Option<bool>,
     pub pick: Option<String>,
+    /// 局部更新指定成员（键为 `<供应商 id>/<模型>` 或 `<供应商 id>`）的权重；
+    /// 省略时沿用已有权重，传入 `<= 1` 时回到默认权重 1。
+    pub member_weights: Option<BTreeMap<String, u32>>,
+}
+
+/// 将自动组成员权重键（`<供应商 id>/<模型>` 或 `<供应商 id>`）归一化为供应商 id。
+fn auto_group_member_provider_id(gateway: &GatewaySettings, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(provider) = gateway.provider(trimmed) {
+        return Some(provider.relay.id.clone());
+    }
+    if let Some((prefix, _)) = trimmed.split_once('/') {
+        let prefix = prefix.trim();
+        if let Some(provider) = gateway.provider(prefix) {
+            return Some(provider.relay.id.clone());
+        }
+        if !prefix.is_empty() {
+            return Some(prefix.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn apply_auto_group_member_weights(
+    gateway: &GatewaySettings,
+    target: &mut BTreeMap<String, u32>,
+    updates: &BTreeMap<String, u32>,
+) {
+    for (raw_key, &weight) in updates {
+        let Some(provider_id) = auto_group_member_provider_id(gateway, raw_key) else {
+            continue;
+        };
+        if weight <= 1 {
+            target.remove(&provider_id);
+        } else {
+            target.insert(provider_id, weight);
+        }
+    }
 }
 
 /// 局部更新指定模型的自动组。模型名不区分大小写，省略字段沿用当前值。
@@ -5826,7 +5869,7 @@ pub fn save_auto_group_settings(
         bail!("没有指定自动组的模型");
     }
     let (gateway, ()) = store.update(|gateway| {
-        let settings = gateway.auto_groups.entry(key.clone()).or_default();
+        let mut settings = gateway.auto_groups.get(&key).cloned().unwrap_or_default();
         if let Some(mode) = input.mode {
             settings.mode = mode;
         }
@@ -5839,8 +5882,13 @@ pub fn save_auto_group_settings(
         if let Some(pick) = &input.pick {
             settings.pick = pick.trim().to_string();
         }
-        if *settings == AutoGroupSettings::default() {
+        if let Some(weights) = &input.member_weights {
+            apply_auto_group_member_weights(gateway, &mut settings.member_weights, weights);
+        }
+        if settings == AutoGroupSettings::default() {
             gateway.auto_groups.remove(&key);
+        } else {
+            gateway.auto_groups.insert(key.clone(), settings);
         }
         Ok(())
     })?;
@@ -5863,6 +5911,8 @@ pub fn save_auto_group_with_hidden(
         let current = gateway.auto_groups.get(&key);
         settings.hidden = hidden.unwrap_or_else(|| current.is_some_and(|current| current.hidden));
         settings.pick = settings.pick.trim().to_string();
+        let raw_weights = std::mem::take(&mut settings.member_weights);
+        apply_auto_group_member_weights(gateway, &mut settings.member_weights, &raw_weights);
         if settings == AutoGroupSettings::default() {
             gateway.auto_groups.remove(&key);
         } else {

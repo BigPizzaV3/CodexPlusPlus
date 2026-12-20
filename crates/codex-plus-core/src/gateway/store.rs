@@ -703,7 +703,7 @@ impl GatewayGroup {
     }
 }
 
-/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序与权重。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -720,6 +720,9 @@ pub struct AutoGroupSettings {
     pub pick: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_order: Vec<String>,
+    /// 各成员（键为供应商 id）的自定义权重；未记录或为 1 时使用默认权重 1。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_weights: BTreeMap<String, u32>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,

@@ -155,6 +155,16 @@ fn enabled_relay_models(gateway: &GatewaySettings) -> Vec<(&RelayProfile, Vec<St
         .collect()
 }
 
+/// 自动组成员的有效权重：未自定义或无效值按默认权重 1 处理。
+fn auto_group_member_weight(settings: &AutoGroupSettings, relay_id: &str) -> u32 {
+    settings
+        .member_weights
+        .get(relay_id)
+        .copied()
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// 用已解析的模型列表拼出一个模型的自动组；只有一家或没人提供时返回 None。
 fn build_auto_group(
     gateway: &GatewaySettings,
@@ -184,7 +194,7 @@ fn build_auto_group(
         .into_iter()
         .map(|(relay, _)| GroupMember {
             model: format!("{}/{model}", relay.id),
-            weight: 1,
+            weight: auto_group_member_weight(settings, &relay.id),
         })
         .collect();
     Some(GatewayGroup {
@@ -326,7 +336,7 @@ pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
             .into_iter()
             .map(|relay| GroupMember {
                 model: format!("{}/{model}", relay.id),
-                weight: 1,
+                weight: auto_group_member_weight(settings, &relay.id),
             })
             .collect();
         groups.push(GatewayGroup {
