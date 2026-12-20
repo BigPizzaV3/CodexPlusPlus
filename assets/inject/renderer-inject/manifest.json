@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3180
+      "lines": 3183
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3325
+      "lines": 3328
     },
     {
       "name": "01-registry.js",
@@ -248,7 +248,7 @@
     {
       "name": "95-conversation-view.js",
       "description": "会话视图运行时、官方用量策略重写、扫描主循环",
-      "lines": 711
+      "lines": 712
     },
     {
       "name": "96-feature-lab.js",
@@ -286,6 +286,11 @@
       "lines": 468
     },
     {
+      "name": "96-project-picker.js",
+      "description": "Windows 原生创建项目对话框的本机目录备用入口",
+      "lines": 60
+    },
+    {
       "name": "96-paste-fix.js",
       "description": "内置拓展「粘贴修复」：Word 粘贴降级为纯文本（监听随拓展装卸）",
       "lines": 69
@@ -308,7 +313,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 209
+      "lines": 210
     },
     {
       "name": "98-avatar-overlay-layout.js",

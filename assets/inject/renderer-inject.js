@@ -1394,6 +1394,7 @@
     "使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。": "Enter the signing secret if your bot uses signatures. When changing the webhook, enter the new bot’s signing secret as well.",
     "使用已登录的 ChatGPT 账号凭据": "Uses the signed-in ChatGPT account credentials",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "Process user and tool images through a more strictly isolated decoding pipeline.",
+    "使用系统选择器": "Use system folder picker",
     "使用要求": "Requirements",
     "使用说明": "Usage guide",
     "使用量": "Usage",
@@ -2513,6 +2514,8 @@
     "未知作者": "Unknown author",
     "未知开关": "Unknown Flag",
     "未知错误": "Unknown error",
+    "未能打开系统选择器，请将目录拖入源文件夹区域。": "Could not open the system picker. Drag the folder into Source folders.",
+    "未能添加文件夹，请将目录拖入源文件夹区域。": "Could not add the folder. Drag it into Source folders.",
     "未获取到默认模型": "Could not retrieve default model",
     "未设置封面或截图，市场卡片将没有预览图": "No cover or screenshots are set. The marketplace card will have no preview.",
     "未识别到文字，请重录": "No speech recognized. Please record again",
@@ -4728,6 +4731,7 @@
     "使用已登录的 ChatGPT 账号凭据": "使用已登入的 ChatGPT 帳號憑證",
     "使用当前供应商继续？": "使用當前供應商繼續？",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "使用更嚴格隔離的圖片解碼管線處理使用者與工具圖片。",
+    "使用系统选择器": "使用系統選擇器",
     "使用要求": "使用要求",
     "使用说明": "使用說明",
     "使用量": "使用量",
@@ -6004,6 +6008,8 @@
     "未知错误": "未知錯誤",
     "未确认工作目录，请先在 Codex 桌面版添加该项目": "未確認工作目錄，請先在 Codex 桌面版新增該專案",
     "未能打开分支，请检查最近聊天及当前供应商。": "未能開啟分支，請檢查最近聊天及當前供應商。",
+    "未能打开系统选择器，请将目录拖入源文件夹区域。": "無法開啟系統選擇器，請將目錄拖入來源資料夾區域。",
+    "未能添加文件夹，请将目录拖入源文件夹区域。": "無法新增資料夾，請將目錄拖入來源資料夾區域。",
     "未能确认发布结果，请先检查 GitHub 仓库。": "未能確認釋出結果，請先檢查 GitHub 倉庫。",
     "未获取到默认模型": "未獲取到預設模型",
     "未设置封面或截图，市场卡片将没有预览图": "未設定封面或截圖，市場卡片將沒有預覽圖",
@@ -51809,6 +51815,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     // 拓展注册的图标栏入口也在这里补（见 installCodexPlusNavigationEntries）。
     installCodexPlusNavigationEntries();
+    installCodexPlusProjectFolderPicker();
     // 输入区 footer 会随会话切换、首页与对话页切换而重建，拓展的输入区按钮每轮补一次（按指纹幂等）。
     refreshCodexPlusComposerActions();
     // 消息插槽与侧边面板：消息、顶栏都会重建，按指纹幂等补齐；对话内容变化由插槽自己的观察器跟。
@@ -59119,6 +59126,66 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusMarkExtensionFailure("builtin:session-title-hook", String(error?.stack || error?.message || error));
     }
   }
+  // Windows 的桌面文件夹选择器偶尔确认后没有回传目录（#3795）。
+  // 只在本机新建项目的空白来源区提供备选项，仍由 Codex 自己展示、确认和创建。
+  function codexPlusLocalProjectPickerTarget(dialog) {
+    const input = dialog.querySelector("input[aria-label]");
+    const name = input?.getAttribute("aria-label")?.trim();
+    if (!/^(项目名称|專案名稱|項目名稱|Project name)$/i.test(name || "")) return null;
+    const buttons = Array.from(dialog.querySelectorAll("button"));
+    if (!buttons.some((b) => b.type === "submit" && /^(创建项目|建立專案|建立項目|Create project)$/i.test(b.textContent.trim()))) return null;
+    const local = buttons.find((b) => /^(在此电脑上添加文件夹|在這台電腦上新增資料夾|在此電腦上新增資料夾|Add (?:a )?folders? on this computer)$/i.test(b.textContent.trim()));
+    if (!local || local.disabled) return null;
+    return buttons.find((b) => b.parentElement === local.parentElement && !b.disabled
+      && /^(添加|新增|Add|Add folder)$/i.test(b.textContent.trim())) || null;
+  }
+
+  function installCodexPlusProjectFolderPicker() {
+    if (!codexPlusIsWindowsPlatform) return;
+    for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+      const add = codexPlusLocalProjectPickerTarget(dialog);
+      const old = dialog.querySelector("[data-codex-plus-project-picker]");
+      if (old && old.__codexPlusGeneration === codexPlusRuntimeGeneration && add && old.parentElement === add.parentElement) continue;
+      old?.remove();
+      if (!add) continue;
+      const fallback = document.createElement("button");
+      fallback.type = "button";
+      fallback.className = add.className;
+      fallback.__codexPlusGeneration = codexPlusRuntimeGeneration;
+      fallback.dataset.codexPlusExt = "project-picker";
+      fallback.dataset.codexPlusProjectPicker = "true";
+      fallback.textContent = "使用系统选择器";
+      fallback.addEventListener("click", async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.isTrusted || fallback.disabled || !fallback.isConnected) return;
+        const sameForm = () => fallback.isConnected && dialog.isConnected
+          && codexPlusInjectionStillCurrent() && codexPlusLocalProjectPickerTarget(dialog) === add;
+        if (!sameForm()) return;
+        fallback.disabled = true;
+        try {
+          const result = await postJson("/task-board", { action: "pickLocalFolder" });
+          if (!sameForm()) return;
+          if (result?.status !== "ok") throw new Error();
+          if (result.picked == null) return;
+          const root = result.picked;
+          if (typeof root !== "string" || !/^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i.test(root) || /[\0\r\n]/.test(root)) throw new Error();
+          // 同原生 desktopWorkspace.pickRoot 的单个结果，不修改输入框，也不触发表单提交。
+          window.dispatchEvent(new MessageEvent("message", {
+            source: window, origin: location.origin, data: { type: "workspace-root-option-picked", root },
+          }));
+          setTimeout(() => {
+            if (sameForm()) showToast("未能添加文件夹，请将目录拖入源文件夹区域。", null);
+          }, 1000);
+        } catch {
+          if (sameForm()) showToast("未能打开系统选择器，请将目录拖入源文件夹区域。", null);
+        } finally {
+          fallback.disabled = false;
+        }
+      });
+      add.after(fallback);
+    }
+  }
   /**
    * 内置拓展「粘贴修复」：在 document 捕获阶段提取纯文本，避免 Codex 把 Word 复制的内容识别为附件。
    *
@@ -60832,6 +60899,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function scanRelevantSelector() {
     return [
       selectors.sidebarThread,
+      ...(typeof codexPlusIsWindowsPlatform !== "undefined" && codexPlusIsWindowsPlatform ? ['[role="dialog"] input[aria-label]'] : []),
       '[data-app-action-sidebar-section-heading="Chats"]',
       '[data-app-action-sidebar-section-heading="Projects"]',
       '[data-codex-archive-page-row="true"]',

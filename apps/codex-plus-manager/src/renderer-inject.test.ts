@@ -4705,7 +4705,7 @@ describe("拓展运行时内核", () => {
 
   it("轻量扫描每轮补齐导航、消息、面板与插槽", () => {
     const calls: string[] = [];
-    const hooks = ["installCodexPlusNavigationEntries", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
+    const hooks = ["installCodexPlusNavigationEntries", "installCodexPlusProjectFolderPicker", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
       "refreshCodexPlusSidePanels", "refreshCodexPlusUiSlots", "installCodexPlusPageNavigationCloseHandler"];
     const scan = new Function(...hooks, `
       const window = {}, noop = () => {}, runCodexPlusScanSteps = noop, installStyle = noop,

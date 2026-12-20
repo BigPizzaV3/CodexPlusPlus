@@ -681,20 +681,25 @@ fn pick_folder(initial: Option<&str>) -> anyhow::Result<Option<String>> {
     #[cfg(windows)]
     {
         let mut script = String::from(
-            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择任务的项目目录'; $d.UseDescriptionForTitle = $true;",
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择项目目录'; if ($d.PSObject.Properties['UseDescriptionForTitle']) { $d.UseDescriptionForTitle = $true };",
         );
         if let Some(path) = initial {
             script.push_str(&format!(" $d.SelectedPath = '{}';", path.replace('\'', "''")));
         }
         script.push_str(" $owner = New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; if ($d.ShowDialog($owner) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; Write-Output $d.SelectedPath }");
-        let mut command = std::process::Command::new("powershell.exe");
-        command.args(["-NoProfile", "-STA", "-Command", &script]);
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .filter(|path| path.is_absolute()).context("未找到 Windows 系统目录")?;
+        let mut command = std::process::Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        command.args(["-NoLogo", "-NoProfile", "-STA", "-Command", &script]);
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let output = command.output().context("打开选择文件夹窗口失败")?;
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        anyhow::ensure!(output.status.success(), "Windows 选择文件夹窗口没有正常退出");
+        let path = std::str::from_utf8(&output.stdout).context("无法读取所选目录")?
+            .trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']).to_string();
+        anyhow::ensure!(path.is_empty() || (Path::new(&path).is_absolute() && Path::new(&path).is_dir()), "所选文件夹不可用");
         Ok((!path.is_empty()).then_some(path))
     }
     #[cfg(target_os = "linux")]
@@ -807,6 +812,17 @@ fn board_payload(dir: &Path) -> Value {
 /// 只读写本地任务文件，不依赖管理器是否在跑。
 pub fn bridge_route(payload: &Value) -> anyhow::Result<Value> {
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("list");
+    // #3795 原生「创建项目」的备用选择器。只收回系统对话框的结果，
+    // 不读写任务、项目、信任状态，也不接收调用方提供的初始路径。
+    if action == "pickLocalFolder" {
+        let fake = overrides().picked.clone();
+        let picked = match fake {
+            Some(picked) => picked,
+            None if cfg!(windows) => pick_folder(None)?,
+            None => bail!("备用项目选择器仅用于 Windows"),
+        };
+        return Ok(json!({ "status": "ok", "picked": picked }));
+    }
     let mut value = dispatch(action, payload)?;
     if let Some(object) = value.as_object_mut() {
         object.insert("status".into(), json!("ok"));

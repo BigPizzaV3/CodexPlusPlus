@@ -371,6 +371,24 @@ fn recent_projects_come_from_thread_working_dirs() {
 }
 
 #[test]
+fn local_project_picker_never_reads_or_updates_the_task_board() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let tasks = temp.path().join("unused");
+    set_tasks_dir_for_tests(Some(tasks.clone()));
+    for picked in [None, Some(r"D:\工作目录\示例".to_string())] {
+        set_picked_folder_for_tests(Some(picked.clone()));
+        let result = bridge_route(&json!({
+            "action":"pickLocalFolder", "id":1, "initial":"not-used", "picked":"not-used"
+        })).unwrap();
+        assert_eq!(result, json!({"status":"ok", "picked":picked}));
+        assert!(!tasks.exists());
+    }
+    set_picked_folder_for_tests(None);
+    set_tasks_dir_for_tests(None);
+}
+
+#[test]
 fn pick_project_writes_the_chosen_folder_and_cancel_changes_nothing() {
     let _lock = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();
