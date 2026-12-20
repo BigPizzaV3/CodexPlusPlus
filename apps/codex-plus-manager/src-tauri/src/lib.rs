@@ -553,6 +553,7 @@ pub fn run() {
             prompt_presets_commands::prompt_presets_request,
             request_inspect_commands::request_inspect_request,
             resource_import_commands::resource_import_request,
+            gateway_commands::gateway_request_policy_mode,
             gateway_commands::load_gateway,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,

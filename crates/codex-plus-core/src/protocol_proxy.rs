@@ -4963,8 +4963,10 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
+    // 网关在候选循环外层处理取消，避免把取消算成供应商失败并换 Key。
+    let gateway_attempt = forced.as_ref().is_some_and(|relay| relay.gateway_retry.is_some());
     // 拓展中间件加的请求头只在这一次请求里有效。
-    crate::extension_gateway::EXTENSION_HEADERS
+    let open = crate::extension_gateway::EXTENSION_HEADERS
         // 装箱：整条代理请求的 future 很大，debug 构建下内联在栈上会把常驻 helper 的线程栈撑爆。
         .scope(
             std::cell::RefCell::new(Vec::new()),
@@ -4974,8 +4976,15 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
                     body, settings, original_user_agent, request_path, beta_features, session_headers, live_request_id, forced,
                 )),
             ),
-        )
-        .await
+        );
+    // 直连在响应头、预读、退避阶段还没进入流式转发，也要能中断整个请求（#3667）。
+    tokio::select! {
+        biased;
+        _ = crate::request_log::wait_cancelled(live_request_id), if !gateway_attempt => {
+            anyhow::bail!("请求已在请求日志中手动取消");
+        }
+        result = open => result,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4995,39 +5004,88 @@ async fn open_responses_proxy_request_with_extensions(
     if let Some(session) = request_json.get("prompt_cache_key").and_then(Value::as_str) {
         crate::extension_gateway::set_request_session(session);
     }
-    if let Err(reason) = crate::extension_gateway::apply_request(&mut request_json, request_path).await {
-        // 拓展拒绝了这一步：不发给模型、也不进失败重试，直接回一个 Codex 能显示原因的错误。
-        return extension_rejected_response(&reason);
+    let limits = match crate::extension_gateway::apply_request_with_limits(&mut request_json, request_path).await {
+        Ok(limits) => limits,
+        Err(reason) => return extension_rejected_response(&reason),
+    };
+    Box::pin(open_with_request_limits(
+        request_json, settings, original_user_agent, request_path, beta_features,
+        session_headers, live_request_id, forced, limits,
+    )).await
+}
+
+// 用户设置里的 0 表示不限次数，拓展上限 0 必须关掉本次重试，不能直接写回次数。
+fn restrict_auto_retries(settings: &mut crate::settings::BackendSettings, remaining: Option<u32>) {
+    let Some(limit) = remaining else { return };
+    if limit == 0 {
+        settings.protocol_proxy_auto_retry = false;
+    } else if settings.protocol_proxy_auto_retry_max_attempts == 0
+        || settings.protocol_proxy_auto_retry_max_attempts > limit
+    {
+        settings.protocol_proxy_auto_retry_max_attempts = limit;
     }
-    let mut body = request_json.to_string();
-    let mut attempt = 0;
-    loop {
-        let mut response = Box::pin(open_responses_proxy_request_once(
-            &body,
-            settings.clone(),
-            original_user_agent,
-            request_path,
-            beta_features,
-            session_headers,
-            live_request_id,
-            forced.clone(),
-        ))
-        .await?;
-        if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
-            return Ok(response);
-        }
-        // 拓展说要重试就按它给的间隔重发，要降级就换模型重发；没有拓展声明 gateway.error 时直接返回，零开销。
-        match crate::extension_gateway::decide_retry(&mut response, request_path, attempt).await {
-            Some(decision) => {
-                attempt += 1;
-                if let Some(model) = decision.model {
-                    request_json["model"] = json!(model);
-                    body = request_json.to_string();
-                }
-                tokio::time::sleep(decision.delay).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_with_request_limits(
+    mut request_json: Value,
+    settings: crate::settings::BackendSettings,
+    original_user_agent: Option<&str>,
+    request_path: &str,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    live_request_id: Option<&str>,
+    forced: Option<ForcedRelay>,
+    limits: crate::extension_gateway::RequestLimits,
+) -> anyhow::Result<UpstreamProxyResponse> {
+    let mut remaining = limits.max_retries;
+    let open = async {
+        let _permit = match limits.enter().await {
+            Ok(permit) => permit,
+            Err(reason) => return extension_rejected_response(reason),
+        };
+        let mut body = request_json.to_string();
+        let mut attempt = 0;
+        loop {
+            let mut current = settings.clone();
+            restrict_auto_retries(&mut current, remaining);
+            let mut response = Box::pin(open_responses_proxy_request_once(
+                &body, current, original_user_agent, request_path, beta_features,
+                session_headers, live_request_id, forced.clone(),
+            )).await?;
+            // 请求避震和 gateway.error 共用拓展声明的上限，重试或降级时不重置。
+            if let Some(left) = remaining.as_mut()
+                && let Some(trace) = &response.request_trace
+            {
+                *left = left.saturating_sub(trace.auto_retries);
             }
-            None => return Ok(response),
+            if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT || remaining == Some(0) {
+                return Ok(response);
+            }
+            match crate::extension_gateway::decide_retry(&mut response, request_path, attempt).await {
+                Some(decision) => {
+                    attempt += 1;
+                    remaining = remaining.map(|left| left.saturating_sub(1));
+                    if let Some(model) = decision.model {
+                        request_json["model"] = json!(model);
+                        body = request_json.to_string();
+                    }
+                    tokio::time::sleep(decision.delay).await;
+                }
+                None => return Ok(response),
+            }
         }
+    };
+    // 截止时间包住整条重试链，不修改各阶段原有超时。到期按本地拒绝结束，
+    // 不能作为网络故障再进 gateway.error 或触发网关切换候选。
+    match limits.open_timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, open).await {
+            Ok(result) => result,
+            Err(_) => extension_rejected_response(&format!(
+                "网关拓展设置的请求等待上限已到（{} 毫秒），已停止等待上游响应", timeout.as_millis()
+            )),
+        },
+        None => open.await,
     }
 }
 
@@ -19240,6 +19298,129 @@ mod proxy_auto_retry_tests {
         assert!(stream_failure_is_retryable(Some("server_overloaded"), None));
         // 整段缓冲读到 EOF 没有终态：还没写给客户端，可以重发（#3563）。
         assert!(stream_failure_is_retryable(Some(STREAM_INCOMPLETE_CODE), None));
+    }
+
+    async fn accept_retry_fixture(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let len = String::from_utf8(head).unwrap().to_ascii_lowercase().lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .unwrap().trim().parse::<usize>().unwrap();
+        socket.read_exact(&mut vec![0; len]).await.unwrap();
+        socket
+    }
+
+    #[test]
+    fn request_policy_never_increases_existing_retry_limits() {
+        for (enabled, configured, limit, expected) in [
+            (false, 0, Some(5), None),
+            (true, 2, Some(20), Some(Some(2))),
+            (true, 0, Some(3), Some(Some(3))),
+            (true, 0, Some(0), None),
+            (true, 0, None, Some(None)),
+        ] {
+            let mut settings = enabled_settings();
+            settings.protocol_proxy_auto_retry = enabled;
+            settings.protocol_proxy_auto_retry_max_attempts = configured;
+            restrict_auto_retries(&mut settings, limit);
+            assert_eq!(ProxyAutoRetry::from_settings(&settings).map(|state| state.remaining), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn request_policy_limits_real_retries_and_stops_during_retry_after() {
+        use tokio::io::AsyncWriteExt;
+        use crate::extension_gateway::RequestLimits;
+        for (max_retries, timed, expected_hits) in [(0, false, 1), (1, false, 2), (1, true, 1)] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut settings = enabled_settings();
+            settings.protocol_proxy_auto_retry_max_attempts = 0;
+            settings.protocol_proxy_auto_retry_interval_seconds = 0;
+            settings.protocol_proxy_auto_retry_status_codes = vec![503];
+            let relay = crate::settings::RelayProfile {
+                id: format!("policy-{}", listener.local_addr().unwrap().port()),
+                relay_mode: crate::settings::RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                api_key: "fixture".to_string(),
+                ..Default::default()
+            };
+            let open = Box::pin(open_with_request_limits(
+                json!({"model":"gpt-6.1-sol","input":"hi","stream":true}),
+                settings, None, "/responses", None, ProxySessionHeaders::default(), None,
+                Some(ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None }),
+                RequestLimits {
+                    max_retries: Some(max_retries),
+                    open_timeout: timed.then_some(Duration::from_secs(1)),
+                    max_concurrent_opens: Some(1),
+                },
+            ));
+            let server = async {
+                for _ in 0..expected_hits {
+                    let mut socket = accept_retry_fixture(&listener).await;
+                    let delay = if timed { 30 } else { 0 };
+                    socket.write_all(format!("HTTP/1.1 503 Busy\r\nRetry-After: {delay}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+                }
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(open, server)
+            }).await.expect("不能继续等待或发出额外请求");
+            let response = response.unwrap();
+            if timed {
+                assert_eq!(response.status_code, 400);
+                let body: Value = serde_json::from_slice(&response.buffered_body.unwrap()).unwrap();
+                assert_eq!(body["error"]["code"], "extension_rejected");
+            } else {
+                assert_eq!(response.status_code, 503);
+                assert_eq!(response.request_trace.unwrap().attempts, expected_hits);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_retry_cancellation_interrupts_finite_and_unlimited_backoff() {
+        use tokio::io::AsyncWriteExt;
+        for attempts in [1, 0] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut settings = enabled_settings();
+            settings.protocol_proxy_auto_retry_max_attempts = attempts;
+            settings.protocol_proxy_auto_retry_status_codes = vec![503];
+            let log = crate::launcher::ProxyRequestLog::begin("POST", "/responses", None, None);
+            let id = &log.entry.id;
+            let relay = crate::settings::RelayProfile {
+                id: format!("cancel-{id}"),
+                relay_mode: crate::settings::RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                api_key: "fixture".to_string(),
+                ..Default::default()
+            };
+            let request = open_responses_proxy_request_for_relay(
+                r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+                settings,
+                ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None },
+                None, "/responses", ProxySessionHeaders::default(), Some(id),
+            );
+            let cancel = async {
+                let mut socket = accept_retry_fixture(&listener).await;
+                socket.write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+                while !crate::request_log::running_requests().iter().any(|entry| {
+                    &entry.id == id && entry.phase.as_deref() == Some("retrying")
+                }) {
+                    tokio::task::yield_now().await;
+                }
+                assert!(crate::request_log::cancel_live_request(id));
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request, cancel)
+            }).await.expect("取消应中断 30 秒的 Retry-After 等待");
+            let error = result.err().expect("取消后不能继续重发");
+            assert!(error.to_string().contains("手动取消"));
+        }
     }
 
     #[test]

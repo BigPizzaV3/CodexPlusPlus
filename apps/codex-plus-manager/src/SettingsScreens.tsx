@@ -1,4 +1,5 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
+import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
@@ -431,8 +432,57 @@ export function RequestRetrySettings({
             </div>
           </details>
         ) : null}
+        <GatewayRequestPolicyRow />
       </CxCard>
     </CxSection>
+  );
+}
+
+// 本机授权单独保存，普通设置草稿、导入和云同步不能代替风险确认。
+function GatewayRequestPolicyRow() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean>("gateway_request_policy_mode")
+      .then((value) => { if (active) setEnabled(value === true); })
+      .catch((reason) => { if (active) setError(stringifyError(reason)); });
+    return () => { active = false; };
+  }, []);
+
+  async function toggle() {
+    if (enabled === null || pending) return;
+    setPending(true);
+    try {
+      const next = !enabled;
+      if (next && !(await appConfirm(
+        t("当前和以后启用的所有网关请求拓展都能限制并发、缩短等待时间、减少或禁止重试。限制过严可能中断对话，上游仍可能计费。请只启用可信拓展。关闭后从下一次请求起恢复原设置。"),
+        { title: t("开启网关拓展开发者模式？"), confirmText: t("了解风险并开启"), danger: true },
+      ))) return;
+      const saved = await invoke<boolean>("gateway_request_policy_mode", { enabled: next, confirmed: next });
+      setEnabled(saved === true);
+      setError("");
+    } catch (reason) {
+      setError(stringifyError(reason));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <CxRow
+      title={t("网关拓展开发者模式")}
+      detail={error || t("允许网关请求拓展限制并发、缩短等待时间、减少重试。仅在本机生效，默认关闭。")}
+    >
+      <Switch
+        key={pending ? "confirming" : "ready"}
+        label={t("网关拓展开发者模式")}
+        disabled={enabled === null || pending}
+        on={enabled === true}
+        onToggle={() => void toggle()}
+      />
+    </CxRow>
   );
 }
 

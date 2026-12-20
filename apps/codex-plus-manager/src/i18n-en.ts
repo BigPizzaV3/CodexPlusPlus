@@ -5,6 +5,11 @@
 
 // Plain strings: t("中文") -> EN_PLAIN["中文"].
 export const EN_PLAIN: Record<string, string> = {
+  "网关拓展开发者模式": "Gateway extension developer mode",
+  "开启网关拓展开发者模式？": "Enable gateway extension developer mode?",
+  "了解风险并开启": "Accept risks and enable",
+  "允许网关请求拓展限制并发、缩短等待时间、减少重试。仅在本机生效，默认关闭。": "Let gateway request extensions limit concurrency, wait times and retries on this computer. Off by default.",
+  "当前和以后启用的所有网关请求拓展都能限制并发、缩短等待时间、减少或禁止重试。限制过严可能中断对话，上游仍可能计费。请只启用可信拓展。关闭后从下一次请求起恢复原设置。": "All current and future gateway request extensions can limit concurrency, shorten waits, and reduce or disable retries. Strict limits can interrupt a chat and the provider may still charge you. Enable only trusted extensions. Turning this off restores your settings starting with the next request.",
   "每次最多添加 500 条链接，文本总长度不超过 262144 个字符。": "Paste up to 500 links and 262,144 characters at a time.",
   "这些会话已在索引中。": "These conversations are already in the index.",
   "无法读取 ZIP。请选择 ChatGPT 原始导出包，或解压后分批读取对话 JSON。": "Could not read the ZIP. Select the original ChatGPT export or extract it and import the conversation JSON files in batches.",

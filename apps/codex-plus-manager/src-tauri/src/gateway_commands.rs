@@ -864,6 +864,23 @@ fn native_auth_restart_blocker(
     }
 }
 
+/// 仅管理器主窗口可操作。本机授权独立于网关配置和可导入的设置。
+#[tauri::command]
+pub fn gateway_request_policy_mode(
+    window: tauri::WebviewWindow,
+    enabled: Option<bool>,
+    confirmed: Option<bool>,
+) -> Result<bool, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("请在管理器主窗口设置网关拓展开发者模式".to_string());
+    }
+    if let Some(enabled) = enabled {
+        codex_plus_core::extension_gateway::set_request_policy_mode(enabled, confirmed == Some(true))
+            .map_err(|error| error.to_string())?;
+    }
+    codex_plus_core::extension_gateway::request_policy_mode().map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub fn get_native_auth_state() -> CommandResult<NativeAuthState> {
     match native_auth_state() {

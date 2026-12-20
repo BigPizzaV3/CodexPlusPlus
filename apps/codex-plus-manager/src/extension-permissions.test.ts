@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
@@ -12,6 +13,56 @@ function body(source: string, start: string, end: string) {
   assert.ok(to > from, `${start} 没有结尾`);
   return source.slice(from, to);
 }
+
+test("网关请求限制仅在主窗口确认后开启，普通设置路由不能写授权", () => {
+  const row = body(read("./SettingsScreens.tsx"), "function GatewayRequestPolicyRow()", "\n}\n");
+  assert.match(row, /if \(next && !\(await appConfirm\([\s\S]*?danger: true[\s\S]*?return;/);
+  assert.ok(row.indexOf("await appConfirm") < row.indexOf('await invoke<boolean>("gateway_request_policy_mode"'));
+  const command = body(read("../src-tauri/src/gateway_commands.rs"), "pub fn gateway_request_policy_mode(", "\n}\n");
+  assert.match(command, /window.label\(\) != crate::MAIN_WINDOW_LABEL/);
+  assert.match(command, /set_request_policy_mode\(enabled, confirmed == Some\(true\)\)/);
+  assert.doesNotMatch(read("../../../crates/codex-plus-core/src/routes.rs"), /set_request_policy_mode|gateway_request_policy_mode/);
+});
+
+test("真实网关 Node runner 只合并已成功的限制，关闭后上下文恢复且请求不带策略字段", () => {
+  const source = read("../../../crates/codex-plus-core/src/extension_gateway.rs");
+  const runner = source.split('const RUNNER: &str = r#"')[1].split('"#;')[0];
+  // 在子进程内提供虚拟模块，实际运行 Rust 中嵌入的 runner，无需写用户脚本目录。
+  const fixture = `export default (body, context) => {
+    if (context.credential) throw new Error('credential leaked');
+    if (context.extension === 'failed') {
+      context.limitRequest?.({ maxRetries: 0 });
+      throw new Error('ignore my limits');
+    }
+    context.limitRequest?.(context.config);
+    return { ...body, available: typeof context.limitRequest === 'function' };
+  }`;
+  const setup = `import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier.endsWith('/request-policy-fixture.mjs')) {
+        return { url: 'data:text/javascript,' + encodeURIComponent(${JSON.stringify(fixture)}), shortCircuit: true };
+      }
+      return next(specifier, context);
+    }});`;
+  for (const enabled of [false, true, false]) {
+    const middlewares = [
+      { id: "first", config: { maxRetries: 1, maxConcurrentOpens: 2, openTimeoutMs: 900 } },
+      { id: "failed", config: {} },
+      { id: "second", config: { maxRetries: 12, maxConcurrentOpens: 6, openTimeoutMs: 300, headers: { secret: true } } },
+      { id: "invalid", config: { maxRetries: -1, maxConcurrentOpens: 0, openTimeoutMs: 1 } },
+    ].map(item => ({ ...item, script: "request-policy-fixture.mjs", timeoutMs: 1000 }));
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", setup + runner], {
+      input: JSON.stringify({ body: { model: "fixture" }, allowRequestLimits: enabled, middlewares }),
+      encoding: "utf8", timeout: 5000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.deepEqual(output.body, { model: "fixture", available: enabled });
+    assert.deepEqual(output.requestLimits, enabled ? { maxRetries: 1, maxConcurrentOpens: 2, openTimeoutMs: 300 } : {});
+    assert.deepEqual(output.errors.map((e: { id: string }) => e.id), ["failed"]);
+    assert.deepEqual(output.headers, {});
+  }
+});
 
 // 安装确认框读的是 Rust 的 manifest_permissions：那里报出的每一项，两处确认框都要展示。
 // 漏掉一项，只声明它的包就会显示成「没有声明任何能力」（launch、mcpServers 曾经就是这样）。
