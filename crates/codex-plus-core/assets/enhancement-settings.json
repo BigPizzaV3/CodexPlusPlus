@@ -43,7 +43,7 @@
       "managerTab": "general",
       "titleEn": "Appearance and reading",
       "descriptionEn": "Interface language, conversation width, answer folding, themes and instance badge.",
-      "descriptionTw": "介面語言、對話寬度、回答摺疊、主題與多開標識。"
+      "descriptionTw": "介面語言、對話寬度、回答摺疊、主題與多重啟動標識。"
     },
     {
       "id": "pet",
@@ -172,7 +172,7 @@
       "restart": true,
       "titleEn": "Native composer predictions (experimental)",
       "descriptionEn": "Experimental, off by default. Shows a gray next-message prediction in the native Codex composer; press Tab to accept it as an editable draft. It is never sent automatically. Only applies to local conversations using an API key or custom provider; every finished turn makes one extra request to the current provider and consumes its quota. ChatGPT sign-in and remote, SSH or cloud conversations are unchanged. Restart Codex to apply.",
-      "descriptionTw": "實驗功能，預設關閉。在 Codex 原生輸入框顯示下一句灰字預測，按 Tab 接受為可編輯草稿，不會自動傳送。僅對使用 API Key / 自定義供應商的本機對話生效；每個回合結束都會用當前供應商額外請求一次，消耗該供應商額度。ChatGPT 登入與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
+      "descriptionTw": "實驗功能，預設關閉。在 Codex 原生輸入框顯示下一句灰字預測，按 Tab 接受為可編輯草稿，不會自動傳送。僅對使用 API Key / 自訂供應商的本機對話生效；每個回合結束都會用當前供應商額外請求一次，消耗該供應商額度。ChatGPT 登入與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
     },
     {
       "key": "codexAppThirdPartyReasoningCollapse",
@@ -186,7 +186,7 @@
       ],
       "titleEn": "Collapse third-party model work after the answer",
       "descriptionEn": "Marks third-party model replies as final answer or progress, so reasoning and command steps collapse after the answer like official models. Only applies to requests through the Codex++ local proxy or gateway; turn off if an upstream rejects the marker.",
-      "descriptionTw": "給第三方模型的回覆補上「最終回答 / 過程」標記，回答完後像官方模型一樣把推理和命令過程收起來。只對經過 Codex++ 本地代理或閘道器的請求生效；個別上游不接受這個標記時請關閉。"
+      "descriptionTw": "給第三方模型的回覆補上「最終回答 / 過程」標記，回答完後像官方模型一樣把推理和命令過程收起來。只對經過 Codex++ 本機代理或閘道器的請求生效；個別上游不接受這個標記時請關閉。"
     },
     {
       "key": "codexAppOfflineAutoReview",
@@ -229,7 +229,7 @@
       ],
       "titleEn": "Use reported usage for compaction (experimental)",
       "descriptionEn": "Only applies to Codex App and CLI requests already routed through the local proxy. Uses reported usage for compaction without changing usage or enabling the proxy. Switch changes take effect after the next response; older conversations may still compact from the original estimate before their first response.",
-      "descriptionTw": "僅對 Codex App 和 CLI 中已經經過本地代理的請求生效，按上報用量判斷壓縮，不改 usage，也不自動啟用代理。開關變更在下一次響應後生效；舊會話首次響應前仍可能按原估算觸發壓縮。"
+      "descriptionTw": "僅對 Codex App 和 CLI 中已經經過本機代理的請求生效，按上報用量判斷壓縮，不改 usage，也不自動啟用代理。開關變更在下一次響應後生效；舊會話首次響應前仍可能按原估算觸發壓縮。"
     },
     {
       "key": "codexAppSessionDelete",
@@ -271,7 +271,7 @@
       ],
       "titleEn": "Save side chats",
       "descriptionEn": "Show Save on local side chat tabs. Once the reply finishes, save as a normal conversation including the parent history at the fork. Enable before creating a side chat.",
-      "descriptionTw": "在本地 Side Chat 標籤頁顯示「儲存」。回覆結束後可儲存為普通會話，包含建立旁支時的主歷史。建議開啟後新建旁支。"
+      "descriptionTw": "在本機 Side Chat 標籤頁顯示「儲存」。回覆結束後可儲存為普通會話，包含建立旁支時的主歷史。建議開啟後新建旁支。"
     },
     {
       "key": "codexAppTurnRewind",
@@ -285,7 +285,7 @@
       ],
       "titleEn": "Turn rewind (experimental)",
       "descriptionEn": "Undo recoverable operations from a reply and later turns, then truncate history only after the AI reports full completion. Local chats only; recovery records stay on this device. This is not a system snapshot.",
-      "descriptionTw": "在回答選單中撤銷本輪及後續輪次的可恢復操作，AI 報告全部完成後才截斷會話。僅支援本地聊天；恢復記錄儲存在本機，不是系統快照。"
+      "descriptionTw": "在回答選單中撤銷本輪及後續輪次的可恢復操作，AI 報告全部完成後才截斷會話。僅支援本機聊天；恢復記錄儲存在本機，不是系統快照。"
     },
     {
       "key": "codexAppDisableWorkView",
@@ -549,7 +549,7 @@
       ],
       "titleEn": "Keep local projects without the official login",
       "descriptionEn": "After signing in to ChatGPT and then switching to an API key, the local service or an aggregate provider, Codex clears the project list on every launch. When on, Codex++ carries the most recent account's projects into the current mode before launch and hands them back when you return to the official login; a backup is written first. Takes effect after restarting Codex.",
-      "descriptionTw": "登入過 ChatGPT 後改用 API Key、本地服務或聚合供應商，Codex 每次啟動都會清空專案列表。開啟後由 Codex++ 啟動前把最近使用賬號的專案帶到當前模式，切回官方登入時歸還該賬號；寫入前自動備份。重新啟動 Codex 後生效。"
+      "descriptionTw": "登入過 ChatGPT 後改用 API Key、本機服務或聚合供應商，Codex 每次啟動都會清空專案列表。開啟後由 Codex++ 啟動前把最近使用賬號的專案帶到當前模式，切回官方登入時歸還該賬號；寫入前自動備份。重新啟動 Codex 後生效。"
     },
     {
       "key": "codexAppActivityOverlayRight",
@@ -759,7 +759,7 @@
       "setting": "codexAppDreamSkinEnabled",
       "titleEn": "Skin theme",
       "descriptionEn": "Skins and wallpapers for the Codex window",
-      "descriptionTw": "Codex 視窗的皮膚與桌布"
+      "descriptionTw": "Codex 視窗的主題與桌布"
     },
     {
       "id": "instance-identity",
@@ -768,7 +768,7 @@
       "group": "appearance",
       "titleEn": "Instance identity badge",
       "descriptionEn": "Shows the instance name at the top of extra Codex instances (written with the public extension API)",
-      "descriptionTw": "多開例項頂部顯示例項名（用公開擴充套件介面寫成）"
+      "descriptionTw": "多重啟動例項頂部顯示例項名（用公開擴充套件介面寫成）"
     },
     {
       "id": "weixin-desktop-sync",
