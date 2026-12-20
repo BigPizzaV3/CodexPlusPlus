@@ -13,7 +13,11 @@ function harness(overview: Record<string, unknown>) {
   const pending: Array<() => void> = [];
   let hold = false;
   let current = { status: "ok", message: "", enabled: true, paused: false, themes: [], ...overview } as Record<string, unknown>;
+  let answer: { value: string } | null = null;
   const respond = (payload: Record<string, unknown>) => {
+    if (payload.action === "installSample" || payload.action === "uninstallSample") {
+      current = { ...current, sampleInstalled: payload.action === "installSample" };
+    }
     if (payload.action === "transparency") {
       current = { ...current, userTransparency: payload.value ?? undefined };
     }
@@ -39,7 +43,7 @@ function harness(overview: Record<string, unknown>) {
     CSS: { escape: (value: string) => value },
     FileReader: class {},
     codexPlusDreamSkinPlatform: "macos",
-    codexPlusAsk: async () => null,
+    codexPlusAsk: async () => answer,
     escapeHtml: (value: unknown) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;"),
     postJson: (path: string, payload: Record<string, unknown>) => {
       requests.push({ path, payload });
@@ -54,6 +58,7 @@ function harness(overview: Record<string, unknown>) {
     root,
     requests,
     api,
+    answer: (value: string | null) => { answer = value ? { value } : null; },
     transparencyRequests: () => requests.filter((request) => request.payload.action === "transparency").map((request) => request.payload.value),
     hold: (value: boolean) => { hold = value; },
     release: () => { while (pending.length) pending.shift()!(); },
@@ -135,4 +140,33 @@ test("skin page disables transparency when the active theme engine ignores it", 
   assert.match(env.root.innerHTML, /<input type="range"[^>]*disabled>/);
   assert.match(env.root.innerHTML, /不支持调节壁纸透出/);
   assert.doesNotMatch(env.root.innerHTML, /data-skin-action="transparency-follow"/);
+});
+
+test("旧版壁纸不自动安装，取消、非用户点击和过期确认均不得改变资源", async () => {
+  const env = harness({ enabled: false, sampleInstalled: false });
+  env.api.render({ container: env.root });
+  await settle();
+  const target = Object.assign(new env.Element(), {
+    closest: (selector: string) => selector === "[data-skin-action]" ? { dataset: { skinAction: "sample" } } : null,
+  });
+  const click = async (isTrusted = true) => {
+    await env.root.listeners.click({ target, isTrusted });
+    await settle();
+  };
+  const changes = () => env.requests.filter(r => String(r.payload.action).endsWith("Sample")).map(r => ({ ...r.payload }));
+  assert.match(env.root.innerHTML, /旧版示例壁纸/);
+  await click();
+  env.answer("installSample");
+  await click(false);
+  assert.deepEqual(changes(), []);
+  await click();
+  assert.deepEqual(changes(), [{ action: "installSample", confirmed: true }]);
+  assert.match(env.root.innerHTML, /已安装人物壁纸/);
+  assert.match(env.root.innerHTML, /aria-checked="false"/);
+  await click();
+  assert.equal(changes().length, 1);
+  env.answer("uninstallSample");
+  await click();
+  assert.deepEqual(changes()[1], { action: "uninstallSample", confirmed: true });
+  assert.match(env.root.innerHTML, /未安装。也可以使用自己的图片或视频。/);
 });

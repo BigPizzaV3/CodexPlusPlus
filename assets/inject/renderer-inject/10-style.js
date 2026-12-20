@@ -2343,6 +2343,7 @@
       .codex-plus-skin-toolbar-actions, .codex-plus-skin-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .codex-plus-skin-inline { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 10px; flex-shrink: 0; white-space: nowrap; }
       .codex-plus-skin .codex-plus-action-button { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-skin .codex-plus-row .codex-plus-action-button { padding: 0 8px; }
       .codex-plus-skin .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); border-color: transparent; }
       .codex-plus-skin .codex-plus-action-button[data-danger="true"]:not(:disabled) { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-skin .codex-plus-action-button:disabled { opacity: .5; cursor: default; }

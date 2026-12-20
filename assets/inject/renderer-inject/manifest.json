@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3183
+      "lines": 3195
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3328
+      "lines": 3340
     },
     {
       "name": "01-registry.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4340
+      "lines": 4341
     },
     {
       "name": "20-menu.js",
@@ -278,7 +278,7 @@
     {
       "name": "96-dream-skin-page.js",
       "description": "Codex++ 设置页的「皮肤」分区：主题库、社区、市场、编辑与恢复",
-      "lines": 743
+      "lines": 767
     },
     {
       "name": "96-builtin-extensions.js",

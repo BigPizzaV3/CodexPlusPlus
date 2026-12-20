@@ -81,10 +81,13 @@
   /** 预览图逐个取（有的主题图很大，不并发）；取到就地换进卡片，不重绘整页。 */
   async function codexPlusSkinLoadPreviews() {
     const state = codexPlusSkinState;
+    const previews = state.previews;
     for (const theme of state.data?.themes || []) {
-      if (!theme.hasPreview || theme.key in state.previews) continue;
+      if (!(theme.hasPreview || (theme.builtin && state.data?.sampleInstalled)) || theme.key in previews) continue;
       state.previews[theme.key] = "";
       const result = await codexPlusSkinRequest("preview", { key: theme.key });
+      // 卸载、换图或关闭页面后，不允许迟到的旧预览重新展示。
+      if (previews !== state.previews || !state.root?.isConnected) return;
       const safeUrl = codexPlusSkinSafePreviewUrl(result?.url);
       state.previews[theme.key] = safeUrl;
       if (!safeUrl) continue;
@@ -349,6 +352,25 @@
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
   }
 
+  async function codexPlusSkinChangeSample() {
+    const state = codexPlusSkinState;
+    const installed = state.data?.sampleInstalled === true;
+    const action = installed ? "uninstallSample" : "installSample";
+    const answer = await codexPlusAsk({
+      title: installed ? "卸载旧版示例壁纸" : "安装旧版示例壁纸",
+      message: installed
+        ? "移除旧版人物壁纸，保留自定义主题及图片。"
+        : "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。",
+      options: [{ value: action, label: installed ? "卸载" : "安装" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    const result = await codexPlusSkinRun("sample", action, { confirmed: true }, { reloadPreviews: true });
+    if (result?.savedForNextLaunch) {
+      state.pendingRestart = true;
+      codexPlusSkinRender();
+    }
+  }
+
   async function codexPlusSkinCheck() {
     const state = codexPlusSkinState;
     state.busy = "status";
@@ -397,7 +419,7 @@
       const using = theme.active && enabled;
       const badges = [
         using ? '<span class="codex-plus-skin-badge" data-tone="active">使用中</span>' : theme.active ? '<span class="codex-plus-skin-badge">当前主题</span>' : "",
-        theme.builtin ? '<span class="codex-plus-skin-badge">内置</span>' : "",
+        theme.builtin ? '<span class="codex-plus-skin-badge">模板</span>' : "",
         theme.kind === "activeUnsaved" ? '<span class="codex-plus-skin-badge" data-tone="warn">未存进主题库</span>' : "",
         theme.modified ? '<span class="codex-plus-skin-badge" data-tone="warn">已修改</span>' : "",
       ].join("");
@@ -576,6 +598,7 @@
         ${codexPlusSkinRow("启用皮肤", stateText, `<button type="button" class="codex-plus-toggle" role="switch" aria-label="启用皮肤" aria-checked="${String(enabled)}" data-enabled="${String(enabled)}" data-pending="${String(Boolean(state.busy))}" data-skin-action="toggle" ${state.busy ? "disabled" : ""}><span></span></button>`)}
         ${codexPlusSkinTransparencyRow()}
         ${codexPlusSkinWallpaperAdjustRows()}
+        ${codexPlusSkinRow("旧版示例壁纸", data.sampleInstalled ? "已安装人物壁纸，可单独卸载。" : "未安装。也可以使用自己的图片或视频。", codexPlusSkinButton("sample", data.sampleInstalled ? "卸载" : "安装", "", "sample"))}
         ${codexPlusSkinRow("恢复 Codex 原始外观", "关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响。", codexPlusSkinButton("restore", "恢复", "", "restore"))}
         ${codexPlusSkinRow("检查运行状态", checks, codexPlusSkinButton("check", "检查", "", "status"))}
       </div>
@@ -691,6 +714,7 @@
         return active ? codexPlusSkinActivate(active.key) : undefined;
       }
       case "restore": return codexPlusSkinRestore();
+      case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();
       case "transparency-follow": return codexPlusSkinSetTransparency(null);
       case "wallpaper-adjust-reset":

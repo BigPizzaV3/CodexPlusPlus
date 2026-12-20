@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use crate::dream_skin_library::{DreamSkinThemeDraft, DreamSkinThemeSummary};
 use crate::settings::DreamSkinThemeConfig;
 
+pub mod sample;
+
 pub const DEFAULT_MARKET_INDEX_URL: &str =
     "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlus-Themes/main/index.json";
 pub const DEFAULT_MARKET_RAW_BASE_URL: &str =

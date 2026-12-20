@@ -231,7 +231,7 @@ pub fn list_dream_skin_themes(
         {
             let entry = entry?;
             if let Some(summary) =
-                read_theme_summary(&entry.path(), &active_config, &active_image_path)
+                read_theme_summary(state_dir, &entry.path(), &active_config, &active_image_path)
             {
                 themes.push(summary);
             }
@@ -269,6 +269,7 @@ pub fn list_dream_skin_themes(
 }
 
 fn read_theme_summary(
+    state_dir: &Path,
     directory: &Path,
     active_config: &DreamSkinThemeConfig,
     active_image_path: &str,
@@ -297,7 +298,7 @@ fn read_theme_summary(
     let image_path = find_theme_image(directory)?;
     let active = config.id == active_config.id;
     let modified = active
-        && (config != *active_config || !image_matches_active(&image_path, active_image_path));
+        && (config != *active_config || !image_matches_active(state_dir, &image_path, active_image_path));
     Some(DreamSkinThemeSummary {
         key: format!("stored:{id}"),
         id: config.id,
@@ -418,8 +419,9 @@ pub fn save_dream_skin_theme(
 
     let staged = (|| -> anyhow::Result<()> {
         if draft.image_path.trim().is_empty() {
-            let (_, bytes) = crate::assets::dream_skin_default_image();
-            crate::settings::atomic_write(&staging.join("image.png"), bytes)?;
+            let (mime, bytes) = crate::assets::dream_skin_default_image_at(state_dir);
+            let filename = if mime == "image/jpeg" { "image.jpg" } else { "image.png" };
+            crate::settings::atomic_write(&staging.join(filename), &bytes)?;
         } else {
             crate::dream_skin::prepare_dream_skin_image_for_directory(
                 Path::new(draft.image_path.trim()),
@@ -846,12 +848,12 @@ fn summary_from_draft(
     }
 }
 
-fn image_matches_active(stored: &Path, active_path: &str) -> bool {
+fn image_matches_active(state_dir: &Path, stored: &Path, active_path: &str) -> bool {
     let Ok(stored_bytes) = std::fs::read(stored) else {
         return false;
     };
     if active_path.trim().is_empty() {
-        return stored_bytes == crate::assets::dream_skin_default_image().1;
+        return stored_bytes == crate::assets::dream_skin_default_image_at(state_dir).1;
     }
     std::fs::read(active_path).is_ok_and(|active_bytes| active_bytes == stored_bytes)
 }

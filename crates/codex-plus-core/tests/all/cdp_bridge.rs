@@ -1027,18 +1027,15 @@ fn dream_skin_style_presets_select_their_original_target_engines() {
 }
 
 #[test]
-fn dream_skin_bundles_a_real_default_image() {
+fn dream_skin_default_is_a_transparent_pixel_without_bundled_portraits() {
+    let _guard = super::common::global_state_lock();
     let (content_type, image) = assets::dream_skin_default_image();
-
-    if cfg!(windows) {
-        assert_eq!(content_type, "image/jpeg");
-        assert!(image.len() > 600_000);
-        assert_eq!(&image[..3], b"\xFF\xD8\xFF");
-    } else {
-        assert_eq!(content_type, "image/png");
-        assert!(image.len() > 1_000_000);
-        assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
-    }
+    assert_eq!(content_type, "image/png");
+    assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(image.len(), 68);
+    let source = include_str!("../../src/assets.rs");
+    assert!(!source.contains("dream-reference.jpg"));
+    assert!(!source.contains("portal-hero.png"));
 }
 
 #[test]

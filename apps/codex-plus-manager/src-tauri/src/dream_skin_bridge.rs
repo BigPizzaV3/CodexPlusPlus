@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use codex_plus_core::dream_skin_market::sample;
 use codex_plus_core::dream_skin_library::{DreamSkinThemeDraft, DreamSkinThemeKind, DreamSkinThemeLibrary};
 use codex_plus_core::settings::{DreamSkinThemeConfig, SettingsStore};
 use codex_plus_core::status::StatusStore;
@@ -45,6 +46,10 @@ pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
             let (debug_port, helper_port) = launch_ports();
             let result = commands::restore_dream_skin(runtime_request(debug_port, helper_port)).await;
             with_overview(serde_json::to_value(result)?)
+        }
+        "installSample" | "uninstallSample" => {
+            anyhow::ensure!(payload.get("confirmed").and_then(Value::as_bool) == Some(true), "请先确认壁纸操作");
+            change_sample(action == "installSample").await?
         }
         "transparency" => set_transparency(payload.get("value")).await?,
         "wallpaperAdjust" => set_wallpaper_adjust(&payload).await?,
@@ -152,6 +157,41 @@ fn library_themes(library: &DreamSkinThemeLibrary) -> Value {
     )
 }
 
+async fn change_sample(install: bool) -> anyhow::Result<Value> {
+    let directory = codex_plus_core::paths::default_app_state_dir();
+    let result = if install {
+        sample::install(&directory).await
+    } else {
+        sample::uninstall(&directory)
+    };
+    if result.is_err() {
+        let message = if install {
+            "安装失败，请检查 GitHub 连接及示例文件。"
+        } else {
+            "无法确认示例壁纸文件，已保留原文件。"
+        };
+        return Ok(with_overview(json!({ "status": "failed", "message": message })));
+    }
+    // 不改用户的主题、皮肤开关或自定义图片。只有正在用默认背景时才需要推送。
+    let settings = SettingsStore::default().load()?;
+    if settings.enhancements_enabled
+        && settings.codex_app_dream_skin_enabled
+        && !settings.codex_app_dream_skin_paused
+        && settings.codex_app_dream_skin_image_path.trim().is_empty()
+    {
+        let (debug_port, helper_port) = launch_ports();
+        if codex_plus_core::dream_skin_runtime::apply_dream_skin_live(debug_port, helper_port)
+            .await.is_err()
+        {
+            return Ok(with_overview(json!({
+                "status": "pending_restart", "message": "已保存，重启 Codex 后生效。",
+                "savedForNextLaunch": true,
+            })));
+        }
+    }
+    Ok(with_overview(json!({ "status": "ok", "message": "" })))
+}
+
 fn overview() -> Value {
     let settings = SettingsStore::default().load().unwrap_or_default();
     let (themes, message) = match current_library() {
@@ -164,6 +204,7 @@ fn overview() -> Value {
         "enabled": settings.codex_app_dream_skin_enabled,
         "paused": settings.codex_app_dream_skin_paused,
         "enhancementsEnabled": settings.enhancements_enabled,
+        "sampleInstalled": sample::installed(&codex_plus_core::paths::default_app_state_dir()).is_some(),
         "activeName": settings.codex_app_dream_skin_theme_config.name,
         "userTransparency": settings.codex_app_dream_skin_user_transparency,
         "wallpaperAdjust": {
@@ -182,7 +223,7 @@ fn overview() -> Value {
 fn with_overview(mut value: Value) -> Value {
     let fresh = overview();
     if let (Some(target), Some(source)) = (value.as_object_mut(), fresh.as_object()) {
-        for key in ["enabled", "paused", "enhancementsEnabled", "activeName", "userTransparency", "wallpaperAdjust", "transparencySupported", "themes"] {
+        for key in ["enabled", "paused", "enhancementsEnabled", "activeName", "sampleInstalled", "userTransparency", "wallpaperAdjust", "transparencySupported", "themes"] {
             target.insert(key.to_string(), source[key].clone());
         }
     }
@@ -200,6 +241,12 @@ fn preview(key: &str) -> Value {
     let Some(theme) = library.themes.iter().find(|theme| theme.key == key) else {
         return json!({ "status": "failed", "message": "主题不存在" });
     };
+    if theme.builtin {
+        let url = sample::installed(&codex_plus_core::paths::default_app_state_dir())
+            .map(|(mime, bytes)| format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+            .unwrap_or_default();
+        return json!({ "status": "ok", "key": key, "url": url });
+    }
     match image_data_url(Path::new(theme.preview_path.trim())) {
         Some(url) => json!({ "status": "ok", "key": key, "url": url }),
         None => json!({ "status": "ok", "key": key, "url": "" }),
@@ -444,6 +491,18 @@ mod tests {
 
     fn media(name: &str, bytes: &[u8]) -> Value {
         json!({ "media": { "name": name, "data": base64::engine::general_purpose::STANDARD.encode(bytes) } })
+    }
+
+    #[test]
+    fn sample_change_requires_explicit_confirmation() {
+        for action in ["installSample", "uninstallSample"] {
+            for confirmed in [Value::Null, json!("true"), json!(false)] {
+                let result = tauri::async_runtime::block_on(bridge_request(json!({
+                    "action": action, "confirmed": confirmed,
+                })));
+                assert!(result.unwrap_err().to_string().contains("请先确认"));
+            }
+        }
     }
 
     #[test]

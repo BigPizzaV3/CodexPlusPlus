@@ -945,10 +945,6 @@ impl Default for DreamSkinThemeConfig {
         let mut extra_fields = Map::new();
         #[cfg(windows)]
         {
-            extra_fields.insert(
-                "image".to_string(),
-                Value::String("dream-reference.jpg".to_string()),
-            );
             extra_fields.insert("appearance".to_string(), Value::String("auto".to_string()));
             extra_fields.insert(
                 "art".to_string(),
@@ -962,10 +958,6 @@ impl Default for DreamSkinThemeConfig {
         }
         #[cfg(not(windows))]
         {
-            extra_fields.insert(
-                "image".to_string(),
-                Value::String("portal-hero.png".to_string()),
-            );
             extra_fields.insert(
                 "promoTitle".to_string(),
                 Value::String("感谢 Passion8 赞助".to_string()),
@@ -2580,22 +2572,10 @@ fn default_dream_skin_schema_version() -> u8 {
     1
 }
 
-#[cfg(windows)]
 fn default_dream_skin_id() -> String {
-    "preset-arina-hashimoto".to_string()
+    "dream-neutral".to_string()
 }
 
-#[cfg(not(windows))]
-fn default_dream_skin_id() -> String {
-    "custom-1784123441349".to_string()
-}
-
-#[cfg(windows)]
-fn default_dream_skin_name() -> String {
-    "桥本有菜".to_string()
-}
-
-#[cfg(not(windows))]
 fn default_dream_skin_name() -> String {
     "Dream Skin".to_string()
 }

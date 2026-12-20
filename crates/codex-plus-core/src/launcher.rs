@@ -2939,7 +2939,7 @@ fn dream_skin_image_response() -> (String, Vec<u8>, String, &'static str) {
         let (content_type, image) = crate::assets::dream_skin_default_image();
         return (
             "200 OK".to_string(),
-            image.to_vec(),
+            image,
             content_type.to_string(),
             "helper.dream_skin_default_image_ok",
         );

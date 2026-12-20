@@ -1316,6 +1316,7 @@
     "介绍": "Description",
     "仍然开启": "Enable Anyway",
     "仍然打开": "Enable Anyway",
+    "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。": "Download and verify the classic portrait wallpaper from GitHub. This will not turn on skins. If the default theme is active, it will use this wallpaper.",
     "从上游获取模型": "Fetch models from upstream",
     "从共享供应商删除": "Remove from Shared Providers",
     "从共享供应商删除供应商": "Remove provider from Shared Providers",
@@ -1601,6 +1602,8 @@
     "卡住": "Blocked",
     "危险操作": "Danger zone",
     "卸载": "Uninstall",
+    "卸载中…": "Uninstalling…",
+    "卸载旧版示例壁纸": "Uninstall classic sample wallpaper",
     "历史轮次补全": "History turn recovery",
     "历史轮次补载": "History Turn Recovery",
     "历史轮次补载（实验）": "Historical turn recovery (experimental)",
@@ -1864,7 +1867,10 @@
     "守护进程自动更新": "Daemon Auto-Update",
     "安全图片解码器": "Safe Image Decoder",
     "安装": "Install",
+    "安装中…": "Installing…",
     "安装失败": "Installation failed",
+    "安装失败，请检查 GitHub 连接及示例文件。": "Installation failed. Check the GitHub connection and sample file.",
+    "安装旧版示例壁纸": "Install classic sample wallpaper",
     "完全兼容": "Compatible",
     "完全控制": "Full control",
     "完全访问": "Full access",
@@ -1979,6 +1985,7 @@
     "已保存的 Key 只显示首尾几位；选中哪一把，保存后 Codex 就用哪一把。": "Saved keys show only the first and last few characters; whichever key is selected will be used by Codex after saving.",
     "已保存，新建本地项目会使用此目录。": "Saved. New local projects will use this directory.",
     "已保存，留空保留": "Saved. Leave blank to keep it.",
+    "已保存，重启 Codex 后生效。": "Saved. Restart Codex to apply the change.",
     "已信任": "Trusted",
     "已修改": "Modified",
     "已停止": "Stopped",
@@ -2005,6 +2012,7 @@
     "已复制识别结果": "Transcript copied",
     "已复制输出": "Output copied",
     "已安装": "Installed",
+    "已安装人物壁纸，可单独卸载。": "The portrait wallpaper is installed. You can uninstall it separately.",
     "已安装（停用）": "Installed (Disabled)",
     "已导入": "Imported",
     "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Reset virtual account Available Reasoning Efforts to defaults and verified (reload Codex if new chats in this window do not update immediately).",
@@ -2399,6 +2407,7 @@
     "无法核对服务端会话历史，原对话保留。": "Unable to verify server conversation history; original conversation kept.",
     "无法确定会话主机归属，未删除": "Unable to determine session host ownership; not deleted.",
     "无法确定会话主机归属，请使用 Codex 原生会话管理": "Unable to determine the host for this conversation. Please use native Codex session management",
+    "无法确认示例壁纸文件，已保留原文件。": "Could not verify the sample wallpaper. The original file was kept.",
     "无法结束录音，请重录": "Unable to stop recording. Please record again",
     "无法获取此聊天的原生回退接口，未执行回退。请确认通过最新 Codex++ 测试版启动客户端。": "Unable to access the native rollback API for this chat; rollback skipped. Make sure the client was launched via the latest Codex++ beta.",
     "无法获取还原预览": "Unable to load restore preview",
@@ -2418,6 +2427,7 @@
     "旧供应商会话尚未卸载，请稍后重试": "The previous provider session has not unloaded yet. Please try again shortly.",
     "旧版 Landlock": "Legacy Landlock",
     "旧版报告未记录时间": "Timestamp unavailable in this older report",
+    "旧版示例壁纸": "Classic sample wallpaper",
     "时间": "Time",
     "时间每轮都变，去掉后提示前缀更稳定，更容易命中缓存": "Time changes every turn; removing it stabilizes the prompt prefix for better cache hits",
     "星数": "Stars",
@@ -2497,6 +2507,7 @@
     "未声明敏感后台或网关权限": "No sensitive background or gateway permissions declared",
     "未存进主题库": "Not in theme library",
     "未安装": "Not installed",
+    "未安装。也可以使用自己的图片或视频。": "Not installed. You can also use your own image or video.",
     "未应用旧版兼容补丁：当前运行时版本不匹配": "Legacy compatibility patch not applied: runtime version mismatch",
     "未开始": "Not started",
     "未打开": "Closed",
@@ -2864,6 +2875,7 @@
     "移除": "Remove",
     "移除 dsh 插件": "Remove dsh plugin",
     "移除后这台设备立刻无法访问，要再用需重新配对。": "The device loses access immediately and must pair again to reconnect.",
+    "移除旧版人物壁纸，保留自定义主题及图片。": "Remove the classic portrait wallpaper and keep your custom themes and images.",
     "移除空分组": "Remove empty group",
     "移除账号？": "Remove account?",
     "移除这个模型": "Remove this model",
@@ -4641,6 +4653,7 @@
     "介绍": "介紹",
     "仍然开启": "仍然開啟",
     "仍然打开": "仍然開啟",
+    "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。": "從 GitHub 下載並驗證舊版人物桌布。安裝不會自動開啟佈景主題，已啟用的預設主題會使用這張桌布。",
     "从「{0}」删除这把 Key？": "從「{0}」刪除這把 Key？",
     "从「{0}」移除账号「{1}」。": "從「{0}」移除帳號「{1}」。",
     "从上游获取模型": "從上游獲取模型",
@@ -4962,6 +4975,8 @@
     "卡住": "卡住",
     "危险操作": "危險操作",
     "卸载": "解除安裝",
+    "卸载中…": "正在解除安裝…",
+    "卸载旧版示例壁纸": "解除安裝舊版範例桌布",
     "历史游标与当前会话不匹配": "歷史游標與當前會話不匹配",
     "历史轮次补全": "歷史輪次補全",
     "历史轮次补载": "歷史輪次補載",
@@ -5246,7 +5261,10 @@
     "安装 {0} 失败：{1}": "安裝 {0} 失敗：{1}",
     "安装 {2}": "安裝 {2}",
     "安装 {3}": "安裝 {3}",
+    "安装中…": "安裝中…",
     "安装失败": "安裝失敗",
+    "安装失败，请检查 GitHub 连接及示例文件。": "安裝失敗，請檢查 GitHub 連線及範例檔案。",
+    "安装旧版示例壁纸": "安裝舊版範例桌布",
     "完全兼容": "完全相容",
     "完全控制": "完全控制",
     "完全访问": "完全存取",
@@ -5380,6 +5398,7 @@
     "已保存的 Key 只显示首尾几位；选中哪一把，保存后 Codex 就用哪一把。": "已儲存的 Key 只顯示首尾幾位；選中哪一把，儲存後 Codex 就用哪一把。",
     "已保存，新建本地项目会使用此目录。": "已儲存，新建本機專案會使用此目錄。",
     "已保存，留空保留": "已儲存，留空保留",
+    "已保存，重启 Codex 后生效。": "已儲存，重新啟動 Codex 後生效。",
     "已信任": "已信任",
     "已修改": "已修改",
     "已停止": "已停止",
@@ -5413,6 +5432,7 @@
     "已复制识别结果": "已複製識別結果",
     "已复制输出": "已複製輸出",
     "已安装": "已安裝",
+    "已安装人物壁纸，可单独卸载。": "已安裝人物桌布，可單獨解除安裝。",
     "已安装内置插件 {0}。": "已安裝內建外掛 {0}。",
     "已安装（停用）": "已安裝（停用）",
     "已对 Codex 生效，但没能同步进 Codex++ 通用配置（{0}）：切换供应商后可能丢失。": "已對 Codex 生效，但沒能同步進 Codex++ 全域組態（{0}）：切換供應商後可能丟失。",
@@ -5878,6 +5898,7 @@
     "无法确定会话主机归属，未删除": "無法確定會話主機歸屬，未刪除",
     "无法确定会话主机归属，请使用 Codex 原生会话管理": "無法確定會話主機歸屬，請使用 Codex 原生會話管理",
     "无法确定默认模型，请先在设置中指定模型": "無法確定預設模型，請先在設定中指定模型",
+    "无法确认示例壁纸文件，已保留原文件。": "無法確認範例桌布檔案，已保留原始檔案。",
     "无法结束录音，请重录": "無法結束錄音，請重錄",
     "无法获取此聊天的原生回退接口，未执行回退。请确认通过最新 Codex++ 测试版启动客户端。": "無法獲取此聊天的原生回退介面，未執行回退。請確認通過最新 Codex++ 測試版啟動客戶端。",
     "无法获取还原预览": "無法獲取還原預覽",
@@ -5901,6 +5922,7 @@
     "旧版 Landlock": "舊版 Landlock",
     "旧版报告未记录时间": "舊版報告未記錄時間",
     "旧版独立代理": "舊版獨立代理",
+    "旧版示例壁纸": "舊版範例桌布",
     "时间": "時間",
     "时间每轮都变，去掉后提示前缀更稳定，更容易命中缓存": "時間每輪都變，去掉後提示字首更穩定，更容易命中快取",
     "星数": "星數",
@@ -5987,6 +6009,7 @@
     "未声明敏感后台或网关权限": "未宣告敏感後臺或閘道器權限",
     "未存进主题库": "未存進主題庫",
     "未安装": "未安裝",
+    "未安装。也可以使用自己的图片或视频。": "未安裝。也可以使用自己的圖片或影片。",
     "未应用旧版兼容补丁：当前运行时版本不匹配": "未應用程式舊版相容補丁：當前執行時版本不匹配",
     "未开始": "未開始",
     "未开放的路由：{0}": "未開放的路由：{0}",
@@ -6419,6 +6442,7 @@
     "移除 {0}？只解除登记，不会删除你的本地目录。": "移除 {0}？只解除登記，不會刪除你的本機目錄。",
     "移除后这台设备立刻无法访问，要再用需重新配对。": "移除後這臺裝置立刻無法存取，要再用需重新配對。",
     "移除图片 detail": "移除圖片 detail",
+    "移除旧版人物壁纸，保留自定义主题及图片。": "移除舊版人物桌布，保留自訂主題及圖片。",
     "移除生图工具": "移除生圖工具",
     "移除空分组": "移除空分組",
     "移除账号？": "移除帳號？",
@@ -10432,6 +10456,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-skin-toolbar-actions, .codex-plus-skin-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .codex-plus-skin-inline { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 10px; flex-shrink: 0; white-space: nowrap; }
       .codex-plus-skin .codex-plus-action-button { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-skin .codex-plus-row .codex-plus-action-button { padding: 0 8px; }
       .codex-plus-skin .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); border-color: transparent; }
       .codex-plus-skin .codex-plus-action-button[data-danger="true"]:not(:disabled) { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-skin .codex-plus-action-button:disabled { opacity: .5; cursor: default; }
@@ -58018,10 +58043,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   /** 预览图逐个取（有的主题图很大，不并发）；取到就地换进卡片，不重绘整页。 */
   async function codexPlusSkinLoadPreviews() {
     const state = codexPlusSkinState;
+    const previews = state.previews;
     for (const theme of state.data?.themes || []) {
-      if (!theme.hasPreview || theme.key in state.previews) continue;
+      if (!(theme.hasPreview || (theme.builtin && state.data?.sampleInstalled)) || theme.key in previews) continue;
       state.previews[theme.key] = "";
       const result = await codexPlusSkinRequest("preview", { key: theme.key });
+      // 卸载、换图或关闭页面后，不允许迟到的旧预览重新展示。
+      if (previews !== state.previews || !state.root?.isConnected) return;
       const safeUrl = codexPlusSkinSafePreviewUrl(result?.url);
       state.previews[theme.key] = safeUrl;
       if (!safeUrl) continue;
@@ -58286,6 +58314,25 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
   }
 
+  async function codexPlusSkinChangeSample() {
+    const state = codexPlusSkinState;
+    const installed = state.data?.sampleInstalled === true;
+    const action = installed ? "uninstallSample" : "installSample";
+    const answer = await codexPlusAsk({
+      title: installed ? "卸载旧版示例壁纸" : "安装旧版示例壁纸",
+      message: installed
+        ? "移除旧版人物壁纸，保留自定义主题及图片。"
+        : "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。",
+      options: [{ value: action, label: installed ? "卸载" : "安装" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    const result = await codexPlusSkinRun("sample", action, { confirmed: true }, { reloadPreviews: true });
+    if (result?.savedForNextLaunch) {
+      state.pendingRestart = true;
+      codexPlusSkinRender();
+    }
+  }
+
   async function codexPlusSkinCheck() {
     const state = codexPlusSkinState;
     state.busy = "status";
@@ -58334,7 +58381,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const using = theme.active && enabled;
       const badges = [
         using ? '<span class="codex-plus-skin-badge" data-tone="active">使用中</span>' : theme.active ? '<span class="codex-plus-skin-badge">当前主题</span>' : "",
-        theme.builtin ? '<span class="codex-plus-skin-badge">内置</span>' : "",
+        theme.builtin ? '<span class="codex-plus-skin-badge">模板</span>' : "",
         theme.kind === "activeUnsaved" ? '<span class="codex-plus-skin-badge" data-tone="warn">未存进主题库</span>' : "",
         theme.modified ? '<span class="codex-plus-skin-badge" data-tone="warn">已修改</span>' : "",
       ].join("");
@@ -58513,6 +58560,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         ${codexPlusSkinRow("启用皮肤", stateText, `<button type="button" class="codex-plus-toggle" role="switch" aria-label="启用皮肤" aria-checked="${String(enabled)}" data-enabled="${String(enabled)}" data-pending="${String(Boolean(state.busy))}" data-skin-action="toggle" ${state.busy ? "disabled" : ""}><span></span></button>`)}
         ${codexPlusSkinTransparencyRow()}
         ${codexPlusSkinWallpaperAdjustRows()}
+        ${codexPlusSkinRow("旧版示例壁纸", data.sampleInstalled ? "已安装人物壁纸，可单独卸载。" : "未安装。也可以使用自己的图片或视频。", codexPlusSkinButton("sample", data.sampleInstalled ? "卸载" : "安装", "", "sample"))}
         ${codexPlusSkinRow("恢复 Codex 原始外观", "关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响。", codexPlusSkinButton("restore", "恢复", "", "restore"))}
         ${codexPlusSkinRow("检查运行状态", checks, codexPlusSkinButton("check", "检查", "", "status"))}
       </div>
@@ -58628,6 +58676,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return active ? codexPlusSkinActivate(active.key) : undefined;
       }
       case "restore": return codexPlusSkinRestore();
+      case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();
       case "transparency-follow": return codexPlusSkinSetTransparency(null);
       case "wallpaper-adjust-reset":

@@ -132,15 +132,14 @@ export function defaultDreamSkinTheme(): DreamSkinThemeConfig {
   if (typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent)) {
     return {
       schemaVersion: 1,
-      id: "preset-arina-hashimoto",
-      name: "桥本有菜",
+      id: "dream-neutral",
+      name: "Dream Skin",
       brandSubtitle: "CODEX DREAM SKIN",
       tagline: "把柔光与玫瑰带进今天的工作台。",
       projectPrefix: "选择项目 · ",
       projectLabel: "◉  选择项目",
       statusText: "DREAM SKIN ONLINE",
       quote: "MAKE SOMETHING WONDERFUL",
-      image: "dream-reference.jpg",
       appearance: "auto",
       art: {
         focusX: 0.72,
@@ -152,7 +151,7 @@ export function defaultDreamSkinTheme(): DreamSkinThemeConfig {
   }
   return {
     schemaVersion: 1,
-    id: "custom-1784123441349",
+    id: "dream-neutral",
     name: "Dream Skin",
     brandSubtitle: "CODEX DREAM SKIN",
     tagline: "把喜欢的画面变成可交互的 Codex 工作台。",
@@ -161,7 +160,6 @@ export function defaultDreamSkinTheme(): DreamSkinThemeConfig {
     statusText: "THEME ONLINE",
     quote: "Make something wonderful",
     colors: defaultDreamSkinColors(),
-    image: "portal-hero.png",
     promoTitle: "感谢 Passion8 赞助",
     promoSub: "passion8.cc",
     promoUrl: "https://passion8.cc/register?aff=TuPe",
